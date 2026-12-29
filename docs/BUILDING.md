@@ -1,0 +1,184 @@
+# Building and Running
+
+Blood Engine is a standalone Blood workspace. You do **not** need Cargo, rustc,
+or a Rust build to check, test, or inspect the Blood tree. The Rust workspace at
+the repository root is only the reference implementation.
+
+## Requirements
+
+- **Blood 0.0.26** (pinned in `workspace.blood` as `toolchain: "0.0.26"`).
+- A POSIX shell and macOS or Linux host. The recorded verification snapshot is
+  from **macOS arm64** (Darwin); Linux native verification of Blood Engine is
+  not claimed by that snapshot. The `ae-appkit` live window path is macOS-only.
+- No network access or corpus provisioning is needed for the Blood workspace:
+  test fixtures are committed under package `testdata/` directories or embedded
+  in `.blood` files.
+- The Rust reference tools (Cargo/Node/pnpm/cargo-deny and `.corpora`) are only
+  needed if you deliberately run `xtask verify` against the Rust workspace; see
+  the repository-root [`README.md`](../../README.md#verify-changes). They are
+  not used by `blood check`, `blood test`, or `blood lint`.
+
+## Install and pin Blood 0.0.26
+
+Install Blood following the instructions at <https://blood-lang.org>, then
+ensure the `0.0.26` toolchain is selected and on `PATH`:
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood toolchain install 0.0.26   # if not already installed
+blood toolchain list             # inspect installed toolchains
+blood toolchain default 0.0.26   # optional: make 0.0.26 the default
+blood --version
+```
+
+The expected version line starts with:
+
+```text
+blood 0.0.26
+```
+
+The workspace manifest `blood-engine/workspace.blood` pins the same version for
+all package commands:
+
+```text
+Workspace {
+    members: ["crates/*", "devtools-ui", "xtask", "bindings"]
+    toolchain: "0.0.26"
+}
+```
+
+Use `blood toolchain use 0.0.26` inside the workspace if another toolchain is
+active. Upgrade only by updating the pin and re-running the full checks.
+
+## Quick start
+
+Run all commands from `blood-engine/` (the directory containing
+`workspace.blood`):
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+cd blood-engine
+blood check
+blood test
+blood lint
+```
+
+Expected results for the recorded 0.0.26 snapshot:
+
+| Command | Result |
+| --- | --- |
+| `blood check` | `ok: check` |
+| `blood test` | 3,815 passed, 0 failed, 0 refused, 3 skipped |
+| `blood lint` | Exit 1 with 0 errors, 2,522 warnings, 2,469 advice (deferred debt, not a build failure) |
+
+See [TESTING.md](TESTING.md) for scoped commands and the lint policy, and
+[STATUS.md](STATUS.md) for the full snapshot.
+
+## Workspace and package layout
+
+```text
+blood-engine/
+├── workspace.blood
+├── crates/<ae-*>/package.blood
+├── crates/<ae-*>/*.blood
+├── crates/<ae-*>/testdata/       # where a package vendors fixtures
+├── crates/<ae-*>/PORT_STATUS.md  # nine packages with adaptation notes
+├── xtask/package.blood
+├── bindings/package.blood
+└── devtools-ui/package.blood
+```
+
+- **`workspace.blood`** lists members with globs: `crates/*`, `devtools-ui`,
+  `xtask`, `bindings`. It is the only workspace manifest; do not look for
+  `Cargo.toml` files in this tree.
+- **`package.blood`** declares each package's `name`, `version`, `deps` (and
+  `test_deps`), optional `entry` (for `xtask`), and optional `ffi: Ffi` blocks.
+  Examples:
+  - `ae-base`: no dependencies.
+  - `ae-jit`: depends on `ae-codegen`, `ae-gc`, `ae-js-bytecode`,
+    `ae-js-syntax`, `ae-js-vm`.
+  - `ae-shell`: includes `Dep { name: "ae-appkit", allow_ffi: true }`.
+  - `ae-appkit`: declares FFI symbols, `c_sources: ["appkit_bridge.c"]`, and
+    macOS `libs`/`frameworks`.
+  - `ae-embed-ffi`: declares exported `aux_engine_abi_version`,
+    `aux_engine_eval` (and test-only `malloc`/`free`).
+  - `xtask`: declares `entry: "xtask.main"`.
+- **Package names equal Rust crate names** (hyphens allowed), while namespaces
+  use dots (for example package `ae-render-tree`, namespace `ae.render.tree`).
+- **No build step for generated data.** Unicode tables, CLDR 49 data, spec
+  snapshots, fixtures, and goldens are committed in the tree. The Blood
+  toolchain loads them directly during check/test.
+- **Ignored paths** in `blood-engine/.gitignore`: `/target`, `/.blood/`, `*.swp`,
+  `.DS_Store`.
+
+Useful inspection verbs from `blood --help`:
+
+```sh
+blood map                 # workspace tree, module dependencies, outline
+blood show <symbol>       # source/signature/callers for one symbol
+blood guide packages      # Blood's package/workspace manifest reference
+blood guide testing       # test block and blood test flags reference
+```
+
+## Verification commands and target forms
+
+From `blood-engine/`:
+
+```sh
+blood check                               # whole workspace
+blood check crates/ae-js-vm               # one package/path
+blood test                                # whole workspace
+blood test crates/ae-runtime              # one package
+blood test -k "idna"                      # filter test titles by text
+blood test --list                         # list selected tests without running
+blood lint                                # whole workspace (exit 1 with warnings)
+blood lint crates/ae-net                  # one package
+blood lint --json                         # machine-readable findings
+```
+
+`blood test` accepts `TARGET...` paths and `-k TEXT` (repeatable), `--exact`,
+`--list`, `--failed`, `--last`, and other flags from `blood test --help`.
+`blood lint` accepts package/file names and `--json`/`--fix`. Treat paths as
+relative to `blood-engine/`: tests open fixtures with workspace-relative paths
+such as `crates/ae-style/testdata/...`, so running from the repository root
+instead of `blood-engine/` will break fixture lookups.
+
+### What about `xtask`?
+
+`blood-engine/xtask/` is a port of the repository-root Rust `xtask` crate and
+its unit tests run as part of `blood test`. Its `verify`/`perf` commands invoke
+Cargo and Node on the **Rust** workspace (locating the root by walking up to
+`security/unsafe-ledger.toml`), and `ledger` scans Rust crate sources. It is not
+the Blood Engine verification runner and does not build Blood packages. Use
+`blood check`/`blood test`/`blood lint` for Blood Engine.
+
+## Notes and troubleshooting
+
+- **`blood: command not found`** — export `PATH="$HOME/.blood/bin:$PATH"` or add
+  it to your shell profile.
+- **Wrong toolchain / manifest error** — run `blood --version` and
+  `blood toolchain list`; select 0.0.26 with `blood toolchain use 0.0.26`.
+- **Fixture-not-found test failures** — ensure the working directory is
+  `blood-engine/`, not the repository root or a parent directory.
+- **`blood lint` exits 1** — the workspace currently has 0 lint errors but
+  thousands of warnings/advice findings. Exit 1 on warnings is Blood's lint
+  behavior; see [TESTING.md](TESTING.md#lint-status). Tests and checks are not
+  blocked by this.
+- **`blood test` cache counts** — a clean store executes all tests; a warm store
+  may report fewer executed and a `cached` count. Passed/failed/skipped totals
+  are consistent.
+- **Native window on macOS** — `ae-appkit` FFI is enabled only for packages with
+  the `allow_ffi: true` edge (`ae-shell` in this workspace) and on macOS builds;
+  other hosts return typed unavailable errors rather than pretending a window
+  exists.
+- **Do not add `Cargo.toml`/Rust code to this tree.** Rust files belong to the
+  reference workspace at the repository root; Blood Engine changes stay in
+  `.blood`, `package.blood`, `workspace.blood`, or docs/fixtures.
+
+## Related documents
+
+- [STATUS.md](STATUS.md) — verification results and coverage.
+- [TESTING.md](TESTING.md) — testing workflow, skips, fixtures, lint debt.
+- [CONVENTIONS.md](CONVENTIONS.md) — Blood 0.0.26 language and package idioms.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — engine structure and adaptations.
+- [`../../README.md`](../../README.md) — Rust reference build instructions.
