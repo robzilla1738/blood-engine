@@ -1,0 +1,1696 @@
+namespace ae.net
+
+// Standard TLS 1.3 client/server handshake state machine driving the real
+// RFC 8446 wire messages in `tls_messages.blood` and the suite-parametric key
+// schedule in `tls_crypto.blood`. Supports:
+//   * ClientHello / ServerHello / HelloRetryRequest / EncryptedExtensions /
+//     Certificate / CertificateVerify / Finished with extension negotiation
+//     (supported_versions, key_share X25519/P-256/P-384, supported_groups,
+//     signature_algorithms, ALPN, SNI),
+//   * TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and
+//     TLS_CHACHA20_POLY1305_SHA256,
+//   * server CertificateVerify with RSA-PSS (PKCS#8 RSA), ECDSA P-256/P-384,
+//     and Ed25519 (PKCS#8) keys,
+//   * client verification of RSA-PSS, ECDSA P-256/P-384 and Ed25519
+//     CertificateVerify signatures against the leaf X.509 SPKI,
+//   * PSK / resumption / 0-RTT key schedule primitives in tls_crypto plus
+//     message extension codecs; full live resumption is not wired here.
+//
+// This implementation is unaudited and not production-ready.
+
+/// TLS 1.3 handshake phase.
+@derive(Copy, Eq)
+pub enum TlsHandshakePhase {
+    /// Waiting for the peer's next message at the indicated step.
+    WaitServerHello
+    /// Server waiting for the second ClientHello after HRR.
+    WaitClientHelloRetry
+    WaitEncryptedExtensions
+    WaitCertificate
+    WaitCertificateVerify
+    WaitFinished
+    WaitClientFinished
+    Connected
+    Failed
+}
+
+/// One-direction ECDH private key for X25519/P-256/P-384.
+pub enum TlsEcdhKey {
+    X25519([u8; 32])
+    P256(ae.storage.crypto.EcdhPrivateKey)
+    P384(ae.storage.crypto.EcdhPrivateKey)
+}
+
+/// TLS 1.3 handshake state machine shared by the TCP record layer and the
+/// QUIC CRYPTO stream layer.
+pub struct Tls13Handshake {
+    priv role: bool // true = client
+    priv phase: TlsHandshakePhase
+    priv client_config: Option<ClientConfig>
+    priv server_config: Option<ServerConfig>
+    priv hostname: str
+    priv now_unix: i64
+    priv transcript: Tls13Transcript
+    priv suite: Option<TlsCipherSuite>
+    priv client_random: Vec<u8>
+    priv session_id: Vec<u8>
+    priv key_share_group: u16
+    priv key_share_public: Vec<u8>
+    priv ephemeral: Option<TlsEcdhKey>
+    priv cookie: Option<Vec<u8>>
+    priv hrr_seen: bool
+    priv hrr_group: u16
+    priv selected_suite: TlsCipherSuite
+    priv peer_random: Vec<u8>
+    priv peer_session_id: Vec<u8>
+    priv peer_chain: Vec<Vec<u8>>
+    priv peer_cert: Option<X509Certificate>
+    priv alpn: Option<str>
+    priv peer_sni: Option<str>
+    priv handshake_secret: Option<Vec<u8>>
+    priv client_hs_secret: Option<Vec<u8>>
+    priv server_hs_secret: Option<Vec<u8>>
+    priv client_app_secret: Option<Vec<u8>>
+    priv server_app_secret: Option<Vec<u8>>
+    priv master_secret: Option<Vec<u8>>
+    priv resumption_master_secret: Option<Vec<u8>>
+    priv outgoing: Vec<Vec<u8>>
+    priv alert_out: Option<AlertDescription>
+}
+
+priv fn tls_hs_error(message: str) -> TlsError {
+    TlsError { message: message.clone() }
+}
+
+pub fn tls_hs_array32(data: [u8]) -> Result<[u8; 32], TlsError> {
+    if data.len() != 32 {
+        return .Err(tls_hs_error("expected 32 bytes"))
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = data[i]
+    }
+    .Ok(out)
+}
+
+pub fn tls_hs_array64(data: [u8]) -> Result<[u8; 64], TlsError> {
+    if data.len() != 64 {
+        return .Err(tls_hs_error("expected 64 bytes"))
+    }
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        out[i] = data[i]
+    }
+    .Ok(out)
+}
+
+pub fn tls_hs_vec_from_array32(data: [u8; 32]) -> Vec<u8> {
+    let out = Vec.with_capacity(32)
+    out.push_bytes(data)
+    out
+}
+
+/// Public X25519 key bytes derived from a private key.
+pub fn tls_hs_x25519_public(private_key: [u8; 32]) -> Vec<u8> {
+    let public = std.crypto.x25519_public(private_key)
+    let out = Vec.with_capacity(32)
+    out.push_bytes(public)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic/seeded ECDH key generation (no Random requirement on client).
+// ---------------------------------------------------------------------------
+
+priv fn tls_hs_der_tlv(tag: u8, content: [u8]) -> Result<Vec<u8>, TlsError> {
+    if content.len() > 127 {
+        return .Err(tls_hs_error("DER TLV too long"))
+    }
+    let out = Vec.with_capacity(2 + content.len())
+    out.push(tag)
+    out.push(content.len().to_u8())
+    out.push_bytes(content)
+    .Ok(out)
+}
+
+priv fn tls_hs_ec_pkcs8(group: u16, scalar: [u8]) -> Result<Vec<u8>, TlsError> {
+    let alg_bytes = Vec.new<u8>()
+    if group == TLS_GROUP_SECP256R1 {
+        alg_bytes.push_bytes([0x06, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 0x06, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7])
+    } else if group == TLS_GROUP_SECP384R1 {
+        alg_bytes.push_bytes([0x06, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 0x06, 5, 0x2b, 0x81, 0x04, 0x00, 0x22])
+    } else {
+        return .Err(tls_hs_error("unsupported EC group for PKCS#8"))
+    }
+    let alg_seq = tls_hs_der_tlv(0x30, alg_bytes.view_of())?
+    let version_one: [u8; 1] = [1]
+    let inner = Vec.new<u8>()
+    inner.push_bytes(tls_hs_der_tlv(0x02, version_one)?.view_of())
+    inner.push_bytes(tls_hs_der_tlv(0x04, scalar)?.view_of())
+    let inner_seq = tls_hs_der_tlv(0x30, inner.view_of())?
+    let version_zero: [u8; 1] = [0]
+    let outer = Vec.new<u8>()
+    outer.push_bytes(tls_hs_der_tlv(0x02, version_zero)?.view_of())
+    outer.push_bytes(alg_seq.view_of())
+    outer.push_bytes(tls_hs_der_tlv(0x04, inner_seq.view_of())?.view_of())
+    tls_hs_der_tlv(0x30, outer.view_of())
+}
+
+priv fn tls_hs_material_slice(material: [u8], start: u64, len: u64) -> Result<Vec<u8>, TlsError> {
+    if start > material.len() || len > material.len() - start {
+        return .Err(tls_hs_error("insufficient key generation material"))
+    }
+    let out = Vec.with_capacity(len)
+    out.push_bytes(material[start..start + len])
+    .Ok(out)
+}
+
+priv fn tls_hs_group_candidate_scalar(
+    group: u16,
+    material: [u8],
+    attempt: u64,
+) -> Result<Vec<u8>, TlsError> {
+    let len: u64 = if group == TLS_GROUP_SECP384R1 { 48 } else { 32 }
+    let base = tls_hs_material_slice(material, 0, len)?
+    let combined = Vec.with_capacity(len + 8)
+    combined.push_bytes(base.view_of())
+    combined.push_u64_be(attempt)
+    if group == TLS_GROUP_SECP384R1 {
+        let digest = std.crypto.sha384(combined.view_of())
+        let out = Vec.with_capacity(48)
+        out.push_bytes(digest)
+        return .Ok(out)
+    }
+    let digest = std.crypto.sha256(combined.view_of())
+    let out = Vec.with_capacity(32)
+    out.push_bytes(digest)
+    .Ok(out)
+}
+
+/// Generates an ephemeral ECDH key for a named group from caller-provided
+/// material (mixed deterministically with a retry counter for P-256/P-384).
+///
+/// # Errors
+/// Returns [`TlsError`] for unsupported groups or invalid key material.
+pub fn tls_hs_ecdh_generate_seeded(
+    group: u16,
+    material: [u8],
+) -> Result<(TlsEcdhKey, Vec<u8>), TlsError> {
+    if group == TLS_GROUP_X25519 {
+        let bytes = tls_hs_material_slice(material, 0, 32)?
+        let scalar = tls_hs_array32(bytes.view_of())?
+        let public = tls_hs_x25519_public(scalar)
+        return .Ok((TlsEcdhKey.X25519(scalar), public))
+    }
+    if group == TLS_GROUP_SECP256R1 || group == TLS_GROUP_SECP384R1 {
+        let attempt: u64 = 0
+        while attempt < 32 {
+            let scalar = tls_hs_group_candidate_scalar(group, material, attempt)?
+            let pkcs8 = tls_hs_ec_pkcs8(group, scalar.view_of())?
+            let curve = if group == TLS_GROUP_SECP256R1 {
+                ae.storage.crypto.EcCurve.P256
+            } else {
+                ae.storage.crypto.EcCurve.P384
+            }
+            match ae.storage.crypto.EcdhPrivateKey.from_pkcs8(curve, pkcs8.view_of()) {
+                .Ok(key) => {
+                    let public = match key.public_key_bytes() {
+                        .Ok(value) => value
+                        .Err(_) => return .Err(tls_hs_error("ECDH public key export failed"))
+                    }
+                    if group == TLS_GROUP_SECP256R1 {
+                        return .Ok((TlsEcdhKey.P256(key), public))
+                    }
+                    return .Ok((TlsEcdhKey.P384(key), public))
+                }
+                .Err(_) => {}
+            }
+            attempt += 1
+        }
+        return .Err(tls_hs_error("could not derive a valid ECDH scalar"))
+    }
+    .Err(tls_hs_error("unsupported TLS key share group"))
+}
+
+priv fn tls_hs_ecdh_public(key: TlsEcdhKey) -> Result<Vec<u8>, TlsError> {
+    match key {
+        .X25519(scalar) => .Ok(tls_hs_x25519_public(scalar))
+        .P256(inner) => {
+            match inner.public_key_bytes() {
+                .Ok(value) => .Ok(value)
+                .Err(_) => .Err(tls_hs_error("P-256 public key export failed"))
+            }
+        }
+        .P384(inner) => {
+            match inner.public_key_bytes() {
+                .Ok(value) => .Ok(value)
+                .Err(_) => .Err(tls_hs_error("P-384 public key export failed"))
+            }
+        }
+    }
+}
+
+priv fn tls_hs_ecdh_shared(key: TlsEcdhKey, peer_public: [u8]) -> Result<Vec<u8>, TlsError> {
+    match key {
+        .X25519(scalar) => {
+            let peer = tls_hs_array32(peer_public)?
+            match try std.crypto.x25519_shared(scalar, peer) {
+                .Ok(shared) => .Ok(tls_hs_vec_from_array32(shared))
+                .Err(_) => .Err(tls_hs_error("X25519 key agreement failed"))
+            }
+        }
+        .P256(inner) => {
+            match inner.derive_shared_secret(peer_public) {
+                .Ok(value) => .Ok(value)
+                .Err(_) => .Err(tls_hs_error("P-256 key agreement failed"))
+            }
+        }
+        .P384(inner) => {
+            match inner.derive_shared_secret(peer_public) {
+                .Ok(value) => .Ok(value)
+                .Err(_) => .Err(tls_hs_error("P-384 key agreement failed"))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entropy / random helpers.
+// ---------------------------------------------------------------------------
+
+priv fn tls_hs_derive_material(
+    seed: [u8],
+    nonce: u64,
+    time_ns: u64,
+    host: str,
+) -> Result<Vec<u8>, TlsError> {
+    if seed.len() < 32 {
+        return .Err(tls_hs_error("TLS client entropy must be at least 32 bytes"))
+    }
+    let zeros: [u8; 32] = [0; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zeros, seed)
+    let host_bytes = std.bytes.of_str(host)
+    let info = std.bytes.Bytes.with_capacity(24 + 8 + 8 + 2 + host_bytes.len())
+    info.push_str("aux-tls13-entropy-v1")
+    info.push_u64_be(nonce)
+    info.push_u64_be(time_ns)
+    info.push_u16_be((host_bytes.len() & 0xFFFF).to_u16())
+    info.push_bytes(host_bytes.view_of())
+    match try std.crypto.hkdf_sha256_expand(prk, info.view_of(), 128) {
+        .Ok(value) => .Ok(value)
+        .Err(_) => .Err(tls_hs_error("TLS entropy expansion failed"))
+    }
+}
+
+priv fn tls_hs_random_bytes(len: u64) -> Result<Vec<u8>, TlsError> needs { std.sys.Random } {
+    let drawn = std.sys.Random.bytes(len) catch {
+        _ => return .Err(tls_hs_error("TLS random source unavailable"))
+    }
+    .Ok(drawn)
+}
+
+// ---------------------------------------------------------------------------
+// Extension parsing helpers.
+// ---------------------------------------------------------------------------
+
+priv fn tls_hs_has_duplicate_extensions(extensions: Vec<TlsExtension>) -> bool {
+    for i in 0..extensions.len() {
+        for j in i + 1..extensions.len() {
+            if extensions[i].ext_type == extensions[j].ext_type {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn tls_hs_ext_opt(extensions: Vec<TlsExtension>, ext_type: u16) -> Option<TlsExtension> {
+    tls_find_extension(extensions, ext_type)
+}
+
+priv fn tls_hs_group_supported(groups: Vec<u16>, group: u16) -> bool {
+    for i in 0..groups.len() {
+        if groups[i] == group {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tls_hs_suite_listed(suites: Vec<TlsCipherSuite>, suite: TlsCipherSuite) -> bool {
+    for i in 0..suites.len() {
+        if suites[i] == suite {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tls_hs_peer_suite_listed(suites: Vec<u16>, suite: TlsCipherSuite) -> bool {
+    let id = tls_cipher_suite_id(suite).to_u64()
+    for i in 0..suites.len() {
+        if suites[i].to_u64() == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tls_hs_scheme_listed(schemes: Vec<u16>, scheme: u16) -> bool {
+    for i in 0..schemes.len() {
+        if schemes[i] == scheme {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tls_hs_choose_cipher(server: ServerConfig, peer_suites: Vec<u16>) -> Option<TlsCipherSuite> {
+    for i in 0..server.cipher_suites.len() {
+        let suite = server.cipher_suites[i]
+        if tls_hs_peer_suite_listed(peer_suites, suite) {
+            return .Some(suite)
+        }
+    }
+    .None
+}
+
+priv fn tls_hs_choose_group(
+    server_groups: Vec<u16>,
+    peer_groups: Vec<u16>,
+) -> Option<u16> {
+    for i in 0..server_groups.len() {
+        if tls_hs_group_supported(peer_groups, server_groups[i]) {
+            return .Some(server_groups[i])
+        }
+    }
+    .None
+}
+
+priv fn tls_hs_choose_alpn(server: Vec<str>, client: Vec<str>) -> Result<Option<str>, TlsError> {
+    if client.len() == 0 || server.len() == 0 {
+        return .Ok(.None)
+    }
+    for i in 0..server.len() {
+        for j in 0..client.len() {
+            if server[i] == client[j] {
+                return .Ok(.Some(server[i].clone()))
+            }
+        }
+    }
+    .Err(tls_hs_error("no overlapping ALPN protocol"))
+}
+
+priv fn tls_hs_find_share(shares: Vec<TlsKeyShareEntry>, group: u16) -> Option<Vec<u8>> {
+    for i in 0..shares.len() {
+        if shares[i].group == group {
+            return .Some(shares[i].key.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Core OID / SPKI / signature scheme dispatch.
+// ---------------------------------------------------------------------------
+
+priv fn tls_hs_oid_is(left: [u8], right: [u8]) -> bool {
+    std.slice.eq(left, right)
+}
+
+pub fn tls_hs_spki_is_rsa(cert: X509Certificate) -> bool {
+    let rsa_oid: Vec<u8> = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+    tls_hs_oid_is(cert.spki_algorithm.view_of(), rsa_oid.view_of())
+}
+
+pub fn tls_hs_spki_ec_group(cert: X509Certificate) -> Option<u16> {
+    let ec_oid: Vec<u8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+    let p256: Vec<u8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+    let p384: Vec<u8> = [0x2B, 0x81, 0x04, 0x00, 0x22]
+    if !tls_hs_oid_is(cert.spki_algorithm.view_of(), ec_oid.view_of()) {
+        return .None
+    }
+    match cert.spki_parameters {
+        .Some(params) => {
+            if tls_hs_oid_is(params.view_of(), p256.view_of()) {
+                return .Some(TLS_GROUP_SECP256R1)
+            }
+            if tls_hs_oid_is(params.view_of(), p384.view_of()) {
+                return .Some(TLS_GROUP_SECP384R1)
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+pub fn tls_hs_spki_is_ed25519(cert: X509Certificate) -> bool {
+    let ed_oid: Vec<u8> = [0x2B, 0x65, 0x70]
+    tls_hs_oid_is(cert.spki_algorithm.view_of(), ed_oid.view_of())
+}
+
+/// Verifies a TLS 1.3 CertificateVerify signature against a leaf certificate.
+pub fn tls13_verify_certificate_verify(
+    leaf: X509Certificate,
+    scheme: u16,
+    message: [u8],
+    signature: [u8],
+) -> bool {
+    if scheme == TLS_SIG_RSA_PSS_RSAE_SHA256
+        || scheme == TLS_SIG_RSA_PSS_RSAE_SHA384
+        || scheme == TLS_SIG_RSA_PSS_RSAE_SHA512
+    {
+        if !tls_hs_spki_is_rsa(leaf) {
+            return false
+        }
+        let key = match ae.storage.crypto.RsaPublicKey.from_spki(leaf.spki_der.view_of()) {
+            .Ok(value) => value
+            .Err(_) => return false
+        }
+        let hash = if scheme == TLS_SIG_RSA_PSS_RSAE_SHA256 {
+            ae.storage.crypto.SecureHashAlgorithm.Sha256
+        } else if scheme == TLS_SIG_RSA_PSS_RSAE_SHA384 {
+            ae.storage.crypto.SecureHashAlgorithm.Sha384
+        } else {
+            ae.storage.crypto.SecureHashAlgorithm.Sha512
+        }
+        let salt_len: u32 = if scheme == TLS_SIG_RSA_PSS_RSAE_SHA256 {
+            32
+        } else if scheme == TLS_SIG_RSA_PSS_RSAE_SHA384 {
+            48
+        } else {
+            64
+        }
+        return key.verify_pss(hash, salt_len, message, signature)
+    }
+    if scheme == TLS_SIG_ECDSA_SECP256R1_SHA256
+        || scheme == TLS_SIG_ECDSA_SECP384R1_SHA384
+    {
+        let want_group = if scheme == TLS_SIG_ECDSA_SECP256R1_SHA256 {
+            TLS_GROUP_SECP256R1
+        } else {
+            TLS_GROUP_SECP384R1
+        }
+        match tls_hs_spki_ec_group(leaf) {
+            .Some(group) => {
+                if group != want_group {
+                    return false
+                }
+            }
+            .None => return false,
+        }
+        let component_len: u64 = if want_group == TLS_GROUP_SECP256R1 { 32 } else { 48 }
+        let raw_sig = match x509_ecdsa_der_to_raw(signature, component_len) {
+            .Some(value) => value
+            .None => return false
+        }
+        if want_group == TLS_GROUP_SECP256R1 {
+            let point = match ae.storage.crypto.ec_public_point_from_spki(.P256, leaf.spki_der.view_of()) {
+                .Ok(value) => value
+                .Err(_) => return false
+            }
+            return ae.storage.crypto.ecdsa_verify(
+                .P256,
+                .Sha256,
+                point.view_of(),
+                message,
+                raw_sig.view_of(),
+            )
+        }
+        let point = match ae.storage.crypto.ec_public_point_from_spki(.P384, leaf.spki_der.view_of()) {
+            .Ok(value) => value
+            .Err(_) => return false
+        }
+        return ae.storage.crypto.ecdsa_verify(
+            .P384,
+            .Sha384,
+            point.view_of(),
+            message,
+            raw_sig.view_of(),
+        )
+    }
+    if scheme == TLS_SIG_ED25519 {
+        if !tls_hs_spki_is_ed25519(leaf) {
+            return false
+        }
+        let key = match ae.storage.crypto.OkpAlgorithm.decode_spki(.Ed25519, leaf.spki_der.view_of()) {
+            .Ok(value) => value
+            .Err(_) => return false
+        }
+        match tls_hs_array64(signature) {
+            .Ok(sig) => return ae.storage.crypto.ed25519_verify(key, message, sig)
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+priv fn tls_hs_scheme_is_rsa_pss(scheme: u16) -> bool {
+    scheme == TLS_SIG_RSA_PSS_RSAE_SHA256
+        || scheme == TLS_SIG_RSA_PSS_RSAE_SHA384
+        || scheme == TLS_SIG_RSA_PSS_RSAE_SHA512
+}
+
+priv fn tls_hs_rsa_pss_params(scheme: u16) -> Option<(ae.storage.crypto.SecureHashAlgorithm, u32)> {
+    if scheme == TLS_SIG_RSA_PSS_RSAE_SHA256 {
+        return .Some((.Sha256, 32))
+    }
+    if scheme == TLS_SIG_RSA_PSS_RSAE_SHA384 {
+        return .Some((.Sha384, 48))
+    }
+    if scheme == TLS_SIG_RSA_PSS_RSAE_SHA512 {
+        return .Some((.Sha512, 64))
+    }
+    .None
+}
+
+/// Signs a server CertificateVerify message with the server's PKCS#8 key.
+/// Returns `(signature_scheme, signature_bytes)`.
+pub fn tls13_sign_server_certificate_verify(
+    server: ServerConfig,
+    peer_schemes: Vec<u16>,
+    message: [u8],
+) -> Result<(u16, Vec<u8>), TlsError> needs { std.sys.Random } {
+    // RSA PKCS#8 key -> RSA-PSS SHA-256/384/512.
+    match ae.storage.crypto.RsaPrivateKey.from_pkcs8(server.key_der.view_of()) {
+        .Ok(key) => {
+            let preferred = Vec.new<u16>()
+            preferred.push(TLS_SIG_RSA_PSS_RSAE_SHA256)
+            preferred.push(TLS_SIG_RSA_PSS_RSAE_SHA384)
+            preferred.push(TLS_SIG_RSA_PSS_RSAE_SHA512)
+            for i in 0..preferred.len() {
+                let scheme = preferred[i]
+                if tls_hs_scheme_listed(peer_schemes, scheme) {
+                    match tls_hs_rsa_pss_params(scheme) {
+                        .Some(params) => {
+                            match key.sign_pss(params.0, params.1, message) {
+                                .Ok(signature) => return .Ok((scheme, signature))
+                                .Err(_) => return .Err(tls_hs_error("RSA-PSS CertificateVerify signing failed"))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            return .Err(tls_hs_error("no offered RSA-PSS signature scheme"))
+        }
+        .Err(_) => {}
+    }
+    // ECDSA P-256.
+    if tls_hs_scheme_listed(peer_schemes, TLS_SIG_ECDSA_SECP256R1_SHA256) {
+        match ae.storage.crypto.EcSigningKey.from_pkcs8(.P256, server.key_der.view_of()) {
+            .Ok(key) => {
+                match key.sign(.Sha256, message) {
+                    .Ok(raw) => {
+                        match x509_ecdsa_raw_to_der(raw.view_of(), 32) {
+                            .Some(der) => return .Ok((TLS_SIG_ECDSA_SECP256R1_SHA256, der))
+                            .None => return .Err(tls_hs_error("ECDSA P-256 DER encoding failed"))
+                        }
+                    }
+                    .Err(_) => return .Err(tls_hs_error("ECDSA P-256 CertificateVerify signing failed"))
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    // ECDSA P-384.
+    if tls_hs_scheme_listed(peer_schemes, TLS_SIG_ECDSA_SECP384R1_SHA384) {
+        match ae.storage.crypto.EcSigningKey.from_pkcs8(.P384, server.key_der.view_of()) {
+            .Ok(key) => {
+                match key.sign(.Sha384, message) {
+                    .Ok(raw) => {
+                        match x509_ecdsa_raw_to_der(raw.view_of(), 48) {
+                            .Some(der) => return .Ok((TLS_SIG_ECDSA_SECP384R1_SHA384, der))
+                            .None => return .Err(tls_hs_error("ECDSA P-384 DER encoding failed"))
+                        }
+                    }
+                    .Err(_) => return .Err(tls_hs_error("ECDSA P-384 CertificateVerify signing failed"))
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    // Ed25519.
+    if tls_hs_scheme_listed(peer_schemes, TLS_SIG_ED25519) {
+        match ae.storage.crypto.OkpAlgorithm.decode_pkcs8(.Ed25519, server.key_der.view_of()) {
+            .Ok(seed) => {
+                let signing = match ae.storage.crypto.Ed25519SigningKey.from_seed(seed) {
+                    .Ok(value) => value
+                    .Err(_) => return .Err(tls_hs_error("Ed25519 key import failed"))
+                }
+                match signing.sign(message) {
+                    .Ok(signature) => {
+                        let out = Vec.with_capacity(64)
+                        out.push_bytes(signature)
+                        return .Ok((TLS_SIG_ED25519, out))
+                    }
+                    .Err(_) => return .Err(tls_hs_error("Ed25519 CertificateVerify signing failed"))
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .Err(tls_hs_error("unsupported server private key or signature scheme"))
+}
+
+// ---------------------------------------------------------------------------
+// Client handshake.
+// ---------------------------------------------------------------------------
+
+priv fn tls_hs_build_client_hello(
+    handshake: Tls13Handshake,
+    group: u16,
+    cookie: Option<Vec<u8>>,
+) -> Result<Vec<u8>, TlsError> {
+    let config = match handshake.client_config {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_error("missing client configuration"))
+    }
+    let extensions = Vec.new<TlsExtension>()
+    // SNI: DNS names only (IP literals skip SNI per RFC 6066).
+    let is_ip = match try std.sys.IpAddr.parse(handshake.hostname) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !is_ip && handshake.hostname.len() > 0 {
+        extensions.push(tls_ext_sni(handshake.hostname)?)
+    }
+    extensions.push(tls_ext_supported_groups(config.supported_groups.clone())?)
+    let share_entries = Vec.new<TlsKeyShareEntry>()
+    share_entries.push(TlsKeyShareEntry {
+        group: group
+        key: handshake.key_share_public.clone()
+    })
+    extensions.push(tls_ext_key_share_client(share_entries)?)
+    let versions = Vec.new<u16>()
+    versions.push(TLS_VERSION_1_3)
+    extensions.push(tls_ext_supported_versions_client(versions)?)
+    extensions.push(tls_ext_signature_algorithms(config.signature_algorithms.clone())?)
+    if config.alpn_protocols.len() > 0 {
+        extensions.push(tls_ext_alpn(config.alpn_protocols.clone())?)
+    }
+    let modes = Vec.new<u8>()
+    modes.push(1)
+    extensions.push(tls_ext_psk_key_exchange_modes(modes)?)
+    match cookie {
+        .Some(value) => {
+            extensions.push(tls_ext_cookie(value.view_of())?)
+        }
+        .None => {}
+    }
+    let suite_ids = Vec.new<u16>()
+    for i in 0..config.cipher_suites.len() {
+        suite_ids.push(tls_cipher_suite_id(config.cipher_suites[i]))
+    }
+    let hello = tls_build_client_hello(
+        handshake.client_random.view_of(),
+        handshake.session_id.view_of(),
+        suite_ids,
+        extensions,
+    )?
+    hello.encode()
+}
+
+/// Starts a client handshake, generating ClientHello into the outgoing queue.
+///
+/// # Errors
+/// Returns [`TlsError`] for invalid configuration/entropy or encoding failure.
+pub fn Tls13Handshake.client(
+    config: ClientConfig,
+    hostname: str,
+    now_unix: i64,
+    seed: Vec<u8>,
+    nonce: u64,
+    time_ns: u64,
+) -> Result<Tls13Handshake, TlsError> {
+    let material = tls_hs_derive_material(seed.view_of(), nonce, time_ns, hostname)?
+    let client_random = tls_hs_material_slice(material.view_of(), 0, 32)?
+    let session_id = tls_hs_material_slice(material.view_of(), 96, 32)?
+    let groups = config.key_share_groups.clone()
+    let group = if groups.len() > 0 { groups[0] } else { TLS_GROUP_X25519 }
+    let key_material = tls_hs_material_slice(material.view_of(), 32, 64)?
+    let generated = tls_hs_ecdh_generate_seeded(group, key_material.view_of())?
+    let key = generated.0
+    let public = generated.1
+    let handshake = Tls13Handshake {
+        role: true
+        phase: TlsHandshakePhase.WaitServerHello
+        client_config: .Some(config.clone())
+        server_config: .None
+        hostname: hostname.clone()
+        now_unix: now_unix
+        transcript: Tls13Transcript.new()
+        suite: .None
+        client_random: client_random
+        session_id: session_id
+        key_share_group: group
+        key_share_public: public
+        ephemeral: .Some(key)
+        cookie: .None
+        hrr_seen: false
+        hrr_group: group
+        selected_suite: TlsCipherSuite.Aes128GcmSha256
+        peer_random: Vec.new<u8>()
+        peer_session_id: Vec.new<u8>()
+        peer_chain: Vec.new<Vec<u8>>()
+        peer_cert: .None
+        alpn: .None
+        peer_sni: .None
+        handshake_secret: .None
+        client_hs_secret: .None
+        server_hs_secret: .None
+        client_app_secret: .None
+        server_app_secret: .None
+        master_secret: .None
+        resumption_master_secret: .None
+        outgoing: Vec.new<Vec<u8>>()
+        alert_out: .None
+    }
+    let ch = tls_hs_build_client_hello(handshake, group, .None)?
+    handshake.transcript.update(ch.view_of())
+    handshake.outgoing.push(ch)
+    .Ok(handshake)
+}
+
+pub fn Tls13Handshake.take_outgoing(mut handshake: Tls13Handshake) -> Vec<Vec<u8>> {
+    let out = handshake.outgoing.clone()
+    handshake.outgoing.clear()
+    out
+}
+
+pub fn Tls13Handshake.is_complete(handshake: Tls13Handshake) -> bool {
+    handshake.phase == TlsHandshakePhase.Connected
+}
+
+/// Whether the handshake is waiting for the second ClientHello after HRR.
+pub fn Tls13Handshake.hrr_in_progress(handshake: Tls13Handshake) -> bool {
+    handshake.phase == TlsHandshakePhase.WaitClientHelloRetry
+}
+
+pub fn Tls13Handshake.suite(handshake: Tls13Handshake) -> Option<TlsCipherSuite> {
+    handshake.suite
+}
+
+pub fn Tls13Handshake.alpn_protocol(handshake: Tls13Handshake) -> Option<str> {
+    handshake.alpn.clone()
+}
+
+pub fn Tls13Handshake.peer_chain(handshake: Tls13Handshake) -> Vec<Vec<u8>> {
+    handshake.peer_chain.clone()
+}
+
+pub fn Tls13Handshake.peer_certificate(handshake: Tls13Handshake) -> Option<X509Certificate> {
+    handshake.peer_cert.clone()
+}
+
+pub fn Tls13Handshake.peer_sni(handshake: Tls13Handshake) -> Option<str> {
+    handshake.peer_sni.clone()
+}
+
+pub fn Tls13Handshake.client_handshake_secret(handshake: Tls13Handshake) -> Option<Vec<u8>> {
+    handshake.client_hs_secret.clone()
+}
+
+pub fn Tls13Handshake.server_handshake_secret(handshake: Tls13Handshake) -> Option<Vec<u8>> {
+    handshake.server_hs_secret.clone()
+}
+
+pub fn Tls13Handshake.client_application_secret(handshake: Tls13Handshake) -> Option<Vec<u8>> {
+    handshake.client_app_secret.clone()
+}
+
+pub fn Tls13Handshake.server_application_secret(handshake: Tls13Handshake) -> Option<Vec<u8>> {
+    handshake.server_app_secret.clone()
+}
+
+pub fn Tls13Handshake.resumption_master_secret(handshake: Tls13Handshake) -> Option<Vec<u8>> {
+    handshake.resumption_master_secret.clone()
+}
+
+pub fn Tls13Handshake.alert(handshake: Tls13Handshake) -> Option<AlertDescription> {
+    handshake.alert_out
+}
+
+priv fn tls_hs_current_hash(handshake: Tls13Handshake) -> Result<Vec<u8>, TlsError> {
+    match handshake.suite {
+        .Some(suite) => .Ok(handshake.transcript.hash(suite))
+        .None => .Err(tls_hs_error("handshake cipher suite not negotiated"))
+    }
+}
+
+priv fn tls_hs_fail(mut handshake: Tls13Handshake, alert: AlertDescription, message: str) -> TlsError {
+    handshake.phase = TlsHandshakePhase.Failed
+    handshake.alert_out = .Some(alert)
+    tls_hs_error(message)
+}
+
+priv fn tls_hs_client_process_server_hello(
+    mut handshake: Tls13Handshake,
+    message: [u8],
+) -> Result<(), TlsError> {
+    if handshake.phase != TlsHandshakePhase.WaitServerHello {
+        return .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "unexpected ServerHello"))
+    }
+    let config = match handshake.client_config {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing client config"))
+    }
+    let server_hello = match tls_decode_server_hello(message) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    if server_hello.legacy_version != TLS_VERSION_1_2 || server_hello.compression_method != 0 {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "invalid ServerHello legacy fields"))
+    }
+    if tls_hs_has_duplicate_extensions(server_hello.extensions.clone()) {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "duplicate ServerHello extension"))
+    }
+    if !std.slice.eq(server_hello.session_id_echo.view_of(), handshake.session_id.view_of()) {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "ServerHello session_id mismatch"))
+    }
+    let versions_ext = match tls_hs_ext_opt(server_hello.extensions.clone(), TLS_EXT_SUPPORTED_VERSIONS) {
+        .Some(value) => value
+        .None => return .Err(tls_hs_fail(mut handshake, .MissingExtension, "ServerHello missing supported_versions"))
+    }
+    let version = match tls_parse_supported_version_server(versions_ext.data.view_of()) {
+        .Ok(value) => value
+        .Err(_) => return .Err(tls_hs_fail(mut handshake, .DecodeError, "malformed supported_versions"))
+    }
+    if version != TLS_VERSION_1_3 {
+        return .Err(tls_hs_fail(mut handshake, .ProtocolVersion, "server did not negotiate TLS 1.3"))
+    }
+    let suite = match tls_cipher_suite_from_id(server_hello.cipher_suite) {
+        .Some(value) => value
+        .None => return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "unsupported cipher suite"))
+    }
+    if !tls_hs_suite_listed(config.cipher_suites, suite) {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "server selected unoffered cipher suite"))
+    }
+    if server_hello.is_hello_retry_request() {
+        if handshake.hrr_seen {
+            return .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "second HelloRetryRequest"))
+        }
+        handshake.hrr_seen = true
+        handshake.suite = .Some(suite)
+        handshake.transcript.replace_with_message_hash(suite)?
+        handshake.transcript.update(message)
+        // Process optional cookie and requested key share group.
+        let mut_group = handshake.key_share_group
+        match tls_hs_ext_opt(server_hello.extensions.clone(), TLS_EXT_COOKIE) {
+            .Some(ext) => {
+                let parsed_cookie = match tls_parse_cookie(ext.data.view_of()) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+                }
+                if parsed_cookie.len() == 0 {
+                    return .Err(tls_hs_fail(mut handshake, .DecodeError, "empty HRR cookie"))
+                }
+                handshake.cookie = .Some(parsed_cookie)
+            }
+            .None => {}
+        }
+        match tls_hs_ext_opt(server_hello.extensions.clone(), TLS_EXT_KEY_SHARE) {
+            .Some(ext) => {
+                let requested = match tls_parse_key_share_hrr(ext.data.view_of()) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+                }
+                if !tls_hs_group_supported(config.supported_groups.clone(), requested) {
+                    return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "HRR requested unsupported group"))
+                }
+                if requested == handshake.key_share_group && handshake.cookie.is_none() {
+                    return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "HRR requested unchanged key_share"))
+                }
+                mut_group = requested
+            }
+            .None => {
+                if handshake.cookie.is_none() {
+                    return .Err(tls_hs_fail(mut handshake, .MissingExtension, "HRR missing key_share and cookie"))
+                }
+            }
+        }
+        // Regenerate ephemeral key from a fresh derived seed slice.
+        handshake.key_share_group = mut_group
+        let material_seed = Vec.new<u8>()
+        material_seed.push_bytes(handshake.client_random.view_of())
+        material_seed.push_bytes(handshake.session_id.view_of())
+        material_seed.push_u16_be(mut_group)
+        let material = tls_hs_derive_material(
+            material_seed.view_of()
+            if handshake.hrr_seen { 1 } else { 0 },
+            handshake.now_unix.to_u64(),
+            handshake.hostname,
+        )?
+        let generated = match tls_hs_ecdh_generate_seeded(mut_group, material.view_of()) {
+            .Ok(value) => value
+            .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+        }
+        handshake.ephemeral = .Some(generated.0)
+        handshake.key_share_public = generated.1
+        let cookie = handshake.cookie.clone()
+        let ch2 = match tls_hs_build_client_hello(handshake, mut_group, cookie) {
+            .Ok(value) => value
+            .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+        }
+        handshake.transcript.update(ch2.view_of())
+        handshake.outgoing.push(ch2)
+        handshake.phase = TlsHandshakePhase.WaitServerHello
+        return .Ok(())
+    }
+    handshake.suite = .Some(suite)
+    handshake.selected_suite = suite
+    handshake.transcript.update(message)
+    let share_ext = match tls_hs_ext_opt(server_hello.extensions.clone(), TLS_EXT_KEY_SHARE) {
+        .Some(value) => value
+        .None => return .Err(tls_hs_fail(mut handshake, .MissingExtension, "ServerHello missing key_share"))
+    }
+    let entry = match tls_parse_key_share_server(share_ext.data.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    if entry.group != handshake.key_share_group {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "ServerHello key_share group mismatch"))
+    }
+    let key = match std.mem.take(mut handshake.ephemeral) {
+        .Some(value) => value
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing client ephemeral key"))
+    }
+    let shared = match tls_hs_ecdh_shared(key, entry.key.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .HandshakeFailure, e.message))
+    }
+    let hello_hash = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let secrets = match tls13_handshake_secrets_suite(suite, shared.view_of(), hello_hash.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.handshake_secret = .Some(secrets.handshake_secret.clone())
+    handshake.client_hs_secret = .Some(secrets.client_secret.clone())
+    handshake.server_hs_secret = .Some(secrets.server_secret.clone())
+    handshake.phase = TlsHandshakePhase.WaitEncryptedExtensions
+    .Ok(())
+}
+
+priv fn tls_hs_client_process_encrypted_extensions(
+    mut handshake: Tls13Handshake,
+    message: [u8],
+) -> Result<(), TlsError> {
+    if handshake.phase != TlsHandshakePhase.WaitEncryptedExtensions {
+        return .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "unexpected EncryptedExtensions"))
+    }
+    let config = match handshake.client_config {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing client config"))
+    }
+    let ee = match tls_decode_encrypted_extensions(message) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    if tls_hs_has_duplicate_extensions(ee.extensions.clone()) {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "duplicate EncryptedExtensions entry"))
+    }
+    match tls_hs_ext_opt(ee.extensions.clone(), TLS_EXT_APPLICATION_LAYER_PROTOCOL_NEGOTIATION) {
+        .Some(ext) => {
+            let protocols = match tls_parse_alpn(ext.data.view_of()) {
+                .Ok(value) => value
+                .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+            }
+            if protocols.len() != 1 {
+                return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "server selected multiple ALPN protocols"))
+            }
+            let mut_found = false
+            for i in 0..config.alpn_protocols.len() {
+                if config.alpn_protocols[i] == protocols[0] {
+                    mut_found = true
+                }
+            }
+            if !mut_found {
+                return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "server selected unoffered ALPN"))
+            }
+            handshake.alpn = .Some(protocols[0].clone())
+        }
+        .None => {}
+    }
+    handshake.transcript.update(message)
+    handshake.phase = TlsHandshakePhase.WaitCertificate
+    .Ok(())
+}
+
+priv fn tls_hs_client_process_certificate(
+    mut handshake: Tls13Handshake,
+    message: [u8],
+) -> Result<(), TlsError> {
+    if handshake.phase != TlsHandshakePhase.WaitCertificate {
+        return .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "unexpected Certificate"))
+    }
+    let config = match handshake.client_config {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing client config"))
+    }
+    let cert_msg = match tls_decode_certificate(message) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    if cert_msg.context.len() != 0 {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "non-empty server certificate context"))
+    }
+    if cert_msg.entries.len() == 0 {
+        return .Err(tls_hs_fail(mut handshake, .DecodeError, "empty server certificate chain"))
+    }
+    let chain = Vec.new<Vec<u8>>()
+    for i in 0..cert_msg.entries.len() {
+        if cert_msg.entries[i].extensions.len() != 0 {
+            return .Err(tls_hs_fail(mut handshake, .UnsupportedExtension, "unsupported per-certificate extension"))
+        }
+        chain.push(cert_msg.entries[i].certificate.clone())
+    }
+    match tls_verify_peer(config.clone(), chain.clone(), handshake.hostname, handshake.now_unix) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .BadCertificate, e.message))
+    }
+    let leaf = match x509_parse_certificate(chain[0].view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .BadCertificate, e.message))
+    }
+    handshake.peer_chain = chain
+    handshake.peer_cert = .Some(leaf)
+    handshake.transcript.update(message)
+    handshake.phase = TlsHandshakePhase.WaitCertificateVerify
+    .Ok(())
+}
+
+priv fn tls_hs_client_process_certificate_verify(
+    mut handshake: Tls13Handshake,
+    message: [u8],
+) -> Result<(), TlsError> {
+    if handshake.phase != TlsHandshakePhase.WaitCertificateVerify {
+        return .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "unexpected CertificateVerify"))
+    }
+    let config = match handshake.client_config {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing client config"))
+    }
+    let cv = match tls_decode_certificate_verify(message) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    if !tls_hs_scheme_listed(config.signature_algorithms, cv.scheme) {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "CertificateVerify scheme was not offered"))
+    }
+    let leaf = match handshake.peer_cert {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "CertificateVerify before Certificate"))
+    }
+    let transcript_hash = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let content = match tls13_certificate_verify_signed_content(
+        "TLS 1.3, server CertificateVerify",
+        transcript_hash.view_of(),
+    ) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    if !tls13_verify_certificate_verify(
+        leaf,
+        cv.scheme,
+        content.view_of(),
+        cv.signature.view_of(),
+    ) {
+        return .Err(tls_hs_fail(mut handshake, .DecryptError, "server CertificateVerify signature invalid"))
+    }
+    handshake.transcript.update(message)
+    handshake.phase = TlsHandshakePhase.WaitFinished
+    .Ok(())
+}
+
+priv fn tls_hs_client_process_finished(
+    mut handshake: Tls13Handshake,
+    message: [u8],
+) -> Result<(), TlsError> {
+    if handshake.phase != TlsHandshakePhase.WaitFinished {
+        return .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "unexpected server Finished"))
+    }
+    let suite = match handshake.suite {
+        .Some(value) => value
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing cipher suite"))
+    }
+    let server_secret = match handshake.server_hs_secret {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing server handshake secret"))
+    }
+    let fin = match tls_decode_finished(message) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    let transcript_before = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    match tls13_verify_finished_suite(
+        suite,
+        server_secret.view_of(),
+        transcript_before.view_of(),
+        fin.verify_data.view_of(),
+    ) {
+        .Ok(valid) => {
+            if !valid {
+                return .Err(tls_hs_fail(mut handshake, .DecryptError, "server Finished verify_data invalid"))
+            }
+        }
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.transcript.update(message)
+    let transcript_server_finished = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let handshake_secret = match handshake.handshake_secret {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing handshake secret"))
+    }
+    let app = match tls13_application_secrets_suite(
+        suite,
+        handshake_secret.view_of(),
+        transcript_server_finished.view_of(),
+    ) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.master_secret = .Some(app.master_secret.clone())
+    handshake.client_app_secret = .Some(app.client_secret.clone())
+    handshake.server_app_secret = .Some(app.server_secret.clone())
+    let client_secret = match handshake.client_hs_secret {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing client handshake secret"))
+    }
+    let client_verify = match tls13_finished_verify_data_suite(
+        suite,
+        client_secret.view_of(),
+        transcript_server_finished.view_of(),
+    ) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let client_finished_msg = match tls_encode_finished(client_verify.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.transcript.update(client_finished_msg.view_of())
+    let transcript_client_finished = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    match tls13_resumption_master_secret_suite(
+        suite,
+        app.master_secret.view_of(),
+        transcript_client_finished.view_of(),
+    ) {
+        .Ok(value) => handshake.resumption_master_secret = .Some(value)
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.outgoing.push(client_finished_msg)
+    handshake.phase = TlsHandshakePhase.Connected
+    .Ok(())
+}
+
+/// Processes one complete server handshake message on a client handshake.
+///
+/// # Errors
+/// Returns [`TlsError`] on protocol, crypto, or verification failure.
+pub fn Tls13Handshake.client_process_message(
+    mut handshake: Tls13Handshake,
+    message: [u8],
+) -> Result<(), TlsError> {
+    let split = match tls_split_handshake_message(message) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    if split.1 != message.len() {
+        return .Err(tls_hs_fail(mut handshake, .DecodeError, "trailing bytes after handshake message"))
+    }
+    match split.0.msg_type {
+        TLS_HS_SERVER_HELLO => tls_hs_client_process_server_hello(mut handshake, message),
+        TLS_HS_ENCRYPTED_EXTENSIONS => tls_hs_client_process_encrypted_extensions(mut handshake, message),
+        TLS_HS_CERTIFICATE => tls_hs_client_process_certificate(mut handshake, message),
+        TLS_HS_CERTIFICATE_VERIFY => tls_hs_client_process_certificate_verify(mut handshake, message),
+        TLS_HS_FINISHED => tls_hs_client_process_finished(mut handshake, message),
+        _ => .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "unexpected handshake message type")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server handshake.
+// ---------------------------------------------------------------------------
+
+/// Starts a server handshake waiting for ClientHello.
+pub fn Tls13Handshake.server(config: ServerConfig, now_unix: i64) -> Tls13Handshake {
+    Tls13Handshake {
+        role: false
+        phase: TlsHandshakePhase.WaitServerHello
+        client_config: .None
+        server_config: .Some(config.clone())
+        hostname: ""
+        now_unix: now_unix
+        transcript: Tls13Transcript.new()
+        suite: .None
+        client_random: Vec.new<u8>()
+        session_id: Vec.new<u8>()
+        key_share_group: 0
+        key_share_public: Vec.new<u8>()
+        ephemeral: .None
+        cookie: .None
+        hrr_seen: false
+        hrr_group: 0
+        selected_suite: TlsCipherSuite.Aes128GcmSha256
+        peer_random: Vec.new<u8>()
+        peer_session_id: Vec.new<u8>()
+        peer_chain: Vec.new<Vec<u8>>()
+        peer_cert: .None
+        alpn: .None
+        peer_sni: .None
+        handshake_secret: .None
+        client_hs_secret: .None
+        server_hs_secret: .None
+        client_app_secret: .None
+        server_app_secret: .None
+        master_secret: .None
+        resumption_master_secret: .None
+        outgoing: Vec.new<Vec<u8>>()
+        alert_out: .None
+    }
+}
+
+priv fn tls_hs_server_build_sh(
+    mut handshake: Tls13Handshake,
+    suite: TlsCipherSuite,
+    session_id_echo: [u8],
+    group: u16,
+    public_key: [u8],
+) -> Result<Vec<u8>, TlsError> needs { std.sys.Random } {
+    let server_random = tls_hs_random_bytes(32)?
+    let extensions = Vec.new<TlsExtension>()
+    extensions.push(tls_ext_supported_version_server(TLS_VERSION_1_3))
+    extensions.push(tls_ext_key_share_server(TlsKeyShareEntry {
+        group: group
+        key: tls_hs_vec_from_bytes(public_key)
+    }))
+    let hello = TlsServerHelloMessage {
+        legacy_version: TLS_VERSION_1_2
+        random: server_random
+        session_id_echo: tls_hs_vec_from_bytes(session_id_echo)
+        cipher_suite: tls_cipher_suite_id(suite)
+        compression_method: 0
+        extensions: extensions
+    }
+    let encoded = hello.encode()?
+    handshake.transcript.update(encoded.view_of())
+    .Ok(encoded)
+}
+
+priv fn tls_hs_vec_from_bytes(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn tls_hs_server_process_client_hello(
+    mut handshake: Tls13Handshake,
+    message: [u8],
+) -> Result<(), TlsError> needs { std.sys.Random } {
+    if handshake.phase != TlsHandshakePhase.WaitServerHello
+        && handshake.phase != TlsHandshakePhase.WaitClientHelloRetry
+    {
+        return .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "unexpected ClientHello"))
+    }
+    let server = match handshake.server_config {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing server config"))
+    }
+    let hello = match tls_decode_client_hello(message) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    if hello.legacy_version != TLS_VERSION_1_2 {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "invalid ClientHello legacy_version"))
+    }
+    if hello.random.len() != 32 || hello.session_id.len() > 32 {
+        return .Err(tls_hs_fail(mut handshake, .DecodeError, "malformed ClientHello random/session_id"))
+    }
+    if hello.compression_methods.len() != 1 || hello.compression_methods[0] != 0 {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "unsupported ClientHello compression"))
+    }
+    if tls_hs_has_duplicate_extensions(hello.extensions.clone()) {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "duplicate ClientHello extension"))
+    }
+    if handshake.hrr_seen {
+        if !std.slice.eq(hello.random.view_of(), handshake.peer_random.view_of())
+            || !std.slice.eq(hello.session_id.view_of(), handshake.peer_session_id.view_of())
+        {
+            return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "ClientHello changed after HRR"))
+        }
+    } else {
+        handshake.peer_random = hello.random.clone()
+        handshake.peer_session_id = hello.session_id.clone()
+        handshake.session_id = hello.session_id.clone()
+    }
+    // supported_versions
+    let versions_ext = match tls_hs_ext_opt(hello.extensions.clone(), TLS_EXT_SUPPORTED_VERSIONS) {
+        .Some(value) => value
+        .None => return .Err(tls_hs_fail(mut handshake, .ProtocolVersion, "ClientHello missing supported_versions"))
+    }
+    let versions = match tls_parse_supported_versions_client(versions_ext.data.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    let mut_supports_13 = false
+    for i in 0..versions.len() {
+        if versions[i] == TLS_VERSION_1_3 {
+            mut_supports_13 = true
+        }
+    }
+    if !mut_supports_13 {
+        return .Err(tls_hs_fail(mut handshake, .ProtocolVersion, "client does not support TLS 1.3"))
+    }
+    // Cipher suite negotiation.
+    let suite = if handshake.hrr_seen {
+        handshake.selected_suite
+    } else {
+        match tls_hs_choose_cipher(server.clone(), hello.cipher_suites.clone()) {
+            .Some(value) => value
+            .None => return .Err(tls_hs_fail(mut handshake, .HandshakeFailure, "no common cipher suite"))
+        }
+    }
+    if handshake.hrr_seen && !tls_hs_peer_suite_listed(hello.cipher_suites.clone(), suite) {
+        return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "cipher suite changed after HRR"))
+    }
+    // supported_groups and key_share.
+    let peer_groups = match tls_hs_ext_opt(hello.extensions.clone(), TLS_EXT_SUPPORTED_GROUPS) {
+        .Some(ext) => match tls_parse_supported_groups(ext.data.view_of()) {
+            .Ok(value) => value
+            .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+        }
+        .None => Vec.new<u16>()
+    }
+    let shares_ext = match tls_hs_ext_opt(hello.extensions.clone(), TLS_EXT_KEY_SHARE) {
+        .Some(value) => value
+        .None => return .Err(tls_hs_fail(mut handshake, .MissingExtension, "ClientHello missing key_share"))
+    }
+    let shares = match tls_parse_key_share_client(shares_ext.data.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    let mut_groups = if peer_groups.len() > 0 {
+        peer_groups.clone()
+    } else {
+        let derived = Vec.new<u16>()
+        for i in 0..shares.len() {
+            derived.push(shares[i].group)
+        }
+        derived
+    }
+    let selected_group = if handshake.hrr_seen {
+        handshake.hrr_group
+    } else {
+        match tls_hs_choose_group(server.key_share_groups.clone(), mut_groups.clone()) {
+            .Some(value) => value
+            .None => return .Err(tls_hs_fail(mut handshake, .HandshakeFailure, "no common key share group"))
+        }
+    }
+    // Signature algorithms.
+    let sigs_ext = match tls_hs_ext_opt(hello.extensions.clone(), TLS_EXT_SIGNATURE_ALGORITHMS) {
+        .Some(value) => value
+        .None => return .Err(tls_hs_fail(mut handshake, .MissingExtension, "ClientHello missing signature_algorithms"))
+    }
+    let peer_sigs = match tls_parse_signature_algorithms(sigs_ext.data.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    // SNI.
+    match tls_hs_ext_opt(hello.extensions.clone(), TLS_EXT_SERVER_NAME) {
+        .Some(ext) => match tls_parse_sni(ext.data.view_of()) {
+            .Ok(.Some(host)) => handshake.peer_sni = .Some(host)
+            .Ok(.None) => {}
+            .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+        }
+        .None => {}
+    }
+    // ALPN.
+    let client_alpn = match tls_hs_ext_opt(hello.extensions.clone(), TLS_EXT_APPLICATION_LAYER_PROTOCOL_NEGOTIATION) {
+        .Some(ext) => match tls_parse_alpn(ext.data.view_of()) {
+            .Ok(value) => value
+            .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+        }
+        .None => Vec.new<str>()
+    }
+    let negotiated_alpn = match tls_hs_choose_alpn(server.alpn_protocols.clone(), client_alpn.clone()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .NoApplicationProtocol, e.message))
+    }
+    handshake.alpn = negotiated_alpn
+    // ClientHello (or the post-HRR second ClientHello) enters the transcript.
+    handshake.transcript.update(message)
+    let client_share = match tls_hs_find_share(shares.clone(), selected_group) {
+        .Some(value) => value
+        .None => {
+            if handshake.hrr_seen {
+                return .Err(tls_hs_fail(mut handshake, .IllegalParameter, "missing key_share after HRR"))
+            }
+            // Send HelloRetryRequest for the selected group.
+            let hrr_extensions = Vec.new<TlsExtension>()
+            hrr_extensions.push(tls_ext_supported_version_server(TLS_VERSION_1_3))
+            hrr_extensions.push(tls_ext_key_share_hrr(selected_group))
+            let hrr = match tls_build_hello_retry_request(
+                handshake.session_id.view_of(),
+                tls_cipher_suite_id(suite),
+                hrr_extensions,
+            ) {
+                .Ok(value) => value
+                .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+            }
+            let hrr_bytes = match hrr.encode() {
+                .Ok(value) => value
+                .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+            }
+            handshake.suite = .Some(suite)
+            handshake.selected_suite = suite
+            match handshake.transcript.replace_with_message_hash(suite) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+            }
+            handshake.transcript.update(hrr_bytes.view_of())
+            handshake.hrr_seen = true
+            handshake.hrr_group = selected_group
+            handshake.outgoing.push(hrr_bytes)
+            handshake.phase = TlsHandshakePhase.WaitClientHelloRetry
+            return .Ok(())
+        }
+    }
+    handshake.suite = .Some(suite)
+    handshake.selected_suite = suite
+    // Server key share generation: server uses CSPRNG-seeded material.
+    let material = tls_hs_random_bytes(64)?
+    let generated = match tls_hs_ecdh_generate_seeded(selected_group, material.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .HandshakeFailure, e.message))
+    }
+    let server_key = generated.0
+    let server_public = generated.1
+    let shared = match tls_hs_ecdh_shared(server_key, client_share.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .HandshakeFailure, e.message))
+    }
+    let sh = match tls_hs_server_build_sh(
+        mut handshake,
+        suite,
+        handshake.session_id.view_of(),
+        selected_group,
+        server_public.view_of(),
+    ) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let hello_hash = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let secrets = match tls13_handshake_secrets_suite(suite, shared.view_of(), hello_hash.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.handshake_secret = .Some(secrets.handshake_secret.clone())
+    handshake.client_hs_secret = .Some(secrets.client_secret.clone())
+    handshake.server_hs_secret = .Some(secrets.server_secret.clone())
+    handshake.outgoing.push(sh)
+    // EncryptedExtensions.
+    let ee_extensions = Vec.new<TlsExtension>()
+    match handshake.alpn {
+        .Some(protocol) => {
+            let selected = Vec.new<str>()
+            selected.push(protocol.clone())
+            match tls_ext_alpn(selected) {
+                .Ok(value) => ee_extensions.push(value)
+                .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+            }
+        }
+        .None => {}
+    }
+    let ee_bytes = match tls_encode_encrypted_extensions(ee_extensions) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.transcript.update(ee_bytes.view_of())
+    handshake.outgoing.push(ee_bytes)
+    // Certificate.
+    let cert_bytes = match tls_encode_certificate(Vec.new<u8>(), server.cert_chain.clone()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.transcript.update(cert_bytes.view_of())
+    handshake.outgoing.push(cert_bytes)
+    // CertificateVerify.
+    let cv_hash = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let cv_content = match tls13_certificate_verify_signed_content(
+        "TLS 1.3, server CertificateVerify",
+        cv_hash.view_of(),
+    ) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let signed = match tls13_sign_server_certificate_verify(server.clone(), peer_sigs.clone(), cv_content.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .HandshakeFailure, e.message))
+    }
+    let cv_bytes = match tls_encode_certificate_verify(signed.0, signed.1.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.transcript.update(cv_bytes.view_of())
+    handshake.outgoing.push(cv_bytes)
+    // Server Finished covers the transcript through CertificateVerify.
+    let server_secret = match handshake.server_hs_secret {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing server handshake secret"))
+    }
+    let after_cv_hash = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let server_finished_data = match tls13_finished_verify_data_suite(
+        suite,
+        server_secret.view_of(),
+        after_cv_hash.view_of(),
+    ) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let server_finished_msg = match tls_encode_finished(server_finished_data.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.transcript.update(server_finished_msg.view_of())
+    handshake.outgoing.push(server_finished_msg)
+    let transcript_server_finished = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let handshake_secret = match handshake.handshake_secret {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing handshake secret"))
+    }
+    let app = match tls13_application_secrets_suite(
+        suite,
+        handshake_secret.view_of(),
+        transcript_server_finished.view_of(),
+    ) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.master_secret = .Some(app.master_secret.clone())
+    handshake.client_app_secret = .Some(app.client_secret.clone())
+    handshake.server_app_secret = .Some(app.server_secret.clone())
+    handshake.phase = TlsHandshakePhase.WaitClientFinished
+    .Ok(())
+}
+
+priv fn tls_hs_server_process_finished(
+    mut handshake: Tls13Handshake,
+    message: [u8],
+) -> Result<(), TlsError> {
+    if handshake.phase != TlsHandshakePhase.WaitClientFinished {
+        return .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "unexpected client Finished"))
+    }
+    let suite = match handshake.suite {
+        .Some(value) => value
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing cipher suite"))
+    }
+    let client_secret = match handshake.client_hs_secret {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing client handshake secret"))
+    }
+    let fin = match tls_decode_finished(message) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    let transcript_before = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    match tls13_verify_finished_suite(
+        suite,
+        client_secret.view_of(),
+        transcript_before.view_of(),
+        fin.verify_data.view_of(),
+    ) {
+        .Ok(valid) => {
+            if !valid {
+                return .Err(tls_hs_fail(mut handshake, .DecryptError, "client Finished verify_data invalid"))
+            }
+        }
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.transcript.update(message)
+    let transcript_after = match tls_hs_current_hash(handshake) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    let master = match handshake.master_secret {
+        .Some(value) => value.clone()
+        .None => return .Err(tls_hs_fail(mut handshake, .InternalError, "missing master secret"))
+    }
+    match tls13_resumption_master_secret_suite(suite, master.view_of(), transcript_after.view_of()) {
+        .Ok(value) => handshake.resumption_master_secret = .Some(value)
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .InternalError, e.message))
+    }
+    handshake.phase = TlsHandshakePhase.Connected
+    .Ok(())
+}
+
+/// Processes one complete client handshake message on a server handshake.
+///
+/// # Errors
+/// Returns [`TlsError`] on protocol, crypto, or configuration failure.
+pub fn Tls13Handshake.server_process_message(
+    mut handshake: Tls13Handshake,
+    message: [u8],
+) -> Result<(), TlsError> needs { std.sys.Random } {
+    let split = match tls_split_handshake_message(message) {
+        .Ok(value) => value
+        .Err(e) => return .Err(tls_hs_fail(mut handshake, .DecodeError, e.message))
+    }
+    if split.1 != message.len() {
+        return .Err(tls_hs_fail(mut handshake, .DecodeError, "trailing bytes after handshake message"))
+    }
+    match split.0.msg_type {
+        TLS_HS_CLIENT_HELLO => tls_hs_server_process_client_hello(mut handshake, message),
+        TLS_HS_FINISHED => tls_hs_server_process_finished(mut handshake, message),
+        _ => .Err(tls_hs_fail(mut handshake, .UnexpectedMessage, "unexpected handshake message type")),
+    }
+}

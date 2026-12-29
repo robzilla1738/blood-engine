@@ -1,7 +1,8 @@
 namespace ae.net
 
-// QUIC v1 packet protection, header protection, key update, Retry integrity
-// and frame codecs (RFC 9000 §16-§19, RFC 9001 §5-§6).
+// QUIC v1 packet protection, header protection, key update, Retry integrity,
+// version negotiation, coalescing, frame codecs, and 1-RTT key phase state
+// (RFC 9000 §16-§19, RFC 9001 §5-§6, RFC 9221).
 //
 // Implemented with safe Blood primitives:
 //   * HKDF-SHA256/SHA-384 + HKDF-Expand-Label key derivation for Initial
@@ -9,16 +10,21 @@ namespace ae.net
 //   * AES-128/256-GCM and ChaCha20-Poly1305 packet AEAD (std.crypto),
 //   * AES-ECB and ChaCha20 header protection masks with a clean-room AES
 //     block cipher and std.crypto ChaCha20,
-//   * packet number truncation/encoding and RFC 9000 Appendix A decoding,
-//   * Retry integrity tag (AES-128-GCM over the Retry pseudo-packet),
+//   * packet number encoding/truncation and RFC 9000 Appendix A decoding,
+//   * generic long-header builders/parsers for Initial/0-RTT/Handshake and
+//     short-header 1-RTT builders/parsers with key phase/spin,
+//   * Retry integrity tag (RFC 9001 §5.8), Retry packet parser, stateless
+//     HMAC Retry tokens, Version Negotiation build/parse, coalescing split/join,
+//   * 1-RTT key phase state with rotate/open/previous-key fallback,
 //   * QUIC variable-length integers and frame encode/decode round-trips
-//     (PADDING, PING, ACK, CRYPTO, STREAM, MAX_DATA, PATH_*, CONNECTION_CLOSE,
-//     HANDSHAKE_DONE).
+//     (PADDING, PING, ACK/ACK_ECN, CRYPTO, STREAM all variants, MAX_*,
+//     *_BLOCKED, NEW/RETIRE_CONNECTION_ID, PATH_*, CONNECTION_CLOSE,
+//     HANDSHAKE_DONE, NEW_TOKEN, DATAGRAM),
+//   * CRYPTO stream reassembly.
 //
-// The in-memory `QuicDriver` in quic.blood still supplies the endpoint/stream
-// API used by H3 tests; this module provides the real protected packet layer
-// (Initial/Handshake/1-RTT keys and datagram protection) that an OS socket
-// integration can drive. Blood's crypto is unaudited.
+// The protected connection state machine (`quic_state.blood`), recovery/
+// congestion/flow-control/CID state (`quic_recovery.blood`), and UDP transport
+// (`quic_udp.blood`) build on this layer. Blood's crypto is unaudited.
 
 /// QUIC version 1.
 pub const QUIC_VERSION_1: u32 = 0x00000001
@@ -577,6 +583,17 @@ pub fn quic_decode_packet_number(
     .Ok(candidate.to_u64())
 }
 
+/// QUIC long packet types (RFC 9000 §17.2 bits 4-5).
+pub const QUIC_PACKET_INITIAL: u64 = 0
+/// 0-RTT packet type.
+pub const QUIC_PACKET_0RTT: u64 = 1
+/// Handshake packet type.
+pub const QUIC_PACKET_HANDSHAKE: u64 = 2
+/// Retry packet type.
+pub const QUIC_PACKET_RETRY: u64 = 3
+/// Sentinel packet type reported for short-header (1-RTT) packets.
+pub const QUIC_PACKET_1RTT: u64 = 255
+
 /// Result of removing QUIC packet + header protection.
 pub struct QuicUnprotectedPacket {
     /// Full decoded packet number.
@@ -587,6 +604,12 @@ pub struct QuicUnprotectedPacket {
     pub payload: Vec<u8>
     /// Unprotected first byte.
     pub first_byte: u8
+    /// QUIC packet type (`QUIC_PACKET_*`; `QUIC_PACKET_1RTT` for short header).
+    pub packet_type: u64
+    /// Key phase bit (short header; false for long headers).
+    pub key_phase: bool
+    /// Spin bit (short header; false for long headers).
+    pub spin: bool
 }
 
 /// Protects a QUIC packet with AEAD and header protection.
@@ -711,11 +734,19 @@ pub fn quic_unprotect_packet(
         header.view_of(),
         ciphertext,
     )?
+    let packet_type: u64 = if long_header {
+        ((first & 0x30) >> 4).to_u64()
+    } else {
+        QUIC_PACKET_1RTT
+    }
     .Ok(QuicUnprotectedPacket {
         packet_number: packet_number
         header: header
         payload: payload
         first_byte: first
+        packet_type: packet_type
+        key_phase: if long_header { false } else { (first & 0x04) != 0 }
+        spin: if long_header { false } else { (first & 0x20) != 0 }
     })
 }
 
@@ -727,13 +758,15 @@ pub fn quic_unprotect_packet(
 pub struct QuicLongHeaderInfo {
     /// Long-header first byte (protected form).
     pub first_byte: u8
+    /// QUIC packet type (`QUIC_PACKET_*`).
+    pub packet_type: u64
     /// Version field.
     pub version: u32
     /// Destination connection ID.
     pub dcid: Vec<u8>
     /// Source connection ID.
     pub scid: Vec<u8>
-    /// Initial token.
+    /// Initial token (empty for Handshake/0-RTT).
     pub token: Vec<u8>
     /// Length field value (PN + ciphertext bytes).
     pub length: u64
@@ -742,8 +775,8 @@ pub struct QuicLongHeaderInfo {
 }
 
 /// Parses an Initial/Handshake/0-RTT long header up to the packet number
-/// offset. Header protection only obscures the first byte and PN field, so
-/// the connection IDs, token and length remain readable.
+/// offset (RFC 9000 §17.2). Header protection only obscures the first byte and
+/// PN field, so connection IDs, token and length remain readable.
 ///
 /// # Errors
 /// Returns [`QuicCryptoError`] on truncated or invalid long headers.
@@ -762,8 +795,15 @@ pub fn quic_parse_long_header(packet: [u8]) -> Result<QuicLongHeaderInfo, QuicCr
     if version != QUIC_VERSION_1 {
         return .Err(quic_crypto_error("unsupported QUIC version"))
     }
+    let packet_type: u64 = ((first & 0x30) >> 4).to_u64()
+    if packet_type == QUIC_PACKET_RETRY {
+        return .Err(quic_crypto_error("Retry packet has no length or packet number"))
+    }
     let pos: u64 = 5
     let dcid_len = packet[pos].to_u64()
+    if dcid_len > 20 {
+        return .Err(quic_crypto_error("QUIC DCID too long"))
+    }
     pos += 1
     if pos + dcid_len > packet.len() {
         return .Err(quic_crypto_error("truncated QUIC DCID"))
@@ -775,6 +815,9 @@ pub fn quic_parse_long_header(packet: [u8]) -> Result<QuicLongHeaderInfo, QuicCr
         return .Err(quic_crypto_error("truncated QUIC SCID length"))
     }
     let scid_len = packet[pos].to_u64()
+    if scid_len > 20 {
+        return .Err(quic_crypto_error("QUIC SCID too long"))
+    }
     pos += 1
     if pos + scid_len > packet.len() {
         return .Err(quic_crypto_error("truncated QUIC SCID"))
@@ -782,20 +825,23 @@ pub fn quic_parse_long_header(packet: [u8]) -> Result<QuicLongHeaderInfo, QuicCr
     let scid = Vec.with_capacity(scid_len)
     scid.push_bytes(packet[pos..pos + scid_len])
     pos += scid_len
-    let token_parsed = quic_read_varint(packet, pos)?
-    let token_len = token_parsed.0
-    pos = token_parsed.1
-    if token_len > packet.len() - pos {
-        return .Err(quic_crypto_error("truncated QUIC token"))
+    let token = Vec.new<u8>()
+    if packet_type == QUIC_PACKET_INITIAL {
+        let token_parsed = quic_read_varint(packet, pos)?
+        let token_len = token_parsed.0
+        pos = token_parsed.1
+        if token_len > packet.len() - pos {
+            return .Err(quic_crypto_error("truncated QUIC token"))
+        }
+        token.push_bytes(packet[pos..pos + token_len])
+        pos += token_len
     }
-    let token = Vec.with_capacity(token_len)
-    token.push_bytes(packet[pos..pos + token_len])
-    pos += token_len
     let length_parsed = quic_read_varint(packet, pos)?
     let length = length_parsed.0
     pos = length_parsed.1
     .Ok(QuicLongHeaderInfo {
         first_byte: first
+        packet_type: packet_type
         version: version
         dcid: dcid
         scid: scid
@@ -805,14 +851,15 @@ pub fn quic_parse_long_header(packet: [u8]) -> Result<QuicLongHeaderInfo, QuicCr
     })
 }
 
-/// Builds and protects a QUIC v1 Initial packet from `keys`. When
-/// `pad_to_1200` is true, PADDING frames are appended so the UDP datagram is
-/// at least 1200 bytes (RFC 9000 §14.1).
+/// Builds and protects a QUIC v1 long-header packet (Initial, 0-RTT or
+/// Handshake). When `pad_to_1200` is true, PADDING frames are appended so the
+/// datagram is at least 1200 bytes (RFC 9000 §14.1).
 ///
 /// # Errors
 /// Returns [`QuicCryptoError`] on invalid lengths or protection failure.
-pub fn quic_build_initial_packet(
+pub fn quic_build_long_packet(
     keys: QuicPacketKeys,
+    packet_type: u64,
     dcid: [u8],
     scid: [u8],
     token: [u8],
@@ -821,21 +868,34 @@ pub fn quic_build_initial_packet(
     payload: [u8],
     pad_to_1200: bool,
 ) -> Result<Vec<u8>, QuicCryptoError> {
+    if packet_type != QUIC_PACKET_INITIAL
+        && packet_type != QUIC_PACKET_0RTT
+        && packet_type != QUIC_PACKET_HANDSHAKE
+    {
+        return .Err(quic_crypto_error("invalid long-header packet type"))
+    }
     if pn_len < 1 || pn_len > 4 {
-        return .Err(quic_crypto_error("invalid Initial packet number length"))
+        return .Err(quic_crypto_error("invalid QUIC packet number length"))
     }
     if dcid.len() > 20 || scid.len() > 20 || token.len() > 16383 {
-        return .Err(quic_crypto_error("invalid Initial connection ID or token length"))
+        return .Err(quic_crypto_error("invalid QUIC connection ID or token length"))
     }
-    let base_len: u64 = 1 + 4 + 1 + dcid.len() + 1 + scid.len()
-        + quic_varint_bytes(token.len())?.len() + token.len()
+    if packet_type != QUIC_PACKET_INITIAL && token.len() != 0 {
+        return .Err(quic_crypto_error("non-Initial long header cannot carry a token"))
+    }
+    let token_field_len: u64 = if packet_type == QUIC_PACKET_INITIAL {
+        quic_varint_bytes(token.len())?.len() + token.len()
+    } else {
+        0
+    }
+    let base_len: u64 = 1 + 4 + 1 + dcid.len() + 1 + scid.len() + token_field_len
     let padding: u64 = 0
     let length_field = quic_varint_bytes(0)?
     let settle: u64 = 0
     while settle < 8 {
         let length_value = pn_len + payload.len() + 16 + padding
         length_field = quic_varint_bytes(length_value)?
-        let total = base_len + length_field.len() + pn_len + payload.len() + padding + 16
+        let total = base_len + length_field.len() + length_value
         if !pad_to_1200 || total == 1200 {
             break
         }
@@ -852,7 +912,7 @@ pub fn quic_build_initial_packet(
         settle += 1
     }
     let header = Vec.new<u8>()
-    header.push((0xC0 | (pn_len - 1)).to_u8())
+    header.push((0xC0 | (packet_type << 4) | (pn_len - 1)).to_u8())
     header.push(0)
     header.push(0)
     header.push(0)
@@ -861,8 +921,10 @@ pub fn quic_build_initial_packet(
     header.push_bytes(dcid)
     header.push(scid.len().to_u8())
     header.push_bytes(scid)
-    quic_append_varint(mut header, token.len())?
-    header.push_bytes(token)
+    if packet_type == QUIC_PACKET_INITIAL {
+        quic_append_varint(mut header, token.len())?
+        header.push_bytes(token)
+    }
     header.push_bytes(length_field.view_of())
     let pn_offset = header.len()
     for i in 0..pn_len {
@@ -884,6 +946,740 @@ pub fn quic_build_initial_packet(
         true,
     )
 }
+
+/// Builds and protects a QUIC v1 Initial packet.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on invalid lengths or protection failure.
+pub fn quic_build_initial_packet(
+    keys: QuicPacketKeys,
+    dcid: [u8],
+    scid: [u8],
+    token: [u8],
+    packet_number: u64,
+    pn_len: u64,
+    payload: [u8],
+    pad_to_1200: bool,
+) -> Result<Vec<u8>, QuicCryptoError> {
+    quic_build_long_packet(
+        keys,
+        QUIC_PACKET_INITIAL,
+        dcid,
+        scid,
+        token,
+        packet_number,
+        pn_len,
+        payload,
+        pad_to_1200,
+    )
+}
+
+/// Builds and protects a QUIC v1 Handshake packet.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on invalid lengths or protection failure.
+pub fn quic_build_handshake_packet(
+    keys: QuicPacketKeys,
+    dcid: [u8],
+    scid: [u8],
+    packet_number: u64,
+    pn_len: u64,
+    payload: [u8],
+    pad_to_1200: bool,
+) -> Result<Vec<u8>, QuicCryptoError> {
+    quic_build_long_packet(
+        keys,
+        QUIC_PACKET_HANDSHAKE,
+        dcid,
+        scid,
+        b"",
+        packet_number,
+        pn_len,
+        payload,
+        pad_to_1200,
+    )
+}
+
+/// Builds and protects a QUIC v1 0-RTT packet.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on invalid lengths or protection failure.
+pub fn quic_build_0rtt_packet(
+    keys: QuicPacketKeys,
+    dcid: [u8],
+    scid: [u8],
+    packet_number: u64,
+    pn_len: u64,
+    payload: [u8],
+    pad_to_1200: bool,
+) -> Result<Vec<u8>, QuicCryptoError> {
+    quic_build_long_packet(
+        keys,
+        QUIC_PACKET_0RTT,
+        dcid,
+        scid,
+        b"",
+        packet_number,
+        pn_len,
+        payload,
+        pad_to_1200,
+    )
+}
+
+/// Parsed short-header (1-RTT) fields visible before header protection removal.
+pub struct QuicShortHeaderInfo {
+    /// Protected first byte.
+    pub first_byte: u8
+    /// Destination connection ID bytes.
+    pub dcid: Vec<u8>
+    /// Offset of the protected packet number field.
+    pub pn_offset: u64
+    /// Unprotected spin bit.
+    pub spin: bool
+}
+
+/// Parses a QUIC short header using the local connection ID length.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for malformed/truncated short headers.
+pub fn quic_parse_short_header(
+    packet: [u8],
+    local_cid_len: u64,
+) -> Result<QuicShortHeaderInfo, QuicCryptoError> {
+    if local_cid_len > 20 {
+        return .Err(quic_crypto_error("invalid local connection ID length"))
+    }
+    if packet.len() < 1 + local_cid_len {
+        return .Err(quic_crypto_error("truncated QUIC short header"))
+    }
+    let first = packet[0]
+    if (first & 0x80) != 0 {
+        return .Err(quic_crypto_error("not a QUIC short header"))
+    }
+    if (first & 0x40) == 0 {
+        return .Err(quic_crypto_error("QUIC fixed bit is not set"))
+    }
+    let dcid = Vec.with_capacity(local_cid_len)
+    dcid.push_bytes(packet[1..1 + local_cid_len])
+    .Ok(QuicShortHeaderInfo {
+        first_byte: first
+        dcid: dcid
+        pn_offset: 1 + local_cid_len
+        spin: (first & 0x20) != 0
+    })
+}
+
+/// Builds and protects a QUIC v1 1-RTT short-header packet with key phase and
+/// spin bits (RFC 9000 §17.3.1, RFC 9001 §5.4).
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on invalid lengths or protection failure.
+pub fn quic_build_short_packet(
+    keys: QuicPacketKeys,
+    dcid: [u8],
+    key_phase: bool,
+    spin: bool,
+    packet_number: u64,
+    pn_len: u64,
+    payload: [u8],
+) -> Result<Vec<u8>, QuicCryptoError> {
+    if pn_len < 1 || pn_len > 4 {
+        return .Err(quic_crypto_error("invalid QUIC packet number length"))
+    }
+    if dcid.len() > 20 {
+        return .Err(quic_crypto_error("QUIC destination connection ID too long"))
+    }
+    let pn_mask: u64 = if pn_len == 4 { 0xFFFF_FFFF } else { (1 << (pn_len * 8)) - 1 }
+    let truncated = packet_number & pn_mask
+    let mut_first: u64 = 0x40 | (pn_len - 1)
+    if spin {
+        mut_first = mut_first | 0x20
+    }
+    if key_phase {
+        mut_first = mut_first | 0x04
+    }
+    let header = Vec.new<u8>()
+    header.push(mut_first.to_u8())
+    header.push_bytes(dcid)
+    for i in 0..pn_len {
+        let shift = 8 * (pn_len - 1 - i)
+        header.push(((truncated >> shift) & 0xFF).to_u8())
+    }
+    let pn_offset = 1 + dcid.len()
+    quic_protect_packet(
+        keys,
+        packet_number,
+        header.view_of(),
+        pn_offset,
+        pn_len,
+        payload,
+        false,
+    )
+}
+
+/// Parsed Retry packet fields (integrity tag not yet verified).
+pub struct QuicRetryPacketInfo {
+    /// Retry version (must be 1).
+    pub version: u32
+    /// Destination connection ID.
+    pub dcid: Vec<u8>
+    /// Source connection ID.
+    pub scid: Vec<u8>
+    /// Retry token bytes.
+    pub token: Vec<u8>
+    /// 16-byte Retry integrity tag.
+    pub integrity_tag: Vec<u8>
+}
+
+/// Parses a QUIC v1 Retry packet into its fields.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on malformed Retry packets.
+pub fn quic_parse_retry_packet(packet: [u8]) -> Result<QuicRetryPacketInfo, QuicCryptoError> {
+    if packet.len() < 7 + 16 {
+        return .Err(quic_crypto_error("truncated QUIC Retry packet"))
+    }
+    let first = packet[0]
+    if (first & 0x80) == 0 || (first & 0x40) == 0 || ((first & 0x30) >> 4) != 3 {
+        return .Err(quic_crypto_error("not a QUIC Retry packet"))
+    }
+    let version: u32 = (packet[1].to_u64() << 24).to_u32()
+        | (packet[2].to_u64() << 16).to_u32()
+        | (packet[3].to_u64() << 8).to_u32()
+        | packet[4].to_u64().to_u32()
+    if version != QUIC_VERSION_1 {
+        return .Err(quic_crypto_error("unsupported Retry version"))
+    }
+    let pos: u64 = 5
+    let dcid_len = packet[pos].to_u64()
+    if dcid_len > 20 || pos + 1 + dcid_len >= packet.len() {
+        return .Err(quic_crypto_error("truncated Retry DCID"))
+    }
+    let dcid = Vec.with_capacity(dcid_len)
+    dcid.push_bytes(packet[pos + 1..pos + 1 + dcid_len])
+    let s_pos = pos + 1 + dcid_len
+    let scid_len = packet[s_pos].to_u64()
+    if scid_len > 20 || s_pos + 1 + scid_len >= packet.len() {
+        return .Err(quic_crypto_error("truncated Retry SCID"))
+    }
+    let scid = Vec.with_capacity(scid_len)
+    scid.push_bytes(packet[s_pos + 1..s_pos + 1 + scid_len])
+    let token_start = s_pos + 1 + scid_len
+    if packet.len() < token_start + 16 {
+        return .Err(quic_crypto_error("truncated Retry token/integrity tag"))
+    }
+    let tag_start = packet.len() - 16
+    let token = Vec.with_capacity(tag_start - token_start)
+    token.push_bytes(packet[token_start..tag_start])
+    let tag = Vec.with_capacity(16)
+    tag.push_bytes(packet[tag_start..packet.len()])
+    .Ok(QuicRetryPacketInfo {
+        version: version
+        dcid: dcid
+        scid: scid
+        token: token
+        integrity_tag: tag
+    })
+}
+
+/// Splits a coalesced UDP datagram into its QUIC packets (RFC 9000 §12.2).
+/// A short-header packet consumes the remainder of the datagram.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for malformed long-header length fields.
+pub fn quic_split_coalesced(datagram: [u8]) -> Result<Vec<Vec<u8>>, QuicCryptoError> {
+    let packets = Vec.new<Vec<u8>>()
+    let pos: u64 = 0
+    while pos < datagram.len() {
+        let first = datagram[pos]
+        if (first & 0x80) == 0 {
+            let out = Vec.with_capacity(datagram.len() - pos)
+            out.push_bytes(datagram[pos..datagram.len()])
+            packets.push(out)
+            break
+        }
+        if datagram.len() - pos < 7 {
+            return .Err(quic_crypto_error("truncated coalesced QUIC long header"))
+        }
+        let version: u32 = (datagram[pos + 1].to_u64() << 24).to_u32()
+            | (datagram[pos + 2].to_u64() << 16).to_u32()
+            | (datagram[pos + 3].to_u64() << 8).to_u32()
+            | datagram[pos + 4].to_u64().to_u32()
+        if version == 0 {
+            let out = Vec.with_capacity(datagram.len() - pos)
+            out.push_bytes(datagram[pos..datagram.len()])
+            packets.push(out)
+            break
+        }
+        let packet_type: u64 = ((first & 0x30) >> 4).to_u64()
+        let pcur = pos + 5
+        let dcid_len = datagram[pcur].to_u64()
+        if dcid_len > 20 || pcur + 1 + dcid_len >= datagram.len() {
+            return .Err(quic_crypto_error("truncated coalesced QUIC DCID"))
+        }
+        let scur = pcur + 1 + dcid_len
+        let scid_len = datagram[scur].to_u64()
+        if scid_len > 20 || scur + 1 + scid_len > datagram.len() {
+            return .Err(quic_crypto_error("truncated coalesced QUIC SCID"))
+        }
+        let mut_pos = scur + 1 + scid_len
+        if packet_type == QUIC_PACKET_RETRY {
+            let out = Vec.with_capacity(datagram.len() - pos)
+            out.push_bytes(datagram[pos..datagram.len()])
+            packets.push(out)
+            break
+        }
+        if packet_type == QUIC_PACKET_INITIAL {
+            let token_parsed = quic_read_varint(datagram, mut_pos)?
+            if token_parsed.0 > datagram.len() - token_parsed.1 {
+                return .Err(quic_crypto_error("truncated coalesced QUIC token"))
+            }
+            mut_pos = token_parsed.1 + token_parsed.0
+        }
+        let length_parsed = quic_read_varint(datagram, mut_pos)?
+        let body_len = length_parsed.0
+        let total = (length_parsed.1 - pos) + body_len
+        if total > datagram.len() - pos {
+            return .Err(quic_crypto_error("coalesced QUIC packet overruns datagram"))
+        }
+        let out = Vec.with_capacity(total)
+        out.push_bytes(datagram[pos..pos + total])
+        packets.push(out)
+        pos += total
+    }
+    .Ok(packets)
+}
+
+/// Concatenates protected QUIC packets into one UDP datagram (coalescing).
+pub fn quic_coalesce_packets(packets: Vec<Vec<u8>>) -> Vec<u8> {
+    let total: u64 = 0
+    for i in 0..packets.len() {
+        total += packets[i].len()
+    }
+    let out = Vec.with_capacity(total)
+    for i in 0..packets.len() {
+        out.push_bytes(packets[i].view_of())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Version negotiation and Retry tokens.
+// ---------------------------------------------------------------------------
+
+/// Parsed QUIC Version Negotiation packet (RFC 9000 §17.2.1).
+pub struct QuicVersionNegotiation {
+    /// Destination connection ID (client's SCID echoed).
+    pub dcid: Vec<u8>
+    /// Source connection ID (client's DCID echoed).
+    pub scid: Vec<u8>
+    /// Versions offered by the server.
+    pub versions: Vec<u32>
+}
+
+/// Builds a QUIC Version Negotiation packet.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for invalid IDs/version list.
+pub fn quic_build_version_negotiation(
+    dcid: [u8],
+    scid: [u8],
+    versions: Vec<u32>,
+) -> Result<Vec<u8>, QuicCryptoError> {
+    if dcid.len() > 20 || scid.len() > 20 || versions.len() == 0 {
+        return .Err(quic_crypto_error("invalid version negotiation parameters"))
+    }
+    let out = Vec.with_capacity(9 + dcid.len() + scid.len() + versions.len() * 4)
+    out.push(0x80)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(dcid.len().to_u8())
+    out.push_bytes(dcid)
+    out.push(scid.len().to_u8())
+    out.push_bytes(scid)
+    for i in 0..versions.len() {
+        out.push_u32_be(versions[i])
+    }
+    .Ok(out)
+}
+
+/// Parses a QUIC Version Negotiation packet.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for malformed version negotiation packets.
+pub fn quic_parse_version_negotiation(
+    packet: [u8],
+) -> Result<QuicVersionNegotiation, QuicCryptoError> {
+    if packet.len() < 7 {
+        return .Err(quic_crypto_error("truncated version negotiation packet"))
+    }
+    if (packet[0] & 0x80) == 0
+        || packet[1] != 0
+        || packet[2] != 0
+        || packet[3] != 0
+        || packet[4] != 0
+    {
+        return .Err(quic_crypto_error("not a QUIC version negotiation packet"))
+    }
+    let dcid_len = packet[5].to_u64()
+    if dcid_len > 20 || 6 + dcid_len >= packet.len() {
+        return .Err(quic_crypto_error("truncated version negotiation DCID"))
+    }
+    let dcid = Vec.with_capacity(dcid_len)
+    dcid.push_bytes(packet[6..6 + dcid_len])
+    let s_pos = 6 + dcid_len
+    let scid_len = packet[s_pos].to_u64()
+    if scid_len > 20 || s_pos + 1 + scid_len > packet.len() {
+        return .Err(quic_crypto_error("truncated version negotiation SCID"))
+    }
+    let scid = Vec.with_capacity(scid_len)
+    scid.push_bytes(packet[s_pos + 1..s_pos + 1 + scid_len])
+    let versions_start = s_pos + 1 + scid_len
+    if packet.len() - versions_start < 4 || (packet.len() - versions_start) % 4 != 0 {
+        return .Err(quic_crypto_error("malformed version negotiation version list"))
+    }
+    let versions = Vec.new<u32>()
+    let pos = versions_start
+    while pos < packet.len() {
+        let version: u32 = (packet[pos].to_u64() << 24).to_u32()
+            | (packet[pos + 1].to_u64() << 16).to_u32()
+            | (packet[pos + 2].to_u64() << 8).to_u32()
+            | packet[pos + 3].to_u64().to_u32()
+        versions.push(version)
+        pos += 4
+    }
+    .Ok(QuicVersionNegotiation { dcid: dcid, scid: scid, versions: versions })
+}
+
+/// Decoded Retry token payload (stateless, HMAC authenticated).
+pub struct QuicRetryToken {
+    /// Original destination connection ID.
+    pub odcid: Vec<u8>
+    /// Client address bytes bound into the token.
+    pub client_addr: Vec<u8>
+    /// Issue time in nanoseconds.
+    pub issued_at: u64
+}
+
+/// Issues an HMAC-SHA256 authenticated stateless Retry token bound to the
+/// original DCID, client address, and issue time.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for invalid lengths.
+pub fn quic_retry_token_issue(
+    secret: [u8],
+    odcid: [u8],
+    client_addr: [u8],
+    now_ns: u64,
+    ttl_ns: u64,
+) -> Result<Vec<u8>, QuicCryptoError> {
+    if secret.len() < 16 {
+        return .Err(quic_crypto_error("Retry token secret too short"))
+    }
+    if odcid.len() > 255 || client_addr.len() > 255 || ttl_ns == 0 {
+        return .Err(quic_crypto_error("invalid Retry token parameters"))
+    }
+    let body = Vec.with_capacity(1 + 8 + 8 + 1 + odcid.len() + 1 + client_addr.len())
+    body.push(1)
+    body.push_u64_be(now_ns)
+    body.push_u64_be(ttl_ns)
+    body.push(odcid.len().to_u8())
+    body.push_bytes(odcid)
+    body.push(client_addr.len().to_u8())
+    body.push_bytes(client_addr)
+    let tag = std.crypto.hmac_sha256(secret, body.view_of())
+    let out = Vec.with_capacity(body.len() + 32)
+    out.push_bytes(body.view_of())
+    out.push_bytes(tag)
+    .Ok(out)
+}
+
+/// Validates a Retry token against the secret, client address and current
+/// time. Checks expiry and HMAC in constant time.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] when the token is malformed, expired, bound to
+/// a different address, or fails authentication.
+pub fn quic_retry_token_validate(
+    secret: [u8],
+    token: [u8],
+    client_addr: [u8],
+    now_ns: u64,
+) -> Result<QuicRetryToken, QuicCryptoError> {
+    if secret.len() < 16 || token.len() < 1 + 8 + 8 + 1 + 1 + 32 {
+        return .Err(quic_crypto_error("malformed Retry token"))
+    }
+    if token[0] != 1 {
+        return .Err(quic_crypto_error("unsupported Retry token version"))
+    }
+    let issued_at: u64 = std.bytes.load_u64_be(token, 1)
+    let ttl_ns: u64 = std.bytes.load_u64_be(token, 9)
+    let odcid_len = token[17].to_u64()
+    let odcid_start: u64 = 18
+    if odcid_len > token.len() - odcid_start - 1 - 32 {
+        return .Err(quic_crypto_error("truncated Retry token ODCID"))
+    }
+    let addr_len_pos = odcid_start + odcid_len
+    let addr_len = token[addr_len_pos].to_u64()
+    let addr_start = addr_len_pos + 1
+    if addr_len > token.len() - addr_start - 32 {
+        return .Err(quic_crypto_error("truncated Retry token address"))
+    }
+    let body_end = addr_start + addr_len
+    if body_end + 32 != token.len() {
+        return .Err(quic_crypto_error("malformed Retry token length"))
+    }
+    let body = token[0..body_end]
+    let tag = token[body_end..token.len()]
+    let expected = std.crypto.hmac_sha256(secret, body)
+    if !std.crypto.ct_eq_fixed(expected, tag) {
+        return .Err(quic_crypto_error("Retry token authentication failed"))
+    }
+    if addr_len != client_addr.len()
+        || !std.crypto.ct_eq(client_addr, token[addr_start..body_end])
+    {
+        return .Err(quic_crypto_error("Retry token address mismatch"))
+    }
+    if now_ns < issued_at {
+        return .Err(quic_crypto_error("Retry token issued in the future"))
+    }
+    if now_ns - issued_at > ttl_ns {
+        return .Err(quic_crypto_error("Retry token expired"))
+    }
+    let odcid = Vec.with_capacity(odcid_len)
+    odcid.push_bytes(token[odcid_start..odcid_start + odcid_len])
+    .Ok(QuicRetryToken { odcid: odcid, client_addr: client_addr.to_vec(), issued_at: issued_at })
+}
+
+// ---------------------------------------------------------------------------
+// 1-RTT key phase state.
+// ---------------------------------------------------------------------------
+
+/// Per-direction 1-RTT packet protection state tracking key phase updates
+/// (RFC 9001 §6). Retains the previous receive keys for reordered packets.
+pub struct QuicKeyPhaseState {
+    priv current: QuicPacketKeys
+    priv previous: Option<QuicPacketKeys>
+    priv receive_phase: bool
+}
+
+/// Creates 1-RTT key phase state from initial traffic keys (epoch 0).
+pub fn QuicKeyPhaseState.new(keys: QuicPacketKeys) -> QuicKeyPhaseState {
+    QuicKeyPhaseState { current: keys.clone(), previous: .None, receive_phase: false }
+}
+
+/// Current send key phase bit.
+pub fn QuicKeyPhaseState.send_key_phase(state: QuicKeyPhaseState) -> bool {
+    (state.current.epoch() & 1) != 0
+}
+
+/// Current receive key phase bit.
+pub fn QuicKeyPhaseState.receive_key_phase(state: QuicKeyPhaseState) -> bool {
+    state.receive_phase
+}
+
+/// Current send packet key epoch.
+pub fn QuicKeyPhaseState.epoch(state: QuicKeyPhaseState) -> u64 {
+    state.current.epoch()
+}
+
+/// Rotates the send keys with `"quic ku"`.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on derivation failure.
+pub fn QuicKeyPhaseState.rotate_send(mut state: QuicKeyPhaseState) -> Result<(), QuicCryptoError> {
+    let next = state.current.clone()
+    next.update()?
+    state.current = next
+    .Ok(())
+}
+
+/// Seals a short-header 1-RTT packet using the current send key phase.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on invalid parameters/protection failure.
+pub fn QuicKeyPhaseState.seal(
+    state: QuicKeyPhaseState,
+    dcid: [u8],
+    spin: bool,
+    packet_number: u64,
+    pn_len: u64,
+    payload: [u8],
+) -> Result<Vec<u8>, QuicCryptoError> {
+    let phase = (state.current.epoch() & 1) != 0
+    let padded = Vec.with_capacity(if payload.len() < 2 { 2 } else { payload.len() })
+    padded.push_bytes(payload)
+    while padded.len() < 2 {
+        padded.push(0)
+    }
+    quic_build_short_packet(
+        state.current,
+        dcid,
+        phase,
+        spin,
+        packet_number,
+        pn_len,
+        padded.view_of(),
+    )
+}
+
+/// Opens a 1-RTT short-header packet, rotating receive keys when the packet
+/// advertises the next key phase and falling back to the previous keys for
+/// reordered packets.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on header/AEAD failure.
+pub fn QuicKeyPhaseState.open(
+    mut state: QuicKeyPhaseState,
+    packet: [u8],
+    local_cid_len: u64,
+    expected_packet_number: u64,
+) -> Result<QuicUnprotectedPacket, QuicCryptoError> {
+    let pn_offset = 1 + local_cid_len
+    // Try current receive keys first.
+    match quic_unprotect_packet(
+        state.current.clone(),
+        packet,
+        pn_offset,
+        false,
+        expected_packet_number,
+    ) {
+        .Ok(opened) => {
+            if opened.key_phase == state.receive_phase {
+                return .Ok(opened)
+            }
+        }
+        .Err(_) => {}
+    }
+    // Try previous receive keys for reordered older-phase packets.
+    match state.previous {
+        .Some(prev) => {
+            match quic_unprotect_packet(prev, packet, pn_offset, false, expected_packet_number) {
+                .Ok(opened) => {
+                    if opened.key_phase != state.receive_phase {
+                        return .Ok(opened)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    // Try next keys (key phase update initiated by peer).
+    let next = state.current.clone()
+    match next.update() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    match quic_unprotect_packet(next.clone(), packet, pn_offset, false, expected_packet_number) {
+        .Ok(opened) => {
+            if opened.key_phase != state.receive_phase {
+                state.previous = .Some(state.current.clone())
+                state.current = next
+                state.receive_phase = !state.receive_phase
+                return .Ok(opened)
+            }
+            return .Err(quic_crypto_error("QUIC key phase mismatch"))
+        }
+        .Err(e) => {
+            let _ = e
+            return .Err(quic_crypto_error("QUIC 1-RTT packet authentication failed"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRYPTO stream reassembly.
+// ---------------------------------------------------------------------------
+
+/// Reassembles out-of-order CRYPTO frame data into a contiguous byte stream.
+pub struct QuicCryptoStream {
+    priv pending: Map<u64, Vec<u8>>
+    priv next_offset: u64
+}
+
+/// Creates an empty CRYPTO reassembly stream.
+pub fn QuicCryptoStream.new() -> QuicCryptoStream {
+    QuicCryptoStream { pending: Map.new<u64, Vec<u8>>(), next_offset: 0 }
+}
+
+/// Next expected contiguous offset.
+pub fn QuicCryptoStream.next_offset(stream: QuicCryptoStream) -> u64 {
+    stream.next_offset
+}
+
+/// Inserts CRYPTO frame data at `offset`, returning newly contiguous bytes.
+/// Overlapping data is trimmed; conflicting overlaps are rejected implicitly
+/// by offset trimming (duplicate bytes are not delivered twice).
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] when the offset/length is out of bounds.
+pub fn QuicCryptoStream.push(
+    mut stream: QuicCryptoStream,
+    offset: u64,
+    data: [u8],
+) -> Result<Vec<u8>, QuicCryptoError> {
+    let out = Vec.new<u8>()
+    if data.len() == 0 {
+        return .Ok(out)
+    }
+    if offset > (1 << 30) || data.len() > (1 << 24) {
+        return .Err(quic_crypto_error("CRYPTO frame offset/length out of range"))
+    }
+    let end = offset + data.len()
+    if end <= stream.next_offset {
+        return .Ok(out)
+    }
+    let mut_off = offset
+    let mut_start: u64 = 0
+    if mut_off < stream.next_offset {
+        mut_start = stream.next_offset - mut_off
+        mut_off = stream.next_offset
+    }
+    let kept = Vec.with_capacity(data.len() - mut_start)
+    kept.push_bytes(data[mut_start..data.len()])
+    stream.pending.insert(mut_off, kept)
+    // Drain any chunks that now start at or before next_offset.
+    let progressed = true
+    while progressed {
+        let chosen: Option<u64> = .None
+        let keys = stream.pending.keys_view()
+        for i in 0..keys.len() {
+            let key = keys[i]
+            match stream.pending.get_view(key) {
+                .Some(chunk) => {
+                    let chunk_len = chunk.len()
+                    if key <= stream.next_offset && key + chunk_len > stream.next_offset {
+                        chosen = .Some(key)
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+        match chosen {
+            .Some(key) => {
+                let chunk = match stream.pending.shift_remove(key) {
+                    .Some(value) => value
+                    .None => break
+                }
+                let skip = stream.next_offset - key
+                if skip < chunk.len() {
+                    out.push_bytes(chunk.view_of()[skip..chunk.len()])
+                    stream.next_offset += chunk.len() - skip
+                }
+            }
+            .None => break
+        }
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// QUIC packet builders/parsers tests helper section continues below.
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Retry integrity protection (RFC 9001 §5.8).
@@ -1033,7 +1829,7 @@ pub fn quic_read_varint(
     .Ok((value, pos + len))
 }
 
-/// Decoded QUIC frame (RFC 9000 §19).
+/// Decoded QUIC frame (RFC 9000 §19, RFC 9221).
 @derive(Eq)
 pub enum QuicFrame {
     /// One or more PADDING frames (byte 0x00 repeated).
@@ -1047,12 +1843,47 @@ pub enum QuicFrame {
         first_range: u64
         ranges: Vec<(u64, u64)>
     }
+    /// ACK_ECN frame with ECN counters.
+    AckEcn {
+        largest: u64
+        delay: u64
+        first_range: u64
+        ranges: Vec<(u64, u64)>
+        ect0: u64
+        ect1: u64
+        ce: u64
+    }
     /// CRYPTO frame carrying handshake bytes.
     Crypto { offset: u64, data: Vec<u8> }
+    /// RESET_STREAM abruptly terminating a stream.
+    ResetStream { stream_id: u64, error_code: u64, final_size: u64 }
+    /// STOP_SENDING asking the peer to stop a stream.
+    StopSending { stream_id: u64, error_code: u64 }
+    /// NEW_TOKEN frame.
+    NewToken { token: Vec<u8> }
     /// STREAM frame for a stream ID.
     Stream { stream_id: u64, offset: u64, data: Vec<u8>, fin: bool }
     /// MAX_DATA flow-control limit.
     MaxData { value: u64 }
+    /// MAX_STREAM_DATA per-stream limit.
+    MaxStreamData { stream_id: u64, value: u64 }
+    /// MAX_STREAMS limit (`bidi` true for bidirectional streams).
+    MaxStreams { bidi: bool, value: u64 }
+    /// STREAM_DATA_BLOCKED frame.
+    StreamDataBlocked { stream_id: u64, limit: u64 }
+    /// STREAMS_BLOCKED frame.
+    StreamsBlocked { bidi: bool, limit: u64 }
+    /// DATA_BLOCKED frame.
+    DataBlocked { limit: u64 }
+    /// NEW_CONNECTION_ID frame (RFC 9000 §19.15).
+    NewConnectionId {
+        sequence: u64
+        retire_prior_to: u64
+        cid: Vec<u8>
+        reset_token: Vec<u8>
+    }
+    /// RETIRE_CONNECTION_ID frame.
+    RetireConnectionId { sequence: u64 }
     /// PATH_CHALLENGE with 8 bytes of data.
     PathChallenge { data: Vec<u8> }
     /// PATH_RESPONSE with 8 bytes of data.
@@ -1066,12 +1897,14 @@ pub enum QuicFrame {
     }
     /// HANDSHAKE_DONE frame.
     HandshakeDone
+    /// DATAGRAM frame (RFC 9221).
+    Datagram { data: Vec<u8> }
 }
 
 /// Encodes one QUIC frame.
 ///
 /// # Errors
-/// Returns [`QuicCryptoError`] for out-of-range values or invalid path data.
+/// Returns [`QuicCryptoError`] for out-of-range values or invalid path/CID data.
 pub fn quic_encode_frame(frame: QuicFrame) -> Result<Vec<u8>, QuicCryptoError> {
     let out = Vec.new<u8>()
     match frame {
@@ -1092,11 +1925,44 @@ pub fn quic_encode_frame(frame: QuicFrame) -> Result<Vec<u8>, QuicCryptoError> {
                 quic_append_varint(mut out, ranges[i].1)?
             }
         }
+        .AckEcn { largest, delay, first_range, ranges, ect0, ect1, ce } => {
+            out.push(0x03)
+            quic_append_varint(mut out, largest)?
+            quic_append_varint(mut out, delay)?
+            quic_append_varint(mut out, ranges.len())?
+            quic_append_varint(mut out, first_range)?
+            for i in 0..ranges.len() {
+                quic_append_varint(mut out, ranges[i].0)?
+                quic_append_varint(mut out, ranges[i].1)?
+            }
+            quic_append_varint(mut out, ect0)?
+            quic_append_varint(mut out, ect1)?
+            quic_append_varint(mut out, ce)?
+        }
         .Crypto { offset, data } => {
             out.push(0x06)
             quic_append_varint(mut out, offset)?
             quic_append_varint(mut out, data.len())?
             out.push_bytes(data.view_of())
+        }
+        .ResetStream { stream_id, error_code, final_size } => {
+            out.push(0x04)
+            quic_append_varint(mut out, stream_id)?
+            quic_append_varint(mut out, error_code)?
+            quic_append_varint(mut out, final_size)?
+        }
+        .StopSending { stream_id, error_code } => {
+            out.push(0x05)
+            quic_append_varint(mut out, stream_id)?
+            quic_append_varint(mut out, error_code)?
+        }
+        .NewToken { token } => {
+            if token.len() == 0 {
+                return .Err(quic_crypto_error("NEW_TOKEN requires non-empty token"))
+            }
+            out.push(0x07)
+            quic_append_varint(mut out, token.len())?
+            out.push_bytes(token.view_of())
         }
         .Stream { stream_id, offset, data, fin } => {
             let frame_type: u64 = 0x08 | 0x02
@@ -1117,6 +1983,57 @@ pub fn quic_encode_frame(frame: QuicFrame) -> Result<Vec<u8>, QuicCryptoError> {
         .MaxData { value } => {
             out.push(0x10)
             quic_append_varint(mut out, value)?
+        }
+        .MaxStreamData { stream_id, value } => {
+            out.push(0x11)
+            quic_append_varint(mut out, stream_id)?
+            quic_append_varint(mut out, value)?
+        }
+        .MaxStreams { bidi, value } => {
+            if value > (1 << 60) {
+                return .Err(quic_crypto_error("MAX_STREAMS exceeds 2^60"))
+            }
+            if bidi {
+                out.push(0x12)
+            } else {
+                out.push(0x13)
+            }
+            quic_append_varint(mut out, value)?
+        }
+        .StreamDataBlocked { stream_id, limit } => {
+            out.push(0x14)
+            quic_append_varint(mut out, stream_id)?
+            quic_append_varint(mut out, limit)?
+        }
+        .StreamsBlocked { bidi, limit } => {
+            if bidi {
+                out.push(0x15)
+            } else {
+                out.push(0x16)
+            }
+            quic_append_varint(mut out, limit)?
+        }
+        .DataBlocked { limit } => {
+            out.push(0x17)
+            quic_append_varint(mut out, limit)?
+        }
+        .NewConnectionId { sequence, retire_prior_to, cid, reset_token } => {
+            if retire_prior_to > sequence {
+                return .Err(quic_crypto_error("NEW_CONNECTION_ID retire_prior_to exceeds sequence"))
+            }
+            if cid.len() == 0 || cid.len() > 20 || reset_token.len() != 16 {
+                return .Err(quic_crypto_error("invalid NEW_CONNECTION_ID lengths"))
+            }
+            out.push(0x18)
+            quic_append_varint(mut out, sequence)?
+            quic_append_varint(mut out, retire_prior_to)?
+            out.push(cid.len().to_u8())
+            out.push_bytes(cid.view_of())
+            out.push_bytes(reset_token.view_of())
+        }
+        .RetireConnectionId { sequence } => {
+            out.push(0x19)
+            quic_append_varint(mut out, sequence)?
         }
         .PathChallenge { data } => {
             if data.len() != 8 {
@@ -1149,7 +2066,51 @@ pub fn quic_encode_frame(frame: QuicFrame) -> Result<Vec<u8>, QuicCryptoError> {
             out.push_bytes(reason.view_of())
         }
         .HandshakeDone => out.push(0x1e),
+        .Datagram { data } => {
+            out.push(0x30)
+            quic_append_varint(mut out, data.len())?
+            out.push_bytes(data.view_of())
+        }
     }
+    .Ok(out)
+}
+
+/// Encodes one STREAM frame with explicit LEN/OFF presence, covering all eight
+/// STREAM frame variants (RFC 9000 §19.8).
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for out-of-range fields.
+pub fn quic_encode_stream_frame_variant(
+    stream_id: u64,
+    offset: u64,
+    data: [u8],
+    fin: bool,
+    include_len: bool,
+    include_offset: bool,
+) -> Result<Vec<u8>, QuicCryptoError> {
+    if include_offset && offset == 0 {
+        return .Err(quic_crypto_error("OFF bit set with zero offset is non-canonical"))
+    }
+    let mut_type: u64 = 0x08
+    if include_len {
+        mut_type = mut_type | 0x02
+    }
+    if include_offset {
+        mut_type = mut_type | 0x04
+    }
+    if fin {
+        mut_type = mut_type | 0x01
+    }
+    let out = Vec.new<u8>()
+    quic_append_varint(mut out, mut_type)?
+    quic_append_varint(mut out, stream_id)?
+    if include_offset {
+        quic_append_varint(mut out, offset)?
+    }
+    if include_len {
+        quic_append_varint(mut out, data.len())?
+    }
+    out.push_bytes(data)
     .Ok(out)
 }
 
@@ -1200,7 +2161,7 @@ pub fn quic_decode_frames(data: [u8]) -> Result<Vec<QuicFrame>, QuicCryptoError>
         pos = kind_parsed.1
         if kind == 0x01 {
             frames.push(QuicFrame.Ping)
-        } else if kind == 0x02 {
+        } else if kind == 0x02 || kind == 0x03 {
             let largest_p = quic_read_varint(data, pos)?
             pos = largest_p.1
             let delay_p = quic_read_varint(data, pos)?
@@ -1220,11 +2181,50 @@ pub fn quic_decode_frames(data: [u8]) -> Result<Vec<QuicFrame>, QuicCryptoError>
                 pos = len_p.1
                 ranges.push((gap_p.0, len_p.0))
             }
-            frames.push(QuicFrame.Ack {
-                largest: largest_p.0
-                delay: delay_p.0
-                first_range: first_p.0
-                ranges: ranges
+            if kind == 0x03 {
+                let ect0_p = quic_read_varint(data, pos)?
+                pos = ect0_p.1
+                let ect1_p = quic_read_varint(data, pos)?
+                pos = ect1_p.1
+                let ce_p = quic_read_varint(data, pos)?
+                pos = ce_p.1
+                frames.push(QuicFrame.AckEcn {
+                    largest: largest_p.0
+                    delay: delay_p.0
+                    first_range: first_p.0
+                    ranges: ranges
+                    ect0: ect0_p.0
+                    ect1: ect1_p.0
+                    ce: ce_p.0
+                })
+            } else {
+                frames.push(QuicFrame.Ack {
+                    largest: largest_p.0
+                    delay: delay_p.0
+                    first_range: first_p.0
+                    ranges: ranges
+                })
+            }
+        } else if kind == 0x04 {
+            let stream_id_p = quic_read_varint(data, pos)?
+            pos = stream_id_p.1
+            let error_p = quic_read_varint(data, pos)?
+            pos = error_p.1
+            let final_p = quic_read_varint(data, pos)?
+            pos = final_p.1
+            frames.push(QuicFrame.ResetStream {
+                stream_id: stream_id_p.0
+                error_code: error_p.0
+                final_size: final_p.0
+            })
+        } else if kind == 0x05 {
+            let stream_id_p = quic_read_varint(data, pos)?
+            pos = stream_id_p.1
+            let error_p = quic_read_varint(data, pos)?
+            pos = error_p.1
+            frames.push(QuicFrame.StopSending {
+                stream_id: stream_id_p.0
+                error_code: error_p.0
             })
         } else if kind == 0x06 {
             let off_p = quic_read_varint(data, pos)?
@@ -1234,6 +2234,15 @@ pub fn quic_decode_frames(data: [u8]) -> Result<Vec<QuicFrame>, QuicCryptoError>
             let taken = quic_take_bytes(data, pos, len_p.0)?
             pos = taken.1
             frames.push(QuicFrame.Crypto { offset: off_p.0, data: taken.0 })
+        } else if kind == 0x07 {
+            let len_p = quic_read_varint(data, pos)?
+            pos = len_p.1
+            if len_p.0 == 0 {
+                return .Err(quic_crypto_error("empty NEW_TOKEN token"))
+            }
+            let taken = quic_take_bytes(data, pos, len_p.0)?
+            pos = taken.1
+            frames.push(QuicFrame.NewToken { token: taken.0 })
         } else if kind >= 0x08 && kind <= 0x0F {
             let stream_id_p = quic_read_varint(data, pos)?
             pos = stream_id_p.1
@@ -1263,6 +2272,73 @@ pub fn quic_decode_frames(data: [u8]) -> Result<Vec<QuicFrame>, QuicCryptoError>
             let value_p = quic_read_varint(data, pos)?
             pos = value_p.1
             frames.push(QuicFrame.MaxData { value: value_p.0 })
+        } else if kind == 0x11 {
+            let stream_id_p = quic_read_varint(data, pos)?
+            pos = stream_id_p.1
+            let value_p = quic_read_varint(data, pos)?
+            pos = value_p.1
+            frames.push(QuicFrame.MaxStreamData {
+                stream_id: stream_id_p.0
+                value: value_p.0
+            })
+        } else if kind == 0x12 || kind == 0x13 {
+            let value_p = quic_read_varint(data, pos)?
+            pos = value_p.1
+            if value_p.0 > (1 << 60) {
+                return .Err(quic_crypto_error("MAX_STREAMS exceeds 2^60"))
+            }
+            frames.push(QuicFrame.MaxStreams {
+                bidi: kind == 0x12
+                value: value_p.0
+            })
+        } else if kind == 0x14 {
+            let stream_id_p = quic_read_varint(data, pos)?
+            pos = stream_id_p.1
+            let limit_p = quic_read_varint(data, pos)?
+            pos = limit_p.1
+            frames.push(QuicFrame.StreamDataBlocked {
+                stream_id: stream_id_p.0
+                limit: limit_p.0
+            })
+        } else if kind == 0x15 || kind == 0x16 {
+            let limit_p = quic_read_varint(data, pos)?
+            pos = limit_p.1
+            frames.push(QuicFrame.StreamsBlocked {
+                bidi: kind == 0x15
+                limit: limit_p.0
+            })
+        } else if kind == 0x17 {
+            let limit_p = quic_read_varint(data, pos)?
+            pos = limit_p.1
+            frames.push(QuicFrame.DataBlocked { limit: limit_p.0 })
+        } else if kind == 0x18 {
+            let sequence_p = quic_read_varint(data, pos)?
+            pos = sequence_p.1
+            let retire_p = quic_read_varint(data, pos)?
+            pos = retire_p.1
+            if retire_p.0 > sequence_p.0 {
+                return .Err(quic_crypto_error("NEW_CONNECTION_ID retire_prior_to exceeds sequence"))
+            }
+            let cid_len_p = tls_msg_u8_quic(data, pos)?
+            pos = cid_len_p.1
+            let cid_len = cid_len_p.0.to_u64()
+            if cid_len == 0 || cid_len > 20 {
+                return .Err(quic_crypto_error("invalid NEW_CONNECTION_ID length"))
+            }
+            let cid = quic_take_bytes(data, pos, cid_len)?
+            pos = cid.1
+            let token = quic_take_bytes(data, pos, 16)?
+            pos = token.1
+            frames.push(QuicFrame.NewConnectionId {
+                sequence: sequence_p.0
+                retire_prior_to: retire_p.0
+                cid: cid.0
+                reset_token: token.0
+            })
+        } else if kind == 0x19 {
+            let sequence_p = quic_read_varint(data, pos)?
+            pos = sequence_p.1
+            frames.push(QuicFrame.RetireConnectionId { sequence: sequence_p.0 })
         } else if kind == 0x1A {
             let taken = quic_take_bytes(data, pos, 8)?
             pos = taken.1
@@ -1294,11 +2370,29 @@ pub fn quic_decode_frames(data: [u8]) -> Result<Vec<QuicFrame>, QuicCryptoError>
             })
         } else if kind == 0x1E {
             frames.push(QuicFrame.HandshakeDone)
+        } else if kind == 0x30 {
+            let len_p = quic_read_varint(data, pos)?
+            pos = len_p.1
+            let taken = quic_take_bytes(data, pos, len_p.0)?
+            pos = taken.1
+            frames.push(QuicFrame.Datagram { data: taken.0 })
+        } else if kind == 0x31 {
+            let rest = data.len() - pos
+            let taken = quic_take_bytes(data, pos, rest)?
+            pos = taken.1
+            frames.push(QuicFrame.Datagram { data: taken.0 })
         } else {
             return .Err(quic_crypto_error("unsupported QUIC frame type"))
         }
     }
     .Ok(frames)
+}
+
+priv fn tls_msg_u8_quic(data: [u8], pos: u64) -> Result<(u8, u64), QuicCryptoError> {
+    if pos >= data.len() {
+        return .Err(quic_crypto_error("truncated QUIC frame byte"))
+    }
+    .Ok((data[pos], pos + 1))
 }
 
 // ---------------------------------------------------------------------------
