@@ -2,12 +2,15 @@ namespace ae.codec
 
 // JPEG to straight RGBA8.
 //
-// Covers baseline and progressive Huffman-coded 8-bit frames with one
+// Covers baseline and progressive Huffman-coded 8/12-bit frames, lossless
+// Huffman frames (SOF3, predictors 1-7 and point transforms), and one
 // (grayscale), three (YCbCr or RGB), or four (rejected CMYK/YCCK) components.
+// 12-bit DCT and lossless samples are rounded down to the 8-bit output range.
+// Arithmetic-coded and hierarchical frames are rejected as unsupported.
 // Exif orientation 1-8 is applied so displayed pixels match the camera
 // orientation; JPEG stores pixels unrotated with the tag in APP1.
 //
-// Spec: ITU-T T.81 (JPEG); Exif 2.32 §4.6.4 (orientation tag `0x0112`);
+// Spec: ITU-T T.81 (JPEG) §§F, H; Exif 2.32 §4.6.4 (orientation tag `0x0112`);
 // ICC.1:2022 Annex B.4 (APP2 `ICC_PROFILE` chunking).
 
 /// Start-of-image marker followed by the first marker prefix of a JPEG stream.
@@ -86,11 +89,14 @@ priv struct JpegState {
     ac_present: [bool; 4]
     restart_interval: u64
     progressive: bool
+    lossless: bool
+    precision: u8
     is_jfif: bool
     adobe_transform: i32
     exif: Vec<u8>
     has_exif: bool
     coeffs: Vec<i32>
+    lossless_planes: Vec<Vec<u16>>
 }
 
 priv fn jpeg_empty_huffman() -> JpegHuffman {
@@ -533,10 +539,18 @@ priv fn jpeg_parse_sof(mut state: JpegState, marker: u8, payload: [u8]) -> Resul
             return .Err(CodecError.Malformed("jpeg"))
         }
     }
-    if precision != 8 {
-        // 12-bit and lossless frames are rejected later through the pixel
-        // format check when the component count is grayscale; other counts
-        // still need to parse their sampling factors.
+    if marker == 0xc3 {
+        if precision < 2 || precision > 16 {
+            if precision > 16 {
+                return .Err(CodecError.Malformed("jpeg"))
+            }
+        }
+    } else if marker == 0xc0 {
+        if precision != 8 {
+            return .Err(CodecError.Malformed("jpeg"))
+        }
+    } else if precision != 8 && precision != 12 {
+        return .Err(CodecError.Malformed("jpeg"))
     }
     let components: Vec<JpegComponent> = []
     let max_h: u8 = 1
@@ -552,6 +566,9 @@ priv fn jpeg_parse_sof(mut state: JpegState, marker: u8, payload: [u8]) -> Resul
             return .Err(CodecError.Malformed("jpeg"))
         }
         if tq > 3 {
+            return .Err(CodecError.Malformed("jpeg"))
+        }
+        if marker == 0xc3 && tq != 0 {
             return .Err(CodecError.Malformed("jpeg"))
         }
         for j in 0..components.len() {
@@ -597,7 +614,9 @@ priv fn jpeg_parse_sof(mut state: JpegState, marker: u8, payload: [u8]) -> Resul
     state.mcu_cols = mcu_cols
     state.mcu_rows = mcu_rows
     state.components = components
+    state.precision = precision
     state.progressive = marker == 0xc2
+    state.lossless = marker == 0xc3
     state.frame_ready = true
     .Ok(())
 }
@@ -724,10 +743,11 @@ priv fn jpeg_parse_sos(state: JpegState, payload: [u8]) -> Result<JpegScan, Code
     let ah_al = payload[tail + 2]
     let ah = ah_al >> 4
     let al = ah_al & 0x0f
-    if al >= 8 {
-        return .Err(CodecError.Malformed("jpeg"))
-    }
-    if state.progressive {
+    if state.lossless {
+        if se != 0 || ah != 0 || ss > 7 || al >= state.precision {
+            return .Err(CodecError.Malformed("jpeg"))
+        }
+    } else if state.progressive {
         if se > 63 || ss > se || (ss == 0 && se != 0) {
             return .Err(CodecError.Malformed("jpeg"))
         }
@@ -971,6 +991,161 @@ priv fn jpeg_decode_scan(
     .Ok(())
 }
 
+priv fn jpeg_lossless_predictor(
+    ra: i32,
+    rb: i32,
+    rc: i32,
+    predictor: u8,
+    x: u64,
+    y: u64,
+    precision: u8,
+    point_transform: u8,
+    restart: bool,
+) -> i32 {
+    if (x == 0 && y == 0) || restart {
+        if precision > 1 + point_transform {
+            jpeg_pow2_i32(precision - point_transform - 1)
+        } else {
+            0
+        }
+    } else if y == 0 {
+        ra
+    } else if x == 0 {
+        rb
+    } else if predictor == 0 {
+        0
+    } else if predictor == 1 {
+        ra
+    } else if predictor == 2 {
+        rb
+    } else if predictor == 3 {
+        rc
+    } else if predictor == 4 {
+        ra + rb - rc
+    } else if predictor == 5 {
+        ra + ((rb - rc) >> 1)
+    } else if predictor == 6 {
+        rb + ((ra - rc) >> 1)
+    } else {
+        (ra + rb) / 2
+    }
+}
+
+priv fn jpeg_decode_lossless_scan(
+    mut state: JpegState,
+    scan: JpegScan,
+    entropy_start: u64,
+) -> Result<(), CodecError> {
+    let huff_dc = state.dc_tables.clone()
+    let width = state.width.to_u64()
+    let height = state.height.to_u64()
+    let pixels = codec_mul_checked(width, height, CodecError.OversizedImage)?
+    let interval = state.restart_interval
+    let predictor = scan.ss
+    let point_transform = scan.al
+    let precision = state.precision
+    let scan_count = scan.comps.len()
+    let diffs: Vec<Vec<i32>> = []
+    for _ in 0..scan_count {
+        let plane: Vec<i32> = Vec.with_capacity(pixels)
+        diffs.push(plane)
+    }
+    let bits = JpegBits {
+        input: state.input,
+        pos: entropy_start,
+        cur: 0,
+        bits_left: 0,
+    }
+    let restart_left = interval
+    let expected_rst: u8 = 0
+    let mcu: u64 = 0
+    while mcu < pixels {
+        if interval > 0 {
+            if restart_left == 0 {
+                bits.bits_left = 0
+                if bits.pos >= bits.input.len() || bits.input[bits.pos] != 0xFF {
+                    return .Err(CodecError.Malformed("jpeg"))
+                }
+                while bits.pos < bits.input.len() && bits.input[bits.pos] == 0xFF {
+                    bits.pos = bits.pos + 1
+                }
+                if bits.pos >= bits.input.len() {
+                    return .Err(CodecError.Truncated)
+                }
+                let marker = bits.input[bits.pos]
+                bits.pos = bits.pos + 1
+                if marker < 0xD0 || marker > 0xD7 || marker - 0xD0 != expected_rst {
+                    return .Err(CodecError.Malformed("jpeg"))
+                }
+                expected_rst = (expected_rst + 1) % 8
+                restart_left = interval
+            }
+            restart_left = restart_left - 1
+        }
+        for ci in 0..scan_count {
+            let sc = scan.comps[ci]
+            let dc = huff_dc[sc.dc_table.to_u64()].clone()
+            let category = jpeg_huff_decode(dc, mut bits)?
+            let diff: i32 = if category == 0 {
+                0
+            } else if category <= 15 {
+                let raw = bits.read_bits(category)?
+                jpeg_extend(raw, category)
+            } else if category == 16 {
+                32768
+            } else {
+                return .Err(CodecError.Malformed("jpeg"))
+            }
+            diffs[ci].push(diff)
+        }
+        mcu = mcu + 1
+    }
+    bits.bits_left = 0
+    state.pos = bits.pos
+
+    for ci in 0..scan_count {
+        let component_index = scan.comps[ci].component_index
+        if component_index >= state.lossless_planes.len() {
+            return .Err(CodecError.Malformed("jpeg"))
+        }
+        let plane: Vec<u16> = Vec.filled(pixels, 0)
+        let source = diffs[ci].clone()
+        let y: u64 = 0
+        while y < height {
+            let x: u64 = 0
+            while x < width {
+                let idx = y * width + x
+                let restart = interval > 0 && (idx % interval) == 0
+                let ra: i32 = if x > 0 { plane[idx - 1].to_i32() } else { 0 }
+                let rb: i32 = if y > 0 { plane[idx - width].to_i32() } else { 0 }
+                let rc: i32 = if x > 0 && y > 0 {
+                    plane[idx - width - 1].to_i32()
+                } else {
+                    0
+                }
+                let prediction = jpeg_lossless_predictor(
+                    ra,
+                    rb,
+                    rc,
+                    predictor,
+                    x,
+                    y,
+                    precision,
+                    point_transform,
+                    restart,
+                )
+                let raw = ((prediction + source[idx]) & 0xFFFF).to_u32()
+                let shifted = ((raw << point_transform.to_u32()) & 0xFFFF).to_u16()
+                plane[idx] = shifted
+                x = x + 1
+            }
+            y = y + 1
+        }
+        state.lossless_planes[component_index] = plane
+    }
+    .Ok(())
+}
+
 // ---- IDCT and render ----
 
 priv fn jpeg_idct_block(
@@ -978,10 +1153,11 @@ priv fn jpeg_idct_block(
     coeff_offset: u64,
     quant: Vec<u16>,
     quant_offset: u64,
-    mut plane: Vec<u8>,
+    mut plane: Vec<u16>,
     plane_width: u64,
     block_x: u64,
     block_y: u64,
+    precision: u8,
 ) {
     let coef: [f64; 64] = [0.0; 64]
     for k in 0..64 {
@@ -1010,31 +1186,94 @@ priv fn jpeg_idct_block(
             temp[y * 8 + u] = sum
         }
     }
+    let level_shift = jpeg_pow2_i32(precision - 1).to_f64()
+    let max_val = (jpeg_pow2_i32(precision) - 1).to_f64()
     for y in 0..8 {
         for x in 0..8 {
             let sum: f64 = 0.0
             for u in 0..8 {
                 sum = sum + weights[x * 8 + u] * temp[y * 8 + u]
             }
-            let value = std.f64.clamp(sum + 128.0, 0.0, 255.0)
-            let byte = std.f64.round(value).to_u8()
-            plane[(block_y * 8 + y) * plane_width + block_x * 8 + x] = byte
+            let value = std.f64.clamp(sum + level_shift, 0.0, max_val)
+            let sample = std.f64.round(value).to_u16()
+            plane[(block_y * 8 + y) * plane_width + block_x * 8 + x] = sample
         }
     }
 }
 
+priv fn jpeg_sample_to_u8(sample: u16, precision: u8) -> u8 {
+    if precision <= 8 {
+        return (sample & 0xFF).to_u8()
+    }
+    let max_val = jpeg_pow2_i32(precision).to_u64() - 1
+    let scaled = (sample.to_u64() * 255 + max_val / 2) / max_val
+    if scaled > 255 {
+        255
+    } else {
+        scaled.to_u8()
+    }
+}
+
+priv fn jpeg_render_lossless(state: JpegState) -> Result<Vec<u8>, CodecError> {
+    let width = state.width.to_u64()
+    let height = state.height.to_u64()
+    let rgba_len = png_checked_rgba_len(state.width, state.height)?
+    let comps = state.components.len()
+    if state.lossless_planes.len() != comps {
+        return .Err(CodecError.Malformed("jpeg"))
+    }
+    let precision = state.precision
+    let pixels = width * height
+    for ci in 0..comps {
+        if state.lossless_planes[ci].len() != pixels {
+            return .Err(CodecError.Malformed("jpeg"))
+        }
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(rgba_len)
+    if comps == 1 {
+        let plane = state.lossless_planes[0]
+        for y in 0..height {
+            for x in 0..width {
+                let gray = jpeg_sample_to_u8(plane[y * width + x], precision)
+                rgba.push(gray)
+                rgba.push(gray)
+                rgba.push(gray)
+                rgba.push(255)
+            }
+        }
+        return .Ok(rgba)
+    }
+    let plane0 = state.lossless_planes[0]
+    let plane1 = state.lossless_planes[1]
+    let plane2 = state.lossless_planes[2]
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x
+            rgba.push(jpeg_sample_to_u8(plane0[idx], precision))
+            rgba.push(jpeg_sample_to_u8(plane1[idx], precision))
+            rgba.push(jpeg_sample_to_u8(plane2[idx], precision))
+            rgba.push(255)
+        }
+    }
+    .Ok(rgba)
+}
+
 priv fn jpeg_render(state: JpegState) -> Result<Vec<u8>, CodecError> {
+    if state.lossless {
+        return jpeg_render_lossless(state)
+    }
     let width = state.width.to_u64()
     let height = state.height.to_u64()
     let rgba_len = png_checked_rgba_len(state.width, state.height)?
     let components = state.components.clone()
-    let planes: Vec<Vec<u8>> = []
+    let precision = state.precision
+    let planes: Vec<Vec<u16>> = []
     for ci in 0..components.len() {
         let comp = components[ci]
         let pw = comp.grid_w * 8
         let ph = comp.grid_h * 8
         let plane_len = codec_mul_checked(pw, ph, CodecError.OversizedImage)?
-        let plane: Vec<u8> = Vec.filled(plane_len, 0)
+        let plane: Vec<u16> = Vec.filled(plane_len, 0)
         let q_off = comp.tq.to_u64() * 64
         for by in 0..comp.actual_h {
             for bx in 0..comp.actual_w {
@@ -1048,6 +1287,7 @@ priv fn jpeg_render(state: JpegState) -> Result<Vec<u8>, CodecError> {
                     pw,
                     bx,
                     by,
+                    precision,
                 )
             }
         }
@@ -1063,7 +1303,7 @@ priv fn jpeg_render(state: JpegState) -> Result<Vec<u8>, CodecError> {
             let sy = y * components[0].v.to_u64() / max_v
             for x in 0..width {
                 let sx = x * components[0].h.to_u64() / max_h
-                let gray = plane[sy * stride + sx]
+                let gray = jpeg_sample_to_u8(plane[sy * stride + sx], precision)
                 rgba.push(gray)
                 rgba.push(gray)
                 rgba.push(gray)
@@ -1098,6 +1338,8 @@ priv fn jpeg_render(state: JpegState) -> Result<Vec<u8>, CodecError> {
     let plane0 = planes[0]
     let plane1 = planes[1]
     let plane2 = planes[2]
+    let level_shift = jpeg_pow2_i32(precision - 1).to_f64()
+    let max_val = (jpeg_pow2_i32(precision) - 1).to_f64()
     for y in 0..height {
         let sy0 = y * components[0].v.to_u64() / max_v
         let sy1 = y * components[1].v.to_u64() / max_v
@@ -1106,31 +1348,30 @@ priv fn jpeg_render(state: JpegState) -> Result<Vec<u8>, CodecError> {
             let sx0 = x * components[0].h.to_u64() / max_h
             let sx1 = x * components[1].h.to_u64() / max_h
             let sx2 = x * components[2].h.to_u64() / max_h
-            let c0 = plane0[sy0 * stride0 + sx0].to_f64()
-            let c1 = plane1[sy1 * stride1 + sx1].to_f64()
-            let c2 = plane2[sy2 * stride2 + sx2].to_f64()
+            let c0 = plane0[sy0 * stride0 + sx0]
+            let c1 = plane1[sy1 * stride1 + sx1]
+            let c2 = plane2[sy2 * stride2 + sx2]
             if is_rgb {
-                rgba.push(c0.to_u8())
-                rgba.push(c1.to_u8())
-                rgba.push(c2.to_u8())
+                rgba.push(jpeg_sample_to_u8(c0, precision))
+                rgba.push(jpeg_sample_to_u8(c1, precision))
+                rgba.push(jpeg_sample_to_u8(c2, precision))
                 rgba.push(255)
             } else {
-                let cb = c1 - 128.0
-                let cr = c2 - 128.0
-                let r = c0 + 1.402 * cr
-                let g = c0 - 0.344136 * cb - 0.714136 * cr
-                let b = c0 + 1.772 * cb
-                rgba.push(std.f64.round(std.f64.clamp(r, 0.0, 255.0)).to_u8())
-                rgba.push(std.f64.round(std.f64.clamp(g, 0.0, 255.0)).to_u8())
-                rgba.push(std.f64.round(std.f64.clamp(b, 0.0, 255.0)).to_u8())
+                let yv = c0.to_f64()
+                let cb = c1.to_f64() - level_shift
+                let cr = c2.to_f64() - level_shift
+                let r = std.f64.clamp(yv + 1.402 * cr, 0.0, max_val)
+                let g = std.f64.clamp(yv - 0.344136 * cb - 0.714136 * cr, 0.0, max_val)
+                let b = std.f64.clamp(yv + 1.772 * cb, 0.0, max_val)
+                rgba.push(jpeg_sample_to_u8(std.f64.round(r).to_u16(), precision))
+                rgba.push(jpeg_sample_to_u8(std.f64.round(g).to_u16(), precision))
+                rgba.push(jpeg_sample_to_u8(std.f64.round(b).to_u16(), precision))
                 rgba.push(255)
             }
         }
     }
     .Ok(rgba)
 }
-
-// ---- Exif orientation ----
 
 priv fn jpeg_tiff_read_u16(tiff: [u8], offset: u64, little: bool) -> Option<u16> {
     let end = match codec_add_checked(offset, 2, CodecError.Truncated) {
@@ -1302,11 +1543,14 @@ priv fn jpeg_decode_jpeg(input: [u8]) -> Result<Image, CodecError> {
         ac_present: [false; 4],
         restart_interval: 0,
         progressive: false,
+        lossless: false,
+        precision: 8,
         is_jfif: false,
         adobe_transform: -1,
         exif: [],
         has_exif: false,
         coeffs: [],
+        lossless_planes: [],
     }
     let scans_decoded: u64 = 0
     while true {
@@ -1355,35 +1599,38 @@ priv fn jpeg_decode_jpeg(input: [u8]) -> Result<Image, CodecError> {
             }
             let scan = jpeg_parse_sos(state, payload)?
             // Verify huffman/quant tables exist for this scan.
-            if scan.ss == 0 {
+            if state.lossless || scan.ss == 0 {
                 for i in 0..scan.comps.len() {
                     if scan.comps[i].dc_table > 3 || state.dc_present[scan.comps[i].dc_table.to_u64()] == false {
                         return .Err(CodecError.Malformed("jpeg"))
                     }
                 }
             }
-            if scan.se > 0 {
+            if !state.lossless && scan.se > 0 {
                 for i in 0..scan.comps.len() {
                     if scan.comps[i].ac_table > 3 || state.ac_present[scan.comps[i].ac_table.to_u64()] == false {
                         return .Err(CodecError.Malformed("jpeg"))
                     }
                 }
             }
-            for i in 0..scan.comps.len() {
-                let comp = state.components[scan.comps[i].component_index]
-                if state.quant_set[comp.tq.to_u64()] == false {
-                    return .Err(CodecError.Malformed("jpeg"))
+            if !state.lossless {
+                for i in 0..scan.comps.len() {
+                    let comp = state.components[scan.comps[i].component_index]
+                    if state.quant_set[comp.tq.to_u64()] == false {
+                        return .Err(CodecError.Malformed("jpeg"))
+                    }
                 }
             }
-            jpeg_decode_scan(mut state, scan, payload_end)?
+            if state.lossless {
+                jpeg_decode_lossless_scan(mut state, scan, payload_end)?
+            } else {
+                jpeg_decode_scan(mut state, scan, payload_end)?
+            }
             scans_decoded = scans_decoded + 1
             continue
         }
-        if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 {
+        if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 || marker == 0xC3 {
             if state.frame_ready {
-                return .Err(CodecError.Unsupported("JPEG coding feature"))
-            }
-            if marker != 0xC0 && marker != 0xC1 && marker != 0xC2 {
                 return .Err(CodecError.Unsupported("JPEG coding feature"))
             }
             jpeg_parse_sof(mut state, marker, payload)?
@@ -1397,22 +1644,28 @@ priv fn jpeg_decode_jpeg(input: [u8]) -> Result<Image, CodecError> {
             if comp_count != 1 && comp_count != 3 {
                 return .Err(CodecError.Unsupported("JPEG pixel format"))
             }
-            if comp_count == 1 && payload[0] != 8 {
-                return .Err(CodecError.Unsupported("16-bit JPEG"))
+            if state.lossless {
+                if state.precision < 2 || state.precision > 16 {
+                    return .Err(CodecError.Unsupported("JPEG coding feature"))
+                }
+                let planes: Vec<Vec<u16>> = []
+                for _ in 0..comp_count {
+                    let empty: Vec<u16> = []
+                    planes.push(empty)
+                }
+                state.lossless_planes = planes
+            } else {
+                // Allocate coefficient planes for progressive and sequential scans.
+                let running_base: u64 = 0
+                for ci in 0..state.components.len() {
+                    let comp = state.components[ci]
+                    let blocks = codec_mul_checked(comp.grid_w, comp.grid_h, CodecError.OversizedImage)?
+                    let values = codec_mul_checked(blocks, 64, CodecError.OversizedImage)?
+                    state.components[ci].coeff_base = running_base
+                    running_base = codec_add_checked(running_base, values, CodecError.OversizedImage)?
+                }
+                state.coeffs = Vec.filled(running_base, 0)
             }
-            if payload[0] != 8 {
-                return .Err(CodecError.Unsupported("16-bit JPEG"))
-            }
-            // Allocate coefficient planes for progressive and sequential scans.
-            let running_base: u64 = 0
-            for ci in 0..state.components.len() {
-                let comp = state.components[ci]
-                let blocks = codec_mul_checked(comp.grid_w, comp.grid_h, CodecError.OversizedImage)?
-                let values = codec_mul_checked(blocks, 64, CodecError.OversizedImage)?
-                state.components[ci].coeff_base = running_base
-                running_base = codec_add_checked(running_base, values, CodecError.OversizedImage)?
-            }
-            state.coeffs = Vec.filled(running_base, 0)
             state.pos = payload_end
             continue
         }
