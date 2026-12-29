@@ -1,0 +1,1771 @@
+namespace ae.net
+
+// Protected QUIC v1 connection state machine: TLS 1.3 handshake messages
+// carried in CRYPTO frames over protected Initial/Handshake packets, then
+// 1-RTT short-header packets with key phase state, ACK/loss recovery, simple
+// congestion control, flow control, connection IDs, and STREAM frames.
+//
+// This is a compact, testable engine, not a full production QUIC stack; the
+// crypto and TLS implementations are unaudited.
+
+/// One QUIC packet number space (Initial, Handshake, or 1-RTT).
+pub struct QuicPacketSpace {
+    /// Next packet number to send.
+    pub next_pn: u64
+    /// Packet protection keys for sending (Initial/Handshake).
+    pub send_keys: Option<QuicPacketKeys>
+    /// Packet protection keys for receiving (Initial/Handshake).
+    pub recv_keys: Option<QuicPacketKeys>
+    /// Handshake bytes queued for CRYPTO transmission (from offset 0).
+    pub crypto_send: Vec<u8>
+    /// Next unsent CRYPTO byte offset.
+    pub crypto_cursor: u64
+    /// CRYPTO receive reassembly stream.
+    pub crypto_recv: QuicCryptoStream
+    /// Largest received packet number in this space.
+    pub largest_recv_pn: Option<u64>
+    /// Received packet numbers (for ACK generation).
+    pub received_pns: Vec<u64>
+    /// Whether an ACK must be emitted.
+    pub ack_needed: bool
+    /// Application frames waiting to be packetized.
+    pub pending_frames: Vec<QuicFrame>
+    /// Raw encoded non-ACK frames queued for retransmission.
+    pub retransmit_payload: Vec<u8>
+}
+
+/// Creates an empty packet number space.
+pub fn QuicPacketSpace.new() -> QuicPacketSpace {
+    QuicPacketSpace {
+        next_pn: 0
+        send_keys: .None
+        recv_keys: .None
+        crypto_send: Vec.new<u8>()
+        crypto_cursor: 0
+        crypto_recv: QuicCryptoStream.new()
+        largest_recv_pn: .None
+        received_pns: Vec.new<u64>()
+        ack_needed: false
+        pending_frames: Vec.new<QuicFrame>()
+        retransmit_payload: Vec.new<u8>()
+    }
+}
+
+impl std.Default for QuicPacketSpace {
+    fn default() -> QuicPacketSpace {
+        QuicPacketSpace.new()
+    }
+}
+
+/// QUIC stream state (send buffer, receive reassembly, flow control).
+pub struct QuicStreamState {
+    /// All application bytes queued for sending from offset 0.
+    pub send_data: Vec<u8>
+    /// Next byte offset to send/queue.
+    pub send_cursor: u64
+    /// Whether the local side has requested FIN.
+    pub send_fin: bool
+    /// Whether FIN has been included in a queued STREAM frame.
+    pub send_fin_queued: bool
+    /// Received contiguous bytes not yet read by the application.
+    pub recv_data: Vec<u8>
+    /// Offset of the first unread byte in `recv_data`.
+    pub recv_read_cursor: u64
+    /// Receive reassembly stream.
+    pub recv_reassembly: QuicCryptoStream
+    /// Highest received offset (including gaps) for flow control.
+    pub recv_highest: u64
+    /// Peer final size (if FIN seen/reset).
+    pub peer_final_size: Option<u64>
+    /// Whether the peer has finished sending.
+    pub peer_finished: bool
+    /// Stream-level flow control.
+    pub flow: QuicStreamFlowControl
+    /// Reset error code if reset locally/remotely.
+    pub reset_code: Option<u64>
+}
+
+/// Creates an empty stream state.
+pub fn QuicStreamState.new(
+    peer_max_stream_data: u64,
+    local_max_stream_data: u64,
+) -> QuicStreamState {
+    QuicStreamState {
+        send_data: Vec.new<u8>()
+        send_cursor: 0
+        send_fin: false
+        send_fin_queued: false
+        recv_data: Vec.new<u8>()
+        recv_read_cursor: 0
+        recv_reassembly: QuicCryptoStream.new()
+        recv_highest: 0
+        peer_final_size: .None
+        peer_finished: false
+        flow: QuicStreamFlowControl.new(peer_max_stream_data, local_max_stream_data)
+        reset_code: .None
+    }
+}
+
+impl std.Default for QuicStreamState {
+    fn default() -> QuicStreamState {
+        QuicStreamState.new(1_000_000, 1_000_000)
+    }
+}
+
+/// Whether this stream is locally initiated (id bit 0 set for server).
+priv fn quic_stream_locally_initiated(stream_id: u64, is_server: bool) -> bool {
+    ((stream_id & 1) == 0) != is_server
+}
+
+/// Whether this stream is bidirectional.
+pub fn quic_stream_is_bidi(stream_id: u64) -> bool {
+    (stream_id & 2) == 0
+}
+
+/// A protected QUIC connection (one endpoint).
+pub struct QuicConnection {
+    priv is_server: bool
+    priv tls: Tls13Handshake
+    priv remote: std.sys.SocketAddr
+    priv local_cid: Vec<u8>
+    priv peer_cid: Vec<u8>
+    priv original_dcid: Vec<u8>
+    priv seq_seed: Vec<u8>
+    priv initial_space: QuicPacketSpace
+    priv handshake_space: QuicPacketSpace
+    priv app_space: QuicPacketSpace
+    priv app_send_phase: Option<QuicKeyPhaseState>
+    priv app_recv_phase: Option<QuicKeyPhaseState>
+    priv tls_input: Vec<u8>
+    priv streams: Map<u64, QuicStreamState>
+    priv next_bi: u64
+    priv next_uni: u64
+    priv pending_accept_bi: Vec<u64>
+    priv pending_accept_uni: Vec<u64>
+    priv connection_flow: QuicFlowControl
+    priv cc: QuicCongestionControl
+    priv recovery: QuicLossRecovery
+    priv local_cids: Option<QuicConnectionIdManager>
+    priv peer_cids: Option<QuicConnectionIdManager>
+    priv retry_token: Vec<u8>
+    priv retry_processed: bool
+    priv closed: bool
+    priv handshake_confirmed: bool
+    priv handshake_done_queued: bool
+    priv received_datagrams: Vec<Vec<u8>>
+    priv version_negotiation: Option<QuicVersionNegotiation>
+}
+
+priv fn quic_conn_cipher(suite: TlsCipherSuite) -> QuicCipherSuite {
+    match suite {
+        .Aes256GcmSha384 => QuicCipherSuite.Aes256GcmSha384
+        .ChaCha20Poly1305Sha256 => QuicCipherSuite.ChaCha20Poly1305Sha256
+        _ => QuicCipherSuite.Aes128GcmSha256
+    }
+}
+
+priv fn quic_conn_reset_token(seed: [u8], cid: [u8]) -> Vec<u8> {
+    let input = Vec.with_capacity(seed.len() + cid.len())
+    input.push_bytes(seed)
+    input.push_bytes(cid)
+    let digest = std.crypto.sha256(input.view_of())
+    let out = Vec.with_capacity(16)
+    for i in 0..16 {
+        out.push(digest[i])
+    }
+    out
+}
+
+priv fn quic_conn_init_cid_manager(
+    seed: [u8],
+    cid: [u8],
+) -> Option<QuicConnectionIdManager> {
+    let token = quic_conn_reset_token(seed, cid)
+    match QuicConnectionIdManager.new(cid, token.view_of()) {
+        .Ok(manager) => .Some(manager)
+        .Err(_) => .None
+    }
+}
+
+/// Creates a client-side protected QUIC connection and queues ClientHello in
+/// the Initial CRYPTO stream.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on TLS or key setup failure.
+pub fn QuicConnection.client(
+    now_unix: i64,
+    config: ClientConfig,
+    hostname: str,
+    remote: std.sys.SocketAddr,
+    original_dcid: [u8],
+    local_cid: [u8],
+    seed: Vec<u8>,
+    nonce: u64,
+    time_ns: u64,
+) -> Result<QuicConnection, QuicCryptoError> {
+    let client_tls = match Tls13Handshake.client(
+        config,
+        hostname,
+        now_unix,
+        seed.clone(),
+        nonce,
+        time_ns,
+    ) {
+        .Ok(value) => value
+        .Err(e) => return .Err(quic_crypto_error(e.message))
+    }
+    let initial = match quic_initial_keys(original_dcid) {
+        .Ok(value) => value
+        .Err(_) => return .Err(quic_crypto_error("invalid QUIC initial DCID"))
+    }
+    let initial_space = QuicPacketSpace.new()
+    initial_space.send_keys = .Some(initial.client())
+    initial_space.recv_keys = .Some(initial.server())
+    let seq_seed = seed.clone()
+    let mut_local = Vec.with_capacity(local_cid.len())
+    mut_local.push_bytes(local_cid)
+    let conn = QuicConnection {
+        is_server: false
+        tls: client_tls
+        remote: remote
+        local_cid: local_cid.to_vec()
+        peer_cid: original_dcid.to_vec()
+        original_dcid: original_dcid.to_vec()
+        seq_seed: seq_seed
+        initial_space: initial_space
+        handshake_space: QuicPacketSpace.new()
+        app_space: QuicPacketSpace.new()
+        app_send_phase: .None
+        app_recv_phase: .None
+        tls_input: Vec.new<u8>()
+        streams: Map.new<u64, QuicStreamState>()
+        next_bi: 0
+        next_uni: 2
+        pending_accept_bi: Vec.new<u64>()
+        pending_accept_uni: Vec.new<u64>()
+        connection_flow: QuicFlowControl.new(1_048_576, 1_048_576)
+        cc: QuicCongestionControl.new(1200)
+        recovery: QuicLossRecovery.new()
+        local_cids: quic_conn_init_cid_manager(seed.view_of(), local_cid)
+        peer_cids: .None
+        retry_token: Vec.new<u8>()
+        retry_processed: false
+        closed: false
+        handshake_confirmed: false
+        handshake_done_queued: false
+        received_datagrams: Vec.new<Vec<u8>>()
+        version_negotiation: .None
+    }
+    quic_conn_drain_tls_outgoing(mut conn)?
+    .Ok(conn)
+}
+
+/// Creates a server-side protected QUIC connection for a received Initial
+/// packet (original destination CID + server-chosen CID).
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on TLS or key setup failure.
+pub fn QuicConnection.server(
+    now_unix: i64,
+    config: ServerConfig,
+    remote: std.sys.SocketAddr,
+    original_dcid: [u8],
+    local_cid: [u8],
+    peer_cid: [u8],
+    seed: Vec<u8>,
+) -> Result<QuicConnection, QuicCryptoError> {
+    let server_tls = Tls13Handshake.server(config, now_unix)
+    let initial = match quic_initial_keys(original_dcid) {
+        .Ok(value) => value
+        .Err(_) => return .Err(quic_crypto_error("invalid QUIC server initial DCID"))
+    }
+    let initial_space = QuicPacketSpace.new()
+    initial_space.send_keys = .Some(initial.server())
+    initial_space.recv_keys = .Some(initial.client())
+    let local_cid_vec = local_cid.to_vec()
+    let peer_cid_vec = peer_cid.to_vec()
+    .Ok(QuicConnection {
+        is_server: true
+        tls: server_tls
+        remote: remote
+        local_cid: local_cid_vec
+        peer_cid: peer_cid_vec
+        original_dcid: original_dcid.to_vec()
+        seq_seed: seed.clone()
+        initial_space: initial_space
+        handshake_space: QuicPacketSpace.new()
+        app_space: QuicPacketSpace.new()
+        app_send_phase: .None
+        app_recv_phase: .None
+        tls_input: Vec.new<u8>()
+        streams: Map.new<u64, QuicStreamState>()
+        next_bi: 1
+        next_uni: 3
+        pending_accept_bi: Vec.new<u64>()
+        pending_accept_uni: Vec.new<u64>()
+        connection_flow: QuicFlowControl.new(1_048_576, 1_048_576)
+        cc: QuicCongestionControl.new(1200)
+        recovery: QuicLossRecovery.new()
+        local_cids: quic_conn_init_cid_manager(seed.view_of(), local_cid)
+        peer_cids: .None
+        retry_token: Vec.new<u8>()
+        retry_processed: false
+        closed: false
+        handshake_confirmed: false
+        handshake_done_queued: false
+        received_datagrams: Vec.new<Vec<u8>>()
+        version_negotiation: .None
+    })
+}
+
+pub fn QuicConnection.is_server(conn: QuicConnection) -> bool {
+    conn.is_server
+}
+
+pub fn QuicConnection.is_established(conn: QuicConnection) -> bool {
+    conn.tls.is_complete()
+}
+
+pub fn QuicConnection.is_closed(conn: QuicConnection) -> bool {
+    conn.closed
+}
+
+pub fn QuicConnection.handshake_confirmed(conn: QuicConnection) -> bool {
+    conn.handshake_confirmed
+}
+
+pub fn QuicConnection.local_cid(conn: QuicConnection) -> Vec<u8> {
+    conn.local_cid.clone()
+}
+
+pub fn QuicConnection.peer_cid(conn: QuicConnection) -> Vec<u8> {
+    conn.peer_cid.clone()
+}
+
+pub fn QuicConnection.original_dcid(conn: QuicConnection) -> Vec<u8> {
+    conn.original_dcid.clone()
+}
+
+pub fn QuicConnection.remote(conn: QuicConnection) -> std.sys.SocketAddr {
+    conn.remote
+}
+
+pub fn QuicConnection.alpn_protocol(conn: QuicConnection) -> Option<str> {
+    conn.tls.alpn_protocol()
+}
+
+pub fn QuicConnection.congestion_window(conn: QuicConnection) -> u64 {
+    conn.cc.cwnd()
+}
+
+pub fn QuicConnection.bytes_in_flight(conn: QuicConnection) -> u64 {
+    conn.cc.bytes_in_flight()
+}
+
+pub fn QuicConnection.received_datagram_count(conn: QuicConnection) -> u64 {
+    conn.received_datagrams.len()
+}
+
+/// Consumes a received Version Negotiation packet if one was stored.
+pub fn QuicConnection.take_version_negotiation(
+    mut conn: QuicConnection,
+) -> Option<QuicVersionNegotiation> {
+    std.mem.take(mut conn.version_negotiation)
+}
+
+/// Issues a NEW_CONNECTION_ID frame using the local CID manager and queues it
+/// as an application-space frame.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] when no CID can be issued.
+pub fn QuicConnection.issue_connection_id(
+    mut conn: QuicConnection,
+    seed: [u8],
+) -> Result<u64, QuicCryptoError> {
+    let manager = match conn.local_cids.clone() {
+        .Some(value) => value.clone()
+        .None => return .Err(quic_crypto_error("missing local CID manager"))
+    }
+    match manager.issue(seed) {
+        .Ok(issued) => {
+            conn.local_cids = .Some(manager)
+            conn.app_space.pending_frames.push(QuicFrame.NewConnectionId {
+                sequence: issued.0
+                retire_prior_to: issued.1
+                cid: issued.2
+                reset_token: issued.3
+            })
+            .Ok(issued.0)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream API.
+// ---------------------------------------------------------------------------
+
+/// Opens a locally initiated bidirectional stream.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] when stream limits are exhausted.
+pub fn QuicConnection.open_bi(mut conn: QuicConnection) -> Result<u64, QuicCryptoError> {
+    if conn.streams.len() >= 1000 {
+        return .Err(quic_crypto_error("local bidi stream limit"))
+    }
+    let raw = conn.next_bi
+    conn.next_bi += 4
+    conn.streams.insert(raw, QuicStreamState.new(1_000_000, 1_000_000))
+    .Ok(raw)
+}
+
+/// Opens a locally initiated unidirectional stream.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] when stream limits are exhausted.
+pub fn QuicConnection.open_uni(mut conn: QuicConnection) -> Result<u64, QuicCryptoError> {
+    if conn.streams.len() >= 1000 {
+        return .Err(quic_crypto_error("local uni stream limit"))
+    }
+    let raw = conn.next_uni
+    conn.next_uni += 4
+    conn.streams.insert(raw, QuicStreamState.new(1_000_000, 1_000_000))
+    .Ok(raw)
+}
+
+/// Accepts a peer-initiated bidirectional stream if any.
+pub fn QuicConnection.accept_bi(mut conn: QuicConnection) -> Option<u64> {
+    if conn.pending_accept_bi.len() == 0 {
+        return .None
+    }
+    let id = conn.pending_accept_bi[0]
+    conn.pending_accept_bi = conn.pending_accept_bi.slice(1, conn.pending_accept_bi.len())
+    .Some(id)
+}
+
+/// Accepts a peer-initiated unidirectional stream if any.
+pub fn QuicConnection.accept_uni(mut conn: QuicConnection) -> Option<u64> {
+    if conn.pending_accept_uni.len() == 0 {
+        return .None
+    }
+    let id = conn.pending_accept_uni[0]
+    conn.pending_accept_uni = conn.pending_accept_uni.slice(1, conn.pending_accept_uni.len())
+    .Some(id)
+}
+
+priv fn quic_conn_try_queue_stream(mut conn: QuicConnection, stream_id: u64) -> Result<(), QuicCryptoError> {
+    let mut_stream = match conn.streams.shift_remove(stream_id) {
+        .Some(value) => value
+        .None => return .Err(quic_crypto_error("unknown stream"))
+    }
+    let max_frame: u64 = 1000
+    let mut_queued = false
+    while mut_stream.send_cursor < mut_stream.send_data.len() {
+        let remaining = mut_stream.send_data.len() - mut_stream.send_cursor
+        let mut_take = if remaining > max_frame { max_frame } else { remaining }
+        let conn_allow = conn.connection_flow.send_allowance()
+        if conn_allow < mut_take {
+            mut_take = conn_allow
+        }
+        let stream_allow = mut_stream.flow.send_allowance()
+        if stream_allow < mut_take {
+            mut_take = stream_allow
+        }
+        if mut_take == 0 {
+            break
+        }
+        let chunk = Vec.with_capacity(mut_take)
+        chunk.push_bytes(mut_stream.send_data[mut_stream.send_cursor..mut_stream.send_cursor + mut_take])
+        let fin_now = mut_stream.send_fin
+            && mut_stream.send_cursor + mut_take == mut_stream.send_data.len()
+        match conn.connection_flow.on_sent(mut_take) {
+            .Ok(_) => {}
+            .Err(e) => {
+                conn.streams.insert(stream_id, mut_stream)
+                return .Err(e)
+            }
+        }
+        match mut_stream.flow.on_sent(mut_take) {
+            .Ok(_) => {}
+            .Err(e) => {
+                conn.streams.insert(stream_id, mut_stream)
+                return .Err(e)
+            }
+        }
+        conn.app_space.pending_frames.push(QuicFrame.Stream {
+            stream_id: stream_id
+            offset: mut_stream.send_cursor
+            data: chunk
+            fin: fin_now
+        })
+        mut_stream.send_cursor += mut_take
+        if fin_now {
+            mut_stream.send_fin_queued = true
+        }
+        mut_queued = true
+    }
+    if mut_stream.send_fin && !mut_stream.send_fin_queued && mut_stream.send_cursor == mut_stream.send_data.len() {
+        conn.app_space.pending_frames.push(QuicFrame.Stream {
+            stream_id: stream_id
+            offset: mut_stream.send_cursor
+            data: Vec.new<u8>()
+            fin: true
+        })
+        mut_stream.send_fin_queued = true
+        mut_queued = true
+    }
+    let _ = mut_queued
+    conn.streams.insert(stream_id, mut_stream)
+    .Ok(())
+}
+
+/// Writes bytes to a stream and queues STREAM frames as flow-control permits.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for unknown streams or flow-control failure.
+pub fn QuicConnection.stream_write(
+    mut conn: QuicConnection,
+    stream_id: u64,
+    data: [u8],
+) -> Result<u64, QuicCryptoError> {
+    let mut_stream = match conn.streams.shift_remove(stream_id) {
+        .Some(value) => value
+        .None => return .Err(quic_crypto_error("unknown stream"))
+    }
+    if mut_stream.send_fin {
+        conn.streams.insert(stream_id, mut_stream)
+        return .Err(quic_crypto_error("stream send side already finished"))
+    }
+    if !conn.connection_flow.can_send(data.len()) {
+        conn.streams.insert(stream_id, mut_stream)
+        return .Err(quic_crypto_error("connection flow control blocked"))
+    }
+    mut_stream.send_data.push_bytes(data)
+    conn.streams.insert(stream_id, mut_stream)
+    quic_conn_try_queue_stream(mut conn, stream_id)?
+    .Ok(data.len())
+}
+
+/// Finishes a stream's send side and queues a FIN STREAM frame.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for unknown streams.
+pub fn QuicConnection.stream_finish(
+    mut conn: QuicConnection,
+    stream_id: u64,
+) -> Result<(), QuicCryptoError> {
+    let mut_stream = match conn.streams.shift_remove(stream_id) {
+        .Some(value) => value
+        .None => return .Err(quic_crypto_error("unknown stream"))
+    }
+    mut_stream.send_fin = true
+    conn.streams.insert(stream_id, mut_stream)
+    quic_conn_try_queue_stream(mut conn, stream_id)
+}
+
+/// Reads contiguous bytes available on a stream.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for unknown/reset streams.
+pub fn QuicConnection.stream_read(
+    mut conn: QuicConnection,
+    stream_id: u64,
+    mut buf: [u8],
+) -> Result<u64, QuicCryptoError> {
+    let mut_stream = match conn.streams.shift_remove(stream_id) {
+        .Some(value) => value
+        .None => return .Err(quic_crypto_error("unknown stream"))
+    }
+    match mut_stream.reset_code {
+        .Some(_) => {
+            conn.streams.insert(stream_id, mut_stream)
+            return .Err(quic_crypto_error("stream was reset"))
+        }
+        .None => {}
+    }
+    let available = mut_stream.recv_data.len() - mut_stream.recv_read_cursor
+    let take = if buf.len() < available { buf.len() } else { available }
+    for i in 0..take {
+        buf[i] = mut_stream.recv_data[mut_stream.recv_read_cursor + i]
+    }
+    mut_stream.recv_read_cursor += take
+    conn.streams.insert(stream_id, mut_stream)
+    .Ok(take)
+}
+
+/// Whether a stream's receive side has observed FIN.
+pub fn QuicConnection.stream_peer_finished(conn: QuicConnection, stream_id: u64) -> bool {
+    match conn.streams.get_view(stream_id) {
+        .Some(stream) => stream.peer_finished
+        .None => false
+    }
+}
+
+/// Resets a stream locally and queues RESET_STREAM.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] for unknown streams.
+pub fn QuicConnection.stream_reset(
+    mut conn: QuicConnection,
+    stream_id: u64,
+    error_code: u64,
+) -> Result<(), QuicCryptoError> {
+    let mut_stream = match conn.streams.shift_remove(stream_id) {
+        .Some(value) => value
+        .None => return .Err(quic_crypto_error("unknown stream"))
+    }
+    mut_stream.reset_code = .Some(error_code)
+    let final_size = mut_stream.send_cursor
+    conn.streams.insert(stream_id, mut_stream)
+    conn.app_space.pending_frames.push(QuicFrame.ResetStream {
+        stream_id: stream_id
+        error_code: error_code
+        final_size: final_size
+    })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Space helpers.
+// ---------------------------------------------------------------------------
+
+priv fn quic_conn_space_clone(conn: QuicConnection, space_index: u64) -> QuicPacketSpace {
+    if space_index == 0 {
+        return conn.initial_space.clone()
+    }
+    if space_index == 1 {
+        return conn.handshake_space.clone()
+    }
+    conn.app_space.clone()
+}
+
+priv fn quic_conn_put_space(mut conn: QuicConnection, space_index: u64, space: QuicPacketSpace) {
+    if space_index == 0 {
+        conn.initial_space = space.clone()
+    } else if space_index == 1 {
+        conn.handshake_space = space.clone()
+    } else {
+        conn.app_space = space.clone()
+    }
+}
+
+priv fn quic_space_record_received(mut space: QuicPacketSpace, pn: u64) {
+    let duplicate = false
+    for i in 0..space.received_pns.len() {
+        if space.received_pns[i] == pn {
+            duplicate = true
+        }
+    }
+    if !duplicate {
+        space.received_pns.push(pn)
+    }
+    match space.largest_recv_pn {
+        .Some(largest) => {
+            if pn > largest {
+                space.largest_recv_pn = .Some(pn)
+            }
+        }
+        .None => space.largest_recv_pn = .Some(pn)
+    }
+    space.ack_needed = true
+}
+
+priv fn quic_build_ack_frame(space: QuicPacketSpace) -> Option<QuicFrame> {
+    let largest = match space.largest_recv_pn {
+        .Some(value) => value
+        .None => return .None
+    }
+    let pns = Vec.new<u64>()
+    for i in 0..space.received_pns.len() {
+        pns.push(space.received_pns[i])
+    }
+    // Sort ascending and de-duplicate.
+    let n = pns.len()
+    for i in 1..n {
+        let key = pns[i]
+        let j = i
+        while j > 0 && pns[j - 1] > key {
+            pns[j] = pns[j - 1]
+            j -= 1
+        }
+        pns[j] = key
+    }
+    let unique = Vec.new<u64>()
+    for i in 0..pns.len() {
+        if i == 0 || pns[i] != pns[i - 1] {
+            unique.push(pns[i])
+        }
+    }
+    let mut_idx = unique.len()
+    let ranges = Vec.new<(u64, u64)>()
+    let mut_first_range: u64 = 0
+    let mut_prev_low: u64 = largest
+    let mut_first_done = false
+    while mut_idx > 0 {
+        let high = unique[mut_idx - 1]
+        if !mut_first_done {
+            let mut_low = high
+            mut_idx -= 1
+            while mut_idx > 0 && unique[mut_idx - 1] + 1 == mut_low {
+                mut_low = unique[mut_idx - 1]
+                mut_idx -= 1
+            }
+            mut_first_range = high - mut_low
+            mut_prev_low = mut_low
+            mut_first_done = true
+        } else {
+            let mut_low = high
+            mut_idx -= 1
+            while mut_idx > 0 && unique[mut_idx - 1] + 1 == mut_low {
+                mut_low = unique[mut_idx - 1]
+                mut_idx -= 1
+            }
+            if mut_prev_low < high + 2 {
+                break
+            }
+            let gap = mut_prev_low - high - 2
+            ranges.push((gap, high - mut_low))
+            mut_prev_low = mut_low
+            if mut_prev_low == 0 {
+                break
+            }
+        }
+    }
+    .Some(QuicFrame.Ack {
+        largest: largest
+        delay: 0
+        first_range: mut_first_range
+        ranges: ranges
+    })
+}
+
+// ---------------------------------------------------------------------------
+// TLS outgoing drain and key synchronization.
+// ---------------------------------------------------------------------------
+
+priv fn quic_conn_drain_tls_outgoing(mut conn: QuicConnection) -> Result<(), QuicCryptoError> {
+    let outgoing = conn.tls.take_outgoing()
+    for i in 0..outgoing.len() {
+        let msg = outgoing[i].clone()
+        if msg.len() == 0 {
+            continue
+        }
+        let msg_type = msg[0]
+        let space_index: u64 = if msg_type == TLS_HS_CLIENT_HELLO || msg_type == TLS_HS_SERVER_HELLO {
+            0
+        } else if msg_type == TLS_HS_NEW_SESSION_TICKET || msg_type == TLS_HS_KEY_UPDATE {
+            2
+        } else {
+            1
+        }
+        let mut_space = quic_conn_space_clone(conn, space_index)
+        mut_space.crypto_send.push_bytes(msg.view_of())
+        quic_conn_put_space(mut conn, space_index, mut_space)
+    }
+    .Ok(())
+}
+
+priv fn quic_conn_sync_keys(mut conn: QuicConnection) -> Result<(), QuicCryptoError> {
+    let suite = match conn.tls.suite() {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let cipher = quic_conn_cipher(suite)
+    // Handshake keys.
+    if conn.handshake_space.send_keys.is_none() {
+        match (conn.tls.client_handshake_secret(), conn.tls.server_handshake_secret()) {
+            (.Some(client_secret), .Some(server_secret)) => {
+                let client_keys = match QuicPacketKeys.from_secret(client_secret.view_of(), cipher, 0) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(e)
+                }
+                let server_keys = match QuicPacketKeys.from_secret(server_secret.view_of(), cipher, 0) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(e)
+                }
+                let mut_space = quic_conn_space_clone(conn, 1)
+                if conn.is_server {
+                    mut_space.send_keys = .Some(server_keys)
+                    mut_space.recv_keys = .Some(client_keys)
+                } else {
+                    mut_space.send_keys = .Some(client_keys)
+                    mut_space.recv_keys = .Some(server_keys)
+                }
+                quic_conn_put_space(mut conn, 1, mut_space)
+            }
+            _ => {}
+        }
+    }
+    // Application keys once TLS handshake is complete.
+    if conn.app_send_phase.is_none() && conn.tls.is_complete() {
+        match (conn.tls.client_application_secret(), conn.tls.server_application_secret()) {
+            (.Some(client_secret), .Some(server_secret)) => {
+                let client_keys = match QuicPacketKeys.from_secret(client_secret.view_of(), cipher, 0) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(e)
+                }
+                let server_keys = match QuicPacketKeys.from_secret(server_secret.view_of(), cipher, 0) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(e)
+                }
+                if conn.is_server {
+                    conn.app_send_phase = .Some(QuicKeyPhaseState.new(server_keys))
+                    conn.app_recv_phase = .Some(QuicKeyPhaseState.new(client_keys))
+                    if !conn.handshake_done_queued {
+                        conn.app_space.pending_frames.push(QuicFrame.HandshakeDone)
+                        conn.handshake_done_queued = true
+                    }
+                } else {
+                    conn.app_send_phase = .Some(QuicKeyPhaseState.new(client_keys))
+                    conn.app_recv_phase = .Some(QuicKeyPhaseState.new(server_keys))
+                }
+            }
+            _ => {}
+        }
+    }
+    .Ok(())
+}
+
+priv fn quic_conn_take_tls_message(mut conn: QuicConnection) -> Option<Vec<u8>> {
+    if conn.tls_input.len() < 4 {
+        return .None
+    }
+    let body_len = (conn.tls_input[1].to_u64() << 16)
+        | (conn.tls_input[2].to_u64() << 8)
+        | conn.tls_input[3].to_u64()
+    let total = 4 + body_len
+    if conn.tls_input.len() < total {
+        return .None
+    }
+    let out = Vec.with_capacity(total)
+    out.push_bytes(conn.tls_input[0..total])
+    conn.tls_input = conn.tls_input.slice(total, conn.tls_input.len())
+    .Some(out)
+}
+
+priv fn quic_conn_drive_tls_client(mut conn: QuicConnection) -> Result<(), QuicCryptoError> {
+    while true {
+        match quic_conn_take_tls_message(mut conn) {
+            .Some(msg) => {
+                match conn.tls.client_process_message(msg.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(quic_crypto_error(e.message))
+                }
+                quic_conn_sync_keys(mut conn)?
+                quic_conn_drain_tls_outgoing(mut conn)?
+            }
+            .None => break
+        }
+    }
+    .Ok(())
+}
+
+priv fn quic_conn_drive_tls_server(mut conn: QuicConnection) -> Result<(), QuicCryptoError> needs { std.sys.Random } {
+    while true {
+        match quic_conn_take_tls_message(mut conn) {
+            .Some(msg) => {
+                match conn.tls.server_process_message(msg.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(quic_crypto_error(e.message))
+                }
+                quic_conn_sync_keys(mut conn)?
+                quic_conn_drain_tls_outgoing(mut conn)?
+            }
+            .None => break
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Frame handling.
+// ---------------------------------------------------------------------------
+
+priv fn quic_conn_handle_frames(
+    mut conn: QuicConnection,
+    now_ns: u64,
+    space_index: u64,
+    frames: Vec<QuicFrame>,
+) -> Result<Vec<QuicFrame>, QuicCryptoError> {
+    let events = Vec.new<QuicFrame>()
+    for i in 0..frames.len() {
+        let frame = frames[i].clone()
+        events.push(frame.clone())
+        match frame {
+            .Padding { .. } => {}
+            .Ping => {}
+            .Ack { largest, delay, first_range, ranges } => {
+                let outcome = conn.recovery.on_ack(
+                    space_index,
+                    largest,
+                    first_range,
+                    ranges,
+                    now_ns,
+                    conn.recovery.loss_delay_ns(),
+                )
+                for j in 0..outcome.acked.len() {
+                    conn.cc.on_ack(outcome.acked[j].size, now_ns, 0)
+                }
+                for j in 0..outcome.lost.len() {
+                    conn.cc.on_loss(outcome.lost[j].size, now_ns, conn.recovery.loss_delay_ns())
+                    let mut_space = quic_conn_space_clone(conn, space_index)
+                    mut_space.retransmit_payload.push_bytes(outcome.lost[j].retransmit_payload.view_of())
+                    quic_conn_put_space(mut conn, space_index, mut_space)
+                }
+            }
+            .AckEcn { largest, delay, first_range, ranges, .. } => {
+                let outcome = conn.recovery.on_ack(
+                    space_index,
+                    largest,
+                    first_range,
+                    ranges,
+                    now_ns,
+                    conn.recovery.loss_delay_ns(),
+                )
+                for j in 0..outcome.acked.len() {
+                    conn.cc.on_ack(outcome.acked[j].size, now_ns, 0)
+                }
+                for j in 0..outcome.lost.len() {
+                    conn.cc.on_loss(outcome.lost[j].size, now_ns, conn.recovery.loss_delay_ns())
+                    let mut_space = quic_conn_space_clone(conn, space_index)
+                    mut_space.retransmit_payload.push_bytes(outcome.lost[j].retransmit_payload.view_of())
+                    quic_conn_put_space(mut conn, space_index, mut_space)
+                }
+            }
+            .Crypto { offset, data } => {
+                let mut_space = quic_conn_space_clone(conn, space_index)
+                let contiguous = mut_space.crypto_recv.push(offset, data.view_of())?
+                quic_conn_put_space(mut conn, space_index, mut_space)
+                if contiguous.len() > 0 {
+                    conn.tls_input.push_bytes(contiguous.view_of())
+                }
+            }
+            .Stream { stream_id, offset, data, fin } => {
+                // Reject peer using our local stream direction where invalid;
+                // create peer-initiated streams on demand.
+                let mut_stream = match conn.streams.shift_remove(stream_id) {
+                    .Some(value) => value
+                    .None => {
+                        let is_bidi = quic_stream_is_bidi(stream_id)
+                        if quic_stream_locally_initiated(stream_id, conn.is_server) {
+                            return .Err(quic_crypto_error("peer sent STREAM on local-only stream"))
+                        }
+                        if is_bidi {
+                            conn.pending_accept_bi.push(stream_id)
+                        } else {
+                            conn.pending_accept_uni.push(stream_id)
+                        }
+                        QuicStreamState.new(1_000_000, 1_000_000)
+                    }
+                }
+                let end = offset + data.len()
+                if fin {
+                    match mut_stream.peer_final_size {
+                        .Some(existing) => {
+                            if existing != end {
+                                conn.streams.insert(stream_id, mut_stream)
+                                return .Err(quic_crypto_error("inconsistent final stream size"))
+                            }
+                        }
+                        .None => mut_stream.peer_final_size = .Some(end)
+                    }
+                }
+                match mut_stream.peer_final_size {
+                    .Some(final_size) => {
+                        if end > final_size {
+                            conn.streams.insert(stream_id, mut_stream)
+                            return .Err(quic_crypto_error("STREAM data exceeds final size"))
+                        }
+                    }
+                    .None => {}
+                }
+                let highest_delta = if end > mut_stream.recv_highest {
+                    end - mut_stream.recv_highest
+                } else {
+                    0
+                }
+                if highest_delta > 0 {
+                    match mut_stream.flow.on_received(highest_delta) {
+                        .Ok(upgrade) => {
+                            mut_stream.recv_highest = end
+                            match upgrade {
+                                .Some(limit) => conn.app_space.pending_frames.push(QuicFrame.MaxStreamData {
+                                    stream_id: stream_id
+                                    value: limit
+                                })
+                                .None => {}
+                            }
+                        }
+                        .Err(e) => {
+                            conn.streams.insert(stream_id, mut_stream)
+                            return .Err(e)
+                        }
+                    }
+                }
+                match conn.connection_flow.on_received(highest_delta) {
+                    .Ok(upgrade) => {
+                        match upgrade {
+                            .Some(limit) => conn.app_space.pending_frames.push(QuicFrame.MaxData { value: limit })
+                            .None => {}
+                        }
+                    }
+                    .Err(e) => {
+                        conn.streams.insert(stream_id, mut_stream)
+                        return .Err(e)
+                    }
+                }
+                match mut_stream.recv_reassembly.push(offset, data.view_of()) {
+                    .Ok(contiguous) => {
+                        if contiguous.len() > 0 {
+                            mut_stream.recv_data.push_bytes(contiguous.view_of())
+                        }
+                    }
+                    .Err(e) => {
+                        conn.streams.insert(stream_id, mut_stream)
+                        return .Err(e)
+                    }
+                }
+                if fin {
+                    mut_stream.peer_finished = true
+                }
+                conn.streams.insert(stream_id, mut_stream)
+            }
+            .ResetStream { stream_id, error_code, final_size } => {
+                let mut_stream = match conn.streams.shift_remove(stream_id) {
+                    .Some(value) => value
+                    .None => QuicStreamState.new(1_000_000, 1_000_000)
+                }
+                mut_stream.reset_code = .Some(error_code)
+                mut_stream.peer_final_size = .Some(final_size)
+                mut_stream.peer_finished = true
+                conn.streams.insert(stream_id, mut_stream)
+            }
+            .StopSending { stream_id, .. } => {
+                match conn.streams.shift_remove(stream_id) {
+                    .Some(mut_stream) => {
+                        mut_stream.send_fin = true
+                        mut_stream.reset_code = .Some(0)
+                        conn.streams.insert(stream_id, mut_stream)
+                    }
+                    .None => {}
+                }
+            }
+            .MaxData { value } => {
+                match conn.connection_flow.update_peer_limit(value) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                let ids = quic_conn_stream_ids(conn)
+                for j in 0..ids.len() {
+                    quic_conn_try_queue_stream(mut conn, ids[j])?
+                }
+            }
+            .MaxStreamData { stream_id, value } => {
+                match conn.streams.shift_remove(stream_id) {
+                    .Some(mut_stream) => {
+                        match mut_stream.flow.update_peer_limit(value) {
+                            .Ok(_) => {}
+                            .Err(e) => {
+                                conn.streams.insert(stream_id, mut_stream)
+                                return .Err(e)
+                            }
+                        }
+                        conn.streams.insert(stream_id, mut_stream)
+                        quic_conn_try_queue_stream(mut conn, stream_id)?
+                    }
+                    .None => {}
+                }
+            }
+            .MaxStreams { .. } => {}
+            .StreamDataBlocked { .. } => {}
+            .StreamsBlocked { .. } => {}
+            .DataBlocked { .. } => {}
+            .NewConnectionId { sequence, retire_prior_to, cid, reset_token } => {
+                match conn.peer_cids.clone() {
+                    .Some(manager) => {
+                        let mut_manager = manager.clone()
+                        match mut_manager.on_new_connection_id(
+                            sequence,
+                            retire_prior_to,
+                            cid.view_of(),
+                            reset_token.view_of(),
+                        ) {
+                            .Ok(retired) => {
+                                conn.peer_cids = .Some(mut_manager)
+                                for j in 0..retired.len() {
+                                    conn.app_space.pending_frames.push(QuicFrame.RetireConnectionId {
+                                        sequence: retired[j]
+                                    })
+                                }
+                            }
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .RetireConnectionId { sequence } => {
+                match conn.local_cids.clone() {
+                    .Some(manager) => {
+                        let mut_manager = manager.clone()
+                        let _ = mut_manager.retire(sequence)
+                        conn.local_cids = .Some(mut_manager)
+                    }
+                    .None => {}
+                }
+            }
+            .PathChallenge { data } => {
+                let mut_space = quic_conn_space_clone(conn, space_index)
+                mut_space.pending_frames.push(QuicFrame.PathResponse { data: data.clone() })
+                quic_conn_put_space(mut conn, space_index, mut_space)
+            }
+            .PathResponse { .. } => {}
+            .ConnectionClose { .. } => {
+                conn.closed = true
+            }
+            .HandshakeDone => {
+                conn.handshake_confirmed = true
+            }
+            .Datagram { data } => {
+                conn.received_datagrams.push(data.clone())
+            }
+            .NewToken { .. } => {}
+        }
+    }
+    .Ok(events)
+}
+
+priv fn quic_conn_stream_ids(conn: QuicConnection) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    let keys = conn.streams.keys_view()
+    for i in 0..keys.len() {
+        ids.push(keys[i].clone())
+    }
+    ids
+}
+
+// ---------------------------------------------------------------------------
+// Datagram receive / transmit.
+// ---------------------------------------------------------------------------
+
+priv fn quic_conn_handle_datagram_decrypt(
+    mut conn: QuicConnection,
+    now_ns: u64,
+    data: [u8],
+) -> Result<Vec<(u64, Vec<u8>)>, QuicCryptoError> {
+    let packets = quic_split_coalesced(data)?
+    let decrypted = Vec.new<(u64, Vec<u8>)>()
+    for pi in 0..packets.len() {
+        let packet = packets[pi].clone()
+        if packet.len() == 0 {
+            continue
+        }
+        let first = packet[0]
+        let mut_space_index: u64 = 0
+        let mut_payload: Vec<u8> = Vec.new<u8>()
+        let mut_pn: u64 = 0
+        let mut_long = true
+        if (first & 0x80) == 0 {
+            mut_long = false
+            mut_space_index = 2
+            let recv_state_opt = conn.app_recv_phase.clone()
+            let mut_state = match recv_state_opt {
+                .Some(value) => value
+                .None => return .Err(quic_crypto_error("no 1-RTT receive keys"))
+            }
+            let expected = match conn.app_space.largest_recv_pn {
+                .Some(value) => value + 1
+                .None => 0
+            }
+            let opened = match mut_state.open(
+                packet.view_of(),
+                conn.local_cid.len(),
+                expected,
+            ) {
+                .Ok(value) => value
+                .Err(e) => return .Err(e)
+            }
+            conn.app_recv_phase = .Some(mut_state)
+            mut_payload = opened.payload.clone()
+            mut_pn = opened.packet_number
+        } else {
+            let version: u32 = (packet[1].to_u64() << 24).to_u32()
+                | (packet[2].to_u64() << 16).to_u32()
+                | (packet[3].to_u64() << 8).to_u32()
+                | packet[4].to_u64().to_u32()
+            if version == 0 {
+                let vn = quic_parse_version_negotiation(packet.view_of())?
+                conn.version_negotiation = .Some(vn)
+                continue
+            }
+            let ptype: u64 = ((first & 0x30) >> 4).to_u64()
+            if ptype == QUIC_PACKET_RETRY {
+                if conn.is_server {
+                    return .Err(quic_crypto_error("server received Retry packet"))
+                }
+                let retry_info = quic_parse_retry_packet(packet.view_of())?
+                if !quic_verify_retry(conn.original_dcid.view_of(), packet.view_of()) {
+                    return .Err(quic_crypto_error("Retry integrity tag invalid"))
+                }
+                if !conn.retry_processed {
+                    conn.retry_processed = true
+                    conn.peer_cid = retry_info.scid.clone()
+                    conn.retry_token = retry_info.token.clone()
+                    // Re-send ClientHello in a new Initial packet with token.
+                    let mut_space = quic_conn_space_clone(conn, 0)
+                    mut_space.crypto_cursor = 0
+                    quic_conn_put_space(mut conn, 0, mut_space)
+                }
+                continue
+            }
+            if ptype != QUIC_PACKET_INITIAL && ptype != QUIC_PACKET_HANDSHAKE {
+                return .Err(quic_crypto_error("unsupported QUIC long packet type"))
+            }
+            let header = quic_parse_long_header(packet.view_of())?
+            if !conn.is_server {
+                if header.scid.len() > 0 {
+                    conn.peer_cid = header.scid.clone()
+                }
+            } else {
+                if header.scid.len() > 0 && conn.peer_cid.len() == 0 {
+                    conn.peer_cid = header.scid.clone()
+                }
+            }
+            if ptype == QUIC_PACKET_INITIAL {
+                mut_space_index = 0
+            } else {
+                mut_space_index = 1
+            }
+            let space_for_keys = quic_conn_space_clone(conn, mut_space_index)
+            let keys = match space_for_keys.recv_keys {
+                .Some(value) => value
+                .None => return .Err(quic_crypto_error("missing QUIC receive keys"))
+            }
+            let expected = match space_for_keys.largest_recv_pn {
+                .Some(value) => value + 1
+                .None => 0
+            }
+            let opened = match quic_unprotect_packet(
+                keys,
+                packet.view_of(),
+                header.pn_offset,
+                true,
+                expected,
+            ) {
+                .Ok(value) => value
+                .Err(e) => return .Err(e)
+            }
+            mut_payload = opened.payload.clone()
+            mut_pn = opened.packet_number
+        }
+        let mut_space = quic_conn_space_clone(conn, mut_space_index)
+        quic_space_record_received(mut mut_space, mut_pn)
+        quic_conn_put_space(mut conn, mut_space_index, mut_space)
+        decrypted.push((mut_space_index, mut_payload))
+        let _ = mut_long
+    }
+    let _ = now_ns
+    .Ok(decrypted)
+}
+
+/// Receives one UDP datagram at the client side, driving the TLS handshake and
+/// updating stream/recovery state. Returns decoded application-visible frames.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on decryption, framing, or TLS failure.
+pub fn quic_connection_handle_datagram_client(
+    mut conn: QuicConnection,
+    now_ns: u64,
+    data: [u8],
+) -> Result<Vec<QuicFrame>, QuicCryptoError> {
+    let decrypted = quic_conn_handle_datagram_decrypt(mut conn, now_ns, data)?
+    let events = Vec.new<QuicFrame>()
+    for i in 0..decrypted.len() {
+        let item = decrypted[i].clone()
+        if item.0 == 2 {
+            let frames = quic_decode_frames(item.1.view_of())?
+            let handled = quic_conn_handle_frames(mut conn, now_ns, item.0, frames)?
+            for j in 0..handled.len() {
+                events.push(handled[j].clone())
+            }
+        } else {
+            let frames = quic_decode_frames(item.1.view_of())?
+            let handled = quic_conn_handle_frames(mut conn, now_ns, item.0, frames)?
+            for j in 0..handled.len() {
+                events.push(handled[j].clone())
+            }
+        }
+    }
+    quic_conn_drive_tls_client(mut conn)?
+    quic_conn_sync_keys(mut conn)?
+    quic_conn_drain_tls_outgoing(mut conn)?
+    .Ok(events)
+}
+
+/// Receives one UDP datagram at the server side, driving the TLS handshake.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on decryption, framing, or TLS failure.
+pub fn quic_connection_handle_datagram_server(
+    mut conn: QuicConnection,
+    now_ns: u64,
+    data: [u8],
+) -> Result<Vec<QuicFrame>, QuicCryptoError> needs { std.sys.Random } {
+    let decrypted = quic_conn_handle_datagram_decrypt(mut conn, now_ns, data)?
+    let events = Vec.new<QuicFrame>()
+    for i in 0..decrypted.len() {
+        let item = decrypted[i].clone()
+        let frames = quic_decode_frames(item.1.view_of())?
+        let handled = quic_conn_handle_frames(mut conn, now_ns, item.0, frames)?
+        for j in 0..handled.len() {
+            events.push(handled[j].clone())
+        }
+    }
+    quic_conn_drive_tls_server(mut conn)?
+    quic_conn_sync_keys(mut conn)?
+    quic_conn_drain_tls_outgoing(mut conn)?
+    .Ok(events)
+}
+
+priv fn quic_conn_flush(
+    mut conn: QuicConnection,
+    now_ns: u64,
+) -> Result<Vec<Vec<u8>>, QuicCryptoError> {
+    let out = Vec.new<Vec<u8>>()
+    if conn.closed {
+        return .Ok(out)
+    }
+    for space_index in 0..3 {
+        let rounds: u64 = 0
+        while rounds < 16 {
+            let space = quic_conn_space_clone(conn, space_index)
+            let has_crypto = space.crypto_cursor < space.crypto_send.len()
+            let has_pending = space.retransmit_payload.len() > 0 || space.pending_frames.len() > 0
+            if !has_crypto && !has_pending && !space.ack_needed {
+                break
+            }
+            let has_keys = if space_index == 2 {
+                conn.app_send_phase.is_some()
+            } else {
+                space.send_keys.is_some()
+            }
+            if !has_keys {
+                break
+            }
+            let mut_working = space.clone()
+            let payload = Vec.new<u8>()
+            let retransmit = Vec.new<u8>()
+            let mut_ack_eliciting = false
+            if mut_working.ack_needed {
+                match quic_build_ack_frame(mut_working) {
+                    .Some(ack_frame) => {
+                        let encoded = quic_encode_frame(ack_frame)?
+                        payload.push_bytes(encoded.view_of())
+                    }
+                    .None => {}
+                }
+                mut_working.ack_needed = false
+            }
+            if mut_working.retransmit_payload.len() > 0 {
+                payload.push_bytes(mut_working.retransmit_payload.view_of())
+                retransmit.push_bytes(mut_working.retransmit_payload.view_of())
+                mut_working.retransmit_payload.clear()
+                mut_ack_eliciting = true
+            }
+            if mut_working.crypto_cursor < mut_working.crypto_send.len() {
+                let remaining = mut_working.crypto_send.len() - mut_working.crypto_cursor
+                let take = if remaining > 1000 { 1000 } else { remaining }
+                let data = Vec.with_capacity(take)
+                data.push_bytes(mut_working.crypto_send[mut_working.crypto_cursor..mut_working.crypto_cursor + take])
+                let encoded = quic_encode_frame(QuicFrame.Crypto {
+                    offset: mut_working.crypto_cursor
+                    data: data
+                })?
+                payload.push_bytes(encoded.view_of())
+                retransmit.push_bytes(encoded.view_of())
+                mut_working.crypto_cursor += take
+                mut_ack_eliciting = true
+            }
+            if mut_working.pending_frames.len() > 0 {
+                let frames = mut_working.pending_frames.clone()
+                mut_working.pending_frames.clear()
+                for i in 0..frames.len() {
+                    let encoded = quic_encode_frame(frames[i].clone())?
+                    payload.push_bytes(encoded.view_of())
+                    retransmit.push_bytes(encoded.view_of())
+                    mut_ack_eliciting = true
+                }
+            }
+            if payload.len() == 0 {
+                quic_conn_put_space(mut conn, space_index, mut_working)
+                break
+            }
+            // Ensure the protected packet is long enough for the 16-byte
+            // header-protection sample starting 4 bytes after the PN field.
+            while payload.len() < 2 {
+                payload.push(0)
+            }
+            let pn = mut_working.next_pn
+            mut_working.next_pn += 1
+            let packet = if space_index == 0 {
+                let keys = match mut_working.send_keys.clone() {
+                    .Some(value) => value
+                    .None => {
+                        quic_conn_put_space(mut conn, space_index, mut_working)
+                        return .Err(quic_crypto_error("missing Initial send keys"))
+                    }
+                }
+                let token = if conn.is_server { Vec.new<u8>() } else { conn.retry_token.clone() }
+                match quic_build_initial_packet(
+                    keys,
+                    conn.peer_cid.view_of(),
+                    conn.local_cid.view_of(),
+                    token.view_of(),
+                    pn,
+                    2,
+                    payload.view_of(),
+                    true,
+                ) {
+                    .Ok(value) => value
+                    .Err(e) => {
+                        quic_conn_put_space(mut conn, space_index, mut_working)
+                        return .Err(e)
+                    }
+                }
+            } else if space_index == 1 {
+                let keys = match mut_working.send_keys.clone() {
+                    .Some(value) => value
+                    .None => {
+                        quic_conn_put_space(mut conn, space_index, mut_working)
+                        return .Err(quic_crypto_error("missing Handshake send keys"))
+                    }
+                }
+                match quic_build_handshake_packet(
+                    keys,
+                    conn.peer_cid.view_of(),
+                    conn.local_cid.view_of(),
+                    pn,
+                    2,
+                    payload.view_of(),
+                    false,
+                ) {
+                    .Ok(value) => value
+                    .Err(e) => {
+                        quic_conn_put_space(mut conn, space_index, mut_working)
+                        return .Err(e)
+                    }
+                }
+            } else {
+                let state_opt = conn.app_send_phase.clone()
+                let mut_state = match state_opt {
+                    .Some(value) => value
+                    .None => {
+                        quic_conn_put_space(mut conn, space_index, mut_working)
+                        return .Err(quic_crypto_error("missing 1-RTT send keys"))
+                    }
+                }
+                let built = match mut_state.seal(
+                    conn.peer_cid.view_of(),
+                    false,
+                    pn,
+                    2,
+                    payload.view_of(),
+                ) {
+                    .Ok(value) => value
+                    .Err(e) => {
+                        quic_conn_put_space(mut conn, space_index, mut_working)
+                        return .Err(e)
+                    }
+                }
+                conn.app_send_phase = .Some(mut_state)
+                built
+            }
+            conn.recovery.on_packet_sent(
+                space_index,
+                pn,
+                now_ns,
+                packet.len(),
+                mut_ack_eliciting,
+                retransmit.view_of(),
+            )
+            match conn.cc.on_packet_sent(packet.len()) {
+                .Ok(_) => {}
+                .Err(_) => {
+                    // Recovery still tracks the packet; congestion accounting
+                    // remains advisory in this compact engine.
+                }
+            }
+            quic_conn_put_space(mut conn, space_index, mut_working)
+            out.push(packet)
+            rounds += 1
+        }
+    }
+    .Ok(out)
+}
+
+/// Collects all pending QUIC packets to transmit.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on packet protection failure.
+pub fn quic_connection_take_transmits(
+    mut conn: QuicConnection,
+    now_ns: u64,
+) -> Result<Vec<Vec<u8>>, QuicCryptoError> {
+    quic_conn_flush(mut conn, now_ns)
+}
+
+/// Advances loss recovery timers, requeuing lost frames for retransmission.
+/// Returns true if any packets were declared lost.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on internal state failure.
+pub fn quic_connection_on_timeout(
+    mut conn: QuicConnection,
+    now_ns: u64,
+) -> Result<bool, QuicCryptoError> {
+    let lost = conn.recovery.detect_lost_on_timeout(now_ns, 1)
+    let any = lost.len() > 0
+    for i in 0..lost.len() {
+        let packet = lost[i].clone()
+        match packet.space {
+            0 | 1 | 2 => {
+                let mut_space = quic_conn_space_clone(conn, packet.space)
+                mut_space.retransmit_payload.push_bytes(packet.retransmit_payload.view_of())
+                quic_conn_put_space(mut conn, packet.space, mut_space)
+                conn.cc.on_loss(packet.size, now_ns, conn.recovery.loss_delay_ns())
+            }
+            _ => {}
+        }
+    }
+    .Ok(any)
+}
+
+// ---------------------------------------------------------------------------
+// Server endpoint.
+// ---------------------------------------------------------------------------
+
+/// Stateless/server endpoint driving protected QUIC connections keyed by
+/// remote address, with optional Retry token and Version Negotiation support.
+pub struct QuicServerEndpoint {
+    priv config: ServerConfig
+    priv now_unix: i64
+    priv seed: Vec<u8>
+    priv retry_secret: Option<Vec<u8>>
+    priv retry_ttl_ns: u64
+    priv connections: Vec<(str, QuicConnection)>
+    priv cid_counter: u64
+}
+
+/// Creates a QUIC server endpoint with deterministic server-CID seed material.
+pub fn QuicServerEndpoint.new(
+    config: ServerConfig,
+    now_unix: i64,
+    seed: Vec<u8>,
+) -> QuicServerEndpoint {
+    QuicServerEndpoint {
+        config: config.clone()
+        now_unix: now_unix
+        seed: seed.clone()
+        retry_secret: .None
+        retry_ttl_ns: 10_000_000_000
+        connections: Vec.new<(str, QuicConnection)>()
+        cid_counter: 0
+    }
+}
+
+/// Enables stateless Retry tokens with the given HMAC secret (>=16 bytes).
+pub fn QuicServerEndpoint.with_retry_secret(
+    move endpoint: QuicServerEndpoint,
+    secret: Vec<u8>,
+) -> QuicServerEndpoint {
+    endpoint.retry_secret = .Some(secret.clone())
+    endpoint
+}
+
+/// Sets the Retry token lifetime in nanoseconds.
+pub fn QuicServerEndpoint.with_retry_ttl(
+    move endpoint: QuicServerEndpoint,
+    ttl_ns: u64,
+) -> QuicServerEndpoint {
+    endpoint.retry_ttl_ns = ttl_ns
+    endpoint
+}
+
+priv fn quic_endpoint_server_cid(
+    endpoint: QuicServerEndpoint,
+    odcid: [u8],
+    client_addr: [u8],
+) -> Vec<u8> {
+    let input = Vec.with_capacity(endpoint.seed.len() + odcid.len() + client_addr.len() + 8)
+    input.push_bytes(endpoint.seed.view_of())
+    input.push_bytes(odcid)
+    input.push_bytes(client_addr)
+    input.push_u64_be(endpoint.cid_counter)
+    let digest = std.crypto.sha256(input.view_of())
+    let out = Vec.with_capacity(8)
+    for i in 0..8 {
+        out.push(digest[i])
+    }
+    out
+}
+
+priv fn quic_addr_bytes(addr: std.sys.SocketAddr) -> Vec<u8> {
+    let text = std.sys.SocketAddr.text(addr)
+    let out = Vec.with_capacity(text.len())
+    out.push_bytes(std.bytes.of_str(text).view_of())
+    out
+}
+
+/// Handles one received UDP datagram at the server endpoint, creating a
+/// protected connection, issuing Retry or Version Negotiation as required,
+/// and returning transmit `(remote, datagram)` pairs.
+///
+/// # Errors
+/// Returns [`QuicCryptoError`] on malformed input or crypto/TLS failure.
+pub fn QuicServerEndpoint.handle_datagram(
+    mut endpoint: QuicServerEndpoint,
+    now_ns: u64,
+    remote: std.sys.SocketAddr,
+    data: [u8],
+) -> Result<Vec<(std.sys.SocketAddr, Vec<u8>)>, QuicCryptoError> needs { std.sys.Random } {
+    let transmits = Vec.new<(std.sys.SocketAddr, Vec<u8>)>()
+    if data.len() < 7 || (data[0] & 0x80) == 0 {
+        return .Err(quic_crypto_error("server expected a long-header QUIC packet"))
+    }
+    let version: u32 = (data[1].to_u64() << 24).to_u32()
+        | (data[2].to_u64() << 16).to_u32()
+        | (data[3].to_u64() << 8).to_u32()
+        | data[4].to_u64().to_u32()
+    if version != QUIC_VERSION_1 {
+        // Version Negotiation: echo client's DCID/SCID swapped.
+        let dcid_len = data[5].to_u64()
+        if dcid_len > 20 || 6 + dcid_len >= data.len() {
+            return .Err(quic_crypto_error("malformed client long header"))
+        }
+        let client_dcid = Vec.with_capacity(dcid_len)
+        client_dcid.push_bytes(data[6..6 + dcid_len])
+        let s_pos = 6 + dcid_len
+        let scid_len = data[s_pos].to_u64()
+        if scid_len > 20 || s_pos + 1 + scid_len > data.len() {
+            return .Err(quic_crypto_error("malformed client SCID"))
+        }
+        let client_scid = Vec.with_capacity(scid_len)
+        client_scid.push_bytes(data[s_pos + 1..s_pos + 1 + scid_len])
+        let versions = Vec.new<u32>()
+        versions.push(QUIC_VERSION_1)
+        let vn = quic_build_version_negotiation(
+            client_scid.view_of(),
+            client_dcid.view_of(),
+            versions,
+        )?
+        transmits.push((remote, vn))
+        return .Ok(transmits)
+    }
+    let first_info = quic_parse_long_header(data)?
+    let remote_key = std.sys.SocketAddr.text(remote)
+    // Find existing connection.
+    let mut_found_index: Option<u64> = .None
+    for i in 0..endpoint.connections.len() {
+        if endpoint.connections[i].0 == remote_key {
+            mut_found_index = .Some(i)
+        }
+    }
+    match mut_found_index {
+        .Some(index) => {
+            let pair = endpoint.connections[index].clone()
+            let mut_conn = pair.1
+            let outcome = quic_connection_handle_datagram_server(mut mut_conn, now_ns, data)
+            let events = match outcome {
+                .Ok(value) => value
+                .Err(e) => {
+                    endpoint.connections[index] = (remote_key, mut_conn)
+                    return .Err(e)
+                }
+            }
+            let _ = events
+            let pkts = match quic_connection_take_transmits(mut mut_conn, now_ns) {
+                .Ok(value) => value
+                .Err(e) => {
+                    endpoint.connections[index] = (remote_key, mut_conn)
+                    return .Err(e)
+                }
+            }
+            for i in 0..pkts.len() {
+                transmits.push((remote, pkts[i].clone()))
+            }
+            endpoint.connections[index] = (remote_key, mut_conn)
+            return .Ok(transmits)
+        }
+        .None => {}
+    }
+    if first_info.packet_type != QUIC_PACKET_INITIAL {
+        return .Err(quic_crypto_error("first QUIC packet must be Initial"))
+    }
+    let remote_bytes = quic_addr_bytes(remote)
+    let original_dcid = match endpoint.retry_secret.clone() {
+        .Some(secret) => {
+            if first_info.token.len() == 0 {
+                let token = quic_retry_token_issue(
+                    secret.view_of(),
+                    first_info.dcid.view_of(),
+                    remote_bytes.view_of(),
+                    now_ns,
+                    endpoint.retry_ttl_ns,
+                )?
+                endpoint.cid_counter += 1
+                let server_cid = quic_endpoint_server_cid(
+                    endpoint,
+                    first_info.dcid.view_of(),
+                    remote_bytes.view_of(),
+                )
+                let retry = quic_build_retry(
+                    first_info.dcid.view_of(),
+                    first_info.scid.view_of(),
+                    server_cid.view_of(),
+                    token.view_of(),
+                )?
+                transmits.push((remote, retry))
+                return .Ok(transmits)
+            }
+            match quic_retry_token_validate(
+                secret.view_of(),
+                first_info.token.view_of(),
+                remote_bytes.view_of(),
+                now_ns,
+            ) {
+                .Ok(value) => value.odcid.clone()
+                .Err(e) => return .Err(e)
+            }
+        }
+        .None => first_info.dcid.clone()
+    }
+    let mut_peer_cid = first_info.scid.clone()
+    endpoint.cid_counter += 1
+    let local_cid = if endpoint.retry_secret.is_some() {
+        first_info.dcid.clone()
+    } else {
+        quic_endpoint_server_cid(endpoint, original_dcid.view_of(), remote_bytes.view_of())
+    }
+    let seed = endpoint.seed.clone()
+    let mut_conn = QuicConnection.server(
+        endpoint.now_unix,
+        endpoint.config.clone(),
+        remote,
+        original_dcid.view_of(),
+        local_cid.view_of(),
+        mut_peer_cid.view_of(),
+        seed,
+    )?
+    let _ = quic_connection_handle_datagram_server(mut mut_conn, now_ns, data)?
+    let pkts = quic_connection_take_transmits(mut mut_conn, now_ns)?
+    for i in 0..pkts.len() {
+        transmits.push((remote, pkts[i].clone()))
+    }
+    endpoint.connections.push((remote_key, mut_conn))
+    .Ok(transmits)
+}
+
+/// Gets a connection by remote address text (diagnostics/tests).
+pub fn QuicServerEndpoint.connection_count(endpoint: QuicServerEndpoint) -> u64 {
+    endpoint.connections.len()
+}
