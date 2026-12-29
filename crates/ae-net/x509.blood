@@ -1,0 +1,1448 @@
+namespace ae.net
+
+// Clean-room DER / X.509 certificate parsing and server-certificate chain
+// verification for Aux Engine's TLS control plane.
+//
+// Implements: DER TLV parsing, X.509 TBSCertificate/Name/Validity/SPKI,
+// BasicConstraints (CA + pathLenConstraint), KeyUsage.keyCertSign,
+// SubjectAltName dNSName/iPAddress, SubjectKeyIdentifier,
+// AuthorityKeyIdentifier, CommonName extraction, RFC 6125 DNS wildcard and
+// IP hostname matching, UTCTime/GeneralizedTime conversion, and signature
+// verification for RSA PKCS#1 v1.5 (SHA-256/384/512) and ECDSA P-256
+// SHA-256 using `ae.storage.crypto`.
+//
+// Gaps: no CRL/OCSP/revocation, no name constraints/policy processing, no
+// Ed25519 or PSS certificate signatures, no P-384 certificate signatures,
+// and no platform trust store loader (roots are explicit).
+//
+// Spec: RFC 5280 (X.509), RFC 6125 (server identity), RFC 8446 §4.4.2.
+
+/// X.509 parse, signature, validity, or chain verification failure.
+@derive(Eq)
+pub struct X509Error {
+    /// Human-readable failure reason.
+    pub message: str
+}
+
+impl std.Show for X509Error {
+    pub fn show(err: X509Error, mut out: str) {
+        out.push(err.message)
+    }
+}
+
+priv fn x509_error(message: str) -> X509Error {
+    X509Error { message: message.clone() }
+}
+
+/// Parsed DER TLV position inside one certificate buffer.
+priv struct X509Tlv {
+    tag: u8
+    start: u64
+    body: u64
+    end: u64
+}
+
+priv fn x509_copy(data: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(to - from)
+    out.push_bytes(data[from..to])
+    out
+}
+
+priv fn x509_der_next(
+    data: [u8],
+    pos: u64,
+    limit: u64,
+) -> Result<(X509Tlv, u64), X509Error> {
+    if pos >= limit {
+        return .Err(x509_error("DER: unexpected end of input"))
+    }
+    let tag = data[pos]
+    // High-tag-number form is not needed for X.509 structures we parse.
+    if (tag & 0x1F) == 0x1F {
+        return .Err(x509_error("DER: unsupported high tag number"))
+    }
+    let cursor: u64 = pos + 1
+    if cursor >= limit {
+        return .Err(x509_error("DER: truncated length"))
+    }
+    let first = data[cursor]
+    cursor += 1
+    let len: u64 = if (first & 0x80) == 0 {
+        first.to_u64()
+    } else {
+        let count = (first & 0x7F).to_u64()
+        if count == 0 {
+            return .Err(x509_error("DER: indefinite length not allowed"))
+        }
+        if count > 4 {
+            return .Err(x509_error("DER: length too large"))
+        }
+        if cursor + count > limit {
+            return .Err(x509_error("DER: truncated long length"))
+        }
+        if data[cursor] == 0 {
+            return .Err(x509_error("DER: non-minimal length"))
+        }
+        let value: u64 = 0
+        for i in 0..count {
+            value = (value << 8) | data[cursor + i].to_u64()
+        }
+        cursor += count
+        if value < 128 {
+            return .Err(x509_error("DER: non-minimal short length"))
+        }
+        value
+    }
+    if cursor + len > limit {
+        return .Err(x509_error("DER: element overruns buffer"))
+    }
+    .Ok((X509Tlv { tag: tag, start: pos, body: cursor, end: cursor + len }, cursor + len))
+}
+
+priv fn x509_expect(
+    data: [u8],
+    pos: u64,
+    limit: u64,
+    tag: u8,
+) -> Result<X509Tlv, X509Error> {
+    let parsed = match x509_der_next(data, pos, limit) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    if parsed.0.tag != tag {
+        return .Err(x509_error("DER: unexpected tag"))
+    }
+    .Ok(parsed.0)
+}
+
+priv fn x509_parse_oid(data: [u8], tlv: X509Tlv) -> Result<Vec<u8>, X509Error> {
+    if tlv.tag != 0x06 || tlv.end == tlv.body {
+        return .Err(x509_error("DER: malformed OID"))
+    }
+    .Ok(x509_copy(data, tlv.body, tlv.end))
+}
+
+priv fn x509_oid_is(oid: [u8], expected: [u8]) -> bool {
+    std.slice.eq(oid, expected)
+}
+
+priv fn x509_parse_bool(data: [u8], tlv: X509Tlv) -> Result<bool, X509Error> {
+    if tlv.tag != 0x01 || tlv.end - tlv.body != 1 {
+        return .Err(x509_error("DER: malformed BOOLEAN"))
+    }
+    let value = data[tlv.body]
+    if value == 0 {
+        .Ok(false)
+    } else if value == 0xFF {
+        .Ok(true)
+    } else {
+        .Err(x509_error("DER: non-canonical BOOLEAN"))
+    }
+}
+
+priv fn x509_parse_uint(data: [u8], tlv: X509Tlv) -> Result<u64, X509Error> {
+    if tlv.tag != 0x02 || tlv.end == tlv.body {
+        return .Err(x509_error("DER: malformed INTEGER"))
+    }
+    let len = tlv.end - tlv.body
+    if len > 8 {
+        return .Err(x509_error("DER: INTEGER too large"))
+    }
+    if data[tlv.body] & 0x80 != 0 {
+        return .Err(x509_error("DER: negative INTEGER"))
+    }
+    let value: u64 = 0
+    for i in 0..len {
+        value = (value << 8) | data[tlv.body + i].to_u64()
+    }
+    .Ok(value)
+}
+
+priv fn x509_decimal_digit(byte: u8) -> Result<u64, X509Error> {
+    if byte < '0' || byte > '9' {
+        return .Err(x509_error("time: non-digit"))
+    }
+    .Ok((byte - '0').to_u64())
+}
+
+priv fn x509_two_digits(data: [u8], at: u64) -> Result<u64, X509Error> {
+    let tens = x509_decimal_digit(data[at])?
+    let ones = x509_decimal_digit(data[at + 1])?
+    .Ok(tens * 10 + ones)
+}
+
+priv fn x509_four_digits(data: [u8], at: u64) -> Result<u64, X509Error> {
+    let a = x509_two_digits(data, at)?
+    let b = x509_two_digits(data, at + 2)?
+    .Ok(a * 100 + b)
+}
+
+priv fn x509_ymdhms_to_unix(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> i64 {
+    // Howard Hinnant's civil-from-days inverse (days from 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + hour * 3600 + minute * 60 + second
+}
+
+priv fn x509_parse_time(data: [u8], tlv: X509Tlv) -> Result<i64, X509Error> {
+    let len = tlv.end - tlv.body
+    if tlv.tag == 0x17 {
+        // UTCTime: YYMMDDHHMMSSZ
+        if len != 13 || data[tlv.body + 12] != 'Z' {
+            return .Err(x509_error("time: malformed UTCTime"))
+        }
+        let yy = x509_two_digits(data, tlv.body)?
+        let year = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+        let month = x509_two_digits(data, tlv.body + 2)?
+        let day = x509_two_digits(data, tlv.body + 4)?
+        let hour = x509_two_digits(data, tlv.body + 6)?
+        let minute = x509_two_digits(data, tlv.body + 8)?
+        let second = x509_two_digits(data, tlv.body + 10)?
+        return x509_validate_time(year, month, day, hour, minute, second)
+    }
+    if tlv.tag == 0x18 {
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        if len != 15 || data[tlv.body + 14] != 'Z' {
+            return .Err(x509_error("time: malformed GeneralizedTime"))
+        }
+        let year = x509_four_digits(data, tlv.body)?
+        let month = x509_two_digits(data, tlv.body + 4)?
+        let day = x509_two_digits(data, tlv.body + 6)?
+        let hour = x509_two_digits(data, tlv.body + 8)?
+        let minute = x509_two_digits(data, tlv.body + 10)?
+        let second = x509_two_digits(data, tlv.body + 12)?
+        return x509_validate_time(year, month, day, hour, minute, second)
+    }
+    .Err(x509_error("time: unexpected tag"))
+}
+
+priv fn x509_validate_time(
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+) -> Result<i64, X509Error> {
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+        return .Err(x509_error("time: field out of range"))
+    }
+    .Ok(x509_ymdhms_to_unix(
+        year.to_i64(),
+        month.to_i64(),
+        day.to_i64(),
+        hour.to_i64(),
+        minute.to_i64(),
+        second.to_i64(),
+    ))
+}
+
+/// Parsed X.509 server certificate fields needed by TLS verification.
+pub struct X509Certificate {
+    /// Full DER encoding of the certificate.
+    pub der: Vec<u8>
+    /// Raw TBSCertificate DER (the signed bytes).
+    pub tbs_der: Vec<u8>
+    /// Serial number content bytes.
+    pub serial: Vec<u8>
+    /// Raw issuer Name DER.
+    pub issuer_der: Vec<u8>
+    /// Raw subject Name DER.
+    pub subject_der: Vec<u8>
+    /// Validity notBefore as Unix seconds.
+    pub not_before: i64
+    /// Validity notAfter as Unix seconds.
+    pub not_after: i64
+    /// Raw SubjectPublicKeyInfo DER.
+    pub spki_der: Vec<u8>
+    /// SubjectPublicKeyInfo algorithm OID value bytes.
+    pub spki_algorithm: Vec<u8>
+    /// Interior algorithm OID value bytes (EC curve) if present.
+    pub spki_parameters: Option<Vec<u8>>
+    /// Signature algorithm OID value bytes.
+    pub signature_algorithm: Vec<u8>
+    /// Signature value bytes (BIT STRING without unused-bits prefix).
+    pub signature: Vec<u8>
+    /// BasicConstraints cA value.
+    pub is_ca: bool
+    /// BasicConstraints pathLenConstraint if present.
+    pub path_len: Option<u64>
+    /// Whether KeyUsage extension was present.
+    pub has_key_usage: bool
+    /// KeyUsage.keyCertSign bit (only meaningful when KeyUsage is present).
+    pub can_sign_certs: bool
+    /// SubjectAltName dNSName entries.
+    pub dns_names: Vec<str>
+    /// SubjectAltName iPAddress entries (4 or 16 raw bytes each).
+    pub ip_addresses: Vec<Vec<u8>>
+    /// SubjectKeyIdentifier value if present.
+    pub subject_key_id: Option<Vec<u8>>
+    /// AuthorityKeyIdentifier keyIdentifier if present.
+    pub authority_key_id: Option<Vec<u8>>
+    /// Subject CommonName if present.
+    pub common_name: Option<str>
+}
+
+fn x509_empty_cert() -> X509Certificate {
+    X509Certificate {
+        der: Vec.new<u8>()
+        tbs_der: Vec.new<u8>()
+        serial: Vec.new<u8>()
+        issuer_der: Vec.new<u8>()
+        subject_der: Vec.new<u8>()
+        not_before: 0
+        not_after: 0
+        spki_der: Vec.new<u8>()
+        spki_algorithm: Vec.new<u8>()
+        spki_parameters: .None
+        signature_algorithm: Vec.new<u8>()
+        signature: Vec.new<u8>()
+        is_ca: false
+        path_len: .None
+        has_key_usage: false
+        can_sign_certs: false
+        dns_names: Vec.new<str>()
+        ip_addresses: Vec.new<Vec<u8>>()
+        subject_key_id: .None
+        authority_key_id: .None
+        common_name: .None
+    }
+}
+
+priv fn x509_parse_name_cn(data: [u8], name: X509Tlv) -> Option<str> {
+    let cn_oid: Vec<u8> = [0x55, 0x04, 0x03]
+    let pos: u64 = name.body
+    while pos < name.end {
+        let rdn = match x509_der_next(data, pos, name.end) {
+            .Ok(v) => v.0
+            .Err(_) => return .None
+        }
+        pos = match x509_der_next(data, pos, name.end) {
+            .Ok(v) => v.1
+            .Err(_) => return .None
+        }
+        if rdn.tag != 0x31 {
+            continue
+        }
+        let rpos = rdn.body
+        while rpos < rdn.end {
+            let atv = match x509_der_next(data, rpos, rdn.end) {
+                .Ok(v) => v.0
+                .Err(_) => return .None
+            }
+            rpos = match x509_der_next(data, rpos, rdn.end) {
+                .Ok(v) => v.1
+                .Err(_) => return .None
+            }
+            if atv.tag != 0x30 {
+                continue
+            }
+            let apos = atv.body
+            if apos >= atv.end {
+                continue
+            }
+            let oid_tlv = match x509_der_next(data, apos, atv.end) {
+                .Ok(v) => v.0
+                .Err(_) => return .None
+            }
+            apos = match x509_der_next(data, apos, atv.end) {
+                .Ok(v) => v.1
+                .Err(_) => return .None
+            }
+            let oid = match x509_parse_oid(data, oid_tlv) {
+                .Ok(v) => v
+                .Err(_) => return .None
+            }
+            if !x509_oid_is(oid.view_of(), cn_oid.view_of()) || apos >= atv.end {
+                continue
+            }
+            let val = match x509_der_next(data, apos, atv.end) {
+                .Ok(v) => v.0
+                .Err(_) => return .None
+            }
+            if val.tag == 0x0C || val.tag == 0x13 || val.tag == 0x16 {
+                match try std.text.from_utf8_slice(data[val.body..val.end]) {
+                    .Ok(text) => return .Some(text)
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn x509_parse_san(data: [u8], ext: X509Tlv, mut cert: X509Certificate) -> Result<(), X509Error> {
+    if ext.tag != 0x04 {
+        return .Err(x509_error("extension: SAN is not an OCTET STRING"))
+    }
+    let seq = match x509_der_next(data, ext.body, ext.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    if seq.tag != 0x30 || seq.end != ext.end {
+        return .Err(x509_error("extension: malformed SAN sequence"))
+    }
+    let pos = seq.body
+    while pos < seq.end {
+        let gn = match x509_der_next(data, pos, seq.end) {
+            .Ok(v) => v.0
+            .Err(e) => return .Err(e)
+        }
+        pos = match x509_der_next(data, pos, seq.end) {
+            .Ok(v) => v.1
+            .Err(e) => return .Err(e)
+        }
+        if gn.tag == 0x82 {
+            match try std.text.from_utf8_slice(data[gn.body..gn.end]) {
+                .Ok(text) => cert.dns_names.push(text)
+                .Err(_) => return .Err(x509_error("extension: non-UTF8 dNSName"))
+            }
+        } else if gn.tag == 0x87 {
+            let len = gn.end - gn.body
+            if len != 4 && len != 16 {
+                return .Err(x509_error("extension: invalid iPAddress length"))
+            }
+            cert.ip_addresses.push(x509_copy(data, gn.body, gn.end))
+        }
+    }
+    .Ok(())
+}
+
+priv fn x509_parse_basic_constraints(
+    data: [u8],
+    ext: X509Tlv,
+    mut cert: X509Certificate,
+) -> Result<(), X509Error> {
+    if ext.tag != 0x04 {
+        return .Err(x509_error("extension: basicConstraints is not an OCTET STRING"))
+    }
+    let seq = match x509_der_next(data, ext.body, ext.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    if seq.tag != 0x30 || seq.end != ext.end {
+        return .Err(x509_error("extension: malformed basicConstraints"))
+    }
+    let pos = seq.body
+    if pos < seq.end {
+        let peek = data[pos]
+        if peek == 0x01 {
+            let bool_tlv = match x509_der_next(data, pos, seq.end) {
+                .Ok(v) => v.0
+                .Err(e) => return .Err(e)
+            }
+            pos = match x509_der_next(data, pos, seq.end) {
+                .Ok(v) => v.1
+                .Err(e) => return .Err(e)
+            }
+            cert.is_ca = x509_parse_bool(data, bool_tlv)?
+        }
+    }
+    if pos < seq.end {
+        let int_tlv = match x509_der_next(data, pos, seq.end) {
+            .Ok(v) => v.0
+            .Err(e) => return .Err(e)
+        }
+        if int_tlv.tag == 0x02 {
+            cert.path_len = .Some(x509_parse_uint(data, int_tlv)?)
+        }
+    }
+    .Ok(())
+}
+
+priv fn x509_parse_key_usage(data: [u8], ext: X509Tlv, mut cert: X509Certificate) -> Result<(), X509Error> {
+    if ext.tag != 0x04 {
+        return .Err(x509_error("extension: keyUsage is not an OCTET STRING"))
+    }
+    let bits = match x509_der_next(data, ext.body, ext.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    if bits.tag != 0x03 || bits.end != ext.end || bits.end - bits.body < 2 || bits.end - bits.body > 3 {
+        return .Err(x509_error("extension: malformed keyUsage BIT STRING"))
+    }
+    let content = bits.end - bits.body - 1
+    if bits.end - bits.body == 2 && data[bits.body] == 0 {
+        // Empty BIT STRING is legal; no usage bits set.
+    }
+    if content > 0 {
+        let byte0 = data[bits.body + 1]
+        cert.can_sign_certs = (byte0 & 0x04) != 0
+    }
+    cert.has_key_usage = true
+    .Ok(())
+}
+
+priv fn x509_parse_ski(data: [u8], ext: X509Tlv, mut cert: X509Certificate) -> Result<(), X509Error> {
+    if ext.tag != 0x04 {
+        return .Err(x509_error("extension: SKI is not an OCTET STRING"))
+    }
+    let inner = match x509_der_next(data, ext.body, ext.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    if inner.tag != 0x04 || inner.end != ext.end {
+        return .Err(x509_error("extension: malformed SKI"))
+    }
+    cert.subject_key_id = .Some(x509_copy(data, inner.body, inner.end))
+    .Ok(())
+}
+
+priv fn x509_parse_aki(data: [u8], ext: X509Tlv, mut cert: X509Certificate) -> Result<(), X509Error> {
+    if ext.tag != 0x04 {
+        return .Err(x509_error("extension: AKI is not an OCTET STRING"))
+    }
+    let seq = match x509_der_next(data, ext.body, ext.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    if seq.tag != 0x30 || seq.end != ext.end {
+        return .Err(x509_error("extension: malformed AKI"))
+    }
+    let pos = seq.body
+    while pos < seq.end {
+        let item = match x509_der_next(data, pos, seq.end) {
+            .Ok(v) => v.0
+            .Err(e) => return .Err(e)
+        }
+        pos = match x509_der_next(data, pos, seq.end) {
+            .Ok(v) => v.1
+            .Err(e) => return .Err(e)
+        }
+        if item.tag == 0x80 {
+            cert.authority_key_id = .Some(x509_copy(data, item.body, item.end))
+            return .Ok(())
+        }
+    }
+    .Ok(())
+}
+
+priv fn x509_parse_extensions(data: [u8], tlv: X509Tlv, mut cert: X509Certificate) -> Result<(), X509Error> {
+    if tlv.tag != 0xA3 {
+        return .Err(x509_error("extensions: unexpected tag"))
+    }
+    let seq = match x509_der_next(data, tlv.body, tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    if seq.tag != 0x30 || seq.end != tlv.end {
+        return .Err(x509_error("extensions: malformed sequence"))
+    }
+    let oid_basic: Vec<u8> = [0x55, 0x1D, 0x13]
+    let oid_san: Vec<u8> = [0x55, 0x1D, 0x11]
+    let oid_sku: Vec<u8> = [0x55, 0x1D, 0x0F]
+    let oid_ski: Vec<u8> = [0x55, 0x1D, 0x0E]
+    let oid_aki: Vec<u8> = [0x55, 0x1D, 0x23]
+    let pos = seq.body
+    while pos < seq.end {
+        let ext = match x509_der_next(data, pos, seq.end) {
+            .Ok(v) => v.0
+            .Err(e) => return .Err(e)
+        }
+        pos = match x509_der_next(data, pos, seq.end) {
+            .Ok(v) => v.1
+            .Err(e) => return .Err(e)
+        }
+        if ext.tag != 0x30 {
+            return .Err(x509_error("extension: entry is not a SEQUENCE"))
+        }
+        let epos = ext.body
+        if epos >= ext.end {
+            return .Err(x509_error("extension: empty entry"))
+        }
+        let oid_tlv = match x509_der_next(data, epos, ext.end) {
+            .Ok(v) => v.0
+            .Err(e) => return .Err(e)
+        }
+        epos = match x509_der_next(data, epos, ext.end) {
+            .Ok(v) => v.1
+            .Err(e) => return .Err(e)
+        }
+        let oid = x509_parse_oid(data, oid_tlv)?
+        // Optional critical BOOLEAN.
+        if epos < ext.end && data[epos] == 0x01 {
+            let crit = match x509_der_next(data, epos, ext.end) {
+                .Ok(v) => v.0
+                .Err(e) => return .Err(e)
+            }
+            let _ = x509_parse_bool(data, crit)?
+            epos = match x509_der_next(data, epos, ext.end) {
+                .Ok(v) => v.1
+                .Err(e) => return .Err(e)
+            }
+        }
+        if epos >= ext.end {
+            return .Err(x509_error("extension: missing extnValue"))
+        }
+        let value = match x509_der_next(data, epos, ext.end) {
+            .Ok(v) => v.0
+            .Err(e) => return .Err(e)
+        }
+        if value.tag != 0x04 {
+            return .Err(x509_error("extension: extnValue is not an OCTET STRING"))
+        }
+        if x509_oid_is(oid.view_of(), oid_basic.view_of()) {
+            x509_parse_basic_constraints(data, value, mut cert)?
+        } else if x509_oid_is(oid.view_of(), oid_san.view_of()) {
+            x509_parse_san(data, value, mut cert)?
+        } else if x509_oid_is(oid.view_of(), oid_sku.view_of()) {
+            x509_parse_key_usage(data, value, mut cert)?
+        } else if x509_oid_is(oid.view_of(), oid_ski.view_of()) {
+            x509_parse_ski(data, value, mut cert)?
+        } else if x509_oid_is(oid.view_of(), oid_aki.view_of()) {
+            x509_parse_aki(data, value, mut cert)?
+        }
+    }
+    .Ok(())
+}
+
+/// Parses one DER-encoded X.509 certificate.
+pub fn x509_parse_certificate(der: [u8]) -> Result<X509Certificate, X509Error> {
+    let cert = x509_empty_cert()
+    cert.der = x509_copy(der, 0, der.len())
+    let outer = match x509_der_next(der, 0, der.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if outer.0.tag != 0x30 || outer.1 != der.len() {
+        return .Err(x509_error("certificate: outer sequence malformed or trailing data"))
+    }
+    let cert_tlv = outer.0
+    let pos = cert_tlv.body
+    // TBSCertificate
+    if pos >= cert_tlv.end {
+        return .Err(x509_error("certificate: missing tbsCertificate"))
+    }
+    let tbs = match x509_der_next(der, pos, cert_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    pos = match x509_der_next(der, pos, cert_tlv.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if tbs.tag != 0x30 {
+        return .Err(x509_error("certificate: tbsCertificate is not a SEQUENCE"))
+    }
+    cert.tbs_der = x509_copy(der, tbs.start, tbs.end)
+    // signatureAlgorithm
+    if pos >= cert_tlv.end {
+        return .Err(x509_error("certificate: missing signatureAlgorithm"))
+    }
+    let sig_alg_tlv = match x509_der_next(der, pos, cert_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    pos = match x509_der_next(der, pos, cert_tlv.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if sig_alg_tlv.tag != 0x30 || sig_alg_tlv.end == sig_alg_tlv.body {
+        return .Err(x509_error("certificate: malformed signatureAlgorithm"))
+    }
+    let outer_alg_oid = match x509_der_next(der, sig_alg_tlv.body, sig_alg_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    cert.signature_algorithm = x509_parse_oid(der, outer_alg_oid)?
+    // signatureValue
+    if pos >= cert_tlv.end {
+        return .Err(x509_error("certificate: missing signatureValue"))
+    }
+    let sig_tlv = match x509_der_next(der, pos, cert_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    pos = match x509_der_next(der, pos, cert_tlv.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if sig_tlv.tag != 0x03 || sig_tlv.end <= sig_tlv.body + 1 || der[sig_tlv.body] != 0 {
+        return .Err(x509_error("certificate: malformed signatureValue"))
+    }
+    if pos != cert_tlv.end {
+        return .Err(x509_error("certificate: trailing fields"))
+    }
+    cert.signature = x509_copy(der, sig_tlv.body + 1, sig_tlv.end)
+
+    // TBSCertificate fields.
+    let tpos = tbs.body
+    if tpos < tbs.end && der[tpos] == 0xA0 {
+        let version_wrap = match x509_der_next(der, tpos, tbs.end) {
+            .Ok(v) => v.0
+            .Err(e) => return .Err(e)
+        }
+        tpos = match x509_der_next(der, tpos, tbs.end) {
+            .Ok(v) => v.1
+            .Err(e) => return .Err(e)
+        }
+        let version = x509_expect(der, version_wrap.body, version_wrap.end, 0x02)?
+        let version_num = x509_parse_uint(der, version)?
+        if version_num > 2 {
+            return .Err(x509_error("certificate: unsupported version"))
+        }
+    }
+    // serialNumber
+    if tpos >= tbs.end {
+        return .Err(x509_error("certificate: missing serialNumber"))
+    }
+    let serial_tlv = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    tpos = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if serial_tlv.tag != 0x02 || serial_tlv.end == serial_tlv.body {
+        return .Err(x509_error("certificate: malformed serialNumber"))
+    }
+    cert.serial = x509_copy(der, serial_tlv.body, serial_tlv.end)
+    // tbs signature AlgorithmIdentifier
+    if tpos >= tbs.end {
+        return .Err(x509_error("certificate: missing tbs signature algorithm"))
+    }
+    let tbs_alg_tlv = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    tpos = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if tbs_alg_tlv.tag != 0x30 || tbs_alg_tlv.end == tbs_alg_tlv.body {
+        return .Err(x509_error("certificate: malformed tbs signature algorithm"))
+    }
+    let tbs_alg_oid_tlv = match x509_der_next(der, tbs_alg_tlv.body, tbs_alg_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    let tbs_alg_oid = x509_parse_oid(der, tbs_alg_oid_tlv)?
+    if !x509_oid_is(tbs_alg_oid.view_of(), cert.signature_algorithm.view_of()) {
+        return .Err(x509_error("certificate: signature algorithm mismatch"))
+    }
+    // issuer
+    if tpos >= tbs.end {
+        return .Err(x509_error("certificate: missing issuer"))
+    }
+    let issuer_tlv = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    tpos = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if issuer_tlv.tag != 0x30 {
+        return .Err(x509_error("certificate: issuer is not a SEQUENCE"))
+    }
+    cert.issuer_der = x509_copy(der, issuer_tlv.start, issuer_tlv.end)
+    // validity
+    if tpos >= tbs.end {
+        return .Err(x509_error("certificate: missing validity"))
+    }
+    let validity_tlv = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    tpos = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if validity_tlv.tag != 0x30 {
+        return .Err(x509_error("certificate: malformed validity"))
+    }
+    let vpos = validity_tlv.body
+    let nb_tlv = match x509_der_next(der, vpos, validity_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    vpos = match x509_der_next(der, vpos, validity_tlv.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    let na_tlv = match x509_der_next(der, vpos, validity_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    vpos = match x509_der_next(der, vpos, validity_tlv.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if vpos != validity_tlv.end {
+        return .Err(x509_error("certificate: trailing validity fields"))
+    }
+    cert.not_before = x509_parse_time(der, nb_tlv)?
+    cert.not_after = x509_parse_time(der, na_tlv)?
+    if cert.not_after < cert.not_before {
+        return .Err(x509_error("certificate: invalid validity window"))
+    }
+    // subject
+    if tpos >= tbs.end {
+        return .Err(x509_error("certificate: missing subject"))
+    }
+    let subject_tlv = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    tpos = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if subject_tlv.tag != 0x30 {
+        return .Err(x509_error("certificate: subject is not a SEQUENCE"))
+    }
+    cert.subject_der = x509_copy(der, subject_tlv.start, subject_tlv.end)
+    cert.common_name = x509_parse_name_cn(der, subject_tlv)
+    // subjectPublicKeyInfo
+    if tpos >= tbs.end {
+        return .Err(x509_error("certificate: missing subjectPublicKeyInfo"))
+    }
+    let spki_tlv = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    tpos = match x509_der_next(der, tpos, tbs.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if spki_tlv.tag != 0x30 {
+        return .Err(x509_error("certificate: malformed subjectPublicKeyInfo"))
+    }
+    cert.spki_der = x509_copy(der, spki_tlv.start, spki_tlv.end)
+    let spki_pos = spki_tlv.body
+    let spki_alg_tlv = match x509_der_next(der, spki_pos, spki_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    spki_pos = match x509_der_next(der, spki_pos, spki_tlv.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if spki_alg_tlv.tag != 0x30 || spki_alg_tlv.end == spki_alg_tlv.body {
+        return .Err(x509_error("certificate: malformed SPKI algorithm"))
+    }
+    let spki_oid_tlv = match x509_der_next(der, spki_alg_tlv.body, spki_alg_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    cert.spki_algorithm = x509_parse_oid(der, spki_oid_tlv)?
+    let after_oid = match x509_der_next(der, spki_alg_tlv.body, spki_alg_tlv.end) {
+        .Ok(v) => v.1
+        .Err(e) => return .Err(e)
+    }
+    if after_oid < spki_alg_tlv.end {
+        let params = match x509_der_next(der, after_oid, spki_alg_tlv.end) {
+            .Ok(v) => v.0
+            .Err(e) => return .Err(e)
+        }
+        if params.tag == 0x06 {
+            cert.spki_parameters = .Some(x509_parse_oid(der, params)?)
+        }
+    }
+    // subjectPublicKey BIT STRING must exist and be non-empty.
+    if spki_pos >= spki_tlv.end {
+        return .Err(x509_error("certificate: missing subjectPublicKey"))
+    }
+    let key_bits = match x509_der_next(der, spki_pos, spki_tlv.end) {
+        .Ok(v) => v.0
+        .Err(e) => return .Err(e)
+    }
+    if key_bits.tag != 0x03 || key_bits.end <= key_bits.body + 1 {
+        return .Err(x509_error("certificate: malformed subjectPublicKey"))
+    }
+    // Optional issuerUniqueID / subjectUniqueID / extensions.
+    while tpos < tbs.end {
+        let item = match x509_der_next(der, tpos, tbs.end) {
+            .Ok(v) => v.0
+            .Err(e) => return .Err(e)
+        }
+        tpos = match x509_der_next(der, tpos, tbs.end) {
+            .Ok(v) => v.1
+            .Err(e) => return .Err(e)
+        }
+        if item.tag == 0xA3 {
+            x509_parse_extensions(der, item, mut cert)?
+        } else if item.tag == 0x81 || item.tag == 0x82 {
+            // Unique identifiers (deprecated) are ignored.
+        } else {
+            return .Err(x509_error("certificate: unexpected tbsCertificate field"))
+        }
+    }
+    .Ok(cert)
+}
+
+/// Lowercase ASCII copy of a string.
+pub fn x509_ascii_lower(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte >= 'A' && byte <= 'Z' {
+            std.text.push_byte(mut out, byte + 32)
+        } else {
+            std.text.push_byte(mut out, byte)
+        }
+    }
+    out
+}
+
+/// RFC 6125 DNS name matching with leftmost-label wildcard support.
+pub fn x509_dns_matches(pattern: str, host: str) -> bool {
+    let p = x509_ascii_lower(pattern)
+    let h = x509_ascii_lower(host)
+    if p.is_empty() || h.is_empty() {
+        return false
+    }
+    if p == h {
+        return true
+    }
+    if !p.starts_with("*.") {
+        return false
+    }
+    // Wildcard must be the entire leftmost label and match exactly one label.
+    if p.contains("*") && p.byte(0) != '*' {
+        return false
+    }
+    let suffix = p[1..p.len()] // ".example.com"
+    if suffix.len() < 2 || suffix.byte(0) != '.' || suffix.byte(1) == '.' {
+        return false
+    }
+    let suffix_tail = p[2..p.len()]
+    if suffix_tail.contains("*") {
+        return false
+    }
+    if h.len() <= suffix.len() {
+        return false
+    }
+    let host_suffix = h[h.len() - suffix.len()..h.len()]
+    if !std.text.eq_ignore_ascii_case(host_suffix, suffix) {
+        return false
+    }
+    let left_len = h.len() - suffix.len()
+    if left_len == 0 {
+        return false
+    }
+    let left = h[0..left_len]
+    if left.contains(".") || left.is_empty() {
+        return false
+    }
+    true
+}
+
+priv fn x509_host_ip_bytes(host: str) -> Option<(Vec<u8>, bool)> {
+    if host.contains(":") {
+        let ip = match try std.sys.Ipv6Addr.parse(host) {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        let octets = ip.octets()
+        let out = Vec.with_capacity(16)
+        for i in 0..16 {
+            out.push(octets[i])
+        }
+        return .Some((out, true))
+    }
+    let ip4 = match try std.sys.Ipv4Addr.parse(host) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let octets = ip4.octets()
+    let out = Vec.with_capacity(4)
+    for i in 0..4 {
+        out.push(octets[i])
+    }
+    .Some((out, true))
+}
+
+priv fn x509_ip_matches(host: str, ip_addresses: Vec<Vec<u8>>) -> bool {
+    let parsed = match x509_host_ip_bytes(host) {
+        .Some(v) => v
+        .None => return false
+    }
+    let want = parsed.0
+    for i in 0..ip_addresses.len() {
+        if ip_addresses[i].len() == want.len() && std.slice.eq(ip_addresses[i].view_of(), want.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a parsed certificate matches `host` (DNS SAN, IP SAN, or CN
+/// fallback only when no SAN entries of any kind are present).
+pub fn X509Certificate.matches_hostname(cert: X509Certificate, host: str) -> bool {
+    let is_ip = match x509_host_ip_bytes(host) {
+        .Some(_) => true
+        .None => false
+    }
+    if is_ip {
+        if cert.ip_addresses.len() > 0 {
+            return x509_ip_matches(host, cert.ip_addresses)
+        }
+    } else {
+        if cert.dns_names.len() > 0 {
+            for i in 0..cert.dns_names.len() {
+                if x509_dns_matches(cert.dns_names[i], host) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    if cert.dns_names.len() == 0 && cert.ip_addresses.len() == 0 {
+        match cert.common_name {
+            .Some(cn) => {
+                if is_ip {
+                    return false
+                }
+                return x509_dns_matches(cn, host)
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Whether `now_unix` lies inside the certificate validity window.
+pub fn X509Certificate.is_valid_at(cert: X509Certificate, now_unix: i64) -> bool {
+    now_unix >= cert.not_before && now_unix <= cert.not_after
+}
+
+/// Whether the certificate is a CA allowed to issue certificates.
+pub fn X509Certificate.is_ca_certificate(cert: X509Certificate) -> bool {
+    if !cert.is_ca {
+        return false
+    }
+    if cert.has_key_usage && !cert.can_sign_certs {
+        return false
+    }
+    true
+}
+
+priv fn x509_der_ecdsa_to_raw_rs(signature: [u8]) -> Option<Vec<u8>> {
+    // ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER } -> 64-byte r||s.
+    let seq = match x509_der_next(signature, 0, signature.len()) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if seq.0.tag != 0x30 || seq.1 != signature.len() {
+        return .None
+    }
+    let pos = seq.0.body
+    let r_tlv = match x509_der_next(signature, pos, seq.0.end) {
+        .Ok(v) => v.0
+        .Err(_) => return .None
+    }
+    pos = match x509_der_next(signature, pos, seq.0.end) {
+        .Ok(v) => v.1
+        .Err(_) => return .None
+    }
+    let s_tlv = match x509_der_next(signature, pos, seq.0.end) {
+        .Ok(v) => v.0
+        .Err(_) => return .None
+    }
+    pos = match x509_der_next(signature, pos, seq.0.end) {
+        .Ok(v) => v.1
+        .Err(_) => return .None
+    }
+    if pos != seq.0.end || r_tlv.tag != 0x02 || s_tlv.tag != 0x02 {
+        return .None
+    }
+    let raw: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..32 {
+        raw.push(0)
+    }
+    // Copy r, skipping a leading 0x00 sign byte and rejecting oversize.
+    let r = r_tlv.body
+    while r < r_tlv.end && signature[r] == 0 {
+        r += 1
+    }
+    if r_tlv.end - r > 32 {
+        return .None
+    }
+    let r_len = r_tlv.end - r
+    for i in 0..32 - r_len {
+        raw[i] = 0
+    }
+    for i in 0..r_len {
+        raw[32 - r_len + i] = signature[r + i]
+    }
+    let s = s_tlv.body
+    while s < s_tlv.end && signature[s] == 0 {
+        s += 1
+    }
+    if s_tlv.end - s > 32 {
+        return .None
+    }
+    let s_len = s_tlv.end - s
+    for i in 0..s_len {
+        raw[32 + 32 - s_len + i] = signature[s + i]
+    }
+    .Some(raw)
+}
+
+/// Verifies `child`'s certificate signature with `issuer`'s subjectPublicKey.
+pub fn x509_verify_signature(child: X509Certificate, issuer: X509Certificate) -> bool {
+    let rsa_sha256: Vec<u8> = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]
+    let rsa_sha384: Vec<u8> = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]
+    let rsa_sha512: Vec<u8> = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]
+    let ecdsa_sha256: Vec<u8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+    let rsa_oid: Vec<u8> = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+    let ec_oid: Vec<u8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+    let p256_oid: Vec<u8> = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+    let alg = child.signature_algorithm.view_of()
+    if x509_oid_is(alg, rsa_sha256.view_of())
+        || x509_oid_is(alg, rsa_sha384.view_of())
+        || x509_oid_is(alg, rsa_sha512.view_of())
+    {
+        if !x509_oid_is(issuer.spki_algorithm.view_of(), rsa_oid.view_of()) {
+            return false
+        }
+        let key = match ae.storage.crypto.RsaPublicKey.from_spki(issuer.spki_der.view_of()) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        let hash = if x509_oid_is(alg, rsa_sha256.view_of()) {
+            ae.storage.crypto.SecureHashAlgorithm.Sha256
+        } else if x509_oid_is(alg, rsa_sha384.view_of()) {
+            ae.storage.crypto.SecureHashAlgorithm.Sha384
+        } else {
+            ae.storage.crypto.SecureHashAlgorithm.Sha512
+        }
+        return key.verify_pkcs1_v1_5(hash, child.tbs_der.view_of(), child.signature.view_of())
+    }
+    if x509_oid_is(alg, ecdsa_sha256.view_of()) {
+        if !x509_oid_is(issuer.spki_algorithm.view_of(), ec_oid.view_of()) {
+            return false
+        }
+        match issuer.spki_parameters {
+            .Some(params) => {
+                if !x509_oid_is(params.view_of(), p256_oid.view_of()) {
+                    return false
+                }
+            }
+            .None => return false
+        }
+        let point = match ae.storage.crypto.ecdsa_p256_public_point(issuer.spki_der.view_of()) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        let point_vec = Vec.with_capacity(65)
+        for i in 0..65 {
+            point_vec.push(point[i])
+        }
+        let raw_sig = match x509_der_ecdsa_to_raw_rs(child.signature.view_of()) {
+            .Some(v) => v
+            .None => return false
+        }
+        return ae.storage.crypto.ecdsa_p256_sha256_verify(
+            point_vec.view_of(),
+            child.tbs_der.view_of(),
+            raw_sig.view_of(),
+        )
+    }
+    false
+}
+
+priv fn x509_der_in_list(der: [u8], list: Vec<Vec<u8>>) -> bool {
+    for i in 0..list.len() {
+        if std.slice.eq(list[i].view_of(), der) {
+            return true
+        }
+    }
+    false
+}
+
+/// Verifies a server certificate chain against explicit roots, hostname and
+/// Unix time. Returns the parsed leaf certificate on success.
+///
+/// Enforces: hostname match (SAN dNSName/iPAddress), leaf validity, CA
+/// BasicConstraints (with pathLenConstraint), KeyUsage.keyCertSign when
+/// present, issuer/subject linkage, AKI/SKI agreement when both present, and
+/// cryptographic signatures on every path edge.
+pub fn x509_verify_server_certificate(
+    chain: Vec<Vec<u8>>,
+    roots: Vec<Vec<u8>>,
+    hostname: str,
+    now_unix: i64,
+) -> Result<X509Certificate, X509Error> {
+    if chain.len() == 0 {
+        return .Err(x509_error("certificate: empty chain"))
+    }
+    if roots.len() == 0 {
+        return .Err(x509_error("certificate: empty root store"))
+    }
+    let leaf = x509_parse_certificate(chain[0].view_of())?
+    if !leaf.matches_hostname(hostname) {
+        return .Err(x509_error("certificate: hostname mismatch"))
+    }
+    if !leaf.is_valid_at(now_unix) {
+        return .Err(x509_error("certificate: leaf expired or not yet valid"))
+    }
+    // Parse intermediates and roots lazily per candidate; verify path upward.
+    let current = leaf.clone()
+    let ca_below: u64 = 0
+    let depth: u64 = 0
+    while depth < 10 {
+        if current.is_ca_certificate() {
+            // A self-issued trusted root can terminate the path.
+            if std.slice.eq(current.issuer_der.view_of(), current.subject_der.view_of())
+                && x509_der_in_list(current.der.view_of(), roots)
+            {
+                if !x509_verify_signature(current, current) {
+                    return .Err(x509_error("certificate: root self-signature invalid"))
+                }
+                return .Ok(leaf)
+            }
+        }
+        // Try intermediates in chain[1..], then roots.
+        let issued_by: Option<X509Certificate> = .None
+        let issuer_is_root = false
+        for i in 1..chain.len() {
+            let candidate = x509_parse_certificate(chain[i].view_of())?
+            if std.slice.eq(candidate.subject_der.view_of(), current.issuer_der.view_of())
+                && x509_verify_signature(current, candidate)
+            {
+                // AKI/SKI check when both extensions are present.
+                let aki_ok = match (current.authority_key_id.is_some(), candidate.subject_key_id.is_some()) {
+                    (true, true) => {
+                        let aki = current.authority_key_id.clone()
+                        let ski = candidate.subject_key_id.clone()
+                        match (aki, ski) {
+                            (.Some(a), .Some(b)) => std.slice.eq(a.view_of(), b.view_of()),
+                            _ => true
+                        }
+                    }
+                    _ => true
+                }
+                if !aki_ok {
+                    continue
+                }
+                issued_by = .Some(candidate)
+                issuer_is_root = false
+                break
+            }
+        }
+        if issued_by.is_none() {
+            for i in 0..roots.len() {
+                let candidate = x509_parse_certificate(roots[i].view_of())?
+                if std.slice.eq(candidate.subject_der.view_of(), current.issuer_der.view_of())
+                    && x509_verify_signature(current, candidate)
+                {
+                    let aki_ok = match (current.authority_key_id.is_some(), candidate.subject_key_id.is_some()) {
+                        (true, true) => {
+                            let aki = current.authority_key_id.clone()
+                            let ski = candidate.subject_key_id.clone()
+                            match (aki, ski) {
+                                (.Some(a), .Some(b)) => std.slice.eq(a.view_of(), b.view_of()),
+                                _ => true
+                            }
+                        }
+                        _ => true
+                    }
+                    if !aki_ok {
+                        continue
+                    }
+                    issued_by = .Some(candidate)
+                    issuer_is_root = true
+                    break
+                }
+            }
+        }
+        let issuer = match issued_by {
+            .Some(value) => value
+            .None => return .Err(x509_error("certificate: unknown issuer or invalid signature"))
+        }
+        if !issuer.is_ca_certificate() {
+            return .Err(x509_error("certificate: issuer is not a CA"))
+        }
+        if !issuer.is_valid_at(now_unix) {
+            return .Err(x509_error("certificate: issuer expired or not yet valid"))
+        }
+        match issuer.path_len {
+            .Some(limit) => {
+                if ca_below > limit {
+                    return .Err(x509_error("certificate: pathLenConstraint exceeded"))
+                }
+            }
+            .None => {}
+        }
+        if issuer_is_root {
+            return .Ok(leaf)
+        }
+        let next_der = issuer.der.clone()
+        let _ = next_der
+        current = issuer
+        ca_below += 1
+        depth += 1
+    }
+    .Err(x509_error("certificate: chain too long or cyclic"))
+}
+
+/// Convenience wrapper returning a `TlsError`-mapped verification result.
+pub fn x509_verify_server_tls(
+    chain: Vec<Vec<u8>>,
+    roots: Vec<Vec<u8>>,
+    hostname: str,
+    now_unix: i64,
+) -> Result<X509Certificate, TlsError> {
+    match x509_verify_server_certificate(chain, roots, hostname, now_unix) {
+        .Ok(cert) => .Ok(cert)
+        .Err(e) => .Err(TlsError { message: e.message })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests for DER/X.509 parsing and verification using the loopback fixture.
+// ---------------------------------------------------------------------------
+
+test "x509 parses fixture certificate and matches hostnames" {
+    let der = pem_block_bytes(TEST_CERT_PEM)
+    let cert = x509_parse_certificate(der.view_of())?
+    assert cert.is_ca
+    assert cert.dns_names.len() == 2
+    assert cert.dns_names[0] == "localhost"
+    assert cert.dns_names[1] == "localhost.local"
+    assert cert.ip_addresses.len() == 1
+    assert cert.common_name == .Some("localhost")
+    assert cert.has_key_usage == false
+    assert cert.subject_key_id.is_some()
+    assert cert.matches_hostname("localhost")
+    assert cert.matches_hostname("LOCALHOST")
+    assert cert.matches_hostname("localhost.local")
+    assert cert.matches_hostname("127.0.0.1")
+    assert !cert.matches_hostname("example.com")
+    assert !cert.matches_hostname("127.0.0.2")
+    assert !cert.matches_hostname("localhost.local.evil")
+    assert x509_dns_matches("*.example.com", "a.example.com")
+    assert !x509_dns_matches("*.example.com", "example.com")
+    assert !x509_dns_matches("*.example.com", "a.b.example.com")
+    assert !x509_dns_matches("a*.example.com", "ab.example.com")
+    assert !x509_dns_matches("*.*.example.com", "a.b.example.com")
+    assert x509_dns_matches("Example.COM", "example.com")
+}
+
+test "x509 verifies fixture chain, time window, hostname and signatures" {
+    let der = pem_block_bytes(TEST_CERT_PEM)
+    let chain = Vec.new<Vec<u8>>()
+    chain.push(der.clone())
+    let roots = Vec.new<Vec<u8>>()
+    roots.push(der.clone())
+    // 2027-01-01T00:00:00Z is inside the fixture validity window.
+    let now: i64 = 1_798_761_600
+    let leaf = x509_verify_server_certificate(chain.clone(), roots.clone(), "localhost", now)?
+    assert leaf.common_name == .Some("localhost")
+    assert x509_verify_server_certificate(chain.clone(), roots.clone(), "127.0.0.1", now).is_ok()
+    assert x509_verify_server_certificate(chain.clone(), roots.clone(), "example.com", now).is_err()
+    // Expired (2040) and not-yet-valid (2020).
+    assert x509_verify_server_certificate(chain.clone(), roots.clone(), "localhost", 2_208_988_800).is_err()
+    assert x509_verify_server_certificate(chain.clone(), roots.clone(), "localhost", 1_577_836_800).is_err()
+    // Empty chain/roots rejected.
+    assert x509_verify_server_certificate(Vec.new<Vec<u8>>(), roots.clone(), "localhost", now).is_err()
+    assert x509_verify_server_certificate(chain.clone(), Vec.new<Vec<u8>>(), "localhost", now).is_err()
+    // Tampered signature rejected.
+    let mut_chain = Vec.new<Vec<u8>>()
+    let tampered = der.clone()
+    tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0x01
+    mut_chain.push(tampered)
+    assert x509_verify_server_certificate(mut_chain, roots, "localhost", now).is_err()
+    // Tampered tbs bytes rejected.
+    let mut_chain2 = Vec.new<Vec<u8>>()
+    let tampered2 = der.clone()
+    tampered2[20] = tampered2[20] ^ 0x01
+    mut_chain2.push(tampered2)
+    let roots2 = Vec.new<Vec<u8>>()
+    roots2.push(der)
+    assert x509_verify_server_certificate(mut_chain2, roots2, "localhost", now).is_err()
+}
+
+test "x509 rejects malformed DER and non-CA issuers" {
+    assert x509_parse_certificate(b"").is_err()
+    assert x509_parse_certificate(b"\x30").is_err()
+    assert x509_parse_certificate(b"\x30\x80").is_err()
+    assert x509_parse_certificate(b"\x30\x03\x02\x01").is_err()
+    assert x509_parse_certificate(b"\x30\x06\x02\x01\x01\x02\x01\x02").is_err()
+    // Non-minimal long form.
+    assert x509_parse_certificate(b"\x30\x81\x02\x05\x00").is_err()
+    // Fixture with tbs CA flag cleared parses as non-CA but cannot issue.
+    let der = pem_block_bytes(TEST_CERT_PEM)
+    let cert = x509_parse_certificate(der.view_of())?
+    let non_ca = cert.clone()
+    non_ca.is_ca = false
+    assert !non_ca.is_ca_certificate()
+    // Also test CA pathLen parsing by parsing same cert and checking self-issued check helper.
+    assert std.slice.eq(cert.issuer_der.view_of(), cert.subject_der.view_of())
+}
+
+test "x509 verifies rsa root intermediate leaf chain and enforces constraints" {
+    let root_der = pem_block_bytes(TEST_CHAIN_ROOT_PEM)
+    let inter_der = pem_block_bytes(TEST_CHAIN_INTERMEDIATE_PEM)
+    let leaf_der = pem_block_bytes(TEST_CHAIN_LEAF_PEM)
+    let root = x509_parse_certificate(root_der.view_of())?
+    let inter = x509_parse_certificate(inter_der.view_of())?
+    let leaf = x509_parse_certificate(leaf_der.view_of())?
+    assert root.is_ca && root.path_len == .Some(1)
+    assert inter.is_ca && inter.path_len == .Some(0)
+    assert !leaf.is_ca && leaf.path_len.is_none()
+    assert root.has_key_usage && root.can_sign_certs
+    assert inter.has_key_usage && inter.can_sign_certs
+    assert leaf.has_key_usage && !leaf.can_sign_certs
+    assert leaf.matches_hostname("api.example.test")
+    assert leaf.matches_hostname("API.EXAMPLE.TEST")
+    assert leaf.matches_hostname("example.test")
+    assert leaf.matches_hostname("127.0.0.1")
+    assert !leaf.matches_hostname("a.b.example.test")
+    assert !leaf.matches_hostname("wrong.test")
+    assert !leaf.matches_hostname("127.0.0.2")
+    let chain = Vec.new<Vec<u8>>()
+    chain.push(leaf_der.clone())
+    chain.push(inter_der.clone())
+    let roots = Vec.new<Vec<u8>>()
+    roots.push(root_der.clone())
+    let now: i64 = 1_798_761_600
+    let verified = x509_verify_server_certificate(chain.clone(), roots.clone(), "api.example.test", now)?
+    assert verified.common_name == .Some("*.example.test")
+    assert x509_verify_server_certificate(chain.clone(), roots.clone(), "example.test", now).is_ok()
+    // Missing intermediate fails chain building.
+    let leaf_only = Vec.new<Vec<u8>>()
+    leaf_only.push(leaf_der.clone())
+    assert x509_verify_server_certificate(leaf_only.clone(), roots.clone(), "api.example.test", now).is_err()
+    // Wrong root fails.
+    let wrong_roots = Vec.new<Vec<u8>>()
+    wrong_roots.push(pem_block_bytes(TEST_CERT_PEM))
+    assert x509_verify_server_certificate(chain.clone(), wrong_roots, "api.example.test", now).is_err()
+    // Validity window enforced for leaf and intermediates.
+    assert x509_verify_server_certificate(chain.clone(), roots.clone(), "api.example.test", 1_577_836_800).is_err()
+    assert x509_verify_server_certificate(chain.clone(), roots.clone(), "api.example.test", 2_208_988_800).is_err()
+    // Tampered intermediate or leaf signature rejected.
+    let bad_chain = Vec.new<Vec<u8>>()
+    let badd = leaf_der.clone()
+    badd[badd.len() - 1] = badd[badd.len() - 1] ^ 0x01
+    bad_chain.push(badd)
+    bad_chain.push(inter_der.clone())
+    assert x509_verify_server_certificate(bad_chain, roots, "api.example.test", now).is_err()
+    // KeyUsage without keyCertSign is not a valid CA issuer.
+    let no_sign = root.clone()
+    no_sign.has_key_usage = true
+    no_sign.can_sign_certs = false
+    assert !no_sign.is_ca_certificate()
+    // AKI/SKI present on the generated chain.
+    assert leaf.authority_key_id.is_some() && inter.subject_key_id.is_some()
+    assert inter.authority_key_id.is_some() && root.subject_key_id.is_some()
+    // GeneralizedTime parsing (chains valid through 2035/2036 use UTCTime,
+    // construct explicit check on parsed epoch boundaries).
+    assert root.not_before < now && root.not_after > now
+    assert leaf.not_before < now && leaf.not_after > now
+}

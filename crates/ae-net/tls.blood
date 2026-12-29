@@ -1,14 +1,37 @@
 namespace ae.net
 
-// TLS configuration surface and clean-room TLS control-plane handshake for
-// Aux Engine. The original Rust crate delegates record protection and X.509
-// validation to rustls/aws-lc-rs; this Blood edition preserves the ALPN
-// negotiation, server-name validation, certificate decision policy, and
-// embedder verifier hook with an unencrypted in-band ALPN handshake over the
-// transport descriptor. Record encryption and chain validation are a
-// documented deliberate gap until a Blood TLS package is available.
+// TLS configuration surface and clean-room TLS 1.3 record/key-schedule
+// handshake for Aux Engine.
 //
-// Spec: RFC 8446 (TLS 1.3), RFC 9113 §3.1/§9.2, RFC 9114 §3.1, RFC 6066 (SNI/ALPN).
+// The original Rust crate delegates the full TLS 1.2/1.3 state machine,
+// record protection and X.509 validation to rustls/aws-lc-rs. This Blood
+// edition implements:
+//   * RFC 8446 HKDF-SHA256 key schedule (early/handshake/master secrets,
+//     traffic secrets, key/IV/finished derivation, KeyUpdate) in tls_crypto,
+//   * AES-128-GCM record encryption/decryption with sequence numbers,
+//     inner content types, padding removal, tamper detection and alert
+//     mapping in tls_crypto,
+//   * an ECDHE X25519 control-plane handshake with ClientHello/ServerHello
+//     transcript hashing, RSA-PSS CertificateVerify (PKCS#8 RSA server key),
+//     server/client Finished MACs, ALPN and SNI, and encrypted Client
+//     Finished / application records over real sockets. Client ephemeral
+//     entropy is expanded from ClientConfig.with_entropy(seed) plus a
+//     per-client nonce and clock; a config without a seed fails closed,
+//   * DER/X.509 parsing and chain/name/time validation in x509.
+//
+// Documented gaps (honest, not claimed secure):
+//   * The handshake message framing is a clean-room control exchange, not
+//     wire-compatible with standard TLS 1.3 implementations; it supports
+//     TLS_AES_128_GCM_SHA256 only, one cipher suite, no PSK/0-RTT/session
+//     tickets, no HelloRetryRequest, no ECDSA/Ed25519 server CertificateVerify,
+//     and no client certificates.
+//   * Blood's std.crypto/ae.storage crypto and TLS stack are unaudited and
+//     not production-ready; there is no platform trust store loader, so
+//     `client_config` performs structural/name/time checks only unless the
+//     embedder supplies a pinning callback or explicit roots.
+//
+// Spec: RFC 8446 (TLS 1.3), RFC 9113 §3.1/§9.2, RFC 9114 §3.1,
+// RFC 6066 (SNI/ALPN), RFC 5280/6125 (X.509).
 
 /// ALPN token for HTTP/2.
 pub const ALPN_H2: str = "h2"
@@ -56,6 +79,10 @@ impl std.Show for AuxTlsError {
     }
 }
 
+priv fn tls_error(message: str) -> TlsError {
+    TlsError { message: message.clone() }
+}
+
 /// A parsed server name suitable for SNI / certificate matching.
 @derive(Eq)
 pub struct ServerName {
@@ -67,30 +94,52 @@ pub fn ServerName.host(name: ServerName) -> view str {
     name.host
 }
 
+priv enum PeerVerifier {
+    /// Embedder pinning/custom callback over the leaf certificate DER.
+    Pinned(fn([u8]) -> bool)
+    /// Explicit trust anchors with X.509 chain/name/time validation.
+    WebPki(Vec<Vec<u8>>)
+    /// Structural parse + hostname + validity only (no trust anchor).
+    Structural
+}
+
 /// Client TLS configuration.
 pub struct ClientConfig {
     /// Advertised ALPN protocols in preference order.
     pub alpn_protocols: Vec<str>
-    priv verifier: Option<fn([u8]) -> bool>
+    priv verifier: PeerVerifier
+    priv entropy_seed: Vec<u8>
+    priv entropy_nonce: u64
 }
 
 /// Server TLS configuration.
 pub struct ServerConfig {
     /// Selected server ALPN protocol preference list.
     pub alpn_protocols: Vec<str>
-    /// Certificate chain (DER-like byte blocks from the test fixture).
+    /// Certificate chain (DER-encoded X.509 certificates, leaf first).
     pub cert_chain: Vec<Vec<u8>>
-    /// Private key material placeholder for the handshake configuration.
+    /// PKCS#8 private key material for RSA-PSS CertificateVerify.
     pub key_der: Vec<u8>
 }
 
-/// Builds a client configuration using the platform trust policy, ALPN
-/// negotiation, and the clean-room control-plane handshake.
+/// Builds a client configuration advertising ALPN with structural certificate
+/// checks and no configured trust anchors.
+///
+/// Security note: without a platform trust store, this does not authenticate
+/// the peer chain; use [`client_config_with_verifier`] or
+/// [`client_config_with_roots`] when trust is required. A handshake also
+/// requires `ClientConfig.with_entropy(seed)` with at least 32 random bytes
+/// and fails closed otherwise.
 ///
 /// # Errors
 /// Returns [`AuxTlsError`] if the configuration cannot be constructed.
 pub fn client_config(alpn: Vec<str>) -> Result<ClientConfig, AuxTlsError> {
-    .Ok(ClientConfig { alpn_protocols: alpn.clone(), verifier: .None })
+    .Ok(ClientConfig {
+        alpn_protocols: alpn.clone()
+        verifier: PeerVerifier.Structural
+        entropy_seed: Vec.new<u8>()
+        entropy_nonce: 0
+    })
 }
 
 /// Builds a client configuration that additionally verifies peer certificates
@@ -102,7 +151,55 @@ pub fn client_config_with_verifier(
     alpn: Vec<str>,
     verifier: fn([u8]) -> bool,
 ) -> Result<ClientConfig, AuxTlsError> {
-    .Ok(ClientConfig { alpn_protocols: alpn.clone(), verifier: .Some(verifier) })
+    .Ok(ClientConfig {
+        alpn_protocols: alpn.clone()
+        verifier: PeerVerifier.Pinned(verifier)
+        entropy_seed: Vec.new<u8>()
+        entropy_nonce: 0
+    })
+}
+
+/// Builds a client configuration that validates the server chain against
+/// explicit DER roots, hostname and current time (RFC 5280/6125).
+///
+/// # Errors
+/// Returns [`AuxTlsError::VerifierBuild`] if the root store is empty or
+/// contains a malformed certificate.
+pub fn client_config_with_roots(
+    alpn: Vec<str>,
+    roots: RootCertStore,
+) -> Result<ClientConfig, AuxTlsError> {
+    if roots.certs.len() == 0 {
+        return .Err(.VerifierBuild("empty root store"))
+    }
+    for i in 0..roots.certs.len() {
+        match x509_parse_certificate(roots.certs[i].view_of()) {
+            .Ok(_) => {}
+            .Err(_) => return .Err(.VerifierBuild("invalid root certificate"))
+        }
+    }
+    .Ok(ClientConfig {
+        alpn_protocols: alpn.clone()
+        verifier: PeerVerifier.WebPki(roots.certs.clone())
+        entropy_seed: Vec.new<u8>()
+        entropy_nonce: 0
+    })
+}
+
+/// Supplies at least 32 bytes of caller-provided cryptographic entropy for
+/// one or more TLS client handshakes. The seed is expanded with HKDF-SHA256
+/// together with a per-client connection nonce and clock reading. Callers
+/// should draw the seed from an OS CSPRNG (for example `std.sys.Random.bytes`
+/// in a context that holds `std.sys.Random`).
+pub fn ClientConfig.with_entropy(move config: ClientConfig, seed: Vec<u8>) -> ClientConfig {
+    config.entropy_seed = seed.clone()
+    config
+}
+
+/// Sets the per-client connection counter mixed into entropy derivation.
+pub fn ClientConfig.with_entropy_nonce(move config: ClientConfig, nonce: u64) -> ClientConfig {
+    config.entropy_nonce = nonce
+    config
 }
 
 /// Parses a server name for SNI/verification. IP literals are supported.
@@ -194,7 +291,27 @@ pub fn webpki_verifier(roots: RootCertStore) -> Result<WebPkiServerVerifier, Aux
     if roots.certs.len() == 0 {
         return .Err(.VerifierBuild("empty root store"))
     }
+    for i in 0..roots.certs.len() {
+        match x509_parse_certificate(roots.certs[i].view_of()) {
+            .Ok(_) => {}
+            .Err(_) => return .Err(.VerifierBuild("invalid root certificate"))
+        }
+    }
     .Ok(WebPkiServerVerifier { roots: roots.certs.clone() })
+}
+
+/// Validates a server certificate chain against this verifier's roots,
+/// hostname and Unix time.
+///
+/// # Errors
+/// Returns [`TlsError`] on chain, hostname, validity or signature failure.
+pub fn WebPkiServerVerifier.verify(
+    verifier: WebPkiServerVerifier,
+    chain: Vec<Vec<u8>>,
+    hostname: str,
+    now_unix: i64,
+) -> Result<X509Certificate, TlsError> {
+    x509_verify_server_tls(chain, verifier.roots.clone(), hostname, now_unix)
 }
 
 /// A pass-through verification wrapper that never weakens platform verification.
@@ -219,6 +336,14 @@ pub fn ServerConfig.new(cert_chain: Vec<Vec<u8>>, key_der: Vec<u8>) -> Result<Se
     if cert_chain.len() == 0 {
         return .Err(.VerifierBuild("empty certificate chain"))
     }
+    let leaf = match x509_parse_certificate(cert_chain[0].view_of()) {
+        .Ok(value) => value
+        .Err(_) => return .Err(.VerifierBuild("invalid leaf certificate"))
+    }
+    let _ = leaf
+    if key_der.len() == 0 {
+        return .Err(.VerifierBuild("empty private key"))
+    }
     .Ok(ServerConfig {
         alpn_protocols: Vec.new<str>()
         cert_chain: cert_chain.clone()
@@ -226,13 +351,528 @@ pub fn ServerConfig.new(cert_chain: Vec<Vec<u8>>, key_der: Vec<u8>) -> Result<Se
     })
 }
 
-/// Client-side TLS control connection.
+// ---------------------------------------------------------------------------
+// Encrypted record session shared by client and server connections.
+// ---------------------------------------------------------------------------
+
+priv struct TlsSession {
+    send_keys: TlsTrafficKeys
+    recv_keys: TlsTrafficKeys
+    plain: Vec<u8>
+    raw: Vec<u8>
+    pending: Vec<u8>
+    peer_alert: Option<AlertDescription>
+}
+
+priv fn tls_session_new(send_secret: [u8], recv_secret: [u8]) -> Result<TlsSession, TlsError> {
+    let send_keys = TlsTrafficKeys.from_secret(send_secret, 1)?
+    let recv_keys = TlsTrafficKeys.from_secret(recv_secret, 1)?
+    .Ok(TlsSession {
+        send_keys: send_keys
+        recv_keys: recv_keys
+        plain: Vec.new<u8>()
+        raw: Vec.new<u8>()
+        pending: Vec.new<u8>()
+        peer_alert: .None
+    })
+}
+
+priv fn tls_session_is_failed(session: TlsSession) -> bool {
+    session.send_keys.is_failed() || session.recv_keys.is_failed()
+}
+
+priv fn tls_session_seal_application(
+    mut session: TlsSession,
+    data: [u8],
+) -> Result<Vec<u8>, TlsError> {
+    if data.len() == 0 {
+        return .Ok(Vec.new<u8>())
+    }
+    let out = Vec.new<u8>()
+    let offset: u64 = 0
+    while offset < data.len() {
+        let remaining = data.len() - offset
+        let take = if remaining > TLS_MAX_PLAINTEXT_LEN { TLS_MAX_PLAINTEXT_LEN } else { remaining }
+        let record = session.send_keys.seal(
+            TLS_CONTENT_APPLICATION_DATA,
+            data[offset..offset + take],
+        )?
+        out.push_bytes(record.view_of())
+        offset += take
+    }
+    .Ok(out)
+}
+
+priv fn tls_session_take_pending(mut session: TlsSession) -> Vec<u8> {
+    let out = session.pending.clone()
+    session.pending.clear()
+    out
+}
+
+priv fn tls_session_take_plaintext(mut session: TlsSession, max_len: u64) -> Vec<u8> {
+    if max_len == 0 || session.plain.len() == 0 {
+        return Vec.new<u8>()
+    }
+    let take = if max_len < session.plain.len() { max_len } else { session.plain.len() }
+    let chunk = session.plain.slice(0, take)
+    session.plain = session.plain.slice(take, session.plain.len())
+    chunk
+}
+
+priv fn tls_session_queue_alert(
+    mut session: TlsSession,
+    alert: AlertDescription,
+    fatal: bool,
+) {
+    match session.send_keys.seal_alert(alert, fatal) {
+        .Ok(record) => session.pending.push_bytes(record.view_of())
+        .Err(_) => {
+            session.send_keys.mark_failed()
+        }
+    }
+}
+
+priv fn tls_session_fail(mut session: TlsSession, alert: AlertDescription, fatal: bool) -> TlsError {
+    tls_session_queue_alert(mut session, alert, fatal)
+    session.recv_keys.mark_failed()
+    session.send_keys.mark_failed()
+    tls_alert_error(alert)
+}
+
+priv fn tls_parse_key_update(data: [u8]) -> Result<u64, TlsError> {
+    if data.len() < 4 {
+        return .Err(tls_error("truncated post-handshake message"))
+    }
+    let msg_type = data[0]
+    let len = (data[1].to_u64() << 16) | (data[2].to_u64() << 8) | data[3].to_u64()
+    if len + 4 != data.len() {
+        return .Err(tls_error("invalid post-handshake message length"))
+    }
+    if msg_type != 24 || len != 1 {
+        return .Err(tls_error("unsupported post-handshake message"))
+    }
+    if data[4] > 1 {
+        return .Err(tls_error("invalid KeyUpdate request_update value"))
+    }
+    .Ok(data[4].to_u64())
+}
+
+priv fn tls_session_receive(
+    mut session: TlsSession,
+    data: [u8],
+) -> Result<(), TlsError> {
+    if tls_session_is_failed(session) {
+        return .Err(tls_error("TLS session is failed"))
+    }
+    session.raw.push_bytes(data)
+    while session.raw.len() >= TLS_RECORD_HEADER_LEN {
+        let outer_type = session.raw[0]
+        let body_len: u64 = (session.raw[3].to_u64() << 8) | session.raw[4].to_u64()
+        if outer_type == TLS_CONTENT_CHANGE_CIPHER_SPEC {
+            if body_len != 1 {
+                return .Err(tls_session_fail(mut session, AlertDescription.UnexpectedMessage, true))
+            }
+            if session.raw.len() < 5 + body_len {
+                break
+            }
+            if session.raw[5] != 1 {
+                return .Err(tls_session_fail(mut session, AlertDescription.UnexpectedMessage, true))
+            }
+            session.raw = session.raw.slice(5 + body_len, session.raw.len())
+            continue
+        }
+        if outer_type != TLS_CONTENT_APPLICATION_DATA {
+            return .Err(tls_session_fail(mut session, AlertDescription.UnexpectedMessage, true))
+        }
+        if body_len > TLS_MAX_CIPHERTEXT_LEN {
+            return .Err(tls_session_fail(mut session, AlertDescription.RecordOverflow, true))
+        }
+        if body_len < TLS_AEAD_TAG_LEN + 1 {
+            return .Err(tls_session_fail(mut session, AlertDescription.DecodeError, true))
+        }
+        if session.raw.len() < 5 + body_len {
+            break
+        }
+        let record = session.raw.slice(0, 5 + body_len)
+        session.raw = session.raw.slice(5 + body_len, session.raw.len())
+        let opened = match session.recv_keys.open(record.view_of()) {
+            .Ok(value) => value
+            .Err(_) => {
+                return .Err(tls_session_fail(mut session, AlertDescription.BadRecordMac, true))
+            }
+        }
+        let content_type = opened.0
+        let plain = opened.1
+        if content_type == TLS_CONTENT_APPLICATION_DATA {
+            if session.recv_keys.is_closed() {
+                return .Err(tls_error("TLS application data after close_notify"))
+            }
+            session.plain.push_bytes(plain.view_of())
+        } else if content_type == TLS_CONTENT_ALERT {
+            let parsed = match tls13_parse_alert_body(plain.view_of()) {
+                .Ok(value) => value
+                .Err(_) => {
+                    return .Err(tls_session_fail(mut session, AlertDescription.DecodeError, true))
+                }
+            }
+            let level = parsed.0
+            let alert = parsed.1
+            session.peer_alert = .Some(alert)
+            let handled = session.recv_keys.handle_alert_plaintext(plain.view_of())
+            match handled {
+                .Ok(_) => {}
+                .Err(_) => return .Err(tls_error("malformed TLS alert"))
+            }
+            if alert == AlertDescription.CloseNotify {
+                return .Ok(())
+            }
+            if level == TLS_ALERT_FATAL {
+                session.send_keys.mark_failed()
+                return .Err(tls_alert_error(alert))
+            }
+        } else if content_type == TLS_CONTENT_HANDSHAKE {
+            let request = match tls_parse_key_update(plain.view_of()) {
+                .Ok(value) => value
+                .Err(e) => return .Err(tls_session_fail(mut session, AlertDescription.UnexpectedMessage, true))
+            }
+            if request == 1 {
+                // RFC 8446 §4.6.3: answer with update_not_requested, then
+                // advance send keys; incoming keys advance below.
+                let response: [u8; 5] = [24, 0, 0, 1, 0]
+                let record = session.send_keys.seal(TLS_CONTENT_HANDSHAKE, response)?
+                session.pending.push_bytes(record.view_of())
+                match session.send_keys.update() {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+            match session.recv_keys.update() {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn tls_session_request_key_update(mut session: TlsSession) -> Result<Vec<u8>, TlsError> {
+    if session.send_keys.is_closed() || session.send_keys.is_failed() {
+        return .Err(tls_error("TLS send side is not writable"))
+    }
+    let message: [u8; 5] = [24, 0, 0, 1, 1]
+    let record = session.send_keys.seal(TLS_CONTENT_HANDSHAKE, message)?
+    session.send_keys.update()?
+    .Ok(record)
+}
+
+priv fn tls_session_close_notify(mut session: TlsSession) -> Result<Vec<u8>, TlsError> {
+    if session.send_keys.is_closed() {
+        return .Ok(Vec.new<u8>())
+    }
+    session.send_keys.seal_close_notify()
+}
+
+// ---------------------------------------------------------------------------
+// Handshake wire encoding helpers (clean-room control framing).
+// ---------------------------------------------------------------------------
+
+priv fn tls_put_u16(mut buf: Vec<u8>, value: u64) {
+    buf.push(((value >> 8) & 0xFF).to_u8())
+    buf.push((value & 0xFF).to_u8())
+}
+
+priv fn tls_put_u32(mut buf: Vec<u8>, value: u64) {
+    buf.push(((value >> 24) & 0xFF).to_u8())
+    buf.push(((value >> 16) & 0xFF).to_u8())
+    buf.push(((value >> 8) & 0xFF).to_u8())
+    buf.push((value & 0xFF).to_u8())
+}
+
+priv fn tls_get_u16(data: [u8], at: u64) -> Result<u64, TlsError> {
+    if at + 2 > data.len() {
+        return .Err(tls_error("truncated TLS handshake frame"))
+    }
+    .Ok((data[at].to_u64() << 8) | data[at + 1].to_u64())
+}
+
+priv fn tls_get_u32(data: [u8], at: u64) -> Result<u64, TlsError> {
+    if at + 4 > data.len() {
+        return .Err(tls_error("truncated TLS handshake frame"))
+    }
+    .Ok((data[at].to_u64() << 24)
+        | (data[at + 1].to_u64() << 16)
+        | (data[at + 2].to_u64() << 8)
+        | data[at + 3].to_u64())
+}
+
+priv fn tls_copy_range(data: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(to - from)
+    out.push_bytes(data[from..to])
+    out
+}
+
+priv fn tls_random_bytes(len: u64) -> Result<Vec<u8>, TlsError> needs { std.sys.Random } {
+    let drawn = std.sys.Random.bytes(len) catch {
+        _ => return .Err(tls_error("TLS random source unavailable"))
+    }
+    .Ok(drawn)
+}
+
+priv fn tls_derive_connection_random(
+    seed: [u8],
+    nonce: u64,
+    now_ns: u64,
+    host: str,
+) -> Result<(Vec<u8>, [u8; 32]), TlsError> {
+    if seed.len() < 32 {
+        return .Err(tls_error("TLS client entropy must be at least 32 bytes"))
+    }
+    let zeros: [u8; 32] = [0; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zeros, seed)
+    let host_bytes = std.bytes.of_str(host)
+    let info = std.bytes.Bytes.with_capacity(24 + 8 + 8 + 2 + host_bytes.len())
+    info.push_str("aux-tls13-entropy-v1")
+    info.push_u64_be(nonce)
+    info.push_u64_be(now_ns)
+    info.push_u16_be((host_bytes.len() & 0xFFFF).to_u16())
+    info.push_bytes(host_bytes.view_of())
+    let okm = tls13_expand(prk, info.view_of(), 64)?
+    let random = tls_copy_bytes(okm[0..32])
+    let private_bytes = tls_array32(okm[32..64])?
+    .Ok((random, private_bytes))
+}
+
+priv fn tls_parse_client_hello(hello: [u8]) -> Result<TlsClientHello, TlsError> {
+    if hello.len() < 2 || hello[0] != 'C' || hello[1] != 1 {
+        return .Err(tls_error("malformed TLS client hello"))
+    }
+    let alpn_count = tls_get_u16(hello, 2)?
+    let pos: u64 = 4
+    let tokens = Vec.new<str>()
+    for _ in 0..alpn_count {
+        let len = tls_get_u16(hello, pos)?
+        pos += 2
+        if pos + len > hello.len() {
+            return .Err(tls_error("truncated ALPN list"))
+        }
+        match try std.text.from_utf8_slice(hello[pos..pos + len]) {
+            .Ok(text) => tokens.push(text)
+            .Err(_) => return .Err(tls_error("non-UTF8 ALPN token"))
+        }
+        pos += len
+    }
+    let host_len = tls_get_u16(hello, pos)?
+    pos += 2
+    if pos + host_len > hello.len() {
+        return .Err(tls_error("truncated SNI host"))
+    }
+    let host = match try std.text.from_utf8_slice(hello[pos..pos + host_len]) {
+        .Ok(text) => text
+        .Err(_) => return .Err(tls_error("non-UTF8 SNI host"))
+    }
+    pos += host_len
+    if pos + 64 != hello.len() {
+        return .Err(tls_error("malformed TLS client hello key share"))
+    }
+    let public_key = tls_copy_range(hello, pos + 32, pos + 64)
+    .Ok(TlsClientHello {
+        alpn_tokens: tokens
+        host: host
+        public_key: public_key
+    })
+}
+
+priv struct TlsClientHello {
+    alpn_tokens: Vec<str>
+    host: str
+    public_key: Vec<u8>
+}
+
+priv struct TlsServerHello {
+    alpn_selection: u64
+    chain: Vec<Vec<u8>>
+    public_key: Vec<u8>
+    cert_verify: Vec<u8>
+    finished: Vec<u8>
+    hello_prefix_len: u64
+    before_finished_len: u64
+}
+
+priv fn tls_parse_server_hello(
+    reply: [u8],
+    alpn_count: u64,
+) -> Result<TlsServerHello, TlsError> {
+    if reply.len() < 2 || reply[0] != 'S' || reply[1] != 1 {
+        return .Err(tls_error("malformed TLS handshake reply"))
+    }
+    let sel = tls_get_u16(reply, 2)?
+    if sel > alpn_count {
+        return .Err(tls_error("invalid ALPN selection"))
+    }
+    let cert_count = tls_get_u16(reply, 4)?
+    if cert_count == 0 || cert_count > 16 {
+        return .Err(tls_error("invalid certificate chain length"))
+    }
+    let pos: u64 = 6
+    let chain = Vec.new<Vec<u8>>()
+    for _ in 0..cert_count {
+        let len = tls_get_u32(reply, pos)?
+        pos += 4
+        if len == 0 || pos + len > reply.len() {
+            return .Err(tls_error("truncated certificate chain"))
+        }
+        chain.push(tls_copy_range(reply, pos, pos + len))
+        pos += len
+    }
+    if pos + 64 + 4 + 32 > reply.len() {
+        return .Err(tls_error("truncated TLS handshake reply"))
+    }
+    let public_key = tls_copy_range(reply, pos + 32, pos + 64)
+    pos += 64
+    let hello_prefix_len = pos
+    let cv_len = tls_get_u32(reply, pos)?
+    pos += 4
+    if pos + cv_len + 32 != reply.len() {
+        return .Err(tls_error("malformed CertificateVerify length"))
+    }
+    let cert_verify = tls_copy_range(reply, pos, pos + cv_len)
+    pos += cv_len
+    let before_finished_len = pos
+    let finished = tls_copy_range(reply, pos, pos + 32)
+    .Ok(TlsServerHello {
+        alpn_selection: sel
+        chain: chain
+        public_key: public_key
+        cert_verify: cert_verify
+        finished: finished
+        hello_prefix_len: hello_prefix_len
+        before_finished_len: before_finished_len
+    })
+}
+
+priv fn tls13_certificate_verify_content(transcript_hash: [u8]) -> Vec<u8> {
+    let msg = Vec.with_capacity(64 + 33 + 1 + 32)
+    for _ in 0..64 {
+        msg.push(0x20)
+    }
+    msg.push_bytes(b"TLS 1.3, server CertificateVerify")
+    msg.push(0)
+    msg.push_bytes(transcript_hash)
+    msg
+}
+
+priv fn tls_verify_peer(
+    config: ClientConfig,
+    chain: Vec<Vec<u8>>,
+    hostname: str,
+    now_unix: i64,
+) -> Result<Vec<u8>, TlsError> {
+    if chain.len() == 0 {
+        return .Err(tls_error("empty peer certificate chain"))
+    }
+    let leaf = chain[0]
+    match config.verifier {
+        PeerVerifier.Pinned(verify) => {
+            if verify(leaf.view_of()) {
+                .Ok(leaf.clone())
+            } else {
+                .Err(tls_error("certificate verification failed"))
+            }
+        }
+        PeerVerifier.WebPki(roots) => {
+            let cert = x509_verify_server_tls(chain, roots, hostname, now_unix)?
+            .Ok(cert.der)
+        }
+        PeerVerifier.Structural => {
+            let cert = match x509_parse_certificate(leaf.view_of()) {
+                .Ok(value) => value
+                .Err(e) => return .Err(tls_error(e.message))
+            }
+            if !cert.matches_hostname(hostname) {
+                return .Err(tls_error("certificate hostname mismatch"))
+            }
+            if !cert.is_valid_at(now_unix) {
+                return .Err(tls_error("certificate expired or not yet valid"))
+            }
+            .Ok(leaf.clone())
+        }
+    }
+}
+
+priv fn tls_read_record_blocking(fd: std.os.Fd) -> Result<Vec<u8>, TlsError> needs { std.sys.Net } {
+    let header = tls_read_exact(fd, 5)?
+    let len: u64 = (header[3].to_u64() << 8) | header[4].to_u64()
+    if len > TLS_MAX_CIPHERTEXT_LEN {
+        return .Err(tls_error("TLS record too large"))
+    }
+    if header[0] == TLS_CONTENT_CHANGE_CIPHER_SPEC && len == 1 {
+        let body = tls_read_exact(fd, 1)?
+        let whole = Vec.with_capacity(6)
+        whole.push_bytes(header.view_of())
+        whole.push_bytes(body.view_of())
+        return .Ok(whole)
+    }
+    let body = tls_read_exact(fd, len)?
+    let whole = Vec.with_capacity(5 + len)
+    whole.push_bytes(header.view_of())
+    whole.push_bytes(body.view_of())
+    .Ok(whole)
+}
+
+priv fn tls_write_record_blocking(
+    fd: std.os.Fd,
+    record: [u8],
+) -> Result<(), TlsError> needs { std.sys.Net } {
+    tls_write_all(fd, record)
+}
+
+priv fn tls_send_handshake_alert(
+    fd: std.os.Fd,
+    alert: AlertDescription,
+) -> TlsError needs { std.sys.Net } {
+    let record = tls13_plaintext_alert(alert, true)
+    match tls_write_all(fd, record.view_of()) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    tls_alert_error(alert)
+}
+
+priv fn tls_send_encrypted_hs_alert(
+    fd: std.os.Fd,
+    handshake_secret: [u8],
+    alert: AlertDescription,
+) -> TlsError needs { std.sys.Net } {
+    match TlsTrafficKeys.from_secret(handshake_secret, 0) {
+        .Ok(keys) => {
+            match keys.seal_alert(alert, true) {
+                .Ok(record) => {
+                    match tls_write_all(fd, record.view_of()) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    tls_alert_error(alert)
+}
+
+// ---------------------------------------------------------------------------
+// Client connection.
+// ---------------------------------------------------------------------------
+
+/// Client-side TLS connection.
 pub struct ClientConnection {
     priv config: ClientConfig
     priv name: ServerName
     priv alpn: Option<str>
     priv handshaking: bool
     priv peer_cert: Option<Vec<u8>>
+    priv peer_chain: Vec<Vec<u8>>
+    priv session: Option<TlsSession>
 }
 
 /// Creates a client connection over a configuration and server name.
@@ -246,6 +886,8 @@ pub fn ClientConnection.new(config: ClientConfig, name: ServerName) -> Result<Cl
         alpn: .None
         handshaking: true
         peer_cert: .None
+        peer_chain: Vec.new<Vec<u8>>()
+        session: .None
     })
 }
 
@@ -267,64 +909,495 @@ pub fn ClientConnection.alpn_token(conn: ClientConnection) -> str {
     }
 }
 
-/// Runs the control-plane handshake over `fd` until complete.
+/// Peer leaf certificate DER captured during the handshake.
+pub fn ClientConnection.peer_certificate(conn: ClientConnection) -> Option<Vec<u8>> {
+    conn.peer_cert.clone()
+}
+
+/// Peer certificate chain DER captured during the handshake.
+pub fn ClientConnection.peer_certificates(conn: ClientConnection) -> Vec<Vec<u8>> {
+    conn.peer_chain.clone()
+}
+
+/// Whether the peer has sent close_notify.
+pub fn ClientConnection.peer_closed(conn: ClientConnection) -> bool {
+    match conn.session {
+        .Some(session) => session.recv_keys.is_closed()
+        .None => false
+    }
+}
+
+/// Whether the connection is closed in both directions or failed.
+pub fn ClientConnection.is_closed(conn: ClientConnection) -> bool {
+    match conn.session {
+        .Some(session) => {
+            session.send_keys.is_closed() && session.recv_keys.is_closed()
+        }
+        .None => true
+    }
+}
+
+/// Runs the ECDHE TLS control-plane handshake over `fd` until complete and
+/// installs encrypted application traffic keys.
 ///
 /// # Errors
-/// Returns [`TlsError`] on transport or peer protocol failure.
+/// Returns [`TlsError`] on transport, protocol, crypto, or verification failure.
 pub fn ClientConnection.complete_io(
     mut conn: ClientConnection,
     fd: std.os.Fd,
-) -> Result<(), TlsError> needs { std.sys.Net } {
+) -> Result<(), TlsError> needs { std.sys.Net, std.sys.Clock } {
     if !conn.handshaking {
         return .Ok(())
     }
+    let now_ns = std.sys.Clock.now()
+    let derived = tls_derive_connection_random(
+        conn.config.entropy_seed.view_of(),
+        conn.config.entropy_nonce,
+        now_ns,
+        conn.name.host,
+    )?
+    let client_random = derived.0
+    let ephemeral_priv = derived.1
+    let ephemeral_pub = std.crypto.x25519_public(ephemeral_priv)
+
     let hello = Vec.new<u8>()
     hello.push('C')
-    hello.push((conn.config.alpn_protocols.len() >> 8).to_u8())
-    hello.push((conn.config.alpn_protocols.len() & 0xFF).to_u8())
+    hello.push(1)
+    tls_put_u16(mut hello, conn.config.alpn_protocols.len())
     for i in 0..conn.config.alpn_protocols.len() {
         let bytes = std.bytes.of_str(conn.config.alpn_protocols[i])
-        hello.push((bytes.len() >> 8).to_u8())
-        hello.push((bytes.len() & 0xFF).to_u8())
+        tls_put_u16(mut hello, bytes.len())
         hello.push_bytes(bytes.view_of())
     }
+    let host_bytes = std.bytes.of_str(conn.name.host)
+    tls_put_u16(mut hello, host_bytes.len())
+    hello.push_bytes(host_bytes.view_of())
+    hello.push_bytes(client_random.view_of())
+    hello.push_bytes(ephemeral_pub)
+
     tls_send_frame(fd, hello.view_of())?
     let reply = tls_recv_frame(fd)?
-    if reply.len() < 4 || reply[0] != 'S' {
-        return .Err(TlsError { message: "malformed TLS handshake reply" })
+    let parsed = match tls_parse_server_hello(reply.view_of(), conn.config.alpn_protocols.len()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.DecodeError))
+        }
     }
-    let count = conn.config.alpn_protocols.len()
-    let sel = reply[1].to_u64()
-    if sel > count {
+    if parsed.alpn_selection > 0 {
+        conn.alpn = .Some(conn.config.alpn_protocols[parsed.alpn_selection - 1].clone())
+    }
+    // Transcript through ServerHello (including certificate and ephemeral key).
+    let transcript_hello_bytes = Vec.with_capacity(hello.len() + parsed.hello_prefix_len)
+    transcript_hello_bytes.push_bytes(hello.view_of())
+    transcript_hello_bytes.push_bytes(reply[0..parsed.hello_prefix_len])
+    let transcript_hello_hash = std.crypto.sha256(transcript_hello_bytes.view_of())
+
+    let server_pub = tls_array32(parsed.public_key.view_of())?
+    let shared = match try std.crypto.x25519_shared(ephemeral_priv, server_pub) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.HandshakeFailure))
+        }
+    }
+    let hs = match tls13_handshake_secrets(shared, transcript_hello_hash) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
+    }
+
+    // Verify server CertificateVerify (RSA-PSS SHA-256, salt length 32).
+    let leaf = match x509_parse_certificate(parsed.chain[0].view_of()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.BadCertificate))
+        }
+    }
+    let leaf_key = match ae.storage.crypto.RsaPublicKey.from_spki(leaf.spki_der.view_of()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.UnsupportedCertificate))
+        }
+    }
+    let cv_content = tls13_certificate_verify_content(transcript_hello_hash)
+    if !leaf_key.verify_pss(
+        ae.storage.crypto.SecureHashAlgorithm.Sha256,
+        32,
+        cv_content.view_of(),
+        parsed.cert_verify.view_of(),
+    ) {
         conn.handshaking = false
-        return .Err(TlsError { message: "invalid ALPN selection" })
+        return .Err(tls_send_handshake_alert(fd, AlertDescription.DecryptError))
     }
-    if sel > 0 {
-        conn.alpn = .Some(conn.config.alpn_protocols[sel - 1].clone())
+
+    // Verify server Finished over transcript through CertificateVerify.
+    let transcript_cv_bytes = Vec.with_capacity(hello.len() + parsed.before_finished_len)
+    transcript_cv_bytes.push_bytes(hello.view_of())
+    transcript_cv_bytes.push_bytes(reply[0..parsed.before_finished_len])
+    let transcript_cv_hash = std.crypto.sha256(transcript_cv_bytes.view_of())
+    match tls13_verify_finished(hs.server_secret.view_of(), transcript_cv_hash, parsed.finished.view_of()) {
+        .Ok(valid) => {
+            if !valid {
+                conn.handshaking = false
+                return .Err(tls_send_handshake_alert(fd, AlertDescription.DecryptError))
+            }
+        }
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
     }
-    let cert_len: u64 = (reply[2].to_u64() << 8) | reply[3].to_u64()
-    if 4 + cert_len > reply.len() {
-        conn.handshaking = false
-        return .Err(TlsError { message: "truncated certificate" })
+
+    // Verify peer certificate chain/identity via configured verifier.
+    let now_unix = now_unix().to_i64()
+    let verified_leaf = match tls_verify_peer(conn.config.clone(), parsed.chain.clone(), conn.name.host, now_unix) {
+        .Ok(value) => value
+        .Err(e) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.BadCertificate))
+        }
     }
-    let cert = std.slice.to_vec(reply[4..4 + cert_len])
-    conn.peer_cert = .Some(cert.clone())
+    conn.peer_cert = .Some(verified_leaf)
+    conn.peer_chain = parsed.chain.clone()
+
+    // Application traffic secrets use transcript through server Finished.
+    let transcript_server_hash = std.crypto.sha256(reply_with_hello(hello.view_of(), reply.view_of()).view_of())
+    let app = match tls13_application_secrets(hs.handshake_secret.view_of(), transcript_server_hash) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
+    }
+
+    // Send encrypted client Finished under handshake keys.
+    let client_finished = match tls13_finished_verify_data(hs.client_secret.view_of(), transcript_server_hash) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
+    }
+    let finished_msg = Vec.with_capacity(4 + 32)
+    finished_msg.push(20)
+    finished_msg.push(0)
+    finished_msg.push(0)
+    finished_msg.push(32)
+    finished_msg.push_bytes(client_finished.view_of())
+    let hs_keys = match TlsTrafficKeys.from_secret(hs.client_secret.view_of(), 0) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
+    }
+    let finished_record = match hs_keys.seal(TLS_CONTENT_HANDSHAKE, finished_msg.view_of()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
+    }
+    tls_write_record_blocking(fd, finished_record.view_of())?
+
+    let session = match tls_session_new(app.client_secret.view_of(), app.server_secret.view_of()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_error("failed to install application keys"))
+        }
+    }
+    conn.session = .Some(session)
     conn.handshaking = false
-    let verified = match conn.config.verifier {
-        .Some(verify) => verify(cert.view_of())
-        .None => cert.len() > 0
+    .Ok(())
+}
+
+priv fn reply_with_hello(hello: [u8], reply: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(hello.len() + reply.len())
+    out.push_bytes(hello)
+    out.push_bytes(reply)
+    out
+}
+
+/// Seals application data into one or more encrypted TLS records.
+///
+/// # Errors
+/// Returns [`TlsError`] before the handshake completes or after close/failure.
+pub fn ClientConnection.seal_application_data(
+    mut conn: ClientConnection,
+    data: [u8],
+) -> Result<Vec<u8>, TlsError> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return .Err(tls_error("TLS handshake is not complete"))
     }
-    if !verified {
-        return .Err(TlsError { message: "certificate verification failed" })
+    let outcome = tls_session_seal_application(mut session, data)
+    match outcome {
+        .Ok(bytes) => {
+            conn.session = .Some(session)
+            .Ok(bytes)
+        }
+        .Err(e) => {
+            conn.session = .Some(session)
+            .Err(e)
+        }
+    }
+}
+
+/// Feeds raw ciphertext bytes read from the transport into the record layer.
+///
+/// # Errors
+/// Returns [`TlsError`] on malformed records, AEAD failure, fatal alerts, or
+/// unsupported post-handshake messages.
+pub fn ClientConnection.receive_ciphertext(
+    mut conn: ClientConnection,
+    data: [u8],
+) -> Result<(), TlsError> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return .Err(tls_error("TLS handshake is not complete"))
+    }
+    let outcome = tls_session_receive(mut session, data)
+    conn.session = .Some(session)
+    outcome
+}
+
+/// Drains up to `max_len` bytes of decrypted application data.
+pub fn ClientConnection.take_plaintext(
+    mut conn: ClientConnection,
+    max_len: u64,
+) -> Vec<u8> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return Vec.new<u8>()
+    }
+    let plain = tls_session_take_plaintext(mut session, max_len)
+    conn.session = .Some(session)
+    plain
+}
+
+/// Whether decrypted application data is buffered.
+pub fn ClientConnection.has_plaintext(conn: ClientConnection) -> bool {
+    match conn.session {
+        .Some(session) => session.plain.len() > 0
+        .None => false
+    }
+}
+
+/// Drains ciphertext records queued by the record layer (KeyUpdate responses,
+/// fatal alerts).
+pub fn ClientConnection.take_pending(mut conn: ClientConnection) -> Vec<u8> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return Vec.new<u8>()
+    }
+    let pending = tls_session_take_pending(mut session)
+    conn.session = .Some(session)
+    pending
+}
+
+/// Seals a close_notify alert and returns the encrypted record bytes.
+///
+/// # Errors
+/// Returns [`TlsError`] if the handshake is not complete or keys failed.
+pub fn ClientConnection.seal_close_notify(
+    mut conn: ClientConnection,
+) -> Result<Vec<u8>, TlsError> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return .Err(tls_error("TLS handshake is not complete"))
+    }
+    let outcome = tls_session_close_notify(mut session)
+    conn.session = .Some(session)
+    outcome
+}
+
+/// Writes a close_notify alert record to `fd`.
+///
+/// # Errors
+/// Returns [`TlsError`] on record or socket failure.
+pub fn ClientConnection.send_close_notify(
+    mut conn: ClientConnection,
+    fd: std.os.Fd,
+) -> Result<(), TlsError> needs { std.sys.Net } {
+    let record = match conn.seal_close_notify() {
+        .Ok(value) => value
+        .Err(_) => return .Ok(())
+    }
+    if record.len() == 0 {
+        return .Ok(())
+    }
+    tls_write_record_blocking(fd, record.view_of())
+}
+
+/// Sends a KeyUpdate(request_update=1) record and advances send keys.
+///
+/// # Errors
+/// Returns [`TlsError`] if keys are not usable.
+pub fn ClientConnection.request_key_update(
+    mut conn: ClientConnection,
+) -> Result<Vec<u8>, TlsError> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return .Err(tls_error("TLS handshake is not complete"))
+    }
+    let outcome = tls_session_request_key_update(mut session)
+    conn.session = .Some(session)
+    outcome
+}
+
+/// Blocking convenience write of encrypted application data to `fd`.
+///
+/// # Errors
+/// Returns [`TlsError`] on record or socket failure.
+pub fn ClientConnection.write_all(
+    mut conn: ClientConnection,
+    fd: std.os.Fd,
+    data: [u8],
+) -> Result<(), TlsError> needs { std.sys.Net } {
+    let pending = conn.take_pending()
+    if pending.len() > 0 {
+        tls_write_record_blocking(fd, pending.view_of())?
+    }
+    let ciphertext = conn.seal_application_data(data)?
+    if ciphertext.len() > 0 {
+        tls_write_record_blocking(fd, ciphertext.view_of())?
     }
     .Ok(())
 }
 
-/// Server-side TLS control connection.
+/// Blocking convenience read of up to `max_len` decrypted bytes from `fd`.
+/// Returns an empty vector on peer close_notify / EOF.
+///
+/// # Errors
+/// Returns [`TlsError`] on record or socket failure.
+pub fn ClientConnection.read_some(
+    mut conn: ClientConnection,
+    fd: std.os.Fd,
+    max_len: u64,
+) -> Result<Vec<u8>, TlsError> needs { std.sys.Net } {
+    if conn.has_plaintext() {
+        let chunk = conn.take_plaintext(max_len)
+        return .Ok(chunk)
+    }
+    if conn.peer_closed() {
+        return .Ok(Vec.new<u8>())
+    }
+    let record = tls_read_record_blocking(fd)?
+    conn.receive_ciphertext(record.view_of())?
+    let pending = conn.take_pending()
+    if pending.len() > 0 {
+        tls_write_record_blocking(fd, pending.view_of())?
+    }
+    .Ok(conn.take_plaintext(max_len))
+}
+
+/// Post-handshake TLS record stream safe to store in pooled transports
+/// (contains no function pointers or borrowed views).
+pub struct ClientTlsStream {
+    priv session: TlsSession
+}
+
+/// Extracts the encrypted record stream from a completed client connection.
+///
+/// # Errors
+/// Returns [`TlsError`] if the handshake is not complete.
+pub fn ClientConnection.into_tls_stream(
+    mut conn: ClientConnection,
+) -> Result<ClientTlsStream, TlsError> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return .Err(tls_error("TLS handshake is not complete"))
+    }
+    .Ok(ClientTlsStream { session: session })
+}
+
+/// Seals application data into one or more encrypted TLS records.
+///
+/// # Errors
+/// Returns [`TlsError`] on record encryption failure or closed keys.
+pub fn ClientTlsStream.seal_application_data(
+    mut stream: ClientTlsStream,
+    data: [u8],
+) -> Result<Vec<u8>, TlsError> {
+    tls_session_seal_application(mut stream.session, data)
+}
+
+/// Feeds raw ciphertext bytes into the record layer.
+///
+/// # Errors
+/// Returns [`TlsError`] on malformed records or AEAD failure.
+pub fn ClientTlsStream.receive_ciphertext(
+    mut stream: ClientTlsStream,
+    data: [u8],
+) -> Result<(), TlsError> {
+    tls_session_receive(mut stream.session, data)
+}
+
+/// Drains up to `max_len` bytes of decrypted application data.
+pub fn ClientTlsStream.take_plaintext(
+    mut stream: ClientTlsStream,
+    max_len: u64,
+) -> Vec<u8> {
+    tls_session_take_plaintext(mut stream.session, max_len)
+}
+
+/// Whether decrypted application data is buffered.
+pub fn ClientTlsStream.has_plaintext(stream: ClientTlsStream) -> bool {
+    stream.session.plain.len() > 0
+}
+
+/// Drains ciphertext queued by the record layer.
+pub fn ClientTlsStream.take_pending(mut stream: ClientTlsStream) -> Vec<u8> {
+    tls_session_take_pending(mut stream.session)
+}
+
+/// Seals a close_notify alert and returns its encrypted record bytes.
+///
+/// # Errors
+/// Returns [`TlsError`] on record failure.
+pub fn ClientTlsStream.seal_close_notify(
+    mut stream: ClientTlsStream,
+) -> Result<Vec<u8>, TlsError> {
+    tls_session_close_notify(mut stream.session)
+}
+
+/// Sends a KeyUpdate(request_update=1) record and advances send keys.
+///
+/// # Errors
+/// Returns [`TlsError`] on record failure.
+pub fn ClientTlsStream.request_key_update(
+    mut stream: ClientTlsStream,
+) -> Result<Vec<u8>, TlsError> {
+    tls_session_request_key_update(mut stream.session)
+}
+
+/// Whether the peer has sent close_notify.
+pub fn ClientTlsStream.peer_closed(stream: ClientTlsStream) -> bool {
+    stream.session.recv_keys.is_closed()
+}
+
+/// Whether both directions are closed.
+pub fn ClientTlsStream.is_closed(stream: ClientTlsStream) -> bool {
+    stream.session.send_keys.is_closed() && stream.session.recv_keys.is_closed()
+}
+
+// ---------------------------------------------------------------------------
+// Server connection.
+// ---------------------------------------------------------------------------
+
+/// Server-side TLS connection.
 pub struct ServerConnection {
     priv config: ServerConfig
     priv alpn: Option<str>
     priv handshaking: bool
+    priv peer_cert: Option<Vec<u8>>
+    priv session: Option<TlsSession>
 }
 
 /// Creates a server connection over a server configuration.
@@ -332,7 +1405,13 @@ pub struct ServerConnection {
 /// # Errors
 /// Returns [`AuxTlsError`] for invalid configuration.
 pub fn ServerConnection.new(config: ServerConfig) -> Result<ServerConnection, AuxTlsError> {
-    .Ok(ServerConnection { config: config.clone(), alpn: .None, handshaking: true })
+    .Ok(ServerConnection {
+        config: config.clone()
+        alpn: .None
+        handshaking: true
+        peer_cert: .None
+        session: .None
+    })
 }
 
 /// Whether the handshake is still in progress.
@@ -345,46 +1424,57 @@ pub fn ServerConnection.alpn_protocol(conn: ServerConnection) -> Option<str> {
     conn.alpn.clone()
 }
 
-/// Runs the server control-plane handshake over `fd`.
+/// Snapshot of the negotiated ALPN token (empty when none).
+pub fn ServerConnection.alpn_token(conn: ServerConnection) -> str {
+    match conn.alpn {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+}
+
+/// Whether the peer has sent close_notify.
+pub fn ServerConnection.peer_closed(conn: ServerConnection) -> bool {
+    match conn.session {
+        .Some(session) => session.recv_keys.is_closed()
+        .None => false
+    }
+}
+
+/// Runs the ECDHE TLS control-plane handshake over `fd` until complete and
+/// installs encrypted application traffic keys.
 ///
 /// # Errors
-/// Returns [`TlsError`] on transport or peer protocol failure.
+/// Returns [`TlsError`] on transport, protocol, crypto, or socket failure.
 pub fn ServerConnection.complete_io(
     mut conn: ServerConnection,
     fd: std.os.Fd,
-) -> Result<(), TlsError> needs { std.sys.Net } {
+) -> Result<(), TlsError> needs { std.sys.Net, std.sys.Random } {
     if !conn.handshaking {
         return .Ok(())
     }
-    let hello = tls_recv_frame(fd)?
-    if hello.len() < 3 || hello[0] != 'C' {
+    let hello = match tls_recv_frame(fd) {
+        .Ok(value) => value
+        .Err(e) => {
+            conn.handshaking = false
+            return .Err(e)
+        }
+    }
+    let parsed_hello = match tls_parse_client_hello(hello.view_of()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.DecodeError))
+        }
+    }
+    if parsed_hello.host.is_empty() {
         conn.handshaking = false
-        return .Err(TlsError { message: "malformed TLS client hello" })
+        return .Err(tls_send_handshake_alert(fd, AlertDescription.DecodeError))
     }
-    let count = (hello[1].to_u64() << 8) | hello[2].to_u64()
-    let offered = Vec.new<str>()
-    let pos: u64 = 3
-    for _ in 0..count {
-        if pos + 2 > hello.len() {
-            conn.handshaking = false
-            return .Err(TlsError { message: "truncated ALPN list" })
-        }
-        let len = (hello[pos].to_u64() << 8) | hello[pos + 1].to_u64()
-        pos += 2
-        if pos + len > hello.len() {
-            conn.handshaking = false
-            return .Err(TlsError { message: "truncated ALPN token" })
-        }
-        match try std.text.from_utf8_slice(hello[pos..pos + len]) {
-            .Ok(text) => offered.push(text)
-            .Err(_) => {}
-        }
-        pos += len
-    }
+    // ALPN selection: server preference order, reply with 1-based client index.
     let sel_idx: Option<u64> = .None
     for si in 0..conn.config.alpn_protocols.len() {
-        for ci in 0..offered.len() {
-            if conn.config.alpn_protocols[si] == offered[ci] && sel_idx.is_none() {
+        for ci in 0..parsed_hello.alpn_tokens.len() {
+            if conn.config.alpn_protocols[si] == parsed_hello.alpn_tokens[ci] && sel_idx.is_none() {
                 sel_idx = .Some(ci)
             }
         }
@@ -392,36 +1482,339 @@ pub fn ServerConnection.complete_io(
             break
         }
     }
-    let reply = Vec.new<u8>()
-    reply.push('S')
     match sel_idx {
         .Some(idx) => {
-            reply.push((idx + 1).to_u8())
-            conn.alpn = .Some(offered[idx].clone())
+            conn.alpn = .Some(parsed_hello.alpn_tokens[idx].clone())
         }
-        .None => reply.push(0)
+        .None => {}
     }
-    let cert = if conn.config.cert_chain.len() > 0 {
-        conn.config.cert_chain[0].clone()
-    } else {
-        Vec.new<u8>()
+    let selected_code: u64 = match sel_idx {
+        .Some(idx) => idx + 1
+        .None => 0
     }
-    reply.push(((cert.len() >> 8) & 0xFF).to_u8())
-    reply.push((cert.len() & 0xFF).to_u8())
-    reply.push_bytes(cert.view_of())
+
+    let server_random = tls_random_bytes(32)?
+    let ephemeral_bytes = tls_random_bytes(32)?
+    let ephemeral_priv = tls_array32(ephemeral_bytes.view_of())?
+    let ephemeral_pub = std.crypto.x25519_public(ephemeral_priv)
+
+    // ServerHello prefix: up to ephemeral public key (transcript context for
+    // handshake secrets and CertificateVerify).
+    let reply = Vec.new<u8>()
+    reply.push('S')
+    reply.push(1)
+    tls_put_u16(mut reply, selected_code)
+    tls_put_u16(mut reply, conn.config.cert_chain.len())
+    for i in 0..conn.config.cert_chain.len() {
+        let cert = conn.config.cert_chain[i]
+        tls_put_u32(mut reply, cert.len())
+        reply.push_bytes(cert.view_of())
+    }
+    reply.push_bytes(server_random.view_of())
+    reply.push_bytes(ephemeral_pub)
+    let hello_prefix_len = reply.len()
+
+    let transcript_hello_bytes = reply_with_hello(hello.view_of(), reply.view_of())
+    let transcript_hello_hash = std.crypto.sha256(transcript_hello_bytes.view_of())
+
+    let client_pub = match tls_array32(parsed_hello.public_key.view_of()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.DecodeError))
+        }
+    }
+    let shared = match try std.crypto.x25519_shared(ephemeral_priv, client_pub) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.HandshakeFailure))
+        }
+    }
+    let hs = match tls13_handshake_secrets(shared, transcript_hello_hash) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
+    }
+
+    // Sign CertificateVerify with the server's RSA PKCS#8 private key.
+    let private_key = match ae.storage.crypto.RsaPrivateKey.from_pkcs8(conn.config.key_der.view_of()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
+    }
+    let cv_content = tls13_certificate_verify_content(transcript_hello_hash)
+    let cert_verify = match private_key.sign_pss(
+        ae.storage.crypto.SecureHashAlgorithm.Sha256,
+        32,
+        cv_content.view_of(),
+    ) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
+    }
+    tls_put_u32(mut reply, cert_verify.len())
+    reply.push_bytes(cert_verify.view_of())
+    let before_finished_len = reply.len()
+    let transcript_cv_bytes = reply_with_hello(hello.view_of(), reply.view_of())
+    let transcript_cv_hash = std.crypto.sha256(transcript_cv_bytes.view_of())
+    let server_finished = match tls13_finished_verify_data(hs.server_secret.view_of(), transcript_cv_hash) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_handshake_alert(fd, AlertDescription.InternalError))
+        }
+    }
+    reply.push_bytes(server_finished.view_of())
     tls_send_frame(fd, reply.view_of())?
+
+    let transcript_server_hash = std.crypto.sha256(reply_with_hello(hello.view_of(), reply.view_of()).view_of())
+    let app = match tls13_application_secrets(hs.handshake_secret.view_of(), transcript_server_hash) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_encrypted_hs_alert(fd, hs.server_secret.view_of(), AlertDescription.InternalError))
+        }
+    }
+
+    // Read encrypted client Finished under client handshake keys.
+    let client_hs_keys = match TlsTrafficKeys.from_secret(hs.client_secret.view_of(), 0) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_encrypted_hs_alert(fd, hs.server_secret.view_of(), AlertDescription.InternalError))
+        }
+    }
+    let finished_record = match tls_read_record_blocking(fd) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_error("missing client Finished"))
+        }
+    }
+    let opened = match client_hs_keys.open(finished_record.view_of()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_encrypted_hs_alert(fd, hs.server_secret.view_of(), AlertDescription.BadRecordMac))
+        }
+    }
+    if opened.0 != TLS_CONTENT_HANDSHAKE || opened.1.len() != 36
+        || opened.1[0] != 20 || opened.1[1] != 0 || opened.1[2] != 0 || opened.1[3] != 32
+    {
+        conn.handshaking = false
+        return .Err(tls_send_encrypted_hs_alert(fd, hs.server_secret.view_of(), AlertDescription.UnexpectedMessage))
+    }
+    match tls13_verify_finished(
+        hs.client_secret.view_of(),
+        transcript_server_hash,
+        opened.1[4..36],
+    ) {
+        .Ok(valid) => {
+            if !valid {
+                conn.handshaking = false
+                return .Err(tls_send_encrypted_hs_alert(fd, hs.server_secret.view_of(), AlertDescription.DecryptError))
+            }
+        }
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_encrypted_hs_alert(fd, hs.server_secret.view_of(), AlertDescription.InternalError))
+        }
+    }
+
+    let session = match tls_session_new(app.server_secret.view_of(), app.client_secret.view_of()) {
+        .Ok(value) => value
+        .Err(_) => {
+            conn.handshaking = false
+            return .Err(tls_send_encrypted_hs_alert(fd, hs.server_secret.view_of(), AlertDescription.InternalError))
+        }
+    }
+    conn.session = .Some(session)
     conn.handshaking = false
     .Ok(())
 }
 
-/// Sends the TLS close-notify marker. The plaintext control-plane transport
-/// has no record layer, so the peer observes EOF when the socket closes.
-pub fn ServerConnection.send_close_notify(conn: ServerConnection) {
-    let _ = conn
+/// Seals application data into one or more encrypted TLS records.
+///
+/// # Errors
+/// Returns [`TlsError`] before the handshake completes or after close/failure.
+pub fn ServerConnection.seal_application_data(
+    mut conn: ServerConnection,
+    data: [u8],
+) -> Result<Vec<u8>, TlsError> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return .Err(tls_error("TLS handshake is not complete"))
+    }
+    let outcome = tls_session_seal_application(mut session, data)
+    conn.session = .Some(session)
+    outcome
 }
 
-pub fn ClientConnection.send_close_notify(conn: ClientConnection) {
-    let _ = conn
+/// Feeds raw ciphertext bytes read from the transport into the record layer.
+///
+/// # Errors
+/// Returns [`TlsError`] on malformed records, AEAD failure, fatal alerts, or
+/// unsupported post-handshake messages.
+pub fn ServerConnection.receive_ciphertext(
+    mut conn: ServerConnection,
+    data: [u8],
+) -> Result<(), TlsError> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return .Err(tls_error("TLS handshake is not complete"))
+    }
+    let outcome = tls_session_receive(mut session, data)
+    conn.session = .Some(session)
+    outcome
+}
+
+/// Drains up to `max_len` bytes of decrypted application data.
+pub fn ServerConnection.take_plaintext(
+    mut conn: ServerConnection,
+    max_len: u64,
+) -> Vec<u8> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return Vec.new<u8>()
+    }
+    let plain = tls_session_take_plaintext(mut session, max_len)
+    conn.session = .Some(session)
+    plain
+}
+
+/// Whether decrypted application data is buffered.
+pub fn ServerConnection.has_plaintext(conn: ServerConnection) -> bool {
+    match conn.session {
+        .Some(session) => session.plain.len() > 0
+        .None => false
+    }
+}
+
+/// Drains ciphertext records queued by the record layer (KeyUpdate responses,
+/// fatal alerts).
+pub fn ServerConnection.take_pending(mut conn: ServerConnection) -> Vec<u8> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return Vec.new<u8>()
+    }
+    let pending = tls_session_take_pending(mut session)
+    conn.session = .Some(session)
+    pending
+}
+
+/// Seals a close_notify alert and returns the encrypted record bytes.
+///
+/// # Errors
+/// Returns [`TlsError`] if the handshake is not complete or keys failed.
+pub fn ServerConnection.seal_close_notify(
+    mut conn: ServerConnection,
+) -> Result<Vec<u8>, TlsError> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return .Err(tls_error("TLS handshake is not complete"))
+    }
+    let outcome = tls_session_close_notify(mut session)
+    conn.session = .Some(session)
+    outcome
+}
+
+/// Writes a close_notify alert record to `fd`.
+///
+/// # Errors
+/// Returns [`TlsError`] on record or socket failure.
+pub fn ServerConnection.send_close_notify(
+    mut conn: ServerConnection,
+    fd: std.os.Fd,
+) -> Result<(), TlsError> needs { std.sys.Net } {
+    let record = match conn.seal_close_notify() {
+        .Ok(value) => value
+        .Err(_) => return .Ok(())
+    }
+    if record.len() == 0 {
+        return .Ok(())
+    }
+    tls_write_record_blocking(fd, record.view_of())
+}
+
+/// Sends a KeyUpdate(request_update=1) record and advances send keys.
+///
+/// # Errors
+/// Returns [`TlsError`] if keys are not usable.
+pub fn ServerConnection.request_key_update(
+    mut conn: ServerConnection,
+) -> Result<Vec<u8>, TlsError> {
+    let session = match std.mem.take(mut conn.session) {
+        .Some(value) => value
+        .None => return .Err(tls_error("TLS handshake is not complete"))
+    }
+    let outcome = tls_session_request_key_update(mut session)
+    conn.session = .Some(session)
+    outcome
+}
+
+/// Blocking convenience write of encrypted application data to `fd`.
+///
+/// # Errors
+/// Returns [`TlsError`] on record or socket failure.
+pub fn ServerConnection.write_all(
+    mut conn: ServerConnection,
+    fd: std.os.Fd,
+    data: [u8],
+) -> Result<(), TlsError> needs { std.sys.Net } {
+    let pending = conn.take_pending()
+    if pending.len() > 0 {
+        tls_write_record_blocking(fd, pending.view_of())?
+    }
+    let ciphertext = conn.seal_application_data(data)?
+    if ciphertext.len() > 0 {
+        tls_write_record_blocking(fd, ciphertext.view_of())?
+    }
+    .Ok(())
+}
+
+/// Blocking convenience read of up to `max_len` decrypted bytes from `fd`.
+/// Returns an empty vector on peer close_notify / EOF.
+///
+/// # Errors
+/// Returns [`TlsError`] on record or socket failure.
+pub fn ServerConnection.read_some(
+    mut conn: ServerConnection,
+    fd: std.os.Fd,
+    max_len: u64,
+) -> Result<Vec<u8>, TlsError> needs { std.sys.Net } {
+    if conn.has_plaintext() {
+        let chunk = conn.take_plaintext(max_len)
+        return .Ok(chunk)
+    }
+    if conn.peer_closed() {
+        return .Ok(Vec.new<u8>())
+    }
+    let record = tls_read_record_blocking(fd)?
+    match conn.receive_ciphertext(record.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let pending = conn.take_pending()
+            if pending.len() > 0 {
+                match tls_write_record_blocking(fd, pending.view_of()) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            return .Err(e)
+        }
+    }
+    let pending = conn.take_pending()
+    if pending.len() > 0 {
+        tls_write_record_blocking(fd, pending.view_of())?
+    }
+    .Ok(conn.take_plaintext(max_len))
 }
 
 priv fn tls_write_all(fd: std.os.Fd, bytes: [u8]) -> Result<(), TlsError> needs { std.sys.Net } {
@@ -468,7 +1861,7 @@ priv fn tls_recv_frame(fd: std.os.Fd) -> Result<Vec<u8>, TlsError> needs { std.s
 }
 
 // ---------------------------------------------------------------------------
-// Ported unit tests from crates/ae-net/src/tls.rs.
+// Ported unit tests from crates/ae-net/src/tls.rs and new record/handshake tests.
 // ---------------------------------------------------------------------------
 
 test "tls client config sets alpn and pq" {
@@ -490,4 +1883,123 @@ test "tls parses ip and dns names" {
 test "tls decision never auto accepts invalid" {
     let decision = certificate_decision(false, .None)
     assert decision == CertificateDecision.Invalid { reason: "unknown verification failure" }
+}
+
+test "tls webpki verifier validates fixture roots and rejects mismatches" {
+    let der = pem_block_bytes(TEST_CERT_PEM)
+    let store = RootCertStore.new()
+    store.certs.push(der.clone())
+    let verifier = webpki_verifier(store)?
+    let chain = Vec.new<Vec<u8>>()
+    chain.push(der.clone())
+    let now: i64 = 1_798_761_600
+    let cert = verifier.verify(chain.clone(), "localhost", now)?
+    assert cert.common_name == .Some("localhost")
+    assert verifier.verify(chain.clone(), "localhost.local", now).is_ok()
+    assert verifier.verify(chain.clone(), "127.0.0.1", now).is_ok()
+    assert verifier.verify(chain.clone(), "wrong.example", now).is_err()
+    assert verifier.verify(chain.clone(), "localhost", 0).is_err()
+    let empty = RootCertStore.new()
+    assert webpki_verifier(empty).is_err()
+    let store2 = RootCertStore.new()
+    store2.certs.push(der.clone())
+    let alpn = Vec.new<str>()
+    alpn.push(ALPN_H2.clone())
+    let client = client_config_with_roots(alpn.clone(), store2)?
+    assert client.alpn_protocols.len() == 1
+    let empty2 = RootCertStore.new()
+    assert client_config_with_roots(alpn, empty2).is_err()
+    let mut_store = RootCertStore.new()
+    mut_store.certs.push(b"not a certificate".to_vec())
+    assert webpki_verifier(mut_store).is_err()
+}
+
+test "tls record session layer key update and close notify round trip" {
+    let secret = std.crypto.sha256(b"session-layer-test")
+    let client_session = tls_session_new(secret, secret)?
+    let server_session = tls_session_new(secret, secret)?
+    let wire = tls_session_seal_application(mut client_session, b"hello encrypted")?
+    assert wire.len() > 5
+    tls_session_receive(mut server_session, wire.view_of())?
+    let plain = tls_session_take_plaintext(mut server_session, 100)
+    assert std.slice.eq(plain.view_of(), b"hello encrypted")
+    assert server_session.recv_keys.sequence() == 1
+    // Key update request produces a queued response and rotates keys.
+    let update_record = tls_session_request_key_update(mut client_session)?
+    assert update_record.len() > 5
+    tls_session_receive(mut server_session, update_record.view_of())?
+    let pending = tls_session_take_pending(mut server_session)
+    assert pending.len() > 5
+    assert server_session.send_keys.epoch() == 2
+    assert server_session.recv_keys.epoch() == 2
+    // Server's queued KeyUpdate response advances the client receive keys.
+    tls_session_receive(mut client_session, pending.view_of())?
+    assert client_session.recv_keys.epoch() == 2
+    // Application data after KeyUpdate uses the rotated keys.
+    let wire2 = tls_session_seal_application(mut server_session, b"after rekey")?
+    tls_session_receive(mut client_session, wire2.view_of())?
+    let plain2 = tls_session_take_plaintext(mut client_session, 100)
+    assert std.slice.eq(plain2.view_of(), b"after rekey")
+    // close_notify exchange.
+    let close = tls_session_close_notify(mut client_session)?
+    tls_session_receive(mut server_session, close.view_of())?
+    assert server_session.recv_keys.is_closed()
+    let close2 = tls_session_close_notify(mut server_session)?
+    tls_session_receive(mut client_session, close2.view_of())?
+    assert client_session.recv_keys.is_closed()
+    // Tampered record rejected and marks session failed.
+    let sender = tls_session_new(secret, secret)?
+    let receiver = tls_session_new(secret, secret)?
+    let good = tls_session_seal_application(mut sender, b"tamper me")?
+    let bad = good.clone()
+    let last = bad.len() - 1
+    bad[last] = bad[last] ^ 0x01
+    assert tls_session_receive(mut receiver, bad.view_of()).is_err()
+    assert tls_session_is_failed(receiver)
+}
+
+test "tls bad record queues encrypted fatal alert for peer" {
+    let secret = std.crypto.sha256(b"tls alert test")
+    let sender = tls_session_new(secret, secret)?
+    let receiver = tls_session_new(secret, secret)?
+    let good = tls_session_seal_application(mut sender, b"good")?
+    let bad = good.clone()
+    let last = bad.len() - 1
+    bad[last] = bad[last] ^ 0x01
+    assert tls_session_receive(mut receiver, bad.view_of()).is_err()
+    assert tls_session_is_failed(receiver)
+    let alert_wire = tls_session_take_pending(mut receiver)
+    assert alert_wire.len() > 5
+    // Sender's receive direction shares the same synthetic secret, so it
+    // decrypts the fatal bad_record_mac alert queued by the receiver.
+    let outcome = tls_session_receive(mut sender, alert_wire.view_of())
+    assert outcome.is_err()
+    match outcome {
+        .Err(e) => assert e.message.contains("bad_record_mac")
+        .Ok(_) => assert false
+    }
+}
+
+test "tls peer verifier rejects bad pin hostname and root mismatch" {
+    let alpn = Vec.new<str>()
+    alpn.push(ALPN_HTTP11.clone())
+    let reject = client_config_with_verifier(alpn.clone(), tls_test_reject)?
+    let der = pem_block_bytes(TEST_CERT_PEM)
+    let chain = Vec.new<Vec<u8>>()
+    chain.push(der.clone())
+    let now: i64 = 1_798_761_600
+    assert tls_verify_peer(reject, chain.clone(), "localhost", now).is_err()
+    let roots = RootCertStore.new()
+    roots.certs.push(der.clone())
+    let rooted = client_config_with_roots(alpn.clone(), roots)?
+    assert tls_verify_peer(rooted, chain.clone(), "example.com", now).is_err()
+    assert tls_verify_peer(rooted, chain.clone(), "localhost", 0).is_err()
+    let structural = client_config(alpn)?
+    assert tls_verify_peer(structural, chain.clone(), "localhost", now).is_ok()
+    assert tls_verify_peer(structural, chain.clone(), "example.com", now).is_err()
+}
+
+priv fn tls_test_reject(cert: [u8]) -> bool {
+    let _ = cert
+    false
 }
