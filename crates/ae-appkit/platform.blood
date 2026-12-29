@@ -1,0 +1,803 @@
+namespace ae.appkit
+
+// Platform window implementation: real `AppKit` path on macOS arm64, typed
+// unsupported fallback everywhere else.
+//
+// Spec: Aux Engine SPEC §21 (headed reference shell) and §1 (native headed
+// surface requirement). The macOS path pairs `NSApplication`/`NSWindow` with
+// a layer-backed content view whose `CALayer.contents` is a `CGImage`
+// uploaded from CPU RGBA bytes (copied via `CFData`), which is the simplest
+// correct present. The event pump (v2) classifies dequeued events before
+// forwarding them, as documented in the crate root.
+
+/// `kCGBitmapByteOrder32Big | kCGImageAlphaLastNonPremult`: interprets
+/// tightly packed bytes as straight (non-premultiplied) R, G, B, A.
+priv const RGBA_BITMAP_INFO: u32 = 0x4003
+/// `NSUTF8StringEncoding`.
+priv const NS_UTF8_STRING_ENCODING: u64 = 4
+/// `NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable`.
+priv const WINDOW_STYLE_MASK: u64 = 1 | 2 | 4
+/// `NSBackingStoreBuffered`.
+priv const WINDOW_BACKING_BUFFERED: i64 = 2
+/// `NSApplicationActivationPolicyRegular`.
+priv const ACTIVATION_POLICY_REGULAR: u64 = 0
+/// Event pump slice: each `nextEventMatchingMask:` call waits at most this
+/// long so timeouts and close detection stay responsive.
+priv const PUMP_SLICE_NS: u64 = 16_000_000
+
+/// Owned native window state. `window` is our `alloc`/`init` (+1)
+/// reference, released once by [`Window.release`]. `app` is the borrowed
+/// `NSApplication` singleton and is never released. `layer` is borrowed
+/// from the layer-backed content view, which the window retains for as
+/// long as this struct lives. `current_image` is our `CGImageCreate`
+/// (+1) reference to the last presented frame, or zero before the first
+/// present. `last_seen_size` is the last window content size for which
+/// the current image was presented, used to re-present on resize.
+@derive(Copy, Eq)
+priv struct PlatformWindow {
+    app: u64
+    window: u64
+    layer: u64
+    current_image: u64
+    last_seen_size: (f64, f64)
+}
+
+/// Shared window state protected by the handle's mutex.
+@derive(Copy, Eq)
+priv struct WindowState {
+    window: PlatformWindow
+    frames_presented: u64
+}
+
+/// Copies of the owned/borrowed native ids the pump needs. Ids are opaque
+/// handles kept valid by the owning `Window` handle for the whole run,
+/// so the pump can copy them out and drop the platform borrow before
+/// calling the event handler (which may re-present through a shared handle).
+@derive(Copy, Eq)
+priv struct WindowIds {
+    app: u64
+    window: u64
+    layer: u64
+}
+
+/// Scoped `NSAutoreleasePool`, drained explicitly by the caller (ae-gpu
+/// pattern); Blood has no destructors.
+@derive(Copy)
+priv struct AutoreleasePool {
+    object: u64
+}
+
+priv fn AutoreleasePool.new() -> Result<AutoreleasePool, AppKitError> needs { AppKitFfi } {
+    let cls = required_class(c"NSAutoreleasePool", "NSAutoreleasePool")?
+    let new_sel = required_selector(c"new", "new")?
+    let object = send_id0(cls, new_sel)
+    if object == 0 {
+        return .Err(AppKitError.NullReturn("NSAutoreleasePool alloc"))
+    }
+    .Ok(AutoreleasePool { object: object })
+}
+
+priv fn AutoreleasePool.drain(pool: AutoreleasePool) needs { AppKitFfi } {
+    if ffi_selector(c"drain") is .Some(drain) {
+        send_void0(pool.object, drain)
+    }
+}
+
+priv fn required_selector(name: std.ffi.CStr, label: str) -> Result<u64, AppKitError> needs { AppKitFfi } {
+    match ffi_selector(name) {
+        .Some(sel) => .Ok(sel)
+        .None => .Err(AppKitError.SelectorNotFound(label.clone()))
+    }
+}
+
+priv fn required_class(name: std.ffi.CStr, label: str) -> Result<u64, AppKitError> needs { AppKitFfi } {
+    match ffi_class(name) {
+        .Some(cls) => .Ok(cls)
+        .None => .Err(AppKitError.ClassNotFound(label.clone()))
+    }
+}
+
+priv fn running_on_macos() -> bool {
+    std.os.target() is .MacOs
+}
+
+/// Current content-view size in points, for resize detection and for
+/// translating `locationInWindow` points to CSS pixels. The content
+/// rect excludes window chrome, which is exactly the CSS viewport the
+/// caller renders into.
+priv fn content_size(window: u64) -> Result<(f64, f64), AppKitError> needs { AppKitFfi } {
+    let content_sel = required_selector(c"contentView", "contentView")?
+    let content_view = send_id0(window, content_sel)
+    if content_view == 0 {
+        return .Err(AppKitError.NullReturn("NSWindow contentView"))
+    }
+    let frame_sel = required_selector(c"frame", "frame")?
+    let frame = send_rect0(content_view, frame_sel)
+    .Ok((frame.width, frame.height))
+}
+
+/// Maps a failed `try_with_mutex` borrow to [`AppKitError.WindowBusy`].
+priv fn finish_borrow<T>(move outcome: Option<Result<T, AppKitError>>) -> Result<T, AppKitError> {
+    match outcome {
+        .Some(found) => found
+        .None => .Err(AppKitError.WindowBusy)
+    }
+}
+
+priv fn window_ids(state: std.sync.Shared<std.sync.Mutex<WindowState>>) -> Result<WindowIds, AppKitError> {
+    let outcome: Option<Result<WindowIds, AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok(WindowIds {
+            app: saw.window.app
+            window: saw.window.window
+            layer: saw.window.layer
+        })
+    }
+    finish_borrow(move outcome)
+}
+
+/// `NSThread.isMainThread` check; on non-macOS platforms the Rust fallback
+/// accepts every caller and `open_platform` reports `UnsupportedPlatform`.
+priv fn ensure_main_thread() -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Ok(())
+    }
+    let cls = required_class(c"NSThread", "NSThread")?
+    let main_sel = required_selector(c"isMainThread", "isMainThread")?
+    if send_bool0(cls, main_sel) {
+        .Ok(())
+    } else {
+        .Err(AppKitError.NotMainThread)
+    }
+}
+
+priv fn open_platform(width: u32, height: u32, title: str) -> Result<PlatformWindow, AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    // Drain temporaries (title string, internal autoreleases) when this
+    // scope ends. The window and view are `alloc`/`init` (+1) objects
+    // owned outside the pool, so draining cannot release them.
+    let pool = AutoreleasePool.new()?
+    defer AutoreleasePool.drain(pool)
+    // Touching the exported NSApp global anchors the AppKit framework
+    // load before any class lookup.
+    let _app_global = ns_app_global()
+
+    let app_class = required_class(c"NSApplication", "NSApplication")?
+    let shared_sel = required_selector(c"sharedApplication", "sharedApplication")?
+    let app = send_id0(app_class, shared_sel)
+    if app == 0 {
+        return .Err(AppKitError.NullReturn("NSApplication sharedApplication"))
+    }
+    let policy_sel = required_selector(c"setActivationPolicy:", "setActivationPolicy:")?
+    send_void1_usize(app, policy_sel, ACTIVATION_POLICY_REGULAR)
+    let finish_sel = required_selector(c"finishLaunching", "finishLaunching")?
+    send_void0(app, finish_sel)
+    // `activate` (macOS 14+) is the supported replacement for the
+    // deprecated `activateIgnoringOtherApps:`-style activation, which
+    // no longer brings the app forward on modern macOS.
+    let activate_sel = required_selector(c"activate", "activate")?
+    send_void0(app, activate_sel)
+
+    let window_class = required_class(c"NSWindow", "NSWindow")?
+    let alloc_sel = required_selector(c"alloc", "alloc")?
+    let alloc = send_id0(window_class, alloc_sel)
+    if alloc == 0 {
+        return .Err(AppKitError.NullReturn("NSWindow alloc"))
+    }
+    let content_rect = NsRect {
+        x: 0.0
+        y: 0.0
+        width: width.to_u64().to_f64()
+        height: height.to_u64().to_f64()
+    }
+    let init_sel = required_selector(
+        c"initWithContentRect:styleMask:backing:defer:",
+        "initWithContentRect:styleMask:backing:defer:",
+    )?
+    let window = send_id_init_window(
+        alloc,
+        init_sel,
+        content_rect,
+        WINDOW_STYLE_MASK,
+        WINDOW_BACKING_BUFFERED,
+        0,
+    )
+    if window == 0 {
+        release_object(alloc)
+        return .Err(AppKitError.NullReturn("NSWindow init"))
+    }
+
+    let built = build_window(app, window, title)
+    match built {
+        .Ok(found) => .Ok(found)
+        .Err(err) => {
+            release_object(window)
+            .Err(err)
+        }
+    }
+}
+
+/// Finishes configuring an owned (+1) window: keeps it alive after close
+/// (`setReleasedWhenClosed:NO`, so [`Window.release`] releases it once),
+/// sets the title, centers it, layer-backs the content view, and brings
+/// it to front.
+priv fn build_window(app: u64, window: u64, title: str) -> Result<PlatformWindow, AppKitError> needs { AppKitFfi } {
+    let released_sel = required_selector(c"setReleasedWhenClosed:", "setReleasedWhenClosed:")?
+    send_void1_bool(window, released_sel, false)
+
+    let string_class = required_class(c"NSString", "NSString")?
+    let alloc_sel = required_selector(c"alloc", "alloc")?
+    let string_alloc = send_id0(string_class, alloc_sel)
+    if string_alloc == 0 {
+        return .Err(AppKitError.NullReturn("NSString alloc"))
+    }
+    let init_sel = required_selector(c"initWithBytes:length:encoding:", "initWithBytes:length:encoding:")?
+    let ns_title = send_id2_bytes(string_alloc, init_sel, title, NS_UTF8_STRING_ENCODING)
+    if ns_title == 0 {
+        release_object(string_alloc)
+        return .Err(AppKitError.NullReturn("NSString initWithBytes"))
+    }
+    let title_sel = required_selector(c"setTitle:", "setTitle:")?
+    send_void1_id(window, title_sel, ns_title)
+    release_object(ns_title)
+
+    let center_sel = required_selector(c"center", "center")?
+    send_void0(window, center_sel)
+
+    let content_sel = required_selector(c"contentView", "contentView")?
+    let content_view = send_id0(window, content_sel)
+    if content_view == 0 {
+        return .Err(AppKitError.NullReturn("NSWindow contentView"))
+    }
+    let wants_layer_sel = required_selector(c"setWantsLayer:", "setWantsLayer:")?
+    send_void1_bool(content_view, wants_layer_sel, true)
+    let layer_sel = required_selector(c"layer", "layer")?
+    let layer = send_id0(content_view, layer_sel)
+    if layer == 0 {
+        return .Err(AppKitError.NullReturn("NSView layer"))
+    }
+
+    let front_sel = required_selector(c"makeKeyAndOrderFront:", "makeKeyAndOrderFront:")?
+    send_void1_id(window, front_sel, 0)
+
+    let last_seen = content_size(window)?
+    .Ok(PlatformWindow {
+        app: app
+        window: window
+        layer: layer
+        current_image: 0
+        last_seen_size: last_seen
+    })
+}
+
+/// Uploads one RGBA8 frame to the content layer and updates the last
+/// presented size. A `mut` copy is updated even when the final
+/// `content_size` lookup fails, matching the Rust guard's persistent state.
+priv fn present_platform_window(
+    mut platform: PlatformWindow,
+    pixels: [u8],
+    width: u32,
+    height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let width_u64: u64 = width.to_u64()
+    let height_u64: u64 = height.to_u64()
+    let bytes_per_row = std.u64.checked_mul(width_u64, 4) catch {
+        _ => return .Err(AppKitError.InvalidDimensions { width: width, height: height })
+    }
+
+    // Copy the caller's bytes: CGImageCreate does not copy pixel data,
+    // and the layer may retain the image past this call.
+    let data = cf_data_create(pixels)
+    if data == 0 {
+        return .Err(AppKitError.NullReturn("CFDataCreate"))
+    }
+    let provider = cg_data_provider_create_with_cf_data(data)
+    if provider == 0 {
+        cf_release(data)
+        return .Err(AppKitError.NullReturn("CGDataProviderCreateWithCFData"))
+    }
+    let color_space = cg_color_space_create_device_rgb()
+    if color_space == 0 {
+        cf_release(provider)
+        cf_release(data)
+        return .Err(AppKitError.NullReturn("CGColorSpaceCreateDeviceRGB"))
+    }
+    let image = cg_image_create(
+        width_u64,
+        height_u64,
+        bytes_per_row,
+        color_space,
+        RGBA_BITMAP_INFO,
+        provider,
+    )
+    // The CGImage retains the provider and color space; drop our refs.
+    cf_release(provider)
+    cf_release(color_space)
+    cf_release(data)
+    if image == 0 {
+        return .Err(AppKitError.NullReturn("CGImageCreate"))
+    }
+
+    let contents_sel = required_selector(c"setContents:", "setContents:")?
+    send_void1_id(platform.layer, contents_sel, image)
+    // The layer retained the new image; release the previous frame's
+    // owning reference (the layer still holds its own if shown).
+    if platform.current_image != 0 {
+        cf_release(platform.current_image)
+    }
+    platform.current_image = image
+    platform.last_seen_size = content_size(platform.window)?
+    .Ok(())
+}
+
+/// Presents one frame through the shared window handle, mapping a re-entrant
+/// borrow to [`AppKitError.WindowBusy`] and counting the successful present.
+priv fn present_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    pixels: [u8],
+    width: u32,
+    height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        present_locked(mut saw, pixels, width, height)
+    }
+    finish_borrow(move outcome)
+}
+
+priv fn present_locked(
+    mut state: WindowState,
+    pixels: [u8],
+    width: u32,
+    height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let platform = state.window
+    let result = present_platform_window(mut platform, pixels, width, height)
+    state.window = platform
+    match result {
+        .Ok(()) => {
+            state.frames_presented = std.u64.saturating_add(state.frames_presented, 1)
+            .Ok(())
+        }
+        .Err(err) => .Err(err)
+    }
+}
+
+priv fn backing_scale_locked(window: PlatformWindow) -> Result<f64, AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let scale_sel = required_selector(c"backingScaleFactor", "backingScaleFactor")?
+    .Ok(send_f64_0(window.window, scale_sel))
+}
+
+priv fn backing_scale_factor(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+) -> Result<f64, AppKitError> needs { AppKitFfi } {
+    let outcome: Option<Result<f64, AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        backing_scale_locked(saw.window)
+    }
+    finish_borrow(move outcome)
+}
+
+/// Extracts the `characters` text of a key-down event as a lossy UTF-16
+/// decode. A null `characters` (keys that carry no characters) yields
+/// an empty string. The extraction loop runs exactly `length` times —
+/// bounded by the live string's own length — so no event shape can
+/// make it read out of range or loop without bound.
+priv fn characters_text(event: u64) -> Result<str, AppKitError> needs { AppKitFfi } {
+    let characters_sel = required_selector(c"characters", "characters")?
+    let characters = send_id0(event, characters_sel)
+    if characters == 0 {
+        return .Ok("")
+    }
+    let length_sel = required_selector(c"length", "length")?
+    let length = send_usize0(characters, length_sel)
+    let at_index = required_selector(c"characterAtIndex:", "characterAtIndex:")?
+    let units: Vec<u16> = []
+    for index in 0..length {
+        units.push(send_u16_1_usize(characters, at_index, index))
+    }
+    .Ok(std.utf16.utf16_to_utf8_lossy(units.view_of()))
+}
+
+/// Pulls the classification-relevant fields out of one dequeued event:
+/// `locationInWindow` for mouse/scroll events, `characters` for
+/// key-down, and the scrolling deltas for scroll-wheel.
+priv fn extract_raw_event(event: u64, event_type: u64) -> Result<RawEvent, AppKitError> needs { AppKitFfi } {
+    let raw = RawEvent.new(event_type)
+
+    if event_type == EVENT_TYPE_LEFT_MOUSE_DOWN
+        || event_type == EVENT_TYPE_LEFT_MOUSE_UP
+        || event_type == EVENT_TYPE_RIGHT_MOUSE_DOWN
+        || event_type == EVENT_TYPE_RIGHT_MOUSE_UP
+        || event_type == EVENT_TYPE_SCROLL_WHEEL
+    {
+        let location_sel = required_selector(c"locationInWindow", "locationInWindow")?
+        let point = send_point0(event, location_sel)
+        raw.point = ContentPoint { x: point.x, y: point.y }
+    } else if event_type == EVENT_TYPE_KEY_DOWN {
+        raw.text = characters_text(event)?
+    }
+
+    if event_type == EVENT_TYPE_SCROLL_WHEEL {
+        let delta_x_sel = required_selector(c"scrollingDeltaX", "scrollingDeltaX")?
+        raw.delta_x = send_f64_0(event, delta_x_sel)
+        let delta_y_sel = required_selector(c"scrollingDeltaY", "scrollingDeltaY")?
+        raw.delta_y = send_f64_0(event, delta_y_sel)
+    }
+    .Ok(raw)
+}
+
+/// What one pump slice decided.
+@derive(Copy, Eq)
+priv enum SliceOutcome {
+    Continue
+    Closed
+    TimedOut
+}
+
+/// Polls the content size after event dispatch. A handler that
+/// re-renders and presents at the new size updates `last_seen_size`
+/// inside `present_platform`, suppressing the stretchy fallback. When
+/// the handler did not (ignore-handler path, or a render the handler
+/// chose not to present), re-present the same texture stretched,
+/// exactly as v1 did. No platform borrow is held across the handler
+/// call.
+priv fn poll_resize(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    ids: WindowIds,
+    counts: EventCounts,
+    handler: WindowEvent -> (),
+) -> Result<EventCounts, AppKitError> needs { AppKitFfi } {
+    let current = counts
+    let resized_to = content_size(ids.window)?
+    let seen_outcome: Option<Result<(f64, f64), AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok(saw.window.last_seen_size)
+    }
+    let last_seen = finish_borrow(move seen_outcome)?
+    if resized_to == last_seen {
+        return .Ok(current)
+    }
+    let resized = WindowEvent.Resized { content_pts: resized_to }
+    current.record(resized)
+    handler(resized)
+    let snapshot_outcome: Option<Result<(u64, (f64, f64)), AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok((saw.window.current_image, saw.window.last_seen_size))
+    }
+    let snapshot = finish_borrow(move snapshot_outcome)?
+    let (current_image, still_seen) = snapshot
+    if still_seen != resized_to && current_image != 0 {
+        let contents_sel = required_selector(c"setContents:", "setContents:")?
+        send_void1_id(ids.layer, contents_sel, current_image)
+        let update_outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+            saw.window.last_seen_size = resized_to
+            saw.frames_presented = std.u64.saturating_add(saw.frames_presented, 1)
+            Result.Ok(())
+        }
+        finish_borrow(move update_outcome)?
+    }
+    .Ok(current)
+}
+
+/// One pump iteration: creates and drains one autorelease pool, checks
+/// visibility and the deadline, dequeues at most one event, classifies and
+/// dispatches or forwards it, displays, and polls resize.
+priv fn pump_slice(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    deadline_ns: Option<u64>,
+    counts: EventCounts,
+    handler: WindowEvent -> (),
+) -> Result<(SliceOutcome, EventCounts), AppKitError> needs { AppKitFfi } {
+    // One pool per pump iteration, mirroring NSApplication's own
+    // run-loop discipline. Everything retained across iterations
+    // (window, current image) is +1 owned, never pooled.
+    let pool = AutoreleasePool.new()?
+    defer AutoreleasePool.drain(pool)
+
+    let ids = window_ids(state)?
+    let visible_sel = required_selector(c"isVisible", "isVisible")?
+    if !send_bool0(ids.window, visible_sel) {
+        return .Ok((SliceOutcome.Closed, counts))
+    }
+    let slice_ns: u64 = match deadline_ns {
+        .Some(end) => {
+            let now = std.perf.now_ns()
+            if now >= end {
+                return .Ok((SliceOutcome.TimedOut, counts))
+            }
+            let remaining = end - now
+            if remaining < PUMP_SLICE_NS { remaining } else { PUMP_SLICE_NS }
+        }
+        .None => PUMP_SLICE_NS
+    }
+
+    let date_class = required_class(c"NSDate", "NSDate")?
+    let date_sel = required_selector(c"dateWithTimeIntervalSinceNow:", "dateWithTimeIntervalSinceNow:")?
+    let slice_secs: f64 = (slice_ns / 1_000_000_000).to_f64()
+        + ((slice_ns % 1_000_000_000).to_f64() / 1_000_000_000.0)
+    let until = send_id1_f64(date_class, date_sel, slice_secs)
+    if until == 0 {
+        return .Err(AppKitError.NullReturn("NSDate dateWithTimeIntervalSinceNow"))
+    }
+    let next_sel = required_selector(
+        c"nextEventMatchingMask:untilDate:inMode:dequeue:",
+        "nextEventMatchingMask:untilDate:inMode:dequeue:",
+    )?
+    let event = send_id_next_event(
+        ids.app,
+        next_sel,
+        std.u64.MAX,
+        until,
+        ns_default_run_loop_mode(),
+        true,
+    )
+
+    // Classify BEFORE sendEvent: handled types inside the content
+    // area go to the handler and are not forwarded; everything
+    // else (including title-bar mouse events, so window dragging
+    // still works) is forwarded untouched. No platform borrow is
+    // held across the handler call: `ids` are copies, and the
+    // window handle stays alive for the whole run.
+    let content = content_size(ids.window)?
+    let current = counts
+    let delivered = false
+    if event != 0 {
+        let type_sel = required_selector(c"type", "type")?
+        let event_type = send_usize0(event, type_sel)
+        let raw = extract_raw_event(event, event_type)?
+        match classify_raw_event(raw) {
+            .Some(classified) => {
+                let inside: bool = match classified {
+                    .MouseDown { point } => content_point_inside(point, content)
+                    .MouseUp { point } => content_point_inside(point, content)
+                    .ScrollWheel { point, dx: _, dy: _ } => content_point_inside(point, content)
+                    .KeyDown { text: _ } => true
+                    .Resized { content_pts: _ } => true
+                }
+                if inside {
+                    current.record(classified)
+                    handler(classified)
+                    delivered = true
+                }
+            }
+            .None => {}
+        }
+        if !delivered {
+            let send_sel = required_selector(c"sendEvent:", "sendEvent:")?
+            send_void1_id(ids.app, send_sel, event)
+        }
+    }
+    let display_sel = required_selector(c"displayIfNeeded", "displayIfNeeded")?
+    send_void0(ids.window, display_sel)
+
+    let updated = poll_resize(state, ids, current, handler)?
+    .Ok((SliceOutcome.Continue, updated))
+}
+
+priv fn run_platform_with(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    timeout: Option<std.time.Duration>,
+    handler: WindowEvent -> (),
+    idle: () -> (),
+) -> Result<(CloseReason, EventCounts), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let deadline_ns: Option<u64> = match timeout {
+        .Some(span) => {
+            let now = std.perf.now_ns()
+            if span.ns <= 0 {
+                .Some(now)
+            } else {
+                .Some(std.u64.saturating_add(now, span.ns.to_u64()))
+            }
+        }
+        .None => .None
+    }
+    let counts = EventCounts.default()
+    loop {
+        let (outcome, next_counts) = pump_slice(state, deadline_ns, counts, handler)?
+        counts = next_counts
+        match outcome {
+            .Continue => idle()
+            .Closed => return .Ok((CloseReason.UserClosed, counts))
+            .TimedOut => return .Ok((CloseReason.Timeout, counts))
+        }
+    }
+}
+
+/// Posts one synthesized mouse button event into the application's queue,
+/// behind any already-queued event, so a burst of posted events is
+/// delivered in posting order.
+priv fn post_mouse_event(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    event_type: u64,
+    point: ContentPoint,
+    click_count: u64,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let ids_outcome: Option<Result<WindowIds, AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok(WindowIds {
+            app: saw.window.app
+            window: saw.window.window
+            layer: saw.window.layer
+        })
+    }
+    let ids = finish_borrow(move ids_outcome)?
+    let event_class = required_class(c"NSEvent", "NSEvent")?
+    let build_sel = required_selector(
+        c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+        "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+    )?
+    let number_sel = required_selector(c"windowNumber", "windowNumber")?
+    let number = send_isize0(ids.window, number_sel)
+    let timestamp: f64 = process_info_uptime() ?? 0.0
+    let max_isize: i64 = 9223372036854775807
+    let bounded: i64 = if click_count > 9223372036854775807 {
+        max_isize
+    } else {
+        click_count.to_i64()
+    }
+    let clicks: i64 = if bounded < 1 { 1 } else { bounded }
+    let event = mouse_event(
+        event_class,
+        build_sel,
+        event_type,
+        NsPoint { x: point.x, y: point.y },
+        timestamp,
+        number,
+        clicks,
+    )
+    if event == 0 {
+        return .Err(AppKitError.NullReturn("NSEvent mouseEventWithType"))
+    }
+    let post_sel = required_selector(c"postEvent:atStart:", "postEvent:atStart:")?
+    post_event(ids.app, post_sel, event, false)
+    .Ok(())
+}
+
+/// Posts one synthesized key-down event carrying `characters` into the
+/// application's queue.
+priv fn post_key_down(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    characters: str,
+    key_code: u16,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let ids_outcome: Option<Result<WindowIds, AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok(WindowIds {
+            app: saw.window.app
+            window: saw.window.window
+            layer: saw.window.layer
+        })
+    }
+    let ids = finish_borrow(move ids_outcome)?
+    let event_class = required_class(c"NSEvent", "NSEvent")?
+    let build_sel = required_selector(
+        c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+        "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+    )?
+    let string_class = required_class(c"NSString", "NSString")?
+    let alloc_sel = required_selector(c"alloc", "alloc")?
+    let string_alloc = send_id0(string_class, alloc_sel)
+    if string_alloc == 0 {
+        return .Err(AppKitError.NullReturn("NSString alloc"))
+    }
+    let init_sel = required_selector(c"initWithBytes:length:encoding:", "initWithBytes:length:encoding:")?
+    let ns_characters = send_id2_bytes(string_alloc, init_sel, characters, NS_UTF8_STRING_ENCODING)
+    if ns_characters == 0 {
+        release_object(string_alloc)
+        return .Err(AppKitError.NullReturn("NSString initWithBytes"))
+    }
+    let number_sel = required_selector(c"windowNumber", "windowNumber")?
+    let number = send_isize0(ids.window, number_sel)
+    let timestamp: f64 = process_info_uptime() ?? 0.0
+    let event = key_event(
+        event_class,
+        build_sel,
+        EVENT_TYPE_KEY_DOWN,
+        timestamp,
+        number,
+        ns_characters,
+        key_code,
+    )
+    release_object(ns_characters)
+    if event == 0 {
+        return .Err(AppKitError.NullReturn("NSEvent keyEventWithType"))
+    }
+    let post_sel = required_selector(c"postEvent:atStart:", "postEvent:atStart:")?
+    post_event(ids.app, post_sel, event, false)
+    .Ok(())
+}
+
+/// The window's `NSWindow windowNumber`, the value a synthesized event
+/// must carry so `AppKit` can route it if the pump forwards it.
+priv fn window_number(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+) -> Result<i64, AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let ids = window_ids(state)?
+    let number_sel = required_selector(c"windowNumber", "windowNumber")?
+    .Ok(send_isize0(ids.window, number_sel))
+}
+
+/// The window's display refresh rate (`NSScreen maximumFramesPerSecond`),
+/// floored at 1 Hz. A display that does not answer reports 60 Hz, the
+/// pre-ProMotion `AppKit` default.
+priv fn display_refresh_hz(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+) -> u32 needs { AppKitFfi } {
+    if !running_on_macos() {
+        return 60
+    }
+    let fallback: u32 = 60
+    let ids = match window_ids(state) {
+        .Ok(found) => found
+        .Err(_) => return fallback
+    }
+    let screen_sel = match required_selector(c"screen", "screen") {
+        .Ok(sel) => sel
+        .Err(_) => return fallback
+    }
+    let screen = send_id0(ids.window, screen_sel)
+    if screen == 0 {
+        return fallback
+    }
+    let rate_sel = match required_selector(c"maximumFramesPerSecond", "maximumFramesPerSecond") {
+        .Ok(sel) => sel
+        .Err(_) => return fallback
+    }
+    let raw_rate = send_isize0(screen, rate_sel)
+    if raw_rate <= 0 || raw_rate > 4294967295 {
+        return fallback
+    }
+    let hz: u32 = raw_rate.to_u32()
+    if hz == 0 { fallback } else { hz }
+}
+
+/// Closes the window, which ends the pump on its next slice.
+priv fn close_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let ids = window_ids(state)?
+    let close_sel = required_selector(c"close", "close")?
+    send_void0(ids.window, close_sel)
+    .Ok(())
+}
+
+/// Frames presented so far.
+priv fn window_frames_presented(state: std.sync.Shared<std.sync.Mutex<WindowState>>) -> u64 {
+    std.sync.Shared.with_mutex(state) { saw => saw.frames_presented }
+}
+
+/// Releases the owned native objects exactly once for the last handle.
+priv fn release_platform_window(window: PlatformWindow) needs { AppKitFfi } {
+    if !running_on_macos() {
+        return
+    }
+    if window.current_image != 0 {
+        cf_release(window.current_image)
+    }
+    if window.window != 0 {
+        release_object(window.window)
+    }
+}
+
+priv fn release_window_state(state: std.sync.Shared<std.sync.Mutex<WindowState>>) needs { AppKitFfi } {
+    std.sync.Shared.with_mutex(state) { saw =>
+        release_platform_window(saw.window)
+    }
+}

@@ -1,0 +1,1473 @@
+namespace ae.codegen
+
+// `x86-64` ISLE-style instruction selection, System V AMD64 register
+// allocation, binary encoding, and byte-stream decoding.
+//
+// Spec: SPEC.md §4 (strict W^X, constant blinding, Spectre bounds-check
+// masking) and §14 (`ae-codegen` shared multi-ISA backend); System V
+// Application Binary Interface AMD64 Architecture Processor Supplement §3.2.3.
+//
+// Calling convention (System V AMD64):
+// - Integer / IEEE-754 bit-pattern arguments `0..6` arrive in `rdi`, `rsi`,
+//   `rdx`, `rcx`, `r8`, `r9`; arguments `6` and `7` arrive on the caller stack
+//   at `[rsp + frame + 8]` and `[rsp + frame + 16]` above the 8-byte return
+//   address.
+// - Return value is placed in `rax`.
+// - Only caller-saved GPRs (`rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`, `r9`,
+//   `r10`, `r11`) and caller-saved scalar double registers (`xmm0`–`xmm4`) are
+//   modified; callee-saved `rbx`, `rbp`, and `r12`–`r15` are untouched.
+
+priv const RAX: u8 = 0
+priv const RCX: u8 = 1
+priv const RDX: u8 = 2
+priv const RSP: u8 = 4
+priv const RSI: u8 = 6
+priv const RDI: u8 = 7
+priv const R8: u8 = 8
+priv const R9: u8 = 9
+priv const R10: u8 = 10
+priv const R11: u8 = 11
+
+priv const XMM0: u8 = 0
+priv const XMM1: u8 = 1
+priv const XMM2: u8 = 2
+priv const XMM3: u8 = 3
+priv const XMM4: u8 = 4
+
+/// System V AMD64 register arguments `0..6`.
+priv const SYSV_ARG_REGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9]
+
+/// Colorable caller-saved GPR palette. `RCX` is kept unallocated after the
+/// prologue so variable shifts (`shl`/`shr` by `cl`) never clobber a colored
+/// register, and `R10`/`R11` serve as dedicated reload/expansion scratches.
+priv const X86_PALETTE: [u8; 6] = [RDI, RSI, RDX, R8, R9, RAX]
+
+/// `+2^63` in IEEE-754 binary64, the first magnitude `FCVTZS` saturates.
+priv const F64_TWO_POW_63_BITS: u64 = 0x43E0_0000_0000_0000
+/// `(±Infinity) << 1` in binary64 bit representation.
+priv const F64_INF_SHIFTED: u64 = 0xFFE0_0000_0000_0000
+/// Sign bit of an IEEE-754 binary64 value.
+priv const F64_SIGN_BIT: u64 = 0x8000_0000_0000_0000
+
+/// Condition codes used by `CMOVcc r64, r64`.
+@derive(Copy, Eq)
+priv enum Cond {
+    /// `CF == 1` (unsigned `<`).
+    Below
+    /// `CF == 0` (unsigned `>=`, or ordered `>=` after `UCOMISD`).
+    AboveEqual
+    /// `ZF == 1` (`==`).
+    Equal
+    /// `ZF == 0` (`!=`).
+    NotEqual
+    /// `PF == 1` (unordered `NaN` after `UCOMISD`).
+    Parity
+}
+
+priv fn cond_opcode_byte(cond: Cond) -> u8 {
+    match cond {
+        .Below => 0x42
+        .AboveEqual => 0x43
+        .Equal => 0x44
+        .NotEqual => 0x45
+        .Parity => 0x4A
+    }
+}
+
+priv fn cond_from_opcode_byte(byte: u8) -> Option<Cond> {
+    match byte {
+        0x42 => .Some(Cond.Below)
+        0x43 => .Some(Cond.AboveEqual)
+        0x44 => .Some(Cond.Equal)
+        0x45 => .Some(Cond.NotEqual)
+        0x4A => .Some(Cond.Parity)
+        _ => .None
+    }
+}
+
+/// Physical `x86-64` instruction emitted by this backend and decoded by
+/// [`x86_64_emu_run`].
+@derive(Copy, Eq)
+priv enum XInst {
+    MovImm64 {
+        dst: u8
+        imm: u64
+    }
+    MovRR {
+        dst: u8
+        src: u8
+    }
+    AddRR {
+        dst: u8
+        right: u8
+    }
+    SubRR {
+        dst: u8
+        right: u8
+    }
+    AndRR {
+        dst: u8
+        right: u8
+    }
+    OrRR {
+        dst: u8
+        right: u8
+    }
+    XorRR {
+        dst: u8
+        right: u8
+    }
+    ImulRR {
+        dst: u8
+        right: u8
+    }
+    ShlCl {
+        dst: u8
+    }
+    ShrCl {
+        dst: u8
+    }
+    CmpRR {
+        left: u8
+        right: u8
+    }
+    CmovCC {
+        cond: Cond
+        dst: u8
+        src: u8
+    }
+    Lfence
+    SubRsp {
+        bytes: u32
+    }
+    AddRsp {
+        bytes: u32
+    }
+    LoadRsp {
+        dst: u8
+        offset: u32
+    }
+    StoreRsp {
+        src: u8
+        offset: u32
+    }
+    MovqToXmm {
+        dst_xmm: u8
+        src_gpr: u8
+    }
+    MovqToGpr {
+        dst_gpr: u8
+        src_xmm: u8
+    }
+    AddSd {
+        dst_xmm: u8
+        right_xmm: u8
+    }
+    SubSd {
+        dst_xmm: u8
+        right_xmm: u8
+    }
+    MulSd {
+        dst_xmm: u8
+        right_xmm: u8
+    }
+    DivSd {
+        dst_xmm: u8
+        right_xmm: u8
+    }
+    RoundSdZero {
+        dst_xmm: u8
+        src_xmm: u8
+    }
+    UcomiSd {
+        left_xmm: u8
+        right_xmm: u8
+    }
+    CvttSd2Si {
+        dst_gpr: u8
+        src_xmm: u8
+    }
+    Ret
+}
+
+/// Lowered virtual instruction prior to register allocation.
+@derive(Copy, Eq)
+priv enum XLInst {
+    Entry {
+        dst: VReg
+        arg: u8
+    }
+    Imm {
+        dst: VReg
+        bits: u64
+    }
+    Zero {
+        dst: VReg
+    }
+    Binary {
+        op: Opcode
+        dst: VReg
+        left: VReg
+        right: VReg
+    }
+    SpectreMask {
+        dst: VReg
+        index: VReg
+        length: VReg
+    }
+    FloatToInt {
+        dst: VReg
+        src: VReg
+    }
+    Ret {
+        value: VReg
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RuleMatch {
+    ImmZero
+    ImmAny
+    Binary(Opcode)
+    Spectre
+    FloatToInt
+}
+
+@derive(Copy, Eq)
+priv struct XRule {
+    pattern: RuleMatch
+}
+
+/// ISLE-style instruction-selection table for `x86-64`. Earlier rules win.
+priv fn x86_isle_rules() -> Vec<XRule> {
+    let rules = Vec.with_capacity<XRule>(17)
+    rules.push(XRule { pattern: RuleMatch.ImmZero })
+    rules.push(XRule { pattern: RuleMatch.ImmAny })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.Add) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.Sub) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.Mul) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.And) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.Or) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.Xor) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.Shl) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.Shr) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.FAdd) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.FSub) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.FMul) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.FDiv) })
+    rules.push(XRule { pattern: RuleMatch.Binary(Opcode.FRem) })
+    rules.push(XRule { pattern: RuleMatch.FloatToInt })
+    rules.push(XRule { pattern: RuleMatch.Spectre })
+    rules
+}
+
+/// Runs `x86-64` instruction selection, System V AMD64 register allocation, and
+/// binary encoding on an already-saturated, Spectre-masked, blinded schedule.
+priv fn x86_64_compile_scheduled(program: Scheduled) -> Result<Vec<u8>, CodegenError> {
+    let lowered = x86_64_lower_program(program)?
+    let machine = x86_64_allocate(lowered.view_of(), program.fixed.len())?
+    x86_64_encode(machine.view_of())
+}
+
+priv fn x86_64_lower_program(program: Scheduled) -> Result<Vec<XLInst>, CodegenError> {
+    let out = Vec.new<XLInst>()
+    let entries = Vec.new<(u8, VReg)>()
+    let index: u64 = 0
+    while index < program.fixed.len() {
+        match program.fixed[index] {
+            .Some(arg) => {
+                if index > std.u16.MAX.to_u64() {
+                    return .Err(CodegenError.TooManyValues)
+                }
+                entries.push((arg, VReg { raw: index.to_u16() }))
+            }
+            .None => {}
+        }
+        index += 1
+    }
+    let at: u64 = 1
+    while at < entries.len() {
+        let item = entries[at]
+        let cursor = at
+        while cursor > 0 && entries[cursor - 1].0 > item.0 {
+            entries[cursor] = entries[cursor - 1]
+            cursor -= 1
+        }
+        entries[cursor] = item
+        at += 1
+    }
+    let entry_index: u64 = 0
+    while entry_index < entries.len() {
+        let entry = entries[entry_index]
+        out.push(XLInst.Entry { dst: entry.1, arg: entry.0 })
+        entry_index += 1
+    }
+    let inst_index: u64 = 0
+    while inst_index < program.insts.len() {
+        let inst = program.insts[inst_index]
+        let selected = x86_64_select_inst(inst.dst, inst.op, inst.left, inst.right)?
+        out.push(selected)
+        inst_index += 1
+    }
+    out.push(XLInst.Ret { value: program.ret })
+    .Ok(out)
+}
+
+priv fn x86_64_select_inst(
+    dst: VReg,
+    op: VOp,
+    left: Option<VReg>,
+    right: Option<VReg>,
+) -> Result<XLInst, CodegenError> {
+    let rules = x86_isle_rules()
+    let index: u64 = 0
+    while index < rules.len() {
+        let pattern = rules[index].pattern
+        match pattern {
+            .ImmZero => match op {
+                .Const(value) | .Materialize(value) => {
+                    if value == 0 {
+                        return .Ok(XLInst.Zero { dst: dst })
+                    }
+                }
+                _ => {}
+            }
+            .ImmAny => match op {
+                .Const(value) | .Materialize(value) => {
+                    return .Ok(XLInst.Imm { dst: dst, bits: std.i64.cast_unsigned(value) })
+                }
+                _ => {}
+            }
+            .Binary(expected) => match op {
+                .Binary(actual) => {
+                    if expected == actual {
+                        let lhs = match left {
+                            .Some(lhs) => lhs
+                            .None => return .Err(CodegenError.BadArity { op: vop_name(op) })
+                        }
+                        let rhs = match right {
+                            .Some(rhs) => rhs
+                            .None => return .Err(CodegenError.BadArity { op: vop_name(op) })
+                        }
+                        return .Ok(XLInst.Binary { op: actual, dst: dst, left: lhs, right: rhs })
+                    }
+                }
+                _ => {}
+            }
+            .FloatToInt => {
+                if op is .FloatToInt {
+                    let src = match left {
+                        .Some(src) => src
+                        .None => return .Err(CodegenError.BadArity { op: "float_to_int" })
+                    }
+                    return .Ok(XLInst.FloatToInt { dst: dst, src: src })
+                }
+            }
+            .Spectre => {
+                if op is .SpectreMask {
+                    let idx = match left {
+                        .Some(idx) => idx
+                        .None => return .Err(CodegenError.BadArity { op: "spectre_mask" })
+                    }
+                    let length = match right {
+                        .Some(length) => length
+                        .None => return .Err(CodegenError.BadArity { op: "spectre_mask" })
+                    }
+                    return .Ok(XLInst.SpectreMask { dst: dst, index: idx, length: length })
+                }
+            }
+        }
+        index += 1
+    }
+    .Err(CodegenError.NoLoweringRule { op: vop_name(op) })
+}
+
+@derive(Copy, Eq)
+priv enum Home {
+    Reg(u8)
+    Spill(u32)
+}
+
+priv fn inst_uses_def(inst: XLInst) -> (Option<VReg>, [Option<VReg>; 2]) {
+    match inst {
+        .Entry { dst, .. } | .Imm { dst, .. } | .Zero { dst } => (.Some(dst), [.None, .None])
+        .Binary { dst, left, right, .. } => (.Some(dst), [.Some(left), .Some(right)])
+        .SpectreMask { dst, index, length } => (.Some(dst), [.Some(index), .Some(length)])
+        .FloatToInt { dst, src } => (.Some(dst), [.Some(src), .None])
+        .Ret { value } => (.None, [.Some(value), .None])
+    }
+}
+
+priv fn x86_link(mut adj: Vec<Vec<u64>>, left: u64, right: u64) {
+    if left == right {
+        return
+    }
+    if left < adj.len() && !adj[left].contains(right) {
+        adj[left].push(right)
+    }
+    if right < adj.len() && !adj[right].contains(left) {
+        adj[right].push(left)
+    }
+}
+
+priv fn x86_64_allocate(insts: [XLInst], vreg_count: u64) -> Result<Vec<XInst>, CodegenError> {
+    let live_sets = Vec.with_capacity<Vec<bool>>(insts.len() + 1)
+    let row: u64 = 0
+    while row <= insts.len() {
+        live_sets.push(Vec.filled(vreg_count, false))
+        row += 1
+    }
+    let index = insts.len()
+    while index > 0 {
+        index -= 1
+        let info = inst_uses_def(insts[index])
+        let def = info.0
+        let uses = info.1
+        let live = live_sets[index + 1].clone()
+        match def {
+            .Some(d) => {
+                let slot = vreg_index(d)
+                if slot < live.len() {
+                    live[slot] = false
+                }
+            }
+            .None => {}
+        }
+        let use_index: u64 = 0
+        while use_index < 2 {
+            match uses[use_index] {
+                .Some(u) => {
+                    let slot = vreg_index(u)
+                    if slot < live.len() {
+                        live[slot] = true
+                    }
+                }
+                .None => {}
+            }
+            use_index += 1
+        }
+        live_sets[index] = live
+    }
+
+    let adj = Vec.with_capacity<Vec<u64>>(vreg_count)
+    let empty_row: u64 = 0
+    while empty_row < vreg_count {
+        adj.push(Vec.new<u64>())
+        empty_row += 1
+    }
+    let inst_index: u64 = 0
+    while inst_index < insts.len() {
+        let info = inst_uses_def(insts[inst_index])
+        match info.0 {
+            .Some(d) => {
+                let d_slot = vreg_index(d)
+                if d_slot >= vreg_count {
+                    return .Err(CodegenError.RegisterAllocation)
+                }
+                let other: u64 = 0
+                while other < vreg_count {
+                    if live_sets[inst_index + 1][other] && other != d_slot {
+                        x86_link(mut adj, d_slot, other)
+                    }
+                    other += 1
+                }
+            }
+            .None => {}
+        }
+        inst_index += 1
+    }
+    let set_index: u64 = 0
+    while set_index < live_sets.len() {
+        let row_set = live_sets[set_index].view_of()
+        let a: u64 = 0
+        while a < vreg_count {
+            if row_set[a] {
+                let b: u64 = 0
+                while b < vreg_count {
+                    if row_set[b] && a != b {
+                        x86_link(mut adj, a, b)
+                    }
+                    b += 1
+                }
+            }
+            a += 1
+        }
+        set_index += 1
+    }
+
+    let homes: Vec<Option<Home>> = Vec.filled(vreg_count, .None)
+    let entry_index: u64 = 0
+    while entry_index < insts.len() {
+        match insts[entry_index] {
+            .Entry { dst, arg } => {
+                let preferred: Option<u8> = match arg {
+                    0 => .Some(RDI)
+                    1 => .Some(RSI)
+                    2 => .Some(RDX)
+                    4 => .Some(R8)
+                    5 => .Some(R9)
+                    _ => .None
+                }
+                match preferred {
+                    .Some(reg) => {
+                        let slot = vreg_index(dst)
+                        if slot < homes.len() {
+                            homes[slot] = .Some(Home.Reg(reg))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+        entry_index += 1
+    }
+
+    let spill_slots: u32 = 0
+    let v: u64 = 0
+    while v < vreg_count {
+        match homes[v] {
+            .Some(_) => {
+                v += 1
+                continue
+            }
+            .None => {}
+        }
+        let forbidden = Vec.new<u8>()
+        let neighbor_index: u64 = 0
+        while neighbor_index < adj[v].len() {
+            let neighbor = adj[v][neighbor_index]
+            if neighbor < homes.len() {
+                if homes[neighbor] is .Some(Home.Reg(reg)) {
+                    if !forbidden.contains(reg) {
+                        forbidden.push(reg)
+                    }
+                }
+            }
+            neighbor_index += 1
+        }
+        let chosen: Option<u8> = .None
+        let palette_index: u64 = 0
+        while palette_index < 6 {
+            let reg = X86_PALETTE[palette_index]
+            if !forbidden.contains(reg) {
+                chosen = .Some(reg)
+                break
+            }
+            palette_index += 1
+        }
+        match chosen {
+            .Some(reg) => homes[v] = .Some(Home.Reg(reg))
+            .None => {
+                let slot = spill_slots
+                spill_slots = std.u32.checked_add(spill_slots, 1) catch { _ => return .Err(CodegenError.FrameTooLarge) }
+                homes[v] = .Some(Home.Spill(slot))
+            }
+        }
+        v += 1
+    }
+
+    // Round spill frame up to a multiple of 16 bytes.
+    let raw_bytes = std.u32.checked_mul(spill_slots, 8) catch { _ => return .Err(CodegenError.FrameTooLarge) }
+    let frame_bytes: u32 = if raw_bytes == 0 {
+        0
+    } else {
+        let raw64 = raw_bytes.to_u64()
+        let aligned = ((raw64 + 15) / 16) * 16
+        if aligned > std.u32.MAX.to_u64() {
+            return .Err(CodegenError.FrameTooLarge)
+        }
+        aligned.to_u32()
+    }
+
+    let emitter = X86Emitter {
+        homes: homes
+        frame_bytes: frame_bytes
+        code: Vec.new<XInst>()
+    }
+    emitter.emit_all(insts)?
+    .Ok(emitter.code.clone())
+}
+
+priv struct X86Emitter {
+    homes: Vec<Option<Home>>
+    frame_bytes: u32
+    code: Vec<XInst>
+}
+
+priv fn X86Emitter.home(e: X86Emitter, vreg: VReg) -> Result<Home, CodegenError> {
+    let index = vreg_index(vreg)
+    if index < e.homes.len() {
+        match e.homes[index] {
+            .Some(home) => return .Ok(home)
+            .None => {}
+        }
+    }
+    .Err(CodegenError.RegisterAllocation)
+}
+
+priv fn X86Emitter.emit_all(mut e: X86Emitter, insts: [XLInst]) -> Result<(), CodegenError> {
+    if e.frame_bytes > 0 {
+        e.code.push(XInst.SubRsp { bytes: e.frame_bytes })
+    }
+    // Prologue: materialize System V AMD64 entry arguments cleanly without
+    // overwriting any unread arrival register.
+    let entries = Vec.new<(u8, VReg)>()
+    let body_start: u64 = 0
+    let idx: u64 = 0
+    while idx < insts.len() {
+        match insts[idx] {
+            .Entry { dst, arg } => {
+                entries.push((arg, dst))
+                body_start = idx + 1
+            }
+            _ => break
+        }
+        idx += 1
+    }
+    // Step 1: store any spilled register args (`0..6`) directly from their
+    // arrival register before moving `arg 3` (`RCX`).
+    let entry_index: u64 = 0
+    while entry_index < entries.len() {
+        let entry = entries[entry_index]
+        let arg = entry.0
+        let dst = entry.1
+        if arg < 6 {
+            let src_reg = SYSV_ARG_REGS[arg.to_u64()]
+            match e.home(dst)? {
+                .Spill(slot) => {
+                    e.code.push(XInst.StoreRsp { src: src_reg, offset: slot * 8 })
+                }
+                .Reg(_) => {}
+            }
+        }
+        entry_index += 1
+    }
+    // Step 2: move `arg 3` from `RCX` into its colored palette register (if
+    // not spilled); pre-colored `0, 1, 2, 4, 5` are already in place.
+    let arg3_index: u64 = 0
+    while arg3_index < entries.len() {
+        let entry = entries[arg3_index]
+        let arg = entry.0
+        let dst = entry.1
+        if arg == 3 {
+            match e.home(dst)? {
+                .Reg(dst_reg) => {
+                    if dst_reg != RCX {
+                        e.code.push(XInst.MovRR { dst: dst_reg, src: RCX })
+                    }
+                }
+                .Spill(_) => {}
+            }
+        }
+        arg3_index += 1
+    }
+    // Step 3: load stack arguments `6` and `7` from `[rsp + frame + 8]` and
+    // `[rsp + frame + 16]`.
+    let stack_index: u64 = 0
+    while stack_index < entries.len() {
+        let entry = entries[stack_index]
+        let arg = entry.0
+        let dst = entry.1
+        if arg >= 6 {
+            let extra = (arg - 6).to_u32() * 8 + 8
+            let caller_disp = std.u32.checked_add(e.frame_bytes, extra) catch { _ => return .Err(CodegenError.FrameTooLarge) }
+            match e.home(dst)? {
+                .Reg(dst_reg) => {
+                    e.code.push(XInst.LoadRsp { dst: dst_reg, offset: caller_disp })
+                }
+                .Spill(slot) => {
+                    e.code.push(XInst.LoadRsp { dst: R10, offset: caller_disp })
+                    e.code.push(XInst.StoreRsp { src: R10, offset: slot * 8 })
+                }
+            }
+        }
+        stack_index += 1
+    }
+
+    let body_index = body_start
+    while body_index < insts.len() {
+        e.emit_inst(insts[body_index])?
+        body_index += 1
+    }
+    .Ok(())
+}
+
+priv fn X86Emitter.load_vreg(mut e: X86Emitter, vreg: VReg, scratch: u8) -> Result<u8, CodegenError> {
+    match e.home(vreg)? {
+        .Reg(reg) => .Ok(reg)
+        .Spill(slot) => {
+            e.code.push(XInst.LoadRsp { dst: scratch, offset: slot * 8 })
+            .Ok(scratch)
+        }
+    }
+}
+
+priv fn X86Emitter.dest_reg(e: X86Emitter, vreg: VReg) -> Result<u8, CodegenError> {
+    match e.home(vreg)? {
+        .Reg(reg) => .Ok(reg)
+        .Spill(_) => .Ok(R10)
+    }
+}
+
+priv fn X86Emitter.commit_dest(
+    mut e: X86Emitter,
+    vreg: VReg,
+    computed_reg: u8,
+) -> Result<(), CodegenError> {
+    match e.home(vreg)? {
+        .Reg(reg) => {
+            if reg != computed_reg {
+                e.code.push(XInst.MovRR { dst: reg, src: computed_reg })
+            }
+        }
+        .Spill(slot) => {
+            e.code.push(XInst.StoreRsp { src: computed_reg, offset: slot * 8 })
+        }
+    }
+    .Ok(())
+}
+
+priv fn X86Emitter.emit_inst(mut e: X86Emitter, inst: XLInst) -> Result<(), CodegenError> {
+    match inst {
+        .Entry { .. } => .Err(CodegenError.Internal("late Entry in x86-64 stream"))
+        .Zero { dst } => {
+            let d = e.dest_reg(dst)?
+            e.code.push(XInst.XorRR { dst: d, right: d })
+            e.commit_dest(dst, d)
+        }
+        .Imm { dst, bits } => {
+            let d = e.dest_reg(dst)?
+            e.code.push(XInst.MovImm64 { dst: d, imm: bits })
+            e.commit_dest(dst, d)
+        }
+        .Binary { op, dst, left, right } => {
+            if opcode_is_float(op) {
+                e.emit_float_binary(op, dst, left, right)
+            } else {
+                e.emit_int_binary(op, dst, left, right)
+            }
+        }
+        .SpectreMask { dst, index, length } => {
+            let idx_reg = e.load_vreg(index, R10)?
+            let len_reg = e.load_vreg(length, R11)?
+            e.code.push(XInst.XorRR { dst: RCX, right: RCX })
+            e.code.push(XInst.CmpRR { left: idx_reg, right: len_reg })
+            e.code.push(XInst.CmovCC { cond: Cond.Below, dst: RCX, src: idx_reg })
+            e.code.push(XInst.Lfence)
+            e.commit_dest(dst, RCX)
+        }
+        .FloatToInt { dst, src } => {
+            let src_reg = e.load_vreg(src, R10)?
+            e.code.push(XInst.MovqToXmm { dst_xmm: XMM0, src_gpr: src_reg })
+            e.code.push(XInst.CvttSd2Si { dst_gpr: RCX, src_xmm: XMM0 })
+            e.code.push(XInst.MovImm64 { dst: R11, imm: F64_TWO_POW_63_BITS })
+            e.code.push(XInst.MovqToXmm { dst_xmm: XMM1, src_gpr: R11 })
+            e.code.push(XInst.MovImm64 { dst: R11, imm: std.i64.to_u64(std.i64.MAX) })
+            e.code.push(XInst.UcomiSd { left_xmm: XMM0, right_xmm: XMM1 })
+            e.code.push(XInst.CmovCC { cond: Cond.AboveEqual, dst: RCX, src: R11 })
+            e.code.push(XInst.XorRR { dst: R11, right: R11 })
+            e.code.push(XInst.UcomiSd { left_xmm: XMM0, right_xmm: XMM0 })
+            e.code.push(XInst.CmovCC { cond: Cond.Parity, dst: RCX, src: R11 })
+            e.commit_dest(dst, RCX)
+        }
+        .Ret { value } => {
+            let val_reg = e.load_vreg(value, RAX)?
+            if val_reg != RAX {
+                e.code.push(XInst.MovRR { dst: RAX, src: val_reg })
+            }
+            if e.frame_bytes > 0 {
+                e.code.push(XInst.AddRsp { bytes: e.frame_bytes })
+            }
+            e.code.push(XInst.Ret)
+            .Ok(())
+        }
+    }
+}
+
+priv fn X86Emitter.emit_int_binary(
+    mut e: X86Emitter,
+    op: Opcode,
+    dst: VReg,
+    left: VReg,
+    right: VReg,
+) -> Result<(), CodegenError> {
+    let lhs = e.load_vreg(left, R10)?
+    let rhs = e.load_vreg(right, R11)?
+    if op is .Shl | .Shr {
+        // Copy `lhs` to `R10` first if `lhs == RCX`, then load count into `RCX`.
+        if R10 != lhs {
+            e.code.push(XInst.MovRR { dst: R10, src: lhs })
+        }
+        if rhs != RCX {
+            e.code.push(XInst.MovRR { dst: RCX, src: rhs })
+        }
+        match op {
+            .Shl => e.code.push(XInst.ShlCl { dst: R10 })
+            .Shr => e.code.push(XInst.ShrCl { dst: R10 })
+            _ => {}
+        }
+        return e.commit_dest(dst, R10)
+    }
+    // Compute in `RCX` (always unallocated scratch) so two-address x86-64
+    // ops never clobber `rhs` when `dst` aliases `right`.
+    e.code.push(XInst.MovRR { dst: RCX, src: lhs })
+    match op {
+        .Add => e.code.push(XInst.AddRR { dst: RCX, right: rhs })
+        .Sub => e.code.push(XInst.SubRR { dst: RCX, right: rhs })
+        .Mul => e.code.push(XInst.ImulRR { dst: RCX, right: rhs })
+        .And => e.code.push(XInst.AndRR { dst: RCX, right: rhs })
+        .Or => e.code.push(XInst.OrRR { dst: RCX, right: rhs })
+        .Xor => e.code.push(XInst.XorRR { dst: RCX, right: rhs })
+        _ => return .Err(CodegenError.Internal("unexpected integer opcode"))
+    }
+    e.commit_dest(dst, RCX)
+}
+
+priv fn X86Emitter.emit_float_binary(
+    mut e: X86Emitter,
+    op: Opcode,
+    dst: VReg,
+    left: VReg,
+    right: VReg,
+) -> Result<(), CodegenError> {
+    let lhs = e.load_vreg(left, R10)?
+    let rhs = e.load_vreg(right, R11)?
+    if op == Opcode.FRem {
+        e.emit_frem(lhs, rhs)
+        return e.commit_dest(dst, RCX)
+    }
+    e.code.push(XInst.MovqToXmm { dst_xmm: XMM0, src_gpr: lhs })
+    e.code.push(XInst.MovqToXmm { dst_xmm: XMM1, src_gpr: rhs })
+    match op {
+        .FAdd => e.code.push(XInst.AddSd { dst_xmm: XMM0, right_xmm: XMM1 })
+        .FSub => e.code.push(XInst.SubSd { dst_xmm: XMM0, right_xmm: XMM1 })
+        .FMul => e.code.push(XInst.MulSd { dst_xmm: XMM0, right_xmm: XMM1 })
+        .FDiv => e.code.push(XInst.DivSd { dst_xmm: XMM0, right_xmm: XMM1 })
+        _ => return .Err(CodegenError.Internal("unexpected float opcode"))
+    }
+    e.code.push(XInst.MovqToGpr { dst_gpr: RCX, src_xmm: XMM0 })
+    e.commit_dest(dst, RCX)
+}
+
+/// Branchless IEEE-754 truncating remainder expansion matching `AArch64`
+/// remainder emission and [`verify_remainders`].
+priv fn X86Emitter.emit_frem(mut e: X86Emitter, dividend_gpr: u8, divisor_gpr: u8) {
+    // Save dividend in XMM0, divisor in XMM1, and compute raw `n - d * trunc(n / d)` in XMM2.
+    e.code.push(XInst.MovqToXmm { dst_xmm: XMM0, src_gpr: dividend_gpr })
+    e.code.push(XInst.MovqToXmm { dst_xmm: XMM1, src_gpr: divisor_gpr })
+    e.code.push(XInst.MovqToXmm { dst_xmm: XMM2, src_gpr: dividend_gpr })
+    e.code.push(XInst.DivSd { dst_xmm: XMM2, right_xmm: XMM1 })
+    e.code.push(XInst.RoundSdZero { dst_xmm: XMM2, src_xmm: XMM2 })
+    e.code.push(XInst.MulSd { dst_xmm: XMM2, right_xmm: XMM1 })
+    e.code.push(XInst.MovqToXmm { dst_xmm: XMM3, src_gpr: dividend_gpr })
+    e.code.push(XInst.SubSd { dst_xmm: XMM3, right_xmm: XMM2 })
+
+    // If `divisor` is ±Infinity (`(d << 1) == 0xFFE0_0000_0000_0000`) AND
+    // `dividend` is finite (`(n << 1) < 0xFFE0_0000_0000_0000`), choose `dividend`.
+    e.code.push(XInst.MovqToGpr { dst_gpr: R10, src_xmm: XMM1 })
+    e.code.push(XInst.AddRR { dst: R10, right: R10 })
+    e.code.push(XInst.MovImm64 { dst: R11, imm: F64_INF_SHIFTED })
+    e.code.push(XInst.XorRR { dst: RCX, right: RCX })
+    e.code.push(XInst.CmpRR { left: R10, right: R11 })
+    e.code.push(XInst.CmovCC { cond: Cond.Equal, dst: RCX, src: R11 })
+    e.code.push(XInst.MovqToXmm { dst_xmm: XMM4, src_gpr: RCX })
+
+    e.code.push(XInst.MovqToGpr { dst_gpr: R10, src_xmm: XMM0 })
+    e.code.push(XInst.AddRR { dst: R10, right: R10 })
+    e.code.push(XInst.XorRR { dst: RCX, right: RCX })
+    e.code.push(XInst.CmpRR { left: R10, right: R11 })
+    e.code.push(XInst.CmovCC { cond: Cond.Below, dst: RCX, src: R11 })
+    e.code.push(XInst.MovqToGpr { dst_gpr: R10, src_xmm: XMM4 })
+    e.code.push(XInst.AndRR { dst: RCX, right: R10 })
+
+    // `RCX != 0` iff finite dividend & infinite divisor; pick XMM0 vs XMM3.
+    e.code.push(XInst.XorRR { dst: R11, right: R11 })
+    e.code.push(XInst.CmpRR { left: RCX, right: R11 })
+    e.code.push(XInst.MovqToGpr { dst_gpr: RCX, src_xmm: XMM3 })
+    e.code.push(XInst.MovqToGpr { dst_gpr: R10, src_xmm: XMM0 })
+    e.code.push(XInst.CmovCC { cond: Cond.NotEqual, dst: RCX, src: R10 })
+
+    // Preserve dividend sign on a ±0 result (`(result << 1) == 0`).
+    e.code.push(XInst.MovImm64 { dst: R11, imm: F64_SIGN_BIT })
+    e.code.push(XInst.AndRR { dst: R10, right: R11 })
+    e.code.push(XInst.MovRR { dst: R11, src: RCX })
+    e.code.push(XInst.AddRR { dst: R11, right: R11 })
+    e.code.push(XInst.MovqToXmm { dst_xmm: XMM4, src_gpr: R10 })
+    e.code.push(XInst.XorRR { dst: R10, right: R10 })
+    e.code.push(XInst.CmpRR { left: R11, right: R10 })
+    e.code.push(XInst.MovqToGpr { dst_gpr: R10, src_xmm: XMM4 })
+    e.code.push(XInst.CmovCC { cond: Cond.Equal, dst: RCX, src: R10 })
+}
+
+priv fn rex_w(r: u8, b: u8) -> u8 {
+    0x48 | (((r >> 3) & 1) << 2) | ((b >> 3) & 1)
+}
+
+priv fn modrm_reg(reg: u8, rm: u8) -> u8 {
+    0xC0 | ((reg & 7) << 3) | (rm & 7)
+}
+
+priv fn check_gpr(reg: u8) -> Result<(), CodegenError> {
+    if reg < 16 {
+        .Ok(())
+    } else {
+        .Err(CodegenError.Encode)
+    }
+}
+
+priv fn check_xmm(reg: u8) -> Result<(), CodegenError> {
+    if reg < 8 {
+        .Ok(())
+    } else {
+        .Err(CodegenError.Encode)
+    }
+}
+
+/// Encodes physical `x86-64` instructions to raw machine bytes.
+priv fn x86_64_encode(insts: [XInst]) -> Result<Vec<u8>, CodegenError> {
+    let out: Vec<u8> = Vec.with_capacity(insts.len() * 5)
+    let index: u64 = 0
+    while index < insts.len() {
+        let inst = insts[index]
+        match inst {
+            .MovImm64 { dst, imm } => {
+                check_gpr(dst)?
+                out.push(rex_w(0, dst))
+                out.push(0xB8 + (dst & 7))
+                out.push_u64_le(imm)
+            }
+            .MovRR { dst, src } => {
+                check_gpr(dst)?
+                check_gpr(src)?
+                out.push(rex_w(src, dst))
+                out.push(0x89)
+                out.push(modrm_reg(src, dst))
+            }
+            .AddRR { dst, right } => {
+                check_gpr(dst)?
+                check_gpr(right)?
+                out.push(rex_w(right, dst))
+                out.push(0x01)
+                out.push(modrm_reg(right, dst))
+            }
+            .SubRR { dst, right } => {
+                check_gpr(dst)?
+                check_gpr(right)?
+                out.push(rex_w(right, dst))
+                out.push(0x29)
+                out.push(modrm_reg(right, dst))
+            }
+            .AndRR { dst, right } => {
+                check_gpr(dst)?
+                check_gpr(right)?
+                out.push(rex_w(right, dst))
+                out.push(0x21)
+                out.push(modrm_reg(right, dst))
+            }
+            .OrRR { dst, right } => {
+                check_gpr(dst)?
+                check_gpr(right)?
+                out.push(rex_w(right, dst))
+                out.push(0x09)
+                out.push(modrm_reg(right, dst))
+            }
+            .XorRR { dst, right } => {
+                check_gpr(dst)?
+                check_gpr(right)?
+                out.push(rex_w(right, dst))
+                out.push(0x31)
+                out.push(modrm_reg(right, dst))
+            }
+            .ImulRR { dst, right } => {
+                check_gpr(dst)?
+                check_gpr(right)?
+                out.push(rex_w(dst, right))
+                out.push(0x0F)
+                out.push(0xAF)
+                out.push(modrm_reg(dst, right))
+            }
+            .ShlCl { dst } => {
+                check_gpr(dst)?
+                out.push(rex_w(0, dst))
+                out.push(0xD3)
+                out.push(modrm_reg(4, dst))
+            }
+            .ShrCl { dst } => {
+                check_gpr(dst)?
+                out.push(rex_w(0, dst))
+                out.push(0xD3)
+                out.push(modrm_reg(5, dst))
+            }
+            .CmpRR { left, right } => {
+                check_gpr(left)?
+                check_gpr(right)?
+                out.push(rex_w(right, left))
+                out.push(0x39)
+                out.push(modrm_reg(right, left))
+            }
+            .CmovCC { cond, dst, src } => {
+                check_gpr(dst)?
+                check_gpr(src)?
+                out.push(rex_w(dst, src))
+                out.push(0x0F)
+                out.push(cond_opcode_byte(cond))
+                out.push(modrm_reg(dst, src))
+            }
+            .Lfence => {
+                out.push(0x0F)
+                out.push(0xAE)
+                out.push(0xE8)
+            }
+            .SubRsp { bytes } => {
+                if bytes > std.i32.MAX.to_u32() {
+                    return .Err(CodegenError.FrameTooLarge)
+                }
+                out.push(0x48)
+                out.push(0x81)
+                out.push(0xEC)
+                out.push_u32_le(bytes)
+            }
+            .AddRsp { bytes } => {
+                if bytes > std.i32.MAX.to_u32() {
+                    return .Err(CodegenError.FrameTooLarge)
+                }
+                out.push(0x48)
+                out.push(0x81)
+                out.push(0xC4)
+                out.push_u32_le(bytes)
+            }
+            .LoadRsp { dst, offset } => {
+                check_gpr(dst)?
+                if offset > std.i32.MAX.to_u32() {
+                    return .Err(CodegenError.FrameTooLarge)
+                }
+                out.push(rex_w(dst, RSP))
+                out.push(0x8B)
+                out.push(0x84 | ((dst & 7) << 3))
+                out.push(0x24)
+                out.push_u32_le(offset)
+            }
+            .StoreRsp { src, offset } => {
+                check_gpr(src)?
+                if offset > std.i32.MAX.to_u32() {
+                    return .Err(CodegenError.FrameTooLarge)
+                }
+                out.push(rex_w(src, RSP))
+                out.push(0x89)
+                out.push(0x84 | ((src & 7) << 3))
+                out.push(0x24)
+                out.push_u32_le(offset)
+            }
+            .MovqToXmm { dst_xmm, src_gpr } => {
+                check_xmm(dst_xmm)?
+                check_gpr(src_gpr)?
+                out.push(0x66)
+                out.push(rex_w(dst_xmm, src_gpr))
+                out.push(0x0F)
+                out.push(0x6E)
+                out.push(modrm_reg(dst_xmm, src_gpr))
+            }
+            .MovqToGpr { dst_gpr, src_xmm } => {
+                check_gpr(dst_gpr)?
+                check_xmm(src_xmm)?
+                out.push(0x66)
+                out.push(rex_w(src_xmm, dst_gpr))
+                out.push(0x0F)
+                out.push(0x7E)
+                out.push(modrm_reg(src_xmm, dst_gpr))
+            }
+            .AddSd { dst_xmm, right_xmm } => {
+                check_xmm(dst_xmm)?
+                check_xmm(right_xmm)?
+                out.push(0xF2)
+                out.push(0x0F)
+                out.push(0x58)
+                out.push(modrm_reg(dst_xmm, right_xmm))
+            }
+            .SubSd { dst_xmm, right_xmm } => {
+                check_xmm(dst_xmm)?
+                check_xmm(right_xmm)?
+                out.push(0xF2)
+                out.push(0x0F)
+                out.push(0x5C)
+                out.push(modrm_reg(dst_xmm, right_xmm))
+            }
+            .MulSd { dst_xmm, right_xmm } => {
+                check_xmm(dst_xmm)?
+                check_xmm(right_xmm)?
+                out.push(0xF2)
+                out.push(0x0F)
+                out.push(0x59)
+                out.push(modrm_reg(dst_xmm, right_xmm))
+            }
+            .DivSd { dst_xmm, right_xmm } => {
+                check_xmm(dst_xmm)?
+                check_xmm(right_xmm)?
+                out.push(0xF2)
+                out.push(0x0F)
+                out.push(0x5E)
+                out.push(modrm_reg(dst_xmm, right_xmm))
+            }
+            .RoundSdZero { dst_xmm, src_xmm } => {
+                check_xmm(dst_xmm)?
+                check_xmm(src_xmm)?
+                out.push(0x66)
+                out.push(0x0F)
+                out.push(0x3A)
+                out.push(0x0B)
+                out.push(modrm_reg(dst_xmm, src_xmm))
+                out.push(0x03)
+            }
+            .UcomiSd { left_xmm, right_xmm } => {
+                check_xmm(left_xmm)?
+                check_xmm(right_xmm)?
+                out.push(0x66)
+                out.push(0x0F)
+                out.push(0x2E)
+                out.push(modrm_reg(left_xmm, right_xmm))
+            }
+            .CvttSd2Si { dst_gpr, src_xmm } => {
+                check_gpr(dst_gpr)?
+                check_xmm(src_xmm)?
+                out.push(0xF2)
+                out.push(rex_w(dst_gpr, src_xmm))
+                out.push(0x0F)
+                out.push(0x2C)
+                out.push(modrm_reg(dst_gpr, src_xmm))
+            }
+            .Ret => out.push(0xC3)
+        }
+        index += 1
+    }
+    .Ok(out)
+}
+
+/// Decodes a byte slice emitted by [`x86_64_encode`] back into [`XInst`] values.
+priv fn x86_64_decode_all(bytes: [u8]) -> Result<Vec<XInst>, CodegenError> {
+    if bytes.len() == 0 {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    let insts = Vec.new<XInst>()
+    let cursor: u64 = 0
+    while cursor < bytes.len() {
+        let first = bytes[cursor]
+        if first == 0xC3 {
+            insts.push(XInst.Ret)
+            cursor += 1
+            continue
+        }
+        if first == 0x0F && bytes.len() >= cursor + 3 && bytes[cursor + 1] == 0xAE && bytes[cursor + 2] == 0xE8 {
+            insts.push(XInst.Lfence)
+            cursor += 3
+            continue
+        }
+        if first == 0x66 {
+            let decoded = x86_decode_66(bytes, cursor)?
+            insts.push(decoded.0)
+            cursor += decoded.1
+            continue
+        }
+        if first == 0xF2 {
+            let decoded = x86_decode_f2(bytes, cursor)?
+            insts.push(decoded.0)
+            cursor += decoded.1
+            continue
+        }
+        if first & 0xF8 == 0x48 {
+            let decoded = x86_decode_rex(bytes, cursor)?
+            insts.push(decoded.0)
+            cursor += decoded.1
+            continue
+        }
+        return .Err(CodegenError.UnknownInstruction { word: first.to_u32() })
+    }
+    .Ok(insts)
+}
+
+priv fn decode_reg_modrm(rex: u8, modrm: u8) -> Result<(u8, u8), CodegenError> {
+    if modrm & 0xC0 != 0xC0 {
+        return .Err(CodegenError.UnknownInstruction { word: modrm.to_u32() })
+    }
+    let r_hi = ((rex >> 2) & 1) << 3
+    let b_hi = (rex & 1) << 3
+    let reg = r_hi | ((modrm >> 3) & 7)
+    let rm = b_hi | (modrm & 7)
+    .Ok((reg, rm))
+}
+
+priv fn x86_decode_66(bytes: [u8], start: u64) -> Result<(XInst, u64), CodegenError> {
+    let remaining = bytes.len() - start
+    if remaining >= 6
+        && bytes[start + 1] == 0x0F
+        && bytes[start + 2] == 0x3A
+        && bytes[start + 3] == 0x0B
+        && bytes[start + 5] == 0x03
+    {
+        let pair = decode_reg_modrm(0x48, bytes[start + 4])?
+        return .Ok((XInst.RoundSdZero { dst_xmm: pair.0, src_xmm: pair.1 }, 6))
+    }
+    if remaining >= 4 && bytes[start + 1] == 0x0F && bytes[start + 2] == 0x2E {
+        let pair = decode_reg_modrm(0x48, bytes[start + 3])?
+        return .Ok((XInst.UcomiSd { left_xmm: pair.0, right_xmm: pair.1 }, 4))
+    }
+    if remaining >= 5 && (bytes[start + 1] & 0xF8 == 0x48) && bytes[start + 2] == 0x0F {
+        let pair = decode_reg_modrm(bytes[start + 1], bytes[start + 4])?
+        match bytes[start + 3] {
+            0x6E => return .Ok((XInst.MovqToXmm { dst_xmm: pair.0, src_gpr: pair.1 }, 5))
+            0x7E => return .Ok((XInst.MovqToGpr { dst_gpr: pair.1, src_xmm: pair.0 }, 5))
+            other => return .Err(CodegenError.UnknownInstruction { word: other.to_u32() })
+        }
+    }
+    .Err(CodegenError.TruncatedCode)
+}
+
+priv fn x86_decode_f2(bytes: [u8], start: u64) -> Result<(XInst, u64), CodegenError> {
+    let remaining = bytes.len() - start
+    if remaining >= 5 && (bytes[start + 1] & 0xF8 == 0x48) && bytes[start + 2] == 0x0F && bytes[start + 3] == 0x2C {
+        let pair = decode_reg_modrm(bytes[start + 1], bytes[start + 4])?
+        return .Ok((XInst.CvttSd2Si { dst_gpr: pair.0, src_xmm: pair.1 }, 5))
+    }
+    if remaining >= 4 && bytes[start + 1] == 0x0F {
+        let pair = decode_reg_modrm(0x48, bytes[start + 3])?
+        match bytes[start + 2] {
+            0x58 => return .Ok((XInst.AddSd { dst_xmm: pair.0, right_xmm: pair.1 }, 4))
+            0x5C => return .Ok((XInst.SubSd { dst_xmm: pair.0, right_xmm: pair.1 }, 4))
+            0x59 => return .Ok((XInst.MulSd { dst_xmm: pair.0, right_xmm: pair.1 }, 4))
+            0x5E => return .Ok((XInst.DivSd { dst_xmm: pair.0, right_xmm: pair.1 }, 4))
+            other => return .Err(CodegenError.UnknownInstruction { word: other.to_u32() })
+        }
+    }
+    .Err(CodegenError.TruncatedCode)
+}
+
+priv fn x86_decode_rex(bytes: [u8], start: u64) -> Result<(XInst, u64), CodegenError> {
+    let rex = bytes[start]
+    if bytes.len() <= start + 1 {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    let op = bytes[start + 1]
+    if op >= 0xB8 && op <= 0xBF {
+        if bytes.len() < start + 10 {
+            return .Err(CodegenError.TruncatedCode)
+        }
+        let imm = std.bytes.load_u64_le(bytes, start + 2)
+        let dst = ((rex & 1) << 3) | (op - 0xB8)
+        return .Ok((XInst.MovImm64 { dst: dst, imm: imm }, 10))
+    }
+    if rex == 0x48 && op == 0x81 {
+        if bytes.len() <= start + 2 {
+            return .Err(CodegenError.TruncatedCode)
+        }
+        let modrm = bytes[start + 2]
+        if bytes.len() < start + 7 {
+            return .Err(CodegenError.TruncatedCode)
+        }
+        let raw = std.bytes.load_u32_le(bytes, start + 3)
+        match modrm {
+            0xEC => return .Ok((XInst.SubRsp { bytes: raw }, 7))
+            0xC4 => return .Ok((XInst.AddRsp { bytes: raw }, 7))
+            other => return .Err(CodegenError.UnknownInstruction { word: other.to_u32() })
+        }
+    }
+    if (op == 0x8B || op == 0x89)
+        && bytes.len() > start + 2
+        && bytes[start + 2] & 0xC7 == 0x84
+        && bytes.len() > start + 3
+        && bytes[start + 3] == 0x24
+    {
+        let modrm = bytes[start + 2]
+        if bytes.len() < start + 8 {
+            return .Err(CodegenError.TruncatedCode)
+        }
+        let disp = std.bytes.load_u32_le(bytes, start + 4)
+        let reg = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7)
+        if op == 0x8B {
+            return .Ok((XInst.LoadRsp { dst: reg, offset: disp }, 8))
+        }
+        return .Ok((XInst.StoreRsp { src: reg, offset: disp }, 8))
+    }
+    if op == 0x0F {
+        if bytes.len() <= start + 2 {
+            return .Err(CodegenError.TruncatedCode)
+        }
+        let op2 = bytes[start + 2]
+        if bytes.len() <= start + 3 {
+            return .Err(CodegenError.TruncatedCode)
+        }
+        let modrm = bytes[start + 3]
+        let pair = decode_reg_modrm(rex, modrm)?
+        if op2 == 0xAF {
+            return .Ok((XInst.ImulRR { dst: pair.0, right: pair.1 }, 4))
+        }
+        match cond_from_opcode_byte(op2) {
+            .Some(cond) => return .Ok((XInst.CmovCC { cond: cond, dst: pair.0, src: pair.1 }, 4))
+            .None => return .Err(CodegenError.UnknownInstruction { word: op2.to_u32() })
+        }
+    }
+    if bytes.len() <= start + 2 {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    let modrm = bytes[start + 2]
+    let pair = decode_reg_modrm(rex, modrm)?
+    let reg = pair.0
+    let rm = pair.1
+    match op {
+        0x89 => .Ok((XInst.MovRR { dst: rm, src: reg }, 3))
+        0x01 => .Ok((XInst.AddRR { dst: rm, right: reg }, 3))
+        0x29 => .Ok((XInst.SubRR { dst: rm, right: reg }, 3))
+        0x21 => .Ok((XInst.AndRR { dst: rm, right: reg }, 3))
+        0x09 => .Ok((XInst.OrRR { dst: rm, right: reg }, 3))
+        0x31 => .Ok((XInst.XorRR { dst: rm, right: reg }, 3))
+        0x39 => .Ok((XInst.CmpRR { left: rm, right: reg }, 3))
+        0xD3 if reg == 4 => .Ok((XInst.ShlCl { dst: rm }, 3))
+        0xD3 if reg == 5 => .Ok((XInst.ShrCl { dst: rm }, 3))
+        _ => .Err(CodegenError.UnknownInstruction { word: op.to_u32() })
+    }
+}
+
+// Tests ported from `x86_64.rs`.
+
+test "x86 sysv eight arguments read registers and caller stack" {
+    let insts = Vec.new<XLInst>()
+    let idx: u8 = 0
+    while idx < 8 {
+        insts.push(XLInst.Entry { dst: VReg { raw: idx.to_u16() }, arg: idx })
+        idx += 1
+    }
+    let acc = VReg { raw: 0 }
+    let next: u16 = 8
+    let add_index: u16 = 1
+    while add_index < 8 {
+        let dst = VReg { raw: next }
+        next += 1
+        insts.push(XLInst.Binary { op: Opcode.Add, dst: dst, left: acc, right: VReg { raw: add_index } })
+        acc = dst
+        add_index += 1
+    }
+    insts.push(XLInst.Ret { value: acc })
+    let machine = x86_64_allocate(insts.view_of(), next.to_u64())?
+    let bytes = x86_64_encode(machine.view_of())?
+    let args: [u64; 8] = [11, 22, 33, 44, 55, 66, 770, 880]
+    let expected: u64 = 0
+    for value in args {
+        expected += value
+    }
+    assert x86_64_emu_run(bytes.view_of(), args)? == expected
+}
+
+priv fn x86_decoded_has_aligned_sub_rsp(decoded: [XInst]) -> bool {
+    let index: u64 = 0
+    while index < decoded.len() {
+        match decoded[index] {
+            .SubRsp { bytes } => {
+                if bytes % 16 == 0 {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        index += 1
+    }
+    false
+}
+
+priv fn x86_decoded_has_aligned_add_rsp(decoded: [XInst]) -> bool {
+    let index: u64 = 0
+    while index < decoded.len() {
+        match decoded[index] {
+            .AddRsp { bytes } => {
+                if bytes % 16 == 0 {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        index += 1
+    }
+    false
+}
+
+priv fn x86_decoded_has_store_rsp(decoded: [XInst]) -> bool {
+    let index: u64 = 0
+    while index < decoded.len() {
+        if decoded[index] is .StoreRsp { .. } {
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+priv fn x86_decoded_has_load_rsp(decoded: [XInst]) -> bool {
+    let index: u64 = 0
+    while index < decoded.len() {
+        if decoded[index] is .LoadRsp { .. } {
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+test "x86 high pressure values spill to 16 byte aligned rsp frame" {
+    let count: u16 = 16
+    let insts = Vec.new<XLInst>()
+    let idx: u16 = 0
+    while idx < count {
+        let bits = (idx + 1).to_u64() * 0x0101_0101_0101_0101
+        insts.push(XLInst.Imm { dst: VReg { raw: idx }, bits: bits })
+        idx += 1
+    }
+    let acc = VReg { raw: 0 }
+    let next = count
+    let xor_index: u16 = 1
+    while xor_index < count {
+        let dst = VReg { raw: next }
+        next += 1
+        insts.push(XLInst.Binary { op: Opcode.Xor, dst: dst, left: acc, right: VReg { raw: xor_index } })
+        acc = dst
+        xor_index += 1
+    }
+    insts.push(XLInst.Ret { value: acc })
+    let machine = x86_64_allocate(insts.view_of(), next.to_u64())?
+    let bytes = x86_64_encode(machine.view_of())?
+    let decoded = x86_64_decode_all(bytes.view_of())?
+    assert x86_decoded_has_aligned_sub_rsp(decoded.view_of())
+    assert x86_decoded_has_store_rsp(decoded.view_of())
+    assert x86_decoded_has_load_rsp(decoded.view_of())
+    assert x86_decoded_has_aligned_add_rsp(decoded.view_of())
+    let expected: u64 = 0
+    let value: u64 = 1
+    let count64 = count.to_u64()
+    while value <= count64 {
+        expected = expected ^ (value * 0x0101_0101_0101_0101)
+        value += 1
+    }
+    assert x86_64_emu_run(bytes.view_of(), [])? == expected
+}
+
+test "x86 float_to_int matches arm64 fcvtzs on non finite and boundary inputs" {
+    let insts: [XLInst; 3] = [
+        XLInst.Entry { dst: VReg { raw: 0 }, arg: 0 },
+        XLInst.FloatToInt { dst: VReg { raw: 1 }, src: VReg { raw: 0 } },
+        XLInst.Ret { value: VReg { raw: 1 } },
+    ]
+    let machine = x86_64_allocate(insts, 2)?
+    let bytes = x86_64_encode(machine.view_of())?
+    let cases: [(f64, i64); 8] = [
+        (std.f64.NAN, 0),
+        (std.f64.INFINITY, std.i64.MAX),
+        (std.f64.NEG_INFINITY, std.i64.MIN),
+        (9_223_372_036_854_775_808.0, std.i64.MAX),
+        (-9_223_372_036_854_775_808.0, std.i64.MIN),
+        (-0.0, 0),
+        (42.9, 42),
+        (-42.9, -42),
+    ]
+    for pair in cases {
+        let input = std.f64.to_bits(pair.0)
+        let expected = std.i64.to_u64(pair.1)
+        assert x86_64_emu_run(bytes.view_of(), [input])? == expected
+    }
+}

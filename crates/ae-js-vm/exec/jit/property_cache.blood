@@ -1,0 +1,588 @@
+namespace ae.js.vm
+
+//! Own-property inline caches for guarded Tier 1 regions.
+//!
+//! Spec: SPEC.md §14 (Tier 1 baseline templates with exact Frame reconstruction
+//! and bidirectional deopt).
+//!
+//! The guarded region's property guards are the only place a compiled entry
+//! touches the object model. A load guard needs the value of one own data
+//! property; a store guard needs the slot the deferred write will land in. Both
+//! used to search the receiver's own property list by name on every entry, which
+//! is the whole own-property lookup minus the prototype walk.
+//!
+//! This cache removes that search for a repeated receiver *layout*. The first
+//! access at a site records a layout signature of the receiver and the slot
+//! index the name resolved to; every later access whose receiver has a cached
+//! layout reads that slot directly. The shape is the guard: a receiver with a
+//! different layout is a different shape, and a shape the site has not recorded
+//! is either cached (up to [`POLYMORPHIC_LIMIT`]) or reported megamorphic, at
+//! which point the region deopts through the ordinary typed bailout path and
+//! Tier 0 owns the site for the rest of the evaluation.
+//!
+//! # Blood arena adaptation
+//!
+//! Rust keys the cache by `JsCell::layout_id`. The Blood arena stores own
+//! properties in an insertion-ordered `Map<str, JsProperty>` on `JsObject`, so
+//! the shape is a signature built from the object kind, its element count, and
+//! its own property names in insertion order. A cached shape match is not by
+//! itself proof that the slot still holds the property the site asked for:
+//! every hit revalidates the recorded slot against the name and the attribute
+//! it is about to rely on (the accessor bit for a load, plus writability and the
+//! frozen flag for a store). A failed revalidation is a miss, not a value: the
+//! cache falls back to the full own-property search. A prototype property is
+//! never considered at all — when the name has no own slot, the guard bails and
+//! Tier 0 performs the real `[[Get]]` / `[[Set]]`, so an inherited value or an
+//! accessor is never substituted for the own property the compiled path
+//! expected.
+
+/// Receiver layouts one property site caches before it reports megamorphic.
+///
+/// Two shapes is the classic monomorphic-then-polymorphic budget: a site that
+/// alternates between two object shapes still runs compiled, and a third shape
+/// is the point where a linear scan is cheaper than the dispatch this cache
+/// would need.
+pub const POLYMORPHIC_LIMIT: u64 = 2
+
+/// Which half of a property access a cache site serves.
+@derive(Copy, Eq)
+pub enum PropertySiteKind {
+    /// Own data property read that feeds a leaf integer argument.
+    Load
+    /// Own data property write the region commits after its leaf returns.
+    Store
+}
+
+/// An own property a cache resolved, as the guard needs it.
+@derive(Copy)
+pub struct OwnSlot {
+    /// Index in the receiver's own property list.
+    pub index: u32
+    /// Value stored in the property slot.
+    pub value: JsValue
+}
+
+/// Which receiver kinds a property site may serve.
+///
+/// A compiled site reads `props[slot]` directly. That is the interpreter's
+/// answer for an ordinary object, and for a callable as well: a function's
+/// `[[GetOwnProperty]]` is the ordinary one over its property list, so nothing
+/// (elements, a mapped parameter, a proxy trap) is consulted before it.
+@derive(Copy, Eq)
+pub enum OwnReceiver {
+    /// Ordinary objects only.
+    Ordinary
+    /// Ordinary objects and callables.
+    Callable
+}
+
+/// Why a property site's cache could not serve an entry.
+///
+/// Every variant is reported: the caller turns each one into a typed bailout
+/// reason, so a cache that cannot serve a site is never silently skipped.
+@derive(Copy, Eq)
+pub enum CacheMiss {
+    /// The receiver has no own property with the name. A prototype property is
+    /// never substituted.
+    Missing
+    /// The own property is an accessor. Its getter and setter are never run
+    /// here; Tier 0 invokes the one the operation needs.
+    Accessor
+    /// The own property is not writable, so a compiled store cannot write it.
+    ReadOnly
+    /// A store target outside the compiled store subset: a name that resolves
+    /// as an array index before the property list.
+    StoreUnsupported
+    /// The receiver is not a plain object. A compiled site reads and writes
+    /// `props[slot]` directly, which is the interpreter's answer only for a
+    /// kind whose `[[Get]]` / `[[Set]]` consults nothing before the property
+    /// list.
+    NotPlainObject
+    /// A third receiver layout reached this site.
+    Megamorphic
+}
+
+/// How many receiver layouts a property site has cached.
+@derive(Copy, Eq)
+pub enum PropertyCacheState {
+    /// No access has resolved through this site yet.
+    Empty
+    /// One receiver layout is cached.
+    Monomorphic
+    /// Two receiver layouts are cached.
+    Polymorphic
+    /// A third layout was seen. The site stays out of the compiled region.
+    Megamorphic
+}
+
+/// What one property site's inline cache observed during an evaluation.
+@derive(Eq)
+pub struct PropertyCacheReport {
+    /// Bytecode `pc` of the property op.
+    pub pc: u32
+    /// Name the site resolved most recently, or the plan's constant name for a
+    /// load site that never resolved one.
+    pub key: Option<str>
+    /// Load or store site.
+    pub kind: PropertySiteKind
+    /// Region entries served from a cached layout.
+    pub hits: u64
+    /// Region entries that found no cached layout: a first or new shape, a
+    /// revalidation failure, or an entry at a site that is already megamorphic.
+    pub misses: u64
+    /// Cached receiver layouts: zero, one, or two.
+    pub shapes: u32
+    /// State derived from the cached layouts and the megamorphic flag.
+    pub state: PropertyCacheState
+}
+
+/// One cached receiver layout and the slot the accessed name resolved to.
+priv struct ShapeEntry {
+    shape: str
+    slot: u32
+}
+
+/// One property site's inline cache.
+pub struct PropertyCache {
+    priv entries: Vec<ShapeEntry>
+    priv hits: u64
+    priv misses: u64
+    priv megamorphic: bool
+    /// Slot the last successful resolution produced. A store site reads it to
+    /// find the slot it validated before the leaf ran.
+    priv resolved: Option<u32>
+    /// Name the last successful resolution used. A store site re-checks the
+    /// slot against it when it commits the write, and the report names the site
+    /// with it when the plan has no constant name.
+    priv last_key: Option<str>
+}
+
+/// An empty cache for one guard site.
+pub fn PropertyCache.new() -> PropertyCache {
+    PropertyCache {
+        entries: Vec.new<ShapeEntry>()
+        hits: 0
+        misses: 0
+        megamorphic: false
+        resolved: .None
+        last_key: .None
+    }
+}
+
+/// Resolves `key` on `object` for a site of `site`, through the cache.
+///
+/// `Ok` is an own data property the guard can use: a value for a load, a
+/// writable slot for a store. Every `Err` is a typed reason the caller must
+/// report as a bailout.
+pub fn PropertyCache.resolve(
+    mut cache: PropertyCache,
+    object: JsObject,
+    key: str,
+    site: PropertySiteKind,
+    receiver: OwnReceiver,
+) -> Result<OwnSlot, CacheMiss> {
+    // Both compiled accesses model the *ordinary* own-property algorithm:
+    // they read `props[slot]` directly. Every other kind may consult something
+    // before the property list — typed array elements, a String's `length` or
+    // index, a RegExp `lastIndex`, an array `length`, a live DOM collection's
+    // named properties, a proxy trap, a module namespace export — and would
+    // disagree with the slot for exactly those names. A compiled store
+    // additionally writes the property directly, which is the ordinary
+    // `[[Set]]` outcome only for the same kinds, and an array-index name is
+    // resolved before the property list even there.
+    let servable = object.kind == KIND_ORDINARY
+        || (receiver == OwnReceiver.Callable
+            && (object.kind == KIND_FUNCTION || object.kind == KIND_NATIVE))
+    if !servable {
+        cache.resolved = .None
+        return .Err(CacheMiss.NotPlainObject)
+    }
+    if site == PropertySiteKind.Store && array_index(key) is .Some(_) {
+        cache.resolved = .None
+        return .Err(CacheMiss.StoreUnsupported)
+    }
+    if cache.megamorphic {
+        // The site already gave up on this region. It keeps reporting the
+        // miss so the counters stay "one per entry" and the cache never grows
+        // again.
+        cache.misses = std.u64.saturating_add(cache.misses, 1)
+        cache.resolved = .None
+        return .Err(CacheMiss.Megamorphic)
+    }
+    let shape = property_layout_signature(object)
+    let cached = find_shape_entry(cache.entries, shape)
+    if cached is .Some(slot) {
+        let hit = probe_property(object, slot, key, site)
+        match hit {
+            .Ok(.Some(found)) => {
+                cache.hits = std.u64.saturating_add(cache.hits, 1)
+                cache.record_resolution(found.index, key)
+                return .Ok(found)
+            }
+            _ => {}
+        }
+    }
+    // Every remaining path is a miss: a layout the site has not seen, a cached
+    // slot that failed revalidation, or an own property the guard cannot serve.
+    cache.misses = std.u64.saturating_add(cache.misses, 1)
+    cache.resolved = .None
+    if cached is .None && cache.entries.len() >= POLYMORPHIC_LIMIT {
+        cache.megamorphic = true
+        return .Err(CacheMiss.Megamorphic)
+    }
+    let slot = match lookup_property_slot(object, key) {
+        .Some(slot) => slot
+        .None => return .Err(CacheMiss.Missing)
+    }
+    let found = match probe_property(object, slot, key, site) {
+        .Ok(.Some(found)) => found
+        .Ok(.None) => return .Err(CacheMiss.Missing)
+        .Err(reason) => return .Err(reason)
+    }
+    let updated = for i in 0..cache.entries.len() {
+        if cache.entries[i].shape == shape {
+            cache.entries[i].slot = found.index
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        cache.entries.push(ShapeEntry {
+            shape: shape
+            slot: found.index
+        })
+    }
+    cache.record_resolution(found.index, key)
+    .Ok(found)
+}
+
+/// Records a successful resolution.
+priv fn PropertyCache.record_resolution(mut cache: PropertyCache, slot: u32, key: str) {
+    cache.resolved = .Some(slot)
+    let same = match cache.last_key {
+        .Some(name) => name == key
+        .None => false
+    }
+    if !same {
+        cache.last_key = .Some(key.clone())
+    }
+}
+
+/// The slot the last successful resolution produced, or `None` when the site
+/// has not resolved a property yet.
+pub fn PropertyCache.resolved_slot(cache: PropertyCache) -> Option<u32> {
+    cache.resolved
+}
+
+/// True when the name this site last resolved is `key`, so the slot it
+/// resolved is that property's slot and not a neighbour's.
+pub fn PropertyCache.proves_key(cache: PropertyCache, key: str) -> bool {
+    match cache.last_key {
+        .Some(name) => name == key
+        .None => false
+    }
+}
+
+/// What this site observed, for `Tier1Execution.property_caches`.
+///
+/// `name` is the plan's constant property name, when the plan has one.
+pub fn PropertyCache.report(
+    cache: PropertyCache,
+    pc: u32,
+    kind: PropertySiteKind,
+    name: Option<str>,
+) -> PropertyCacheReport {
+    let count = cache.entries.len()
+    let shapes = if count > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        count.to_u32()
+    }
+    let state = if cache.megamorphic {
+        PropertyCacheState.Megamorphic
+    } else if count == 0 {
+        PropertyCacheState.Empty
+    } else if count == 1 {
+        PropertyCacheState.Monomorphic
+    } else {
+        PropertyCacheState.Polymorphic
+    }
+    let key: Option<str> = match cache.last_key {
+        .Some(seen) => .Some(seen.clone())
+        .None => match name {
+            .Some(planned) => .Some(planned.clone())
+            .None => .None
+        }
+    }
+    PropertyCacheReport {
+        pc: pc
+        key: key
+        kind: kind
+        hits: cache.hits
+        misses: cache.misses
+        shapes: shapes
+        state: state
+    }
+}
+
+/// Stable layout identity of a receiver object.
+///
+/// Own property names are included in map insertion order with length prefixes
+/// so two different name lists can never produce the same signature. Object
+/// kind and element count distinguish arrays and other indexed values from a
+/// plain object with no elements.
+priv fn property_layout_signature(object: JsObject) -> str {
+    let signature = ""
+    std.text.push_u64(mut signature, object.kind.to_u64())
+    signature.push(":")
+    std.text.push_u64(mut signature, object.elements.len())
+    signature.push(":")
+    let keys = object.props.keys_view()
+    std.text.push_u64(mut signature, keys.len())
+    for i in 0..keys.len() {
+        signature.push(":")
+        std.text.push_u64(mut signature, keys[i].len())
+        signature.push("=")
+        signature.push(keys[i])
+    }
+    signature
+}
+
+/// The cached slot for `shape`, if the site has recorded that layout.
+priv fn find_shape_entry(entries: Vec<ShapeEntry>, shape: str) -> Option<u32> {
+    for i in 0..entries.len() {
+        if entries[i].shape == shape {
+            return .Some(entries[i].slot)
+        }
+    }
+    .None
+}
+
+/// The own property slot whose name is exactly `key`, in insertion order.
+priv fn lookup_property_slot(object: JsObject, key: str) -> Option<u32> {
+    let keys = object.props.keys_view()
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            if i > std.u32.MAX.to_u64() {
+                return .None
+            }
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Reads `slot` and checks that it is still the property the site expects.
+///
+/// `Ok(None)` means the slot no longer names `key`, so the cache must search
+/// again. `Err` is an own property that exists but that this guard may not use.
+priv fn probe_property(
+    object: JsObject,
+    slot: u32,
+    key: str,
+    site: PropertySiteKind,
+) -> Result<Option<OwnSlot>, CacheMiss> {
+    let index = slot.to_u64()
+    let keys = object.props.keys_view()
+    if index >= keys.len() {
+        return .Ok(.None)
+    }
+    if keys[index] != key {
+        return .Ok(.None)
+    }
+    let .Some(prop) = object.props.lookup(key) else {
+        return .Ok(.None)
+    }
+    if prop.accessor {
+        return .Err(CacheMiss.Accessor)
+    }
+    if site == PropertySiteKind.Store && (object.frozen || !prop.writable) {
+        return .Err(CacheMiss.ReadOnly)
+    }
+    .Ok(.Some(OwnSlot {
+        index: slot
+        value: prop.value
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn blank_object(kind: u8) -> JsObject {
+    JsObject {
+        kind: kind
+        proto: .None
+        props: Map.new<str, JsProperty>()
+        elements: Vec.new<JsValue>()
+        func_id: 0
+        env_id: 0
+        native_id: 0
+        name: ""
+        frozen: false
+    }
+}
+
+priv fn data_property(value: JsValue) -> JsProperty {
+    JsProperty {
+        value: value
+        getter: .Undefined
+        setter: .Undefined
+        writable: true
+        enumerable: true
+        configurable: true
+        accessor: false
+    }
+}
+
+priv fn object(props: [(str, f64)]) -> JsObject {
+    let obj = blank_object(KIND_ORDINARY)
+    for i in 0..props.len() {
+        let name = props[i].0.clone()
+        let value = props[i].1
+        obj.props.insert(name, data_property(.Number(value)))
+    }
+    obj
+}
+
+priv fn value_of(slot: OwnSlot) -> f64 {
+    match slot.value {
+        .Number(n) => n
+        _ => 0.0
+    }
+}
+
+priv fn set_property_accessor(mut object: JsObject, name: str) {
+    if object.props.lookup(name) is .Some(existing) {
+        let prop = existing
+        prop.accessor = true
+        object.props.insert(name.clone(), prop)
+    }
+}
+
+priv fn set_property_writable(mut object: JsObject, name: str, writable: bool) {
+    if object.props.lookup(name) is .Some(existing) {
+        let prop = existing
+        prop.writable = writable
+        object.props.insert(name.clone(), prop)
+    }
+}
+
+test "property cache first access records and later hits reuse the slot" {
+    let cache = PropertyCache.new()
+    let first = object([("y", 7.0), ("x", 1.0)])
+    let resolved = cache.resolve(first, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+    assert resolved is .Ok(slot) && value_of(slot) == 1.0
+    assert resolved is .Ok(slot) && slot.index == 1
+    for _ in 0..4 {
+        let second = object([("y", 7.0), ("x", 2.0)])
+        let hit = cache.resolve(second, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        assert hit is .Ok(slot) && value_of(slot) == 2.0
+    }
+    let report = cache.report(0, PropertySiteKind.Load, .Some("x"))
+    assert report.hits == 4
+    assert report.misses == 1
+    assert report.shapes == 1
+    assert report.state == PropertyCacheState.Monomorphic
+}
+
+test "property cache second shape is polymorphic" {
+    let cache = PropertyCache.new()
+    let narrow = object([("x", 1.0)])
+    let wide = object([("a", 0.0), ("x", 2.0)])
+    assert cache.resolve(narrow, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        is .Ok(slot) && value_of(slot) == 1.0
+    assert cache.resolve(wide, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        is .Ok(slot) && value_of(slot) == 2.0
+    // Both layouts are cached: the second visit to either one is a hit.
+    assert cache.resolve(narrow, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        is .Ok(slot) && value_of(slot) == 1.0
+    assert cache.resolve(wide, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        is .Ok(slot) && value_of(slot) == 2.0
+    let report = cache.report(0, PropertySiteKind.Load, .Some("x"))
+    assert report.hits == 2
+    assert report.misses == 2
+    assert report.shapes == 2
+    assert report.state == PropertyCacheState.Polymorphic
+}
+
+test "property cache third shape is megamorphic" {
+    let cache = PropertyCache.new()
+    for width in 0..POLYMORPHIC_LIMIT {
+        let cell = blank_object(KIND_ORDINARY)
+        for index in 0..width {
+            let name = "p"
+            std.text.push_u64(mut name, index)
+            cell.props.insert(name, data_property(.Number(0.0)))
+        }
+        cell.props.insert("x", data_property(.Number(1.0)))
+        assert cache.resolve(cell, "x", PropertySiteKind.Load, OwnReceiver.Ordinary) is .Ok(_)
+    }
+    let third = object([("q", 0.0), ("x", 3.0)])
+    assert cache.resolve(third, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        is .Err(CacheMiss.Megamorphic)
+    // A site that gave up stays given up, even for a cached layout.
+    assert cache.resolve(third, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        is .Err(CacheMiss.Megamorphic)
+    let report = cache.report(0, PropertySiteKind.Load, .Some("x"))
+    assert report.state == PropertyCacheState.Megamorphic
+    assert report.shapes == 2
+    assert report.hits == 0
+    // Three layouts and one retry at a site that had already given up.
+    assert report.misses == 4
+}
+
+test "property cache accessor is a typed miss and is not run" {
+    let cache = PropertyCache.new()
+    let cell = object([("x", 1.0)])
+    // The crate's accessor shape: no getter or setter function is needed
+    // for the cache to refuse it.
+    set_property_accessor(mut cell, "x")
+    assert cache.resolve(cell, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        is .Err(CacheMiss.Accessor)
+    assert cache.entries.len() == 0
+}
+
+test "property cache read only property refuses store but serves load" {
+    let cache = PropertyCache.new()
+    let cell = object([("x", 1.0)])
+    set_property_writable(mut cell, "x", false)
+    assert cache.resolve(cell, "x", PropertySiteKind.Store, OwnReceiver.Ordinary)
+        is .Err(CacheMiss.ReadOnly)
+    assert cache.resolve(cell, "x", PropertySiteKind.Load, OwnReceiver.Ordinary) is .Ok(_)
+}
+
+test "property cache exotic receiver or index name refuses store" {
+    let cache = PropertyCache.new()
+    let array = object([("x", 1.0)])
+    array.kind = KIND_ARRAY
+    assert cache.resolve(array, "x", PropertySiteKind.Store, OwnReceiver.Ordinary)
+        is .Err(CacheMiss.NotPlainObject)
+    // The same receiver cannot serve a load either: an array's `[[Get]]`
+    // consults its elements before the property list.
+    assert cache.resolve(array, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        is .Err(CacheMiss.NotPlainObject)
+    // A callable is not plain to an ordinary-only site, but a callable site
+    // may read and write its own property list directly.
+    let callable = object([("x", 1.0)])
+    callable.kind = KIND_FUNCTION
+    assert cache.resolve(callable, "x", PropertySiteKind.Store, OwnReceiver.Ordinary)
+        is .Err(CacheMiss.NotPlainObject)
+    assert cache.resolve(callable, "x", PropertySiteKind.Load, OwnReceiver.Callable)
+        is .Ok(slot) && value_of(slot) == 1.0
+    // `0` is an array index, so `[[Set]]` resolves it before the property
+    // list; the guard must not write the property list slot.
+    let indexed = object([("0", 1.0)])
+    assert cache.resolve(indexed, "0", PropertySiteKind.Store, OwnReceiver.Ordinary)
+        is .Err(CacheMiss.StoreUnsupported)
+    assert cache.resolve(indexed, "0", PropertySiteKind.Load, OwnReceiver.Ordinary) is .Ok(_)
+}
+
+test "property cache missing own property is not a prototype read" {
+    let cache = PropertyCache.new()
+    let cell = object([("y", 1.0)])
+    assert cache.resolve(cell, "x", PropertySiteKind.Load, OwnReceiver.Ordinary)
+        is .Err(CacheMiss.Missing)
+    assert cache.report(0, PropertySiteKind.Load, .Some("x")).state == PropertyCacheState.Empty
+}

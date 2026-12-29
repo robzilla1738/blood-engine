@@ -1,0 +1,2690 @@
+namespace ae.wasm
+
+//! Instantiation, store access helpers, and constant-expression evaluation.
+//!
+//! Instantiation links imports, allocates store functions and shared objects,
+//! evaluates global initializers, copies active table and memory segments, and
+//! runs the start function. Constant expressions evaluate `i32`/`i64` wrapping
+//! arithmetic and reference-constructing GC instructions before an instance is
+//! fully assembled.
+
+/// Instantiate in a fresh store.
+///
+/// Use [`Self::instantiate_in_store`] when several modules must exchange
+/// function or table references by identity.
+///
+/// # Errors
+/// The import vector does not match the module, a memory or table cannot
+/// be reserved, an active element does not fit in the table, an active
+/// data segment does not fit in memory, or the start function traps.
+pub fn Instance.instantiate(module: Module, move imports: Vec<ImportValue>) -> Result<Instance, Error> {
+    let store = Store.new()
+    Instance.instantiate_in_store(module, move imports, store)
+}
+
+/// Instantiate in `store`, linking mutable objects and references by identity.
+///
+/// Function instance allocation and writes to shared objects are store
+/// mutations. As required by instantiation semantics, writes completed
+/// before a later element, data, or start-function failure remain in the
+/// store even though no instance is returned.
+///
+/// # Errors
+/// The import vector does not match the module, an import belongs to a
+/// different store or has an incompatible shape, allocation fails, an
+/// active segment is out of range, or the start function traps.
+pub fn Instance.instantiate_in_store(
+    module: Module,
+    move imports: Vec<ImportValue>,
+    store: Store
+) -> Result<Instance, Error> {
+    std.hot.with_box_mut<StoreInner, Result<Instance, Error>>(store.core) { mut inner =>
+        init_instantiate_body(mut inner, module, move imports, store)
+    }
+}
+
+priv fn init_instantiate_body(
+    mut inner: StoreInner,
+    module: Module,
+    move imports: Vec<ImportValue>,
+    store: Store
+) -> Result<Instance, Error> {
+    if imports.len() != module.imports.len() {
+        return .Err(Error.link("import count"))
+    }
+    let import_values: Map<u64, ImportValue> = Map.new()
+    let import_position: u64 = 0
+    for value in move imports {
+        import_values.insert(import_position, move value)
+        import_position += 1
+    }
+    let env_index = inner.instances.len()
+    let hosts: Vec<HostFunc> = []
+    let funcs_map: Vec<u32> = []
+    for _ in 0..module.funcs.len() {
+        funcs_map.push(0xFFFF_FFFF)
+    }
+
+    // Register the transitive supertype closure of every module type so
+    // runtime type tests resolve canonical keys across modules.
+    for index in 0..module.types.len() {
+        let index_u32: u32 = if index > 0xFFFF_FFFF { 0xFFFF_FFFF } else { index.to_u32() }
+        let canon_key = module.types[index].canon_key.clone()
+        let ancestors: Vec<str> = []
+        ancestors.push(canon_key.clone())
+        let pending: Vec<u32> = module.types[index].supers.clone()
+        let seen: Vec<u32> = []
+        seen.push(index_u32)
+        while pending.len() > 0 {
+            let sup = match init_pop_u32(mut pending) {
+                .Some(v) => v
+                .None => break
+            }
+            if seen.contains(sup) {
+                continue
+            }
+            seen.push(sup)
+            let super_at = init_to_index_or_max(sup)
+            if super_at < module.types.len() {
+                let super_key = module.types[super_at].canon_key.clone()
+                if !ancestors.contains(super_key) {
+                    ancestors.push(super_key)
+                }
+                let supers = module.types[super_at].supers.clone()
+                for item in supers {
+                    pending.push(item)
+                }
+            }
+        }
+        let existing = match inner.type_ancestors.lookup(canon_key) {
+            .Some(values) => values
+            .None => Vec.new<str>()
+        }
+        let merged: Vec<str> = []
+        for old in existing {
+            if !merged.contains(old) {
+                merged.push(old.clone())
+            }
+        }
+        for item in ancestors {
+            if !merged.contains(item) {
+                merged.push(item.clone())
+            }
+        }
+        inner.type_ancestors.insert(canon_key, merged)
+    }
+
+    // Allocate function imports in function-index order, followed by
+    // defined functions. This preserves the module's function index
+    // space as a view over stable store addresses.
+    let func_import_order: Vec<(u32, u64)> = []
+    for position in 0..module.imports.len() {
+        if module.imports[position].kind == ImportKind.Func {
+            func_import_order.push((module.imports[position].index, position))
+        }
+    }
+    let sort_i: u64 = 1
+    while sort_i < func_import_order.len() {
+        let pair = func_import_order[sort_i]
+        let j: u64 = sort_i
+        while j > 0 {
+            let prev = func_import_order[j - 1]
+            if prev.0 <= pair.0 {
+                break
+            }
+            func_import_order[j] = prev
+            j -= 1
+        }
+        func_import_order[j] = pair
+        sort_i += 1
+    }
+    for order_at in 0..func_import_order.len() {
+        let pair = func_import_order[order_at]
+        let position = pair.1
+        let import_index = pair.0
+        let local_index = to_index(import_index)?
+        let ty = match module.func_type(import_index) {
+            .Ok(value) => value
+            .Err(_) => return .Err(Error.link("function import"))
+        }
+        let value = match import_values.remove(position) {
+            .Some(v) => v
+            .None => return .Err(Error.link("function import"))
+        }
+        let address: u32 = 0
+        match value {
+            .Func(func) => {
+                hosts.push(func)
+                let host_index = hosts.len() - 1
+                let canon_key = init_func_def_canon_key(module, import_index)
+                address = allocate_func(
+                    mut inner,
+                    FuncInst {
+                        ty: ty,
+                        canon_key: canon_key,
+                        kind: FuncInstKind.Host(host_index)
+                    }
+                )?
+            }
+            .SharedFunc(shared_address) => {
+                let func_at = to_index(shared_address)?
+                if func_at >= inner.funcs.len() {
+                    return .Err(Error.link("function import"))
+                }
+                let actual_key = inner.funcs[func_at].canon_key.clone()
+                let want = init_func_def_canon_key(module, import_index)
+                let compatible = actual_key == want
+                if !compatible {
+                    match inner.type_ancestors.lookup(actual_key) {
+                        .Some(ancestors) => {
+                            if ancestors.contains(want) {
+                                compatible = true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                if !compatible {
+                    return .Err(Error.link("function type"))
+                }
+                address = shared_address
+            }
+            _ => return .Err(Error.link("import kind"))
+        }
+        if local_index >= funcs_map.len() {
+            return .Err(Error.link("function import"))
+        }
+        funcs_map[local_index] = address
+    }
+
+    for index in 0..module.funcs.len() {
+        if module.funcs[index].kind is .Import {
+            continue
+        }
+        let raw: u32 = if index > 0xFFFF_FFFF {
+            return .Err(Error.resource("functions"))
+        } else {
+            index.to_u32()
+        }
+        let ty = module.func_type(raw)?
+        let canon_key = init_func_def_canon_key(module, raw)
+        let address = allocate_func(
+            mut inner,
+            FuncInst {
+                ty: ty,
+                canon_key: canon_key,
+                kind: FuncInstKind.Wasm { env: env_index, index: index }
+            }
+        )?
+        if index >= funcs_map.len() {
+            return .Err(Error.resource("functions"))
+        }
+        funcs_map[index] = address
+    }
+
+    let memories: Vec<SharedMemory> = []
+    for memory_at in 0..module.memories.len() {
+        let ty = module.memories[memory_at].ty
+        let imported = module.memories[memory_at].imported
+        memories.push(SharedMemory.new(LinearMemory.new(
+            Vec.new<u8>(),
+            0,
+            .None,
+            ty.memory64,
+            ty.shared,
+            ty.pagesize
+        )))
+        if !imported {
+            let index = memories.len() - 1
+            memories[index] = SharedMemory.new(allocate_memory(ty)?)
+        }
+    }
+
+    let globals: Vec<SharedGlobal> = []
+    for global_at in 0..module.globals.len() {
+        let ty = module.globals[global_at].ty.ty
+        let value: Value = if ty.is_nonnull_funcref() {
+            Value.FuncRef(.None)
+        } else if ty.is_externref() && !ty.is_nullable_externref() {
+            Value.ExternRef(.None)
+        } else {
+            zero_of(ty)?
+        }
+        globals.push(SharedGlobal.new(value))
+    }
+
+    let tables: Vec<SharedTable> = []
+    for table_at in 0..module.tables.len() {
+        let declared = module.tables[table_at]
+        check_table_limits(declared)?
+        let len: u64 = if declared.imported { 0 } else { declared.minimum }
+        tables.push(SharedTable.new(
+            TableInstance {
+                slots: null_slots(declared.kind, len)?,
+                maximum: declared.maximum,
+                nullable: declared.nullable,
+                table64: declared.table64
+            },
+            store.identity
+        ))
+    }
+
+    let tag_identities: Vec<u32> = []
+    for _ in 0..module.tags.len() {
+        tag_identities.push(fresh_tag_identity())
+    }
+
+    for position in 0..module.imports.len() {
+        let import_kind = module.imports[position].kind
+        if import_kind == ImportKind.Func {
+            continue
+        }
+        let import_index = module.imports[position].index
+        let value = match import_values.remove(position) {
+            .Some(v) => v
+            .None => return .Err(Error.link("import kind"))
+        }
+        match import_kind {
+            .Memory => {
+                match value {
+                    .Memory { bytes, maximum } => {
+                        let slot = to_index(import_index)?
+                        if slot >= module.memories.len() {
+                            return .Err(Error.link("memory import"))
+                        }
+                        let declared = module.memories[slot].ty
+                        let memory = import_memory(declared, move bytes, maximum)?
+                        if slot >= memories.len() {
+                            return .Err(Error.link("memory import"))
+                        }
+                        memories[slot] = SharedMemory.new(memory)
+                    }
+                    .SharedMemory(shared) => {
+                        let slot = to_index(import_index)?
+                        if slot >= module.memories.len() {
+                            return .Err(Error.link("memory import"))
+                        }
+                        let declared = module.memories[slot].ty
+                        check_shared_memory(declared, shared)?
+                        if slot >= memories.len() {
+                            return .Err(Error.link("memory import"))
+                        }
+                        memories[slot] = shared
+                    }
+                    _ => return .Err(Error.link("import kind"))
+                }
+            }
+            .Table => {
+                match value {
+                    .Table { slots, maximum } => {
+                        link_table(module, import_index, ElemKind.Func, slots.len(), maximum)?
+                        check_func_slots(module, slots)?
+                        reject_null_slots(module, import_index, slots)?
+                        let translated = translate_func_slots(module, funcs_map, slots)?
+                        let slot = to_index(import_index)?
+                        if slot >= module.tables.len() {
+                            return .Err(Error.link("table import"))
+                        }
+                        let declared = module.tables[slot]
+                        if slot >= tables.len() {
+                            return .Err(Error.link("table import"))
+                        }
+                        let max64: Option<u64> = match maximum {
+                            .Some(max) => .Some(max.to_u64())
+                            .None => .None
+                        }
+                        tables[slot] = SharedTable.new(
+                            TableInstance {
+                                slots: TableSlots.Func(translated),
+                                maximum: max64,
+                                nullable: declared.nullable,
+                                table64: false
+                            },
+                            store.identity
+                        )
+                    }
+                    .ExternTable { slots, maximum } => {
+                        link_table(module, import_index, ElemKind.Extern, slots.len(), maximum)?
+                        reject_null_slots(module, import_index, slots)?
+                        let slot = to_index(import_index)?
+                        if slot >= module.tables.len() {
+                            return .Err(Error.link("table import"))
+                        }
+                        let declared = module.tables[slot]
+                        if slot >= tables.len() {
+                            return .Err(Error.link("table import"))
+                        }
+                        let max64: Option<u64> = match maximum {
+                            .Some(max) => .Some(max.to_u64())
+                            .None => .None
+                        }
+                        tables[slot] = SharedTable.new(
+                            TableInstance {
+                                slots: TableSlots.Extern(slots),
+                                maximum: max64,
+                                nullable: declared.nullable,
+                                table64: false
+                            },
+                            store.identity
+                        )
+                    }
+                    .SharedTable(shared) => {
+                        check_shared_table(module, import_index, shared, store.identity)?
+                        let slot = to_index(import_index)?
+                        if slot >= tables.len() {
+                            return .Err(Error.link("table import"))
+                        }
+                        tables[slot] = shared
+                    }
+                    _ => return .Err(Error.link("import kind"))
+                }
+            }
+            .Tag => {
+                match value {
+                    .Tag => {
+                        let slot = to_index(import_index)?
+                        if slot >= module.tags.len() {
+                            return .Err(Error.link("tag import"))
+                        }
+                    }
+                    .SharedTag(identity) => {
+                        let slot = to_index(import_index)?
+                        if slot >= tag_identities.len() {
+                            return .Err(Error.link("tag import"))
+                        }
+                        tag_identities[slot] = identity
+                    }
+                    _ => return .Err(Error.link("import kind"))
+                }
+            }
+            .Global => {
+                match value {
+                    .Global(global_value) => {
+                        let slot = to_index(import_index)?
+                        if slot >= module.globals.len() {
+                            return .Err(Error.link("global import"))
+                        }
+                        let declared = module.globals[slot].ty
+                        if !fits(module.types, global_value, declared.ty) {
+                            return .Err(Error.link("global import"))
+                        }
+                        if slot >= globals.len() {
+                            return .Err(Error.link("global import"))
+                        }
+                        globals[slot] = SharedGlobal.new(global_value)
+                    }
+                    .SharedGlobal(shared) => {
+                        let slot = to_index(import_index)?
+                        if slot >= module.globals.len() {
+                            return .Err(Error.link("global import"))
+                        }
+                        let declared = module.globals[slot].ty
+                        if !fits(module.types, shared.get(), declared.ty) {
+                            return .Err(Error.link("global import"))
+                        }
+                        if slot >= globals.len() {
+                            return .Err(Error.link("global import"))
+                        }
+                        globals[slot] = shared
+                    }
+                    _ => return .Err(Error.link("import kind"))
+                }
+            }
+            .Func => return .Err(Error.link("import kind"))
+        }
+    }
+    if import_values.len() > 0 {
+        return .Err(Error.link("import kind"))
+    }
+
+    inner.instances.push(InstanceEnv {
+        module: module.clone(),
+        memories: memories,
+        globals: globals,
+        funcs: funcs_map.clone(),
+        tables: tables,
+        elements: Vec.new<Vec<Value>>(),
+        tag_identities: tag_identities,
+        jit: InstanceJit.compile_module(module)
+    })
+
+    let arenas = init_take_arenas(mut inner)
+    let outcome = init_after_imports(mut inner, module, env_index, funcs_map, mut arenas)
+    init_put_arenas(mut inner, mut arenas)
+    match outcome {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err)
+    }
+
+    match module.start {
+        .Some(start_index) => {
+            let func_at = to_index(start_index)?
+            if func_at >= inner.instances[env_index].funcs.len() {
+                return .Err(Error.broken("start"))
+            }
+            let func = inner.instances[env_index].funcs[func_at]
+            let args: Vec<Value> = []
+            let _ = inner.call(hosts, func, args)?
+        }
+        .None => {}
+    }
+
+    .Ok(Instance { store: store, env: env_index, hosts: hosts })
+}
+
+priv fn init_func_def_canon_key(module: Module, index: u32) -> str {
+    match module.func_def_type(index) {
+        .Some(ty) => ty.canon_key.clone()
+        .None => ""
+    }
+}
+
+priv fn init_to_index_or_max(index: u32) -> u64 {
+    match to_index(index) {
+        .Ok(value) => value
+        .Err(_) => std.u64.MAX
+    }
+}
+
+priv fn init_pop_u32(mut values: Vec<u32>) -> Option<u32> {
+    if values.len() == 0 {
+        return .None
+    }
+    let value = values.pop() catch { NotFound => return .None }
+    .Some(value)
+}
+
+priv fn init_pop_value(mut stack: Vec<Value>) -> Option<Value> {
+    if stack.len() == 0 {
+        return .None
+    }
+    let value = stack.pop() catch { NotFound => return .None }
+    .Some(value)
+}
+
+priv fn init_take_tail(mut stack: Vec<Value>, count: u64) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let taken: u64 = 0
+    while taken < count {
+        match init_pop_value(mut stack) {
+            .Some(value) => out.push(value)
+            .None => break
+        }
+        taken += 1
+    }
+    out.reverse()
+    out
+}
+
+priv fn init_take_arenas(mut inner: StoreInner) -> GcArenas {
+    let arrays = std.mem.replace(mut inner.arrays, Vec.new<ArrayObj>())
+    let structs = std.mem.replace(mut inner.structs, Vec.new<StructObj>())
+    let extern_objects = std.mem.replace(mut inner.extern_objects, Vec.new<InternedObject>())
+    let extern_intern = std.mem.replace(
+        mut inner.extern_intern,
+        Map.new<InternedObject, u64>()
+    )
+    GcArenas {
+        arrays: arrays,
+        structs: structs,
+        extern_objects: extern_objects,
+        extern_intern: extern_intern
+    }
+}
+
+priv fn init_put_arenas(mut inner: StoreInner, mut arenas: GcArenas) {
+    inner.arrays = std.mem.replace(mut arenas.arrays, Vec.new<ArrayObj>())
+    inner.structs = std.mem.replace(mut arenas.structs, Vec.new<StructObj>())
+    inner.extern_objects = std.mem.replace(mut arenas.extern_objects, Vec.new<InternedObject>())
+    inner.extern_intern = std.mem.replace(
+        mut arenas.extern_intern,
+        Map.new<InternedObject, u64>()
+    )
+}
+
+priv fn init_global_values(inner: StoreInner, env_index: u64) -> Vec<Value> {
+    let values: Vec<Value> = []
+    if env_index < inner.instances.len() {
+        let count = inner.instances[env_index].globals.len()
+        let i = 0
+        while i < count {
+            let handle = inner.instances[env_index].globals[i]
+            values.push(handle.get())
+            i += 1
+        }
+    }
+    values
+}
+
+priv fn init_after_imports(
+    mut inner: StoreInner,
+    module: Module,
+    env_index: u64,
+    funcs_map: Vec<u32>,
+    mut arenas: GcArenas
+) -> Result<(), Error> {
+    for index in 0..module.globals.len() {
+        if module.globals[index].imported {
+            continue
+        }
+        let init = module.globals[index].init
+        let ty = module.globals[index].ty.ty
+        let values = init_global_values(inner, env_index)
+        let value = eval_global_init(
+            module.const_exprs,
+            init,
+            values,
+            funcs_map,
+            module,
+            mut arenas
+        )?
+        if !fits(module.types, value, ty) {
+            return .Err(Error.broken("global initializer"))
+        }
+        if index >= inner.instances[env_index].globals.len() {
+            return .Err(Error.broken("global initializer"))
+        }
+        let slot = inner.instances[env_index].globals[index]
+        slot.set(value)
+    }
+    for index in 0..module.globals.len() {
+        if index >= inner.instances[env_index].globals.len() {
+            return .Err(Error.broken("global initializer"))
+        }
+        let slot = inner.instances[env_index].globals[index]
+        if !fits(module.types, slot.get(), module.globals[index].ty.ty) {
+            return .Err(Error.broken("global initializer"))
+        }
+    }
+
+    let values = init_global_values(inner, env_index)
+    let module_work = inner.instances[env_index].module.clone()
+    let tables_work = inner.instances[env_index].tables.clone()
+    let memories_work = inner.instances[env_index].memories.clone()
+    let elements_work = inner.instances[env_index].elements.clone()
+
+    let outcome: Result<(), Error> = .Ok(())
+    match init_table_initializers(
+        module_work,
+        values,
+        tables_work,
+        funcs_map,
+        mut arenas
+    ) {
+        .Ok(()) => {}
+        .Err(err) => { outcome = .Err(err) }
+    }
+    if outcome.is_ok() {
+        match init_elements(
+            mut module_work,
+            values,
+            mut tables_work,
+            funcs_map,
+            mut elements_work,
+            mut arenas
+        ) {
+            .Ok(()) => {}
+            .Err(err) => { outcome = .Err(err) }
+        }
+    }
+    if outcome.is_ok() {
+        match init_data(mut module_work, values, mut memories_work, funcs_map) {
+            .Ok(()) => {}
+            .Err(err) => { outcome = .Err(err) }
+        }
+    }
+    inner.instances[env_index].module = module_work
+    inner.instances[env_index].elements = elements_work
+    outcome
+}
+
+pub fn StoreInner.env(inner: StoreInner, env: u64) -> Result<InstanceEnv, Error> {
+    match inner.instances.get_cloned(env) {
+        .Some(value) => .Ok(value)
+        .None => .Err(Error.broken("instance"))
+    }
+}
+
+/// Returns a detached copy of the instance environment; Blood cannot hand out
+/// a mutable field borrow, so callers mutate `inner.instances[env]` directly.
+pub fn StoreInner.env_mut(inner: StoreInner, env: u64) -> Result<InstanceEnv, Error> {
+    match inner.instances.get_cloned(env) {
+        .Some(value) => .Ok(value)
+        .None => .Err(Error.broken("instance"))
+    }
+}
+
+pub fn StoreInner.store_exception(
+    mut inner: StoreInner,
+    tag: u32,
+    payload: [Value]
+) -> Result<u32, Error> {
+    let len = inner.exceptions.len()
+    if len > 0xFFFF_FFFF {
+        return .Err(Error.resource("exception"))
+    }
+    let index = len.to_u32()
+    let copied: Vec<Value> = []
+    for value in payload {
+        copied.push(value)
+    }
+    inner.exceptions.push(Exception { tag: tag, payload: copied })
+    .Ok(index)
+}
+
+pub fn StoreInner.tag_identity(inner: StoreInner, env: u64, index: u32) -> Result<u32, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(index)?
+    if at >= inner.instances[env].tag_identities.len() {
+        return .Err(Error.broken("tag"))
+    }
+    .Ok(inner.instances[env].tag_identities[at])
+}
+
+pub fn StoreInner.signature(inner: StoreInner, env: u64, index: u64) -> Result<FuncType, Error> {
+    if index > 0xFFFF_FFFF {
+        return .Err(Error.broken("function"))
+    }
+    let raw = index.to_u32()
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    inner.instances[env].module.func_type(raw)
+}
+
+/// Extern identity of an internal object, allocating one on first
+/// conversion. Repeated conversions of the same object intern to the
+/// same identity, preserving reference equality through the extern
+/// hierarchy exactly as the spec requires.
+pub fn StoreInner.intern_extern(
+    mut inner: StoreInner,
+    object: InternedObject
+) -> Result<u64, Error> {
+    match inner.extern_intern.lookup(object) {
+        .Some(id) => return .Ok(id)
+        .None => {}
+    }
+    let index = inner.extern_objects.len()
+    if index > std.u64.MAX - EXTERN_BASE {
+        return .Err(Error.resource("externs"))
+    }
+    let id = EXTERN_BASE + index
+    inner.extern_objects.push(object)
+    inner.extern_intern.insert(object, id)
+    .Ok(id)
+}
+
+/// The internal object behind an extern identity, when it interned one.
+pub fn StoreInner.extern_object(inner: StoreInner, id: u64) -> Option<InternedObject> {
+    if id < EXTERN_BASE {
+        return .None
+    }
+    let index = id - EXTERN_BASE
+    if index >= inner.extern_objects.len() {
+        return .None
+    }
+    .Some(inner.extern_objects[index])
+}
+
+/// Representation-family conformance of a value against a type, with the
+/// instance's type definitions resolving indexed composite kinds.
+pub fn StoreInner.fits_env(
+    inner: StoreInner,
+    env: u64,
+    value: Value,
+    ty: ValType
+) -> bool {
+    if env >= inner.instances.len() {
+        return false
+    }
+    fits(inner.instances[env].module.types, value, ty)
+}
+
+pub fn StoreInner.func_type_at(
+    inner: StoreInner,
+    env: u64,
+    index: u32
+) -> Result<FuncType, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(index)?
+    if at >= inner.instances[env].module.types.len() {
+        return .Err(Error.broken("call_indirect"))
+    }
+    let composite = inner.instances[env].module.types[at].composite.clone()
+    match composite {
+        .Func(func) => .Ok(func)
+        _ => .Err(Error.broken("call_indirect"))
+    }
+}
+
+pub fn StoreInner.type_canon_key(
+    inner: StoreInner,
+    env: u64,
+    index: u32
+) -> Result<str, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(index)?
+    if at >= inner.instances[env].module.types.len() {
+        return .Err(Error.broken("call_indirect"))
+    }
+    .Ok(inner.instances[env].module.types[at].canon_key.clone())
+}
+
+/// Spec: WebAssembly 3.0 §4.2.5 — `call_indirect` succeeds when the
+/// function's canonical type is a subtype of the target type, which holds
+/// exactly when the target key is the function key or one of its ancestors.
+pub fn StoreInner.canon_key_subtype(
+    inner: StoreInner,
+    address: u32,
+    env: u64,
+    type_index: u32
+) -> Result<bool, Error> {
+    let key = inner.func_canon_key(address)?
+    let target = inner.type_canon_key(env, type_index)?
+    if key == target {
+        return .Ok(true)
+    }
+    match inner.type_ancestors.lookup(key) {
+        .Some(ancestors) => {
+            for item in ancestors {
+                if item == target {
+                    return .Ok(true)
+                }
+            }
+            .Ok(false)
+        }
+        .None => .Ok(false)
+    }
+}
+
+pub fn StoreInner.func_canon_key(inner: StoreInner, address: u32) -> Result<str, Error> {
+    let at = to_index(address)?
+    if at >= inner.funcs.len() {
+        return .Err(Error.broken("function"))
+    }
+    .Ok(inner.funcs[at].canon_key.clone())
+}
+
+/// Pop the funcref, then its numeric arguments. Does not read the table.
+pub fn StoreInner.resolve_call_ref(
+    inner: StoreInner,
+    env: u64,
+    mut stack: Vec<Value>,
+    type_index: u32
+) -> Result<(u32, Vec<Value>), Error> {
+    let func = pop_funcref(mut stack)?
+    let expected = inner.func_type_at(env, type_index)?
+    let args = pop_args(mut stack, expected.params.len())?
+    let index = 0
+    while index < args.len() {
+        if index >= expected.params.len() {
+            return .Err(Error.broken("call"))
+        }
+        if !inner.fits_env(env, args[index], expected.params[index]) {
+            return .Err(Error.broken("call"))
+        }
+        index += 1
+    }
+    let function = match func {
+        .Some(value) => value
+        .None => return .Err(Error.from_trap(Trap.NullFunctionReference))
+    }
+    let actual_key = inner.func_canon_key(function)?
+    let expected_key = inner.type_canon_key(env, type_index)?
+    if actual_key != expected_key {
+        return .Err(Error.from_trap(Trap.IndirectCallTypeMismatch))
+    }
+    .Ok((function, args))
+}
+
+pub fn StoreInner.table_instance(
+    inner: StoreInner,
+    env: u64,
+    index: u32
+) -> Result<SharedTable, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(index)?
+    if at >= inner.instances[env].tables.len() {
+        return .Err(Error.broken("table"))
+    }
+    .Ok(inner.instances[env].tables[at])
+}
+
+pub fn StoreInner.table_func(
+    inner: StoreInner,
+    env: u64,
+    table: u32,
+    index: u64
+) -> Result<u32, Error> {
+    let shared = inner.table_instance(env, table)?
+    let len = init_table_len(shared)
+    if index >= len {
+        return .Err(Error.from_trap(Trap.UndefinedElement))
+    }
+    match inner.table_get(env, table, index)? {
+        .FuncRef(.Some(func)) => .Ok(func)
+        .FuncRef(.None) => .Err(Error.from_trap(Trap.UninitializedElement))
+        _ => .Err(Error.broken("table"))
+    }
+}
+
+/// Spec: WebAssembly 3.0 §4.4.6 (`table.get`).
+pub fn StoreInner.table_get(
+    inner: StoreInner,
+    env: u64,
+    table: u32,
+    index: u64
+) -> Result<Value, Error> {
+    let shared = inner.table_instance(env, table)?
+    let at = index
+    std.hot.with_box<TableInstance, Result<Value, Error>>(shared.raw) { t =>
+        match t.slots {
+            .Func(slots) => {
+                if at >= slots.len() {
+                    .Err(Error.from_trap(Trap.OutOfBoundsTable))
+                } else {
+                    .Ok(Value.FuncRef(slots[at]))
+                }
+            }
+            .Extern(slots) => {
+                if at >= slots.len() {
+                    .Err(Error.from_trap(Trap.OutOfBoundsTable))
+                } else {
+                    .Ok(Value.ExternRef(slots[at]))
+                }
+            }
+            .Refs(slots) => {
+                if at >= slots.len() {
+                    .Err(Error.from_trap(Trap.OutOfBoundsTable))
+                } else {
+                    .Ok(slots[at])
+                }
+            }
+        }
+    }
+}
+
+pub fn StoreInner.write_func(
+    mut inner: StoreInner,
+    env: u64,
+    table: u32,
+    index: u64,
+    value: Option<u32>
+) -> Result<(), Error> {
+    let shared = inner.table_instance(env, table)?
+    std.hot.with_box_mut<TableInstance, Result<(), Error>>(shared.raw) { mut t =>
+        let old = std.mem.replace(mut t.slots, TableSlots.Refs([]))
+        match old {
+            .Func(slots) => {
+                let out: Result<(), Error> = if index >= slots.len() {
+                    .Err(Error.from_trap(Trap.OutOfBoundsTable))
+                } else {
+                    slots[index] = value
+                    .Ok(())
+                }
+                t.slots = TableSlots.Func(slots)
+                out
+            }
+            .Extern(slots) => {
+                t.slots = TableSlots.Extern(slots)
+                .Err(Error.broken("table"))
+            }
+            .Refs(slots) => {
+                t.slots = TableSlots.Refs(slots)
+                .Err(Error.broken("table"))
+            }
+        }
+    }
+}
+
+pub fn StoreInner.write_extern(
+    mut inner: StoreInner,
+    env: u64,
+    table: u32,
+    index: u64,
+    value: Option<u64>
+) -> Result<(), Error> {
+    let shared = inner.table_instance(env, table)?
+    std.hot.with_box_mut<TableInstance, Result<(), Error>>(shared.raw) { mut t =>
+        let old = std.mem.replace(mut t.slots, TableSlots.Refs([]))
+        match old {
+            .Extern(slots) => {
+                let out: Result<(), Error> = if index >= slots.len() {
+                    .Err(Error.from_trap(Trap.OutOfBoundsTable))
+                } else {
+                    slots[index] = value
+                    .Ok(())
+                }
+                t.slots = TableSlots.Extern(slots)
+                out
+            }
+            .Func(slots) => {
+                t.slots = TableSlots.Func(slots)
+                .Err(Error.broken("table"))
+            }
+            .Refs(slots) => {
+                t.slots = TableSlots.Refs(slots)
+                .Err(Error.broken("table"))
+            }
+        }
+    }
+}
+
+pub fn StoreInner.write_refs(
+    mut inner: StoreInner,
+    env: u64,
+    table: u32,
+    index: u64,
+    value: Value
+) -> Result<(), Error> {
+    let shared = inner.table_instance(env, table)?
+    std.hot.with_box_mut<TableInstance, Result<(), Error>>(shared.raw) { mut t =>
+        let old = std.mem.replace(mut t.slots, TableSlots.Refs([]))
+        match old {
+            .Refs(slots) => {
+                let out: Result<(), Error> = if index >= slots.len() {
+                    .Err(Error.from_trap(Trap.OutOfBoundsTable))
+                } else {
+                    slots[index] = value
+                    .Ok(())
+                }
+                t.slots = TableSlots.Refs(slots)
+                out
+            }
+            .Func(slots) => {
+                t.slots = TableSlots.Func(slots)
+                .Err(Error.broken("table"))
+            }
+            .Extern(slots) => {
+                t.slots = TableSlots.Extern(slots)
+                .Err(Error.broken("table"))
+            }
+        }
+    }
+}
+
+priv fn init_table_len(shared: SharedTable) -> u64 {
+    std.hot.with_box<TableInstance, u64>(shared.raw) { t =>
+        match t.slots {
+            .Func(slots) => slots.len()
+            .Extern(slots) => slots.len()
+            .Refs(slots) => slots.len()
+        }
+    }
+}
+
+priv fn init_table_kind(shared: SharedTable) -> ElemKind {
+    std.hot.with_box<TableInstance, ElemKind>(shared.raw) { t =>
+        match t.slots {
+            .Func(_) => ElemKind.Func
+            .Extern(_) => ElemKind.Extern
+            .Refs(_) => ElemKind.Refs
+        }
+    }
+}
+
+pub fn fits(types: [DefType], value: Value, ty: ValType) -> bool {
+    match value {
+        .I32(_) => ty == ValType.I32
+        .I64(_) => ty == ValType.I64
+        .F32(_) => ty == ValType.F32
+        .F64(_) => ty == ValType.F64
+        .V128(_) => ty == ValType.V128
+        .FuncRef(.None) => ty.is_nullable_funcref()
+        .FuncRef(.Some(_)) => ty.is_funcref()
+        .ExnRef(.None) => ty.is_nullable_exnref()
+        .ExnRef(.Some(_)) => ty.is_exnref()
+        .ContRef(.None) => match ty {
+            .Ref(reference) => {
+                if !reference.nullable {
+                    return false
+                }
+                match reference.heap {
+                    .Abstract(heap) => heap == AbstractHeap.Cont || heap == AbstractHeap.NoCont
+                    .Index(_) => true
+                }
+            }
+            _ => false
+        }
+        .ContRef(.Some(_)) => match ty {
+            .Ref(reference) => match reference.heap {
+                .Abstract(heap) => heap == AbstractHeap.Cont
+                .Index(_) => true
+            }
+            _ => false
+        }
+        .ExternRef(.None) => ty.is_nullable_externref()
+        .ExternRef(.Some(_)) => {
+            if ty.is_externref() {
+                return true
+            }
+            match ty {
+                .Ref(reference) => match reference.heap {
+                    .Abstract(AbstractHeap.Any) => true
+                    _ => false
+                }
+                _ => false
+            }
+        }
+        .NullRef(heap) => null_fits(heap, ty)
+        .ArrayRef(_) => match ty {
+            .Ref(reference) => match reference.heap {
+                .Abstract(heap) => {
+                    heap == AbstractHeap.Array
+                        || heap == AbstractHeap.Eq
+                        || heap == AbstractHeap.Any
+                }
+                .Index(index) => {
+                    let at = init_to_index_or_max(index)
+                    if at >= types.len() {
+                        false
+                    } else {
+                        match types[at].composite {
+                            .Array(_) => true
+                            _ => false
+                        }
+                    }
+                }
+            }
+            _ => false
+        }
+        .StructRef(_) => match ty {
+            .Ref(reference) => match reference.heap {
+                .Abstract(heap) => {
+                    heap == AbstractHeap.Struct
+                        || heap == AbstractHeap.Eq
+                        || heap == AbstractHeap.Any
+                }
+                .Index(index) => {
+                    let at = init_to_index_or_max(index)
+                    if at >= types.len() {
+                        false
+                    } else {
+                        match types[at].composite {
+                            .Struct(_) => true
+                            _ => false
+                        }
+                    }
+                }
+            }
+            _ => false
+        }
+        .I31Ref(_) => match ty {
+            .Ref(reference) => match reference.heap {
+                .Abstract(heap) => {
+                    heap == AbstractHeap.I31
+                        || heap == AbstractHeap.Eq
+                        || heap == AbstractHeap.Any
+                }
+                .Index(_) => false
+            }
+            _ => false
+        }
+    }
+}
+
+pub fn null_fits(actual: AbstractHeap, ty: ValType) -> bool {
+    let reference = match ty {
+        .Ref(ref_ty) => ref_ty
+        _ => return false
+    }
+    if !reference.nullable {
+        return false
+    }
+    match actual {
+        .NoFunc => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Func || heap == AbstractHeap.NoFunc
+            .Index(_) => true
+        }
+        .NoExtern => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Extern || heap == AbstractHeap.NoExtern
+            .Index(_) => false
+        }
+        .NoExn => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Exn || heap == AbstractHeap.NoExn
+            .Index(_) => false
+        }
+        .None => match reference.heap {
+            .Abstract(heap) => {
+                heap == AbstractHeap.None
+                    || heap == AbstractHeap.Any
+                    || heap == AbstractHeap.Eq
+                    || heap == AbstractHeap.I31
+                    || heap == AbstractHeap.Struct
+                    || heap == AbstractHeap.Array
+            }
+            .Index(_) => true
+        }
+        .Any => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Any
+            .Index(_) => false
+        }
+        .Eq => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Any || heap == AbstractHeap.Eq
+            .Index(_) => false
+        }
+        .I31 => match reference.heap {
+            .Abstract(heap) => {
+                heap == AbstractHeap.Any || heap == AbstractHeap.Eq || heap == AbstractHeap.I31
+            }
+            .Index(_) => false
+        }
+        .Struct => match reference.heap {
+            .Abstract(heap) => {
+                heap == AbstractHeap.Any || heap == AbstractHeap.Eq || heap == AbstractHeap.Struct
+            }
+            .Index(_) => false
+        }
+        .Array => match reference.heap {
+            .Abstract(heap) => {
+                heap == AbstractHeap.Any || heap == AbstractHeap.Eq || heap == AbstractHeap.Array
+            }
+            .Index(_) => false
+        }
+        .Func => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Func
+            .Index(_) => true
+        }
+        .Extern => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Extern
+            .Index(_) => false
+        }
+        .Exn => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Exn
+            .Index(_) => false
+        }
+        .NoCont => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Cont || heap == AbstractHeap.NoCont
+            .Index(_) => true
+        }
+        .Cont => match reference.heap {
+            .Abstract(heap) => heap == AbstractHeap.Cont
+            .Index(_) => true
+        }
+    }
+}
+
+pub fn zero_of(ty: ValType) -> Result<Value, Error> {
+    match ty {
+        .I32 => .Ok(Value.I32(0))
+        .I64 => .Ok(Value.I64(0))
+        .F32 => .Ok(Value.F32(0))
+        .F64 => .Ok(Value.F64(0))
+        .V128 => .Ok(Value.V128([0; 16]))
+        .Ref(reference) => {
+            match reference.heap {
+                .Index(_) => return .Ok(Value.NullRef(AbstractHeap.None))
+                .Abstract(heap) => {
+                    if reference.nullable {
+                        match heap {
+                            .NoFunc
+                            | .NoExtern
+                            | .NoExn
+                            | .None
+                            | .Any
+                            | .Eq
+                            | .I31
+                            | .Struct
+                            | .Array => {
+                                return .Ok(Value.NullRef(heap))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if ty.is_nullable_funcref() {
+                return .Ok(Value.FuncRef(.None))
+            }
+            if ty.is_nullable_exnref() {
+                return .Ok(Value.ExnRef(.None))
+            }
+            if ty.is_nullable_externref() {
+                return .Ok(Value.ExternRef(.None))
+            }
+            .Ok(Value.NullRef(AbstractHeap.None))
+        }
+    }
+}
+
+/// Copy active element segments into their tables.
+///
+/// Spec: WebAssembly 3.0 §4.5.4 (Instantiation).
+pub fn init_table_initializers(
+    module: Module,
+    globals: [Value],
+    tables: [SharedTable],
+    funcs: [u32],
+    mut arenas: GcArenas
+) -> Result<(), Error> {
+    for index in 0..module.tables.len() {
+        let maybe_init = module.tables[index].init
+        let init = match maybe_init {
+            .Some(value) => value
+            .None => continue
+        }
+        let value = eval_global_init(
+            module.const_exprs,
+            init,
+            globals,
+            funcs,
+            module,
+            mut arenas
+        )?
+        if index >= tables.len() {
+            return .Err(Error.broken("table initializer"))
+        }
+        let shared = tables[index]
+        let fill_result = std.hot.with_box_mut<TableInstance, Result<(), Error>>(shared.raw) { mut t =>
+            let old = std.mem.replace(mut t.slots, TableSlots.Refs([]))
+            match old {
+                .Func(slots) => {
+                    let out: Result<(), Error> = match value {
+                        .FuncRef(func) => {
+                            for i in 0..slots.len() {
+                                slots[i] = func
+                            }
+                            .Ok(())
+                        }
+                        _ => .Err(Error.broken("table initializer"))
+                    }
+                    t.slots = TableSlots.Func(slots)
+                    out
+                }
+                .Extern(slots) => {
+                    let out: Result<(), Error> = match value {
+                        .ExternRef(reference) => {
+                            for i in 0..slots.len() {
+                                slots[i] = reference
+                            }
+                            .Ok(())
+                        }
+                        _ => .Err(Error.broken("table initializer"))
+                    }
+                    t.slots = TableSlots.Extern(slots)
+                    out
+                }
+                .Refs(slots) => {
+                    let out: Result<(), Error> = if init_ref_slot_fits(value) {
+                        for i in 0..slots.len() {
+                            slots[i] = value
+                        }
+                        .Ok(())
+                    } else {
+                        .Err(Error.broken("table initializer"))
+                    }
+                    t.slots = TableSlots.Refs(slots)
+                    out
+                }
+            }
+        }
+        match fill_result {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(())
+}
+
+priv fn init_ref_slot_fits(value: Value) -> bool {
+    match value {
+        .NullRef(_)
+        | .I31Ref(_)
+        | .StructRef(_)
+        | .ArrayRef(_)
+        | .ExnRef(_)
+        | .ContRef(_) => true
+        _ => false
+    }
+}
+
+pub fn init_elements(
+    mut module: Module,
+    globals: [Value],
+    mut tables: [SharedTable],
+    funcs: [u32],
+    mut elements: Vec<Vec<Value>>,
+    mut arenas: GcArenas
+) -> Result<(), Error> {
+    // Evaluate every segment's items once. References in passive segments keep
+    // their identity across later `table.init` copies, as instantiation
+    // semantics require.
+    for seg_index in 0..module.elements.len() {
+        let values: Vec<Value> = []
+        let item_count = module.elements[seg_index].funcs.len()
+        for item_at in 0..item_count {
+            let item = module.elements[seg_index].funcs[item_at]
+            let value = eval_elem_item(module, globals, funcs, item, mut arenas)?
+            values.push(value)
+        }
+        elements.push(values)
+    }
+    for index in 0..module.elements.len() {
+        let mode = module.elements[index].mode
+        let table_index: u64 = 0
+        let offset_expr: ElemOffset = ElemOffset.I32(0)
+        let active = true
+        match mode {
+            .Active { table, offset } => {
+                table_index = to_index(table)?
+                offset_expr = offset
+            }
+            _ => { active = false }
+        }
+        if !active {
+            continue
+        }
+        let declared_nullable = if table_index >= module.tables.len() {
+            return .Err(Error.invalid("element table"))
+        } else {
+            module.tables[table_index].nullable
+        }
+        let kind = module.elements[index].kind
+        let segment_nullable = module.elements[index].nullable
+        if table_index >= tables.len() {
+            return .Err(Error.invalid("element table"))
+        }
+        let shared = tables[table_index]
+        let table_kind = init_table_kind(shared)
+        if table_kind != kind || (!declared_nullable && segment_nullable) {
+            return .Err(Error.broken("element"))
+        }
+        let offset = elem_offset(module.const_exprs, globals, funcs, offset_expr)?
+        if index >= elements.len() {
+            return .Err(Error.broken("element"))
+        }
+        let storage = elements[index].clone()
+        let count = storage.len()
+        if count > std.u64.MAX - offset {
+            return .Err(Error.from_trap(Trap.OutOfBoundsTable))
+        }
+        let end = offset + count
+        let table_len = init_table_len(shared)
+        if end > table_len {
+            return .Err(Error.from_trap(Trap.OutOfBoundsTable))
+        }
+        let start = offset
+        let write_result = std.hot.with_box_mut<TableInstance, Result<(), Error>>(shared.raw) { mut t =>
+            let old = std.mem.replace(mut t.slots, TableSlots.Refs([]))
+            match old {
+                .Func(slots) => {
+                    let out: Result<(), Error> = init_copy_func_slots(
+                        mut slots,
+                        storage,
+                        start,
+                        count
+                    )
+                    t.slots = TableSlots.Func(slots)
+                    out
+                }
+                .Extern(slots) => {
+                    let out: Result<(), Error> = init_copy_extern_slots(
+                        mut slots,
+                        storage,
+                        start,
+                        count
+                    )
+                    t.slots = TableSlots.Extern(slots)
+                    out
+                }
+                .Refs(slots) => {
+                    let out: Result<(), Error> = init_copy_ref_slots(
+                        mut slots,
+                        storage,
+                        start,
+                        count
+                    )
+                    t.slots = TableSlots.Refs(slots)
+                    out
+                }
+            }
+        }
+        write_result?
+        elements[index].clear()
+        module.elements[index].funcs.clear()
+    }
+    for index in 0..module.elements.len() {
+        match module.elements[index].mode {
+            .Declarative => {
+                module.elements[index].funcs.clear()
+                if index < elements.len() {
+                    elements[index].clear()
+                }
+            }
+            _ => {}
+        }
+    }
+    ensure_nonnull_slots(module, tables)
+}
+
+priv fn init_copy_func_slots(
+    mut slots: Vec<Option<u32>>,
+    storage: [Value],
+    start: u64,
+    count: u64
+) -> Result<(), Error> {
+    let delta = 0
+    while delta < count {
+        let value = storage[delta]
+        let func = match value {
+            .FuncRef(f) => f
+            _ => return .Err(Error.broken("element item"))
+        }
+        if delta > std.u64.MAX - start {
+            return .Err(Error.broken("table"))
+        }
+        let slot = start + delta
+        if slot >= slots.len() {
+            return .Err(Error.broken("table"))
+        }
+        slots[slot] = func
+        delta += 1
+    }
+    .Ok(())
+}
+
+priv fn init_copy_extern_slots(
+    mut slots: Vec<Option<u64>>,
+    storage: [Value],
+    start: u64,
+    count: u64
+) -> Result<(), Error> {
+    let delta = 0
+    while delta < count {
+        let value = storage[delta]
+        let reference = match value {
+            .ExternRef(r) => r
+            _ => return .Err(Error.broken("element item"))
+        }
+        if delta > std.u64.MAX - start {
+            return .Err(Error.broken("table"))
+        }
+        let slot = start + delta
+        if slot >= slots.len() {
+            return .Err(Error.broken("table"))
+        }
+        slots[slot] = reference
+        delta += 1
+    }
+    .Ok(())
+}
+
+priv fn init_copy_ref_slots(
+    mut slots: Vec<Value>,
+    storage: [Value],
+    start: u64,
+    count: u64
+) -> Result<(), Error> {
+    let delta = 0
+    while delta < count {
+        let value = storage[delta]
+        if !init_ref_slot_fits(value) {
+            return .Err(Error.broken("element item"))
+        }
+        if delta > std.u64.MAX - start {
+            return .Err(Error.broken("table"))
+        }
+        let slot = start + delta
+        if slot >= slots.len() {
+            return .Err(Error.broken("table"))
+        }
+        slots[slot] = value
+        delta += 1
+    }
+    .Ok(())
+}
+
+/// Evaluate one element item at instantiation. Expression items are not yet
+/// constructed by the parser, so reaching one here is a broken invariant.
+pub fn eval_elem_item(
+    module: Module,
+    globals: [Value],
+    funcs: [u32],
+    item: ElemItem,
+    mut arenas: GcArenas
+) -> Result<Value, Error> {
+    match item {
+        .Func(func) => {
+            let resolved: Option<u32> = match func {
+                .Some(local) => {
+                    let at = to_index(local)?
+                    if at >= funcs.len() {
+                        return .Err(Error.broken("element item"))
+                    }
+                    .Some(funcs[at])
+                }
+                .None => .None
+            }
+            .Ok(Value.FuncRef(resolved))
+        }
+        .ExternNull => .Ok(Value.ExternRef(.None))
+        .Global(index) => {
+            let at = to_index(index)?
+            if at >= globals.len() {
+                return .Err(Error.broken("element item"))
+            }
+            let value = globals[at]
+            let ok = match value {
+                .FuncRef(_)
+                | .ExternRef(_)
+                | .ExnRef(_)
+                | .ContRef(_)
+                | .NullRef(_)
+                | .I31Ref(_)
+                | .StructRef(_)
+                | .ArrayRef(_) => true
+                _ => false
+            }
+            if !ok {
+                return .Err(Error.broken("element item"))
+            }
+            .Ok(value)
+        }
+        .NullRef(heap) => .Ok(Value.NullRef(heap))
+        .Expr(expr) => {
+            let at = to_index(expr)?
+            if at >= module.const_exprs.len() {
+                return .Err(Error.broken("element item"))
+            }
+            let ops = module.const_exprs[at].clone()
+            eval_elem_const(module, ops, globals, funcs, mut arenas)
+        }
+    }
+}
+
+/// Mutable access to the store's GC object arenas while an instance is still
+/// being assembled. Element constant expressions allocate before the instance
+/// exists, so the arenas pass separately from the instance list.
+pub struct GcArenas {
+    pub arrays: Vec<ArrayObj>
+    pub structs: Vec<StructObj>
+    pub extern_objects: Vec<InternedObject>
+    pub extern_intern: Map<InternedObject, u64>
+}
+
+/// Intern an object during instantiation-time constant evaluation, mirroring
+/// `StoreInner::intern_extern`.
+pub fn intern_extern_in(mut arenas: GcArenas, object: InternedObject) -> Result<u64, Error> {
+    match arenas.extern_intern.lookup(object) {
+        .Some(id) => return .Ok(id)
+        .None => {}
+    }
+    let index = arenas.extern_objects.len()
+    if index > std.u64.MAX - EXTERN_BASE {
+        return .Err(Error.resource("externs"))
+    }
+    let id = EXTERN_BASE + index
+    arenas.extern_objects.push(object)
+    arenas.extern_intern.insert(object, id)
+    .Ok(id)
+}
+
+/// Evaluate an element segment's constant expression. Unlike numeric extended
+/// constant expressions, element items may construct references, so this
+/// evaluator allocates in the store arenas exactly as the runtime GC
+/// instructions do. Type-key resolution uses the module's canonical keys,
+/// which are structural and therefore identical to the executing instance's.
+pub fn eval_elem_const(
+    module: Module,
+    ops: [ConstOp],
+    globals: [Value],
+    funcs: [u32],
+    mut arenas: GcArenas
+) -> Result<Value, Error> {
+    let stack: Vec<Value> = []
+    for op in ops {
+        match op {
+            .I32(bits) => stack.push(Value.I32(bits))
+            .I64(bits) => stack.push(Value.I64(bits))
+            .F32(bits) => stack.push(Value.F32(bits))
+            .F64(bits) => stack.push(Value.F64(bits))
+            .V128(bits) => stack.push(Value.V128(bits))
+            .RefNull => stack.push(Value.FuncRef(.None))
+            .RefNullExn => stack.push(Value.ExnRef(.None))
+            .RefNullExtern => stack.push(Value.ExternRef(.None))
+            .NullRef(heap) => stack.push(Value.NullRef(heap))
+            .RefFunc(func) => {
+                let at = to_index(func)?
+                if at >= funcs.len() {
+                    return .Err(Error.broken("element item"))
+                }
+                stack.push(Value.FuncRef(.Some(funcs[at])))
+            }
+            .GlobalGet(index) => {
+                let at = to_index(index)?
+                if at >= globals.len() {
+                    return .Err(Error.broken("element item"))
+                }
+                stack.push(globals[at])
+            }
+            .I32Add => const_binop(mut stack, { a, b => std.u32.wrapping_add(a, b) })?
+            .I32Sub => const_binop(mut stack, { a, b => std.u32.wrapping_sub(a, b) })?
+            .I32Mul => const_binop(mut stack, { a, b => std.u32.wrapping_mul(a, b) })?
+            .I64Add => const_binop64(mut stack, { a, b => std.u64.wrapping_add(a, b) })?
+            .I64Sub => const_binop64(mut stack, { a, b => std.u64.wrapping_sub(a, b) })?
+            .I64Mul => const_binop64(mut stack, { a, b => std.u64.wrapping_mul(a, b) })?
+            .RefI31 => {
+                let bits = match init_pop_value(mut stack) {
+                    .Some(value) => match value {
+                        .I32(bits) => bits
+                        _ => return .Err(Error.broken("element item"))
+                    }
+                    .None => return .Err(Error.broken("element item"))
+                }
+                stack.push(Value.I31Ref(bits & 0x7FFF_FFFF))
+            }
+            .StructNew(type_index) => {
+                init_eval_struct_new(module, type_index, false, mut stack, mut arenas)?
+            }
+            .StructNewDefault(type_index) => {
+                init_eval_struct_new(module, type_index, true, mut stack, mut arenas)?
+            }
+            .ArrayNew(type_index) => {
+                let len_bits = match init_pop_value(mut stack) {
+                    .Some(value) => match value {
+                        .I32(bits) => bits
+                        _ => return .Err(Error.broken("element item"))
+                    }
+                    .None => return .Err(Error.broken("element item"))
+                }
+                let element = match init_pop_value(mut stack) {
+                    .Some(value) => value
+                    .None => return .Err(Error.broken("element item"))
+                }
+                let at = to_index(type_index)?
+                if at >= module.types.len() {
+                    return .Err(Error.broken("element item"))
+                }
+                let count = to_index(len_bits)?
+                let elements: Vec<Value> = []
+                let i = 0
+                while i < count {
+                    elements.push(element)
+                    i += 1
+                }
+                let key = module.types[at].canon_key.clone()
+                let array_len = arenas.arrays.len()
+                if array_len > 0xFFFF_FFFF {
+                    return .Err(Error.resource("arrays"))
+                }
+                let index = array_len.to_u32()
+                arenas.arrays.push(ArrayObj { type_key: key, elements: elements })
+                stack.push(Value.ArrayRef(index))
+            }
+            .ArrayNewDefault(type_index) => {
+                let len_bits = match init_pop_value(mut stack) {
+                    .Some(value) => match value {
+                        .I32(bits) => bits
+                        _ => return .Err(Error.broken("element item"))
+                    }
+                    .None => return .Err(Error.broken("element item"))
+                }
+                let at = to_index(type_index)?
+                if at >= module.types.len() {
+                    return .Err(Error.broken("element item"))
+                }
+                let composite = module.types[at].composite.clone()
+                let array_type = match composite {
+                    .Array(value) => value
+                    _ => return .Err(Error.broken("element item"))
+                }
+                let count = to_index(len_bits)?
+                let default_value = default_storage_value(array_type.field.storage)
+                let elements: Vec<Value> = []
+                let i = 0
+                while i < count {
+                    elements.push(default_value)
+                    i += 1
+                }
+                let key = module.types[at].canon_key.clone()
+                let array_len = arenas.arrays.len()
+                if array_len > 0xFFFF_FFFF {
+                    return .Err(Error.resource("arrays"))
+                }
+                let index = array_len.to_u32()
+                arenas.arrays.push(ArrayObj { type_key: key, elements: elements })
+                stack.push(Value.ArrayRef(index))
+            }
+            .ArrayNewFixed(type_index, count_bits) => {
+                let at = to_index(type_index)?
+                if at >= module.types.len() {
+                    return .Err(Error.broken("element item"))
+                }
+                let count = to_index(count_bits)?
+                if count > stack.len() {
+                    return .Err(Error.broken("element item"))
+                }
+                let elements = init_take_tail(mut stack, count)
+                let key = module.types[at].canon_key.clone()
+                let array_len = arenas.arrays.len()
+                if array_len > 0xFFFF_FFFF {
+                    return .Err(Error.resource("arrays"))
+                }
+                let index = array_len.to_u32()
+                arenas.arrays.push(ArrayObj { type_key: key, elements: elements })
+                stack.push(Value.ArrayRef(index))
+            }
+            .ExternConvertAny => {
+                if stack.len() > 0 {
+                    let last = stack.len() - 1
+                    let top = stack[last]
+                    match top {
+                        .NullRef(_) => {
+                            stack[last] = Value.ExternRef(.None)
+                        }
+                        .StructRef(index) => {
+                            let id = intern_extern_in(
+                                mut arenas,
+                                InternedObject.Struct(index)
+                            )?
+                            stack[last] = Value.ExternRef(.Some(id))
+                        }
+                        .ArrayRef(index) => {
+                            let id = intern_extern_in(
+                                mut arenas,
+                                InternedObject.Array(index)
+                            )?
+                            stack[last] = Value.ExternRef(.Some(id))
+                        }
+                        .I31Ref(bits) => {
+                            let id = intern_extern_in(
+                                mut arenas,
+                                InternedObject.I31(bits)
+                            )?
+                            stack[last] = Value.ExternRef(.Some(id))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .AnyConvertExtern => {
+                if stack.len() > 0 {
+                    let last = stack.len() - 1
+                    let top = stack[last]
+                    match top {
+                        .ExternRef(.None) => {
+                            stack[last] = Value.NullRef(AbstractHeap.None)
+                        }
+                        .ExternRef(.Some(id)) => {
+                            if id >= EXTERN_BASE {
+                                let at = id - EXTERN_BASE
+                                if at < arenas.extern_objects.len() {
+                                    let object = arenas.extern_objects[at]
+                                    match object {
+                                        .Struct(index) => {
+                                            stack[last] = Value.StructRef(index)
+                                        }
+                                        .Array(index) => {
+                                            stack[last] = Value.ArrayRef(index)
+                                        }
+                                        .I31(bits) => {
+                                            stack[last] = Value.I31Ref(bits)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return .Err(Error.broken("element item"))
+    }
+    .Ok(stack[0])
+}
+
+priv fn init_eval_struct_new(
+    module: Module,
+    type_index: u32,
+    is_default: bool,
+    mut stack: Vec<Value>,
+    mut arenas: GcArenas
+) -> Result<(), Error> {
+    let at = to_index(type_index)?
+    if at >= module.types.len() {
+        return .Err(Error.broken("element item"))
+    }
+    let composite = module.types[at].composite.clone()
+    let struct_type = match composite {
+        .Struct(value) => value
+        _ => return .Err(Error.broken("element item"))
+    }
+    let fields: Vec<Value> = []
+    if is_default {
+        for field in struct_type.fields {
+            fields.push(default_storage_value(field.storage))
+        }
+    } else {
+        let count = struct_type.fields.len()
+        if stack.len() < count {
+            return .Err(Error.broken("element item"))
+        }
+        let tail = init_take_tail(mut stack, count)
+        for value in tail {
+            fields.push(value)
+        }
+    }
+    let key = module.types[at].canon_key.clone()
+    let len = arenas.structs.len()
+    if len > 0xFFFF_FFFF {
+        return .Err(Error.resource("structs"))
+    }
+    let index = len.to_u32()
+    arenas.structs.push(StructObj { type_key: key, fields: fields })
+    stack.push(Value.StructRef(index))
+    .Ok(())
+}
+
+pub fn const_binop(
+    mut stack: Vec<Value>,
+    op: (u32, u32) -> u32
+) -> Result<(), Error> {
+    let rhs_value = match init_pop_value(mut stack) {
+        .Some(value) => value
+        .None => return .Err(Error.broken("constant expression"))
+    }
+    let lhs_value = match init_pop_value(mut stack) {
+        .Some(value) => value
+        .None => return .Err(Error.broken("constant expression"))
+    }
+    let rhs = match rhs_value {
+        .I32(bits) => bits
+        _ => return .Err(Error.broken("constant expression"))
+    }
+    let lhs = match lhs_value {
+        .I32(bits) => bits
+        _ => return .Err(Error.broken("constant expression"))
+    }
+    stack.push(Value.I32(op(lhs, rhs)))
+    .Ok(())
+}
+
+pub fn const_binop64(
+    mut stack: Vec<Value>,
+    op: (u64, u64) -> u64
+) -> Result<(), Error> {
+    let rhs_value = match init_pop_value(mut stack) {
+        .Some(value) => value
+        .None => return .Err(Error.broken("constant expression"))
+    }
+    let lhs_value = match init_pop_value(mut stack) {
+        .Some(value) => value
+        .None => return .Err(Error.broken("constant expression"))
+    }
+    let rhs = match rhs_value {
+        .I64(bits) => bits
+        _ => return .Err(Error.broken("constant expression"))
+    }
+    let lhs = match lhs_value {
+        .I64(bits) => bits
+        _ => return .Err(Error.broken("constant expression"))
+    }
+    stack.push(Value.I64(op(lhs, rhs)))
+    .Ok(())
+}
+
+/// A non-null table has no null default. Any slot in `0..minimum` that is still
+/// empty fails instantiation. Overlapping segments may fill the same index.
+pub fn ensure_nonnull_slots(module: Module, tables: [SharedTable]) -> Result<(), Error> {
+    for index in 0..module.tables.len() {
+        let declared = module.tables[index]
+        if declared.nullable {
+            continue
+        }
+        if index >= tables.len() {
+            return .Err(Error.broken("table"))
+        }
+        let shared = tables[index]
+        let minimum = declared.minimum
+        let missing_result = std.hot.with_box<TableInstance, Result<bool, Error>>(shared.raw) { t =>
+            match t.slots {
+                .Func(values) => match prefix_has_null(values, minimum) {
+                    .Ok(missing) => .Ok(missing)
+                    .Err(err) => .Err(err)
+                }
+                .Extern(values) => match prefix_has_null(values, minimum) {
+                    .Ok(missing) => .Ok(missing)
+                    .Err(err) => .Err(err)
+                }
+                .Refs(values) => {
+                    if minimum > values.len() {
+                        .Err(Error.from_trap(Trap.UninitializedElement))
+                    } else {
+                        let missing = false
+                        let i = 0
+                        while i < minimum {
+                            if ref_is_null(values[i]) {
+                                missing = true
+                            }
+                            i += 1
+                        }
+                        .Ok(missing)
+                    }
+                }
+            }
+        }
+        let missing = missing_result?
+        if missing {
+            return .Err(Error.from_trap(Trap.UninitializedElement))
+        }
+    }
+    .Ok(())
+}
+
+pub fn prefix_has_null<T>(values: [Option<T>], minimum: u64) -> Result<bool, Error> {
+    if minimum > values.len() {
+        return .Err(Error.from_trap(Trap.UninitializedElement))
+    }
+    let missing = false
+    let i = 0
+    while i < minimum {
+        if values[i] is .None {
+            missing = true
+        }
+        i += 1
+    }
+    .Ok(missing)
+}
+
+/// Copy active data into each segment's selected memory after globals have
+/// been evaluated.
+///
+/// Spec: WebAssembly 3.0 §4.7.2 (Instantiation) and §2.5.8 (Data Segments).
+pub fn init_data(
+    mut module: Module,
+    globals: [Value],
+    mut memories: [SharedMemory],
+    funcs: [u32]
+) -> Result<(), Error> {
+    for index in 0..module.data.len() {
+        let mode = module.data[index].mode
+        let memory_index: u32 = 0
+        let offset_expr: ElemOffset = ElemOffset.I32(0)
+        let active = true
+        match mode {
+            .Active { memory, offset } => {
+                memory_index = memory
+                offset_expr = offset
+            }
+            _ => { active = false }
+        }
+        if !active {
+            continue
+        }
+        let offset = elem_offset(module.const_exprs, globals, funcs, offset_expr)?
+        let byte_len = module.data[index].bytes.len()
+        if byte_len > 0xFFFF_FFFF {
+            return .Err(Error.broken("data"))
+        }
+        let len = byte_len.to_u32()
+        let memory_at = to_index(memory_index)?
+        if memory_at >= memories.len() {
+            return .Err(Error.invalid("data memory"))
+        }
+        let memory = memories[memory_at]
+        let mem_len = memory.byte_len()
+        memory_range_fits(offset, len.to_u64(), mem_len)?
+        let segment = module.data[index].bytes.clone()
+        if !memory.write_from_slice(offset, segment) {
+            return .Err(Error.broken("memory"))
+        }
+        module.data[index].bytes.clear()
+    }
+    .Ok(())
+}
+
+pub fn check_table_limits(table: Table) -> Result<(), Error> {
+    match table.maximum {
+        .Some(max) => {
+            if table.minimum > max {
+                .Err(Error.broken("table limits"))
+            } else {
+                .Ok(())
+            }
+        }
+        .None => .Ok(())
+    }
+}
+
+pub fn eval_global_init(
+    exprs: [Vec<ConstOp>],
+    init: GlobalInit,
+    globals: [Value],
+    funcs: [u32],
+    module: Module,
+    mut arenas: GcArenas
+) -> Result<Value, Error> {
+    match init {
+        .I32(bits) => .Ok(Value.I32(bits))
+        .I64(bits) => .Ok(Value.I64(bits))
+        .F32(bits) => .Ok(Value.F32(bits))
+        .F64(bits) => .Ok(Value.F64(bits))
+        .V128(bits) => .Ok(Value.V128(bits))
+        .GlobalGet(src) => {
+            let at = to_index(src)?
+            if at >= globals.len() {
+                return .Err(Error.broken("global initializer"))
+            }
+            .Ok(globals[at])
+        }
+        .FuncRef(func) => {
+            let resolved: Option<u32> = match func {
+                .Some(local) => {
+                    let at = to_index(local)?
+                    if at >= funcs.len() {
+                        return .Err(Error.broken("function"))
+                    }
+                    .Some(funcs[at])
+                }
+                .None => .None
+            }
+            .Ok(Value.FuncRef(resolved))
+        }
+        .ExnRef => .Ok(Value.ExnRef(.None))
+        .ExternRef => .Ok(Value.ExternRef(.None))
+        .NullRef(heap) => .Ok(Value.NullRef(heap))
+        .Expr(index) => {
+            let at = to_index(index)?
+            if at >= exprs.len() {
+                return .Err(Error.broken("global initializer"))
+            }
+            let ops = exprs[at].clone()
+            eval_elem_const(module, ops, globals, funcs, mut arenas)
+        }
+        .Import => .Err(Error.broken("global initializer"))
+    }
+}
+
+/// Evaluate `i32`/`i64` add, sub, and mul. Operands are wrapping.
+/// A stack underflow is a broken constant expression because parse rejected it.
+pub fn eval_const(ops: [ConstOp], globals: [Value], funcs: [u32]) -> Result<Value, Error> {
+    let stack: Vec<Value> = []
+    for op in ops {
+        match op {
+            .I32(bits) => stack.push(Value.I32(bits))
+            .I64(bits) => stack.push(Value.I64(bits))
+            .F32(bits) => stack.push(Value.F32(bits))
+            .F64(bits) => stack.push(Value.F64(bits))
+            .V128(bits) => stack.push(Value.V128(bits))
+            .RefNull => stack.push(Value.FuncRef(.None))
+            .RefNullExn => stack.push(Value.ExnRef(.None))
+            .RefNullExtern => stack.push(Value.ExternRef(.None))
+            .NullRef(heap) => stack.push(Value.NullRef(heap))
+            .RefFunc(index) => {
+                let at = to_index(index)?
+                if at >= funcs.len() {
+                    return .Err(Error.broken("constant expression"))
+                }
+                stack.push(Value.FuncRef(.Some(funcs[at])))
+            }
+            .GlobalGet(index) => {
+                let at = to_index(index)?
+                if at >= globals.len() {
+                    return .Err(Error.broken("constant expression"))
+                }
+                stack.push(globals[at])
+            }
+            .I32Add => push_i32(mut stack, { a, b => std.u32.wrapping_add(a, b) })?
+            .I32Sub => push_i32(mut stack, { a, b => std.u32.wrapping_sub(a, b) })?
+            .I32Mul => push_i32(mut stack, { a, b => std.u32.wrapping_mul(a, b) })?
+            .I64Add => push_i64(mut stack, { a, b => std.u64.wrapping_add(a, b) })?
+            .I64Sub => push_i64(mut stack, { a, b => std.u64.wrapping_sub(a, b) })?
+            .I64Mul => push_i64(mut stack, { a, b => std.u64.wrapping_mul(a, b) })?
+            .RefI31
+            | .StructNew(_)
+            | .StructNewDefault(_)
+            | .ArrayNew(_)
+            | .ArrayNewDefault(_)
+            | .ArrayNewFixed(_, _)
+            | .ExternConvertAny
+            | .AnyConvertExtern => {
+                return .Err(Error.broken("constant expression"))
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return .Err(Error.broken("constant expression"))
+    }
+    .Ok(stack[0])
+}
+
+pub fn push_i32(mut stack: Vec<Value>, op: (u32, u32) -> u32) -> Result<(), Error> {
+    let right_value = match init_pop_value(mut stack) {
+        .Some(value) => value
+        .None => return .Err(Error.broken("constant expression"))
+    }
+    let right = match right_value {
+        .I32(bits) => bits
+        _ => return .Err(Error.broken("constant expression"))
+    }
+    let left_value = match init_pop_value(mut stack) {
+        .Some(value) => value
+        .None => return .Err(Error.broken("constant expression"))
+    }
+    let left = match left_value {
+        .I32(bits) => bits
+        _ => return .Err(Error.broken("constant expression"))
+    }
+    stack.push(Value.I32(op(left, right)))
+    .Ok(())
+}
+
+pub fn push_i64(mut stack: Vec<Value>, op: (u64, u64) -> u64) -> Result<(), Error> {
+    let right_value = match init_pop_value(mut stack) {
+        .Some(value) => value
+        .None => return .Err(Error.broken("constant expression"))
+    }
+    let right = match right_value {
+        .I64(bits) => bits
+        _ => return .Err(Error.broken("constant expression"))
+    }
+    let left_value = match init_pop_value(mut stack) {
+        .Some(value) => value
+        .None => return .Err(Error.broken("constant expression"))
+    }
+    let left = match left_value {
+        .I64(bits) => bits
+        _ => return .Err(Error.broken("constant expression"))
+    }
+    stack.push(Value.I64(op(left, right)))
+    .Ok(())
+}
+
+pub fn elem_offset(
+    exprs: [Vec<ConstOp>],
+    globals: [Value],
+    funcs: [u32],
+    offset: ElemOffset
+) -> Result<u64, Error> {
+    match offset {
+        .I32(bits) => .Ok(bits.to_u64())
+        .I64(bits) => .Ok(bits)
+        .Global(index) => {
+            let at = to_index(index)?
+            if at >= globals.len() {
+                return .Err(Error.broken("element offset"))
+            }
+            match globals[at] {
+                .I32(bits) => .Ok(bits.to_u64())
+                .I64(bits) => .Ok(bits)
+                _ => .Err(Error.broken("element offset"))
+            }
+        }
+        .Expr(index) => {
+            let at = to_index(index)?
+            if at >= exprs.len() {
+                return .Err(Error.broken("element offset"))
+            }
+            let ops = exprs[at].clone()
+            let value = eval_const(ops, globals, funcs)?
+            match value {
+                .I32(bits) => .Ok(bits.to_u64())
+                .I64(bits) => .Ok(bits)
+                _ => .Err(Error.broken("element offset"))
+            }
+        }
+    }
+}
+
+pub fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
+    let bytes = pages_to_bytes(ty.minimum, ty.pagesize)?
+    let storage = Vec.zeroed_u8(bytes)
+    .Ok(LinearMemory.new(
+        storage,
+        ty.minimum,
+        ty.maximum,
+        ty.memory64,
+        ty.shared,
+        ty.pagesize
+    ))
+}
+
+/// The host length must fit in `u32` and be at least the declared minimum.
+/// When the host maximum is set, the length must not exceed it. A declared
+/// maximum requires a host maximum no larger than that declaration.
+/// `kind` must be the table's element type. A funcref import checks each
+/// `Some` slot in `check_func_slots`.
+pub fn check_shared_table(
+    module: Module,
+    index: u32,
+    shared: SharedTable,
+    store: u64
+) -> Result<(), Error> {
+    if shared.store_id() != store {
+        return .Err(Error.link("table import"))
+    }
+    let at = to_index(index)?
+    if at >= module.tables.len() {
+        return .Err(Error.link("table import"))
+    }
+    let declared = module.tables[at]
+    if !declared.imported {
+        return .Err(Error.link("table import"))
+    }
+    let meta = std.hot.with_box<TableInstance, (ElemKind, bool, bool, u64, Option<u64>)>(shared.raw) { t =>
+        let kind = match t.slots {
+            .Func(_) => ElemKind.Func
+            .Extern(_) => ElemKind.Extern
+            .Refs(_) => ElemKind.Refs
+        }
+        let len = match t.slots {
+            .Func(slots) => slots.len()
+            .Extern(slots) => slots.len()
+            .Refs(slots) => slots.len()
+        }
+        (kind, t.nullable, t.table64, len, t.maximum)
+    }
+    let table_kind = meta.0
+    let table_nullable = meta.1
+    let table64 = meta.2
+    let table_len = meta.3
+    let table_maximum = meta.4
+    if table_kind != declared.kind
+        || (!declared.nullable && table_nullable)
+        || table64 != declared.table64
+    {
+        return .Err(Error.link("table import"))
+    }
+    if table_len < declared.minimum {
+        return .Err(Error.link("table import"))
+    }
+    let maximum_fits = match declared.maximum {
+        .None => true
+        .Some(max) => match table_maximum {
+            .Some(host) => host <= max
+            .None => false
+        }
+    }
+    if !maximum_fits {
+        return .Err(Error.link("table import"))
+    }
+    .Ok(())
+}
+
+pub fn link_table(
+    module: Module,
+    index: u32,
+    kind: ElemKind,
+    len: u64,
+    maximum: Option<u32>
+) -> Result<(), Error> {
+    let at = to_index(index)?
+    if at >= module.tables.len() {
+        return .Err(Error.link("table import"))
+    }
+    let declared = module.tables[at]
+    if !declared.imported {
+        return .Err(Error.link("table import"))
+    }
+    if declared.kind != kind {
+        return .Err(Error.link("import kind"))
+    }
+    if declared.table64 {
+        return .Err(Error.link("table import"))
+    }
+    match maximum {
+        .Some(max) => {
+            if len > max.to_u64() {
+                return .Err(Error.link("table import"))
+            }
+        }
+        .None => {}
+    }
+    if len < declared.minimum {
+        return .Err(Error.link("table import"))
+    }
+    let maximum_fits = match declared.maximum {
+        .None => true
+        .Some(max) => match maximum {
+            .Some(host) => host.to_u64() <= max
+            .None => false
+        }
+    }
+    if !maximum_fits {
+        return .Err(Error.link("table import"))
+    }
+    .Ok(())
+}
+
+/// A non-null import has no null default. Nullable imports may contain null.
+pub fn reject_null_slots<T>(
+    module: Module,
+    index: u32,
+    slots: [Option<T>]
+) -> Result<(), Error> {
+    let at = to_index(index)?
+    if at >= module.tables.len() {
+        return .Err(Error.link("table import"))
+    }
+    if !module.tables[at].nullable {
+        for i in 0..slots.len() {
+            if slots[i] is .None {
+                return .Err(Error.link("table import"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Whether a reference value stored in an internal-hierarchy table is null.
+/// `I31Ref`, `StructRef`, and `ArrayRef` are never null.
+pub fn ref_is_null(value: Value) -> bool {
+    match value {
+        .NullRef(_) => true
+        .ExnRef(reference) => match reference {
+            .None => true
+            .Some(_) => false
+        }
+        _ => false
+    }
+}
+
+pub fn reject_null_write(nullable: bool, present: bool) -> Result<(), Error> {
+    if !nullable && !present {
+        .Err(Error.broken("table"))
+    } else {
+        .Ok(())
+    }
+}
+
+/// Each `Some` slot must be a function index in this module.
+pub fn check_func_slots(module: Module, slots: [Option<u32>]) -> Result<(), Error> {
+    let count = module.funcs.len()
+    if count > 0xFFFF_FFFF {
+        return .Err(Error.link("table import"))
+    }
+    let functions = count.to_u32()
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        match slot {
+            .Some(func) => {
+                if func >= functions {
+                    return .Err(Error.link("table import"))
+                }
+            }
+            .None => {}
+        }
+    }
+    .Ok(())
+}
+
+pub fn null_slots(kind: ElemKind, len: u64) -> Result<TableSlots, Error> {
+    match kind {
+        .Func => {
+            let slots: Vec<Option<u32>> = []
+            let i = 0
+            while i < len {
+                slots.push(.None)
+                i += 1
+            }
+            .Ok(TableSlots.Func(slots))
+        }
+        .Extern => {
+            let slots: Vec<Option<u64>> = []
+            let i = 0
+            while i < len {
+                slots.push(.None)
+                i += 1
+            }
+            .Ok(TableSlots.Extern(slots))
+        }
+        .Refs => {
+            let slots: Vec<Value> = []
+            let i = 0
+            while i < len {
+                slots.push(Value.NullRef(AbstractHeap.None))
+                i += 1
+            }
+            .Ok(TableSlots.Refs(slots))
+        }
+    }
+}
+
+pub fn check_shared_memory(declared: MemType, shared: SharedMemory) -> Result<(), Error> {
+    let actual = MemType {
+        minimum: shared.pages(),
+        maximum: shared.maximum(),
+        memory64: shared.is_memory64(),
+        shared: shared.is_shared(),
+        pagesize: shared.pagesize()
+    }
+    if !declared.matches_import(actual) {
+        return .Err(Error.link("memory import"))
+    }
+    .Ok(())
+}
+
+/// Validate a host-provided memory image against a declared import.
+///
+/// Spec: WebAssembly 3.0 §4.7.2 (Instantiation) and §3.3 (limits matching).
+pub fn import_memory(
+    declared: MemType,
+    move bytes: Vec<u8>,
+    maximum: Option<u64>
+) -> Result<LinearMemory, Error> {
+    let pagesize = declared.pagesize.to_u64()
+    if pagesize == 0 || bytes.len() % pagesize != 0 {
+        return .Err(Error.link("memory import"))
+    }
+    let pages = bytes.len() / pagesize
+    let bound = max_pages(declared.memory64, declared.pagesize)
+    if pages > bound {
+        return .Err(Error.link("memory import"))
+    }
+    match maximum {
+        .Some(max) => {
+            if pages > max || max > bound {
+                return .Err(Error.link("memory import"))
+            }
+        }
+        .None => {}
+    }
+    let actual = MemType {
+        minimum: pages,
+        maximum: maximum,
+        memory64: declared.memory64,
+        shared: false,
+        pagesize: declared.pagesize
+    }
+    if !declared.matches_import(actual) {
+        return .Err(Error.link("memory import"))
+    }
+    .Ok(LinearMemory.new(
+        move bytes,
+        pages,
+        maximum,
+        declared.memory64,
+        declared.shared,
+        declared.pagesize
+    ))
+}
+
+pub fn pages_to_bytes(pages: u64, pagesize: u32) -> Result<u64, Error> {
+    let size = pagesize.to_u64()
+    if pages != 0 && size > std.u64.MAX / pages {
+        return .Err(Error.resource("memory"))
+    }
+    .Ok(pages * size)
+}
+
+/// Default local value, or the unreachable null placeholder for a non-null
+/// reference local. Validation guarantees that the placeholder is never read:
+/// it exists only so initialized slots have a representation before their
+/// first validating `local.set` or `local.tee`.
+pub fn local_zero_of(types: [DefType], ty: ValType) -> Result<Value, Error> {
+    match ty {
+        .Ref(reference) => match reference.heap {
+            .Index(_) => {
+                let heap = null_heap_class(types, reference.heap)
+                match heap {
+                    .Func | .NoFunc => .Ok(Value.FuncRef(.None))
+                    .Exn | .NoExn => .Ok(Value.ExnRef(.None))
+                    .Extern | .NoExtern => .Ok(Value.ExternRef(.None))
+                    other => .Ok(Value.NullRef(other))
+                }
+            }
+            _ => zero_of(ty)
+        }
+        _ => zero_of(ty)
+    }
+}
+
+pub fn materialize(
+    types: [DefType],
+    sig: FuncType,
+    groups: [LocalGroup],
+    args: [Value]
+) -> Result<Vec<Value>, Error> {
+    if args.len() != sig.params.len() {
+        return .Err(Error.broken("arguments"))
+    }
+    let total = args.len()
+    for group in groups {
+        let add = group.count.to_u64()
+        if add > std.u64.MAX - total {
+            return .Err(Error.resource("locals"))
+        }
+        total += add
+    }
+    let locals: Vec<Value> = []
+    for i in 0..args.len() {
+        locals.push(args[i])
+    }
+    for group in groups {
+        let zero = local_zero_of(types, group.ty)?
+        let i: u64 = 0
+        while i < group.count.to_u64() {
+            locals.push(zero)
+            i += 1
+        }
+    }
+    .Ok(locals)
+}
+
+pub fn enter(
+    stack: [Value],
+    mut ctrls: Vec<Frame>,
+    params: u32,
+    results: u32,
+    end: u32,
+    restart: Option<u64>,
+    catches: Option<(u32, u32)>
+) -> Result<(), Error> {
+    let param_count = to_index(params)?
+    if stack.len() < param_count {
+        return .Err(Error.broken("block params"))
+    }
+    let restart_present = match restart {
+        .Some(_) => true
+        .None => false
+    }
+    ctrls.push(Frame {
+        base: stack.len() - param_count,
+        branch: if restart_present { params } else { results },
+        results: results,
+        end: to_index(end)?,
+        restart: restart,
+        catches: catches
+    })
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub enum Caught {
+    /// `catch`. The depth's label receives the tag parameters.
+    Tag(u32)
+    /// `catch_ref`. The depth's label receives the parameters and one exnref.
+    Ref(u32)
+    /// `catch_all`. The depth's label receives nothing.
+    All(u32)
+    /// `catch_all_ref`. The depth's label receives one exnref.
+    AllRef(u32)
+}
+
+pub fn handler_depth(offset: u64, label: u32) -> Result<u32, Error> {
+    let rel = to_index(label)?
+    if offset == std.u64.MAX {
+        return .Err(Error.broken("catch"))
+    }
+    let base = offset + 1
+    if rel > std.u64.MAX - base {
+        return .Err(Error.broken("catch"))
+    }
+    let depth = base + rel
+    if depth > 0xFFFF_FFFF {
+        return .Err(Error.broken("catch"))
+    }
+    .Ok(depth.to_u32())
+}
+
+pub fn jump(
+    depth: u32,
+    mut stack: Vec<Value>,
+    mut ctrls: Vec<Frame>,
+    mut pc: u64
+) -> Result<(), Error> {
+    let depth_at = to_index(depth)?
+    if depth_at >= ctrls.len() {
+        return .Err(Error.broken("label"))
+    }
+    let index = ctrls.len() - 1 - depth_at
+    let frame = match ctrls.get_cloned(index) {
+        .Some(value) => value
+        .None => return .Err(Error.broken("label"))
+    }
+    let base = frame.base
+    let branch = to_index(frame.branch)?
+    let restart = frame.restart
+    let end = frame.end
+    if stack.len() < branch {
+        return .Err(Error.broken("branch"))
+    }
+    let kept = init_take_tail(mut stack, branch)
+    ctrls.truncate(index + 1)
+    stack.truncate(base)
+    for value in move kept {
+        stack.push(value)
+    }
+    pc = match restart {
+        .Some(value) => value
+        .None => end
+    }
+    .Ok(())
+}
+
+pub fn end_frame(
+    mut stack: Vec<Value>,
+    mut ctrls: Vec<Frame>
+) -> Result<Option<Vec<Value>>, Error> {
+    if ctrls.len() == 0 {
+        return .Err(Error.broken("control"))
+    }
+    let frame = ctrls.pop() catch { _ => return .Err(Error.broken("control")) }
+    let results = to_index(frame.results)?
+    if results > std.u64.MAX - frame.base {
+        return .Err(Error.broken("results"))
+    }
+    let expected = frame.base + results
+    if stack.len() != expected {
+        return .Err(Error.broken("results"))
+    }
+    let kept = init_take_tail(mut stack, results)
+    if ctrls.len() == 0 {
+        return .Ok(.Some(kept))
+    }
+    for value in move kept {
+        stack.push(value)
+    }
+    .Ok(.None)
+}

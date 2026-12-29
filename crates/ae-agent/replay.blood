@@ -1,0 +1,1169 @@
+namespace ae.agent
+
+// Cold `AgentStore` snapshot/restore, per-session resource budgets,
+// deterministic virtual time + seeded PRNG, and 100% bit-identical session
+// record/replay (SPEC.md §22.5, §22.8, §22.9).
+
+const SNAPSHOT_MAGIC: [u8; 8] = b"AEAGSNAP"
+const RECORDING_MAGIC: [u8; 8] = b"AEAGRECP"
+
+/// Embedder-configurable per-session resource budget (SPEC.md §22.9).
+@derive(Copy, Eq)
+pub struct ResourceBudget {
+    /// Maximum agent events/steps allowed in the session.
+    pub max_steps: u64
+    /// Maximum virtual elapsed time in milliseconds.
+    pub max_virtual_ms: u64
+    /// Maximum committed + staged store payload bytes.
+    pub max_store_bytes: u64
+    /// Maximum cumulative recorded network response bytes.
+    pub max_network_bytes: u64
+}
+
+impl std.Default for ResourceBudget {
+    /// Generous default budget (SPEC.md §22.9: never silently caps normal host workloads).
+    fn default() -> ResourceBudget {
+        ResourceBudget {
+            max_steps: 1_000_000
+            max_virtual_ms: 86_400_000
+            max_store_bytes: 512 * 1024 * 1024
+            max_network_bytes: 1024 * 1024 * 1024
+        }
+    }
+}
+
+/// Cumulative resource usage tracked by [`AgentSessionRunner`].
+@derive(Copy, Eq, Default)
+pub struct BudgetUsage {
+    /// Executed event count.
+    pub steps: u64
+    /// Virtual elapsed time in milliseconds.
+    pub virtual_ms: u64
+    /// Current committed store bytes.
+    pub store_bytes: u64
+    /// Cumulative network payload bytes delivered.
+    pub network_bytes: u64
+}
+
+/// Deterministic virtual monotonic clock (SPEC.md §22.8).
+@derive(Copy, Eq)
+pub struct DeterministicClock {
+    priv current_ms: u64
+}
+
+/// Starts virtual time at `epoch_ms`.
+pub fn DeterministicClock.new(epoch_ms: u64) -> DeterministicClock {
+    DeterministicClock { current_ms: epoch_ms }
+}
+
+/// Current virtual timestamp in milliseconds.
+pub fn DeterministicClock.now_ms(clock: DeterministicClock) -> u64 {
+    clock.current_ms
+}
+
+/// Advances virtual time by `delta_ms` without overflow.
+pub fn DeterministicClock.advance(mut clock: DeterministicClock, delta_ms: u64) {
+    clock.current_ms = std.u64.saturating_add(clock.current_ms, delta_ms)
+}
+
+/// Deterministic `SplitMix64` PRNG used exclusively in deterministic replay mode
+/// (SPEC.md §22.8).
+@derive(Copy, Eq)
+pub struct DeterministicRng {
+    priv word: u64
+}
+
+/// Initializes a deterministic PRNG stream from `seed`.
+pub fn DeterministicRng.new(seed: u64) -> DeterministicRng {
+    DeterministicRng { word: seed }
+}
+
+/// Internal 64-bit state word.
+pub fn DeterministicRng.state(rng: DeterministicRng) -> u64 {
+    rng.word
+}
+
+/// Draws the next deterministic `u64` value.
+pub fn DeterministicRng.next_u64(mut rng: DeterministicRng) -> u64 {
+    rng.word = std.u64.wrapping_add(rng.word, 0x9E37_79B9_7F4A_7C15)
+    let z = rng.word
+    z = std.u64.wrapping_mul(z ^ (z >> 30), 0xBF58_476D_1CE4_E5B9)
+    z = std.u64.wrapping_mul(z ^ (z >> 27), 0x94D0_49BB_1331_11EB)
+    z ^ (z >> 31)
+}
+
+/// User/agent interaction kind recorded in a deterministic trace (SPEC.md §22.3).
+@derive(Eq)
+pub enum ActionKind {
+    /// Single click on target.
+    Click
+    /// Double click on target.
+    DoubleClick
+    /// Hover pointer over target.
+    Hover
+    /// Type or fill text into target.
+    Fill {
+        /// UTF-8 input text.
+        text: str
+    }
+    /// Press a named key (e.g. `"Enter"`, `"Tab"`).
+    Key {
+        /// Key identifier.
+        key: str
+    }
+    /// Scroll target to `(scroll_x, scroll_y)`.
+    Scroll {
+        /// Horizontal scroll offset.
+        scroll_x: i32
+        /// Vertical scroll offset.
+        scroll_y: i32
+    }
+}
+
+/// One boundary event captured for deterministic session record/replay (SPEC.md §22.8).
+@derive(Eq)
+pub enum AgentEvent {
+    /// Advance virtual time by `delta_ms`.
+    AdvanceClock {
+        /// Milliseconds to advance.
+        delta_ms: u64
+    }
+    /// Draw one deterministic random word.
+    DrawRandom
+    /// Deliver a deterministic network response into the session log.
+    NetworkResponse {
+        /// Monotonic request ID.
+        request_id: u64
+        /// HTTP status code.
+        status: u16
+        /// Raw response payload bytes.
+        body: Vec<u8>
+    }
+    /// Execute a quiescent UI action targeting `target`.
+    PerformAction {
+        /// Generation-stamped target node.
+        target: NodeRef
+        /// Action payload.
+        kind: ActionKind
+    }
+    /// Write `key -> value` into the active ephemeral `CoW` store fork (opening one if needed).
+    ForkWrite {
+        /// Raw key bytes.
+        key: Vec<u8>
+        /// Raw value bytes.
+        value: Vec<u8>
+    }
+    /// Commit the active ephemeral `CoW` fork to the session's [`AgentStore`].
+    CommitFork
+    /// Discard the active ephemeral `CoW` fork without mutating committed storage.
+    DiscardFork
+    /// Observe a new DOM/accessibility snapshot at the current step.
+    ObserveSnapshot {
+        /// Snapshot nodes in insertion order.
+        nodes: Vec<ae.a11y.SnapshotNode>
+    }
+}
+
+/// Self-contained deterministic recording of an agent/browsing session.
+@derive(Eq)
+pub struct SessionRecording {
+    /// Initial virtual clock timestamp (`epoch_ms`).
+    pub initial_clock_ms: u64
+    /// Initial PRNG seed.
+    pub rng_seed: u64
+    /// Cold snapshot of the initial [`AgentStore`] state before event `0`.
+    pub initial_store_blob: Vec<u8>
+    /// Ordered boundary events.
+    pub events: Vec<AgentEvent>
+    /// Per-step 64-bit state digest after each event (`events.len()` entries).
+    pub step_digests: Vec<u64>
+    /// Final 64-bit state digest after all events complete.
+    pub final_digest: u64
+}
+
+/// Errors surfaced by cold snapshot serialization, budget checks, or replay verification.
+@derive(Eq)
+pub enum ReplayError {
+    /// Binary snapshot or recording blob was truncated, corrupt, or failed checksum verification.
+    CorruptBlob {
+        /// Explanation of the format violation.
+        reason: str
+    }
+    /// A [`ResourceBudget`] limit would be exceeded.
+    BudgetExceeded {
+        /// Which budget dimension tripped (`"steps"`, `"virtual_ms"`, `"store_bytes"`, `"network_bytes"`).
+        dimension: str
+        /// Attempted value.
+        attempted: u64
+        /// Configured maximum.
+        limit: u64
+    }
+    /// Underlying store or snapshot validation failed.
+    StateError {
+        /// Error detail.
+        reason: str
+    }
+    /// Replay diverged from the recorded per-step or final digest.
+    DigestMismatch {
+        /// 0-based event index where divergence occurred.
+        step: u64
+        /// Recorded digest.
+        expected: u64
+        /// Replayed digest.
+        actual: u64
+    }
+}
+
+impl std.Show for ReplayError {
+    pub fn show(err: ReplayError, mut out: str) {
+        match err {
+            .CorruptBlob { reason } => {
+                out.push("corrupt agent blob: ")
+                out.push(reason)
+            }
+            .BudgetExceeded { dimension, attempted, limit } => {
+                out.push("agent resource budget '")
+                out.push(dimension)
+                out.push("' exceeded: ")
+                std.text.push_u64(mut out, attempted)
+                out.push(" > ")
+                std.text.push_u64(mut out, limit)
+            }
+            .StateError { reason } => {
+                out.push("agent state error: ")
+                out.push(reason)
+            }
+            .DigestMismatch { step, expected, actual } => {
+                out.push("replay digest mismatch at step ")
+                std.text.push_u64(mut out, step)
+                out.push(": expected 0x")
+                std.text.push_hex_u64(mut out, expected, 16)
+                out.push(", got 0x")
+                std.text.push_hex_u64(mut out, actual, 16)
+            }
+        }
+    }
+}
+
+/// Serializes an [`AgentStore`]'s committed state into a checksummed cold
+/// snapshot blob (SPEC.md §22.5).
+pub fn serialize_store_cold(store: AgentStore) -> Vec<u8> {
+    let snap = store.snapshot()
+    let pairs = Vec.new<(Vec<u8>, Vec<u8>)>()
+    for pair in snap.scan(ae.storage.kv.KeyRange.all()) {
+        pairs.push(move pair)
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(SNAPSHOT_MAGIC)
+    push_u64(mut out, store.revision())
+    push_u64(mut out, pairs.len())
+    for pair in move pairs {
+        let (key, value) = pair
+        push_blob(mut out, key)
+        push_blob(mut out, value)
+    }
+    let checksum = fnv1a64(out)
+    push_u64(mut out, checksum)
+    out
+}
+
+/// Restores an [`AgentStore`] from a blob produced by [`serialize_store_cold`].
+///
+/// # Errors
+/// Returns [`ReplayError::CorruptBlob`] if magic bytes, lengths, or checksum fail.
+pub fn restore_store_cold(blob: [u8]) -> Result<AgentStore, ReplayError> {
+    if blob.len() < 32 || !has_magic(blob, SNAPSHOT_MAGIC) {
+        return .Err(ReplayError.CorruptBlob { reason: "missing AEAGSNAP header" })
+    }
+    let body_len = blob.len() - 8
+    let body = blob[..body_len]
+    let tag_slice = blob[body_len..]
+    let tag_cur = Cursor.new(tag_slice)
+    let expected_tag = tag_cur.read_u64()?
+    if fnv1a64(body) != expected_tag {
+        return .Err(ReplayError.CorruptBlob { reason: "cold snapshot checksum mismatch" })
+    }
+    let body_cursor = Cursor.new(body[8..])
+    let target_rev = body_cursor.read_u64()?
+    let count = body_cursor.read_u64()?
+    let pairs = Vec.new<(Vec<u8>, Vec<u8>)>()
+    let index: u64 = 0
+    while index < count {
+        let key = body_cursor.read_bytes()?
+        let value = body_cursor.read_bytes()?
+        pairs.push((key, value))
+        index += 1
+    }
+    if !body_cursor.is_empty() {
+        return .Err(ReplayError.CorruptBlob { reason: "trailing bytes in cold snapshot" })
+    }
+    if target_rev == 0 && !pairs.is_empty() {
+        return .Err(ReplayError.CorruptBlob {
+            reason: "revision 0 snapshot cannot contain entries"
+        })
+    }
+    let store = match agent_store_from_pairs(target_rev, move pairs) {
+        .Ok(found) => found
+        .Err(e) => return .Err(ReplayError.StateError { reason: std.text.show(e) })
+    }
+    .Ok(store)
+}
+
+/// Serializes this recording into a self-contained checksummed byte vector.
+pub fn SessionRecording.to_bytes(recording: SessionRecording) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(RECORDING_MAGIC)
+    push_u64(mut out, recording.initial_clock_ms)
+    push_u64(mut out, recording.rng_seed)
+    push_blob(mut out, recording.initial_store_blob.view_of())
+    push_u64(mut out, recording.events.len())
+    for event in recording.events {
+        encode_event(mut out, event)
+    }
+    push_u64(mut out, recording.step_digests.len())
+    for digest in recording.step_digests {
+        push_u64(mut out, digest)
+    }
+    push_u64(mut out, recording.final_digest)
+    let tag = fnv1a64(out)
+    push_u64(mut out, tag)
+    out
+}
+
+/// Decodes and checksum-verifies a [`SessionRecording`] from bytes.
+///
+/// # Errors
+/// Returns [`ReplayError::CorruptBlob`] on any truncation, bad tag, or checksum mismatch.
+pub fn SessionRecording.from_bytes(bytes: [u8]) -> Result<SessionRecording, ReplayError> {
+    if bytes.len() < 40 || !has_magic(bytes, RECORDING_MAGIC) {
+        return .Err(ReplayError.CorruptBlob { reason: "missing AEAGRECP header" })
+    }
+    let body_len = bytes.len() - 8
+    let body = bytes[..body_len]
+    let tag_slice = bytes[body_len..]
+    let tag_cur = Cursor.new(tag_slice)
+    let expected_tag = tag_cur.read_u64()?
+    if fnv1a64(body) != expected_tag {
+        return .Err(ReplayError.CorruptBlob { reason: "recording checksum mismatch" })
+    }
+    let cursor = Cursor.new(body[8..])
+    let initial_clock_ms = cursor.read_u64()?
+    let rng_seed = cursor.read_u64()?
+    let initial_store_blob = cursor.read_bytes()?
+    let ev_count = cursor.read_u64()?
+    let events = Vec.new<AgentEvent>()
+    let index: u64 = 0
+    while index < ev_count {
+        events.push(decode_event(mut cursor)?)
+        index += 1
+    }
+    let digest_count = cursor.read_u64()?
+    if digest_count != ev_count {
+        return .Err(ReplayError.CorruptBlob {
+            reason: "step_digests length does not match events length"
+        })
+    }
+    let step_digests = Vec.new<u64>()
+    let digest_index: u64 = 0
+    while digest_index < digest_count {
+        step_digests.push(cursor.read_u64()?)
+        digest_index += 1
+    }
+    let final_digest = cursor.read_u64()?
+    if !cursor.is_empty() {
+        return .Err(ReplayError.CorruptBlob { reason: "trailing bytes in recording" })
+    }
+    .Ok(SessionRecording {
+        initial_clock_ms: initial_clock_ms
+        rng_seed: rng_seed
+        initial_store_blob: initial_store_blob
+        events: events
+        step_digests: step_digests
+        final_digest: final_digest
+    })
+}
+
+/// Deterministic session executor supporting live recording and bit-exact replay.
+pub struct AgentSessionRunner {
+    priv clock: DeterministicClock
+    priv rng: DeterministicRng
+    priv initial_clock_ms: u64
+    priv rng_seed: u64
+    priv initial_store_blob: Vec<u8>
+    priv store: AgentStore
+    priv active_fork: Option<EphemeralFork>
+    priv quiescence: Quiescence
+    priv budget: ResourceBudget
+    priv usage: BudgetUsage
+    priv network_cache: std.BTreeMap<u64, (u16, Vec<u8>)>
+    priv last_tree: Vec<SemanticNode>
+    priv last_random: u64
+    priv events: Vec<AgentEvent>
+    priv step_digests: Vec<u64>
+}
+
+/// Creates a new deterministic session runner from `initial_clock_ms`,
+/// `rng_seed`, `store`, and `budget`.
+pub fn AgentSessionRunner.new(
+    initial_clock_ms: u64,
+    rng_seed: u64,
+    move store: AgentStore,
+    budget: ResourceBudget,
+) -> AgentSessionRunner {
+    let initial_store_blob = serialize_store_cold(store)
+    let store_bytes = store.snapshot().bytes()
+    AgentSessionRunner {
+        clock: DeterministicClock.new(initial_clock_ms)
+        rng: DeterministicRng.new(rng_seed)
+        initial_clock_ms: initial_clock_ms
+        rng_seed: rng_seed
+        initial_store_blob: initial_store_blob
+        store: store
+        active_fork: .None
+        quiescence: Quiescence.new()
+        budget: budget
+        usage: BudgetUsage {
+            steps: 0
+            virtual_ms: 0
+            store_bytes: store_bytes
+            network_bytes: 0
+        }
+        network_cache: std.BTreeMap.new<u64, (u16, Vec<u8>)>()
+        last_tree: Vec.new<SemanticNode>()
+        last_random: 0
+        events: Vec.new<AgentEvent>()
+        step_digests: Vec.new<u64>()
+    }
+}
+
+/// Current virtual timestamp in milliseconds.
+pub fn AgentSessionRunner.now_ms(runner: AgentSessionRunner) -> u64 {
+    runner.clock.now_ms()
+}
+
+/// Most recent PRNG draw.
+pub fn AgentSessionRunner.last_random(runner: AgentSessionRunner) -> u64 {
+    runner.last_random
+}
+
+/// Reference to the session's [`AgentStore`].
+pub fn AgentSessionRunner.store(runner: AgentSessionRunner) -> view AgentStore {
+    runner.store
+}
+
+/// Most recently observed semantic tree.
+pub fn AgentSessionRunner.semantic_tree(runner: AgentSessionRunner) -> [SemanticNode] {
+    runner.last_tree.view_of()
+}
+
+/// Current resource usage counters.
+pub fn AgentSessionRunner.usage(runner: AgentSessionRunner) -> BudgetUsage {
+    runner.usage
+}
+
+/// Applies one [`AgentEvent`], enforcing [`ResourceBudget`] and recording its
+/// post-step state digest.
+///
+/// # Errors
+/// Returns [`ReplayError::BudgetExceeded`] or [`ReplayError::StateError`].
+pub fn AgentSessionRunner.apply(
+    mut runner: AgentSessionRunner,
+    move event: AgentEvent,
+) -> Result<u64, ReplayError> {
+    let next_steps = std.u64.saturating_add(runner.usage.steps, 1)
+    if next_steps > runner.budget.max_steps {
+        return .Err(ReplayError.BudgetExceeded {
+            dimension: "steps"
+            attempted: next_steps
+            limit: runner.budget.max_steps
+        })
+    }
+    runner.execute_event(event)?
+    runner.usage.steps = next_steps
+    let digest = runner.state_digest()
+    runner.events.push(move event)
+    runner.step_digests.push(digest)
+    .Ok(digest)
+}
+
+/// Finalizes and returns the [`SessionRecording`] captured so far.
+pub fn AgentSessionRunner.finish_recording(runner: AgentSessionRunner) -> SessionRecording {
+    SessionRecording {
+        initial_clock_ms: runner.initial_clock_ms
+        rng_seed: runner.rng_seed
+        initial_store_blob: runner.initial_store_blob.clone()
+        events: runner.events.clone()
+        step_digests: runner.step_digests.clone()
+        final_digest: runner.state_digest()
+    }
+}
+
+/// Replays `recording` from scratch under `budget`, verifying every per-step
+/// and final 64-bit state digest bit-for-bit.
+///
+/// # Errors
+/// Returns [`ReplayError::DigestMismatch`] on any state divergence.
+pub fn AgentSessionRunner.replay(
+    recording: SessionRecording,
+    budget: ResourceBudget,
+) -> Result<AgentSessionRunner, ReplayError> {
+    let initial_store = restore_store_cold(recording.initial_store_blob.view_of())?
+    let runner = AgentSessionRunner.new(
+        recording.initial_clock_ms,
+        recording.rng_seed,
+        move initial_store,
+        budget,
+    )
+    if recording.events.len() != recording.step_digests.len() {
+        return .Err(ReplayError.CorruptBlob {
+            reason: "events and step_digests length mismatch"
+        })
+    }
+    let step: u64 = 0
+    while step < recording.events.len() {
+        let expected = recording.step_digests[step]
+        let actual = runner.apply(recording.events[step].clone())?
+        if actual != expected {
+            return .Err(ReplayError.DigestMismatch {
+                step: step
+                expected: expected
+                actual: actual
+            })
+        }
+        step += 1
+    }
+    let final_actual = runner.state_digest()
+    if final_actual != recording.final_digest {
+        return .Err(ReplayError.DigestMismatch {
+            step: recording.events.len()
+            expected: recording.final_digest
+            actual: final_actual
+        })
+    }
+    .Ok(runner)
+}
+
+/// Deterministic 64-bit FNV-1a state digest covering virtual clock, PRNG,
+/// store revision + committed KV entries, quiescence, network cache, and
+/// semantic tree.
+pub fn AgentSessionRunner.state_digest(runner: AgentSessionRunner) -> u64 {
+    let buf: Vec<u8> = []
+    push_u64(mut buf, runner.clock.now_ms())
+    push_u64(mut buf, runner.rng.state())
+    push_u64(mut buf, runner.last_random)
+    let quiet_flag: u64 = if runner.quiescence.is_quiet() { 1 } else { 0 }
+    push_u64(mut buf, quiet_flag)
+    let fork_flag: u64 = if runner.active_fork.is_some() { 1 } else { 0 }
+    push_u64(mut buf, fork_flag)
+    push_u64(mut buf, runner.store.revision())
+    for pair in runner.store.snapshot().scan(ae.storage.kv.KeyRange.all()) {
+        let (key, value) = pair
+        push_blob(mut buf, key)
+        push_blob(mut buf, value)
+    }
+    push_u64(mut buf, runner.network_cache.len())
+    for entry in runner.network_cache.entries_cloned() {
+        let request_id = entry.0
+        let network = entry.1
+        let status = network.0
+        let body = network.1
+        push_u64(mut buf, request_id)
+        push_u64(mut buf, status.to_u64())
+        push_blob(mut buf, body)
+    }
+    hash_semantic_nodes(mut buf, runner.last_tree)
+    fnv1a64(buf)
+}
+
+priv fn AgentSessionRunner.execute_event(
+    mut runner: AgentSessionRunner,
+    event: AgentEvent,
+) -> Result<(), ReplayError> {
+    match event {
+        .AdvanceClock { delta_ms } => {
+            let next_ms = std.u64.saturating_add(runner.usage.virtual_ms, delta_ms)
+            if next_ms > runner.budget.max_virtual_ms {
+                return .Err(ReplayError.BudgetExceeded {
+                    dimension: "virtual_ms"
+                    attempted: next_ms
+                    limit: runner.budget.max_virtual_ms
+                })
+            }
+            runner.clock.advance(delta_ms)
+            runner.usage.virtual_ms = next_ms
+        }
+        .DrawRandom => {
+            runner.last_random = runner.rng.next_u64()
+        }
+        .NetworkResponse { request_id, status, body } => {
+            let added = body.len()
+            let next_net = std.u64.saturating_add(runner.usage.network_bytes, added)
+            if next_net > runner.budget.max_network_bytes {
+                return .Err(ReplayError.BudgetExceeded {
+                    dimension: "network_bytes"
+                    attempted: next_net
+                    limit: runner.budget.max_network_bytes
+                })
+            }
+            runner.usage.network_bytes = next_net
+            let stored = body.clone()
+            runner.network_cache.insert(request_id, (status, stored))
+        }
+        .PerformAction { .. } => {
+            match runner.quiescence.begin_task() {
+                .Ok(_) => {}
+                .Err(e) => {
+                    return .Err(ReplayError.StateError { reason: std.text.show(e) })
+                }
+            }
+            match runner.quiescence.end_task() {
+                .Ok(_) => {}
+                .Err(e) => {
+                    return .Err(ReplayError.StateError { reason: std.text.show(e) })
+                }
+            }
+        }
+        .ForkWrite { key, value } => {
+            let added = std.u64.saturating_add(key.len(), value.len())
+            let projected = std.u64.saturating_add(runner.usage.store_bytes, added)
+            if projected > runner.budget.max_store_bytes {
+                return .Err(ReplayError.BudgetExceeded {
+                    dimension: "store_bytes"
+                    attempted: projected
+                    limit: runner.budget.max_store_bytes
+                })
+            }
+            let fork = match std.Option.take(mut runner.active_fork) {
+                .Some(existing) => existing
+                .None => runner.store.fork_ephemeral()
+            }
+            match fork.insert(key.view_of(), value.view_of()) {
+                .Ok(_) => {
+                    runner.active_fork = .Some(fork)
+                }
+                .Err(e) => {
+                    runner.active_fork = .Some(fork)
+                    return .Err(ReplayError.StateError { reason: std.text.show(e) })
+                }
+            }
+        }
+        .CommitFork => {
+            let taken = std.Option.take(mut runner.active_fork)
+            match taken {
+                .Some(fork) => {
+                    match runner.store.commit(move fork) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            return .Err(ReplayError.StateError {
+                                reason: std.text.show(e)
+                            })
+                        }
+                    }
+                    let bytes = runner.store.snapshot().bytes()
+                    if bytes > runner.budget.max_store_bytes {
+                        return .Err(ReplayError.BudgetExceeded {
+                            dimension: "store_bytes"
+                            attempted: bytes
+                            limit: runner.budget.max_store_bytes
+                        })
+                    }
+                    runner.usage.store_bytes = bytes
+                }
+                .None => {}
+            }
+        }
+        .DiscardFork => {
+            runner.active_fork = .None
+        }
+        .ObserveSnapshot { nodes } => {
+            let copied = Vec.new<ae.a11y.SnapshotNode>()
+            for node in nodes {
+                copied.push(node.clone())
+            }
+            let snap = match ae.a11y.Snapshot.new(copied) {
+                .Ok(found) => found
+                .Err(e) => {
+                    return .Err(ReplayError.StateError { reason: std.text.show(e) })
+                }
+            }
+            runner.last_tree = semantic_tree(snap)
+        }
+    }
+    .Ok(())
+}
+
+priv fn hash_semantic_nodes(mut out: Vec<u8>, nodes: [SemanticNode]) {
+    push_u64(mut out, nodes.len())
+    for node in nodes {
+        push_u32(mut out, node.id)
+        push_blob_str(mut out, node.role)
+        let level: u8 = node.level ?? 0
+        out.push_byte(level)
+        push_blob_str(mut out, node.name)
+        push_blob_str(mut out, node.description)
+        hash_semantic_nodes(mut out, node.children)
+    }
+}
+
+priv fn encode_event(mut out: Vec<u8>, event: AgentEvent) {
+    match event {
+        .AdvanceClock { delta_ms } => {
+            out.push_byte(1)
+            push_u64(mut out, delta_ms)
+        }
+        .DrawRandom => out.push_byte(2)
+        .NetworkResponse { request_id, status, body } => {
+            out.push_byte(3)
+            push_u64(mut out, request_id)
+            out.push_u16_le(status)
+            push_blob(mut out, body.clone())
+        }
+        .PerformAction { target, kind } => {
+            out.push_byte(4)
+            push_u64(mut out, target.generation)
+            push_u32(mut out, target.node_id)
+            encode_action_kind(mut out, kind)
+        }
+        .ForkWrite { key, value } => {
+            out.push_byte(5)
+            push_blob(mut out, key.clone())
+            push_blob(mut out, value.clone())
+        }
+        .CommitFork => out.push_byte(6)
+        .DiscardFork => out.push_byte(7)
+        .ObserveSnapshot { nodes } => {
+            out.push_byte(8)
+            push_u64(mut out, nodes.len())
+            for node in nodes {
+                encode_snapshot_node(mut out, node)
+            }
+        }
+    }
+}
+
+priv fn encode_action_kind(mut out: Vec<u8>, kind: ActionKind) {
+    match kind {
+        .Click => out.push_byte(1)
+        .DoubleClick => out.push_byte(2)
+        .Hover => out.push_byte(3)
+        .Fill { text } => {
+            out.push_byte(4)
+            push_blob_str(mut out, text)
+        }
+        .Key { key } => {
+            out.push_byte(5)
+            push_blob_str(mut out, key)
+        }
+        .Scroll { scroll_x, scroll_y } => {
+            out.push_byte(6)
+            out.push_u32_le(scroll_x.to_u32())
+            out.push_u32_le(scroll_y.to_u32())
+        }
+    }
+}
+
+priv fn encode_snapshot_node(mut out: Vec<u8>, node: ae.a11y.SnapshotNode) {
+    push_u32(mut out, node.id)
+    match node.parent {
+        .Some(parent) => {
+            out.push_byte(1)
+            push_u32(mut out, parent)
+        }
+        .None => out.push_byte(0)
+    }
+    push_blob_str(mut out, node.local_name)
+    push_u64(mut out, node.attributes.len())
+    for attr in node.attributes {
+        push_blob_str(mut out, attr.name)
+        push_blob_str(mut out, attr.value)
+    }
+    push_blob_str(mut out, node.text)
+}
+
+priv fn decode_event(mut cursor: Cursor) -> Result<AgentEvent, ReplayError> {
+    let tag = cursor.read_u8()?
+    match tag {
+        1 => {
+            let delta_ms = cursor.read_u64()?
+            .Ok(AgentEvent.AdvanceClock { delta_ms: delta_ms })
+        }
+        2 => .Ok(AgentEvent.DrawRandom)
+        3 => {
+            let request_id = cursor.read_u64()?
+            let status = cursor.read_u16()?
+            let body = cursor.read_bytes()?
+            .Ok(AgentEvent.NetworkResponse {
+                request_id: request_id
+                status: status
+                body: body
+            })
+        }
+        4 => {
+            let generation = cursor.read_u64()?
+            let node_id = cursor.read_u32()?
+            let kind = decode_action_kind(mut cursor)?
+            .Ok(AgentEvent.PerformAction {
+                target: NodeRef.new(generation, node_id)
+                kind: kind
+            })
+        }
+        5 => {
+            let key = cursor.read_bytes()?
+            let value = cursor.read_bytes()?
+            .Ok(AgentEvent.ForkWrite { key: key, value: value })
+        }
+        6 => .Ok(AgentEvent.CommitFork)
+        7 => .Ok(AgentEvent.DiscardFork)
+        8 => {
+            let count = cursor.read_u64()?
+            let nodes = Vec.new<ae.a11y.SnapshotNode>()
+            let index: u64 = 0
+            while index < count {
+                nodes.push(decode_snapshot_node(mut cursor)?)
+                index += 1
+            }
+            .Ok(AgentEvent.ObserveSnapshot { nodes: nodes })
+        }
+        _ => {
+            let reason = "unknown AgentEvent tag "
+            std.text.push_u64(mut reason, tag.to_u64())
+            .Err(ReplayError.CorruptBlob { reason: reason })
+        }
+    }
+}
+
+priv fn decode_action_kind(mut cursor: Cursor) -> Result<ActionKind, ReplayError> {
+    let tag = cursor.read_u8()?
+    match tag {
+        1 => .Ok(ActionKind.Click)
+        2 => .Ok(ActionKind.DoubleClick)
+        3 => .Ok(ActionKind.Hover)
+        4 => {
+            let text = cursor.read_string()?
+            .Ok(ActionKind.Fill { text: text })
+        }
+        5 => {
+            let key = cursor.read_string()?
+            .Ok(ActionKind.Key { key: key })
+        }
+        6 => {
+            let scroll_x = cursor.read_i32()?
+            let scroll_y = cursor.read_i32()?
+            .Ok(ActionKind.Scroll { scroll_x: scroll_x, scroll_y: scroll_y })
+        }
+        _ => {
+            let reason = "unknown ActionKind tag "
+            std.text.push_u64(mut reason, tag.to_u64())
+            .Err(ReplayError.CorruptBlob { reason: reason })
+        }
+    }
+}
+
+priv fn decode_snapshot_node(mut cursor: Cursor) -> Result<ae.a11y.SnapshotNode, ReplayError> {
+    let id = cursor.read_u32()?
+    let parent_flag = cursor.read_u8()?
+    let parent: Option<u32> = match parent_flag {
+        0 => .None
+        1 => .Some(cursor.read_u32()?)
+        _ => return .Err(ReplayError.CorruptBlob { reason: "invalid parent flag" })
+    }
+    let local_name = cursor.read_string()?
+    let attr_count = cursor.read_u64()?
+    let attributes = Vec.new<ae.a11y.Attribute>()
+    let index: u64 = 0
+    while index < attr_count {
+        let name = cursor.read_string()?
+        let value = cursor.read_string()?
+        attributes.push(ae.a11y.Attribute { name: name, value: value })
+        index += 1
+    }
+    let text = cursor.read_string()?
+    .Ok(ae.a11y.SnapshotNode {
+        id: id
+        parent: parent
+        local_name: local_name
+        attributes: attributes
+        text: text
+    })
+}
+
+priv fn has_magic(bytes: [u8], expected: [u8]) -> bool {
+    if bytes.len() < expected.len() {
+        return false
+    }
+    for index in 0..expected.len() {
+        if bytes[index] != expected[index] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fnv1a64(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xCBF2_9CE4_8422_2325
+    for b in bytes {
+        hash ^= b.to_u64()
+        hash = std.u64.wrapping_mul(hash, 0x0100_0000_01B3)
+    }
+    hash
+}
+
+priv fn push_u32(mut out: Vec<u8>, value: u32) {
+    out.push_u32_le(value)
+}
+
+priv fn push_u64(mut out: Vec<u8>, value: u64) {
+    out.push_u64_le(value)
+}
+
+priv fn push_blob(mut out: Vec<u8>, bytes: [u8]) {
+    push_u64(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+priv fn push_blob_str(mut out: Vec<u8>, value: str) {
+    push_u64(mut out, value.len())
+    out.push_str(value)
+}
+
+priv struct Cursor {
+    priv bytes: Vec<u8>
+    priv pos: u64
+}
+
+priv fn Cursor.new(bytes: [u8]) -> Cursor {
+    Cursor { bytes: bytes.to_vec(), pos: 0 }
+}
+
+priv fn Cursor.is_empty(cursor: Cursor) -> bool {
+    cursor.pos >= cursor.bytes.len()
+}
+
+priv fn Cursor.take_range(mut cursor: Cursor, len: u64) -> Result<(u64, u64), ReplayError> {
+    if cursor.pos > cursor.bytes.len() || len > cursor.bytes.len() - cursor.pos {
+        return .Err(ReplayError.CorruptBlob { reason: "unexpected EOF" })
+    }
+    let start = cursor.pos
+    cursor.pos += len
+    .Ok((start, cursor.pos))
+}
+
+priv fn Cursor.read_u8(mut cursor: Cursor) -> Result<u8, ReplayError> {
+    let range = cursor.take_range(1)?
+    .Ok(cursor.bytes[range.0])
+}
+
+priv fn Cursor.read_u16(mut cursor: Cursor) -> Result<u16, ReplayError> {
+    let range = cursor.take_range(2)?
+    let start = range.0
+    let b0 = cursor.bytes[start].to_u16()
+    let b1 = cursor.bytes[start + 1].to_u16()
+    .Ok(b0 | (b1 << 8))
+}
+
+priv fn Cursor.read_u32(mut cursor: Cursor) -> Result<u32, ReplayError> {
+    let range = cursor.take_range(4)?
+    let start = range.0
+    let b0 = cursor.bytes[start].to_u32()
+    let b1 = cursor.bytes[start + 1].to_u32()
+    let b2 = cursor.bytes[start + 2].to_u32()
+    let b3 = cursor.bytes[start + 3].to_u32()
+    .Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+priv fn Cursor.read_i32(mut cursor: Cursor) -> Result<i32, ReplayError> {
+    let bits = cursor.read_u32()?
+    .Ok(bits.to_i32())
+}
+
+priv fn Cursor.read_u64(mut cursor: Cursor) -> Result<u64, ReplayError> {
+    let range = cursor.take_range(8)?
+    let start = range.0
+    let b0 = cursor.bytes[start].to_u64()
+    let b1 = cursor.bytes[start + 1].to_u64()
+    let b2 = cursor.bytes[start + 2].to_u64()
+    let b3 = cursor.bytes[start + 3].to_u64()
+    let b4 = cursor.bytes[start + 4].to_u64()
+    let b5 = cursor.bytes[start + 5].to_u64()
+    let b6 = cursor.bytes[start + 6].to_u64()
+    let b7 = cursor.bytes[start + 7].to_u64()
+    .Ok(
+        b0 | (b1 << 8)
+            | (b2 << 16)
+            | (b3 << 24)
+            | (b4 << 32)
+            | (b5 << 40)
+            | (b6 << 48)
+            | (b7 << 56)
+    )
+}
+
+priv fn Cursor.read_bytes(mut cursor: Cursor) -> Result<Vec<u8>, ReplayError> {
+    let len = cursor.read_u64()?
+    let range = cursor.take_range(len)?
+    let start = range.0
+    let end = range.1
+    .Ok(cursor.bytes[start..end].to_vec())
+}
+
+priv fn Cursor.read_string(mut cursor: Cursor) -> Result<str, ReplayError> {
+    let raw = cursor.read_bytes()?
+    let text = std.text.from_utf8(raw) catch {
+        _ => return .Err(ReplayError.CorruptBlob {
+            reason: "invalid UTF-8 string in blob"
+        })
+    }
+    .Ok(text)
+}
+
+priv fn replay_test_checkout_snapshot_nodes() -> Vec<ae.a11y.SnapshotNode> {
+    let attrs = Vec.new<ae.a11y.Attribute>()
+    attrs.push(ae.a11y.Attribute {
+        name: "aria-label".clone()
+        value: "Checkout (1)".clone()
+    })
+    let nodes: Vec<ae.a11y.SnapshotNode> = [
+        ae.a11y.SnapshotNode {
+            id: 1
+            parent: .None
+            local_name: "body".clone()
+            attributes: Vec.new<ae.a11y.Attribute>()
+            text: ""
+        },
+        ae.a11y.SnapshotNode {
+            id: 2
+            parent: .Some(1)
+            local_name: "button".clone()
+            attributes: attrs
+            text: ""
+        },
+    ]
+    nodes
+}
+
+test "agent deterministic session records serializes and replays bit identically" {
+    let seed_store = AgentStore.new()
+    let init_fork = seed_store.fork_ephemeral()
+    init_fork.insert(b"session/cart", b"empty")?
+    seed_store.commit(move init_fork)?
+
+    let cold_blob = serialize_store_cold(seed_store)
+    let restored = restore_store_cold(cold_blob)?
+    assert restored.revision() == seed_store.revision()
+    assert restored.snapshot().get(b"session/cart") == .Some(b"empty".to_vec())
+
+    let runner = AgentSessionRunner.new(
+        1_700_000_000_000,
+        0xA07E_2026,
+        move restored,
+        ResourceBudget.default(),
+    )
+    runner.apply(AgentEvent.AdvanceClock { delta_ms: 45 })?
+    runner.apply(AgentEvent.DrawRandom)?
+    runner.apply(AgentEvent.NetworkResponse {
+        request_id: 1
+        status: 200
+        body: b"{\"items\":1}".to_vec()
+    })?
+    runner.apply(AgentEvent.ForkWrite {
+        key: b"session/cart".to_vec()
+        value: b"speculative-aborted".to_vec()
+    })?
+    runner.apply(AgentEvent.DiscardFork)?
+    runner.apply(AgentEvent.ForkWrite {
+        key: b"session/cart".to_vec()
+        value: b"item-42".to_vec()
+    })?
+    runner.apply(AgentEvent.CommitFork)?
+    runner.apply(AgentEvent.ObserveSnapshot {
+        nodes: replay_test_checkout_snapshot_nodes()
+    })?
+    runner.apply(AgentEvent.PerformAction {
+        target: NodeRef.new(1, 2)
+        kind: ActionKind.Click
+    })?
+
+    let recording = runner.finish_recording()
+    let encoded = recording.to_bytes()
+    let decoded = SessionRecording.from_bytes(encoded)?
+    assert decoded == recording
+
+    let replayed = AgentSessionRunner.replay(decoded, ResourceBudget.default())?
+    assert replayed.state_digest() == runner.state_digest()
+    assert replayed.now_ms() == runner.now_ms()
+    assert replayed.last_random() == runner.last_random()
+    assert std.slice.eq(replayed.semantic_tree(), runner.semantic_tree())
+    assert replayed.store().snapshot().get(b"session/cart") == .Some(b"item-42".to_vec())
+
+    let tampered = decoded.clone()
+    tampered.events[0] = AgentEvent.AdvanceClock { delta_ms: 46 }
+    let mismatch = AgentSessionRunner.replay(tampered, ResourceBudget.default())
+    match mismatch {
+        .Err(ReplayError.DigestMismatch { step, .. }) => assert step == 0
+        _ => assert false
+    }
+}
+
+test "agent cold store restore preserves multi commit revisions" {
+    let store = AgentStore.new()
+    let first = store.fork_ephemeral()
+    first.insert(b"a", b"1")?
+    store.commit(move first)?
+    let second = store.fork_ephemeral()
+    second.insert(b"b", b"2")?
+    store.commit(move second)?
+    assert store.revision() == 2
+
+    let blob = serialize_store_cold(store)
+    let restored = restore_store_cold(blob)?
+    assert restored.revision() == 2
+    assert restored.snapshot().get(b"a") == .Some(b"1".to_vec())
+    assert restored.snapshot().get(b"b") == .Some(b"2".to_vec())
+
+    let empty_blob = serialize_store_cold(AgentStore.new())
+    let empty_restored = restore_store_cold(empty_blob)?
+    assert empty_restored.revision() == 0
+    assert empty_restored.snapshot().bytes() == 0
+}
+
+test "agent resource budget enforces steps time storage and network caps" {
+    let strict_budget = ResourceBudget {
+        max_steps: 2
+        max_virtual_ms: 100
+        max_store_bytes: 16
+        max_network_bytes: 8
+    }
+    let runner = AgentSessionRunner.new(0, 1, AgentStore.new(), strict_budget)
+    assert runner.apply(AgentEvent.AdvanceClock { delta_ms: 101 }) == .Err(
+        ReplayError.BudgetExceeded {
+            dimension: "virtual_ms"
+            attempted: 101
+            limit: 100
+        },
+    )
+    let nine: Vec<u8> = Vec.filled(9, 0)
+    assert runner.apply(AgentEvent.NetworkResponse {
+        request_id: 1
+        status: 200
+        body: nine
+    }) == .Err(ReplayError.BudgetExceeded {
+        dimension: "network_bytes"
+        attempted: 9
+        limit: 8
+    })
+    assert runner.apply(AgentEvent.ForkWrite {
+        key: b"too_long_key".to_vec()
+        value: b"too_long_val".to_vec()
+    }) == .Err(ReplayError.BudgetExceeded {
+        dimension: "store_bytes"
+        attempted: 24
+        limit: 16
+    })
+    runner.apply(AgentEvent.DrawRandom)?
+    runner.apply(AgentEvent.DrawRandom)?
+    assert runner.apply(AgentEvent.DrawRandom) == .Err(ReplayError.BudgetExceeded {
+        dimension: "steps"
+        attempted: 3
+        limit: 2
+    })
+}

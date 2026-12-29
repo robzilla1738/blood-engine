@@ -1,0 +1,3942 @@
+namespace ae.wasm
+
+//! Control-stack validator for the implemented numeric instruction subset.
+//!
+//! Spec: WebAssembly 3.0 §3.2 (Types) and §3.4 (Instructions). After
+//! `unreachable`, the operand stack is polymorphic down to the current
+//! block height. A branch to a loop carries the loop parameters; a branch
+//! to a block, if, or function carries the results. f32 and f64 are numeric
+//! types. Non-trapping conversions, reinterpret, non-saturating truncating
+//! float-to-int conversions, and saturating truncations are checked here.
+//! `memory.fill`, `memory.copy`, and `memory.init` are checked here.
+//! `data.drop` empties one segment and does not write memory. `elem.drop`
+//! empties one element segment and does not write the table. `table.size`
+//! returns the selected table's length. `table.init` copies element items into
+//! a table of the same element type. `table.copy` copies slots within or between
+//! tables of one element type, including an overlapping range, and does not grow it. Passive
+//! element prefix `0x01` is stored and copied only by `table.init`. Prefix
+//! `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
+//! reject it. Prefix `0x04` is active on table 0 when every init expression
+//! is `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref.
+//! Prefix `0x05` is a passive segment of those expressions or of nullable externref
+//! expressions. Prefix `0x06` selects an existing table of the same element type.
+//! Prefix `0x07` is declarative. It is not copied. `table.init` and `elem.drop`
+//! reject it. `ref.null` writes a null slot of that element type. An active element segment is dropped
+//! after its instantiation copy. `table.grow` appends slots of that table's element type and
+//! returns the old length. A negative delta, an overflow, a new length above
+//! the declared maximum, or a failed reservation returns `-1` and writes
+//! nothing. `table.fill` writes a range of that table's element type and does not grow
+//! the table. Any other `0xFC` immediate is unsupported.
+//! `call_indirect` targets the selected funcref table. `return_call` replaces the
+//! current frame: the callee's results must match this function, and the
+//! operand stack is unreachable afterward. `return_call_indirect` does the
+//! same through that table. `call_ref` and `return_call_ref` call the funcref
+//! on the stack. A null traps. A signature mismatch traps. `return_call_ref`
+//! replaces the current frame the same way, and instructions after it do not
+//! run. `table.get` and `table.set` move that table's reference.
+//! `ref.null` pushes null. `ref.func` pushes a function index. `ref.is_null`
+//! returns 1 for null. Fixed-width SIMD vectors are validated here.
+
+/// Operatand type of one struct or array field: packed `i8`/`i16` storage is
+/// exchanged as `i32` on the operand stack.
+pub fn unpacked_storage(storage: StorageType) -> ValType {
+    match storage {
+        .Val(ty) => ty,
+        .I8 | .I16 => ValType.I32,
+    }
+}
+
+/// Top abstract heap of one heap type's hierarchy: the operand of a type
+/// test or cast is the nullable top of the target's hierarchy.
+pub fn top_of_heap(types: [DefType], heap: HeapType) -> AbstractHeap {
+    match heap {
+        .Abstract(ah) => match ah {
+            .Func | .NoFunc => AbstractHeap.Func,
+            .Extern | .NoExtern => AbstractHeap.Extern,
+            .Exn | .NoExn => AbstractHeap.Exn,
+            _ => AbstractHeap.Any,
+        },
+        .Index(index) => {
+            // Indexed types belong to the hierarchy of their composite kind:
+            // function types to func, struct and array types to any.
+            let at = match to_index(index) {
+                .Ok(v) => v,
+                .Err(_) => std.u64.MAX,
+            }
+            if at < types.len() {
+                match types[at].composite {
+                    .Func(_) => AbstractHeap.Func,
+                    _ => AbstractHeap.Any,
+                }
+            } else {
+                AbstractHeap.Any
+            }
+        }
+    }
+}
+
+/// Whether a field can be produced by `struct.new_default`: every numeric and
+/// nullable reference field defaults; non-null references do not.
+pub fn defaultable_storage(storage: StorageType) -> bool {
+    match storage {
+        .I8 | .I16 => true,
+        .Val(v) => match v {
+            .Ref(ty) => ty.nullable,
+            _ => true,
+        },
+    }
+}
+
+pub struct Body {
+    pub locals: Vec<LocalGroup>
+    pub ops: Vec<Op>
+    pub br_table: Vec<u32>
+    /// `try_table` catches. Each label depth is measured from that `try_table`.
+    pub catches: Vec<Catch>
+    /// `resume`-family `on` handlers. Each label depth is measured from the
+    /// resuming instruction.
+    pub resume_handlers: Vec<ResumeHandler>
+}
+
+/// One handler on a `resume`-family instruction.
+@derive(Copy, Eq)
+pub enum ResumeHandler {
+    /// `on $tag $label`. The label receives the tag's parameters and one
+    /// continuation reference.
+    Tag { tag: u32, label: u32 }
+    /// `on $tag switch`. The resuming continuation itself is switched through.
+    Switch { tag: u32 }
+}
+
+/// One handler on a `try_table`. `label` is a depth from that block.
+@derive(Copy, Eq)
+pub enum Catch {
+    /// `catch`. The label receives this tag's parameters.
+    Tag { tag: u32, label: u32 }
+    /// `catch_ref`. The label receives this tag's parameters and one exnref.
+    Ref { tag: u32, label: u32 }
+    /// `catch_all`. The label receives no values.
+    All { label: u32 }
+    /// `catch_all_ref`. The label receives one exnref and no payload values.
+    AllRef { label: u32 }
+}
+
+@derive(Copy, Eq)
+pub struct LocalGroup {
+    pub count: u32
+    pub ty: ValType
+}
+
+@derive(Copy, Eq)
+pub enum Stk {
+    Val(ValType)
+    /// Unknown type produced by the bottom of an unreachable polymorphic stack.
+    Unknown
+    /// A reference of unknown heap: `ref.as_non_null` and `br_on_null` produce
+    /// a reference even when the operand was polymorphic, so the value can
+    /// never satisfy a numeric operand later.
+    UnknownRef
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Func
+    Block
+    Loop
+    If
+    Try
+}
+
+pub struct Ctrl {
+    priv kind: Kind
+    priv params: Vec<ValType>
+    priv results: Vec<ValType>
+    priv height: u64
+    priv init_height: u64
+    priv unreachable: bool
+    priv op_at: u64
+    priv else_at: Option<u32>
+}
+
+pub struct Checker {
+    priv types: [DefType]
+    priv funcs: [Func]
+    priv memory_types: [MemType]
+    priv tables: [Table]
+    priv globals: [Global]
+    priv tags: [u32]
+    priv refs: Set<u32>
+    /// Element segment reference types in index order, for `array.new_elem`
+    /// and `array.init_elem` element-type matching.
+    priv elem_refs: [RefType]
+    priv params: Vec<ValType>
+    priv groups: Vec<LocalGroup>
+    priv stack: Vec<Stk>
+    priv ctrls: Vec<Ctrl>
+    priv initialized_locals: Set<u32>
+    priv init_stack: Vec<u32>
+    priv ops: Vec<Op>
+    priv br_table: Vec<u32>
+    priv catches: Vec<Catch>
+    priv resume_handlers: Vec<ResumeHandler>
+}
+
+pub fn compile(
+    types: [DefType],
+    funcs: [Func],
+    memory_types: [MemType],
+    tables: [Table],
+    globals: [Global],
+    tags: [u32],
+    refs: Set<u32>,
+    elem_refs: [RefType],
+    type_index: u32,
+    mut reader: Reader
+) -> Result<Body, Error> {
+    let func = func_type(types, type_index)?
+    for ty in func.params {
+        require_executable(types, ty)?
+    }
+    for ty in func.results {
+        require_executable(types, ty)?
+    }
+    let checker = Checker {
+        types: types,
+        funcs: funcs,
+        memory_types: memory_types,
+        tables: tables,
+        globals: globals,
+        tags: tags,
+        refs: refs.clone(),
+        elem_refs: elem_refs,
+        params: func.params.clone(),
+        groups: [],
+        stack: [],
+        ctrls: [],
+        initialized_locals: Set.new<u32>(),
+        init_stack: [],
+        ops: [],
+        br_table: [],
+        catches: [],
+        resume_handlers: []
+    }
+    checker.ctrls.push(Ctrl {
+        kind: Kind.Func,
+        params: [],
+        results: func.results.clone(),
+        height: 0,
+        init_height: 0,
+        unreachable: false,
+        op_at: 0,
+        else_at: .None
+    })
+    checker.parse_locals(mut reader)?
+    loop {
+        if checker.ctrls.is_empty() {
+            return .Err(Error.malformed(reader.abs(), "trailing instruction"))
+        }
+        let offset = reader.abs()
+        let opcode = reader.u8()?
+        if checker.instruction(mut reader, offset, opcode)? {
+            break
+        }
+    }
+    .Ok(Body {
+        locals: checker.groups,
+        ops: checker.ops,
+        br_table: checker.br_table,
+        catches: checker.catches,
+        resume_handlers: checker.resume_handlers
+    })
+}
+
+/// `memory.init` and `data.drop` data indices refer to segments in the data section.
+///
+/// The data count section is optional. A present count must equal the number
+/// of data segments. This check runs after
+/// both sections have been decoded and uses the segment vector, not the
+/// declared count.
+pub fn check_data_indices(funcs: [Func], data_count: u64) -> Result<(), Error> {
+    for func in funcs {
+        let .Defined(body) = func.kind else {
+            continue
+        }
+        for op in body.ops {
+            let data = match op {
+                .MemoryInit { data, .. } | .DataDrop(data) => data,
+                .ArrayNewData { data, .. } | .ArrayInitData { data, .. } => data,
+                _ => continue,
+            }
+            let index = data.to_u64()
+            if index >= data_count {
+                return .Err(Error.invalid_indexed("unknown data segment", data))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// `table.init` and `elem.drop` element indices refer to segments in the
+/// element section.
+///
+/// The check runs after that section has been decoded. A missing or
+/// out-of-range index is invalid. The range is checked before the mode.
+/// `ElemMode::Active` and `ElemMode::Passive` are valid, including an active
+/// segment that instantiation will drop. `ElemMode::Declarative` is
+/// `Error::invalid("passive element")`. `elem.drop` empties one segment and
+/// does not write the table. `table.init` also requires the segment's element
+/// type to match the table. A mismatch is `"type mismatch"` and writes nothing.
+pub fn check_elem_indices(
+    types: [DefType],
+    funcs: [Func],
+    elements: [ElemSegment],
+    tables: [Table]
+) -> Result<(), Error> {
+    for func in funcs {
+        let .Defined(body) = func.kind else {
+            continue
+        }
+        for op in body.ops {
+            let (elem, table): (u32, Option<u32>) = match op {
+                .TableInit { elem, table } => (elem, .Some(table)),
+                .ElemDrop(elem) => (elem, .None),
+                _ => continue,
+            }
+            let index = elem.to_u64()
+            if index >= elements.len() {
+                return .Err(Error.invalid_indexed("unknown elem segment", elem))
+            }
+            match elements[index].mode {
+                .Active { .. } | .Passive | .Declarative => {}
+            }
+            let table_index = match table {
+                .Some(t) => t,
+                .None => continue,
+            }
+            let table_at = to_index(table_index)?
+            if table_at >= tables.len() {
+                return .Err(Error.invalid_indexed("unknown table", table_index))
+            }
+            let segment_ty = ValType.Ref(RefType {
+                nullable: elements[index].nullable,
+                heap: elements[index].heap
+            })
+            let table_ref_ty = ValType.Ref(RefType {
+                nullable: tables[table_at].nullable,
+                heap: tables[table_at].heap
+            })
+            if tables[table_at].kind != elements[index].kind
+                || !val_subtype(types, segment_ty, table_ref_ty)
+            {
+                return .Err(Error.invalid("type mismatch"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn func_type(types: [DefType], index: u32) -> Result<FuncType, Error> {
+    let at = to_index(index)?
+    if at >= types.len() {
+        return .Err(Error.invalid("type index"))
+    }
+    match types[at].composite {
+        .Func(func) => .Ok(func.clone()),
+        _ => .Err(Error.invalid("function type")),
+    }
+}
+
+pub fn require_num(ty: ValType) -> Result<(), Error> {
+    if ty.is_num() {
+        .Ok(())
+    } else {
+        .Err(Error.unsupported("non-integer value"))
+    }
+}
+
+/// A function parameter or result may be a number, a funcref, or an exnref.
+pub fn require_executable(types: [DefType], ty: ValType) -> Result<(), Error> {
+    if executable_type(types, ty) {
+        .Ok(())
+    } else {
+        .Err(Error.unsupported("non-integer function"))
+    }
+}
+
+pub fn nullable_exnref() -> ValType {
+    ValType.Ref(RefType {
+        nullable: true,
+        heap: HeapType.Abstract(AbstractHeap.Exn)
+    })
+}
+
+pub fn nonnull_exnref() -> ValType {
+    ValType.Ref(RefType {
+        nullable: false,
+        heap: HeapType.Abstract(AbstractHeap.Exn)
+    })
+}
+
+pub fn stk_of(types: [DefType], ty: ValType) -> Result<Stk, Error> {
+    match ty {
+        .I32 | .I64 | .F32 | .F64 | .V128 => .Ok(Stk.Val(ty)),
+        .Ref(_) => {
+            check_valtype_heap(types, ty)?
+            if executable_type(types, ty) {
+                .Ok(Stk.Val(ty))
+            } else {
+                .Err(Error.unsupported("non-integer value"))
+            }
+        }
+    }
+}
+
+/// Reference subtyping, with unreachable-stack unknowns accepted polymorphically.
+pub fn accepts(types: [DefType], actual: Stk, expected: Stk) -> bool {
+    match (actual, expected) {
+        (.Unknown, _) | (_, .Unknown) => true,
+        (.UnknownRef, .Val(.Ref(_))) => true,
+        (.UnknownRef, .UnknownRef) => true,
+        (.UnknownRef, _) => false,
+        (.Val(_), .UnknownRef) => true,
+        (.Val(a), .Val(b)) => val_subtype(types, a, b),
+    }
+}
+
+pub fn Checker.parse_locals(mut c: Checker, mut reader: Reader) -> Result<(), Error> {
+    let count = reader.vec_len()?
+    let param_len = c.params.len()
+    if param_len > std.u32.MAX.to_u64() {
+        return .Err(Error.resource("locals"))
+    }
+    let total = param_len.to_u32()
+    for _ in 0..count {
+        let group = reader.u32()?
+        let ty = parse_valtype(mut reader)?
+        check_valtype_heap(c.types, ty)?
+        // Locals are initialized with their type's default value. Every
+        // nullable reference is defaultable, including a nullable concrete
+        // function-reference type; non-null references are not defaultable.
+        // Whether an indexed heap type belongs to the executable function
+        // hierarchy is necessarily module-type-aware here.
+        let reference = match ty {
+            .Ref(_) => executable_type(c.types, ty),
+            _ => false,
+        }
+        if ty != ValType.V128 && !reference {
+            require_num(ty)?
+        }
+        if group > std.u32.MAX - total {
+            return .Err(Error.malformed(0, "too many locals"))
+        }
+        total += group
+        c.groups.push(LocalGroup { count: group, ty: ty })
+    }
+    .Ok(())
+}
+
+/// The function type index wrapped by continuation type `index`.
+pub fn Checker.cont_func_type(c: Checker, index: u32) -> Result<u32, Error> {
+    let at = to_index(index)?
+    if at >= c.types.len() {
+        return .Err(Error.invalid("unknown type"))
+    }
+    match c.types[at].composite {
+        .Cont(func) => .Ok(func),
+        _ => .Err(Error.invalid("non-continuation type")),
+    }
+}
+
+/// The function type of tag `index`.
+pub fn Checker.tag_type(c: Checker, index: u32) -> Result<FuncType, Error> {
+    let at = to_index(index)?
+    if at >= c.tags.len() {
+        return .Err(Error.invalid("unknown tag"))
+    }
+    let type_index = c.tags[at]
+    func_type(c.types, type_index)
+}
+
+pub fn Checker.instruction(
+    mut c: Checker,
+    mut reader: Reader,
+    offset: u64,
+    opcode: u8
+) -> Result<bool, Error> {
+    match opcode {
+        0xE0 => {
+            // cont.new $ct — pops a funcref of the wrapped type, pushes (ref $ct).
+            let index = reader.u32()?
+            let wrapped_type = c.cont_func_type(index)?
+            let param = ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(wrapped_type)
+            })
+            c.pop_expect(param)?
+            c.push_val(ValType.Ref(RefType {
+                nullable: false,
+                heap: HeapType.Index(index)
+            }))?
+            c.ops.push(Op.ContNew(index))
+            .Ok(false)
+        }
+        0xE1 => {
+            // cont.bind $ct1 $ct2
+            let source = reader.u32()?
+            let target = reader.u32()?
+            let source_func = c.cont_func_type(source)?
+            let target_func = c.cont_func_type(target)?
+            let source_sig = func_type(c.types, source_func)?
+            let target_sig = func_type(c.types, target_func)?
+            if source_sig.params.len() < target_sig.params.len() {
+                return .Err(Error.invalid("type mismatch in continuation arguments"))
+            }
+            let split = source_sig.params.len() - target_sig.params.len()
+            let bound = source_sig.params.slice(0, split)
+            let rest = source_sig.params.slice(split, source_sig.params.len())
+            // The residual source type must match the target type as a
+            // function: target parameters are contravariant subtypes of
+            // the residual parameters, source results covariant subtypes
+            // of the target results.
+            let params_match = rest.len() == target_sig.params.len()
+            if params_match {
+                for i in 0..rest.len() {
+                    if !val_subtype(c.types, target_sig.params[i], rest[i]) {
+                        params_match = false
+                        break
+                    }
+                }
+            }
+            let results_match = source_sig.results.len() == target_sig.results.len()
+            if results_match {
+                for i in 0..source_sig.results.len() {
+                    if !val_subtype(c.types, source_sig.results[i], target_sig.results[i]) {
+                        results_match = false
+                        break
+                    }
+                }
+            }
+            if !params_match || !results_match {
+                return .Err(Error.invalid("type mismatch in continuation types"))
+            }
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(source)
+            }))?
+            let i = bound.len()
+            while i > 0 {
+                i -= 1
+                c.pop_expect(bound[i])?
+            }
+            c.push_val(ValType.Ref(RefType {
+                nullable: false,
+                heap: HeapType.Index(target)
+            }))?
+            c.ops.push(Op.ContBind(source, target))
+            .Ok(false)
+        }
+        0xE2 => {
+            // suspend $tag
+            let index = reader.u32()?
+            let tag_type = c.tag_type(index)?
+            let i = tag_type.params.len()
+            while i > 0 {
+                i -= 1
+                c.pop_expect(tag_type.params[i])?
+            }
+            for ty in tag_type.results {
+                c.push_val(ty)?
+            }
+            c.ops.push(Op.Suspend(index))
+            .Ok(false)
+        }
+        _ if opcode >= 0xE3 && opcode <= 0xE5 => {
+            // resume-family with a handler table.
+            let cont = reader.u32()?
+            let tag: Option<u32> = if opcode == 0xE4 {
+                .Some(reader.u32()?)
+            } else {
+                .None
+            }
+            let count = reader.u32()?
+            let start = count_u32(c.resume_handlers.len())?
+            let raw_handlers: Vec<ResumeHandler> = []
+            for _ in 0..count {
+                let kind = reader.u8()?
+                let handler_tag = reader.u32()?
+                match kind {
+                    0x00 => {
+                        let label = reader.u32()?
+                        raw_handlers.push(ResumeHandler.Tag {
+                            tag: handler_tag,
+                            label: label
+                        })
+                    }
+                    0x01 => {
+                        raw_handlers.push(ResumeHandler.Switch { tag: handler_tag })
+                    }
+                    _ => return .Err(Error.malformed(reader.abs(), "malformed on clause")),
+                }
+            }
+            let len = count_u32(raw_handlers.len())?
+            let cont_func = c.cont_func_type(cont)?
+            let sig = func_type(c.types, cont_func)?
+            for handler in raw_handlers {
+                match handler {
+                    .Tag { tag, label } => {
+                        let tag_sig = c.tag_type(tag)?
+                        let label_types = c.label_types(label)?
+                        if label_types.len() == 0 {
+                            return .Err(Error.invalid("type mismatch"))
+                        }
+                        let cont_ref = match label_types[label_types.len() - 1] {
+                            .Ref(r) => r,
+                            _ => return .Err(Error.invalid("type mismatch")),
+                        }
+                        let cont_index = match cont_ref.heap {
+                            .Index(index) => index,
+                            _ => return .Err(Error.invalid("type mismatch")),
+                        }
+                        let wrapped = c.cont_func_type(cont_index)?
+                        let wrapped_sig = func_type(c.types, wrapped)?
+                        // The captured continuation must map the tag's
+                        // results to the resume's results.
+                        let continuation_ok = wrapped_sig.params.len() == tag_sig.results.len()
+                            && wrapped_sig.results.len() == sig.results.len()
+                        let continuation_ok = if continuation_ok {
+                            let aligned = true
+                            for i in 0..tag_sig.results.len() {
+                                if !val_subtype(
+                                    c.types,
+                                    wrapped_sig.params[i],
+                                    tag_sig.results[i]
+                                ) {
+                                    aligned = false
+                                    break
+                                }
+                            }
+                            aligned
+                        } else {
+                            false
+                        }
+                        let continuation_ok = if continuation_ok {
+                            let aligned = true
+                            for i in 0..sig.results.len() {
+                                if !val_subtype(
+                                    c.types,
+                                    sig.results[i],
+                                    wrapped_sig.results[i]
+                                ) {
+                                    aligned = false
+                                    break
+                                }
+                            }
+                            aligned
+                        } else {
+                            false
+                        }
+                        if !continuation_ok {
+                            return .Err(Error.invalid("type mismatch in continuation type"))
+                        }
+                        // The label accepts the tag parameters plus the
+                        // continuation reference.
+                        if label_types.len() != tag_sig.params.len() + 1 {
+                            return .Err(Error.invalid("type mismatch"))
+                        }
+                        for i in 0..tag_sig.params.len() {
+                            if !val_subtype(c.types, tag_sig.params[i], label_types[i]) {
+                                return .Err(Error.invalid("type mismatch"))
+                            }
+                        }
+                        if !val_subtype(
+                            c.types,
+                            ValType.Ref(cont_ref),
+                            label_types[tag_sig.params.len()]
+                        ) {
+                            return .Err(Error.invalid("type mismatch"))
+                        }
+                    }
+                    .Switch { tag } => {
+                        let tag_sig = c.tag_type(tag)?
+                        if tag_sig.params.len() != 0 {
+                            return .Err(Error.invalid("type mismatch tag type"))
+                        }
+                    }
+                }
+                c.resume_handlers.push(handler)
+            }
+            // The continuation reference is the top operand: pop it
+            // first, then the values beneath it.
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(cont)
+            }))?
+            if opcode == 0xE5 {
+                c.pop_expect(ValType.Ref(RefType {
+                    nullable: true,
+                    heap: HeapType.Abstract(AbstractHeap.Exn)
+                }))?
+            }
+            match tag {
+                .Some(tag_index) => {
+                    let tag_sig = c.tag_type(tag_index)?
+                    let i = tag_sig.params.len()
+                    while i > 0 {
+                        i -= 1
+                        c.pop_expect(tag_sig.params[i])?
+                    }
+                }
+                .None => {}
+            }
+            if opcode == 0xE3 {
+                let i = sig.params.len()
+                while i > 0 {
+                    i -= 1
+                    c.pop_expect(sig.params[i])?
+                }
+            }
+            for ty in sig.results {
+                c.push_val(ty)?
+            }
+            let op = if opcode == 0xE3 {
+                Op.Resume {
+                    cont: cont,
+                    handler_start: start,
+                    handler_len: len
+                }
+            } else if opcode == 0xE4 {
+                let tag_index = match tag {
+                    .Some(t) => t,
+                    .None => 0,
+                }
+                Op.ResumeThrow {
+                    cont: cont,
+                    tag: tag_index,
+                    handler_start: start,
+                    handler_len: len
+                }
+            } else {
+                Op.ResumeThrowRef {
+                    cont: cont,
+                    handler_start: start,
+                    handler_len: len
+                }
+            }
+            c.ops.push(op)
+            .Ok(false)
+        }
+        0xE6 => {
+            // switch $ct $tag. The continuation type's final parameter
+            // must itself be a continuation reference; the tag must have
+            // empty parameters, and result types must compose.
+            let cont = reader.u32()?
+            let tag = reader.u32()?
+            let cont_func = c.cont_func_type(cont)?
+            let sig = func_type(c.types, cont_func)?
+            if sig.params.len() == 0 {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            let inner_ref = match sig.params[sig.params.len() - 1] {
+                .Ref(r) => r,
+                _ => return .Err(Error.invalid("type mismatch")),
+            }
+            let inner_cont = match inner_ref.heap {
+                .Index(index) => index,
+                _ => return .Err(Error.invalid("type mismatch")),
+            }
+            let inner_func = c.cont_func_type(inner_cont)?
+            let inner_sig = func_type(c.types, inner_func)?
+            let tag_sig = c.tag_type(tag)?
+            if tag_sig.params.len() != 0 {
+                return .Err(Error.invalid("type mismatch in switch tag"))
+            }
+            let results_compose = sig.results.len() == tag_sig.results.len()
+                && tag_sig.results.len() == inner_sig.results.len()
+            if results_compose {
+                for i in 0..sig.results.len() {
+                    if !val_subtype(c.types, sig.results[i], tag_sig.results[i]) {
+                        results_compose = false
+                        break
+                    }
+                }
+            }
+            if results_compose {
+                for i in 0..tag_sig.results.len() {
+                    if !val_subtype(c.types, tag_sig.results[i], inner_sig.results[i]) {
+                        results_compose = false
+                        break
+                    }
+                }
+            }
+            if !results_compose {
+                return .Err(Error.invalid("type mismatch in continuation types"))
+            }
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(cont)
+            }))?
+            let i = sig.params.len() - 1
+            while i > 0 {
+                i -= 1
+                c.pop_expect(sig.params[i])?
+            }
+            for ty in inner_sig.params {
+                c.push_val(ty)?
+            }
+            c.ops.push(Op.Switch(cont, tag))
+            .Ok(false)
+        }
+        0x00 => {
+            c.ops.push(Op.Unreachable)
+            c.mark_unreachable()?
+            .Ok(false)
+        }
+        0x01 => {
+            c.ops.push(Op.Nop)
+            .Ok(false)
+        }
+        0x02 => {
+            let (params, results) = c.block_type(mut reader)?
+            c.push_block(Kind.Block, params, results)?
+            .Ok(false)
+        }
+        0x03 => {
+            let (params, results) = c.block_type(mut reader)?
+            c.push_block(Kind.Loop, params, results)?
+            .Ok(false)
+        }
+        0x04 => {
+            let (params, results) = c.block_type(mut reader)?
+            c.pop_expect(ValType.I32)?
+            c.push_block(Kind.If, params, results)?
+            .Ok(false)
+        }
+        0x05 => c.finish_else(),
+        0x08 => c.throw(mut reader),
+        0x0A => c.throw_ref(),
+        0x0B => c.finish_end(),
+        0x0C => {
+            let label = reader.u32()?
+            c.branch(label, false)?
+            c.ops.push(Op.Br(label))
+            .Ok(false)
+        }
+        0x0D => {
+            let label = reader.u32()?
+            c.pop_expect(ValType.I32)?
+            let types = c.label_types(label)?
+            c.pop_types(types)?
+            c.push_types(types)?
+            c.ops.push(Op.BrIf(label))
+            .Ok(false)
+        }
+        0x0E => c.br_table(mut reader),
+        0x0F => {
+            let raw_depth = if c.ctrls.len() > 0 {
+                c.ctrls.len() - 1
+            } else {
+                0
+            }
+            if raw_depth > std.u32.MAX.to_u64() {
+                return .Err(Error.resource("label"))
+            }
+            let depth = raw_depth.to_u32()
+            c.branch(depth, false)?
+            c.ops.push(Op.Return)
+            .Ok(false)
+        }
+        0x10 => {
+            let index = reader.u32()?
+            c.call(index)?
+            .Ok(false)
+        }
+        0x11 => {
+            let type_index = reader.u32()?
+            let table_index = reader.u32()?
+            c.call_indirect(type_index, table_index)?
+            .Ok(false)
+        }
+        0x12 => {
+            let index = reader.u32()?
+            c.return_call(index)?
+            .Ok(false)
+        }
+        0x13 => {
+            let type_index = reader.u32()?
+            let table_index = reader.u32()?
+            c.return_call_indirect(type_index, table_index)?
+            .Ok(false)
+        }
+        0x14 => {
+            let type_index = reader.u32()?
+            c.call_ref(type_index)?
+            .Ok(false)
+        }
+        0x15 => {
+            let type_index = reader.u32()?
+            c.return_call_ref(type_index)?
+            .Ok(false)
+        }
+        0x1A => {
+            c.pop_any()?
+            c.ops.push(Op.Drop)
+            .Ok(false)
+        }
+        0x1B => {
+            c.select_untyped()?
+            .Ok(false)
+        }
+        0x1C => {
+            c.select_typed(mut reader)?
+            .Ok(false)
+        }
+        0x1F => c.try_table(mut reader),
+        0x20 => {
+            let index = reader.u32()?
+            let ty = c.local_ty(index)?
+            c.require_local_init(index, ty)?
+            c.push_val(ty)?
+            c.ops.push(Op.LocalGet(index))
+            .Ok(false)
+        }
+        0x21 => {
+            let index = reader.u32()?
+            let ty = c.local_ty(index)?
+            c.pop_expect(ty)?
+            c.set_local_init(index)
+            c.ops.push(Op.LocalSet(index))
+            .Ok(false)
+        }
+        0x22 => {
+            let index = reader.u32()?
+            let ty = c.local_ty(index)?
+            c.pop_expect(ty)?
+            c.set_local_init(index)
+            c.push_val(ty)?
+            c.ops.push(Op.LocalTee(index))
+            .Ok(false)
+        }
+        0x23 => {
+            let index = reader.u32()?
+            let ty = c.global_ty(index)?
+            c.push_val(ty)?
+            c.ops.push(Op.GlobalGet(index))
+            .Ok(false)
+        }
+        0x24 => {
+            let index = reader.u32()?
+            let at = to_index(index)?
+            if at >= c.globals.len() {
+                return .Err(Error.invalid("global index"))
+            }
+            if !c.globals[at].ty.mutable {
+                return .Err(Error.invalid("immutable global"))
+            }
+            c.pop_expect(c.globals[at].ty.ty)?
+            c.ops.push(Op.GlobalSet(index))
+            .Ok(false)
+        }
+        0x25 => c.table_get(mut reader),
+        0x26 => c.table_set(mut reader),
+        _ if opcode >= 0x28 && opcode <= 0x3E => c.memory(mut reader, opcode),
+        0x3F => {
+            let index = reader.u32()?
+            let mem_ty = c.memory_type(index)?
+            c.push_val(mem_ty.index_type())?
+            c.ops.push(Op.MemorySize(index))
+            .Ok(false)
+        }
+        0x40 => {
+            let index = reader.u32()?
+            let mem_ty = c.memory_type(index)?
+            let ty = mem_ty.index_type()
+            c.pop_expect(ty)?
+            c.push_val(ty)?
+            c.ops.push(Op.MemoryGrow(index))
+            .Ok(false)
+        }
+        0x41 => {
+            let value = reader.s32()?
+            c.push_val(ValType.I32)?
+            c.ops.push(Op.I32Const(value.to_u32()))
+            .Ok(false)
+        }
+        0x42 => {
+            let value = reader.s64()?
+            c.push_val(ValType.I64)?
+            c.ops.push(Op.I64Const(value.to_u64()))
+            .Ok(false)
+        }
+        0x43 => {
+            let bits = reader.f32_bits()?
+            c.push_val(ValType.F32)?
+            c.ops.push(Op.F32Const(bits))
+            .Ok(false)
+        }
+        0x44 => {
+            let bits = reader.f64_bits()?
+            c.push_val(ValType.F64)?
+            c.ops.push(Op.F64Const(bits))
+            .Ok(false)
+        }
+        0x45 => c.un(Width.I32, Un.Eqz),
+        0x46 => c.cmp(Width.I32, Cmp.Eq),
+        0x47 => c.cmp(Width.I32, Cmp.Ne),
+        0x48 => c.cmp(Width.I32, Cmp.LtS),
+        0x49 => c.cmp(Width.I32, Cmp.LtU),
+        0x4A => c.cmp(Width.I32, Cmp.GtS),
+        0x4B => c.cmp(Width.I32, Cmp.GtU),
+        0x4C => c.cmp(Width.I32, Cmp.LeS),
+        0x4D => c.cmp(Width.I32, Cmp.LeU),
+        0x4E => c.cmp(Width.I32, Cmp.GeS),
+        0x4F => c.cmp(Width.I32, Cmp.GeU),
+        0x50 => c.un(Width.I64, Un.Eqz),
+        0x51 => c.cmp(Width.I64, Cmp.Eq),
+        0x52 => c.cmp(Width.I64, Cmp.Ne),
+        0x53 => c.cmp(Width.I64, Cmp.LtS),
+        0x54 => c.cmp(Width.I64, Cmp.LtU),
+        0x55 => c.cmp(Width.I64, Cmp.GtS),
+        0x56 => c.cmp(Width.I64, Cmp.GtU),
+        0x57 => c.cmp(Width.I64, Cmp.LeS),
+        0x58 => c.cmp(Width.I64, Cmp.LeU),
+        0x59 => c.cmp(Width.I64, Cmp.GeS),
+        0x5A => c.cmp(Width.I64, Cmp.GeU),
+        0x5B => c.fcmp(FloatWidth.F32, FloatCmp.Eq),
+        0x5C => c.fcmp(FloatWidth.F32, FloatCmp.Ne),
+        0x5D => c.fcmp(FloatWidth.F32, FloatCmp.Lt),
+        0x5E => c.fcmp(FloatWidth.F32, FloatCmp.Gt),
+        0x5F => c.fcmp(FloatWidth.F32, FloatCmp.Le),
+        0x60 => c.fcmp(FloatWidth.F32, FloatCmp.Ge),
+        0x61 => c.fcmp(FloatWidth.F64, FloatCmp.Eq),
+        0x62 => c.fcmp(FloatWidth.F64, FloatCmp.Ne),
+        0x63 => c.fcmp(FloatWidth.F64, FloatCmp.Lt),
+        0x64 => c.fcmp(FloatWidth.F64, FloatCmp.Gt),
+        0x65 => c.fcmp(FloatWidth.F64, FloatCmp.Le),
+        0x66 => c.fcmp(FloatWidth.F64, FloatCmp.Ge),
+        0x67 => c.un(Width.I32, Un.Clz),
+        0x68 => c.un(Width.I32, Un.Ctz),
+        0x69 => c.un(Width.I32, Un.Popcnt),
+        0x6A => c.bin(Width.I32, Bin.Add),
+        0x6B => c.bin(Width.I32, Bin.Sub),
+        0x6C => c.bin(Width.I32, Bin.Mul),
+        0x6D => c.bin(Width.I32, Bin.DivS),
+        0x6E => c.bin(Width.I32, Bin.DivU),
+        0x6F => c.bin(Width.I32, Bin.RemS),
+        0x70 => c.bin(Width.I32, Bin.RemU),
+        0x71 => c.bin(Width.I32, Bin.And),
+        0x72 => c.bin(Width.I32, Bin.Or),
+        0x73 => c.bin(Width.I32, Bin.Xor),
+        0x74 => c.bin(Width.I32, Bin.Shl),
+        0x75 => c.bin(Width.I32, Bin.ShrS),
+        0x76 => c.bin(Width.I32, Bin.ShrU),
+        0x77 => c.bin(Width.I32, Bin.Rotl),
+        0x78 => c.bin(Width.I32, Bin.Rotr),
+        0x79 => c.un(Width.I64, Un.Clz),
+        0x7A => c.un(Width.I64, Un.Ctz),
+        0x7B => c.un(Width.I64, Un.Popcnt),
+        0x7C => c.bin(Width.I64, Bin.Add),
+        0x7D => c.bin(Width.I64, Bin.Sub),
+        0x7E => c.bin(Width.I64, Bin.Mul),
+        0x7F => c.bin(Width.I64, Bin.DivS),
+        0x80 => c.bin(Width.I64, Bin.DivU),
+        0x81 => c.bin(Width.I64, Bin.RemS),
+        0x82 => c.bin(Width.I64, Bin.RemU),
+        0x83 => c.bin(Width.I64, Bin.And),
+        0x84 => c.bin(Width.I64, Bin.Or),
+        0x85 => c.bin(Width.I64, Bin.Xor),
+        0x86 => c.bin(Width.I64, Bin.Shl),
+        0x87 => c.bin(Width.I64, Bin.ShrS),
+        0x88 => c.bin(Width.I64, Bin.ShrU),
+        0x89 => c.bin(Width.I64, Bin.Rotl),
+        0x8A => c.bin(Width.I64, Bin.Rotr),
+        0x8B => c.f_un(FloatWidth.F32, FloatUn.Abs),
+        0x8C => c.f_un(FloatWidth.F32, FloatUn.Neg),
+        0x8D => c.f_un(FloatWidth.F32, FloatUn.Ceil),
+        0x8E => c.f_un(FloatWidth.F32, FloatUn.Floor),
+        0x8F => c.f_un(FloatWidth.F32, FloatUn.Trunc),
+        0x90 => c.f_un(FloatWidth.F32, FloatUn.Nearest),
+        0x91 => c.f_un(FloatWidth.F32, FloatUn.Sqrt),
+        0x92 => c.fbin(FloatWidth.F32, FloatBin.Add),
+        0x93 => c.fbin(FloatWidth.F32, FloatBin.Sub),
+        0x94 => c.fbin(FloatWidth.F32, FloatBin.Mul),
+        0x95 => c.fbin(FloatWidth.F32, FloatBin.Div),
+        0x96 => c.fbin(FloatWidth.F32, FloatBin.Min),
+        0x97 => c.fbin(FloatWidth.F32, FloatBin.Max),
+        0x98 => c.fbin(FloatWidth.F32, FloatBin.CopySign),
+        0x99 => c.f_un(FloatWidth.F64, FloatUn.Abs),
+        0x9A => c.f_un(FloatWidth.F64, FloatUn.Neg),
+        0x9B => c.f_un(FloatWidth.F64, FloatUn.Ceil),
+        0x9C => c.f_un(FloatWidth.F64, FloatUn.Floor),
+        0x9D => c.f_un(FloatWidth.F64, FloatUn.Trunc),
+        0x9E => c.f_un(FloatWidth.F64, FloatUn.Nearest),
+        0x9F => c.f_un(FloatWidth.F64, FloatUn.Sqrt),
+        0xA0 => c.fbin(FloatWidth.F64, FloatBin.Add),
+        0xA1 => c.fbin(FloatWidth.F64, FloatBin.Sub),
+        0xA2 => c.fbin(FloatWidth.F64, FloatBin.Mul),
+        0xA3 => c.fbin(FloatWidth.F64, FloatBin.Div),
+        0xA4 => c.fbin(FloatWidth.F64, FloatBin.Min),
+        0xA5 => c.fbin(FloatWidth.F64, FloatBin.Max),
+        0xA6 => c.fbin(FloatWidth.F64, FloatBin.CopySign),
+        0xA7 => c.cvt(Cvt.WrapI64),
+        0xA8 => c.cvt(Cvt.I32TruncF32S),
+        0xA9 => c.cvt(Cvt.I32TruncF32U),
+        0xAA => c.cvt(Cvt.I32TruncF64S),
+        0xAB => c.cvt(Cvt.I32TruncF64U),
+        0xAC => c.cvt(Cvt.ExtendI32S),
+        0xAD => c.cvt(Cvt.ExtendI32U),
+        0xAE => c.cvt(Cvt.I64TruncF32S),
+        0xAF => c.cvt(Cvt.I64TruncF32U),
+        0xB0 => c.cvt(Cvt.I64TruncF64S),
+        0xB1 => c.cvt(Cvt.I64TruncF64U),
+        0xB2 => c.cvt(Cvt.F32ConvertI32S),
+        0xB3 => c.cvt(Cvt.F32ConvertI32U),
+        0xB4 => c.cvt(Cvt.F32ConvertI64S),
+        0xB5 => c.cvt(Cvt.F32ConvertI64U),
+        0xB6 => c.cvt(Cvt.F32DemoteF64),
+        0xB7 => c.cvt(Cvt.F64ConvertI32S),
+        0xB8 => c.cvt(Cvt.F64ConvertI32U),
+        0xB9 => c.cvt(Cvt.F64ConvertI64S),
+        0xBA => c.cvt(Cvt.F64ConvertI64U),
+        0xBB => c.cvt(Cvt.F64PromoteF32),
+        0xBC => c.cvt(Cvt.I32ReinterpretF32),
+        0xBD => c.cvt(Cvt.I64ReinterpretF64),
+        0xBE => c.cvt(Cvt.F32ReinterpretI32),
+        0xBF => c.cvt(Cvt.F64ReinterpretI64),
+        0xC0 => c.cvt(Cvt.I32Extend8S),
+        0xC1 => c.cvt(Cvt.I32Extend16S),
+        0xC2 => c.cvt(Cvt.I64Extend8S),
+        0xC3 => c.cvt(Cvt.I64Extend16S),
+        0xC4 => c.cvt(Cvt.I64Extend32S),
+        0xD0 => c.ref_null(mut reader, offset),
+        0xD1 => c.ref_is_null(),
+        0xD2 => c.ref_func(mut reader),
+        0xD3 => c.ref_eq(),
+        0xD4 => c.ref_as_non_null(),
+        0xD5 => c.br_on_null(mut reader),
+        0xD6 => c.br_on_non_null(mut reader),
+        0xFB => c.gc_prefixed(mut reader),
+        0xFC => c.trunc_sat(mut reader),
+        0xFD => c.simd(mut reader, offset),
+        0xFE => c.atomic(mut reader),
+        _ => {
+            if unsupported_opcode(opcode) {
+                .Err(Error.unsupported("instruction"))
+            } else {
+                let detail: str = "illegal opcode "
+                std.text.push_hex_u64(mut detail, opcode.to_u64(), 2)
+                .Err(Error.malformed_owned(offset, detail))
+            }
+        }
+    }
+}
+
+/// Spec: WebAssembly 3.0 §5.4.2 (Control Instructions, block types).
+pub fn Checker.block_type(
+    c: Checker,
+    mut reader: Reader
+) -> Result<(Vec<ValType>, Vec<ValType>), Error> {
+    let offset = reader.abs()
+    let peeked = reader.peek()?
+    match peeked {
+        0x40 => {
+            reader.u8()?
+            let params: Vec<ValType> = []
+            let results: Vec<ValType> = []
+            .Ok((params, results))
+        }
+        v if v == 0x63
+            || v == 0x64
+            || (v >= 0x68 && v <= 0x75)
+            || (v >= 0x7B && v <= 0x7F) =>
+        {
+            let ty = parse_valtype(mut reader)?
+            check_valtype_heap(c.types, ty)?
+            require_executable(c.types, ty)?
+            let params: Vec<ValType> = []
+            let results: Vec<ValType> = [ty]
+            .Ok((params, results))
+        }
+        _ => {
+            let raw = reader.s33()?
+            if raw < 0 || raw > std.u32.MAX.to_i64() {
+                return .Err(Error.malformed(offset, "block type"))
+            }
+            let index = raw.to_u32()
+            let func = func_type(c.types, index)?
+            for ty in func.params {
+                stk_of(c.types, ty)?
+            }
+            for ty in func.results {
+                stk_of(c.types, ty)?
+            }
+            .Ok((func.params.clone(), func.results.clone()))
+        }
+    }
+}
+
+pub fn Checker.push_block(
+    mut c: Checker,
+    kind: Kind,
+    params: Vec<ValType>,
+    results: Vec<ValType>
+) -> Result<(), Error> {
+    c.pop_types(params)?
+    let height = c.stack.len()
+    let init_height = c.init_stack.len()
+    let op_at = c.ops.len()
+    let param_count = count_u32(params.len())?
+    let result_count = count_u32(results.len())?
+    let op = match kind {
+        .Block => Op.Block {
+            params: param_count,
+            results: result_count,
+            end: 0
+        },
+        .Loop => Op.Loop {
+            params: param_count,
+            results: result_count,
+            end: 0
+        },
+        .If => Op.If {
+            params: param_count,
+            results: result_count,
+            else_at: 0,
+            end: 0,
+            has_else: false
+        },
+        .Try => Op.TryTable {
+            params: param_count,
+            results: result_count,
+            end: 0,
+            catch_start: 0,
+            catch_len: 0
+        },
+        .Func => return .Err(Error.broken("block")),
+    }
+    c.ops.push(op)
+    c.ctrls.push(Ctrl {
+        kind: kind,
+        params: params.clone(),
+        results: results.clone(),
+        height: height,
+        init_height: init_height,
+        unreachable: false,
+        op_at: op_at,
+        else_at: .None
+    })
+    c.push_types(params)?
+    .Ok(())
+}
+
+pub fn Checker.finish_else(mut c: Checker) -> Result<bool, Error> {
+    let ctrl_len = c.ctrls.len()
+    if ctrl_len == 0 {
+        return .Err(Error.broken("control"))
+    }
+    let ctrl_at = ctrl_len - 1
+    // The reference decoder terminates every instruction block at an
+    // `else` byte and then requires `end`; only an if without an else arm
+    // may consume it. Everywhere else the byte is a malformed end marker.
+    if c.ctrls[ctrl_at].kind != Kind.If || c.ctrls[ctrl_at].else_at.is_some() {
+        return .Err(Error.malformed(0, "END opcode expected"))
+    }
+    let results = c.ctrls[ctrl_at].results.clone()
+    let params = c.ctrls[ctrl_at].params.clone()
+    let height = c.ctrls[ctrl_at].height
+    let op_at = c.ctrls[ctrl_at].op_at
+    c.pop_types(results)?
+    if c.stack.len() != height {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    let else_at = count_u32(c.ops.len())?
+    c.ops.push(Op.Else)
+    if op_at >= c.ops.len() {
+        return .Err(Error.broken("if"))
+    }
+    let old_op = c.ops[op_at]
+    match old_op {
+        .If { params: p, results: r, else_at: _, end, has_else: _ } => {
+            c.ops[op_at] = Op.If {
+                params: p,
+                results: r,
+                else_at: else_at,
+                end: end,
+                has_else: true
+            }
+        }
+        _ => return .Err(Error.broken("if")),
+    }
+    let len = c.ctrls.len()
+    if len == 0 {
+        return .Err(Error.broken("control"))
+    }
+    let init_height = c.ctrls[len - 1].init_height
+    c.reset_locals(init_height)
+    let len = c.ctrls.len()
+    if len == 0 {
+        return .Err(Error.broken("control"))
+    }
+    c.ctrls[len - 1].else_at = .Some(else_at)
+    c.ctrls[len - 1].unreachable = false
+    c.stack.truncate(height)
+    c.push_types(params)?
+    .Ok(false)
+}
+
+pub fn Checker.finish_end(mut c: Checker) -> Result<bool, Error> {
+    let ctrl_len = c.ctrls.len()
+    if ctrl_len == 0 {
+        return .Err(Error.broken("control"))
+    }
+    let ctrl_at = ctrl_len - 1
+    if c.ctrls[ctrl_at].kind == Kind.If
+        && c.ctrls[ctrl_at].else_at.is_none()
+        && c.ctrls[ctrl_at].params != c.ctrls[ctrl_at].results
+    {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    let results = c.ctrls[ctrl_at].results.clone()
+    let height = c.ctrls[ctrl_at].height
+    let init_height = c.ctrls[ctrl_at].init_height
+    let kind = c.ctrls[ctrl_at].kind
+    let op_at = c.ctrls[ctrl_at].op_at
+    c.pop_types(results)?
+    if c.stack.len() != height {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    c.reset_locals(init_height)
+    c.ctrls.truncate(c.ctrls.len() - 1)
+    let end = count_u32(c.ops.len())?
+    c.ops.push(Op.End)
+    if kind == Kind.Func {
+        return .Ok(true)
+    }
+    if op_at >= c.ops.len() {
+        return .Err(Error.broken("block"))
+    }
+    let old_op = c.ops[op_at]
+    match old_op {
+        .Block { params, results: r, end: _ } => {
+            c.ops[op_at] = Op.Block { params: params, results: r, end: end }
+        }
+        .Loop { params, results: r, end: _ } => {
+            c.ops[op_at] = Op.Loop { params: params, results: r, end: end }
+        }
+        .If { params, results: r, else_at, end: _, has_else } => {
+            c.ops[op_at] = Op.If {
+                params: params,
+                results: r,
+                else_at: else_at,
+                end: end,
+                has_else: has_else
+            }
+        }
+        .TryTable { params, results: r, end: _, catch_start, catch_len } => {
+            c.ops[op_at] = Op.TryTable {
+                params: params,
+                results: r,
+                end: end,
+                catch_start: catch_start,
+                catch_len: catch_len
+            }
+        }
+        _ => return .Err(Error.broken("block")),
+    }
+    c.push_types(results)?
+    .Ok(false)
+}
+
+pub fn Checker.branch(mut c: Checker, label: u32, keep: bool) -> Result<(), Error> {
+    let types = c.label_types(label)?
+    c.pop_types(types)?
+    if keep {
+        c.push_types(types)?
+    } else {
+        c.mark_unreachable()?
+    }
+    .Ok(())
+}
+
+pub fn Checker.br_table(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let count = reader.vec_len()?
+    let start = count_u32(c.br_table.len())?
+    for _ in 0..count {
+        c.br_table.push(reader.u32()?)
+    }
+    let default = reader.u32()?
+    let default_types = c.label_types(default)?
+    let start_at = to_index(start)?
+    if start_at > c.br_table.len() {
+        return .Err(Error.broken("br_table"))
+    }
+    let labels = c.br_table.slice(start_at, c.br_table.len())
+    let targets: Vec<Vec<ValType>> = []
+    targets.push(default_types.clone())
+    for label in labels {
+        let types = c.label_types(label)?
+        if types.len() != default_types.len() {
+            return .Err(Error.invalid("type mismatch"))
+        }
+        targets.push(types)
+    }
+    c.pop_expect(ValType.I32)?
+    // One runtime label choice must not narrow the supplied values differently per
+    // target. Validate each operand against every target type using reference subtyping.
+    for position in 0..default_types.len() {
+        let actual = c.pop_stk()?
+        for target in targets {
+            let expected = target[target.len() - 1 - position]
+            if !accepts(c.types, actual, stk_of(c.types, expected)?) {
+                return .Err(Error.invalid("type mismatch"))
+            }
+        }
+    }
+    c.mark_unreachable()?
+    let len = count_u32(count)?
+    c.ops.push(Op.BrTable { start: start, len: len, default: default })
+    .Ok(false)
+}
+
+/// `throw`. Pops the tag parameters and makes the stack unreachable.
+///
+/// A `try_table` catch handles the tag at execution. Instructions after
+/// `throw` are validated and do not run.
+pub fn Checker.throw(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let index = reader.u32()?
+    let at = to_index(index)?
+    if at >= c.tags.len() {
+        return .Err(Error.invalid_indexed("unknown tag", index))
+    }
+    let type_index = c.tags[at]
+    let params = func_type(c.types, type_index)?.params.clone()
+    for ty in params {
+        require_executable(c.types, ty)?
+    }
+    c.pop_types(params)?
+    c.ops.push(Op.Throw(index))
+    c.mark_unreachable()?
+    .Ok(false)
+}
+
+/// `throw_ref`. Pops one exnref and makes the stack unreachable.
+///
+/// A `try_table` catch handles the exception at execution. A null exnref
+/// traps there. Instructions after `throw_ref` are validated and do
+/// not run.
+pub fn Checker.throw_ref(mut c: Checker) -> Result<bool, Error> {
+    c.pop_expect(nullable_exnref())?
+    c.ops.push(Op.ThrowRef)
+    c.mark_unreachable()?
+    .Ok(false)
+}
+
+/// `try_table`. Opens a block, then reads its handlers.
+///
+/// Label 0 is this block. A `catch` label's types must equal the tag's
+/// parameters. A `catch_ref` label's types must equal those parameters
+/// plus one non-null exnref. A `catch_all` label's types must be empty.
+/// A `catch_all_ref` label's types must be one non-null exnref.
+pub fn Checker.try_table(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let (params, results) = c.block_type(mut reader)?
+    c.push_block(Kind.Try, params, results)?
+    let count = reader.vec_len()?
+    let start = count_u32(c.catches.len())?
+    for _ in 0..count {
+        let offset = reader.abs()
+        match reader.u8()? {
+            0x00 => {
+                let tag = reader.u32()?
+                let label = reader.u32()?
+                let params = c.tag_params(tag)?
+                let want = c.catch_label_types(label)?
+                if !c.catch_types_match(params, want) {
+                    return .Err(Error.invalid("type mismatch"))
+                }
+                c.catches.push(Catch.Tag { tag: tag, label: label })
+            }
+            0x01 => {
+                let tag = reader.u32()?
+                let label = reader.u32()?
+                let expected = c.tag_params(tag)?
+                expected.push(nonnull_exnref())
+                let want = c.catch_label_types(label)?
+                if !c.catch_types_match(expected, want) {
+                    return .Err(Error.invalid("type mismatch"))
+                }
+                c.catches.push(Catch.Ref { tag: tag, label: label })
+            }
+            0x02 => {
+                let label = reader.u32()?
+                let want = c.catch_label_types(label)?
+                if !want.is_empty() {
+                    return .Err(Error.invalid("type mismatch"))
+                }
+                c.catches.push(Catch.All { label: label })
+            }
+            0x03 => {
+                let label = reader.u32()?
+                let want = c.catch_label_types(label)?
+                let pushed: Vec<ValType> = [nonnull_exnref()]
+                if !c.catch_types_match(pushed, want) {
+                    return .Err(Error.invalid("type mismatch"))
+                }
+                c.catches.push(Catch.AllRef { label: label })
+            }
+            _ => return .Err(Error.malformed(offset, "catch")),
+        }
+    }
+    let len = count_u32(count)?
+    let ctrl_len = c.ctrls.len()
+    if ctrl_len == 0 {
+        return .Err(Error.broken("try_table"))
+    }
+    let op_at = c.ctrls[ctrl_len - 1].op_at
+    if op_at >= c.ops.len() {
+        return .Err(Error.broken("try_table"))
+    }
+    let old_op = c.ops[op_at]
+    match old_op {
+        .TryTable { params, results, end, catch_start: _, catch_len: _ } => {
+            c.ops[op_at] = Op.TryTable {
+                params: params,
+                results: results,
+                end: end,
+                catch_start: start,
+                catch_len: len
+            }
+        }
+        _ => return .Err(Error.broken("try_table")),
+    }
+    .Ok(false)
+}
+
+/// Catch-clause labels are resolved in the context outside the
+/// `try_table` itself, so the encoded depth counts one fewer frame than
+/// the control stack does at this point. Spec: check_catch runs in the
+/// pre-push context.
+pub fn Checker.catch_label_types(c: Checker, depth: u32) -> Result<Vec<ValType>, Error> {
+    let bumped = if depth == std.u32.MAX { depth } else { depth + 1 }
+    c.label_types(bumped)
+}
+
+pub fn Checker.catch_types_match(
+    c: Checker,
+    pushed: [ValType],
+    label: [ValType]
+) -> bool {
+    if pushed.len() != label.len() {
+        return false
+    }
+    for i in 0..pushed.len() {
+        if !val_subtype(c.types, pushed[i], label[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Checker.tag_params(c: Checker, index: u32) -> Result<Vec<ValType>, Error> {
+    let at = to_index(index)?
+    if at >= c.tags.len() {
+        return .Err(Error.invalid_indexed("unknown tag", index))
+    }
+    let type_index = c.tags[at]
+    .Ok(func_type(c.types, type_index)?.params.clone())
+}
+
+pub fn Checker.call(mut c: Checker, index: u32) -> Result<(), Error> {
+    let at = to_index(index)?
+    if at >= c.funcs.len() {
+        return .Err(Error.invalid("function index"))
+    }
+    let type_index = c.funcs[at].type_index
+    let sig = func_type(c.types, type_index)?
+    let params = sig.params.clone()
+    let results = sig.results.clone()
+    for ty in params {
+        require_executable(c.types, ty)?
+    }
+    for ty in results {
+        require_executable(c.types, ty)?
+    }
+    c.pop_types(params)?
+    c.push_types(results)?
+    c.ops.push(Op.Call(index))
+    .Ok(())
+}
+
+pub fn Checker.return_call(mut c: Checker, index: u32) -> Result<(), Error> {
+    let at = to_index(index)?
+    if at >= c.funcs.len() {
+        return .Err(Error.invalid("function index"))
+    }
+    let type_index = c.funcs[at].type_index
+    let sig = func_type(c.types, type_index)?
+    for ty in sig.params {
+        require_executable(c.types, ty)?
+    }
+    for ty in sig.results {
+        require_executable(c.types, ty)?
+    }
+    let params = sig.params.clone()
+    let results = sig.results.clone()
+    c.pop_types(params)?
+    c.same_func_results(results)?
+    c.mark_unreachable()?
+    c.ops.push(Op.ReturnCall(index))
+    .Ok(())
+}
+
+pub fn Checker.call_indirect(
+    mut c: Checker,
+    type_index: u32,
+    table_index: u32
+) -> Result<(), Error> {
+    if c.elem_kind(table_index)? != ElemKind.Func {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    let sig = func_type(c.types, type_index)?
+    for ty in sig.params {
+        if !executable_type(c.types, ty) {
+            return .Err(Error.unsupported("non-integer function"))
+        }
+    }
+    for ty in sig.results {
+        if !executable_type(c.types, ty) {
+            return .Err(Error.unsupported("non-integer function"))
+        }
+    }
+    let params = sig.params.clone()
+    let results = sig.results.clone()
+    let at = c.table_index_type(table_index)?
+    c.pop_expect(at)?
+    c.pop_types(params)?
+    c.push_types(results)?
+    c.ops.push(Op.CallIndirect {
+        type_index: type_index,
+        table_index: table_index
+    })
+    .Ok(())
+}
+
+pub fn Checker.return_call_indirect(
+    mut c: Checker,
+    type_index: u32,
+    table_index: u32
+) -> Result<(), Error> {
+    if c.elem_kind(table_index)? != ElemKind.Func {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    let sig = func_type(c.types, type_index)?
+    for ty in sig.params {
+        if !executable_type(c.types, ty) {
+            return .Err(Error.unsupported("non-integer function"))
+        }
+    }
+    for ty in sig.results {
+        if !executable_type(c.types, ty) {
+            return .Err(Error.unsupported("non-integer function"))
+        }
+    }
+    let params = sig.params.clone()
+    let results = sig.results.clone()
+    c.pop_expect(ValType.I32)?
+    c.pop_types(params)?
+    c.same_func_results(results)?
+    c.mark_unreachable()?
+    c.ops.push(Op.ReturnCallIndirect {
+        type_index: type_index,
+        table_index: table_index
+    })
+    .Ok(())
+}
+
+/// `call_ref`. Pops a nullable funcref, then the parameters, and pushes the results.
+///
+/// There is no table index. The signature must use executable value types.
+pub fn Checker.call_ref(mut c: Checker, type_index: u32) -> Result<(), Error> {
+    let sig = func_type(c.types, type_index)?
+    for ty in sig.params {
+        if !executable_type(c.types, ty) {
+            return .Err(Error.unsupported("non-integer function"))
+        }
+    }
+    for ty in sig.results {
+        if !executable_type(c.types, ty) {
+            return .Err(Error.unsupported("non-integer function"))
+        }
+    }
+    let params = sig.params.clone()
+    let results = sig.results.clone()
+    c.pop_expect(ValType.Ref(RefType {
+        nullable: true,
+        heap: HeapType.Index(type_index)
+    }))?
+    c.pop_types(params)?
+    c.push_types(results)?
+    c.ops.push(Op.CallRef { type_index: type_index })
+    .Ok(())
+}
+
+/// `return_call_ref`. Pops a nullable funcref, then the parameters.
+///
+/// The results must match this function. The stack is unreachable afterward,
+/// so instructions after the tail call do not run. There is no table index.
+pub fn Checker.return_call_ref(mut c: Checker, type_index: u32) -> Result<(), Error> {
+    let sig = func_type(c.types, type_index)?
+    for ty in sig.params {
+        if !executable_type(c.types, ty) {
+            return .Err(Error.unsupported("non-integer function"))
+        }
+    }
+    for ty in sig.results {
+        if !executable_type(c.types, ty) {
+            return .Err(Error.unsupported("non-integer function"))
+        }
+    }
+    let params = sig.params.clone()
+    let results = sig.results.clone()
+    c.pop_expect(ValType.Ref(RefType {
+        nullable: true,
+        heap: HeapType.Index(type_index)
+    }))?
+    c.pop_types(params)?
+    c.same_func_results(results)?
+    c.mark_unreachable()?
+    c.ops.push(Op.ReturnCallRef { type_index: type_index })
+    .Ok(())
+}
+
+pub fn Checker.same_func_results(c: Checker, results: [ValType]) -> Result<(), Error> {
+    if c.ctrls.len() == 0 {
+        return .Err(Error.broken("control"))
+    }
+    if c.ctrls[0].kind != Kind.Func {
+        return .Err(Error.broken("control"))
+    }
+    if c.ctrls[0].results.len() != results.len() {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    for i in 0..results.len() {
+        if !val_subtype(c.types, results[i], c.ctrls[0].results[i]) {
+            return .Err(Error.invalid("type mismatch"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn Checker.select_untyped(mut c: Checker) -> Result<(), Error> {
+    c.pop_expect(ValType.I32)?
+    let left = c.pop_stk()?
+    let right = c.pop_stk()?
+    let left_is_ref = match left {
+        .Val(.Ref(_)) | .UnknownRef => true,
+        _ => false,
+    }
+    let right_is_ref = match right {
+        .Val(.Ref(_)) | .UnknownRef => true,
+        _ => false,
+    }
+    if left_is_ref || right_is_ref {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    let result = match left {
+        .Unknown => right,
+        _ => match right {
+            .Unknown => left,
+            _ => {
+                if left == right {
+                    left
+                } else {
+                    return .Err(Error.invalid("type mismatch"))
+                }
+            }
+        }
+    }
+    match result {
+        .Val(ty) => c.push_val(ty)?,
+        .Unknown => c.stack.push(Stk.Unknown),
+        .UnknownRef => return .Err(Error.invalid("type mismatch")),
+    }
+    c.ops.push(Op.Select)
+    .Ok(())
+}
+
+/// `select` with one result type.
+///
+/// The type may be a number, a funcref, or an exnref. Untyped `select`
+/// still rejects a reference. Any other non-numeric type is rejected.
+pub fn Checker.select_typed(mut c: Checker, mut reader: Reader) -> Result<(), Error> {
+    let count = reader.vec_len()?
+    if count != 1 {
+        return .Err(Error.invalid("invalid result arity"))
+    }
+    let ty = parse_valtype(mut reader)?
+    stk_of(c.types, ty)?
+    c.pop_expect(ValType.I32)?
+    c.pop_expect(ty)?
+    c.pop_expect(ty)?
+    c.push_val(ty)?
+    c.ops.push(Op.Select)
+    .Ok(())
+}
+
+pub fn Checker.memory(
+    mut c: Checker,
+    mut reader: Reader,
+    opcode: u8
+) -> Result<bool, Error> {
+    let op = match mem_op(opcode) {
+        .Some(op) => op,
+        .None => return .Err(Error.unsupported("instruction")),
+    }
+    let (mem, offset) = c.memarg(mut reader, op.access_size())?
+    let ty = mem_val(op)
+    if op.is_store() {
+        c.pop_expect(ty)?
+    }
+    let mem_ty = c.memory_type(mem)?
+    c.pop_expect(mem_ty.index_type())?
+    if !op.is_store() {
+        c.push_val(ty)?
+    }
+    c.ops.push(Op.Mem { op: op, mem: mem, offset: offset })
+    .Ok(false)
+}
+
+/// Decode a load/store memory argument.
+///
+/// Spec: WebAssembly 3.0 §5.4.5 (Memory Instructions). Bit 6 of the
+/// flags value is the multi-memory flag: values below `0x40` encode no
+/// memory index and use memory 0; values `0x40..0x7F` encode an explicit
+/// `memidx` before the offset. Values at or above `0x80` have no binary
+/// grammar production and are malformed.
+pub fn Checker.memarg(
+    c: Checker,
+    mut reader: Reader,
+    access: u32
+) -> Result<(u32, u64), Error> {
+    let at = reader.abs()
+    let flags = reader.u32()?
+    if flags >= 128 {
+        return .Err(Error.malformed(at, "malformed memop flags"))
+    }
+    let align = if flags >= 64 { flags - 64 } else { flags }
+    let mem = if flags >= 64 { reader.u32()? } else { 0 }
+    let offset = reader.u64()?
+    c.memory_index(mem)?
+    if !alignment_ok(align, access) {
+        return .Err(Error.invalid("alignment"))
+    }
+    let mem_ty = c.memory_type(mem)?
+    if !offset_fits(mem_ty.memory64, offset) {
+        return .Err(Error.invalid("offset out of range"))
+    }
+    .Ok((mem, offset))
+}
+
+pub fn Checker.memory_index(c: Checker, index: u32) -> Result<(), Error> {
+    let _ = c.memory_type(index)?
+    .Ok(())
+}
+
+/// Type of one memory in the index space. Address operand validation is
+/// keyed on its index type: `i64` for memory64 memories.
+pub fn Checker.memory_type(c: Checker, index: u32) -> Result<MemType, Error> {
+    let at = to_index(index)?
+    if at >= c.memory_types.len() {
+        return .Err(Error.invalid_indexed("unknown memory", index))
+    }
+    .Ok(c.memory_types[at])
+}
+
+pub fn Checker.require_local_init(
+    c: Checker,
+    index: u32,
+    ty: ValType
+) -> Result<(), Error> {
+    let nondefaultable = match ty {
+        .Ref(r) => !r.nullable,
+        _ => false,
+    }
+    let param = index.to_u64() < c.params.len()
+    if nondefaultable && !param && !c.initialized_locals.contains(index) {
+        return .Err(Error.invalid("uninitialized local"))
+    }
+    .Ok(())
+}
+
+pub fn Checker.set_local_init(mut c: Checker, index: u32) {
+    if c.initialized_locals.insert(index) {
+        c.init_stack.push(index)
+    }
+}
+
+pub fn Checker.reset_locals(mut c: Checker, height: u64) {
+    while c.init_stack.len() > height {
+        let len = c.init_stack.len()
+        let index = c.init_stack[len - 1]
+        c.init_stack.truncate(len - 1)
+        let _ = c.initialized_locals.remove(index)
+    }
+}
+
+pub fn Checker.local_ty(c: Checker, index: u32) -> Result<ValType, Error> {
+    let remaining = index
+    let param_len = c.params.len()
+    if param_len > std.u32.MAX.to_u64() {
+        return .Err(Error.invalid("local index"))
+    }
+    let param_count = param_len.to_u32()
+    if remaining < param_count {
+        let at = to_index(remaining)?
+        if at >= c.params.len() {
+            return .Err(Error.invalid("local index"))
+        }
+        return .Ok(c.params[at])
+    }
+    let rem = remaining - param_count
+    for group in c.groups {
+        if group.count == 0 {
+            continue
+        }
+        if rem < group.count {
+            return .Ok(group.ty)
+        }
+        rem -= group.count
+    }
+    .Err(Error.invalid("local index"))
+}
+
+pub fn Checker.global_ty(c: Checker, index: u32) -> Result<ValType, Error> {
+    let at = to_index(index)?
+    if at >= c.globals.len() {
+        return .Err(Error.invalid("global index"))
+    }
+    .Ok(c.globals[at].ty.ty)
+}
+
+pub fn Checker.label_types(c: Checker, depth: u32) -> Result<Vec<ValType>, Error> {
+    let index = c.ctrl_index(depth)?
+    if index >= c.ctrls.len() {
+        return .Err(Error.broken("control"))
+    }
+    if c.ctrls[index].kind == Kind.Loop {
+        .Ok(c.ctrls[index].params.clone())
+    } else {
+        .Ok(c.ctrls[index].results.clone())
+    }
+}
+
+pub fn Checker.ctrl_index(c: Checker, depth: u32) -> Result<u64, Error> {
+    let depth_at = match to_index(depth) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(Error.invalid("unknown label")),
+    }
+    if depth_at >= c.ctrls.len() {
+        return .Err(Error.invalid("unknown label"))
+    }
+    .Ok(c.ctrls.len() - depth_at - 1)
+}
+
+pub fn Checker.pop_expect(mut c: Checker, expected: ValType) -> Result<(), Error> {
+    let actual = c.pop_stk()?
+    let expected_stk = stk_of(c.types, expected)?
+    if accepts(c.types, actual, expected_stk) {
+        .Ok(())
+    } else {
+        .Err(Error.invalid("type mismatch"))
+    }
+}
+
+/// Pop one operand that must be a reference of heap type `heap` and
+/// report its nullability, preserving validation-time type precision for
+/// the hierarchy conversions.
+pub fn Checker.pop_nullable_ref(mut c: Checker, heap: AbstractHeap) -> Result<bool, Error> {
+    let actual = c.pop_stk()?
+    let expected_ty = ValType.Ref(RefType {
+        nullable: true,
+        heap: HeapType.Abstract(heap)
+    })
+    let expected = stk_of(c.types, expected_ty)?
+    if !accepts(c.types, actual, expected) {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    match actual {
+        .Val(v) => match v {
+            .Ref(ty) => .Ok(ty.nullable),
+            // Unknown (bottom) inputs validate as the non-null bottom
+            // reference, matching upstream `peek_ref`: the conversion's
+            // output then satisfies any non-null result type.
+            _ => .Ok(false),
+        },
+        _ => .Ok(false),
+    }
+}
+
+pub fn Checker.pop_stk(mut c: Checker) -> Result<Stk, Error> {
+    let ctrl_len = c.ctrls.len()
+    if ctrl_len == 0 {
+        return .Err(Error.broken("control"))
+    }
+    let height = c.ctrls[ctrl_len - 1].height
+    let unreachable = c.ctrls[ctrl_len - 1].unreachable
+    if c.stack.len() == height {
+        if unreachable {
+            return .Ok(Stk.Unknown)
+        }
+        return .Err(Error.invalid("type mismatch"))
+    }
+    if c.stack.len() == 0 {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    let len = c.stack.len()
+    let value = c.stack[len - 1]
+    c.stack.truncate(len - 1)
+    .Ok(value)
+}
+
+pub fn Checker.pop_any(mut c: Checker) -> Result<(), Error> {
+    let _ = c.pop_stk()?
+    .Ok(())
+}
+
+pub fn Checker.pop_types(mut c: Checker, types: [ValType]) -> Result<(), Error> {
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        c.pop_expect(types[i])?
+    }
+    .Ok(())
+}
+
+pub fn Checker.push_val(mut c: Checker, ty: ValType) -> Result<(), Error> {
+    let value = stk_of(c.types, ty)?
+    c.stack.push(value)
+    .Ok(())
+}
+
+pub fn Checker.push_types(mut c: Checker, types: [ValType]) -> Result<(), Error> {
+    for ty in types {
+        c.push_val(ty)?
+    }
+    .Ok(())
+}
+
+pub fn Checker.mark_unreachable(mut c: Checker) -> Result<(), Error> {
+    let ctrl_len = c.ctrls.len()
+    if ctrl_len == 0 {
+        return .Err(Error.broken("control"))
+    }
+    let height = c.ctrls[ctrl_len - 1].height
+    c.stack.truncate(height)
+    c.ctrls[ctrl_len - 1].unreachable = true
+    .Ok(())
+}
+
+pub fn Checker.bin(mut c: Checker, width: Width, op: Bin) -> Result<bool, Error> {
+    let ty = width_ty(width)
+    c.pop_expect(ty)?
+    c.pop_expect(ty)?
+    c.push_val(ty)?
+    c.ops.push(Op.Binary(width, op))
+    .Ok(false)
+}
+
+pub fn Checker.cmp(mut c: Checker, width: Width, op: Cmp) -> Result<bool, Error> {
+    let ty = width_ty(width)
+    c.pop_expect(ty)?
+    c.pop_expect(ty)?
+    c.push_val(ValType.I32)?
+    c.ops.push(Op.Compare(width, op))
+    .Ok(false)
+}
+
+pub fn Checker.un(mut c: Checker, width: Width, op: Un) -> Result<bool, Error> {
+    let ty = width_ty(width)
+    c.pop_expect(ty)?
+    let result = if op == Un.Eqz { ValType.I32 } else { ty }
+    c.push_val(result)?
+    c.ops.push(Op.Unary(width, op))
+    .Ok(false)
+}
+
+pub fn Checker.fbin(
+    mut c: Checker,
+    width: FloatWidth,
+    op: FloatBin
+) -> Result<bool, Error> {
+    let ty = float_ty(width)
+    c.pop_expect(ty)?
+    c.pop_expect(ty)?
+    c.push_val(ty)?
+    c.ops.push(Op.FloatBinary(width, op))
+    .Ok(false)
+}
+
+pub fn Checker.f_un(
+    mut c: Checker,
+    width: FloatWidth,
+    op: FloatUn
+) -> Result<bool, Error> {
+    let ty = float_ty(width)
+    c.pop_expect(ty)?
+    c.push_val(ty)?
+    c.ops.push(Op.FloatUnary(width, op))
+    .Ok(false)
+}
+
+pub fn Checker.fcmp(
+    mut c: Checker,
+    width: FloatWidth,
+    op: FloatCmp
+) -> Result<bool, Error> {
+    let ty = float_ty(width)
+    c.pop_expect(ty)?
+    c.pop_expect(ty)?
+    c.push_val(ValType.I32)?
+    c.ops.push(Op.FloatCompare(width, op))
+    .Ok(false)
+}
+
+pub fn Checker.cvt(mut c: Checker, op: Cvt) -> Result<bool, Error> {
+    let (from, to) = match op {
+        .WrapI64 => (ValType.I64, ValType.I32),
+        .ExtendI32S | .ExtendI32U => (ValType.I32, ValType.I64),
+        .I32Extend8S | .I32Extend16S => (ValType.I32, ValType.I32),
+        .I64Extend8S | .I64Extend16S | .I64Extend32S => (ValType.I64, ValType.I64),
+        .F32ConvertI32S | .F32ConvertI32U | .F32ReinterpretI32 => {
+            (ValType.I32, ValType.F32)
+        }
+        .F32ConvertI64S | .F32ConvertI64U => (ValType.I64, ValType.F32),
+        .F32DemoteF64 => (ValType.F64, ValType.F32),
+        .F64ConvertI32S | .F64ConvertI32U => (ValType.I32, ValType.F64),
+        .F64ConvertI64S | .F64ConvertI64U | .F64ReinterpretI64 => {
+            (ValType.I64, ValType.F64)
+        }
+        .F64PromoteF32 => (ValType.F32, ValType.F64),
+        .I32ReinterpretF32 => (ValType.F32, ValType.I32),
+        .I64ReinterpretF64 => (ValType.F64, ValType.I64),
+        .I32TruncF32S | .I32TruncF32U | .I32TruncSatF32S | .I32TruncSatF32U => {
+            (ValType.F32, ValType.I32)
+        }
+        .I32TruncF64S | .I32TruncF64U | .I32TruncSatF64S | .I32TruncSatF64U => {
+            (ValType.F64, ValType.I32)
+        }
+        .I64TruncF32S | .I64TruncF32U | .I64TruncSatF32S | .I64TruncSatF32U => {
+            (ValType.F32, ValType.I64)
+        }
+        .I64TruncF64S | .I64TruncF64U | .I64TruncSatF64S | .I64TruncSatF64U => {
+            (ValType.F64, ValType.I64)
+        }
+    }
+    c.pop_expect(from)?
+    c.push_val(to)?
+    c.ops.push(Op.Convert(op))
+    .Ok(false)
+}
+
+/// Decode and validate one fixed-width SIMD instruction.
+///
+/// Spec: WebAssembly 3.0 §3.4.6 (Vector Instructions) and §5.4.6 (Binary
+/// Vector Instructions). Every opcode is a `0xFD` prefix followed by an
+/// unsigned LEB128 opcode. Lane immediates are single bytes and their
+/// bounds are validation constraints. Relaxed-SIMD opcodes are recognized
+/// as a separate proposal and are unsupported rather than malformed.
+pub fn Checker.simd(
+    mut c: Checker,
+    mut reader: Reader,
+    offset: u64
+) -> Result<bool, Error> {
+    let sub = reader.u32()?
+    if sub >= 256 && sub <= 275 {
+        // Relaxed SIMD. The reference interpreter resolves every relaxed
+        // corner case to a deterministic behavior; aliased strict ops are
+        // exactly those behaviors, and only the fused and dot-product
+        // instructions need their own evaluation.
+        let op = match sub {
+            256 => SimdOp.Swizzle,
+            257 => SimdOp.Convert(SimdConvert.TruncSatF32x4S),
+            258 => SimdOp.Convert(SimdConvert.TruncSatF32x4U),
+            259 => SimdOp.Convert(SimdConvert.TruncSatF64x2SZero),
+            260 => SimdOp.Convert(SimdConvert.TruncSatF64x2UZero),
+            261 => SimdOp.RelaxedMadd {
+                shape: SimdShape.F32x4,
+                negated: false
+            },
+            262 => SimdOp.RelaxedMadd {
+                shape: SimdShape.F32x4,
+                negated: true
+            },
+            263 => SimdOp.RelaxedMadd {
+                shape: SimdShape.F64x2,
+                negated: false
+            },
+            264 => SimdOp.RelaxedMadd {
+                shape: SimdShape.F64x2,
+                negated: true
+            },
+            265 | 266 | 267 | 268 => SimdOp.Bitselect,
+            269 => SimdOp.Binary {
+                shape: SimdShape.F32x4,
+                op: SimdBinary.Min
+            },
+            270 => SimdOp.Binary {
+                shape: SimdShape.F32x4,
+                op: SimdBinary.Max
+            },
+            271 => SimdOp.Binary {
+                shape: SimdShape.F64x2,
+                op: SimdBinary.Min
+            },
+            272 => SimdOp.Binary {
+                shape: SimdShape.F64x2,
+                op: SimdBinary.Max
+            },
+            273 => SimdOp.Binary {
+                shape: SimdShape.I16x8,
+                op: SimdBinary.Q15MulrSatS
+            },
+            274 => SimdOp.RelaxedDotI8x16S,
+            _ => SimdOp.RelaxedDotAddI8x16S,
+        }
+        c.validate_simd_type(op)?
+        c.ops.push(Op.Simd(op))
+        return .Ok(false)
+    }
+    match simd_mem_op(sub) {
+        .Some(memop) => {
+            let (mem, memory_offset) = c.memarg(mut reader, memop.access_size())?
+            let op = match memop {
+                .LoadLane { width: width, .. } | .StoreLane { width: width, .. } => {
+                    let lane = reader.u8()?
+                    let lanes_u32 = 16 / width.to_u32()
+                    if lanes_u32 > std.u8.MAX.to_u32() {
+                        return .Err(Error.broken("simd lane"))
+                    }
+                    let lanes = lanes_u32.to_u8()
+                    if lane >= lanes {
+                        return .Err(Error.invalid("lane index"))
+                    }
+                    match memop {
+                        .LoadLane { .. } => SimdMemOp.LoadLane {
+                            width: width,
+                            lane: lane
+                        },
+                        .StoreLane { .. } => SimdMemOp.StoreLane {
+                            width: width,
+                            lane: lane
+                        },
+                        _ => return .Err(Error.broken("simd lane")),
+                    }
+                }
+                _ => memop,
+            }
+            let op = SimdOp.Mem {
+                op: op,
+                mem: mem,
+                offset: memory_offset
+            }
+            c.validate_simd_type(op)?
+            c.ops.push(Op.Simd(op))
+            return .Ok(false)
+        }
+        .None => {}
+    }
+    let op = match sub {
+        12 => {
+            let raw = reader.take(16)?
+            if raw.len() != 16 {
+                return .Err(Error.broken("v128 const"))
+            }
+            let bytes: [u8; 16] = [0; 16]
+            for i in 0..16 {
+                bytes[i] = raw[i]
+            }
+            SimdOp.Const(bytes)
+        }
+        13 => {
+            let raw = reader.take(16)?
+            if raw.len() != 16 {
+                return .Err(Error.broken("shuffle"))
+            }
+            let lanes: [u8; 16] = [0; 16]
+            for i in 0..16 {
+                lanes[i] = raw[i]
+            }
+            for i in 0..16 {
+                if lanes[i] >= 32 {
+                    return .Err(Error.invalid("lane index"))
+                }
+            }
+            SimdOp.Shuffle(lanes)
+        }
+        14 => SimdOp.Swizzle,
+        15 => SimdOp.Splat(SimdShape.I8x16),
+        16 => SimdOp.Splat(SimdShape.I16x8),
+        17 => SimdOp.Splat(SimdShape.I32x4),
+        18 => SimdOp.Splat(SimdShape.I64x2),
+        19 => SimdOp.Splat(SimdShape.F32x4),
+        20 => SimdOp.Splat(SimdShape.F64x2),
+        _ if sub >= 21 && sub <= 34 => {
+            let (shape, signed, replace) = match sub {
+                21 => (SimdShape.I8x16, true, false),
+                22 => (SimdShape.I8x16, false, false),
+                23 => (SimdShape.I8x16, false, true),
+                24 => (SimdShape.I16x8, true, false),
+                25 => (SimdShape.I16x8, false, false),
+                26 => (SimdShape.I16x8, false, true),
+                27 => (SimdShape.I32x4, false, false),
+                28 => (SimdShape.I32x4, false, true),
+                29 => (SimdShape.I64x2, false, false),
+                30 => (SimdShape.I64x2, false, true),
+                31 => (SimdShape.F32x4, false, false),
+                32 => (SimdShape.F32x4, false, true),
+                33 => (SimdShape.F64x2, false, false),
+                _ => (SimdShape.F64x2, false, true),
+            }
+            let lane = reader.u8()?
+            if lane.to_u32() >= shape.lanes() {
+                return .Err(Error.invalid("lane index"))
+            }
+            if replace {
+                SimdOp.ReplaceLane { shape: shape, lane: lane }
+            } else {
+                SimdOp.ExtractLane {
+                    shape: shape,
+                    lane: lane,
+                    signed: signed
+                }
+            }
+        }
+        _ if sub >= 0x23 && sub <= 0x2c => simd_int_cmp(SimdShape.I8x16, sub - 0x23),
+        _ if sub >= 0x2d && sub <= 0x36 => simd_int_cmp(SimdShape.I16x8, sub - 0x2d),
+        _ if sub >= 0x37 && sub <= 0x40 => simd_int_cmp(SimdShape.I32x4, sub - 0x37),
+        _ if sub >= 0x41 && sub <= 0x46 => simd_float_cmp(SimdShape.F32x4, sub - 0x41),
+        _ if sub >= 0x47 && sub <= 0x4c => simd_float_cmp(SimdShape.F64x2, sub - 0x47),
+        0x4d => SimdOp.Not,
+        0x4e => SimdOp.And,
+        0x4f => SimdOp.AndNot,
+        0x50 => SimdOp.Or,
+        0x51 => SimdOp.Xor,
+        0x52 => SimdOp.Bitselect,
+        0x53 => SimdOp.AnyTrue,
+        0x5e => SimdOp.Convert(SimdConvert.DemoteF64x2Zero),
+        0x5f => SimdOp.Convert(SimdConvert.PromoteLowF32x4),
+        0x60 => SimdOp.Unary { shape: SimdShape.I8x16, op: SimdUnary.Abs },
+        0x61 => SimdOp.Unary { shape: SimdShape.I8x16, op: SimdUnary.Neg },
+        0x62 => SimdOp.Unary { shape: SimdShape.I8x16, op: SimdUnary.Popcnt },
+        0x63 => SimdOp.AllTrue(SimdShape.I8x16),
+        0x64 => SimdOp.Bitmask(SimdShape.I8x16),
+        0x65 => SimdOp.Narrow { from_bits: 16, signed: true },
+        0x66 => SimdOp.Narrow { from_bits: 16, signed: false },
+        0x67 => SimdOp.Unary { shape: SimdShape.F32x4, op: SimdUnary.Ceil },
+        0x68 => SimdOp.Unary { shape: SimdShape.F32x4, op: SimdUnary.Floor },
+        0x69 => SimdOp.Unary { shape: SimdShape.F32x4, op: SimdUnary.Trunc },
+        0x6a => SimdOp.Unary { shape: SimdShape.F32x4, op: SimdUnary.Nearest },
+        0x6b => SimdOp.Shift { shape: SimdShape.I8x16, op: SimdShift.Shl },
+        0x6c => SimdOp.Shift { shape: SimdShape.I8x16, op: SimdShift.ShrS },
+        0x6d => SimdOp.Shift { shape: SimdShape.I8x16, op: SimdShift.ShrU },
+        0x6e => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.Add },
+        0x6f => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.AddSatS },
+        0x70 => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.AddSatU },
+        0x71 => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.Sub },
+        0x72 => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.SubSatS },
+        0x73 => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.SubSatU },
+        0x74 => SimdOp.Unary { shape: SimdShape.F64x2, op: SimdUnary.Ceil },
+        0x75 => SimdOp.Unary { shape: SimdShape.F64x2, op: SimdUnary.Floor },
+        0x76 => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.MinS },
+        0x77 => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.MinU },
+        0x78 => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.MaxS },
+        0x79 => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.MaxU },
+        0x7a => SimdOp.Unary { shape: SimdShape.F64x2, op: SimdUnary.Trunc },
+        0x7b => SimdOp.Binary { shape: SimdShape.I8x16, op: SimdBinary.AvgrU },
+        0x7c => SimdOp.ExtAddPairwise { from_bits: 8, signed: true },
+        0x7d => SimdOp.ExtAddPairwise { from_bits: 8, signed: false },
+        0x7e => SimdOp.ExtAddPairwise { from_bits: 16, signed: true },
+        0x7f => SimdOp.ExtAddPairwise { from_bits: 16, signed: false },
+        0x80 => SimdOp.Unary { shape: SimdShape.I16x8, op: SimdUnary.Abs },
+        0x81 => SimdOp.Unary { shape: SimdShape.I16x8, op: SimdUnary.Neg },
+        0x82 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.Q15MulrSatS },
+        0x83 => SimdOp.AllTrue(SimdShape.I16x8),
+        0x84 => SimdOp.Bitmask(SimdShape.I16x8),
+        0x85 => SimdOp.Narrow { from_bits: 32, signed: true },
+        0x86 => SimdOp.Narrow { from_bits: 32, signed: false },
+        0x87 => SimdOp.Extend { from_bits: 8, high: false, signed: true },
+        0x88 => SimdOp.Extend { from_bits: 8, high: true, signed: true },
+        0x89 => SimdOp.Extend { from_bits: 8, high: false, signed: false },
+        0x8a => SimdOp.Extend { from_bits: 8, high: true, signed: false },
+        0x8b => SimdOp.Shift { shape: SimdShape.I16x8, op: SimdShift.Shl },
+        0x8c => SimdOp.Shift { shape: SimdShape.I16x8, op: SimdShift.ShrS },
+        0x8d => SimdOp.Shift { shape: SimdShape.I16x8, op: SimdShift.ShrU },
+        0x8e => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.Add },
+        0x8f => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.AddSatS },
+        0x90 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.AddSatU },
+        0x91 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.Sub },
+        0x92 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.SubSatS },
+        0x93 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.SubSatU },
+        0x94 => SimdOp.Unary { shape: SimdShape.F64x2, op: SimdUnary.Nearest },
+        0x95 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.Mul },
+        0x96 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.MinS },
+        0x97 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.MinU },
+        0x98 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.MaxS },
+        0x99 => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.MaxU },
+        0x9b => SimdOp.Binary { shape: SimdShape.I16x8, op: SimdBinary.AvgrU },
+        0x9c => SimdOp.ExtMul { from_bits: 8, high: false, signed: true },
+        0x9d => SimdOp.ExtMul { from_bits: 8, high: true, signed: true },
+        0x9e => SimdOp.ExtMul { from_bits: 8, high: false, signed: false },
+        0x9f => SimdOp.ExtMul { from_bits: 8, high: true, signed: false },
+        0xa0 => SimdOp.Unary { shape: SimdShape.I32x4, op: SimdUnary.Abs },
+        0xa1 => SimdOp.Unary { shape: SimdShape.I32x4, op: SimdUnary.Neg },
+        0xa3 => SimdOp.AllTrue(SimdShape.I32x4),
+        0xa4 => SimdOp.Bitmask(SimdShape.I32x4),
+        0xa7 => SimdOp.Extend { from_bits: 16, high: false, signed: true },
+        0xa8 => SimdOp.Extend { from_bits: 16, high: true, signed: true },
+        0xa9 => SimdOp.Extend { from_bits: 16, high: false, signed: false },
+        0xaa => SimdOp.Extend { from_bits: 16, high: true, signed: false },
+        0xab => SimdOp.Shift { shape: SimdShape.I32x4, op: SimdShift.Shl },
+        0xac => SimdOp.Shift { shape: SimdShape.I32x4, op: SimdShift.ShrS },
+        0xad => SimdOp.Shift { shape: SimdShape.I32x4, op: SimdShift.ShrU },
+        0xae => SimdOp.Binary { shape: SimdShape.I32x4, op: SimdBinary.Add },
+        0xb1 => SimdOp.Binary { shape: SimdShape.I32x4, op: SimdBinary.Sub },
+        0xb5 => SimdOp.Binary { shape: SimdShape.I32x4, op: SimdBinary.Mul },
+        0xb6 => SimdOp.Binary { shape: SimdShape.I32x4, op: SimdBinary.MinS },
+        0xb7 => SimdOp.Binary { shape: SimdShape.I32x4, op: SimdBinary.MinU },
+        0xb8 => SimdOp.Binary { shape: SimdShape.I32x4, op: SimdBinary.MaxS },
+        0xb9 => SimdOp.Binary { shape: SimdShape.I32x4, op: SimdBinary.MaxU },
+        0xba => SimdOp.DotI16x8S,
+        0xbc => SimdOp.ExtMul { from_bits: 16, high: false, signed: true },
+        0xbd => SimdOp.ExtMul { from_bits: 16, high: true, signed: true },
+        0xbe => SimdOp.ExtMul { from_bits: 16, high: false, signed: false },
+        0xbf => SimdOp.ExtMul { from_bits: 16, high: true, signed: false },
+        0xc0 => SimdOp.Unary { shape: SimdShape.I64x2, op: SimdUnary.Abs },
+        0xc1 => SimdOp.Unary { shape: SimdShape.I64x2, op: SimdUnary.Neg },
+        0xc3 => SimdOp.AllTrue(SimdShape.I64x2),
+        0xc4 => SimdOp.Bitmask(SimdShape.I64x2),
+        0xc7 => SimdOp.Extend { from_bits: 32, high: false, signed: true },
+        0xc8 => SimdOp.Extend { from_bits: 32, high: true, signed: true },
+        0xc9 => SimdOp.Extend { from_bits: 32, high: false, signed: false },
+        0xca => SimdOp.Extend { from_bits: 32, high: true, signed: false },
+        0xcb => SimdOp.Shift { shape: SimdShape.I64x2, op: SimdShift.Shl },
+        0xcc => SimdOp.Shift { shape: SimdShape.I64x2, op: SimdShift.ShrS },
+        0xcd => SimdOp.Shift { shape: SimdShape.I64x2, op: SimdShift.ShrU },
+        0xce => SimdOp.Binary { shape: SimdShape.I64x2, op: SimdBinary.Add },
+        0xd1 => SimdOp.Binary { shape: SimdShape.I64x2, op: SimdBinary.Sub },
+        0xd5 => SimdOp.Binary { shape: SimdShape.I64x2, op: SimdBinary.Mul },
+        0xd6 => SimdOp.Compare { shape: SimdShape.I64x2, op: SimdCmp.Eq },
+        0xd7 => SimdOp.Compare { shape: SimdShape.I64x2, op: SimdCmp.Ne },
+        0xd8 => SimdOp.Compare { shape: SimdShape.I64x2, op: SimdCmp.LtS },
+        0xd9 => SimdOp.Compare { shape: SimdShape.I64x2, op: SimdCmp.GtS },
+        0xda => SimdOp.Compare { shape: SimdShape.I64x2, op: SimdCmp.LeS },
+        0xdb => SimdOp.Compare { shape: SimdShape.I64x2, op: SimdCmp.GeS },
+        0xdc => SimdOp.ExtMul { from_bits: 32, high: false, signed: true },
+        0xdd => SimdOp.ExtMul { from_bits: 32, high: true, signed: true },
+        0xde => SimdOp.ExtMul { from_bits: 32, high: false, signed: false },
+        0xdf => SimdOp.ExtMul { from_bits: 32, high: true, signed: false },
+        0xe0 => SimdOp.Unary { shape: SimdShape.F32x4, op: SimdUnary.Abs },
+        0xe1 => SimdOp.Unary { shape: SimdShape.F32x4, op: SimdUnary.Neg },
+        0xe3 => SimdOp.Unary { shape: SimdShape.F32x4, op: SimdUnary.Sqrt },
+        0xe4 => SimdOp.Binary { shape: SimdShape.F32x4, op: SimdBinary.Add },
+        0xe5 => SimdOp.Binary { shape: SimdShape.F32x4, op: SimdBinary.Sub },
+        0xe6 => SimdOp.Binary { shape: SimdShape.F32x4, op: SimdBinary.Mul },
+        0xe7 => SimdOp.Binary { shape: SimdShape.F32x4, op: SimdBinary.Div },
+        0xe8 => SimdOp.Binary { shape: SimdShape.F32x4, op: SimdBinary.Min },
+        0xe9 => SimdOp.Binary { shape: SimdShape.F32x4, op: SimdBinary.Max },
+        0xea => SimdOp.Binary { shape: SimdShape.F32x4, op: SimdBinary.PMin },
+        0xeb => SimdOp.Binary { shape: SimdShape.F32x4, op: SimdBinary.PMax },
+        0xec => SimdOp.Unary { shape: SimdShape.F64x2, op: SimdUnary.Abs },
+        0xed => SimdOp.Unary { shape: SimdShape.F64x2, op: SimdUnary.Neg },
+        0xef => SimdOp.Unary { shape: SimdShape.F64x2, op: SimdUnary.Sqrt },
+        0xf0 => SimdOp.Binary { shape: SimdShape.F64x2, op: SimdBinary.Add },
+        0xf1 => SimdOp.Binary { shape: SimdShape.F64x2, op: SimdBinary.Sub },
+        0xf2 => SimdOp.Binary { shape: SimdShape.F64x2, op: SimdBinary.Mul },
+        0xf3 => SimdOp.Binary { shape: SimdShape.F64x2, op: SimdBinary.Div },
+        0xf4 => SimdOp.Binary { shape: SimdShape.F64x2, op: SimdBinary.Min },
+        0xf5 => SimdOp.Binary { shape: SimdShape.F64x2, op: SimdBinary.Max },
+        0xf6 => SimdOp.Binary { shape: SimdShape.F64x2, op: SimdBinary.PMin },
+        0xf7 => SimdOp.Binary { shape: SimdShape.F64x2, op: SimdBinary.PMax },
+        0xf8 => SimdOp.Convert(SimdConvert.TruncSatF32x4S),
+        0xf9 => SimdOp.Convert(SimdConvert.TruncSatF32x4U),
+        0xfa => SimdOp.Convert(SimdConvert.ConvertI32x4S),
+        0xfb => SimdOp.Convert(SimdConvert.ConvertI32x4U),
+        0xfc => SimdOp.Convert(SimdConvert.TruncSatF64x2SZero),
+        0xfd => SimdOp.Convert(SimdConvert.TruncSatF64x2UZero),
+        0xfe => SimdOp.Convert(SimdConvert.ConvertLowI32x4S),
+        0xff => SimdOp.Convert(SimdConvert.ConvertLowI32x4U),
+        _ => return .Err(Error.malformed(offset, "simd opcode")),
+    }
+    c.validate_simd_type(op)?
+    c.ops.push(Op.Simd(op))
+    .Ok(false)
+}
+
+/// Apply the validation type of one decoded SIMD instruction.
+pub fn Checker.validate_simd_type(mut c: Checker, op: SimdOp) -> Result<(), Error> {
+    match op {
+        .Mem { op: mem_op, mem, .. } => {
+            if mem_op.is_store() || mem_op.is_lane() {
+                c.pop_expect(ValType.V128)?
+            }
+            let mem_ty = c.memory_type(mem)?
+            c.pop_expect(mem_ty.index_type())?
+            if !mem_op.is_store() {
+                c.push_val(ValType.V128)?
+            }
+        }
+        .Const(_) => c.push_val(ValType.V128)?,
+        .Shuffle(_) | .Swizzle => {
+            c.pop_expect(ValType.V128)?
+            c.pop_expect(ValType.V128)?
+            c.push_val(ValType.V128)?
+        }
+        .Splat(shape) => {
+            c.pop_expect(simd_scalar(shape))?
+            c.push_val(ValType.V128)?
+        }
+        .ExtractLane { shape, .. } => {
+            c.pop_expect(ValType.V128)?
+            c.push_val(simd_scalar(shape))?
+        }
+        .ReplaceLane { shape, .. } => {
+            c.pop_expect(simd_scalar(shape))?
+            c.pop_expect(ValType.V128)?
+            c.push_val(ValType.V128)?
+        }
+        .Compare { .. }
+        | .And
+        | .AndNot
+        | .Or
+        | .Xor
+        | .Binary { .. }
+        | .Narrow { .. }
+        | .ExtMul { .. }
+        | .DotI16x8S
+        | .RelaxedDotI8x16S => {
+            c.pop_expect(ValType.V128)?
+            c.pop_expect(ValType.V128)?
+            c.push_val(ValType.V128)?
+        }
+        .Bitselect | .RelaxedMadd { .. } | .RelaxedDotAddI8x16S => {
+            c.pop_expect(ValType.V128)?
+            c.pop_expect(ValType.V128)?
+            c.pop_expect(ValType.V128)?
+            c.push_val(ValType.V128)?
+        }
+        .Not
+        | .Unary { .. }
+        | .Extend { .. }
+        | .ExtAddPairwise { .. }
+        | .Convert(_) => {
+            c.pop_expect(ValType.V128)?
+            c.push_val(ValType.V128)?
+        }
+        .Shift { .. } => {
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.V128)?
+            c.push_val(ValType.V128)?
+        }
+        .AnyTrue | .AllTrue(_) | .Bitmask(_) => {
+            c.pop_expect(ValType.V128)?
+            c.push_val(ValType.I32)?
+        }
+    }
+    .Ok(())
+}
+
+/// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
+/// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`),
+/// `memory.fill` (`0x0B`), `table.init` (`0x0C`), `elem.drop` (`0x0D`),
+/// `table.copy` (`0x0E`), `table.grow` (`0x0F`), `table.size` (`0x10`),
+/// and `table.fill` (`0x11`). `table.size` returns the selected table's
+/// length and does not pop the stack. `table.grow` appends slots of that
+/// table's element type and returns the old length. A negative delta, an
+/// overflow, a new length above the declared maximum, or a failed
+/// reservation returns `-1` and writes nothing. `table.fill` writes a range
+/// of that element type and does not grow the table. `table.init` pops three
+/// `i32`s and pushes nothing.
+/// `table.copy` copies slots within or between tables, including an overlapping
+/// range, and does not grow it. It pops three `i32`s and pushes nothing.
+/// `elem.drop` empties one segment and does not write the table. It does
+/// not pop the type stack. Passive element prefix `0x01` is stored and
+/// copied only by `table.init`. Prefix `0x03` is declarative. It is not
+/// copied. `table.init` and `elem.drop` reject it. Prefix `0x04` is active
+/// on table 0. Each init expression is `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref.
+/// Prefix `0x05` is a passive segment of those expressions or of nullable
+/// externref expressions. Prefix `0x06` selects an existing table of the
+/// same element type. Prefix
+/// `0x07` is declarative. It is not copied. `table.init` and `elem.drop`
+/// reject it. `ref.null` writes a null slot. An element offset `ref.null`
+/// stays unsupported. An active element segment is dropped after its
+/// instantiation copy. `data.drop` empties one segment and does not write
+/// memory. Any other immediate stays unsupported. A missing immediate, or
+/// a missing `table.size`, `table.init`, `elem.drop`, `table.copy`,
+/// `table.grow`, or `table.fill` index, is malformed.
+/// `ref.eq`: both operands are nullable `eq` references; the result is `i32`.
+///
+/// Spec: WebAssembly 3.0 §3.3.4 (Reference Instructions).
+pub fn Checker.ref_eq(mut c: Checker) -> Result<bool, Error> {
+    let eq = ValType.Ref(RefType {
+        nullable: true,
+        heap: HeapType.Abstract(AbstractHeap.Eq)
+    })
+    c.pop_expect(eq)?
+    c.pop_expect(eq)?
+    c.push_val(ValType.I32)?
+    c.ops.push(Op.RefEq)
+    .Ok(false)
+}
+
+/// Field types of the struct type at `index`, or invalid `"type mismatch"`.
+pub fn Checker.struct_fields(c: Checker, index: u32) -> Result<Vec<FieldType>, Error> {
+    let at = to_index(index)?
+    if at >= c.types.len() {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    match c.types[at].composite {
+        .Struct(s) => .Ok(s.fields.clone()),
+        _ => .Err(Error.invalid("type mismatch")),
+    }
+}
+
+/// Element storage type of the array type at `index`.
+pub fn Checker.array_storage(c: Checker, index: u32) -> Result<StorageType, Error> {
+    let pair = c.array_storage_mut(index)?
+    .Ok(pair.0)
+}
+
+/// Element storage type and mutability of the array type at `index`.
+pub fn Checker.array_storage_mut(
+    c: Checker,
+    index: u32
+) -> Result<(StorageType, bool), Error> {
+    let at = to_index(index)?
+    if at >= c.types.len() {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    match c.types[at].composite {
+        .Array(array) => {
+            let mutable = match array.field.mutability {
+                .Var => true,
+                _ => false,
+            }
+            .Ok((array.field.storage, mutable))
+        }
+        _ => .Err(Error.invalid("type mismatch")),
+    }
+}
+
+/// Array element type unpacked as a validation type, requiring numeric
+/// or vector storage for data-segment forms.
+pub fn Checker.numeric_array_storage(c: Checker, index: u32) -> Result<StorageType, Error> {
+    let storage = c.array_storage(index)?
+    match unpacked_storage(storage) {
+        .I32 | .I64 | .F32 | .F64 | .V128 => .Ok(storage),
+        _ => .Err(Error.invalid("array type is not numeric or vector")),
+    }
+}
+
+/// Element segment type compatibility for `array.new_elem`/`init_elem`:
+/// the segment reference type must be a subtype of the array element type.
+pub fn Checker.elem_matches_array(
+    c: Checker,
+    type_index: u32,
+    elem: u32
+) -> Result<StorageType, Error> {
+    let storage = c.array_storage(type_index)?
+    let at = to_index(elem)?
+    if at >= c.elem_refs.len() {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    let segment = c.elem_refs[at]
+    let element = unpacked_storage(storage)
+    match element {
+        .Ref(array_ref) => {
+            let seg_val = ValType.Ref(segment)
+            if val_subtype(c.types, seg_val, element) || array_ref == segment {
+                .Ok(storage)
+            } else {
+                .Err(Error.invalid("type mismatch"))
+            }
+        }
+        _ => .Err(Error.invalid("type mismatch")),
+    }
+}
+
+/// GC-prefixed instructions. Struct allocation and field access plus the
+/// core array allocation/element forms are implemented; bulk array and
+/// cast instructions remain unsupported.
+pub fn Checker.gc_prefixed(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let sub = reader.u32()?
+    match sub {
+        0x00 => {
+            let type_index = reader.u32()?
+            let fields = c.struct_fields(type_index)?
+            let structref = ValType.Ref(RefType {
+                nullable: false,
+                heap: HeapType.Index(type_index)
+            })
+            let i = fields.len()
+            while i > 0 {
+                i -= 1
+                c.pop_expect(unpacked_storage(fields[i].storage))?
+            }
+            c.push_val(structref)?
+            c.ops.push(Op.StructNew(type_index))
+        }
+        0x01 => {
+            let type_index = reader.u32()?
+            let fields = c.struct_fields(type_index)?
+            for field in fields {
+                if !defaultable_storage(field.storage) {
+                    return .Err(Error.invalid("type mismatch"))
+                }
+            }
+            c.push_val(ValType.Ref(RefType {
+                nullable: false,
+                heap: HeapType.Index(type_index)
+            }))?
+            c.ops.push(Op.StructNewDefault(type_index))
+        }
+        0x06 | 0x07 => {
+            let type_index = reader.u32()?
+            let storage = c.array_storage(type_index)?
+            if sub == 0x06 {
+                c.pop_expect(ValType.I32)?
+                c.pop_expect(unpacked_storage(storage))?
+                c.ops.push(Op.ArrayNew(type_index))
+            } else {
+                if !defaultable_storage(storage) {
+                    return .Err(Error.invalid("type mismatch"))
+                }
+                c.pop_expect(ValType.I32)?
+                c.ops.push(Op.ArrayNewDefault(type_index))
+            }
+            c.push_val(ValType.Ref(RefType {
+                nullable: false,
+                heap: HeapType.Index(type_index)
+            }))?
+        }
+        0x08 => {
+            let type_index = reader.u32()?
+            let count = reader.u32()?
+            let storage = c.array_storage(type_index)?
+            for _ in 0..count {
+                c.pop_expect(unpacked_storage(storage))?
+            }
+            c.push_val(ValType.Ref(RefType {
+                nullable: false,
+                heap: HeapType.Index(type_index)
+            }))?
+            c.ops.push(Op.ArrayNewFixed { type_index: type_index, count: count })
+        }
+        _ if sub >= 0x0B && sub <= 0x0D => {
+            let type_index = reader.u32()?
+            let storage = c.array_storage(type_index)?
+            let packed = match storage {
+                .Val(_) => false,
+                _ => true,
+            }
+            if sub == 0x0B && packed {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            if sub != 0x0B && !packed {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(type_index)
+            }))?
+            c.push_val(unpacked_storage(storage))?
+            let sign: Option<bool> = if sub == 0x0C {
+                .Some(true)
+            } else if sub == 0x0D {
+                .Some(false)
+            } else {
+                .None
+            }
+            c.ops.push(Op.ArrayGet { type_index: type_index, sign: sign })
+        }
+        0x0E => {
+            let type_index = reader.u32()?
+            let pair = c.array_storage_mut(type_index)?
+            let storage = pair.0
+            let mutable = pair.1
+            if !mutable {
+                return .Err(Error.invalid("immutable array"))
+            }
+            c.pop_expect(unpacked_storage(storage))?
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(type_index)
+            }))?
+            c.ops.push(Op.ArraySet(type_index))
+        }
+        0x09 => {
+            let type_index = reader.u32()?
+            let data = reader.u32()?
+            let _ = c.numeric_array_storage(type_index)?
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.I32)?
+            c.push_val(ValType.Ref(RefType {
+                nullable: false,
+                heap: HeapType.Index(type_index)
+            }))?
+            c.ops.push(Op.ArrayNewData { type_index: type_index, data: data })
+        }
+        0x0A => {
+            let type_index = reader.u32()?
+            let elem = reader.u32()?
+            let _ = c.elem_matches_array(type_index, elem)?
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.I32)?
+            c.push_val(ValType.Ref(RefType {
+                nullable: false,
+                heap: HeapType.Index(type_index)
+            }))?
+            c.ops.push(Op.ArrayNewElem { type_index: type_index, elem: elem })
+        }
+        0x10 => {
+            let type_index = reader.u32()?
+            let pair = c.array_storage_mut(type_index)?
+            let storage = pair.0
+            let mutable = pair.1
+            if !mutable {
+                return .Err(Error.invalid("immutable array"))
+            }
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(unpacked_storage(storage))?
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(type_index)
+            }))?
+            c.ops.push(Op.ArrayFill(type_index))
+        }
+        0x11 => {
+            let dst = reader.u32()?
+            let src = reader.u32()?
+            let dst_pair = c.array_storage_mut(dst)?
+            let dst_storage = dst_pair.0
+            let mutable = dst_pair.1
+            if !mutable {
+                return .Err(Error.invalid("immutable array"))
+            }
+            let src_storage = c.array_storage(src)?
+            if !storage_subtype_pub(c.types, src_storage, dst_storage) {
+                return .Err(Error.invalid("array types do not match"))
+            }
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(src)
+            }))?
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(dst)
+            }))?
+            c.ops.push(Op.ArrayCopy { dst: dst, src: src })
+        }
+        0x12 | 0x13 => {
+            let type_index = reader.u32()?
+            let segment = reader.u32()?
+            let pair = c.array_storage_mut(type_index)?
+            let mutable = pair.1
+            if !mutable {
+                return .Err(Error.invalid("immutable array"))
+            }
+            if sub == 0x12 {
+                let _ = c.numeric_array_storage(type_index)?
+            } else {
+                let _ = c.elem_matches_array(type_index, segment)?
+            }
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.I32)?
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(type_index)
+            }))?
+            if sub == 0x12 {
+                c.ops.push(Op.ArrayInitData {
+                    type_index: type_index,
+                    data: segment
+                })
+            } else {
+                c.ops.push(Op.ArrayInitElem {
+                    type_index: type_index,
+                    elem: segment
+                })
+            }
+        }
+        0x0F => {
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Abstract(AbstractHeap.Array)
+            }))?
+            c.push_val(ValType.I32)?
+            c.ops.push(Op.ArrayLen)
+        }
+        _ if sub >= 0x02 && sub <= 0x04 => {
+            let type_index = reader.u32()?
+            let field_index = reader.u32()?
+            let fields = c.struct_fields(type_index)?
+            let field_at = to_index(field_index)?
+            if field_at >= fields.len() {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            let storage = fields[field_at].storage
+            let packed = match storage {
+                .Val(_) => false,
+                _ => true,
+            }
+            if sub == 0x02 && packed {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            if sub != 0x02 && !packed {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(type_index)
+            }))?
+            c.push_val(unpacked_storage(storage))?
+            let sign: Option<bool> = if sub == 0x03 {
+                .Some(true)
+            } else if sub == 0x04 {
+                .Some(false)
+            } else {
+                .None
+            }
+            c.ops.push(Op.StructGet {
+                type_index: type_index,
+                field: field_index,
+                sign: sign
+            })
+        }
+        0x05 => {
+            let type_index = reader.u32()?
+            let field_index = reader.u32()?
+            let fields = c.struct_fields(type_index)?
+            let field_at = to_index(field_index)?
+            if field_at >= fields.len() {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            let is_mutable = match fields[field_at].mutability {
+                .Var => true,
+                _ => false,
+            }
+            if !is_mutable {
+                return .Err(Error.invalid("immutable field"))
+            }
+            c.pop_expect(unpacked_storage(fields[field_at].storage))?
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Index(type_index)
+            }))?
+            c.ops.push(Op.StructSet {
+                type_index: type_index,
+                field: field_index
+            })
+        }
+        0x18 | 0x19 => {
+            let flags = reader.u8()?
+            if flags & 0xFC != 0 {
+                return .Err(Error.malformed(reader.abs(), "malformed br_on_cast flags"))
+            }
+            let label = reader.u32()?
+            let ht1 = parse_heap(mut reader)?
+            let ht2 = parse_heap(mut reader)?
+            let rt1 = RefType {
+                nullable: flags & 1 != 0,
+                heap: ht1
+            }
+            let rt2 = RefType {
+                nullable: flags & 2 != 0,
+                heap: ht2
+            }
+            if heap_subtype(c.types, ht1, HeapType.Abstract(AbstractHeap.Cont))
+                || heap_subtype(c.types, ht2, HeapType.Abstract(AbstractHeap.Cont))
+            {
+                return .Err(Error.invalid("invalid cast to continuation types"))
+            }
+            // The target type must be a subtype of the source type.
+            let rt1_val = ValType.Ref(rt1)
+            let rt2_val = ValType.Ref(rt2)
+            if !val_subtype(c.types, rt2_val, rt1_val) {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            // The label must be a reference target whose last type
+            // accepts the narrowed or difference reference type.
+            let types = c.label_types(label)?
+            if types.len() == 0 {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            let last = types[types.len() - 1]
+            let diff = RefType {
+                nullable: if rt2.nullable { false } else { rt1.nullable },
+                heap: rt1.heap
+            }
+            let branched = if sub == 0x18 {
+                rt2_val
+            } else {
+                ValType.Ref(diff)
+            }
+            if !val_subtype(c.types, branched, last) {
+                return .Err(Error.invalid("type mismatch"))
+            }
+            // Input: the label prefix followed by the source reference;
+            // output: the prefix followed by the fallthrough type.
+            c.pop_expect(rt1_val)?
+            let prefix = types.slice(0, types.len() - 1)
+            c.pop_types(prefix)?
+            c.push_types(prefix)?
+            let fallthrough = if sub == 0x18 {
+                ValType.Ref(diff)
+            } else {
+                rt2_val
+            }
+            c.push_val(fallthrough)?
+            c.ops.push(Op.BrOnCast {
+                label: label,
+                rt2_nullable: rt2.nullable,
+                rt2_heap: rt2.heap,
+                fail: sub == 0x19
+            })
+        }
+        _ if sub >= 0x14 && sub <= 0x17 => {
+            let heap = parse_heap(mut reader)?
+            match heap {
+                .Index(index) => {
+                    let at = to_index(index)?
+                    if at >= c.types.len() {
+                        return .Err(Error.invalid("type mismatch"))
+                    }
+                }
+                _ => {}
+            }
+            if heap_subtype(c.types, heap, HeapType.Abstract(AbstractHeap.Cont)) {
+                return .Err(Error.invalid("invalid cast to continuation types"))
+            }
+            let nullable = sub == 0x15 || sub == 0x17
+            let top = top_of_heap(c.types, heap)
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Abstract(top)
+            }))?
+            if sub <= 0x15 {
+                c.push_val(ValType.I32)?
+                c.ops.push(Op.RefTest { nullable: nullable, heap: heap })
+            } else {
+                c.push_val(ValType.Ref(RefType { nullable: nullable, heap: heap }))?
+                c.ops.push(Op.RefCast { nullable: nullable, heap: heap })
+            }
+        }
+        0x1A | 0x1B => {
+            // `any.convert_extern` internalizes extern into `any`;
+            // `extern.convert_any` externalizes `any` into extern. The
+            // nullability of the operand is preserved in both directions.
+            let from = if sub == 0x1A {
+                AbstractHeap.Extern
+            } else {
+                AbstractHeap.Any
+            }
+            let to = if sub == 0x1A {
+                AbstractHeap.Any
+            } else {
+                AbstractHeap.Extern
+            }
+            let nullable = c.pop_nullable_ref(from)?
+            c.push_val(ValType.Ref(RefType {
+                nullable: nullable,
+                heap: HeapType.Abstract(to)
+            }))?
+            if sub == 0x1A {
+                c.ops.push(Op.AnyConvertExtern)
+            } else {
+                c.ops.push(Op.ExternConvertAny)
+            }
+        }
+        0x1C => {
+            c.pop_expect(ValType.I32)?
+            c.push_val(ValType.Ref(RefType {
+                nullable: false,
+                heap: HeapType.Abstract(AbstractHeap.I31)
+            }))?
+            c.ops.push(Op.RefI31)
+        }
+        0x1D | 0x1E => {
+            c.pop_expect(ValType.Ref(RefType {
+                nullable: true,
+                heap: HeapType.Abstract(AbstractHeap.I31)
+            }))?
+            c.push_val(ValType.I32)?
+            c.ops.push(Op.I31Get { signed: sub == 0x1D })
+        }
+        _ => return .Err(Error.unsupported("instruction")),
+    }
+    .Ok(false)
+}
+
+/// Wide-arithmetic operations: `add128`/`sub128` take four `i64`
+/// operands and `mul_wide_*` take two; all produce a `lo, hi` pair.
+pub fn Checker.wide(mut c: Checker, op: WideOp) -> Result<bool, Error> {
+    let operands: u64 = match op {
+        .Add128 | .Sub128 => 4,
+        .MulWideS | .MulWideU => 2,
+    }
+    for _ in 0..operands {
+        c.pop_expect(ValType.I64)?
+    }
+    c.push_val(ValType.I64)?
+    c.push_val(ValType.I64)?
+    c.ops.push(Op.Wide(op))
+    .Ok(false)
+}
+
+/// Threads proposal atomic memory instructions (`0xFE` prefix). Atomic
+/// alignment must equal the access size exactly, and wait/notify carry
+/// their result count on the stack.
+/// Spec: WebAssembly threads proposal (atomic instructions).
+pub fn Checker.atomic(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let sub = reader.u32()?
+    if sub == 0x03 {
+        if reader.u8()? != 0x00 {
+            return .Err(Error.malformed(reader.abs(), "zero flag expected"))
+        }
+        c.ops.push(Op.AtomicFence)
+        return .Ok(false)
+    }
+    let op: Option<AtomicOp> = match sub {
+        0x00 => .None,
+        0x01 => .None,
+        0x02 => .None,
+        0x10 => .Some(AtomicOp.Load(AtomicAccess.I32)),
+        0x11 => .Some(AtomicOp.Load(AtomicAccess.I64)),
+        0x12 => .Some(AtomicOp.Load(AtomicAccess.I32x8)),
+        0x13 => .Some(AtomicOp.Load(AtomicAccess.I32x16)),
+        0x14 => .Some(AtomicOp.Load(AtomicAccess.I64x8)),
+        0x15 => .Some(AtomicOp.Load(AtomicAccess.I64x16)),
+        0x16 => .Some(AtomicOp.Load(AtomicAccess.I64x32)),
+        0x17 => .Some(AtomicOp.Store(AtomicAccess.I32)),
+        0x18 => .Some(AtomicOp.Store(AtomicAccess.I64)),
+        0x19 => .Some(AtomicOp.Store(AtomicAccess.I32x8)),
+        0x1A => .Some(AtomicOp.Store(AtomicAccess.I32x16)),
+        0x1B => .Some(AtomicOp.Store(AtomicAccess.I64x8)),
+        0x1C => .Some(AtomicOp.Store(AtomicAccess.I64x16)),
+        0x1D => .Some(AtomicOp.Store(AtomicAccess.I64x32)),
+        0x1E => .Some(AtomicOp.Rmw(RmwKind.Add, AtomicAccess.I32)),
+        0x1F => .Some(AtomicOp.Rmw(RmwKind.Add, AtomicAccess.I64)),
+        0x20 => .Some(AtomicOp.Rmw(RmwKind.Add, AtomicAccess.I32x8)),
+        0x21 => .Some(AtomicOp.Rmw(RmwKind.Add, AtomicAccess.I32x16)),
+        0x22 => .Some(AtomicOp.Rmw(RmwKind.Add, AtomicAccess.I64x8)),
+        0x23 => .Some(AtomicOp.Rmw(RmwKind.Add, AtomicAccess.I64x16)),
+        0x24 => .Some(AtomicOp.Rmw(RmwKind.Add, AtomicAccess.I64x32)),
+        0x25 => .Some(AtomicOp.Rmw(RmwKind.Sub, AtomicAccess.I32)),
+        0x26 => .Some(AtomicOp.Rmw(RmwKind.Sub, AtomicAccess.I64)),
+        0x27 => .Some(AtomicOp.Rmw(RmwKind.Sub, AtomicAccess.I32x8)),
+        0x28 => .Some(AtomicOp.Rmw(RmwKind.Sub, AtomicAccess.I32x16)),
+        0x29 => .Some(AtomicOp.Rmw(RmwKind.Sub, AtomicAccess.I64x8)),
+        0x2A => .Some(AtomicOp.Rmw(RmwKind.Sub, AtomicAccess.I64x16)),
+        0x2B => .Some(AtomicOp.Rmw(RmwKind.Sub, AtomicAccess.I64x32)),
+        0x2C => .Some(AtomicOp.Rmw(RmwKind.And, AtomicAccess.I32)),
+        0x2D => .Some(AtomicOp.Rmw(RmwKind.And, AtomicAccess.I64)),
+        0x2E => .Some(AtomicOp.Rmw(RmwKind.And, AtomicAccess.I32x8)),
+        0x2F => .Some(AtomicOp.Rmw(RmwKind.And, AtomicAccess.I32x16)),
+        0x30 => .Some(AtomicOp.Rmw(RmwKind.And, AtomicAccess.I64x8)),
+        0x31 => .Some(AtomicOp.Rmw(RmwKind.And, AtomicAccess.I64x16)),
+        0x32 => .Some(AtomicOp.Rmw(RmwKind.And, AtomicAccess.I64x32)),
+        0x33 => .Some(AtomicOp.Rmw(RmwKind.Or, AtomicAccess.I32)),
+        0x34 => .Some(AtomicOp.Rmw(RmwKind.Or, AtomicAccess.I64)),
+        0x35 => .Some(AtomicOp.Rmw(RmwKind.Or, AtomicAccess.I32x8)),
+        0x36 => .Some(AtomicOp.Rmw(RmwKind.Or, AtomicAccess.I32x16)),
+        0x37 => .Some(AtomicOp.Rmw(RmwKind.Or, AtomicAccess.I64x8)),
+        0x38 => .Some(AtomicOp.Rmw(RmwKind.Or, AtomicAccess.I64x16)),
+        0x39 => .Some(AtomicOp.Rmw(RmwKind.Or, AtomicAccess.I64x32)),
+        0x3A => .Some(AtomicOp.Rmw(RmwKind.Xor, AtomicAccess.I32)),
+        0x3B => .Some(AtomicOp.Rmw(RmwKind.Xor, AtomicAccess.I64)),
+        0x3C => .Some(AtomicOp.Rmw(RmwKind.Xor, AtomicAccess.I32x8)),
+        0x3D => .Some(AtomicOp.Rmw(RmwKind.Xor, AtomicAccess.I32x16)),
+        0x3E => .Some(AtomicOp.Rmw(RmwKind.Xor, AtomicAccess.I64x8)),
+        0x3F => .Some(AtomicOp.Rmw(RmwKind.Xor, AtomicAccess.I64x16)),
+        0x40 => .Some(AtomicOp.Rmw(RmwKind.Xor, AtomicAccess.I64x32)),
+        0x41 => .Some(AtomicOp.Rmw(RmwKind.Xchg, AtomicAccess.I32)),
+        0x42 => .Some(AtomicOp.Rmw(RmwKind.Xchg, AtomicAccess.I64)),
+        0x43 => .Some(AtomicOp.Rmw(RmwKind.Xchg, AtomicAccess.I32x8)),
+        0x44 => .Some(AtomicOp.Rmw(RmwKind.Xchg, AtomicAccess.I32x16)),
+        0x45 => .Some(AtomicOp.Rmw(RmwKind.Xchg, AtomicAccess.I64x8)),
+        0x46 => .Some(AtomicOp.Rmw(RmwKind.Xchg, AtomicAccess.I64x16)),
+        0x47 => .Some(AtomicOp.Rmw(RmwKind.Xchg, AtomicAccess.I64x32)),
+        0x48 => .Some(AtomicOp.Cmpxchg(AtomicAccess.I32)),
+        0x49 => .Some(AtomicOp.Cmpxchg(AtomicAccess.I64)),
+        0x4A => .Some(AtomicOp.Cmpxchg(AtomicAccess.I32x8)),
+        0x4B => .Some(AtomicOp.Cmpxchg(AtomicAccess.I32x16)),
+        0x4C => .Some(AtomicOp.Cmpxchg(AtomicAccess.I64x8)),
+        0x4D => .Some(AtomicOp.Cmpxchg(AtomicAccess.I64x16)),
+        0x4E => .Some(AtomicOp.Cmpxchg(AtomicAccess.I64x32)),
+        _ => return .Err(Error.malformed(reader.abs(), "illegal opcode")),
+    }
+    match op {
+        .None => {
+            if sub == 0x00 {
+                let (mem, offset) = c.atomic_memarg(mut reader, 4)?
+                c.pop_expect(ValType.I32)?
+                let mem_ty = c.memory_type(mem)?
+                c.pop_expect(mem_ty.index_type())?
+                c.push_val(ValType.I32)?
+                c.ops.push(Op.AtomicNotify { mem: mem, offset: offset })
+            } else if sub == 0x01 {
+                let (mem, offset) = c.atomic_memarg(mut reader, 4)?
+                c.pop_expect(ValType.I64)?
+                c.pop_expect(ValType.I32)?
+                let mem_ty = c.memory_type(mem)?
+                c.pop_expect(mem_ty.index_type())?
+                c.push_val(ValType.I32)?
+                c.ops.push(Op.AtomicWait32 { mem: mem, offset: offset })
+            } else if sub == 0x02 {
+                let (mem, offset) = c.atomic_memarg(mut reader, 8)?
+                c.pop_expect(ValType.I64)?
+                c.pop_expect(ValType.I64)?
+                let mem_ty = c.memory_type(mem)?
+                c.pop_expect(mem_ty.index_type())?
+                c.push_val(ValType.I32)?
+                c.ops.push(Op.AtomicWait64 { mem: mem, offset: offset })
+            } else {
+                return .Err(Error.broken("atomic decode"))
+            }
+        }
+        .Some(atomic_op) => {
+            let access = atomic_op.access()
+            let (mem, offset) = c.atomic_memarg(mut reader, access.access_size())?
+            let ty = match access.val_type() {
+                Width.I32 => ValType.I32,
+                Width.I64 => ValType.I64,
+            }
+            match atomic_op {
+                .Load(_) => {
+                    let mem_ty = c.memory_type(mem)?
+                    c.pop_expect(mem_ty.index_type())?
+                    c.push_val(ty)?
+                }
+                .Store(_) => {
+                    c.pop_expect(ty)?
+                    let mem_ty = c.memory_type(mem)?
+                    c.pop_expect(mem_ty.index_type())?
+                }
+                .Rmw(_, _) => {
+                    c.pop_expect(ty)?
+                    let mem_ty = c.memory_type(mem)?
+                    c.pop_expect(mem_ty.index_type())?
+                    c.push_val(ty)?
+                }
+                .Cmpxchg(_) => {
+                    c.pop_expect(ty)?
+                    c.pop_expect(ty)?
+                    let mem_ty = c.memory_type(mem)?
+                    c.pop_expect(mem_ty.index_type())?
+                    c.push_val(ty)?
+                }
+            }
+            c.ops.push(Op.AtomicMem { op: atomic_op, mem: mem, offset: offset })
+        }
+    }
+    .Ok(false)
+}
+
+/// Decode an atomic memory argument. Atomic alignment must equal the
+/// access size exactly, unlike plain accesses which only bound it.
+pub fn Checker.atomic_memarg(
+    c: Checker,
+    mut reader: Reader,
+    access: u32
+) -> Result<(u32, u64), Error> {
+    let at = reader.abs()
+    let flags = reader.u32()?
+    if flags >= 128 {
+        return .Err(Error.malformed(at, "malformed memop flags"))
+    }
+    let align = if flags >= 64 { flags - 64 } else { flags }
+    let mem = if flags >= 64 { reader.u32()? } else { 0 }
+    let offset = reader.u64()?
+    c.memory_index(mem)?
+    let shifted = if align < 64 {
+        1u64 << align.to_u64()
+    } else {
+        0u64
+    }
+    if shifted != access.to_u64() {
+        return .Err(Error.invalid("atomic alignment"))
+    }
+    let mem_ty = c.memory_type(mem)?
+    if !offset_fits(mem_ty.memory64, offset) {
+        return .Err(Error.invalid("offset out of range"))
+    }
+    .Ok((mem, offset))
+}
+
+pub fn Checker.trunc_sat(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let sub = reader.u32()?
+    match sub {
+        0x00 => c.cvt(Cvt.I32TruncSatF32S),
+        0x01 => c.cvt(Cvt.I32TruncSatF32U),
+        0x02 => c.cvt(Cvt.I32TruncSatF64S),
+        0x03 => c.cvt(Cvt.I32TruncSatF64U),
+        0x04 => c.cvt(Cvt.I64TruncSatF32S),
+        0x05 => c.cvt(Cvt.I64TruncSatF32U),
+        0x06 => c.cvt(Cvt.I64TruncSatF64S),
+        0x07 => c.cvt(Cvt.I64TruncSatF64U),
+        0x08 => c.memory_init(mut reader),
+        0x09 => c.data_drop(mut reader),
+        0x0A => c.memory_copy(mut reader),
+        0x0B => c.memory_fill(mut reader),
+        0x0C => c.table_init(mut reader),
+        0x0D => c.elem_drop(mut reader),
+        0x0E => c.table_copy(mut reader),
+        0x0F => c.table_grow(mut reader),
+        0x10 => c.table_size(mut reader),
+        0x11 => c.table_fill(mut reader),
+        0x13 => c.wide(WideOp.Add128),
+        0x14 => c.wide(WideOp.Sub128),
+        0x15 => c.wide(WideOp.MulWideS),
+        0x16 => c.wide(WideOp.MulWideU),
+        _ => .Err(Error.unsupported("instruction")),
+    }
+}
+
+/// `table.init`: element index, then table index. Stack is `n`, `src`, `dest`.
+///
+/// Spec: WebAssembly 3.0 §3.3.6 (`table.init`).
+/// The table must exist. The element index is checked after its section is decoded.
+/// An in-range active or passive segment is valid. A declarative segment is
+/// rejected there. Nothing is pushed.
+pub fn Checker.table_init(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let elem = reader.u32()?
+    let table = reader.u32()?
+    let _ = c.elem_kind(table)?
+    let at = c.table_index_type(table)?
+    // Upstream types table.init as `[at i32 i32]`: the destination
+    // index uses the table index type; segment offset and length are
+    // always i32.
+    c.pop_expect(ValType.I32)?
+    c.pop_expect(ValType.I32)?
+    c.pop_expect(at)?
+    c.ops.push(Op.TableInit { elem: elem, table: table })
+    .Ok(false)
+}
+
+/// `elem.drop`: one element index. The type stack is unchanged and the table is not written.
+///
+/// The element index is checked after the element section is decoded. An
+/// in-range active or passive segment is valid. A declarative segment is
+/// rejected there. Nothing is pushed.
+pub fn Checker.elem_drop(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let elem = reader.u32()?
+    c.ops.push(Op.ElemDrop { elem: elem })
+    .Ok(false)
+}
+
+/// `table.copy`: destination table, then source table. Stack is `n`, `src`, `dest`.
+///
+/// Spec: WebAssembly 3.0 §3.3.6 (`table.copy`).
+/// Both tables must exist. The source reference type must match the
+/// destination: a non-null table may copy into the nullable table of the
+/// same heap, and a nullable table does not match a non-null table. A
+/// funcref table and an externref table are `"type mismatch"` and write
+/// nothing. The copy may overlap within one table and does not grow either
+/// table. Nothing is pushed.
+pub fn Checker.table_copy(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let dst = reader.u32()?
+    let src = reader.u32()?
+    let dst_at_index = to_index(dst)?
+    if dst_at_index >= c.tables.len() {
+        return .Err(Error.invalid_indexed("unknown table", dst))
+    }
+    let src_at_index = to_index(src)?
+    if src_at_index >= c.tables.len() {
+        return .Err(Error.invalid_indexed("unknown table", src))
+    }
+    let src_ty = ValType.Ref(RefType {
+        nullable: c.tables[src_at_index].nullable,
+        heap: c.tables[src_at_index].heap
+    })
+    let dst_ty = ValType.Ref(RefType {
+        nullable: c.tables[dst_at_index].nullable,
+        heap: c.tables[dst_at_index].heap
+    })
+    if c.tables[dst_at_index].kind != c.tables[src_at_index].kind
+        || !val_subtype(c.types, src_ty, dst_ty)
+    {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    let dst_at = c.table_index_type(dst)?
+    let src_at = c.table_index_type(src)?
+    // The length operand uses the narrower of the two index types.
+    let len_ty = if dst_at == ValType.I64 && src_at == ValType.I64 {
+        ValType.I64
+    } else {
+        ValType.I32
+    }
+    c.pop_expect(len_ty)?
+    c.pop_expect(src_at)?
+    c.pop_expect(dst_at)?
+    c.ops.push(Op.TableCopy { dst: dst, src: src })
+    .Ok(false)
+}
+
+/// `table.get` of the selected table. Pops an `i32` and pushes its element type.
+///
+/// The index must name an existing table. The result is that table's element
+/// type: nullable or non-null funcref, or nullable or non-null externref.
+/// A missing table is `"table index"`. A null slot pushes null at run time
+/// and does not trap. The table is not grown.
+pub fn Checker.table_get(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let index = reader.u32()?
+    let ty = c.table_val(index)?
+    let at = c.table_index_type(index)?
+    c.pop_expect(at)?
+    c.push_val(ty)?
+    c.ops.push(Op.TableGet(index))
+    .Ok(false)
+}
+
+/// `table.set` of the selected table. Pops that table's element type, then an `i32`.
+///
+/// The index must name an existing table.
+/// An index outside the table traps at run time and does not write. The
+/// table length does not change.
+pub fn Checker.table_set(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let index = reader.u32()?
+    let ty = c.table_val(index)?
+    let at = c.table_index_type(index)?
+    c.pop_expect(ty)?
+    c.pop_expect(at)?
+    c.ops.push(Op.TableSet(index))
+    .Ok(false)
+}
+
+/// Spec: WebAssembly 3.0 §3.3.4 (Reference Instructions).
+/// Push a null of the decoded reference heap.
+pub fn Checker.ref_null(
+    mut c: Checker,
+    mut reader: Reader,
+    offset: u64
+) -> Result<bool, Error> {
+    let value = reader.s33()?
+    let heap: HeapType = if value >= 0 {
+        if value > std.u32.MAX.to_i64() {
+            return .Err(Error.malformed(offset, "heap type"))
+        }
+        let index = value.to_u32()
+        let at = to_index(index)?
+        if at >= c.types.len() {
+            return .Err(Error.invalid("unknown type"))
+        }
+        HeapType.Index(index)
+    } else {
+        let abstract_heap: AbstractHeap = if value == -12 {
+            AbstractHeap.NoExn
+        } else if value == -13 {
+            AbstractHeap.NoFunc
+        } else if value == -14 {
+            AbstractHeap.NoExtern
+        } else if value == -15 {
+            AbstractHeap.None
+        } else if value == -16 {
+            AbstractHeap.Func
+        } else if value == -17 {
+            AbstractHeap.Extern
+        } else if value == -18 {
+            AbstractHeap.Any
+        } else if value == -19 {
+            AbstractHeap.Eq
+        } else if value == -20 {
+            AbstractHeap.I31
+        } else if value == -21 {
+            AbstractHeap.Struct
+        } else if value == -22 {
+            AbstractHeap.Array
+        } else if value == -23 {
+            AbstractHeap.Exn
+        } else {
+            return .Err(Error.malformed(offset, "heap type"))
+        }
+        HeapType.Abstract(abstract_heap)
+    }
+    let ty = ValType.Ref(RefType {
+        nullable: true,
+        heap: heap
+    })
+    let op = match heap {
+        .Abstract(ah) => match ah {
+            .Extern => Op.RefNullExtern,
+            .Exn => Op.RefNullExn,
+            .Func => Op.RefNull,
+            _ => Op.RefNullTyped(null_heap_class(c.types, heap)),
+        },
+        .Index(index) => {
+            let at = to_index(index)?
+            let is_func = if at < c.types.len() {
+                match c.types[at].composite {
+                    .Func(_) => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+            if is_func {
+                Op.RefNull
+            } else {
+                Op.RefNullTyped(null_heap_class(c.types, heap))
+            }
+        }
+    }
+    c.push_val(ty)?
+    c.ops.push(op)
+    .Ok(false)
+}
+
+/// Pop a value from a supported reference heap.
+pub fn Checker.pop_ref(mut c: Checker) -> Result<Stk, Error> {
+    let actual = c.pop_stk()?
+    match actual {
+        .Unknown => .Ok(actual),
+        .Val(v) => match v {
+            .Ref(_) => .Ok(actual),
+            _ => .Err(Error.invalid("type mismatch")),
+        },
+        _ => .Err(Error.invalid("type mismatch")),
+    }
+}
+
+pub fn Checker.nonnull(ty: ValType) -> Result<ValType, Error> {
+    match ty {
+        .Ref(reference) => .Ok(ValType.Ref(RefType {
+            nullable: false,
+            heap: reference.heap
+        })),
+        _ => .Err(Error.invalid("type mismatch")),
+    }
+}
+
+/// Push the non-null form of `actual`. A polymorphic operand is still
+/// known to be a reference afterward.
+pub fn Checker.push_nonnull(mut c: Checker, actual: Stk) -> Result<(), Error> {
+    match actual {
+        .Unknown | .UnknownRef => c.stack.push(Stk.UnknownRef),
+        .Val(ty) => {
+            let narrowed = Checker.nonnull(ty)?
+            c.push_val(narrowed)?
+        }
+    }
+    .Ok(())
+}
+
+/// The label's last type must accept the non-null narrowing of the operand.
+pub fn Checker.same_nonnull(c: Checker, actual: Stk, expected: ValType) -> bool {
+    let expected_stk = match stk_of(c.types, expected) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    match actual {
+        .Unknown => match expected_stk {
+            .Val(v) => match v {
+                .Ref(reference) => !reference.nullable,
+                _ => false,
+            },
+            _ => false,
+        },
+        .Val(actual_ty) => match expected_stk {
+            .Val(expected_ty) => {
+                let narrowed = match Checker.nonnull(actual_ty) {
+                    .Ok(value) => value,
+                    .Err(_) => return false,
+                }
+                val_subtype(c.types, narrowed, expected_ty)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `ref.is_null` pushes `i32` 1 for a null reference.
+pub fn Checker.ref_is_null(mut c: Checker) -> Result<bool, Error> {
+    let _ = c.pop_ref()?
+    c.push_val(ValType.I32)?
+    c.ops.push(Op.RefIsNull)
+    .Ok(false)
+}
+
+/// `ref.as_non_null`. Pops a funcref or exnref and pushes its non-null form.
+///
+/// A null traps at run time and pushes nothing. The result heap matches
+/// the operand. A funcref does not satisfy an exnref operand.
+pub fn Checker.ref_as_non_null(mut c: Checker) -> Result<bool, Error> {
+    let actual = c.pop_ref()?
+    c.push_nonnull(actual)?
+    c.ops.push(Op.RefAsNonNull)
+    .Ok(false)
+}
+
+/// `br_on_null`. Pops a funcref or exnref, then checks the label.
+///
+/// A null branches. The reference is consumed and is not a branch value.
+/// A non-null reference of the same heap is pushed and both paths stay
+/// reachable.
+pub fn Checker.br_on_null(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let label = reader.u32()?
+    let actual = c.pop_ref()?
+    let types = c.label_types(label)?
+    c.pop_types(types)?
+    c.push_types(types)?
+    c.push_nonnull(actual)?
+    c.ops.push(Op.BrOnNull(label))
+    .Ok(false)
+}
+
+/// `br_on_non_null`. Pops a funcref or exnref, then checks the label.
+///
+/// The label type must end in the non-null form of that same heap. That
+/// reference is the last branch value. A null leaves the values under it
+/// and continues. Both paths stay reachable. A funcref label does not
+/// accept an exnref, and an exnref label does not accept a funcref.
+pub fn Checker.br_on_non_null(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let label = reader.u32()?
+    let actual = c.pop_ref()?
+    let types = c.label_types(label)?
+    let len = types.len()
+    if len == 0 {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    let expected = types[len - 1]
+    types.truncate(len - 1)
+    if !c.same_nonnull(actual, expected) {
+        return .Err(Error.invalid("type mismatch"))
+    }
+    c.pop_types(types)?
+    c.push_types(types)?
+    c.ops.push(Op.BrOnNonNull(label))
+    .Ok(false)
+}
+
+/// `ref.func`. The index must be inside the function section.
+///
+/// The result is a nullable funcref. This is a function-body instruction.
+pub fn Checker.ref_func(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let index = reader.u32()?
+    let at = to_index(index)?
+    if at >= c.funcs.len() {
+        return .Err(Error.invalid("function index"))
+    }
+    if !c.refs.contains(index) {
+        return .Err(Error.invalid("undeclared function reference"))
+    }
+    let type_index = c.funcs[at].type_index
+    c.push_val(ValType.Ref(RefType {
+        nullable: false,
+        heap: HeapType.Index(type_index)
+    }))?
+    c.ops.push(Op.RefFunc(index))
+    .Ok(false)
+}
+
+/// `table.grow`: one table index. Pops the `i32` delta, then the element value.
+///
+/// The index must name an existing table. The filler matches that table,
+/// including nullability. A null does not match a non-null table.
+/// A missing table is `"table index"`. The result is
+/// the old length. A negative delta, an overflow, a new length above the
+/// declared maximum, or a failed reservation returns `-1`.
+pub fn Checker.table_grow(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let index = reader.u32()?
+    let ty = c.table_val(index)?
+    let at = c.table_index_type(index)?
+    c.pop_expect(at)?
+    c.pop_expect(ty)?
+    c.push_val(at)?
+    c.ops.push(Op.TableGrow(index))
+    .Ok(false)
+}
+
+/// `table.fill`: one table index. Pops the length, the element value, then the destination.
+///
+/// The index must name an existing table. The filler matches that table.
+/// Nothing is pushed. The table is not grown. A range outside the current
+/// table traps at run time and writes nothing.
+pub fn Checker.table_fill(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let index = reader.u32()?
+    let ty = c.table_val(index)?
+    let at = c.table_index_type(index)?
+    c.pop_expect(at)?
+    c.pop_expect(ty)?
+    c.pop_expect(at)?
+    c.ops.push(Op.TableFill(index))
+    .Ok(false)
+}
+
+/// `table.size`: one table index. The operand stack gains one `i32`.
+///
+/// The index must name an existing funcref or externref table.
+/// The returned length is the current length of that table.
+pub fn Checker.table_size(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let table_index = reader.u32()?
+    let _ = c.elem_kind(table_index)?
+    let at = c.table_index_type(table_index)?
+    let types: Vec<ValType> = [at]
+    c.push_types(types)?
+    c.ops.push(Op.TableSize(table_index))
+    .Ok(false)
+}
+
+/// Element type of table `index`, or `"table index"` when it is missing.
+pub fn Checker.elem_kind(c: Checker, index: u32) -> Result<ElemKind, Error> {
+    let at = to_index(index)?
+    if at >= c.tables.len() {
+        return .Err(Error.invalid_indexed("unknown table", index))
+    }
+    .Ok(c.tables[at].kind)
+}
+
+/// Reference type stored by table `index`, including nullability.
+/// Index type of one table's operands: `i64` for memory64-style tables.
+pub fn Checker.table_index_type(c: Checker, index: u32) -> Result<ValType, Error> {
+    let at = to_index(index)?
+    if at >= c.tables.len() {
+        return .Err(Error.invalid_indexed("unknown table", index))
+    }
+    .Ok(if c.tables[at].table64 {
+        ValType.I64
+    } else {
+        ValType.I32
+    })
+}
+
+pub fn Checker.table_val(c: Checker, index: u32) -> Result<ValType, Error> {
+    let at = to_index(index)?
+    if at >= c.tables.len() {
+        return .Err(Error.invalid_indexed("unknown table", index))
+    }
+    .Ok(ValType.Ref(RefType {
+        nullable: c.tables[at].nullable,
+        heap: c.tables[at].heap
+    }))
+}
+
+/// `memory.init`: data index, then memory index. Stack is `n`, `src`, `dest`.
+///
+/// The data index is checked after the data section is decoded.
+pub fn Checker.memory_init(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let data = reader.u32()?
+    let mem = reader.u32()?
+    let mem_ty = c.memory_type(mem)?
+    let at = mem_ty.index_type()
+    // Upstream types memory.init as `[at i32 i32]`: the destination
+    // address uses the memory index type; segment offset and length
+    // are always i32.
+    c.pop_expect(ValType.I32)?
+    c.pop_expect(ValType.I32)?
+    c.pop_expect(at)?
+    c.ops.push(Op.MemoryInit { data: data, mem: mem })
+    .Ok(false)
+}
+
+/// `data.drop`: one data index. The type stack is unchanged and memory is not written.
+///
+/// The data index is checked after the data section is decoded. An in-range
+/// active segment is valid.
+pub fn Checker.data_drop(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let data = reader.u32()?
+    c.ops.push(Op.DataDrop { data: data })
+    .Ok(false)
+}
+
+/// `memory.fill`: one memory index, then `n`, `value`, and `dest` on the stack.
+pub fn Checker.memory_fill(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let index = reader.u32()?
+    let mem_ty = c.memory_type(index)?
+    let at = mem_ty.index_type()
+    c.pop_expect(at)?
+    c.pop_expect(ValType.I32)?
+    c.pop_expect(at)?
+    c.ops.push(Op.MemoryFill(index))
+    .Ok(false)
+}
+
+/// `memory.copy`: destination memory, then source memory. Stack is `n`, `src`, `dest`.
+pub fn Checker.memory_copy(mut c: Checker, mut reader: Reader) -> Result<bool, Error> {
+    let dst = reader.u32()?
+    let src = reader.u32()?
+    let dst_ty = c.memory_type(dst)?
+    let src_ty = c.memory_type(src)?
+    // The length operand uses the narrower of the two index types.
+    let len_ty = if dst_ty.memory64 && src_ty.memory64 {
+        ValType.I64
+    } else {
+        ValType.I32
+    }
+    c.pop_expect(len_ty)?
+    c.pop_expect(src_ty.index_type())?
+    c.pop_expect(dst_ty.index_type())?
+    c.ops.push(Op.MemoryCopy { dst: dst, src: src })
+    .Ok(false)
+}
+
+pub fn width_ty(width: Width) -> ValType {
+    match width {
+        .I32 => ValType.I32,
+        .I64 => ValType.I64,
+    }
+}
+
+pub fn float_ty(width: FloatWidth) -> ValType {
+    match width {
+        .F32 => ValType.F32,
+        .F64 => ValType.F64,
+    }
+}
+
+pub fn count_u32(len: u64) -> Result<u32, Error> {
+    if len > std.u32.MAX.to_u64() {
+        .Err(Error.resource("function length"))
+    } else {
+        .Ok(len.to_u32())
+    }
+}
+
+pub fn alignment_ok(align: u32, size: u32) -> bool {
+    if align >= 32 {
+        return false
+    }
+    let unit = 1u32 << align
+    unit <= size
+}
+
+pub fn mem_val(op: MemOp) -> ValType {
+    match op {
+        .I64Load
+        | .I64Load8S
+        | .I64Load8U
+        | .I64Load16S
+        | .I64Load16U
+        | .I64Load32S
+        | .I64Load32U
+        | .I64Store
+        | .I64Store8
+        | .I64Store16
+        | .I64Store32 => ValType.I64,
+        .F32Load | .F32Store => ValType.F32,
+        .F64Load | .F64Store => ValType.F64,
+        .I32Load
+        | .I32Load8S
+        | .I32Load8U
+        | .I32Load16S
+        | .I32Load16U
+        | .I32Store
+        | .I32Store8
+        | .I32Store16 => ValType.I32,
+    }
+}
+
+pub fn mem_op(opcode: u8) -> Option<MemOp> {
+    let op = match opcode {
+        0x28 => MemOp.I32Load,
+        0x29 => MemOp.I64Load,
+        0x2A => MemOp.F32Load,
+        0x2B => MemOp.F64Load,
+        0x2C => MemOp.I32Load8S,
+        0x2D => MemOp.I32Load8U,
+        0x2E => MemOp.I32Load16S,
+        0x2F => MemOp.I32Load16U,
+        0x30 => MemOp.I64Load8S,
+        0x31 => MemOp.I64Load8U,
+        0x32 => MemOp.I64Load16S,
+        0x33 => MemOp.I64Load16U,
+        0x34 => MemOp.I64Load32S,
+        0x35 => MemOp.I64Load32U,
+        0x36 => MemOp.I32Store,
+        0x37 => MemOp.I64Store,
+        0x38 => MemOp.F32Store,
+        0x39 => MemOp.F64Store,
+        0x3A => MemOp.I32Store8,
+        0x3B => MemOp.I32Store16,
+        0x3C => MemOp.I64Store8,
+        0x3D => MemOp.I64Store16,
+        0x3E => MemOp.I64Store32,
+        _ => return .None,
+    }
+    .Some(op)
+}
+
+pub fn simd_mem_op(sub: u32) -> Option<SimdMemOp> {
+    let op = match sub {
+        0 => SimdMemOp.Load,
+        1 => SimdMemOp.Load8x8S,
+        2 => SimdMemOp.Load8x8U,
+        3 => SimdMemOp.Load16x4S,
+        4 => SimdMemOp.Load16x4U,
+        5 => SimdMemOp.Load32x2S,
+        6 => SimdMemOp.Load32x2U,
+        7 => SimdMemOp.Load8Splat,
+        8 => SimdMemOp.Load16Splat,
+        9 => SimdMemOp.Load32Splat,
+        10 => SimdMemOp.Load64Splat,
+        11 => SimdMemOp.Store,
+        84 => SimdMemOp.LoadLane { width: 1, lane: 0 },
+        85 => SimdMemOp.LoadLane { width: 2, lane: 0 },
+        86 => SimdMemOp.LoadLane { width: 4, lane: 0 },
+        87 => SimdMemOp.LoadLane { width: 8, lane: 0 },
+        88 => SimdMemOp.StoreLane { width: 1, lane: 0 },
+        89 => SimdMemOp.StoreLane { width: 2, lane: 0 },
+        90 => SimdMemOp.StoreLane { width: 4, lane: 0 },
+        91 => SimdMemOp.StoreLane { width: 8, lane: 0 },
+        92 => SimdMemOp.Load32Zero,
+        93 => SimdMemOp.Load64Zero,
+        _ => return .None,
+    }
+    .Some(op)
+}
+
+pub fn simd_int_cmp(shape: SimdShape, index: u32) -> SimdOp {
+    let op = match index {
+        0 => SimdCmp.Eq,
+        1 => SimdCmp.Ne,
+        2 => SimdCmp.LtS,
+        3 => SimdCmp.LtU,
+        4 => SimdCmp.GtS,
+        5 => SimdCmp.GtU,
+        6 => SimdCmp.LeS,
+        7 => SimdCmp.LeU,
+        8 => SimdCmp.GeS,
+        _ => SimdCmp.GeU,
+    }
+    SimdOp.Compare { shape: shape, op: op }
+}
+
+pub fn simd_float_cmp(shape: SimdShape, index: u32) -> SimdOp {
+    let op = match index {
+        0 => SimdCmp.Eq,
+        1 => SimdCmp.Ne,
+        2 => SimdCmp.Lt,
+        3 => SimdCmp.Gt,
+        4 => SimdCmp.Le,
+        _ => SimdCmp.Ge,
+    }
+    SimdOp.Compare { shape: shape, op: op }
+}
+
+pub fn simd_scalar(shape: SimdShape) -> ValType {
+    match shape {
+        .I8x16 | .I16x8 | .I32x4 => ValType.I32,
+        .I64x2 => ValType.I64,
+        .F32x4 => ValType.F32,
+        .F64x2 => ValType.F64,
+    }
+}
+
+pub fn unsupported_opcode(opcode: u8) -> bool {
+    let _ = opcode
+    false
+}

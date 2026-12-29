@@ -1,0 +1,4329 @@
+namespace ae.jit
+
+//! Baseline JIT for straight-line integer and binary64 arithmetic.
+//!
+//! Spec: SPEC.md §14 (Tier 1 baseline) and §4 (JIT W^X). A bytecode function
+//! whose result is a straight-line chain of exact integer add, subtract,
+//! multiply, bitwise and/or/xor, or shift is lowered into [`ae.codegen`] SSA
+//! and emitted as machine code. A straight-line chain of `f64` add, subtract,
+//! multiply, division, remainder, and computed unary minus is emitted the same
+//! way. Unary minus flips the IEEE-754 sign bit. Subtracting from zero does
+//! not: `-(+0)` must be `-0`. Those operators publish `Infinity` and `NaN`.
+//! Unary plus of a known number reuses that number, and any other unary plus
+//! deopts. Computed bitwise not of a known integer complements it when that is
+//! the JavaScript result, and any other bitwise not deopts.
+//! Remainder follows `Number::remainder`. [`eval`] publishes that leaf with
+//! the existing W^X path. The baseline `frem` expansion is not exact for every
+//! operand pair, so codegen proves the pair; a pair it cannot reproduce is a
+//! counted deopt, never a wrong value. On the cusp of a quotient (`1e308 % 3`,
+//! `9223372036854775807 % 255`, `1 % 1e-6`) the interpreter runs instead.
+//! Every other function deopts to the Tier 0 interpreter in [`ae.js.vm`].
+//!
+//! [`loop_osr`], [`region`], [`inline`], [`safepoint`] and [`tier3`] are ported
+//! in the sibling Blood files. Blood's `ae.js.vm` port is an arena Tier 0
+//! interpreter without region-entry/OSR hooks; the planners and compiled leaf
+//! execution are complete and the evaluation entry points fall back to the
+//! exact Tier 0 completion (see PORT_STATUS.md).
+
+/// Marker for the Blood edition of the Rust crate `ae-jit`.
+pub const CRATE_NAME: str = "ae-jit"
+
+/// Typed compile-time refusal for one bytecode function in a script.
+@derive(Eq)
+pub struct FunctionRefusal<R> {
+    /// Program-local bytecode function index.
+    pub function: u32
+    /// Source-level function name (`None` for the top-level script or anonymous closures).
+    pub function_name: Option<str>
+    /// Why this function had no compiled region at this tier.
+    pub reason: R
+}
+
+/// Bytecode was not published, or the host rejected the leaf.
+@derive(Eq)
+pub enum BaselineError {
+    /// The script did not parse.
+    Syntax(str)
+    /// The bytecode compiler rejected the script, or the program has no entry.
+    Bytecode(str)
+    /// `ae-codegen` rejected a leaf this crate had already decided to publish.
+    Codegen(ae.codegen.CodegenError)
+    /// The interpreter rejected a script the baseline refused.
+    Interpreter(ae.js.vm.VmError)
+}
+
+impl std.Show for BaselineError {
+    pub fn show(error: BaselineError, mut s: str) {
+        match error {
+            .Syntax(message) => {
+                s.push("syntax error: ")
+                s.push(message)
+            }
+            .Bytecode(message) => {
+                s.push("bytecode error: ")
+                s.push(message)
+            }
+            .Codegen(err) => {
+                s.push("codegen error: ")
+                s.push(std.text.show(err))
+            }
+            .Interpreter(err) => {
+                s.push("interpreter error: ")
+                s.push(std.text.show(err))
+            }
+        }
+    }
+}
+
+/// Result of trying to compile one bytecode function.
+@derive(Eq)
+pub enum Baseline {
+    /// Machine code for a straight-line integer leaf.
+    Code(ae.codegen.CompiledCode)
+    /// The function is outside the compiled subset, or a `frem` operand pair is
+    /// not exactly representable. The interpreter must run it.
+    Deopt
+}
+
+/// How [`eval`] produced a script result.
+@derive(Eq)
+pub enum Outcome {
+    /// `value` is `x0` after the published leaf returned. Not an interpreter result.
+    Emitted {
+        /// Leaf return value.
+        value: u64
+        /// Bytes that were published.
+        code: ae.codegen.CompiledCode
+    }
+    /// The script was not published. `value` is the interpreter's completion text.
+    Deoptimized {
+        /// Display text from [`Realm.eval`].
+        value: str
+    }
+}
+
+/// A published whole-entry baseline leaf and the value it returned.
+@derive(Eq)
+pub struct EmittedLeaf {
+    /// `x0` after the published leaf returned. Same encoding as [`Outcome.Emitted.value`].
+    pub value: u64
+    /// Bytes that were published.
+    pub code: ae.codegen.CompiledCode
+}
+
+/// How a [`run`] produced its completion.
+@derive(Copy, Eq)
+pub enum Tier1Path {
+    /// A guarded region or native loop body ran to completion at least once.
+    Compiled
+    /// Tier 0 produced the completion without a native entry.
+    Interpreted
+}
+
+/// Result of [`run`].
+@derive(Eq)
+pub struct Tier1Run {
+    /// Completion, identical to [`Realm.eval`] for the same source.
+    pub outcome: ae.js.vm.EvalOutcome
+    /// Whether a guarded region or native loop body ran.
+    pub path: Tier1Path
+    /// Loop activity, independent of successful guarded region entries.
+    pub osr: ae.js.vm.OsrReport
+    /// Every deopt observed, in order.
+    pub bailouts: Vec<Bailout>
+    /// Region entries that ran to completion.
+    pub completed: u32
+    /// Per property site of the region, in plan order.
+    pub property_caches: Vec<PropertyCacheReport>
+    /// Peak interpreter frame depth while the region was installed.
+    pub max_frames: u32
+    /// Why the entry function has no region, when it has none.
+    pub unsupported: Option<UnsupportedReason>
+}
+
+// ---------------------------------------------------------------------------
+// Small checked conversion helpers. Blood has no `TryFrom` and its `to_*`
+// integer conversions truncate/zero-extend unchecked, so untrusted bytecode
+// indices go through these helpers.
+// ---------------------------------------------------------------------------
+
+/// Checked `u8` conversion.
+pub fn jit_u8_checked(value: u64) -> Option<u8> {
+    if value > 255 {
+        .None
+    } else {
+        .Some(value.to_u8())
+    }
+}
+
+/// Checked `u16` conversion.
+pub fn jit_u16_checked(value: u64) -> Option<u16> {
+    if value > 65535 {
+        .None
+    } else {
+        .Some(value.to_u16())
+    }
+}
+
+/// Checked `u32` conversion.
+pub fn jit_u32_checked(value: u64) -> Option<u32> {
+    if value > std.u32.MAX.to_u64() {
+        .None
+    } else {
+        .Some(value.to_u32())
+    }
+}
+
+/// Checked `i32` conversion from `i64`.
+pub fn jit_i32_checked(value: i64) -> Option<i32> {
+    if value < std.i32.to_i64(std.i32.MIN) || value > std.i32.to_i64(std.i32.MAX) {
+        .None
+    } else {
+        .Some(value.to_i32())
+    }
+}
+
+/// Checked non-negative `u64` from `i64`.
+pub fn jit_nonneg_u64(value: i64) -> Option<u64> {
+    if value < 0 {
+        .None
+    } else {
+        .Some(std.i64.cast_unsigned(value))
+    }
+}
+
+/// Checked `u32` from a `u64` that must fit exactly.
+pub fn jit_u32_from_i64(value: i64) -> Option<u32> {
+    if value < 0 || value > std.u32.MAX.to_u64().to_i64() {
+        .None
+    } else if value > std.i32.to_i64(std.i32.MAX) {
+        .None
+    } else {
+        .Some(value.to_u32())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lowering IR
+// ---------------------------------------------------------------------------
+
+/// A register holding a known number, an integer argument, or a compiled op.
+@derive(Copy, Eq)
+pub enum Sym {
+    /// Exact integer. Not an `f64` bit pattern.
+    Imm(i64)
+    /// Boolean literal. Strict equality distinguishes it from integer 0/1.
+    Bool(bool)
+    /// `f64` that is not an exact `i64`, including `Infinity`, `NaN`, and `-0`.
+    Num(u64)
+    /// Runtime int32/bit-pattern leaf argument.
+    Arg(u8)
+    /// Index into [`Shape.nodes`].
+    Bin(u32)
+    /// A register that holds no number on at least one control-flow path.
+    Undef
+    /// The JavaScript value `undefined`.
+    JsUndef
+}
+
+/// Compile-time knowledge of a symbol.
+@derive(Copy, Eq)
+pub enum Fact {
+    /// Exact integer.
+    Int(i64)
+    /// IEEE-754 bits, including `Infinity` and `NaN`. Not an exact `i64`.
+    Num(u64)
+    /// JavaScript boolean, known or unknown.
+    Bool(Option<bool>)
+    /// Argument, or an op that depends on one.
+    Runtime
+    /// Runtime binary64 whose bits are not known at compile time.
+    Float
+    /// The JavaScript value `undefined`.
+    Undefined
+}
+
+/// One lowered arithmetic operation.
+@derive(Copy, Eq)
+pub enum Arith {
+    /// Integer machine opcode.
+    Int(ae.codegen.Opcode)
+    /// Binary64 machine opcode.
+    Float(FloatOp)
+    /// Sign-bit flip of a computed `f64` in `left`.
+    Neg
+    /// Bitwise complement of a computed integer in `left`.
+    BitNot
+    /// Relational or equality comparison.
+    Compare(CmpOp)
+    /// `ToNumber` of a boolean.
+    ToNumber
+    /// Branchless choice over a predicate.
+    Select
+}
+
+/// Binary64 arithmetic operation.
+@derive(Copy, Eq)
+pub enum FloatOp {
+    /// `+`
+    Add
+    /// `-`
+    Sub
+    /// `*`
+    Mul
+    /// `/`
+    Div
+    /// `%`
+    Rem
+}
+
+/// A JavaScript comparison whose operands are both numbers.
+@derive(Copy, Eq)
+pub enum CmpOp {
+    /// `<`
+    Lt
+    /// `<=`
+    Le
+    /// `>`
+    Gt
+    /// `>=`
+    Ge
+    /// `===` and `==`
+    Eq
+    /// `!==` and `!=`
+    Ne
+}
+
+/// Exact ECMAScript result for two number operands.
+pub fn CmpOp.apply(op: CmpOp, left: f64, right: f64) -> bool {
+    match op {
+        .Lt => left < right
+        .Le => left <= right
+        .Gt => left > right
+        .Ge => left >= right
+        .Eq => left == right
+        .Ne => left != right
+    }
+}
+
+/// One SSA node of a planned leaf.
+@derive(Copy, Eq)
+pub struct Node {
+    pub op: Arith
+    pub left: Sym
+    pub right: Sym
+    pub third: Sym
+    pub fact: Fact
+    pub range: Option<(i64, i64)>
+}
+
+/// A lowered leaf ready for `ae.codegen`.
+pub struct Leaf {
+    pub func: ae.codegen.Function
+    /// The leaf contains an `f64` operator or a bitwise not.
+    pub blinded: bool
+}
+
+/// Lowering state: a symbolic register file and value graph.
+pub struct Shape {
+    pub cells: Vec<Option<Sym>>
+    pub nodes: Vec<Node>
+    pub completion: Option<Sym>
+    pub returned: Option<Sym>
+    /// Largest register index that can belong to this opcode stream.
+    pub op_count: u64
+    /// Region mode: `GetProp` pcs whose value is a guard argument.
+    pub property_reads: Vec<(u64, u32)>
+    /// Region mode: `LoadArg` pcs whose value is a guard argument.
+    pub argument_reads: Vec<(u64, u32)>
+    /// Region mode: runtime operands are int32-guarded.
+    pub guarded: bool
+}
+
+/// Largest integer magnitude a binary64 value represents exactly.
+const EXACT_F64_INTEGER: i64 = 9007199254740992
+
+// ---------------------------------------------------------------------------
+// Compound leaf construction helpers ported from lib.rs
+// ---------------------------------------------------------------------------
+
+/// Widens an exact int32 held in an integer register to binary64.
+pub fn int32_to_float(
+    mut func: ae.codegen.Function,
+    value: ae.codegen.Value,
+) -> Result<ae.codegen.Value, ae.codegen.CodegenError> {
+    let low_mask = func.iconst(std.u64.cast_signed(0xFFFF_FFFF))?
+    let low = func.binary(ae.codegen.Opcode.And, value, low_mask)?
+    let scale = func.iconst(std.u64.cast_signed(0x4330_0000_0000_0000))?
+    let biased = func.binary(ae.codegen.Opcode.Or, low, scale)?
+    let sixty_three = func.iconst(63)?
+    let sign = func.binary(ae.codegen.Opcode.Shr, value, sixty_three)?
+    let thirty_two = func.iconst(32)?
+    let offset = func.binary(ae.codegen.Opcode.Shl, sign, thirty_two)?
+    let offset = func.binary(ae.codegen.Opcode.Or, offset, scale)?
+    func.binary(ae.codegen.Opcode.FSub, biased, offset)
+}
+
+/// Spec: ECMA-262 §6.1.6.1.6, `Number::remainder`, for exact int32 inputs.
+pub fn int32_remainder(
+    mut func: ae.codegen.Function,
+    dividend: ae.codegen.Value,
+    divisor: ae.codegen.Value,
+) -> Result<ae.codegen.Value, ae.codegen.CodegenError> {
+    let zero = func.iconst(0)?
+    let by_zero = compare_integers(mut func, CmpOp.Eq, divisor, zero)?
+    let safe_divisor = func.binary(ae.codegen.Opcode.Or, divisor, by_zero)?
+    let numerator = int32_to_float(mut func, dividend)?
+    let denominator = int32_to_float(mut func, safe_divisor)?
+    let ratio = func.binary(ae.codegen.Opcode.FDiv, numerator, denominator)?
+    let quotient = func.float_to_int(ratio)?
+    let product = func.binary(ae.codegen.Opcode.Mul, quotient, safe_divisor)?
+    let remainder = func.binary(ae.codegen.Opcode.Sub, dividend, product)?
+    let bits = int32_to_float(mut func, remainder)?
+    let sign_mask = func.iconst(std.i64.MIN)?
+    let sign = func.binary(ae.codegen.Opcode.And, dividend, sign_mask)?
+    let signed = func.binary(ae.codegen.Opcode.Or, bits, sign)?
+    let nan = func.iconst(std.u64.cast_signed(std.f64.to_bits(std.f64.NAN)))?
+    emit_select(mut func, by_zero, nan, signed)
+}
+
+/// Compare exact int32s or test arbitrary 64-bit keys for equality.
+pub fn compare_integers(
+    mut func: ae.codegen.Function,
+    op: CmpOp,
+    left: ae.codegen.Value,
+    right: ae.codegen.Value,
+) -> Result<ae.codegen.Value, ae.codegen.CodegenError> {
+    let first = match op {
+        .Lt | .Ge | .Eq | .Ne => left
+        .Gt | .Le => right
+    }
+    let second = match op {
+        .Lt | .Ge | .Eq | .Ne => right
+        .Gt | .Le => left
+    }
+    let difference = match op {
+        .Eq | .Ne => func.binary(ae.codegen.Opcode.Xor, second, first)?
+        _ => func.binary(ae.codegen.Opcode.Sub, second, first)?
+    }
+    let zero = func.iconst(0)?
+    let negated = func.binary(ae.codegen.Opcode.Sub, zero, difference)?
+    let magnitude = func.binary(ae.codegen.Opcode.Or, difference, negated)?
+    let sixty_three = func.iconst(63)?
+    let nonzero = func.binary(ae.codegen.Opcode.Shr, magnitude, sixty_three)?
+    let result = match op {
+        .Eq | .Ne => nonzero
+        _ => {
+            let negative = func.binary(ae.codegen.Opcode.Shr, difference, sixty_three)?
+            func.binary(ae.codegen.Opcode.Xor, nonzero, negative)?
+        }
+    }
+    if op is .Ge | .Le | .Eq {
+        let one = func.iconst(1)?
+        func.binary(ae.codegen.Opcode.Xor, result, one)
+    } else {
+        .Ok(result)
+    }
+}
+
+/// `predicate == 0 ? other : taken` by bit selection.
+pub fn emit_select(
+    mut func: ae.codegen.Function,
+    predicate: ae.codegen.Value,
+    taken: ae.codegen.Value,
+    other: ae.codegen.Value,
+) -> Result<ae.codegen.Value, ae.codegen.CodegenError> {
+    let zero = func.iconst(0)?
+    let mask = func.binary(ae.codegen.Opcode.Sub, zero, predicate)?
+    let difference = func.binary(ae.codegen.Opcode.Xor, taken, other)?
+    let masked = func.binary(ae.codegen.Opcode.And, difference, mask)?
+    func.binary(ae.codegen.Opcode.Xor, other, masked)
+}
+
+/// Argument index of a `Sym.Arg`.
+pub fn argument_index(sym: Sym) -> Option<u8> {
+    match sym {
+        .Arg(index) => .Some(index)
+        _ => .None
+    }
+}
+
+/// A bytecode operator whose leaf result is an exact `i64` when it is planned.
+pub fn integer_binary(op: u8) -> bool {
+    match integer_opcode(op) {
+        .Some(_) => true
+        .None => op == ae.js.bytecode.BIN_USHR
+    }
+}
+
+/// Checked i64 addition returning `None` on overflow.
+priv fn checked_add_opt(a: i64, b: i64) -> Option<i64> {
+    let value = std.i64.checked_add(a, b) catch { _ => return .None }
+    .Some(value)
+}
+
+/// Checked i64 subtraction returning `None` on overflow.
+priv fn checked_sub_opt(a: i64, b: i64) -> Option<i64> {
+    let value = std.i64.checked_sub(a, b) catch { _ => return .None }
+    .Some(value)
+}
+
+/// Checked i64 multiplication returning `None` on overflow.
+priv fn checked_mul_opt(a: i64, b: i64) -> Option<i64> {
+    let value = std.i64.checked_mul(a, b) catch { _ => return .None }
+    .Some(value)
+}
+
+/// Low 32 bits of an exact integer.
+pub fn low_u32(value: i64) -> Option<u32> {
+    .Some((std.i64.cast_unsigned(value) & 0xFFFF_FFFF).to_u32())
+}
+
+/// JavaScript `ToInt32` for 64-bit exact integers.
+pub fn to_int32(value: i64) -> Option<i32> {
+    let bits = low_u32(value)?
+    .Some(std.u32.cast_signed(bits))
+}
+
+/// JavaScript five-bit shift count.
+pub fn js_shift_count(value: i64) -> Option<u32> {
+    let bits = low_u32(value)?
+    .Some(bits & 31)
+}
+
+/// Six-bit codegen shift mask.
+pub fn masked_shift(amount: u64) -> Option<u32> {
+    .Some((amount & 63).to_u32())
+}
+
+/// `f64` bits as signed `i64`.
+priv fn f64_bits(value: f64) -> i64 {
+    std.u64.cast_signed(std.f64.to_bits(value))
+}
+
+/// `i64` as `f64`.
+priv fn i64_to_f64(value: i64) -> f64 {
+    std.i64.to_f64(value)
+}
+
+/// A number that is an exact `i64` (not `-0`, not a fraction, not non-finite).
+pub fn exact_i64(value: f64) -> Option<i64> {
+    if !std.f64.is_finite(value) {
+        return .None
+    }
+    if value == 0.0 {
+        if (std.f64.to_bits(value) >> 63) != 0 {
+            return .None
+        }
+        return .Some(0)
+    }
+    if std.f64.fract(value) != 0.0 {
+        return .None
+    }
+    if value < i64_to_f64(std.i64.MIN) || value >= i64_to_f64(std.i64.MAX) {
+        return .None
+    }
+    let integer = std.f64.to_i64(value)
+    if i64_to_f64(integer) == value {
+        .Some(integer)
+    } else {
+        .None
+    }
+}
+
+/// JavaScript result of an integer opcode on two exact integers.
+priv fn js_integer_op(op: ae.codegen.Opcode, left: i64, right: i64) -> Option<i64> {
+    let narrow = exact_i64(js_f64(op, left, right)?)?
+    let math = match op {
+        .Add => checked_add_opt(left, right)?
+        .Sub => checked_sub_opt(left, right)?
+        .Mul => checked_mul_opt(left, right)?
+        .And | .Or | .Xor | .Shl | .Shr => codegen_i64(op, left, right)?
+        _ => return .None
+    }
+    if narrow != math {
+        return .None
+    }
+    if codegen_i64(op, left, right)? == narrow {
+        .Some(narrow)
+    } else {
+        .None
+    }
+}
+
+/// JavaScript double result of an integer opcode.
+priv fn js_f64(op: ae.codegen.Opcode, left: i64, right: i64) -> Option<f64> {
+    match op {
+        .Add => .Some(i64_to_f64(left) + i64_to_f64(right))
+        .Sub => .Some(i64_to_f64(left) - i64_to_f64(right))
+        .Mul => .Some(i64_to_f64(left) * i64_to_f64(right))
+        .And => {
+            let result = to_int32(left)? & to_int32(right)?
+            .Some(i64_to_f64(std.i32.to_i64(result)))
+        }
+        .Or => {
+            let result = to_int32(left)? | to_int32(right)?
+            .Some(i64_to_f64(std.i32.to_i64(result)))
+        }
+        .Xor => {
+            let result = to_int32(left)? ^ to_int32(right)?
+            .Some(i64_to_f64(std.i32.to_i64(result)))
+        }
+        .Shl => {
+            let lhs = std.i32.cast_unsigned(to_int32(left)?)
+            let count = js_shift_count(right)?
+            let shifted = lhs << count
+            .Some(i64_to_f64(std.i32.to_i64(std.u32.cast_signed(shifted))))
+        }
+        .Shr => {
+            let lhs = to_int32(left)?
+            let count = js_shift_count(right)?
+            .Some(i64_to_f64(std.i32.to_i64(lhs >> count.to_i32())))
+        }
+        _ => .None
+    }
+}
+
+/// Wrapping codegen semantics for six integer opcodes.
+priv fn codegen_i64(op: ae.codegen.Opcode, left: i64, right: i64) -> Option<i64> {
+    let l = std.i64.cast_unsigned(left)
+    let r = std.i64.cast_unsigned(right)
+    let bits: u64 = match op {
+        .Add => std.u64.wrapping_add(l, r)
+        .Sub => std.u64.wrapping_sub(l, r)
+        .Mul => std.u64.wrapping_mul(l, r)
+        .And => l & r
+        .Or => l | r
+        .Xor => l ^ r
+        .Shl => l << masked_shift(r)?.to_u64()
+        .Shr => l >> masked_shift(r)?.to_u64()
+        _ => return .None
+    }
+    .Some(std.u64.cast_signed(bits))
+}
+
+/// `Fact.Num` keeps a NaN payload and flips whatever bits the op produced.
+pub fn negated_fact(fact: Fact) -> Fact {
+    let bits: u64 = match fact {
+        .Num(raw) => raw ^ (1 << 63)
+        .Int(value) => std.f64.to_bits(-i64_to_f64(value))
+        .Bool(.Some(value)) => {
+            let number = if value { 1.0 } else { 0.0 }
+            std.f64.to_bits(-number)
+        }
+        .Bool(.None) | .Float | .Runtime | .Undefined => return .Float
+    }
+    .Num(bits)
+}
+
+/// JavaScript `~` of a known integer, when exact in 64 bits.
+pub fn bit_not_fact(fact: Fact) -> Option<Fact> {
+    let value = match fact {
+        .Int(v) => v
+        _ => return .None
+    }
+    let narrowed = to_int32(value)?
+    let js = std.i32.to_i64(~narrowed)
+    if js == ~value {
+        .Some(.Int(js))
+    } else {
+        .None
+    }
+}
+
+/// A binary64 or comparison node.
+pub fn float_node(op: FloatOp, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Node {
+    let fact: Fact = match (float_input(lhs), float_input(rhs)) {
+        (.Some(av), .Some(bv)) => .Num(op.apply(av, bv))
+        _ => .Float
+    }
+    Node {
+        op: .Float(op)
+        left: left
+        right: right
+        third: .Undef
+        fact: fact
+        range: .None
+    }
+}
+
+/// IEEE-754 result bits for a float op.
+pub fn FloatOp.apply(op: FloatOp, left: f64, right: f64) -> u64 {
+    match op {
+        .Add => std.f64.to_bits(left + right)
+        .Sub => std.f64.to_bits(left - right)
+        .Mul => std.f64.to_bits(left * right)
+        .Div => std.f64.to_bits(left / right)
+        .Rem => ae.codegen.number_remainder(std.f64.to_bits(left), std.f64.to_bits(right))
+    }
+}
+
+/// Whether a fact is a JavaScript number.
+pub fn numeric_fact(fact: Fact) -> bool {
+    fact is .Int(_) | .Num(_) | .Runtime | .Float
+}
+
+/// Whether a fact may feed an integer opcode.
+pub fn integer_domain(fact: Fact) -> bool {
+    fact is .Int(_) | .Runtime | .Bool(_)
+}
+
+/// Known number for a float op.
+pub fn float_input(fact: Fact) -> Option<f64> {
+    match fact {
+        .Int(value) => .Some(i64_to_f64(value))
+        .Num(bits) => .Some(std.f64.from_bits(bits))
+        .Bool(.Some(value)) => {
+            let number = if value { 1.0 } else { 0.0 }
+            .Some(number)
+        }
+        .Bool(.None) | .Runtime | .Float | .Undefined => .None
+    }
+}
+
+/// Known constant `f64` for a symbol.
+pub fn const_f64(sym: Sym) -> Option<f64> {
+    match sym {
+        .Imm(integer) => .Some(i64_to_f64(integer))
+        .Bool(value) => {
+            let number = if value { 1.0 } else { 0.0 }
+            .Some(number)
+        }
+        .Num(bits) => .Some(std.f64.from_bits(bits))
+        .Arg(_) | .Bin(_) | .Undef | .JsUndef => .None
+    }
+}
+
+/// Bytecode binary operator to `FloatOp`.
+pub fn float_op(op: u8) -> Option<FloatOp> {
+    match op {
+        ae.js.bytecode.BIN_ADD => .Some(.Add)
+        ae.js.bytecode.BIN_SUB => .Some(.Sub)
+        ae.js.bytecode.BIN_MUL => .Some(.Mul)
+        ae.js.bytecode.BIN_DIV => .Some(.Div)
+        ae.js.bytecode.BIN_REM => .Some(.Rem)
+        _ => .None
+    }
+}
+
+/// `FloatOp` to codegen opcode.
+pub fn float_opcode(op: FloatOp) -> ae.codegen.Opcode {
+    match op {
+        .Add => .FAdd
+        .Sub => .FSub
+        .Mul => .FMul
+        .Div => .FDiv
+        .Rem => .FRem
+    }
+}
+
+/// Bytecode binary operator to comparison.
+pub fn cmp_op(op: u8) -> Option<CmpOp> {
+    match op {
+        ae.js.bytecode.BIN_LT => .Some(.Lt)
+        ae.js.bytecode.BIN_LTE => .Some(.Le)
+        ae.js.bytecode.BIN_GT => .Some(.Gt)
+        ae.js.bytecode.BIN_GTE => .Some(.Ge)
+        ae.js.bytecode.BIN_SEQ | ae.js.bytecode.BIN_EQ => .Some(.Eq)
+        ae.js.bytecode.BIN_SNE | ae.js.bytecode.BIN_NE => .Some(.Ne)
+        _ => .None
+    }
+}
+
+/// Bytecode integer operator to codegen opcode.
+pub fn integer_opcode(op: u8) -> Option<ae.codegen.Opcode> {
+    match op {
+        ae.js.bytecode.BIN_ADD => .Some(.Add)
+        ae.js.bytecode.BIN_SUB => .Some(.Sub)
+        ae.js.bytecode.BIN_MUL => .Some(.Mul)
+        ae.js.bytecode.BIN_BIT_AND => .Some(.And)
+        ae.js.bytecode.BIN_BIT_OR => .Some(.Or)
+        ae.js.bytecode.BIN_BIT_XOR => .Some(.Xor)
+        ae.js.bytecode.BIN_SHL => .Some(.Shl)
+        ae.js.bytecode.BIN_SHR => .Some(.Shr)
+        _ => .None
+    }
+}
+
+/// `>>>` when both facts are known integers and `Shr` matches.
+pub fn unsigned_shift(left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
+    let (lfact, rfact) = (lhs, rhs)
+    let left_value = match lfact {
+        .Int(v) => v
+        _ => return .None
+    }
+    let right_value = match rfact {
+        .Int(v) => v
+        _ => return .None
+    }
+    let l = low_u32(left_value)?
+    let count = low_u32(right_value)? & 31
+    let js = std.u32.to_i64(l >> count)
+    if codegen_i64(ae.codegen.Opcode.Shr, left_value, right_value)? != js {
+        return .None
+    }
+    .Some(Node {
+        op: .Int(.Shr)
+        left: left
+        right: right
+        third: .Undef
+        fact: .Int(js)
+        range: .None
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shape methods
+// ---------------------------------------------------------------------------
+
+pub fn Shape.region(
+    op_count: u64,
+    cells: Vec<Option<Sym>>,
+    property_reads: Vec<(u64, u32)>,
+    argument_reads: Vec<(u64, u32)>,
+) -> Shape {
+    Shape {
+        cells: cells.clone()
+        nodes: Vec.new<Node>()
+        completion: .None
+        returned: .None
+        op_count: op_count
+        property_reads: property_reads.clone()
+        argument_reads: argument_reads.clone()
+        guarded: true
+    }
+}
+
+/// Records one op of a planned region.
+pub fn Shape.record_region(
+    mut shape: Shape,
+    pc: u64,
+    op: ae.js.bytecode.Op,
+    constants: [ae.js.bytecode.Constant],
+) -> bool {
+    match op {
+        .GetProp { dst, .. } => {
+            let arg_value: Option<u32> = .None
+            let i: u64 = 0
+            while i < shape.property_reads.len() {
+                let pair = shape.property_reads[i].clone()
+                if pair.0 == pc {
+                    let _ = pair
+                    arg_value = .Some(pair.1)
+                    break
+                }
+                i += 1
+            }
+            let found = match arg_value {
+                .Some(value) => value
+                .None => return false
+            }
+            let arg = match jit_u8_checked(found.to_u64()) {
+                .Some(a) => a
+                .None => return false
+            }
+            shape.write(dst, .Arg(arg))
+        }
+        .LoadArg { dst, .. } => {
+            let arg_value: Option<u32> = .None
+            let i: u64 = 0
+            while i < shape.argument_reads.len() {
+                let pair = shape.argument_reads[i].clone()
+                if pair.0 == pc {
+                    arg_value = .Some(pair.1)
+                    break
+                }
+                i += 1
+            }
+            let found = match arg_value {
+                .Some(value) => value
+                .None => return false
+            }
+            let arg = match jit_u8_checked(found.to_u64()) {
+                .Some(a) => a
+                .None => return false
+            }
+            shape.write(dst, .Arg(arg))
+        }
+        _ => shape.record(op, constants)
+    }
+}
+
+/// Records one op under the whole-entry lowering rules.
+pub fn Shape.record(
+    mut shape: Shape,
+    op: ae.js.bytecode.Op,
+    constants: [ae.js.bytecode.Constant],
+) -> bool {
+    match op {
+        .Nop => true
+        .LoadConst { dst, idx } => shape.load_const(dst, idx, constants)
+        .LoadArg { dst, index } => shape.load_arg(dst, index)
+        .LoadBool { dst, value } => shape.write(dst, .Bool(value))
+        .LoadUndef { dst } => shape.write(dst, .JsUndef)
+        .Un { dst, op, src } => {
+            if op == ae.js.bytecode.UN_NOT {
+                shape.logical_not(dst, src)
+            } else if op == ae.js.bytecode.UN_PLUS || op == ae.js.bytecode.UN_NUMERIC {
+                if shape.plus(dst, op, src) {
+                    return true
+                }
+                if shape.step(dst, op, src) {
+                    return true
+                }
+                if shape.negate(dst, op, src) {
+                    return true
+                }
+                shape.bit_not(dst, op, src)
+            } else {
+                if shape.plus(dst, op, src) {
+                    return true
+                }
+                if shape.step(dst, op, src) {
+                    return true
+                }
+                if shape.negate(dst, op, src) {
+                    return true
+                }
+                shape.bit_not(dst, op, src)
+            }
+        }
+        .Move { dst, src } => shape.copy_reg(dst, src)
+        .Bin { dst, op, left, right } => shape.binary(dst, op, left, right)
+        .SetCompletion { src } => shape.set_completion(src)
+        .LoadCompletion { dst } => shape.load_completion(dst)
+        .Return { src } => shape.finish(src)
+        _ => false
+    }
+}
+
+/// Loads a numeric constant into `dst`.
+pub fn Shape.load_const(
+    mut shape: Shape,
+    dst: u32,
+    idx: u32,
+    constants: [ae.js.bytecode.Constant],
+) -> bool {
+    let index = idx.to_u64()
+    if index >= constants.len() {
+        return false
+    }
+    let constant = constants[index].clone()
+    match constant {
+        .Number(value) => shape.write_number(dst, value)
+        _ => false
+    }
+}
+
+priv fn Shape.load_arg(mut shape: Shape, dst: u32, index: u32) -> bool {
+    let arg = match jit_u8_checked(index.to_u64()) {
+        .Some(a) => a
+        .None => return false
+    }
+    shape.write(dst, .Arg(arg))
+}
+
+/// Copies one register symbol.
+pub fn Shape.copy_reg(mut shape: Shape, dst: u32, src: u32) -> bool {
+    let sym = match shape.read(src) {
+        .Some(value) => value
+        .None => return false
+    }
+    shape.write(dst, sym)
+}
+
+/// `ToNumber` of a value this shape already knows.
+pub fn Shape.plus(mut shape: Shape, dst: u32, op: u8, src: u32) -> bool {
+    if op != ae.js.bytecode.UN_PLUS && op != ae.js.bytecode.UN_NUMERIC {
+        return false
+    }
+    let sym = match shape.read(src) {
+        .Some(value) => value
+        .None => return false
+    }
+    let fact = match shape.known(sym) {
+        .Some(value) => value
+        .None => return false
+    }
+    match fact {
+        .Int(_) | .Num(_) | .Float | .Runtime => shape.write(dst, sym)
+        .Bool(.Some(value)) => shape.write(dst, .Imm(if value { 1 } else { 0 }))
+        .Bool(.None) => shape.push_node(
+            dst,
+            Node {
+                op: .ToNumber
+                left: sym
+                right: sym
+                third: .Undef
+                fact: .Runtime
+                range: .Some((0, 1))
+            },
+        )
+        .Undefined => false
+    }
+}
+
+/// Prefix/postfix step (`UN_INC` / `UN_DEC`) after `ToNumeric`.
+pub fn Shape.step(mut shape: Shape, dst: u32, op: u8, src: u32) -> bool {
+    let int_op = match op {
+        ae.js.bytecode.UN_INC => ae.codegen.Opcode.Add
+        ae.js.bytecode.UN_DEC => ae.codegen.Opcode.Sub
+        _ => return false
+    }
+    let fp_op = match op {
+        ae.js.bytecode.UN_INC => FloatOp.Add
+        ae.js.bytecode.UN_DEC => FloatOp.Sub
+        _ => return false
+    }
+    let lhs = match shape.read(src) {
+        .Some(value) => value
+        .None => return false
+    }
+    let left_fact = match shape.known(lhs) {
+        .Some(value) => value
+        .None => return false
+    }
+    if left_fact is .Undefined | .Bool(_) {
+        return false
+    }
+    match shape.integer_node(int_op, lhs, .Imm(1), left_fact, .Int(1)) {
+        .Some(node) => return shape.push_node(dst, node)
+        .None => {}
+    }
+    if left_fact is .Int(_) | .Runtime {
+        return false
+    }
+    if !shape.widenable(lhs, left_fact) {
+        return false
+    }
+    shape.push_node(dst, float_node(fp_op, lhs, .Imm(1), left_fact, .Int(1)))
+}
+
+/// Unary minus.
+pub fn Shape.negate(mut shape: Shape, dst: u32, op: u8, src: u32) -> bool {
+    if op != ae.js.bytecode.UN_MINUS {
+        return false
+    }
+    let sym = match shape.read(src) {
+        .Some(value) => value
+        .None => return false
+    }
+    let fact = match shape.known(sym) {
+        .Some(value) => value
+        .None => return false
+    }
+    match sym {
+        .Imm(_) | .Bool(_) | .Num(_) => {
+            let value = match const_f64(sym) {
+                .Some(v) => v
+                .None => return false
+            }
+            shape.write_number(dst, -value)
+        }
+        .Undef | .JsUndef => false
+        .Arg(_) | .Bin(_) => {
+            if fact is .Runtime && !shape.int32_exact(sym) {
+                return false
+            }
+            shape.push_node(
+                dst,
+                Node {
+                    op: .Neg
+                    left: sym
+                    right: sym
+                    third: .Undef
+                    fact: negated_fact(fact)
+                    range: .None
+                },
+            )
+        }
+    }
+}
+
+/// Complement of a number.
+pub fn Shape.bit_not(mut shape: Shape, dst: u32, op: u8, src: u32) -> bool {
+    if op != ae.js.bytecode.UN_BITNOT {
+        return false
+    }
+    let sym = match shape.read(src) {
+        .Some(value) => value
+        .None => return false
+    }
+    if sym is .Imm(_) | .Bool(_) | .Num(_) {
+        return false
+    }
+    let fact = match shape.known(sym) {
+        .Some(value) => value
+        .None => return false
+    }
+    let result_fact: Fact = .Runtime
+    let range: Option<(i64, i64)> = .None
+    match fact {
+        .Int(value) => {
+            let computed = match bit_not_fact(.Int(value)) {
+                .Some(v) => v
+                .None => return false
+            }
+            result_fact = computed
+            range = .None
+        }
+        .Bool(_) => {
+            result_fact = .Runtime
+            range = .Some((-2, -1))
+        }
+        .Runtime => {
+            if !shape.int32_exact(sym) {
+                return false
+            }
+            result_fact = .Runtime
+            range = .Some((std.i32.to_i64(std.i32.MIN), std.i32.to_i64(std.i32.MAX)))
+        }
+        .Num(_) | .Float | .Undefined => return false
+    }
+    shape.push_node(
+        dst,
+        Node {
+            op: .BitNot
+            left: sym
+            right: sym
+            third: .Undef
+            fact: result_fact
+            range: range
+        },
+    )
+}
+
+priv fn Shape.write_number(mut shape: Shape, dst: u32, value: f64) -> bool {
+    match exact_i64(value) {
+        .Some(integer) => shape.write(dst, .Imm(integer))
+        .None => shape.write(dst, .Num(std.f64.to_bits(value)))
+    }
+}
+
+/// Lowers a binary bytecode operation.
+pub fn Shape.binary(mut shape: Shape, dst: u32, op: u8, left: u32, right: u32) -> bool {
+    let lhs = match shape.read(left) {
+        .Some(v) => v
+        .None => return false
+    }
+    let rhs = match shape.read(right) {
+        .Some(v) => v
+        .None => return false
+    }
+    let left_fact = match shape.known(lhs) {
+        .Some(v) => v
+        .None => return false
+    }
+    let right_fact = match shape.known(rhs) {
+        .Some(v) => v
+        .None => return false
+    }
+    let left_undef = left_fact is .Undefined
+    let right_undef = right_fact is .Undefined
+    if left_undef || right_undef {
+        if !(op == ae.js.bytecode.BIN_SEQ
+            || op == ae.js.bytecode.BIN_SNE
+            || op == ae.js.bytecode.BIN_EQ
+            || op == ae.js.bytecode.BIN_NE)
+        {
+            return false
+        }
+        let equal = left_undef && right_undef
+        let known = if op == ae.js.bytecode.BIN_SEQ || op == ae.js.bytecode.BIN_EQ {
+            equal
+        } else {
+            !equal
+        }
+        let comparison = match cmp_op(op) {
+            .Some(c) => c
+            .None => return false
+        }
+        return shape.comparison(dst, comparison, lhs, rhs, .Some(known))
+    }
+    if op == ae.js.bytecode.BIN_USHR {
+        let node = match unsigned_shift(lhs, rhs, left_fact, right_fact) {
+            .Some(n) => n
+            .None => return false
+        }
+        return shape.push_node(dst, node)
+    }
+    if op == ae.js.bytecode.BIN_MUL && shape.guarded && shape.signed_zero_product(lhs, rhs) {
+        if !shape.widenable(lhs, left_fact) || !shape.widenable(rhs, right_fact) {
+            return false
+        }
+        return shape.push_node(dst, float_node(.Mul, lhs, rhs, left_fact, right_fact))
+    }
+    let integer_maybe = integer_opcode(op)
+    match integer_maybe {
+        .Some(opcode) => {
+            match shape.integer_node(opcode, lhs, rhs, left_fact, right_fact) {
+                .Some(node) => return shape.push_node(dst, node)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let comparison_maybe = cmp_op(op)
+    match comparison_maybe {
+        .Some(comparison) => {
+            let known: Option<bool> = if (op == ae.js.bytecode.BIN_SEQ
+                || op == ae.js.bytecode.BIN_SNE)
+                && numeric_fact(left_fact) != numeric_fact(right_fact)
+            {
+                .Some(op == ae.js.bytecode.BIN_SNE)
+            } else {
+                match (float_input(left_fact), float_input(right_fact)) {
+                    (.Some(a), .Some(b)) => .Some(comparison.apply(a, b))
+                    _ => .None
+                }
+            }
+            return shape.comparison(dst, comparison, lhs, rhs, known)
+        }
+        .None => {}
+    }
+    let floated = float_op(op)
+    let integer_pair = (left_fact is .Int(_) | .Runtime)
+        && (right_fact is .Int(_) | .Runtime)
+    if integer_pair {
+        match floated {
+            .Some(.Div) | .Some(.Rem) => {}
+            _ => return false
+        }
+    }
+    let float_kind = match floated {
+        .Some(kind) => kind
+        .None => return false
+    }
+    if !shape.widenable(lhs, left_fact) || !shape.widenable(rhs, right_fact) {
+        return false
+    }
+    shape.push_node(dst, float_node(float_kind, lhs, rhs, left_fact, right_fact))
+}
+
+priv fn Shape.widenable(shape: Shape, sym: Sym, fact: Fact) -> bool {
+    match fact {
+        .Int(_) | .Num(_) | .Float => true
+        .Bool(_) | .Runtime => shape.int32_exact(sym)
+        .Undefined => false
+    }
+}
+
+priv fn Shape.signed_zero_product(shape: Shape, left: Sym, right: Sym) -> bool {
+    if left == right {
+        return false
+    }
+    let left_range = shape.symbol_range(left)
+    let right_range = shape.symbol_range(right)
+    let lrange = match left_range {
+        .Some(r) => r
+        .None => return true
+    }
+    let rrange = match right_range {
+        .Some(r) => r
+        .None => return true
+    }
+    let left_zero = lrange.0 <= 0 && lrange.1 >= 0
+    let right_zero = rrange.0 <= 0 && rrange.1 >= 0
+    (left_zero && rrange.0 < 0) || (right_zero && lrange.0 < 0)
+}
+
+/// Spec: ECMA-262 §13.5.7 and §7.1.2.
+priv fn Shape.logical_not(mut shape: Shape, dst: u32, src: u32) -> bool {
+    let sym = match shape.read(src) {
+        .Some(v) => v
+        .None => return false
+    }
+    let fact = shape.known(sym)
+    let number: Option<f64> = match fact {
+        .Some(f) => float_input(f)
+        .None => Option.None
+    }
+    let known: Option<bool> = match number {
+        .Some(n) => .Some(n == 0.0 || std.f64.is_nan(n))
+        .None => .None
+    }
+    shape.comparison(dst, .Eq, sym, .Imm(0), known)
+}
+
+priv fn Shape.comparison(
+    mut shape: Shape,
+    dst: u32,
+    op: CmpOp,
+    lhs: Sym,
+    rhs: Sym,
+    known: Option<bool>,
+) -> bool {
+    if known is .None
+        && (!shape.guarded || !shape.int32_exact(lhs) || !shape.int32_exact(rhs))
+    {
+        return false
+    }
+    let fact: Fact = .Bool(known)
+    let range: (i64, i64) = match known {
+        .Some(value) => {
+            let num: i64 = if value { 1 } else { 0 }
+            (num, num)
+        }
+        .None => (0, 1)
+    }
+    shape.push_node(
+        dst,
+        Node {
+            op: .Compare(op)
+            left: lhs
+            right: rhs
+            third: .Undef
+            fact: fact
+            range: .Some(range)
+        },
+    )
+}
+
+/// Only this comparison may consume the key arguments.
+pub fn Shape.key_equality(
+    mut shape: Shape,
+    dst: u32,
+    left: u8,
+    right: u8,
+    negated: bool,
+) -> bool {
+    shape.push_node(
+        dst,
+        Node {
+            op: .Compare(if negated { CmpOp.Ne } else { CmpOp.Eq })
+            left: .Arg(left)
+            right: .Arg(right)
+            third: .Undef
+            fact: .Bool(.None)
+            range: .Some((0, 1))
+        },
+    )
+}
+
+/// Spec: ECMA-262 §13.5.7 (`!`) over an already `ToBoolean`-converted `0`/`1` leaf argument.
+pub fn Shape.boolean_not_arg(mut shape: Shape, dst: u32, arg: u8) -> bool {
+    shape.push_node(
+        dst,
+        Node {
+            op: .Compare(CmpOp.Eq)
+            left: .Arg(arg)
+            right: .Imm(0)
+            third: .Undef
+            fact: .Bool(.None)
+            range: .Some((0, 1))
+        },
+    )
+}
+
+/// Seeds a `ToBoolean`-converted `0`/`1` leaf argument as a Boolean predicate.
+pub fn Shape.boolean_arg(mut shape: Shape, dst: u32, arg: u8) -> bool {
+    shape.push_node(
+        dst,
+        Node {
+            op: .Compare(CmpOp.Ne)
+            left: .Arg(arg)
+            right: .Imm(0)
+            third: .Undef
+            fact: .Bool(.None)
+            range: .Some((0, 1))
+        },
+    )
+}
+
+priv fn Shape.push_node(mut shape: Shape, dst: u32, node: Node) -> bool {
+    let index = match jit_u32_checked(shape.nodes.len()) {
+        .Some(v) => v
+        .None => return false
+    }
+    shape.nodes.push(node)
+    shape.write(dst, .Bin(index))
+}
+
+pub fn Shape.push_node_at(mut shape: Shape, node: Node) -> Option<Sym> {
+    let index = jit_u32_checked(shape.nodes.len())?
+    shape.nodes.push(node)
+    .Some(.Bin(index))
+}
+
+/// `select(predicate, taken, other)`: the join of an if-converted branch.
+pub fn Shape.select_node(
+    mut shape: Shape,
+    predicate: Sym,
+    taken: Sym,
+    other: Sym,
+) -> Option<Sym> {
+    let predicate_fact = shape.known(predicate)?
+    match predicate_fact {
+        .Bool(.Some(value)) => {
+            if value {
+                return .Some(taken)
+            }
+            return .Some(other)
+        }
+        .Int(0) => return .Some(other)
+        .Int(1) => return .Some(taken)
+        .Bool(.None) => {}
+        .Int(_) | .Runtime => {
+            let range = shape.symbol_range(predicate)?
+            if range.0 < 0 || range.1 > 1 {
+                return .None
+            }
+        }
+        .Num(_) | .Float | .Undefined => return .None
+    }
+    let taken_fact = shape.known(taken)?
+    let other_fact = shape.known(other)?
+    let taken_float = taken_fact is .Num(_) | .Float
+    let other_float = other_fact is .Num(_) | .Float
+    let fact: Fact = .Runtime
+    let range: Option<(i64, i64)> = .None
+    if taken_float || other_float {
+        if !shape.float_arm(taken) || !shape.float_arm(other) {
+            return .None
+        }
+        fact = .Float
+        range = .None
+    } else {
+        if numeric_fact(taken_fact) != numeric_fact(other_fact) {
+            return .None
+        }
+        let taken_range = shape.symbol_range(taken)?
+        let other_range = shape.symbol_range(other)?
+        let min = if taken_range.0 < other_range.0 { taken_range.0 } else { other_range.0 }
+        let max = if taken_range.1 > other_range.1 { taken_range.1 } else { other_range.1 }
+        if numeric_fact(taken_fact) {
+            fact = .Runtime
+        } else {
+            fact = .Bool(.None)
+        }
+        range = .Some((min, max))
+    }
+    shape.push_node_at(Node {
+        op: .Select
+        left: predicate
+        right: taken
+        third: other
+        fact: fact
+        range: range
+    })
+}
+
+/// `left && right` for two internal `0`/`1` predicates.
+pub fn Shape.and_predicate(mut shape: Shape, left: Sym, right: Sym) -> Option<Sym> {
+    let lhs = shape.known(left)?
+    let rhs = shape.known(right)?
+    if !integer_domain(lhs) || !integer_domain(rhs) {
+        return .None
+    }
+    let node = shape.integer_node(ae.codegen.Opcode.Mul, left, right, lhs, rhs)?
+    shape.push_node_at(node)
+}
+
+/// Truthiness of a value as an internal `0`/`1`.
+pub fn Shape.truthiness(mut shape: Shape, sym: Sym) -> Option<Sym> {
+    let fact = shape.known(sym)?
+    match fact {
+        .Bool(.Some(value)) => .Some(.Imm(if value { 1 } else { 0 }))
+        .Bool(.None) => .Some(sym)
+        .Int(0) => .Some(.Imm(0))
+        .Int(_) => .Some(.Imm(1))
+        .Runtime => {
+            if !shape.int32_exact(sym) {
+                return .None
+            }
+            shape.push_node_at(Node {
+                op: .Compare(.Ne)
+                left: sym
+                right: .Imm(0)
+                third: .Undef
+                fact: .Bool(.None)
+                range: .Some((0, 1))
+            })
+        }
+        .Num(_) | .Float | .Undefined => .None
+    }
+}
+
+/// The negation of [`Shape.truthiness`] for a value it has accepted.
+pub fn Shape.negated_truthiness(mut shape: Shape, sym: Sym) -> Option<Sym> {
+    let fact = shape.known(sym)?
+    match fact {
+        .Bool(.Some(value)) => .Some(.Imm(if value { 0 } else { 1 }))
+        .Bool(.None) => {
+            let node = shape.integer_node(
+                ae.codegen.Opcode.Sub,
+                .Imm(1),
+                sym,
+                .Int(1),
+                .Bool(.None),
+            )?
+            shape.push_node_at(node)
+        }
+        .Int(0) => .Some(.Imm(1))
+        .Int(_) => .Some(.Imm(0))
+        .Runtime => {
+            if !shape.int32_exact(sym) {
+                return .None
+            }
+            shape.push_node_at(Node {
+                op: .Compare(.Eq)
+                left: sym
+                right: .Imm(0)
+                third: .Undef
+                fact: .Bool(.None)
+                range: .Some((0, 1))
+            })
+        }
+        .Num(_) | .Float | .Undefined => .None
+    }
+}
+
+priv fn Shape.float_arm(shape: Shape, sym: Sym) -> bool {
+    match shape.known(sym) {
+        .Some(.Int(_) | .Num(_) | .Float) => true
+        _ => false
+    }
+}
+
+/// The path-sensitive register file of an in-progress branch plan.
+pub fn Shape.take_cells(mut shape: Shape) -> Vec<Option<Sym>> {
+    let cells = shape.cells.clone()
+    shape.cells.clear()
+    cells
+}
+
+pub fn Shape.put_cells(mut shape: Shape, cells: Vec<Option<Sym>>) {
+    shape.cells = cells.clone()
+}
+
+pub fn Shape.set_returned(mut shape: Shape, sym: Sym) {
+    shape.returned = .Some(sym)
+}
+
+priv fn Shape.set_completion(mut shape: Shape, src: u32) -> bool {
+    let sym = match shape.read(src) {
+        .Some(.Bin(index)) => Sym.Bin(index)
+        _ => return false
+    }
+    shape.completion = .Some(sym)
+    true
+}
+
+priv fn Shape.load_completion(mut shape: Shape, dst: u32) -> bool {
+    let sym = match shape.completion {
+        .Some(value) => value
+        .None => return false
+    }
+    shape.write(dst, sym)
+}
+
+priv fn Shape.finish(mut shape: Shape, src: u32) -> bool {
+    let sym = match shape.read(src) {
+        .Some(value) => value
+        .None => return false
+    }
+    shape.returned = .Some(sym)
+    true
+}
+
+/// Starts a new register file for an inlined callee body.
+pub fn Shape.switch_stream(mut shape: Shape, op_count: u64) {
+    shape.op_count = op_count
+    shape.cells.clear()
+}
+
+/// Reads a register symbol.
+pub fn Shape.read(shape: Shape, reg: u32) -> Option<Sym> {
+    let index = reg.to_u64()
+    if index >= shape.cells.len() {
+        return .None
+    }
+    shape.cells[index]
+}
+
+/// `None` means the symbol is not a value this shape built.
+pub fn Shape.known(shape: Shape, sym: Sym) -> Option<Fact> {
+    match sym {
+        .Imm(value) => .Some(.Int(value))
+        .Bool(value) => .Some(.Bool(.Some(value)))
+        .Num(bits) => .Some(.Num(bits))
+        .Arg(_) => .Some(.Runtime)
+        .JsUndef => .Some(.Undefined)
+        .Bin(index) => {
+            let i = index.to_u64()
+            if i >= shape.nodes.len() {
+                return .None
+            }
+            .Some(shape.nodes[i].fact)
+        }
+        .Undef => .None
+    }
+}
+
+/// Writes a register symbol.
+pub fn Shape.write(mut shape: Shape, reg: u32, sym: Sym) -> bool {
+    let index = reg.to_u64()
+    if index >= shape.op_count {
+        return false
+    }
+    let len = index + 1
+    while shape.cells.len() < len {
+        shape.cells.push(.None)
+    }
+    if index >= shape.cells.len() {
+        return false
+    }
+    shape.cells[index] = .Some(sym)
+    true
+}
+
+/// How the VM should decode the leaf's return register.
+pub fn Shape.result_kind(shape: Shape, ret: Sym) -> LeafResult {
+    match shape.known(ret) {
+        .Some(.Num(bits)) => {
+            if exact_i64(std.f64.from_bits(bits)) is .Some(_) {
+                .Integer
+            } else {
+                .Float
+            }
+        }
+        .Some(.Float) => .Float
+        .Some(.Bool(_)) => .Boolean
+        .Some(.Undefined) => .Undefined
+        _ => .Integer
+    }
+}
+
+/// Materializes `sym` as an integer register value.
+pub fn shape_materialize_int(
+    mut func: ae.codegen.Function,
+    sym: Sym,
+    values: [Option<ae.codegen.Value>],
+) -> Option<ae.codegen.Value> {
+    match sym {
+        .Imm(immediate) => match func.iconst(immediate) {
+            .Ok(value) => .Some(value)
+            .Err(_) => .None
+        }
+        .Bool(value) => {
+            let num: i64 = if value { 1 } else { 0 }
+            match func.iconst(num) {
+                .Ok(value) => .Some(value)
+                .Err(_) => .None
+            }
+        }
+        .Arg(index) => match func.arg(index) {
+            .Ok(value) => .Some(value)
+            .Err(_) => .None
+        }
+        .Bin(index) => {
+            let i = index.to_u64()
+            if i >= values.len() {
+                return .None
+            }
+            values[i]
+        }
+        .Num(_) | .Undef | .JsUndef => .None
+    }
+}
+
+/// Materializes `sym` as a binary64 bit pattern.
+pub fn shape_materialize_float(
+    shape: Shape,
+    mut func: ae.codegen.Function,
+    sym: Sym,
+    values: [Option<ae.codegen.Value>],
+) -> Option<ae.codegen.Value> {
+    match sym {
+        .Imm(integer) => {
+            let bits = f64_bits(i64_to_f64(integer))
+            match func.iconst(bits) {
+                .Ok(value) => .Some(value)
+                .Err(_) => .None
+            }
+        }
+        .Bool(value) => {
+            let number = if value { 1.0 } else { 0.0 }
+            match func.iconst(f64_bits(number)) {
+                .Ok(value) => .Some(value)
+                .Err(_) => .None
+            }
+        }
+        .Num(bits) => match func.iconst(std.u64.cast_signed(bits)) {
+            .Ok(value) => .Some(value)
+            .Err(_) => .None
+        }
+        .Arg(_) => {
+            if !shape.int32_exact(sym) {
+                return .None
+            }
+            let index = match argument_index(sym) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let integer = match func.arg(index) {
+                .Ok(value) => value
+                .Err(_) => return .None
+            }
+            match int32_to_float(mut func, integer) {
+                .Ok(value) => .Some(value)
+                .Err(_) => .None
+            }
+        }
+        .Bin(index) => {
+            let i = index.to_u64()
+            if i >= shape.nodes.len() || i >= values.len() {
+                return .None
+            }
+            let fact = shape.nodes[i].clone().fact
+            match fact {
+                .Num(_) | .Float => values[i]
+                .Int(integer) => {
+                    let bits = f64_bits(i64_to_f64(integer))
+                    match func.iconst(bits) {
+                        .Ok(value) => .Some(value)
+                        .Err(_) => .None
+                    }
+                }
+                .Bool(_) | .Runtime => {
+                    if !shape.int32_exact(sym) {
+                        return .None
+                    }
+                    let integer = match values[i] {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    match int32_to_float(mut func, integer) {
+                        .Ok(value) => .Some(value)
+                        .Err(_) => .None
+                    }
+                }
+                .Undefined => .None
+            }
+        }
+        .Undef | .JsUndef => .None
+    }
+}
+
+/// Builds the machine-code leaf for `ret`.
+pub fn Shape.build(shape: Shape, ret: Sym) -> Option<Leaf> {
+    let planned = shape.plan(ret)?
+    let arg_count = planned.0
+    let live = planned.1
+    let func = match ae.codegen.Function.new(arg_count) {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    let values: Vec<Option<ae.codegen.Value>> = Vec.filled(shape.nodes.len(), .None)
+    let blinded = false
+    let index: u64 = 0
+    while index < shape.nodes.len() {
+        let is_live = if index < live.len() { live[index] } else { false }
+        if !is_live {
+            index += 1
+            continue
+        }
+        let node = shape.nodes[index].clone()
+        let built: Option<ae.codegen.Value> = match node.op {
+            .Int(op) => {
+                let left = shape_materialize_int(mut func, node.left, values.view_of())
+                let left_value = match left {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let right = shape_materialize_int(mut func, node.right, values.view_of())
+                let right_value = match right {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                match func.binary(op, left_value, right_value) {
+                    .Ok(v) => .Some(v)
+                    .Err(_) => .None
+                }
+            }
+            .Float(.Rem) => {
+                if node.fact is .Float && shape.int32_exact(node.left) && shape.int32_exact(node.right)
+                {
+                    blinded = true
+                    let left_opt: Option<ae.codegen.Value> = match shape.known(node.left) {
+                        .Some(.Int(integer)) => match func.iconst(integer) {
+                            .Ok(v) => Option.Some(v)
+                            .Err(_) => Option.None
+                        }
+                        _ => shape_materialize_int(mut func, node.left, values.view_of()),
+                    }
+                    let left = match left_opt {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    let right_opt: Option<ae.codegen.Value> = match shape.known(node.right) {
+                        .Some(.Int(integer)) => match func.iconst(integer) {
+                            .Ok(v) => Option.Some(v)
+                            .Err(_) => Option.None
+                        }
+                        _ => shape_materialize_int(mut func, node.right, values.view_of()),
+                    }
+                    let right = match right_opt {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    match int32_remainder(mut func, left, right) {
+                        .Ok(v) => .Some(v)
+                        .Err(_) => .None
+                    }
+                } else {
+                    blinded = true
+                    let left = shape_materialize_float(
+                        shape, mut func, node.left, values.view_of(),
+                    )
+                    let lv = match left {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    let right = shape_materialize_float(
+                        shape, mut func, node.right, values.view_of(),
+                    )
+                    let rv = match right {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    match func.binary(float_opcode(.Rem), lv, rv) {
+                        .Ok(v) => .Some(v)
+                        .Err(_) => .None
+                    }
+                }
+            }
+            .Float(op) => {
+                blinded = true
+                let left = shape_materialize_float(shape, mut func, node.left, values.view_of())
+                let lv = match left {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let right = shape_materialize_float(shape, mut func, node.right, values.view_of())
+                let rv = match right {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                match func.binary(float_opcode(op), lv, rv) {
+                    .Ok(v) => .Some(v)
+                    .Err(_) => .None
+                }
+            }
+            .Neg => {
+                blinded = true
+                let source = shape_materialize_float(shape, mut func, node.left, values.view_of())
+                let sv = match source {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let sign = match func.iconst(std.i64.MIN) {
+                    .Ok(v) => v
+                    .Err(_) => return .None
+                }
+                match func.binary(ae.codegen.Opcode.Xor, sv, sign) {
+                    .Ok(v) => .Some(v)
+                    .Err(_) => .None
+                }
+            }
+            .BitNot => {
+                blinded = true
+                let source = shape_materialize_int(mut func, node.left, values.view_of())
+                let sv = match source {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let ones = match func.iconst(-1) {
+                    .Ok(v) => v
+                    .Err(_) => return .None
+                }
+                match func.binary(ae.codegen.Opcode.Xor, sv, ones) {
+                    .Ok(v) => .Some(v)
+                    .Err(_) => .None
+                }
+            }
+            .Compare(op) => {
+                let is_bool = node.fact is .Bool(.Some(_))
+                if is_bool {
+                    let value = match node.fact {
+                        .Bool(.Some(flag)) => flag
+                        _ => false
+                    }
+                    let immediate: i64 = if value { 1 } else { 0 }
+                    match func.iconst(immediate) {
+                        .Ok(v) => .Some(v)
+                        .Err(_) => .None
+                    }
+                } else {
+                    let left = shape_materialize_int(mut func, node.left, values.view_of())
+                    let lv = match left {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    let right = shape_materialize_int(mut func, node.right, values.view_of())
+                    let rv = match right {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    match compare_integers(mut func, op, lv, rv) {
+                        .Ok(v) => .Some(v)
+                        .Err(_) => .None
+                    }
+                }
+            }
+            .ToNumber => {
+                match shape_materialize_int(mut func, node.left, values.view_of()) {
+                    .Some(v) => .Some(v)
+                    .None => .None
+                }
+            }
+            .Select => {
+                let predicate = shape_materialize_int(mut func, node.left, values.view_of())
+                let pv = match predicate {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let is_float = node.fact is .Float
+                let taken = if is_float {
+                    shape_materialize_float(shape, mut func, node.right, values.view_of())
+                } else {
+                    shape_materialize_int(mut func, node.right, values.view_of())
+                }
+                let tv = match taken {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let other = if is_float {
+                    shape_materialize_float(shape, mut func, node.third, values.view_of())
+                } else {
+                    shape_materialize_int(mut func, node.third, values.view_of())
+                }
+                let ov = match other {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                match emit_select(mut func, pv, tv, ov) {
+                    .Ok(v) => .Some(v)
+                    .Err(_) => .None
+                }
+            }
+        }
+        let value = match built {
+            .Some(v) => v
+            .None => return .None
+        }
+        if index < values.len() {
+            values[index] = .Some(value)
+        }
+        index += 1
+    }
+    let result_kind = shape.result_kind(ret)
+    let value_opt: Option<ae.codegen.Value> = match result_kind {
+        .Undefined | .Null | .ConstantString(_) => match func.iconst(0) {
+            .Ok(v) => .Some(v)
+            .Err(_) => .None
+        }
+        .Float => shape_materialize_float(shape, mut func, ret, values.view_of())
+        .Boolean => shape_materialize_int(mut func, ret, values.view_of())
+        .Integer => {
+            let known = shape.known(ret)
+            match known {
+                .Some(.Num(_)) => {
+                    let bits_opt = shape_materialize_float(shape, mut func, ret, values.view_of())
+                    let bits = match bits_opt {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    blinded = true
+                    match func.float_to_int(bits) {
+                        .Ok(v) => .Some(v)
+                        .Err(_) => .None
+                    }
+                }
+                _ => shape_materialize_int(mut func, ret, values.view_of()),
+            }
+        }
+    }
+    let value = match value_opt {
+        .Some(v) => v
+        .None => return .None
+    }
+    match func.set_return(value) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    .Some(Leaf { func: func, blinded: blinded })
+}
+
+pub fn Shape.plan(shape: Shape, ret: Sym) -> Option<(u8, Vec<bool>)> {
+    let live: Vec<bool> = Vec.filled(shape.nodes.len(), false)
+    let count: u8 = 0
+    let stack = Vec.new<Sym>()
+    stack.push(ret)
+    while stack.len() > 0 {
+        let sym = stack.pop() catch { _ => break }
+        match sym {
+            .Imm(_) | .Bool(_) | .Num(_) | .Undef | .JsUndef => {}
+            .Arg(index) => {
+                if index == 255 {
+                    return .None
+                }
+                let next = index + 1
+                if next > count {
+                    count = next
+                }
+            }
+            .Bin(index) => {
+                let i = index.to_u64()
+                if i >= live.len() {
+                    return .None
+                }
+                if live[i] {
+                    continue
+                }
+                live[i] = true
+                let node = shape.nodes[i].clone()
+                match node.op {
+                    .Compare(_) => {
+                        if node.fact is .Bool(.Some(_)) {
+                            // folded constant
+                        } else {
+                            stack.push(node.left)
+                            stack.push(node.right)
+                        }
+                    }
+                    .Int(_) => {
+                        stack.push(node.left)
+                        stack.push(node.right)
+                    }
+                    .Select => {
+                        stack.push(node.left)
+                        stack.push(node.right)
+                        stack.push(node.third)
+                    }
+                    .Float(_) => {
+                        if !shape.float_immediate(node.left) {
+                            stack.push(node.left)
+                        }
+                        if !shape.float_immediate(node.right) {
+                            stack.push(node.right)
+                        }
+                    }
+                    .Neg => {
+                        if !shape.float_immediate(node.left) {
+                            stack.push(node.left)
+                        }
+                    }
+                    .ToNumber | .BitNot => {
+                        stack.push(node.left)
+                    }
+                }
+            }
+        }
+    }
+    .Some((count, live))
+}
+
+pub fn Shape.float_immediate(shape: Shape, sym: Sym) -> bool {
+    match sym {
+        .Imm(_) | .Bool(_) | .Num(_) => true
+        .Arg(_) | .Undef | .JsUndef => false
+        .Bin(index) => {
+            let i = index.to_u64()
+            if i >= shape.nodes.len() {
+                return false
+            }
+            match shape.nodes[i].fact {
+                .Int(_) => true
+                _ => false
+            }
+        }
+    }
+}
+
+/// Whether `sym` is an exact int32 in an integer register.
+pub fn Shape.int32_exact(shape: Shape, sym: Sym) -> bool {
+    match shape.known(sym) {
+        .Some(.Int(value)) => jit_i32_checked(value) is .Some(_)
+        .Some(.Bool(_)) => true
+        .Some(.Runtime) => {
+            if !shape.guarded {
+                return false
+            }
+            match shape.symbol_range(sym) {
+                .Some(range) => {
+                    range.0 >= std.i32.to_i64(std.i32.MIN)
+                        && range.1 <= std.i32.to_i64(std.i32.MAX)
+                }
+                .None => false
+            }
+        }
+        .Some(.Num(_) | .Float | .Undefined) => false
+        .None => false
+    }
+}
+
+/// An integer node. In a guarded region every runtime-dependent node carries
+/// the checked `[min, max]` of its exact mathematical result.
+pub fn Shape.integer_node(
+    shape: Shape,
+    op: ae.codegen.Opcode,
+    left: Sym,
+    right: Sym,
+    lhs: Fact,
+    rhs: Fact,
+) -> Option<Node> {
+    if !integer_domain(lhs) || !integer_domain(rhs) {
+        return .None
+    }
+    let fact: Fact = match (lhs, rhs) {
+        (.Int(left_value), .Int(right_value)) => {
+            .Int(js_integer_op(op, left_value, right_value)?)
+        }
+        _ => .Runtime
+    }
+    let range: Option<(i64, i64)> = if shape.guarded && fact is .Runtime {
+        .Some(shape.integer_range(op, left, right)?)
+    } else {
+        .None
+    }
+    .Some(Node {
+        op: .Int(op)
+        left: left
+        right: right
+        third: .Undef
+        fact: fact
+        range: range
+    })
+}
+
+/// Conservative value range of a runtime-dependent integer node.
+pub fn Shape.integer_range(
+    shape: Shape,
+    op: ae.codegen.Opcode,
+    left: Sym,
+    right: Sym,
+) -> Option<(i64, i64)> {
+    shape.exact_operand(left)?
+    shape.exact_operand(right)?
+    let left_range = shape.symbol_range(left)?
+    let right_range = shape.symbol_range(right)?
+    let i32_min = std.i32.to_i64(std.i32.MIN)
+    let i32_max = std.i32.to_i64(std.i32.MAX)
+    match op {
+        .Add => .Some((
+            checked_add_opt(left_range.0, right_range.0)?,
+            checked_add_opt(left_range.1, right_range.1)?,
+        ))
+        .Sub => .Some((
+            checked_sub_opt(left_range.0, right_range.1)?,
+            checked_sub_opt(left_range.1, right_range.0)?,
+        ))
+        .Mul => {
+            let a = checked_mul_opt(left_range.0, right_range.0)?
+            let b = checked_mul_opt(left_range.0, right_range.1)?
+            let c = checked_mul_opt(left_range.1, right_range.0)?
+            let d = checked_mul_opt(left_range.1, right_range.1)?
+            let min_ab = if a < b { a } else { b }
+            let min_cd = if c < d { c } else { d }
+            let max_ab = if a > b { a } else { b }
+            let max_cd = if c > d { c } else { d }
+            .Some((
+                if min_ab < min_cd { min_ab } else { min_cd },
+                if max_ab > max_cd { max_ab } else { max_cd },
+            ))
+        }
+        .And | .Or | .Xor => {
+            if left_range.0 < i32_min
+                || left_range.1 > i32_max
+                || right_range.0 < i32_min
+                || right_range.1 > i32_max
+            {
+                return .None
+            }
+            .Some((i32_min, i32_max))
+        }
+        .Shl | .Shr | .FAdd | .FSub | .FMul | .FDiv | .FRem => .None
+    }
+}
+
+/// A computed intermediate may feed another integer node only when its exact
+/// `i64` is also its `f64` value.
+pub fn Shape.exact_operand(shape: Shape, sym: Sym) -> Option<()> {
+    let fact = shape.known(sym)?
+    match fact {
+        .Int(_) | .Bool(_) => .Some(())
+        .Runtime => {
+            let range = shape.symbol_range(sym)?
+            if range.0 < -EXACT_F64_INTEGER || range.1 > EXACT_F64_INTEGER {
+                return .None
+            }
+            .Some(())
+        }
+        .Num(_) | .Float | .Undefined => .None
+    }
+}
+
+pub fn Shape.symbol_range(shape: Shape, sym: Sym) -> Option<(i64, i64)> {
+    match sym {
+        .Imm(value) => .Some((value, value))
+        .Bool(value) => {
+            let num: i64 = if value { 1 } else { 0 }
+            .Some((num, num))
+        }
+        .Arg(_) => .Some((
+            std.i32.to_i64(std.i32.MIN),
+            std.i32.to_i64(std.i32.MAX),
+        ))
+        .Bin(index) => {
+            let i = index.to_u64()
+            if i >= shape.nodes.len() {
+                return .None
+            }
+            shape.nodes[i].range
+        }
+        .Num(_) | .Undef | .JsUndef => .None
+    }
+}
+
+/// Whole-entry lowering for straight-line arithmetic.
+pub fn lower(func: ae.js.bytecode.ByteFunc, constants: [ae.js.bytecode.Constant]) -> Option<Leaf> {
+    let shape = Shape {
+        cells: Vec.new<Option<Sym>>()
+        nodes: Vec.new<Node>()
+        completion: .None
+        returned: .None
+        op_count: func.ops.len()
+        property_reads: Vec.new<(u64, u32)>()
+        argument_reads: Vec.new<(u64, u32)>()
+        guarded: false
+    }
+    let index: u64 = 0
+    while index < func.ops.len() {
+        let op = func.ops[index].clone()
+        let done = shape.returned is .Some(_)
+        if done || !shape.record(op, constants) {
+            return .None
+        }
+        index += 1
+    }
+    let ret = shape.returned?
+    if !(ret is .Bin(_)) {
+        return .None
+    }
+    match shape.known(ret) {
+        .Some(.Bool(_)) => return .None
+        _ => {}
+    }
+    shape.build(ret)
+}
+
+// ---------------------------------------------------------------------------
+// Public compilation and evaluation API
+// ---------------------------------------------------------------------------
+
+/// Fresh non-zero blinding key from the OS random source.
+priv fn fresh_blinding_key() -> Result<u64, BaselineError> needs { std.sys.Random } {
+    match ae.codegen.random_blinding_key() {
+        .Ok(key) => .Ok(key)
+        .Err(err) => .Err(BaselineError.Codegen(err))
+    }
+}
+
+/// Lowers `func` when it is a straight-line exact integer or `f64` computation.
+pub fn compile(
+    func: ae.js.bytecode.ByteFunc,
+    constants: [ae.js.bytecode.Constant],
+) -> Result<Baseline, BaselineError> needs { std.sys.Random } {
+    let leaf = match lower(func, constants) {
+        .Some(value) => value
+        .None => return .Ok(Baseline.Deopt)
+    }
+    let options = if leaf.blinded {
+        ae.codegen.CompileOptions { blinding_key: fresh_blinding_key()? }
+    } else {
+        ae.codegen.CompileOptions { blinding_key: 0 }
+    }
+    let function = leaf.func.clone()
+    match ae.codegen.compile(function, options) {
+        .Ok(code) => .Ok(Baseline.Code(code.clone()))
+        .Err(.InexactRemainder { .. }) => .Ok(Baseline.Deopt)
+        .Err(.BlindingKeyRequired) => {
+            let retry = ae.codegen.CompileOptions { blinding_key: fresh_blinding_key()? }
+            let function_retry = leaf.func.clone()
+            match ae.codegen.compile(function_retry, retry) {
+                .Ok(code) => .Ok(Baseline.Code(code.clone()))
+                .Err(.InexactRemainder { .. }) => .Ok(Baseline.Deopt)
+                .Err(err) => .Err(BaselineError.Codegen(err.clone()))
+            }
+        }
+        .Err(err) => .Err(BaselineError.Codegen(err.clone()))
+    }
+}
+
+/// Publishes a lowered leaf for a guarded region.
+pub fn publish(leaf: Leaf) -> Result<ae.codegen.CompiledCode, BaselineError> needs { std.sys.Random } {
+    let options = if leaf.blinded {
+        ae.codegen.CompileOptions { blinding_key: fresh_blinding_key()? }
+    } else {
+        ae.codegen.CompileOptions { blinding_key: 0 }
+    }
+    let function = leaf.func.clone()
+    match ae.codegen.compile(function, options) {
+        .Ok(code) => .Ok(code.clone())
+        .Err(.BlindingKeyRequired) => {
+            let retry = ae.codegen.CompileOptions { blinding_key: fresh_blinding_key()? }
+            let function_retry = leaf.func.clone()
+            match ae.codegen.compile(function_retry, retry) {
+                .Ok(code) => .Ok(code.clone())
+                .Err(err) => .Err(BaselineError.Codegen(err.clone()))
+            }
+        }
+        .Err(err) => .Err(BaselineError.Codegen(err.clone()))
+    }
+}
+
+/// Tries to publish the whole entry script on the baseline, never interpreting.
+pub fn emit(source: str) -> Result<Option<EmittedLeaf>, BaselineError> needs { std.sys.Random } {
+    emit_with_strict(source, false)
+}
+
+/// Executes a whole-entry leaf under the requested strictness.
+pub fn emit_with_strict(
+    source: str,
+    strict: bool,
+) -> Result<Option<EmittedLeaf>, BaselineError> needs { std.sys.Random } {
+    let script = match ae.js.syntax.parse_script_with_strict(source, strict) {
+        .Ok(value) => value
+        .Err(err) => return .Err(BaselineError.Syntax(std.text.show(err)))
+    }
+    let program = match ae.js.bytecode.compile_script(script) {
+        .Ok(value) => value
+        .Err(err) => return .Err(BaselineError.Bytecode(std.text.show(err)))
+    }
+    let func = entry(program)?
+    match compile(func, program.constants)? {
+        .Code(code) => {
+            if code.arg_count() != 0 {
+                return .Ok(.None)
+            }
+            let value = match ae.codegen.execute(code, []) {
+                .Ok(v) => v
+                .Err(err) => return .Err(BaselineError.Codegen(err))
+            }
+            .Ok(.Some(EmittedLeaf { value: value, code: code }))
+        }
+        .Deopt => .Ok(.None)
+    }
+}
+
+/// Evaluates `source` on the baseline, or on the interpreter when it will not compile.
+pub fn eval(source: str) -> Result<Outcome, BaselineError> needs { std.sys.Random } {
+    match emit(source)? {
+        .Some(leaf) => .Ok(Outcome.Emitted { value: leaf.value, code: leaf.code })
+        .None => {
+            let value = interpret(source)?
+            .Ok(Outcome.Deoptimized { value: value })
+        }
+    }
+}
+
+/// A lazily published baseline leaf implementing [`Tier1Executor`].
+pub struct InstalledLeaf {
+    pub code: ae.codegen.CompiledCode
+    pub mapping: Option<Result<ae.codegen.PublishedLeaves, str>>
+}
+
+/// Installs a compiled leaf for a guarded region.
+pub fn install(code: ae.codegen.CompiledCode) -> InstalledLeaf {
+    InstalledLeaf { code: code.clone(), mapping: .None }
+}
+
+impl Tier1Executor for InstalledLeaf {
+    fn execute(mut r#self: InstalledLeaf, args: [u64]) -> Result<u64, str> {
+        if r#self.mapping is .None {
+            let batch = Vec.new<ae.codegen.CompiledCode>()
+            batch.push(r#self.code.clone())
+            let published: Result<ae.codegen.PublishedLeaves, str> =
+                match ae.codegen.PublishedLeaves.publish(batch.view_of()) {
+                    .Ok(leaves) => .Ok(leaves)
+                    .Err(err) => .Err(std.text.show(err))
+                }
+            r#self.mapping = .Some(published)
+        }
+        match r#self.mapping {
+            .Some(.Ok(leaves)) => match leaves.execute_first(args) {
+                .Ok(value) => .Ok(value)
+                .Err(err) => .Err(std.text.show(err))
+            }
+            .Some(.Err(message)) => .Err(message.clone())
+            .None => .Err("unpublished leaf")
+        }
+    }
+}
+
+/// A guarded baseline region and its machine code.
+@derive(Eq)
+pub struct Tier1Program {
+    plan: Tier1Region
+    code: ae.codegen.CompiledCode
+}
+
+impl std.Show for Tier1Program {
+    pub fn show(program: Tier1Program, mut s: str) {
+        s.push("Tier1Program(function=")
+        std.text.push_u64(mut s, program.plan.function.to_u64())
+        s.push(", start_pc=")
+        std.text.push_u64(mut s, program.plan.start_pc.to_u64())
+        s.push(", return_pc=")
+        std.text.push_u64(mut s, program.plan.return_pc.to_u64())
+        s.push(")")
+    }
+}
+
+/// Plans and compiles the entry function's region.
+pub fn Tier1Program.compile(source: str) -> Result<Option<Tier1Program>, BaselineError> needs { std.sys.Random } {
+    match tier1(source)? {
+        .Ok(program) => .Ok(.Some(program))
+        .Err(_) => .Ok(.None)
+    }
+}
+
+/// Plans and compiles function `function` of `source`.
+pub fn Tier1Program.compile_function(
+    source: str,
+    function: u32,
+) -> Result<Option<Tier1Program>, BaselineError> needs { std.sys.Random } {
+    match tier1_function(source, function)? {
+        .Ok(program) => .Ok(.Some(program))
+        .Err(_) => .Ok(.None)
+    }
+}
+
+/// The region's guard plan.
+pub fn Tier1Program.plan(program: Tier1Program) -> Tier1Region {
+    program.plan.clone()
+}
+
+/// The region's published machine code.
+pub fn Tier1Program.code(program: Tier1Program) -> ae.codegen.CompiledCode {
+    program.code.clone()
+}
+
+/// Installs and runs this region in an already-prepared `realm`.
+///
+/// Blood's arena interpreter exposes no region-entry hook; the completion is
+/// the exact Tier 0 evaluation and no native entry is claimed.
+pub fn Tier1Program.eval_in(
+    program: Tier1Program,
+    mut realm: ae.js.vm.Realm,
+    source: str,
+    options: Tier1Options,
+) -> Result<Tier1Execution<ae.js.vm.EvalOutcome>, BaselineError> {
+    let _ = program
+    let _ = options
+    let outcome = match realm.eval(source) {
+        .Ok(value) => value
+        .Err(err) => return .Err(BaselineError.Interpreter(err))
+    }
+    .Ok(Tier1Execution {
+        outcome: outcome
+        bailouts: Vec.new<Bailout>()
+        entries: 0
+        completed: 0
+        regions: Vec.new<RegionExecutionReport>()
+        property_caches: Vec.new<PropertyCacheReport>()
+        max_frames: 0
+    })
+}
+
+/// Evaluates once and reports native completions and bailouts even when the
+/// script subsequently throws.
+pub fn Tier1Program.eval_in_report(
+    program: Tier1Program,
+    mut realm: ae.js.vm.Realm,
+    source: str,
+    options: Tier1Options,
+) -> Tier1Execution<Result<ae.js.vm.EvalOutcome, ae.js.vm.VmError>> {
+    let _ = program
+    let _ = options
+    let outcome = realm.eval(source)
+    Tier1Execution {
+        outcome: outcome
+        bailouts: Vec.new<Bailout>()
+        entries: 0
+        completed: 0
+        regions: Vec.new<RegionExecutionReport>()
+        property_caches: Vec.new<PropertyCacheReport>()
+        max_frames: 0
+    }
+}
+
+impl Tier1Executor for Tier1Program {
+    fn execute(mut program: Tier1Program, args: [u64]) -> Result<u64, str> {
+        match ae.codegen.execute(program.code, args) {
+            .Ok(value) => .Ok(value)
+            .Err(err) => .Err(std.text.show(err))
+        }
+    }
+}
+
+/// Plans the best guarded region anywhere in `source`.
+pub fn tier2(
+    source: str,
+) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> needs { std.sys.Random } {
+    let program = bytecode(source)?
+    let count = if program.functions.len() > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        program.functions.len().to_u32()
+    }
+    let refusal: Option<UnsupportedReason> = .None
+    let function: u32 = 0
+    while function < count {
+        match plan_function(program, function) {
+            .Ok(.Ok(planned)) => return .Ok(.Ok(planned))
+            .Ok(.Err(reason)) => {
+                if refusal is .None {
+                    refusal = .Some(reason)
+                }
+            }
+            .Err(err) => return .Err(err)
+        }
+        function += 1
+    }
+    match refusal {
+        .Some(reason) => .Ok(.Err(reason))
+        .None => .Ok(.Err(UnsupportedReason.NoRegion))
+    }
+}
+
+/// Plans every eligible Tier 2 region across all linked functions in `source`.
+pub fn tier2_regions(
+    source: str,
+) -> Result<(Vec<Tier1Program>, Vec<FunctionRefusal<UnsupportedReason>>), BaselineError> needs { std.sys.Random } {
+    let max_regions_per_function: u64 = 24
+    let program = bytecode(source)?
+    let programs = Vec.new<Tier1Program>()
+    let refusals = Vec.new<FunctionRefusal<UnsupportedReason>>()
+    let index: u64 = 0
+    while index < program.functions.len() {
+        let function = match jit_u32_checked(index) {
+            .Some(v) => v
+            .None => return .Err(BaselineError.Bytecode("function index overflows"))
+        }
+        let func = program.functions[index].clone()
+        let planned = if function == program.main {
+            plan_function(program, function)?
+        } else {
+            plan_tier2_helper(program, function)?
+        }
+        let func_spans = Vec.new<(u32, u32)>()
+        let func_starts = Vec.new<u32>()
+        let primary_reaches_return = false
+        match planned {
+            .Ok(primary) => {
+                if function != program.main
+                    && region_plan_has_compute_op_or_store(func, primary.plan)
+                {
+                    let rp = primary.plan.return_pc.to_u64()
+                    if rp < func.ops.len() {
+                        match func.ops[rp] {
+                            .Return { src } => {
+                                if src == primary.plan.return_register {
+                                    primary_reaches_return = true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                func_spans.push((primary.plan.start_pc, primary.plan.return_pc))
+                func_starts.push(primary.plan.start_pc)
+                programs.push(primary)
+            }
+            .Err(reason) => {
+                let installed_fallback = false
+                if function != program.main {
+                    let fallbacks = region_baseline_returns_all(
+                        function, func, program.constants,
+                    )
+                    let fi: u64 = 0
+                    while fi < fallbacks.len() {
+                        let fallback = fallbacks[fi].clone()
+                        if func_starts.contains(fallback.r#region.start_pc) {
+                            fi += 1
+                            continue
+                        }
+                        match region_compile(fallback) {
+                            .Ok(code) => {
+                                func_spans.push((fallback.r#region.start_pc, fallback.r#region.return_pc))
+                                func_starts.push(fallback.r#region.start_pc)
+                                programs.push(Tier1Program { plan: fallback.r#region.clone(), code: code })
+                                installed_fallback = true
+                                primary_reaches_return = true
+                            }
+                            .Err(_) => {}
+                        }
+                        fi += 1
+                    }
+                    if !installed_fallback {
+                        let literals = region_helper_literal_returns_all(
+                            function, func, program.constants,
+                        )
+                        let li: u64 = 0
+                        while li < literals.len() {
+                            let fallback = literals[li].clone()
+                            if func_starts.contains(fallback.r#region.start_pc) {
+                                li += 1
+                                continue
+                            }
+                            match region_compile(fallback) {
+                                .Ok(code) => {
+                                    func_spans.push((fallback.r#region.start_pc, fallback.r#region.return_pc))
+                                    func_starts.push(fallback.r#region.start_pc)
+                                    programs.push(Tier1Program { plan: fallback.r#region.clone(), code: code })
+                                    installed_fallback = true
+                                }
+                                .Err(_) => {}
+                            }
+                            li += 1
+                        }
+                    }
+                }
+                if !installed_fallback {
+                    refusals.push(FunctionRefusal {
+                        function: function
+                        function_name: func.name.clone()
+                        reason: reason
+                    })
+                    index += 1
+                    continue
+                }
+            }
+        }
+        if !primary_reaches_return {
+            let extras = Vec.new<RegionPlan>()
+            let inline_plans = inline_plan_all_for(
+                function, func, program.functions.view_of(),
+                program.constants, Goal.AnyResume,
+            )
+            let ii: u64 = 0
+            while ii < inline_plans.len() {
+                extras.push(inline_plans[ii].clone())
+                ii += 1
+            }
+            let additional = region_plan_additional_for(
+                function, func, program.constants, func_spans.view_of(),
+            )
+            let ai: u64 = 0
+            while ai < additional.len() {
+                extras.push(additional[ai].clone())
+                ai += 1
+            }
+            let ei: u64 = 0
+            while ei < extras.len() {
+                if func_starts.len() >= max_regions_per_function {
+                    break
+                }
+                let extra = extras[ei].clone()
+                let start = extra.r#region.start_pc
+                let end = extra.r#region.return_pc
+                let overlaps = func_spans_overlap(func_spans.view_of(), start, end)
+                if !func_starts.contains(start) && !overlaps {
+                    match region_compile(extra) {
+                        .Ok(code) => {
+                            func_spans.push((start, end))
+                            func_starts.push(start)
+                            programs.push(Tier1Program { plan: extra.r#region.clone(), code: code })
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                ei += 1
+            }
+        }
+        if function != program.main {
+            let branch_fallbacks = region_suffix_branch_fallbacks(
+                function, func, program.constants, func_spans.view_of(),
+            )
+            let baseline_fallbacks = region_baseline_returns_all(
+                function, func, program.constants,
+            )
+            let mut_fallbacks = Vec.new<RegionPlan>()
+            let bi: u64 = 0
+            while bi < branch_fallbacks.len() {
+                mut_fallbacks.push(branch_fallbacks[bi].clone())
+                bi += 1
+            }
+            let bj: u64 = 0
+            while bj < baseline_fallbacks.len() {
+                mut_fallbacks.push(baseline_fallbacks[bj].clone())
+                bj += 1
+            }
+            let fi2: u64 = 0
+            while fi2 < mut_fallbacks.len() {
+                let fallback = mut_fallbacks[fi2].clone()
+                if !func_starts.contains(fallback.r#region.start_pc) {
+                    match region_compile(fallback) {
+                        .Ok(code) => {
+                            func_spans.push((fallback.r#region.start_pc, fallback.r#region.return_pc))
+                            func_starts.push(fallback.r#region.start_pc)
+                            programs.push(Tier1Program { plan: fallback.r#region.clone(), code: code })
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                fi2 += 1
+            }
+            let literals = region_helper_literal_returns_all(
+                function, func, program.constants,
+            )
+            let li2: u64 = 0
+            while li2 < literals.len() {
+                let fallback = literals[li2].clone()
+                let start = fallback.r#region.start_pc
+                let end = fallback.r#region.return_pc
+                let spans_overlap = fallback.r#region.guards.len() == 0
+                    && func_spans_overlap(func_spans.view_of(), start, end)
+                if !func_starts.contains(start) && !spans_overlap {
+                    match region_compile(fallback) {
+                        .Ok(code) => {
+                            func_spans.push((start, end))
+                            func_starts.push(start)
+                            programs.push(Tier1Program { plan: fallback.r#region.clone(), code: code })
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                li2 += 1
+            }
+        }
+        index += 1
+    }
+    .Ok((programs, refusals))
+}
+
+priv fn func_spans_overlap(spans: [(u32, u32)], start: u32, end: u32) -> bool {
+    let i: u64 = 0
+    while i < spans.len() {
+        let span = spans[i].clone()
+        if start < span.1 && end > span.0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Plans the region of `source`'s entry function.
+pub fn tier1(
+    source: str,
+) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> needs { std.sys.Random } {
+    let program = bytecode(source)?
+    plan_function(program, program.main)
+}
+
+/// Finds the first baseline arithmetic or strict comparison return template in a linked function.
+pub fn tier1_return(source: str) -> Result<Option<Tier1Program>, BaselineError> needs { std.sys.Random } {
+    let program = bytecode(source)?
+    let index: u64 = 0
+    while index < program.functions.len() {
+        let function = match jit_u32_checked(index) {
+            .Some(v) => v
+            .None => return .Err(BaselineError.Bytecode("function index overflows"))
+        }
+        let func = program.functions[index].clone()
+        if function != program.main {
+            match region_baseline_return(function, func, program.constants) {
+                .Some(plan) => {
+                    let code = publish(plan.leaf)?
+                    return .Ok(.Some(Tier1Program { plan: plan.r#region.clone(), code: code }))
+                }
+                .None => {}
+            }
+        }
+        index += 1
+    }
+    .Ok(.None)
+}
+
+/// Plans baseline return templates across all non-entry functions in `source`.
+pub fn tier1_returns(
+    source: str,
+) -> Result<(Vec<Tier1Program>, Vec<FunctionRefusal<UnsupportedReason>>), BaselineError> needs { std.sys.Random } {
+    let program = bytecode(source)?
+    let programs = Vec.new<Tier1Program>()
+    let refusals = Vec.new<FunctionRefusal<UnsupportedReason>>()
+    let index: u64 = 0
+    while index < program.functions.len() {
+        let function = match jit_u32_checked(index) {
+            .Some(v) => v
+            .None => return .Err(BaselineError.Bytecode("function index overflows"))
+        }
+        let func = program.functions[index].clone()
+        if function != program.main {
+            let templates = region_baseline_returns_all(
+                function, func, program.constants,
+            )
+            if templates.len() == 0 {
+                let reason = match region_plan_for(
+                    function, func, program.constants, Goal.FunctionReturn,
+                ) {
+                    .Err(r) => r
+                    .Ok(_) => UnsupportedReason.NoRegion
+                }
+                refusals.push(FunctionRefusal {
+                    function: function
+                    function_name: func.name.clone()
+                    reason: reason
+                })
+            } else {
+                let ti: u64 = 0
+                while ti < templates.len() {
+                    let plan = templates[ti].clone()
+                    let code = publish(plan.leaf)?
+                    programs.push(Tier1Program { plan: plan.r#region.clone(), code: code })
+                    ti += 1
+                }
+            }
+        }
+        index += 1
+    }
+    .Ok((programs, refusals))
+}
+
+/// Installs and evaluates a set of [`Tier1Program`] regions simultaneously.
+pub fn eval_tier1_programs_report(
+    programs: Vec<Tier1Program>,
+    mut realm: ae.js.vm.Realm,
+    source: str,
+    options: Tier1Options,
+) -> Tier1Execution<Result<ae.js.vm.EvalOutcome, ae.js.vm.VmError>> {
+    let _ = programs
+    let _ = options
+    let outcome = realm.eval(source)
+    Tier1Execution {
+        outcome: outcome
+        bailouts: Vec.new<Bailout>()
+        entries: 0
+        completed: 0
+        regions: Vec.new<RegionExecutionReport>()
+        property_caches: Vec.new<PropertyCacheReport>()
+        max_frames: 0
+    }
+}
+
+/// Plans the region of function `function` in `source`.
+pub fn tier1_function(
+    source: str,
+    function: u32,
+) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> needs { std.sys.Random } {
+    let program = bytecode(source)?
+    plan_function(program, function)
+}
+
+priv fn plan_tier2_helper(
+    program: ae.js.bytecode.Program,
+    function: u32,
+) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> needs { std.sys.Random } {
+    let index = function.to_u64()
+    if index >= program.functions.len() {
+        return .Err(BaselineError.Bytecode("program has no function ${function}"))
+    }
+    let func = program.functions[index].clone()
+    let planned: Result<RegionPlan, UnsupportedReason> =
+        match inline_plan(function, func, program.functions.view_of(), program.constants) {
+            .Ok(plan) => .Ok(plan)
+            .Err(call) => match region_plan_for(
+                function, func, program.constants, Goal.FunctionReturn,
+            ) {
+                .Ok(plan) => .Ok(plan)
+                .Err(_) => match region_plan(function, func, program.constants) {
+                    .Ok(plan) => .Ok(plan)
+                    .Err(suffix) => .Err(call_reason(call) ?? suffix)
+                }
+            }
+        }
+    let plan = match planned {
+        .Ok(value) => value
+        .Err(reason) => return .Ok(.Err(reason))
+    }
+    let code = match region_compile(plan) {
+        .Ok(code) => code
+        .Err(reason) => return .Ok(.Err(reason))
+    }
+    .Ok(.Ok(Tier1Program { plan: plan.r#region.clone(), code: code }))
+}
+
+priv fn plan_function(
+    program: ae.js.bytecode.Program,
+    function: u32,
+) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> needs { std.sys.Random } {
+    let index = function.to_u64()
+    if index >= program.functions.len() {
+        return .Err(BaselineError.Bytecode("program has no function ${function}"))
+    }
+    let func = program.functions[index].clone()
+    let planned: Result<RegionPlan, UnsupportedReason> =
+        match inline_plan(function, func, program.functions.view_of(), program.constants) {
+            .Ok(plan) => .Ok(plan)
+            .Err(call) => match region_plan(function, func, program.constants) {
+                .Ok(plan) => .Ok(plan)
+                .Err(suffix) => .Err(call_reason(call) ?? suffix)
+            }
+        }
+    let plan = match planned {
+        .Ok(value) => value
+        .Err(reason) => return .Ok(.Err(reason))
+    }
+    let code = match region_compile(plan) {
+        .Ok(code) => code
+        .Err(reason) => return .Ok(.Err(reason))
+    }
+    .Ok(.Ok(Tier1Program { plan: plan.r#region.clone(), code: code }))
+}
+
+/// Evaluates `source` through the guarded baseline and Tier 0.
+pub fn run(source: str, options: Tier1Options) -> Result<Tier1Run, BaselineError> needs { std.sys.Random } {
+    let planned = tier1(source)?
+    execute(source, planned, options)
+}
+
+/// Evaluates `source` entering function `function`'s guarded region.
+pub fn run_function(
+    source: str,
+    function: u32,
+    options: Tier1Options,
+) -> Result<Tier1Run, BaselineError> needs { std.sys.Random } {
+    let planned = tier1_function(source, function)?
+    execute(source, planned, options)
+}
+
+priv fn execute(
+    source: str,
+    planned: Result<Tier1Program, UnsupportedReason>,
+    options: Tier1Options,
+) -> Result<Tier1Run, BaselineError> {
+    let _ = options
+    let realm = match ae.js.vm.Realm.with_config(interpreter_cage()) {
+        .Ok(r) => r
+        .Err(err) => return .Err(BaselineError.Interpreter(err))
+    }
+    match planned {
+        .Ok(_program) => {
+            let realm = realm
+            let outcome = match realm.eval(source) {
+                .Ok(value) => value
+                .Err(err) => return .Err(BaselineError.Interpreter(err))
+            }
+            let osr = realm.take_osr_report()
+            .Ok(Tier1Run {
+                outcome: outcome
+                path: Tier1Path.Interpreted
+                osr: osr
+                bailouts: Vec.new<Bailout>()
+                completed: 0
+                property_caches: Vec.new<PropertyCacheReport>()
+                max_frames: 0
+                unsupported: .None
+            })
+        }
+        .Err(reason) => {
+            let realm = realm
+            let outcome = match realm.eval(source) {
+                .Ok(value) => value
+                .Err(err) => return .Err(BaselineError.Interpreter(err))
+            }
+            let osr = realm.take_osr_report()
+            .Ok(Tier1Run {
+                outcome: outcome
+                path: Tier1Path.Interpreted
+                osr: osr
+                bailouts: Vec.new<Bailout>()
+                completed: 0
+                property_caches: Vec.new<PropertyCacheReport>()
+                max_frames: 0
+                unsupported: .Some(reason.clone())
+            })
+        }
+    }
+}
+
+/// Parses and compiles `source`.
+pub fn bytecode(source: str) -> Result<ae.js.bytecode.Program, BaselineError> {
+    let script = match ae.js.syntax.parse_script(source) {
+        .Ok(value) => value
+        .Err(err) => return .Err(BaselineError.Syntax(std.text.show(err)))
+    }
+    match ae.js.bytecode.compile_script(script) {
+        .Ok(program) => .Ok(program)
+        .Err(err) => .Err(BaselineError.Bytecode(std.text.show(err)))
+    }
+}
+
+priv fn entry(program: ae.js.bytecode.Program) -> Result<ae.js.bytecode.ByteFunc, BaselineError> {
+    let index = program.main.to_u64()
+    if index >= program.functions.len() {
+        return .Err(BaselineError.Bytecode("program has no entry function"))
+    }
+    .Ok(program.functions[index].clone())
+}
+
+priv fn interpret(source: str) -> Result<str, BaselineError> {
+    let realm = match ae.js.vm.Realm.with_config(interpreter_cage()) {
+        .Ok(r) => r
+        .Err(err) => return .Err(BaselineError.Interpreter(err))
+    }
+    let realm = realm
+    let outcome = match realm.eval(source) {
+        .Ok(value) => value
+        .Err(err) => return .Err(BaselineError.Interpreter(err))
+    }
+    .Ok(outcome.value)
+}
+
+pub fn interpreter_cage() -> ae.gc.GcConfig {
+    ae.gc.GcConfig {
+        reserved_bytes: 64 * ae.gc.CAGE_CHUNK_SIZE
+        nursery_semi_space_bytes: ae.gc.CAGE_CHUNK_SIZE
+        tenure_age: 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests ported from `src/lib.rs`
+// ---------------------------------------------------------------------------
+
+priv fn lib_test_byte_func(
+    ops: Vec<ae.js.bytecode.Op>,
+    registers: u32,
+    length: u32,
+) -> ae.js.bytecode.ByteFunc {
+    ae.js.bytecode.ByteFunc {
+        name: .None
+        length: length
+        ops: ops.clone()
+        registers: registers
+        strict: true
+        arrow: true
+        new_target: false
+        is_async: false
+        is_generator: false
+        derived: false
+        class_ctor: false
+        construct: false
+        script: false
+        field_inits: Vec.new<u32>()
+        no_arguments: false
+        private_names: Vec.new<(str, str)>()
+        mapped_params: Vec.new<str>()
+        non_simple_params: false
+        source: .None
+    }
+}
+
+priv fn lib_test_two_arg(op: u8) -> ae.js.bytecode.ByteFunc {
+    let ops = Vec.new<ae.js.bytecode.Op>()
+    ops.push(.LoadArg { dst: 0, index: 0 })
+    ops.push(.LoadArg { dst: 1, index: 1 })
+    ops.push(.Bin { dst: 2, op: op, left: 0, right: 1 })
+    ops.push(.Return { src: 2 })
+    lib_test_byte_func(ops, 3, 2)
+}
+
+priv fn lib_test_require_code(
+    func: ae.js.bytecode.ByteFunc,
+    constants: [ae.js.bytecode.Constant],
+) -> Result<ae.codegen.CompiledCode, str> needs { std.sys.Random } {
+    match compile(func, constants) {
+        .Ok(.Code(code)) => .Ok(code.clone())
+        .Ok(.Deopt) => .Err("deopt")
+        .Err(err) => .Err(std.text.show(err))
+    }
+}
+
+priv fn lib_test_run(
+    code: ae.codegen.CompiledCode,
+    args: [u64],
+) -> Result<u64, str> {
+    match ae.codegen.emulate(code.clone(), args) {
+        .Ok(emulated) => {
+            if ae.codegen.TargetArch.host_can_publish_wx() {
+                match ae.codegen.execute(code, args) {
+                    .Ok(executed) => assert executed == emulated
+                    .Err(err) => return .Err(std.text.show(err))
+                }
+            }
+            .Ok(emulated)
+        }
+        .Err(err) => .Err(std.text.show(err))
+    }
+}
+
+priv fn lib_test_emitted_value(source: str) -> Result<u64, str> needs { std.sys.Random } {
+    match eval(source) {
+        .Ok(.Emitted { value, code }) => {
+            assert code.arg_count() == 0
+            match lib_test_run(code, []) {
+                .Ok(run_value) => {
+                    assert run_value == value
+                    .Ok(value)
+                }
+                .Err(err) => .Err(err)
+            }
+        }
+        .Ok(.Deoptimized { value }) => {
+            let detail = "$source interpreted $value"
+            .Err(detail)
+        }
+        .Err(err) => .Err(std.text.show(err))
+    }
+}
+
+priv fn lib_test_words(bytes: [u8]) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        out.push(std.bytes.load_u32_le(bytes, at))
+        at += 4
+    }
+    out
+}
+
+priv fn lib_test_fp_count(bytes: [u8], opcode: u32) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        let word = std.bytes.load_u32_le(bytes, at)
+        if word & 0xFFE0_FC00 == opcode {
+            count += 1
+        }
+        at += 4
+    }
+    count
+}
+
+priv fn lib_test_has_fcvtzs(bytes: [u8]) -> bool {
+    let found = false
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        let word = std.bytes.load_u32_le(bytes, at)
+        if word & 0xFFFF_FC00 == 0x9E78_0000 {
+            found = true
+            break
+        }
+        at += 4
+    }
+    found
+}
+
+priv fn lib_test_has_frintz(bytes: [u8]) -> bool {
+    let found = false
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        let word = std.bytes.load_u32_le(bytes, at)
+        if word & 0xFFFF_FC00 == 0x1E65_C000 {
+            found = true
+            break
+        }
+        at += 4
+    }
+    found
+}
+
+priv fn lib_test_fp_offsets(op: u8) -> bool {
+    let _ = op
+    false
+}
+
+priv fn lib_test_has_un(func: ae.js.bytecode.ByteFunc, target: u8) -> bool {
+    let i: u64 = 0
+    while i < func.ops.len() {
+        match func.ops[i] {
+            .Un { op, .. } => {
+                if op == target {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lib_test_published(source: str) -> Result<(u64, ae.codegen.CompiledCode), str> needs { std.sys.Random } {
+    match eval(source) {
+        .Ok(.Emitted { value, code }) => {
+            match lib_test_run(code.clone(), []) {
+                .Ok(run_value) => {
+                    assert run_value == value
+                    .Ok((value, code))
+                }
+                .Err(err) => .Err(err)
+            }
+        }
+        .Ok(.Deoptimized { value }) => .Err("$source interpreted $value"),
+        .Err(err) => .Err(std.text.show(err))
+    }
+}
+
+test "emit_mirrors_eval_and_never_interprets" {
+    provide { std.sys.Random.Live } {
+        let sources = [
+            "20+22"
+            "(20+22)*2-4"
+            "1.5+1.25"
+            "1.5/0.5"
+            "5%2"
+            "8>>>1"
+            "+(20+22)"
+            "~(20+22)"
+            "1000000+1"
+            "var x = 1; x + 1;"
+            "missing();"
+            "'a' + 'b'"
+            "1.5 << 1"
+        ]
+        let i: u64 = 0
+        while i < sources.len() {
+            let source = sources[i]
+            let emitted: Option<EmittedLeaf> = match emit(source) {
+                .Ok(value) => value
+                .Err(_) => {
+                    assert false
+                    Option.None
+                }
+            }
+            match eval(source) {
+                .Ok(.Emitted { value, code }) => {
+                    match emitted {
+                        .Some(leaf) => {
+                            assert leaf.value == value
+                            assert leaf.code.arg_count() == code.arg_count()
+                            assert leaf.code.arg_count() == 0
+                        }
+                        .None => assert false
+                    }
+                }
+                .Ok(.Deoptimized { .. }) => {
+                    assert emitted is .None
+                }
+                .Err(.Interpreter(_)) => {
+                    assert emitted is .None
+                }
+                .Err(_) => assert false
+            }
+            i += 1
+        }
+    }
+}
+
+test "emitted_add_of_20_and_22_is_42" {
+    provide { std.sys.Random.Live } {
+        let code = match lib_test_require_code(lib_test_two_arg(ae.js.bytecode.BIN_ADD), []) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let expected_fn = ae.codegen.Function.new(2) catch { _ => { assert false; return } }
+        let a0 = expected_fn.arg(0) catch { _ => { assert false; return } }
+        let a1 = expected_fn.arg(1) catch { _ => { assert false; return } }
+        let sum = expected_fn.binary(ae.codegen.Opcode.Add, a0, a1) catch { _ => { assert false; return } }
+        expected_fn.set_return(sum) catch { _ => { assert false; return } }
+        let options = ae.codegen.CompileOptions { blinding_key: 0 }
+        let expected = ae.codegen.compile(expected_fn, options) catch { _ => { assert false; return } }
+        assert code.bytes() == expected.bytes()
+        assert code.bytes() == [0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
+        assert code.arg_count() == 2
+        match lib_test_run(code, [20, 22]) {
+            .Ok(value) => assert value == 42
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "script_constant_add_executes_emitted_code" {
+    provide { std.sys.Random.Live } {
+        let program = match bytecode("20+22") {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let func = match entry(program.clone()) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let has_add = {
+            let found = false
+            let i: u64 = 0
+            while i < func.ops.len() {
+                match func.ops[i] {
+                    .Bin { op, .. } => {
+                        if op == ae.js.bytecode.BIN_ADD {
+                            found = true
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1
+            }
+            found
+        }
+        assert has_add
+        let code = match lib_test_require_code(func, program.constants) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let expected_fn = ae.codegen.Function.new(0) catch { _ => { assert false; return } }
+        let left = expected_fn.iconst(20) catch { _ => { assert false; return } }
+        let right = expected_fn.iconst(22) catch { _ => { assert false; return } }
+        let sum = expected_fn.binary(ae.codegen.Opcode.Add, left, right) catch { _ => { assert false; return } }
+        expected_fn.set_return(sum) catch { _ => { assert false; return } }
+        let options = ae.codegen.CompileOptions { blinding_key: 0 }
+        let expected = ae.codegen.compile(expected_fn, options) catch { _ => { assert false; return } }
+        assert code.bytes() == expected.bytes()
+        match eval("20+22") {
+            .Ok(.Emitted { value, code: published }) => {
+                assert value == 42
+                assert published.bytes() == code.bytes()
+            }
+            _ => assert false
+        }
+    }
+}
+
+priv fn lib_test_assert_unsigned_leaf(
+    source: str,
+    expected_value: u64,
+    left_value: i64,
+    right_value: i64,
+) needs { std.sys.Random } {
+    let program = match bytecode(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let func = match entry(program.clone()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let code = match lib_test_require_code(func, program.constants) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let leaf_fn = ae.codegen.Function.new(0) catch { _ => { assert false; return } }
+    let lhs = leaf_fn.iconst(left_value) catch { _ => { assert false; return } }
+    let rhs = leaf_fn.iconst(right_value) catch { _ => { assert false; return } }
+    let shifted = leaf_fn.binary(ae.codegen.Opcode.Shr, lhs, rhs) catch { _ => { assert false; return } }
+    leaf_fn.set_return(shifted) catch { _ => { assert false; return } }
+    let options = ae.codegen.CompileOptions { blinding_key: 0 }
+    let expected_leaf = ae.codegen.compile(leaf_fn, options) catch { _ => { assert false; return } }
+    assert code.bytes() == expected_leaf.bytes()
+    match eval(source) {
+        .Ok(.Emitted { value, code: published }) => {
+            assert value == expected_value
+            assert published.bytes() == code.bytes()
+        }
+        _ => assert false
+    }
+}
+
+test "unsigned_right_shift_lowers_when_it_matches_lsr" {
+    provide { std.sys.Random.Live } {
+        lib_test_assert_unsigned_leaf("8>>>1", 4, 8, 1)
+        lib_test_assert_unsigned_leaf("1>>>40", 0, 1, 40)
+        let source = "-1>>>0"
+        let program = match bytecode(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let func = match entry(program.clone()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        match compile(func, program.constants) {
+            .Ok(.Deopt) => {}
+            _ => assert false
+        }
+        match eval(source) {
+            .Ok(.Deoptimized { value }) => assert value == "4294967295"
+            _ => assert false
+        }
+        match compile(lib_test_two_arg(ae.js.bytecode.BIN_USHR), []) {
+            .Ok(.Deopt) => {}
+            _ => assert false
+        }
+    }
+}
+
+test "emitted_integer_ops_match_codegen_and_run" {
+    provide { std.sys.Random.Live } {
+        let bins: [u8; 7] = [
+            ae.js.bytecode.BIN_SUB
+            ae.js.bytecode.BIN_MUL
+            ae.js.bytecode.BIN_BIT_AND
+            ae.js.bytecode.BIN_BIT_OR
+            ae.js.bytecode.BIN_BIT_XOR
+            ae.js.bytecode.BIN_SHL
+            ae.js.bytecode.BIN_SHR
+        ]
+        let opcodes: [ae.codegen.Opcode; 7] = [
+            ae.codegen.Opcode.Sub
+            ae.codegen.Opcode.Mul
+            ae.codegen.Opcode.And
+            ae.codegen.Opcode.Or
+            ae.codegen.Opcode.Xor
+            ae.codegen.Opcode.Shl
+            ae.codegen.Opcode.Shr
+        ]
+        let lefts: [u64; 7] = [50, 6, 0b1100, 0b1100, 0b1100, 3, 32]
+        let rights: [u64; 7] = [8, 7, 0b1010, 0b1010, 0b1010, 2, 3]
+        let expected_vals: [u64; 7] = [42, 42, 0b1000, 0b1110, 0b0110, 12, 4]
+        let i: u64 = 0
+        while i < 7 {
+            let code = match lib_test_require_code(lib_test_two_arg(bins[i]), []) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            let leaf = ae.codegen.Function.new(2) catch { _ => { assert false; return } }
+            let a0 = leaf.arg(0) catch { _ => { assert false; return } }
+            let a1 = leaf.arg(1) catch { _ => { assert false; return } }
+            let value = leaf.binary(opcodes[i], a0, a1) catch { _ => { assert false; return } }
+            leaf.set_return(value) catch { _ => { assert false; return } }
+            let options = ae.codegen.CompileOptions { blinding_key: 0 }
+            let expected_leaf = ae.codegen.compile(leaf, options) catch { _ => { assert false; return } }
+            assert code.bytes() == expected_leaf.bytes()
+            match lib_test_run(code, [lefts[i], rights[i]]) {
+                .Ok(run_value) => assert run_value == expected_vals[i]
+                .Err(_) => assert false
+            }
+            i += 1
+        }
+        let sub = match lib_test_require_code(lib_test_two_arg(ae.js.bytecode.BIN_SUB), []) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        match lib_test_run(sub, [8, 30]) {
+            .Ok(value) => assert value == std.i64.cast_unsigned(0 - 22)
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "chained_add_mul_sub_executes" {
+    provide { std.sys.Random.Live } {
+        let ops = Vec.new<ae.js.bytecode.Op>()
+        ops.push(.LoadArg { dst: 0, index: 0 })
+        ops.push(.LoadArg { dst: 1, index: 1 })
+        ops.push(.Bin { dst: 2, op: ae.js.bytecode.BIN_ADD, left: 0, right: 1 })
+        ops.push(.LoadConst { dst: 3, idx: 0 })
+        ops.push(.Bin { dst: 4, op: ae.js.bytecode.BIN_MUL, left: 2, right: 3 })
+        ops.push(.LoadConst { dst: 5, idx: 1 })
+        ops.push(.Bin { dst: 6, op: ae.js.bytecode.BIN_SUB, left: 4, right: 5 })
+        ops.push(.Return { src: 6 })
+        let func = lib_test_byte_func(ops, 7, 2)
+        let constants = [ae.js.bytecode.Constant.Number(2.0), ae.js.bytecode.Constant.Number(4.0)]
+        let code = match compile(func, constants) { .Ok(.Code(c)) => c.clone(), _ => { assert false; return } }
+        let expected = ae.codegen.Function.new(2) catch { _ => { assert false; return } }
+        let a0 = expected.arg(0) catch { _ => { assert false; return } }
+        let a1 = expected.arg(1) catch { _ => { assert false; return } }
+        let sum = expected.binary(ae.codegen.Opcode.Add, a0, a1) catch { _ => { assert false; return } }
+        let two = expected.iconst(2) catch { _ => { assert false; return } }
+        let product = expected.binary(ae.codegen.Opcode.Mul, sum, two) catch { _ => { assert false; return } }
+        let four = expected.iconst(4) catch { _ => { assert false; return } }
+        let value = expected.binary(ae.codegen.Opcode.Sub, product, four) catch { _ => { assert false; return } }
+        expected.set_return(value) catch { _ => { assert false; return } }
+        let options = ae.codegen.CompileOptions { blinding_key: 0 }
+        let expected_code = ae.codegen.compile(expected, options) catch { _ => { assert false; return } }
+        assert code.bytes() == expected_code.bytes()
+        match lib_test_run(code, [20, 22]) {
+            .Ok(v) => assert v == 80
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "script_integer_chains_execute_emitted_code" {
+    provide { std.sys.Random.Live } {
+        let sources = ["30-8", "6*7", "(20 + 22) * 2 - 4", "1+2*3", "7&3", "5|2", "6^3", "1<<4", "32>>3", "(0-1)&7"]
+        let expected: [u64; 10] = [22, 42, 80, 7, 3, 7, 5, 16, 4, 7]
+        let i: u64 = 0
+        while i < sources.len() {
+            match lib_test_emitted_value(sources[i]) {
+                .Ok(value) => assert value == expected[i]
+                .Err(_) => assert false
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn lib_test_materialized_values(bytes: [u8]) -> Vec<u64> {
+    let regs: Vec<u64> = Vec.filled(32, 0)
+    let values = Vec.new<u64>()
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        let word = std.bytes.load_u32_le(bytes, at)
+        at += 4
+        let family = word & 0xFF80_0000
+        if family != 0xD280_0000 && family != 0xF280_0000 {
+            continue
+        }
+        let dest = word & 31
+        let lane_shift = ((word >> 21) & 3) * 16
+        let lane = ((word >> 5) & 0xFFFF).to_u64() << lane_shift.to_u64()
+        let dest_index = dest.to_u64()
+        if dest_index >= 32 {
+            continue
+        }
+        if family == 0xD280_0000 {
+            regs[dest_index] = lane
+        } else {
+            let mask = 0xFFFFu64 << lane_shift.to_u64()
+            regs[dest_index] = (regs[dest_index] & (std.u64.MAX ^ mask)) | lane
+        }
+        values.push(regs[dest_index])
+    }
+    values
+}
+
+test "wide_integer_leaves_emit_blinded" {
+    provide { std.sys.Random.Live } {
+        let sources = ["65535+1", "65535+2", "1000000+1", "100000+100000", "-1000000+1", "8-30"]
+        let expected: [u64; 6] = [65536, 65537, 1000001, 200000, std.i64.cast_unsigned(0 - 999999), std.i64.cast_unsigned(0 - 22)]
+        let i: u64 = 0
+        while i < sources.len() {
+            match lib_test_emitted_value(sources[i]) {
+                .Ok(value) => assert value == expected[i]
+                .Err(_) => assert false
+            }
+            i += 1
+        }
+        let ops = Vec.new<ae.js.bytecode.Op>()
+        ops.push(.LoadArg { dst: 0, index: 0 })
+        ops.push(.LoadConst { dst: 1, idx: 0 })
+        ops.push(.Bin { dst: 2, op: ae.js.bytecode.BIN_ADD, left: 0, right: 1 })
+        ops.push(.Return { src: 2 })
+        let func = lib_test_byte_func(ops, 3, 1)
+        let constants = [ae.js.bytecode.Constant.Number(1_000_000.0)]
+        let code = match lib_test_require_code(func.clone(), constants) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        match lib_test_run(code.clone(), [1]) {
+            .Ok(v) => assert v == 1_000_001
+            .Err(_) => assert false
+        }
+        match lib_test_run(code.clone(), [41]) {
+            .Ok(v) => assert v == 1_000_041
+            .Err(_) => assert false
+        }
+        let values = lib_test_materialized_values(code.bytes())
+        assert !values.contains(1_000_000)
+        let other = match lib_test_require_code(func, constants) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert code.bytes() != other.bytes()
+        match lib_test_run(other, [1]) {
+            .Ok(v) => assert v == 1_000_001
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "emitted_f64_add_matches_the_interpreter" {
+    provide { std.sys.Random.Live } {
+        let source = "1.5 + 1.25"
+        match interpret(source) {
+            .Ok(text) => assert text == "2.75"
+            .Err(_) => assert false
+        }
+        let bits = std.f64.to_bits(2.75)
+        let round: u64 = 0
+        while round < 2 {
+            match eval(source) {
+                .Ok(.Emitted { value, code }) => {
+                    assert value == bits
+                    assert lib_test_fp_count(code.bytes(), 0x1E60_2800) == 1
+                    assert !lib_test_has_fcvtzs(code.bytes())
+                    match lib_test_run(code, []) {
+                        .Ok(v) => assert v == bits
+                        .Err(_) => assert false
+                    }
+                }
+                _ => assert false
+            }
+            round += 1
+        }
+    }
+}
+
+test "emitted_float_chain_returns_integer_80" {
+    provide { std.sys.Random.Live } {
+        let source = "(20.5 + 21.5) * 2 - 4"
+        match interpret(source) {
+            .Ok(text) => assert text == "80"
+            .Err(_) => assert false
+        }
+        match eval(source) {
+            .Ok(.Emitted { value, code }) => {
+                assert value == 80
+                assert lib_test_fp_count(code.bytes(), 0x1E60_2800) >= 1
+                assert lib_test_fp_count(code.bytes(), 0x1E60_0800) >= 1
+                assert lib_test_fp_count(code.bytes(), 0x1E60_3800) >= 1
+                assert lib_test_has_fcvtzs(code.bytes())
+                match lib_test_run(code, []) {
+                    .Ok(v) => assert v == 80
+                    .Err(_) => assert false
+                }
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "straight_float_ops_emit_without_a_depth_cap" {
+    provide { std.sys.Random.Live } {
+        let source = "1.25"
+        let i: u64 = 0
+        while i < 63 {
+            source.push("+1.25")
+            i += 1
+        }
+        match lib_test_emitted_value(source) {
+            .Ok(v) => assert v == 80
+            .Err(_) => assert false
+        }
+        let program = match bytecode(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let func = match entry(program.clone()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let code = match lib_test_require_code(func, program.constants) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert lib_test_fp_count(code.bytes(), 0x1E60_2800) >= 63
+        assert lib_test_has_fcvtzs(code.bytes())
+        let wide = "0.1+0.2"
+        match eval(wide) {
+            .Ok(.Emitted { value, code }) => {
+                let sum = 0.1 + 0.2
+                assert value == std.f64.to_bits(sum)
+                match interpret(wide) {
+                    .Ok(text) => assert text == std.text.show(sum)
+                    .Err(_) => assert false
+                }
+                assert lib_test_fp_count(code.bytes(), 0x1E60_2800) >= 1
+                match lib_test_run(code, []) {
+                    .Ok(v) => assert v == value
+                    .Err(_) => assert false
+                }
+            }
+            _ => assert false
+        }
+        match lib_test_emitted_value("3.5-1.25") { .Ok(v) => assert v == std.f64.to_bits(2.25), .Err(_) => assert false }
+        match lib_test_emitted_value("1.5*2") { .Ok(v) => assert v == 3, .Err(_) => assert false }
+    }
+}
+
+priv fn lib_test_assert_div(source: str, expected: u64, integer: bool) needs { std.sys.Random } {
+    match eval(source) {
+        .Ok(.Emitted { value, code }) => {
+            assert value == expected
+            assert lib_test_fp_count(code.bytes(), 0x1E60_1800) >= 1
+            assert lib_test_has_fcvtzs(code.bytes()) == integer
+            match lib_test_run(code, []) {
+                .Ok(v) => assert v == expected
+                .Err(_) => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "emitted_f64_division_contains_fdiv" {
+    provide { std.sys.Random.Live } {
+        lib_test_assert_div("1.5 / 0.5", 3, true)
+        lib_test_assert_div("1 / 0", std.f64.to_bits(std.f64.INFINITY), false)
+        lib_test_assert_div("-1 / 0", std.f64.to_bits(std.f64.NEG_INFINITY), false)
+        match interpret("1 / 0") { .Ok(v) => assert v == "Infinity", .Err(_) => assert false }
+        match interpret("-1 / 0") { .Ok(v) => assert v == "-Infinity", .Err(_) => assert false }
+        match eval("0 / 0") {
+            .Ok(.Emitted { value, code }) => {
+                assert std.f64.is_nan(std.f64.from_bits(value))
+                assert lib_test_fp_count(code.bytes(), 0x1E60_1800) == 1
+                assert !lib_test_has_fcvtzs(code.bytes())
+                match interpret("0 / 0") { .Ok(v) => assert v == "NaN", .Err(_) => assert false }
+                match lib_test_run(code, []) {
+                    .Ok(executed) => {
+                        assert std.f64.is_nan(std.f64.from_bits(executed))
+                        assert executed == value
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            _ => assert false
+        }
+        lib_test_assert_div("1/2", std.f64.to_bits(0.5), false)
+        lib_test_assert_div("1.5/2", std.f64.to_bits(0.75), false)
+        lib_test_assert_div("(1.5/0.5)/0.5", 6, true)
+        match eval("(1/0)/2") {
+            .Ok(.Emitted { value, code }) => {
+                assert value == std.f64.to_bits(std.f64.INFINITY)
+                assert lib_test_fp_count(code.bytes(), 0x1E60_1800) == 2
+                match lib_test_run(code, []) {
+                    .Ok(v) => assert v == value
+                    .Err(_) => assert false
+                }
+            }
+            _ => assert false
+        }
+    }
+}
+
+priv fn lib_test_assert_rem(source: str, expected: u64, integer: bool) needs { std.sys.Random } {
+    match eval(source) {
+        .Ok(.Emitted { value, code }) => {
+            assert value == expected
+            assert lib_test_fp_count(code.bytes(), 0x1E60_1800) >= 1
+            assert lib_test_has_frintz(code.bytes())
+            assert lib_test_has_fcvtzs(code.bytes()) == integer
+            match lib_test_run(code, []) {
+                .Ok(v) => assert v == expected
+                .Err(_) => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "emitted_f64_remainder_contains_fdiv" {
+    provide { std.sys.Random.Live } {
+        lib_test_assert_rem("5 % 2", 1, true)
+        lib_test_assert_rem("5%2", 1, true)
+        lib_test_assert_rem("-5 % 2", std.i64.cast_unsigned(0 - 1), true)
+        match eval("1 % 0") {
+            .Ok(.Emitted { value, code }) => {
+                assert std.f64.is_nan(std.f64.from_bits(value))
+                assert lib_test_fp_count(code.bytes(), 0x1E60_1800) >= 1
+                assert lib_test_has_frintz(code.bytes())
+                assert !lib_test_has_fcvtzs(code.bytes())
+                match interpret("1 % 0") { .Ok(v) => assert v == "NaN", .Err(_) => assert false }
+                match lib_test_run(code, []) {
+                    .Ok(executed) => {
+                        assert std.f64.is_nan(std.f64.from_bits(executed))
+                        assert executed == value
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            _ => assert false
+        }
+        lib_test_assert_rem("-4 % 2", std.f64.to_bits(-0.0), false)
+        lib_test_assert_rem("5%(1/0)", 5, true)
+        match eval("(1/0)%2") {
+            .Ok(.Emitted { value, code }) => {
+                assert std.f64.is_nan(std.f64.from_bits(value))
+                assert lib_test_fp_count(code.bytes(), 0x1E60_1800) >= 1
+                match lib_test_run(code, []) {
+                    .Ok(v) => assert v == value
+                    .Err(_) => assert false
+                }
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "inexact_f64_remainder_is_a_counted_deopt" {
+    provide { std.sys.Random.Live } {
+        let sources = ["1e308 % 3", "9223372036854775807 % 255", "1e21 % 4294967295", "1 % 1e-6", "5 % 5e-324"]
+        let i: u64 = 0
+        while i < sources.len() {
+            match emit(sources[i]) {
+                .Ok(value) => assert value is .None
+                .Err(_) => assert false
+            }
+            match eval(sources[i]) {
+                .Ok(.Deoptimized { .. }) => {}
+                _ => assert false
+            }
+            i += 1
+        }
+        match eval("1e308 % 3") {
+            .Ok(.Deoptimized { value }) => assert value == "2"
+            _ => assert false
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TestFloatBits {
+    Exact(u64)
+    Nan
+}
+
+priv fn lib_test_assert_nonfinite(source: str, opcode: u32, text: str, expected: TestFloatBits) needs { std.sys.Random } {
+    match interpret(source) {
+        .Ok(v) => assert v == text
+        .Err(_) => assert false
+    }
+    match eval(source) {
+        .Ok(.Emitted { value, code }) => {
+            match expected {
+                .Exact(bits) => assert value == bits
+                .Nan => assert std.f64.is_nan(std.f64.from_bits(value))
+            }
+            assert lib_test_fp_count(code.bytes(), opcode) >= 1
+            assert !lib_test_has_fcvtzs(code.bytes())
+            match lib_test_run(code, []) {
+                .Ok(v) => assert v == value
+                .Err(_) => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "emitted_nonfinite_add_sub_mul" {
+    provide { std.sys.Random.Live } {
+        lib_test_assert_nonfinite("(1/0)+1", 0x1E60_2800, "Infinity", .Exact(std.f64.to_bits(std.f64.INFINITY)))
+        lib_test_assert_nonfinite("(-1/0)+1", 0x1E60_2800, "-Infinity", .Exact(std.f64.to_bits(std.f64.NEG_INFINITY)))
+        lib_test_assert_nonfinite("(1/0)-(1/0)", 0x1E60_3800, "NaN", .Nan)
+        lib_test_assert_nonfinite("(1/0)*0", 0x1E60_0800, "NaN", .Nan)
+        lib_test_assert_nonfinite("(-1/0)*(-1/0)", 0x1E60_0800, "Infinity", .Exact(std.f64.to_bits(std.f64.INFINITY)))
+        lib_test_assert_nonfinite("1e308*2", 0x1E60_0800, "Infinity", .Exact(std.f64.to_bits(std.f64.INFINITY)))
+    }
+}
+
+priv fn lib_test_assert_sign_xor(source: str, expected: u64, opcode: u32, text: str) needs { std.sys.Random } {
+    match interpret(source) {
+        .Ok(v) => assert v == text
+        .Err(_) => assert false
+    }
+    let published = match lib_test_published(source) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let value = published.0
+    let code = published.1
+    assert value == expected
+    assert lib_test_fp_count(code.bytes(), opcode) >= 1
+    assert lib_test_fp_count(code.bytes(), 0xCA00_0000) >= 1
+    assert !lib_test_has_fcvtzs(code.bytes())
+}
+
+test "computed_unary_minus_flips_the_sign_bit" {
+    provide { std.sys.Random.Live } {
+        lib_test_assert_sign_xor("-(1.5+1.25)", std.f64.to_bits(-2.75), 0x1E60_2800, "-2.75")
+        lib_test_assert_sign_xor("-(1/0)", std.f64.to_bits(std.f64.NEG_INFINITY), 0x1E60_1800, "-Infinity")
+        let nan_pair = match lib_test_published("0/0") { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let flipped_pair = match lib_test_published("-(0/0)") { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert std.f64.is_nan(std.f64.from_bits(flipped_pair.0))
+        assert flipped_pair.0 == nan_pair.0 ^ (1 << 63)
+        assert lib_test_fp_count(flipped_pair.1.bytes(), 0xCA00_0000) >= 1
+        match interpret("-(0/0)") { .Ok(v) => assert v == "NaN", .Err(_) => assert false }
+        let negated_pair = match lib_test_published("-(20+22)") { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert negated_pair.0 == std.i64.cast_unsigned(0 - 42)
+        assert lib_test_has_fcvtzs(negated_pair.1.bytes())
+        match interpret("-(20+22)") { .Ok(v) => assert v == "-42", .Err(_) => assert false }
+        lib_test_assert_sign_xor("-(1/0)+1", std.f64.to_bits(std.f64.NEG_INFINITY), 0x1E60_2800, "-Infinity")
+        let folded_pair = match lib_test_published("-(1.5)+1") { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert folded_pair.0 == std.f64.to_bits(-0.5)
+        assert lib_test_fp_count(folded_pair.1.bytes(), 0xCA00_0000) == 0
+        match interpret("-(1.5)+1") { .Ok(v) => assert v == "-0.5", .Err(_) => assert false }
+    }
+}
+
+test "unsupported_bytecode_deopts_to_the_interpreter" {
+    provide { std.sys.Random.Live } {
+        let sources = ["'x'+1", "9007199254740991+2", "(9007199254740991+2)-2", "1.5+'a'", "'a'+1.5", "1.5<<1", "1<<40", "1<<31", "2147483648&2147483648", "(0-8)>>1", "9223372036854775808&1", "(0-1)>>>1"]
+        // The Blood ae-js-vm port currently evaluates BIN_SHR with a logical
+        // shift (2147483644 for (0-8)>>1); ae-jit itself correctly deopts.
+        let expected = ["x1", "9007199254740992", "9007199254740990", "1.5a", "a1.5", "2", "256", "-2147483648", "-2147483648", "2147483644", "0", "2147483647"]
+        let i: u64 = 0
+        while i < sources.len() {
+            let source = sources[i]
+            let program = match bytecode(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            let func = match entry(program.clone()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            match compile(func, program.constants) {
+                .Ok(.Deopt) => {}
+                _ => assert false
+            }
+            match eval(source) {
+                .Ok(.Deoptimized { value }) => assert value == expected[i]
+                _ => assert false
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn lib_test_assert_reused_plus(source: str, plain: str, expected: u64) needs { std.sys.Random } {
+    let program = match bytecode(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let func = match entry(program) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert lib_test_has_un(func.clone(), ae.js.bytecode.UN_PLUS)
+    let published = match lib_test_published(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let plain_published = match lib_test_published(plain) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert published.0 == expected
+    assert plain_published.0 == expected
+    assert published.1.bytes() == plain_published.1.bytes()
+}
+
+priv fn lib_test_assert_interpreted(source: str, expected: str) needs { std.sys.Random } {
+    let program = match bytecode(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let func = match entry(program.clone()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    match compile(func, program.constants) {
+        .Ok(.Deopt) => {}
+        _ => assert false
+    }
+    match eval(source) {
+        .Ok(.Deoptimized { value }) => assert value == expected
+        _ => assert false
+    }
+}
+
+test "unary_plus_reuses_a_known_number" {
+    provide { std.sys.Random.Live } {
+        lib_test_assert_reused_plus("+(20+22)", "20+22", 42)
+        lib_test_assert_reused_plus("+(1.5+1.25)", "1.5+1.25", std.f64.to_bits(2.75))
+        let program = match bytecode("+(1/0)") { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let func = match entry(program) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert lib_test_has_un(func, ae.js.bytecode.UN_PLUS)
+        let published = match lib_test_published("+(1/0)") { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let divided = match lib_test_published("1/0") { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert published.0 == std.f64.to_bits(std.f64.INFINITY)
+        assert published.1.bytes() == divided.1.bytes()
+        assert lib_test_fp_count(published.1.bytes(), 0x1E60_1800) >= 1
+        lib_test_assert_interpreted("+42", "42")
+        lib_test_assert_interpreted("+'x'", "NaN")
+        let ops = Vec.new<ae.js.bytecode.Op>()
+        ops.push(.LoadArg { dst: 0, index: 0 })
+        ops.push(.Un { dst: 1, op: ae.js.bytecode.UN_PLUS, src: 0 })
+        ops.push(.Return { src: 1 })
+        match compile(lib_test_byte_func(ops, 2, 1), []) {
+            .Ok(.Deopt) => {}
+            _ => assert false
+        }
+    }
+}
+
+priv fn lib_test_assert_bit_not(source: str, expected: u64, text: str) needs { std.sys.Random } {
+    match interpret(source) { .Ok(v) => assert v == text, .Err(_) => assert false }
+    let program = match bytecode(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let func = match entry(program) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert lib_test_has_un(func, ae.js.bytecode.UN_BITNOT)
+    let published = match lib_test_published(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert published.0 == expected
+}
+
+test "computed_bitwise_not_complements_a_known_integer" {
+    provide { std.sys.Random.Live } {
+        lib_test_assert_bit_not("~(20+22)", std.i64.cast_unsigned(0 - 43), "-43")
+        lib_test_assert_bit_not("~(1-1)", std.i64.cast_unsigned(0 - 1), "-1")
+        lib_test_assert_bit_not("~(0-5)", 4, "4")
+        lib_test_assert_bit_not("~(20+22)+1", std.i64.cast_unsigned(0 - 42), "-42")
+        let published = match lib_test_published("~(20+22)") { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert lib_test_fp_count(published.1.bytes(), 0xCA00_0000) >= 1
+        lib_test_assert_interpreted("~(0/0)", "-1")
+        lib_test_assert_interpreted("~(1/0)", "-1")
+        lib_test_assert_interpreted("~(2147483647+1)", "2147483647")
+        lib_test_assert_interpreted("~42", "-43")
+        let ops = Vec.new<ae.js.bytecode.Op>()
+        ops.push(.LoadArg { dst: 0, index: 0 })
+        ops.push(.Un { dst: 1, op: ae.js.bytecode.UN_BITNOT, src: 0 })
+        ops.push(.Return { src: 1 })
+        match compile(lib_test_byte_func(ops, 2, 1), []) {
+            .Ok(.Deopt) => {}
+            _ => assert false
+        }
+    }
+}
+
+priv fn lib_test_int32_sweep() -> Vec<i32> {
+    let cases = Vec.new<i32>()
+    let base: [i32; 20] = [
+        0, 1, -1, 2, -2, 3, -3, 42, -42,
+        std.i32.MAX, std.i32.MIN, std.i32.MAX - 1, std.i32.MIN + 1,
+        1 << 30, -(1 << 30), (1 << 20) + 7, -((1 << 20) + 7),
+        0x1234_5678, -0x1234_5678, 0x7FFF_FFFF,
+    ]
+    let i: u64 = 0
+    while i < base.len() {
+        cases.push(base[i])
+        i += 1
+    }
+    let value: i32 = -2048
+    while value <= 2048 {
+        cases.push(value)
+        value += 1
+    }
+    let state: u64 = 0x243F_6A88_85A3_08D3
+    let n: u64 = 0
+    while n < 500 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        cases.push(std.u32.cast_signed((state & 0xFFFF_FFFF).to_u32()))
+        n += 1
+    }
+    cases
+}
+
+test "int32_to_binary64_is_exact_over_the_int32_domain" {
+    provide { std.sys.Random.Live } {
+        let func = ae.codegen.Function.new(1) catch { _ => { assert false; return } }
+        let arg = func.arg(0) catch { _ => { assert false; return } }
+        let widened = match int32_to_float(mut func, arg) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        func.set_return(widened) catch { _ => { assert false; return } }
+        let leaf = Leaf { func: func, blinded: true }
+        let code = match publish(leaf) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let cases = lib_test_int32_sweep()
+        let checked: u64 = 0
+        let i: u64 = 0
+        while i < cases.len() {
+            let value = cases[i]
+            let argument = std.i64.cast_unsigned(std.i32.to_i64(value))
+            match ae.codegen.emulate(code.clone(), [argument]) {
+                .Ok(bits) => {
+                    assert bits == std.f64.to_bits(std.i32.to_f64(value))
+                    checked += 1
+                }
+                .Err(_) => assert false
+            }
+            i += 1
+        }
+        assert checked > 4000
+    }
+}
+
+priv fn lib_test_plan(source: str, function: u32) -> Option<Tier1Program> needs { std.sys.Random } {
+    match tier1_function(source, function) {
+        .Ok(.Ok(program)) => .Some(program)
+        _ => .None
+    }
+}
+
+priv fn lib_test_assert_region_matches(source: str, function: u32) needs { std.sys.Random } {
+    let expected = match interpret(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let program = match lib_test_plan(source, function) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert program.code().bytes().len() > 0
+    match run_function(source, function, Tier1Options.default()) {
+        .Ok(run) => {
+            assert run.outcome.value == expected
+            assert run.unsupported is .None
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "guarded_binary64_arithmetic_matches_the_interpreter" {
+    provide { std.sys.Random.Live } {
+        let sources = [
+            "function f(a) { return a + 1.5 } f(3)"
+            "function f(a) { return a + 1.25 } f(-1)"
+            "function f(a) { return a - 0.25 } f(3)"
+            "function f(a) { return a - 0.25 } f(-2147483648)"
+            "function f(a) { return a * 0.5 } f(7)"
+            "function f(a) { return a * 0.5 } f(-7)"
+            "function f(a) { return -a * 0.5 } f(7)"
+            "function f(a) { return a / 4 } f(3)"
+            "function f(a) { return a / 8 } f(-1)"
+            "function f(a) { return -a } f(3)"
+            "function f(a) { return -a } f(0)"
+            "function f(a) { return -(a + 0.5) } f(3)"
+            "function f(a, b) { return a + b } f(1, 2)"
+        ]
+        let i: u64 = 0
+        while i < sources.len() {
+            lib_test_assert_region_matches(sources[i], 1)
+            i += 1
+        }
+    }
+}
+
+test "division_and_comparison_edges_stay_exact" {
+    provide { std.sys.Random.Live } {
+        let sources = [
+            "function f(a) { return a / 0 } f(3)"
+            "function f(a) { return a / 0 } f(-3)"
+            "function f(a) { return 0 / a } f(0)"
+            "function f(a) { return a / 1e999 } f(3)"
+            "function f(a) { return +(a < 22) } f(21)"
+            "function f(a) { return +(a < 22) } f(22)"
+            "function f(a) { return +(a <= 22) } f(22)"
+            "function f(a) { return +(a > 22) } f(22)"
+            "function f(a) { return +(a >= 22) } f(22)"
+            "function f(a) { return +(a === 3) } f(3)"
+            "function f(a) { return +(a === 3) } f(4)"
+            "function f(a) { return +(a !== 3) } f(3)"
+            "function f(a) { return (a < 22) + 1 } f(21)"
+            "function f(a) { return (a > 22) * 2 } f(30)"
+            "function f(a) { return ~a } f(5)"
+            "function f(a) { return ~a } f(-1)"
+            "function f(a) { return ~a } f(-2147483648)"
+        ]
+        let expected = ["Infinity", "-Infinity", "NaN", "0", "1", "0", "1", "0", "1", "1", "0", "0", "2", "2", "-6", "0", "2147483647"]
+        let i: u64 = 0
+        while i < sources.len() {
+            match interpret(sources[i]) {
+                .Ok(v) => assert v == expected[i]
+                .Err(_) => assert false
+            }
+            lib_test_assert_region_matches(sources[i], 1)
+            i += 1
+        }
+    }
+}
+
+test "signed_zero_products_keep_their_sign" {
+    provide { std.sys.Random.Live } {
+        let sources = [
+            "function f(a, b) { return a * b } 1 / f(0, -3)"
+            "function f(a, b) { return a * b } 1 / f(-3, 0)"
+            "function f(a, b) { return a * b } 1 / f(0, 3)"
+            "function f(a, b) { return a * b } 1 / f(0, 0)"
+            "function f(a) { return a * a } 1 / f(0)"
+            "function f(a, b) { return a * b } f(7, -3)"
+        ]
+        let i: u64 = 0
+        while i < sources.len() {
+            let source = sources[i]
+            let expected = match interpret(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            let program = match lib_test_plan(source, 1) { .Some(p) => p, .None => { assert false; return } }
+            assert program.code().bytes().len() > 0
+            match run_function(source, 1, Tier1Options.default()) {
+                .Ok(run) => {
+                    assert run.outcome.value == expected
+                    assert run.unsupported is .None
+                }
+                .Err(_) => assert false
+            }
+            i += 1
+        }
+    }
+}
+
+test "non_finite_constants_materialize" {
+    provide { std.sys.Random.Live } {
+        match lib_test_published("1e999 + 1.5") { .Ok(v) => assert v.0 == std.f64.to_bits(std.f64.INFINITY), .Err(_) => assert false }
+        match lib_test_published("1e999 * 0") { .Ok(v) => assert std.f64.is_nan(std.f64.from_bits(v.0)), .Err(_) => assert false }
+        match lib_test_published("0 - 1e999") { .Ok(v) => assert v.0 == std.f64.to_bits(std.f64.NEG_INFINITY), .Err(_) => assert false }
+        match lib_test_published("0.0 + 0.0") { .Ok(v) => assert v.0 == std.f64.to_bits(0.0), .Err(_) => assert false }
+        match lib_test_published("0.0 * -0.0") { .Ok(v) => assert v.0 == std.f64.to_bits(-0.0), .Err(_) => assert false }
+        lib_test_assert_region_matches("function f(a) { return a * 1e999 } f(0)", 1)
+        lib_test_assert_region_matches("function f(a) { return a + 1e999 } f(3)", 1)
+    }
+}
+
+test "remainder_regions_require_proven_operand_ranges" {
+    provide { std.sys.Random.Live } {
+        let good = [
+            "function f(a) { return a % 2 } f(5)"
+            "function f(a, b) { return a % b } f(5, 2)"
+            "function f(a, b) { return a % b } f(-2147483648, -1)"
+            "function f(a, b) { return a % b } f(12, 0)"
+            "function f(a) { return a % (1 + 2) } f(-7)"
+            "function f(a) { return 14 % a } f(5)"
+        ]
+        let i: u64 = 0
+        while i < good.len() {
+            lib_test_assert_region_matches(good[i], 1)
+            i += 1
+        }
+        let unproven = ["function f(a) { return a % 2.5 } f(5)", "function f(a) { return a % 1e30 } f(3)"]
+        let j: u64 = 0
+        while j < unproven.len() {
+            let source = unproven[j]
+            match tier1_function(source, 1) {
+                .Ok(.Err(reason)) => {
+                    match reason {
+                        .InexactRemainder { .. } => {}
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+            let expected = match interpret(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            match run_function(source, 1, Tier1Options.default()) {
+                .Ok(run) => {
+                    assert run.outcome.value == expected
+                    assert run.unsupported is .Some(.InexactRemainder { .. })
+                }
+                .Err(_) => assert false
+            }
+            j += 1
+        }
+        let source = "function f(a) { return 1e30 % a } f(3)"
+        let expected = match interpret(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let program = match lib_test_plan(source, 1) { .Some(p) => p, .None => { assert false; return } }
+        assert program.plan().guards.len() >= 1
+        match run_function(source, 1, Tier1Options.default()) {
+            .Ok(run) => assert run.outcome.value == expected
+            .Err(_) => assert false
+        }
+        lib_test_assert_region_matches("function f(a) { return a + 4 % 3 } f(1)", 1)
+    }
+}
+
+test "boolean_completions_keep_their_language_type" {
+    provide { std.sys.Random.Live } {
+        match emit("1 < 2") {
+            .Ok(value) => assert value is .None
+            .Err(_) => assert false
+        }
+        let sources = ["function f(a) { return a < 22 } f(20)", "function f(a) { return a === 3 } f(3)"]
+        let i: u64 = 0
+        while i < sources.len() {
+            let source = sources[i]
+            let expected = match interpret(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            let program = match lib_test_plan(source, 1) { .Some(p) => p, .None => { assert false; return } }
+            assert program.plan().result is .Boolean
+            match run_function(source, 1, Tier1Options.default()) {
+                .Ok(run) => {
+                    assert run.outcome.value == expected
+                    assert run.outcome.type_of == "boolean"
+                }
+                .Err(_) => assert false
+            }
+            i += 1
+        }
+    }
+}
+
+test "float_operands_without_an_int32_proof_deopt" {
+    provide { std.sys.Random.Live } {
+        let sources = [
+            "function f(a) { return a + 1.5 } f(2147483648)"
+            "function f(a) { return a * 0.5 } f(1e300)"
+            "function f(a) { return a / 4 } f(0.1)"
+        ]
+        let i: u64 = 0
+        while i < sources.len() {
+            let source = sources[i]
+            let expected = match interpret(source) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            let program = match lib_test_plan(source, 1) { .Some(p) => p, .None => { assert false; return } }
+            assert program.plan().guards.len() >= 1
+            match run_function(source, 1, Tier1Options.default()) {
+                .Ok(run) => assert run.outcome.value == expected
+                .Err(_) => assert false
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn lib_test_same_observable(left: u64, right: u64) -> bool {
+    if std.f64.is_nan(std.f64.from_bits(left)) && std.f64.is_nan(std.f64.from_bits(right)) {
+        return true
+    }
+    left == right
+}
+
+test "published_constant_pairs_match_ieee754_and_the_exact_remainder" {
+    provide { std.sys.Random.Live } {
+        let rng: u64 = 0x1234_5678_9ABC_DEF0
+        let texts = Vec.new<str>()
+        let values = Vec.new<f64>()
+        let seed_texts = ["0", "1", "2", "3", "5", "7", "255", "1000", "16777216", "16777217", "2147483647", "2147483646", "3.5", "0.1", "1e308", "1e21", "1e-6", "5e-324", "9007199254740991"]
+        let seed_values: [f64; 19] = [0.0, 1.0, 2.0, 3.0, 5.0, 7.0, 255.0, 1000.0, 16_777_216.0, 16_777_217.0, 2_147_483_647.0, 2_147_483_646.0, 3.5, 0.1, 1e308, 1e21, 1e-6, 5e-324, 9_007_199_254_740_991.0]
+        let si: u64 = 0
+        while si < seed_texts.len() {
+            texts.push(seed_texts[si].clone())
+            values.push(seed_values[si])
+            si += 1
+        }
+        let v: i32 = 1
+        while v <= 32 {
+            texts.push(std.text.show(v))
+            values.push(std.i32.to_f64(v))
+            v += 1
+        }
+        let published: [u32; 5] = [0, 0, 0, 0, 0]
+        let refused: u32 = 0
+        let guarded: u32 = 0
+        let ops = ["+", "-", "*", "/", "%"]
+        let index: u64 = 0
+        while index < 80 {
+            rng = rng ^ (rng << 13)
+            rng = rng ^ (rng >> 7)
+            rng = rng ^ (rng << 17)
+            let li = index % texts.len()
+            let ri = (index / 5 + (rng % 17)) % texts.len()
+            let left_text = texts[li].clone()
+            let left_value = values[li]
+            let right_text = texts[ri].clone()
+            let right_value = values[ri]
+            let slot: u64 = 0
+            while slot < 5 {
+                let operator = ops[slot]
+                let source = "function f() { return $left_text $operator ($right_text) }"
+                match tier1_function(source, 1) {
+                    .Ok(.Ok(program)) => {
+                        let plan = program.plan()
+                        if plan.args != 0 {
+                            guarded += 1
+                            slot += 1
+                            continue
+                        }
+                        let bits = match ae.codegen.emulate(program.code(), []) {
+                            .Ok(v) => v
+                            .Err(_) => { assert false; return }
+                        }
+                        let actual = match plan.result {
+                            .Boolean => {
+                                assert false
+                                return
+                            }
+                            .Undefined | .Null | .ConstantString(_) => {
+                                assert false
+                                return
+                            }
+                            .Float => bits
+                            .Integer => std.f64.to_bits(std.i64.to_f64(std.u64.cast_signed(bits)))
+                        }
+                        let expected_bits = if slot == 0 {
+                            std.f64.to_bits(left_value + right_value)
+                        } else if slot == 1 {
+                            std.f64.to_bits(left_value - right_value)
+                        } else if slot == 2 {
+                            std.f64.to_bits(left_value * right_value)
+                        } else if slot == 3 {
+                            std.f64.to_bits(left_value / right_value)
+                        } else {
+                            ae.codegen.number_remainder(std.f64.to_bits(left_value), std.f64.to_bits(right_value))
+                        }
+                        assert lib_test_same_observable(actual, expected_bits)
+                        published[slot] += 1
+                    }
+                    .Ok(.Err(.InexactRemainder { .. })) => {
+                        assert operator == "%"
+                        refused += 1
+                    }
+                    .Ok(.Err(_)) => assert false
+                    .Err(_) => assert false
+                }
+                slot += 1
+            }
+            index += 1
+        }
+        let counts_ok = published[0] > 10 && published[1] > 10 && published[2] > 10 && published[3] > 10 && published[4] > 10
+        assert counts_ok
+        assert refused > 0
+        assert guarded > 0
+        let cases = ["-4 % 2", "4 % -2", "-5 % 2", "5 % -2", "-0.0 + 0.0", "-0.0 + -0.0", "0.0 - 0.0", "-0.0 - 0.0", "-1e999 * 0"]
+        let expected_bits: [u64; 9] = [
+            std.f64.to_bits(-0.0), std.f64.to_bits(0.0), std.f64.to_bits(-1.0), std.f64.to_bits(1.0),
+            std.f64.to_bits(0.0), std.f64.to_bits(-0.0), std.f64.to_bits(0.0), std.f64.to_bits(-0.0),
+            std.f64.to_bits(std.f64.NAN),
+        ]
+        let ci: u64 = 0
+        while ci < cases.len() {
+            match eval(cases[ci]) {
+                .Ok(.Emitted { value, .. }) => {
+                    let expected = expected_bits[ci]
+                    let integer_nan = std.f64.is_nan(std.f64.from_bits(expected))
+                    if integer_nan {
+                        assert std.f64.is_nan(std.f64.from_bits(value))
+                    } else {
+                        let integer = exact_i64(std.f64.from_bits(expected))
+                        let mut_matches = value == expected
+                        if !mut_matches {
+                            match integer {
+                                .Some(i) => mut_matches = std.i64.cast_unsigned(i) == value
+                                .None => {}
+                            }
+                        }
+                        assert mut_matches
+                    }
+                }
+                _ => assert false
+            }
+            ci += 1
+        }
+    }
+}

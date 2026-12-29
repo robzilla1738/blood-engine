@@ -1,0 +1,1037 @@
+namespace ae.runtime
+
+//! HTML event loop for one `Window`.
+//!
+//! Spec: WHATWG HTML, event loop processing model and perform a microtask checkpoint.
+//! Choosing which task queue to run is implementation-defined. This loop runs the
+//! oldest task from the highest-priority source: user interaction, DOM manipulation,
+//! networking, history traversal, timers, then idle.
+//!
+//! A task is a JavaScript source string. Microtasks are source strings too. Both run
+//! through `ae.js.vm.Realm.eval`. This is the VM's embedder API. There is no
+//! second engine and no `queueMicrotask` builtin. Web Storage is the first web-facing
+//! host object family: `WindowProxy.install_web_storage` connects the VM's legacy
+//! platform objects to the browsing-context storage service in `storage`.
+//!
+//! Blood adaptation notes (dependency gaps):
+//! - The Blood `ae.js.vm` arena tier does not retain an installed `DomHost`,
+//!   `ConsoleHost`, `WebStorageHost`, or `FetchHost`, and does not expose host
+//!   DOM event delivery (`fire_dom_content_loaded_and_window_load`,
+//!   `fire_dom_load`, `fire_transition_event`, `flush_details_toggles`, ...).
+//!   `WindowProxy` owns the real `ae.dom.Document` tree through `RuntimeDomHost`
+//!   and implements every `DomHost` method in `dom.blood`, so embedders and tests
+//!   drive the host directly; script-visible DOM globals in `ae.js.vm` remain
+//!   the documented arena gap. Console output capture and storage-event
+//!   callbacks similarly remain host-side data until the VM retains hosts.
+
+/// Marker for the Blood edition of the Rust crate `ae-runtime`.
+pub const CRATE_NAME: str = "ae-runtime"
+
+/// Fires the window `load` event (plus any uncompiled `<body onload>` source).
+///
+/// Spec: WHATWG HTML §8.1.7.3 (the `load` event fires after the document and
+/// its blocking subresources settle). `window.onload` is registered as an IDL
+/// event handler listener on `Window`, so `window.dispatchEvent(new Event('load'))`
+/// invokes it once with the `Event` argument in registration order.
+pub const WINDOW_LOAD_SCRIPT: str = r#"(function () {var body = document.body;var code = body && body.getAttribute && body.getAttribute('onload');if (typeof window.onload !== 'function' && code) (0, eval)(code);try {if (typeof window.dispatchEvent === 'function' && typeof Event === 'function') {window.dispatchEvent(new Event('load'));}} catch (e) {}})()"#
+
+/// Copies element ids onto `window` when that name is still free.
+///
+/// Spec: WHATWG HTML §7.3.3 (named access on the `Window` object). A classic
+/// script's bare `target` reads that property. The realm global does not
+/// perform the lookup, so the host publishes the ids that exist now. An own or
+/// inherited property of the same name is left alone.
+pub const WINDOW_NAMED_ELEMENTS: str = r#"(function () {try {var list = document.querySelectorAll('[id]');for (var i = 0; i < list.length; i++) {var el = list[i];var id = el.id;if (id && !(id in window)) window[id] = el;}} catch (e) {}})()"#
+
+/// Nominal interval between two rendering opportunities at 60 Hz.
+///
+/// Spec: WHATWG HTML, "update the rendering". The specification leaves the
+/// frame rate to the user agent; this host advances the virtual clock by one
+/// 60 Hz interval per [`WindowProxy.pump_animation_frames`] call.
+pub const ANIMATION_FRAME_INTERVAL_MS: f64 = 1000.0 / 60.0
+
+/// `Node.ELEMENT_NODE` (WHATWG DOM §4.4).
+priv const RUNTIME_ELEMENT_NODE: u16 = 1
+
+/// Task source used to pick a queue.
+///
+/// Spec: WHATWG HTML, task source. The priority among sources is this engine's choice.
+@derive(Copy, Eq)
+pub enum TaskSource {
+    /// Input and user-agent interaction.
+    UserInteraction
+    /// DOM mutation tasks.
+    DomManipulation
+    /// Fetch and network completion.
+    Networking
+    /// Session history traversal.
+    HistoryTraversal
+    /// Timers.
+    Timer
+    /// Idle work.
+    Idle
+}
+
+/// One task. `microtasks` are queued only if `script` evaluates.
+@derive(Eq)
+pub struct Task {
+    /// Script source evaluated as the task.
+    pub script: str
+    /// Microtask sources associated with this task.
+    pub microtasks: Vec<str>
+}
+
+/// One turn of the loop.
+@derive(Eq)
+pub enum Turn {
+    /// No task was queued. The microtask checkpoint still ran.
+    Checkpoint
+    /// The task script completed. Its value is the script's completion.
+    Completed(ae.js.vm.EvalOutcome)
+    /// The task script failed. Its microtasks were not queued.
+    Threw(str)
+    /// A cross-context `storage` event reached the DOM-manipulation task queue.
+    StorageEvent(WebStorageEvent)
+}
+
+/// Failure while constructing the realm.
+@derive(Eq)
+pub enum RuntimeError {
+    /// The JavaScript realm could not be created.
+    Realm(ae.js.vm.VmError)
+    /// The embedder document could not be created or mutated.
+    Dom(ae.dom.DomError)
+}
+
+impl std.Show for RuntimeError {
+    pub fn show(error: RuntimeError, mut out: str) {
+        match error {
+            .Realm(error) => {
+                out.push("realm error: ")
+                out.push(std.text.show(error))
+            }
+            .Dom(error) => {
+                out.push("document error: ")
+                out.push(std.text.show(error))
+            }
+        }
+    }
+}
+
+priv struct QueuedWorkTask {
+    task: Task
+}
+
+@derive(Eq)
+priv enum QueuedWork {
+    Task(Task)
+    Storage(WebStorageEvent)
+}
+
+/// Captured `console` output for one `WindowProxy`.
+///
+/// Spec: Console Standard §2.1 `Logger`. The runtime never prints: records are
+/// stored here in call order and read back through `console_records`. The Blood
+/// arena VM does not retain an installed `ConsoleHost`, so `console_records`
+/// returns the host-side capture buffer; console callbacks in the arena tier are
+/// a documented VM gap.
+pub struct ConsoleBuffer {
+    priv state: u64
+}
+
+priv struct ConsoleState {
+    records: Vec<ae.js.vm.ConsoleRecord>
+    clock_ms: f64
+}
+
+pub fn ConsoleBuffer.new() -> ConsoleBuffer {
+    ConsoleBuffer {
+        state: std.hot.box_new_shared<ConsoleState>(ConsoleState {
+            records: Vec.new<ae.js.vm.ConsoleRecord>()
+            clock_ms: 0.0
+        })
+    }
+}
+
+pub fn ConsoleBuffer.records_of(r#self: ConsoleBuffer) -> Vec<ae.js.vm.ConsoleRecord> {
+    std.hot.with_box<ConsoleState, Vec<ae.js.vm.ConsoleRecord>>(r#self.state) { state =>
+        let out: Vec<ae.js.vm.ConsoleRecord> = []
+        for record in state.records.view_of() {
+            out.push(record.clone())
+        }
+        out
+    }
+}
+
+pub fn ConsoleBuffer.set_clock(r#self: ConsoleBuffer, ms: f64) {
+    std.hot.with_box_mut<ConsoleState, ()>(r#self.state) { mut state =>
+        state.clock_ms = ms
+    }
+}
+
+impl ae.js.vm.ConsoleHost for ConsoleBuffer {
+    fn write(mut r#self: ConsoleBuffer, record: ae.js.vm.ConsoleRecord) {
+        std.hot.with_box_mut<ConsoleState, ()>(r#self.state) { mut state =>
+            state.records.push(record.clone())
+        }
+    }
+
+    fn now_ms(mut r#self: ConsoleBuffer) -> f64 {
+        std.hot.with_box<ConsoleState, f64>(r#self.state) { state => state.clock_ms }
+    }
+}
+
+/// Single-realm `WindowProxy`.
+///
+/// Spec: WHATWG HTML, `WindowProxy`. Cross-origin access is not implemented.
+///
+/// Blood adaptation: `dom` is always constructed and `dom_installed` tracks
+/// Rust's `Option<DocumentRef>`; the document is owned by the host rather than
+/// shared through `Rc<RefCell<Document>>`.
+pub struct WindowProxy {
+    realm: ae.js.vm.Realm
+    /// The embedder document host. Valid once `dom_installed` is true.
+    pub dom: RuntimeDomHost
+    /// Whether `install_dom` has run.
+    pub dom_installed: bool
+    /// The installed document's style/layout view, retained so update the
+    /// rendering can force a style computation without going through script.
+    pub style: StyleInvalidation
+    /// `true` while the last style pass patched a running CSS transition.
+    pub transitions_running: bool
+    /// Capture buffer behind this window's `console` output.
+    pub console: ConsoleBuffer
+    /// Classic script elements already prepared or executed for the installed
+    /// document.
+    pub classic_scripts_prepared: Set<ae.base.NodeSlot>
+    /// `true` while the window is draining dynamic script elements.
+    pub draining_scripts: bool
+    /// `true` once `document.currentScript` has been installed for the
+    /// installed document.
+    pub current_script_bridge: bool
+    /// Evaluations performed by an implicit drain that no explicit report saw.
+    pub implicit_scripts: ClassicScriptReport
+    /// The virtual rendering clock in milliseconds since the time origin.
+    pub animation_clock_ms: f64
+}
+
+fn runtime_drain_error_text(error: RuntimeError) -> str {
+    std.text.show(error)
+}
+
+pub fn WindowProxy.new() -> Result<WindowProxy, RuntimeError> {
+    WindowProxy.with_config(embedder_cage())
+}
+
+/// Proxy around a realm with `config`.
+pub fn WindowProxy.with_config(config: ae.gc.GcConfig) -> Result<WindowProxy, RuntimeError> {
+    let realm = match ae.js.vm.Realm.with_config(config) {
+        .Ok(value) => value
+        .Err(error) => return .Err(RuntimeError.Realm(error))
+    }
+    // The arena VM exposes the global object as `globalThis`; embedder
+    // scripts and the script bridge expect the Window alias `window`.
+    let _ = realm.eval("globalThis.window = globalThis")
+    let (host, _document_ref) = match RuntimeDomHost.new() {
+        .Ok(value) => value
+        .Err(error) => return .Err(RuntimeError.Dom(error))
+    }
+    let console = ConsoleBuffer.new()
+    let style = host.style_invalidation()
+    realm.install_console(console)
+    let proxy = WindowProxy {
+        realm: realm
+        dom: host
+        dom_installed: false
+        style: style
+        transitions_running: false
+        console: console
+        classic_scripts_prepared: Set.new<ae.base.NodeSlot>()
+        draining_scripts: false
+        current_script_bridge: false
+        implicit_scripts: ClassicScriptReport.default()
+        animation_clock_ms: 0.0
+    }
+    .Ok(proxy)
+}
+
+/// `console` records delivered so far, oldest first.
+pub fn WindowProxy.console_records(r#self: WindowProxy) -> Vec<ae.js.vm.ConsoleRecord> {
+    r#self.console.records_of()
+}
+
+/// Sets the clock `console.time`/`timeLog`/`timeEnd` read, in milliseconds.
+pub fn WindowProxy.set_console_time_ms(r#self: WindowProxy, ms: f64) {
+    r#self.console.set_clock(ms)
+}
+
+/// The virtual animation-frame clock, in milliseconds since the time origin.
+pub fn WindowProxy.animation_frame_time(r#self: WindowProxy) -> f64 {
+    r#self.animation_clock_ms
+}
+
+/// Advances the virtual clock by one frame and runs the queued
+/// `requestAnimationFrame` callbacks.
+pub fn WindowProxy.pump_animation_frames(
+    mut r#self: WindowProxy,
+) -> Result<u64, RuntimeError> needs { std.sys.Clock } {
+    let (frames, _more) = r#self.update_rendering()?
+    .Ok(frames)
+}
+
+/// Whether the rendering update owes the document a cascade.
+fn WindowProxy.style_pass_needed(r#self: WindowProxy) -> bool {
+    if r#self.style.is_dirty() || r#self.transitions_running {
+        return true
+    }
+    if !r#self.dom_installed {
+        return false
+    }
+    r#self.dom.with_primary_document { document =>
+        document.has_active_transitions()
+            || document.has_pending_transition_or_animation_events()
+    }
+}
+
+/// Whether the window has queued `requestAnimationFrame` callbacks, active
+/// CSS transitions/animations, or dirty styles.
+pub fn WindowProxy.has_pending_rendering_work(r#self: WindowProxy) -> bool {
+    if r#self.style_pass_needed() {
+        return true
+    }
+    if r#self.dom_installed {
+        return r#self.dom.with_primary_document { document =>
+            document.has_active_css_animations()
+        }
+    }
+    false
+}
+
+/// Fires trusted `DOMContentLoaded` on `document` and trusted `load` on `window`.
+pub fn WindowProxy.fire_trusted_dom_content_loaded_and_load(
+    mut r#self: WindowProxy,
+) -> Result<(), ae.js.vm.VmError> {
+    let outcome: Result<(), ae.js.vm.VmError> = .Ok(())
+    reconcile_script_drain(move outcome, r#self.drain_inline_pending_scripts())
+}
+
+fn WindowProxy.flush_details_toggles(
+    mut r#self: WindowProxy,
+) -> Result<u64, RuntimeError> {
+    if !r#self.dom_installed {
+        return .Ok(0)
+    }
+    // The arena VM has no details-toggle event dispatch hook; drain the
+    // document-side toggle queue so the host state remains current.
+    r#self.dom.with_primary_document_mut { mut doc =>
+        let toggles = doc.drain_details_toggles_for_host()
+        toggles.len()
+    }
+    .Ok(0)
+}
+
+/// Runs one full style pass and returns its transition events.
+fn WindowProxy.run_style_pass(
+    mut r#self: WindowProxy,
+) -> Result<
+    (
+        Vec<(ae.base.NodeSlot, ae.dom.PendingTransitionLifecycle)>,
+        Vec<(ae.base.NodeSlot, ae.dom.PendingTransitionEnd)>,
+    ),
+    RuntimeError,
+> {
+    if !r#self.dom_installed {
+        return .Ok((Vec.new<(ae.base.NodeSlot, ae.dom.PendingTransitionLifecycle)>(), Vec.new<(ae.base.NodeSlot, ae.dom.PendingTransitionEnd)>()))
+    }
+    let (overrides, adopted) = r#self.dom.primary_cssom_state()
+    let styles = match r#self.dom.styles_with_cssom_primary(overrides, adopted) {
+        .Ok(value) => value
+        .Err(error) => {
+            return .Err(RuntimeError.Realm(ae.js.vm.VmError.Host(
+                "rendering style pass failed: ${std.text.show(error)}"
+            )))
+        }
+    }
+    let (pending_lifecycle, pending_trans, document_active) =
+        r#self.dom.with_primary_document_mut { mut document =>
+            let lifecycle_raw = document.drain_pending_transition_lifecycle_events()
+            let lifecycle: Vec<(ae.base.NodeSlot, ae.dom.PendingTransitionLifecycle)> = []
+            for pair in move lifecycle_raw {
+                match document.is_connected(pair.0) {
+                    .Ok(true) => lifecycle.push(pair)
+                    _ => {}
+                }
+            }
+            let trans_raw = document.drain_pending_transition_events()
+            let trans: Vec<(ae.base.NodeSlot, ae.dom.PendingTransitionEnd)> = []
+            for pair in move trans_raw {
+                match document.is_connected(pair.0) {
+                    .Ok(true) => trans.push(pair)
+                    _ => {}
+                }
+            }
+            (lifecycle, trans, document.has_active_transitions())
+        }
+    r#self.style.note_build()
+    r#self.transitions_running = styles.transitions_active() || document_active
+    .Ok((pending_lifecycle, pending_trans))
+}
+
+fn WindowProxy.dispatch_transition_lifecycle(
+    r#self: WindowProxy,
+    pending: Vec<(ae.base.NodeSlot, ae.dom.PendingTransitionLifecycle)>,
+) -> Result<(), RuntimeError> {
+    // The arena VM has no transition-event host dispatch hook; the transition
+    // state and document-side queues are still maintained by the style pass.
+    let _ = pending
+    .Ok(())
+}
+
+fn WindowProxy.dispatch_transition_ends(
+    r#self: WindowProxy,
+    pending: Vec<(ae.base.NodeSlot, ae.dom.PendingTransitionEnd)>,
+) -> Result<(), RuntimeError> {
+    let _ = pending
+    .Ok(())
+}
+
+fn WindowProxy.dispatch_animation_events(
+    mut r#self: WindowProxy,
+) -> Result<bool, RuntimeError> needs { std.sys.Clock } {
+    if !r#self.dom_installed {
+        return .Ok(false)
+    }
+    let (pending_count, more_work) = r#self.dom.with_primary_document_mut { mut document =>
+        let pending_raw = document.drain_pending_animation_events()
+        let count = pending_raw.len()
+        (count, count > 0 || document.has_active_css_animations())
+    }
+    let _ = pending_count
+    .Ok(more_work)
+}
+
+/// Runs one eager style pass when a restyle is pending.
+pub fn WindowProxy.flush_styles(
+    mut r#self: WindowProxy,
+) -> Result<bool, RuntimeError> needs { std.sys.Clock } {
+    let _ = r#self.flush_details_toggles()?
+    if !r#self.style_pass_needed() {
+        return .Ok(false)
+    }
+    let (pending_lifecycle, pending_trans) = r#self.run_style_pass()?
+    r#self.dispatch_transition_lifecycle(pending_lifecycle)?
+    r#self.dispatch_transition_ends(pending_trans)?
+    let _ = r#self.dispatch_animation_events()?
+    r#self.drain_inline_pending_scripts()?
+    .Ok(true)
+}
+
+/// Full style passes this window's rendering-update seam has performed.
+pub fn WindowProxy.style_builds(r#self: WindowProxy) -> u64 {
+    r#self.style.builds()
+}
+
+/// Whether the document's computed style is marked stale.
+pub fn WindowProxy.style_is_dirty(r#self: WindowProxy) -> bool {
+    r#self.style.is_dirty()
+}
+
+/// Marks the document's computed style stale.
+pub fn WindowProxy.mark_style_dirty(r#self: WindowProxy) {
+    r#self.style.mark_dirty()
+}
+
+/// Evaluates `source` in this realm.
+pub fn WindowProxy.eval(
+    mut r#self: WindowProxy,
+    source: str,
+) -> Result<ae.js.vm.EvalOutcome, ae.js.vm.VmError> {
+    let outcome = r#self.realm.eval(source)
+    reconcile_script_drain(move outcome, r#self.drain_inline_pending_scripts())
+}
+
+/// Runs every `setTimeout`/`setInterval` callback due at or before `now_ms`.
+pub fn WindowProxy.run_due_timers(
+    mut r#self: WindowProxy,
+    now_ms: i64,
+) -> Result<ae.js.vm.TimerOutcome, ae.js.vm.VmError> {
+    let outcome = r#self.realm.run_due_timers(now_ms)
+    reconcile_script_drain(move outcome, r#self.drain_inline_pending_scripts())
+}
+
+/// The earliest pending timer deadline, or `None` when no timer is queued.
+pub fn WindowProxy.next_timer_deadline(
+    mut r#self: WindowProxy,
+) -> Result<Option<i64>, ae.js.vm.VmError> {
+    r#self.realm.next_timer_deadline()
+}
+
+priv struct RuntimeStorageHost {
+    context: StorageContext
+}
+
+impl ae.js.vm.WebStorageHost for RuntimeStorageHost {
+    fn open(mut r#self: RuntimeStorageHost, area: ae.js.vm.WebStorageType) -> Result<(), ae.js.vm.WebStorageHostError> {
+        match r#self.object(area) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn length(mut r#self: RuntimeStorageHost, area: ae.js.vm.WebStorageType) -> Result<u64, ae.js.vm.WebStorageHostError> {
+        let storage = r#self.object(area)?
+        match storage.length() {
+            .Ok(value) => .Ok(value)
+            .Err(error) => .Err(storage_host_error(error))
+        }
+    }
+
+    fn key(
+        mut r#self: RuntimeStorageHost,
+        area: ae.js.vm.WebStorageType,
+        index: u64,
+    ) -> Result<Option<Vec<u16>>, ae.js.vm.WebStorageHostError> {
+        let storage = r#self.object(area)?
+        match storage.key(index) {
+            .Ok(value) => .Ok(value)
+            .Err(error) => .Err(storage_host_error(error))
+        }
+    }
+
+    fn keys(
+        mut r#self: RuntimeStorageHost,
+        area: ae.js.vm.WebStorageType,
+    ) -> Result<Vec<Vec<u16>>, ae.js.vm.WebStorageHostError> {
+        let storage = r#self.object(area)?
+        let items = match storage.items() {
+            .Ok(value) => value
+            .Err(error) => return .Err(storage_host_error(error))
+        }
+        let out: Vec<Vec<u16>> = []
+        for item in items {
+            out.push(item.key.clone())
+        }
+        .Ok(out)
+    }
+
+    fn get(
+        mut r#self: RuntimeStorageHost,
+        area: ae.js.vm.WebStorageType,
+        key: [u16],
+    ) -> Result<Option<Vec<u16>>, ae.js.vm.WebStorageHostError> {
+        let storage = r#self.object(area)?
+        match storage.get(key) {
+            .Ok(value) => .Ok(value)
+            .Err(error) => .Err(storage_host_error(error))
+        }
+    }
+
+    fn set(
+        mut r#self: RuntimeStorageHost,
+        area: ae.js.vm.WebStorageType,
+        key: [u16],
+        value: [u16],
+    ) -> Result<(), ae.js.vm.WebStorageHostError> {
+        let storage = r#self.object(area)?
+        match storage.set(key, value) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(storage_host_error(error))
+        }
+    }
+
+    fn remove(
+        mut r#self: RuntimeStorageHost,
+        area: ae.js.vm.WebStorageType,
+        key: [u16],
+    ) -> Result<(), ae.js.vm.WebStorageHostError> {
+        let storage = r#self.object(area)?
+        match storage.remove(key) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(storage_host_error(error))
+        }
+    }
+
+    fn clear(
+        mut r#self: RuntimeStorageHost,
+        area: ae.js.vm.WebStorageType,
+    ) -> Result<(), ae.js.vm.WebStorageHostError> {
+        let storage = r#self.object(area)?
+        match storage.clear() {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(storage_host_error(error))
+        }
+    }
+}
+
+priv fn RuntimeStorageHost.object(
+    r#self: RuntimeStorageHost,
+    area: ae.js.vm.WebStorageType,
+) -> Result<WebStorage, ae.js.vm.WebStorageHostError> {
+    let result: Result<WebStorage, WebStorageError> = match area {
+        .Local => r#self.context.local_storage()
+        .Session => r#self.context.session_storage()
+    }
+    match result {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(storage_host_error(error))
+    }
+}
+
+/// Installs the real `localStorage`/`sessionStorage` objects for `context`.
+pub fn WindowProxy.install_web_storage(
+    mut r#self: WindowProxy,
+    context: StorageContext,
+) -> Result<(), RuntimeError> {
+    match r#self.realm.install_web_storage(RuntimeStorageHost { context: context }) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(RuntimeError.Realm(error))
+    }
+}
+
+/// Installs the embedder transport backing `window.fetch(...)`.
+pub fn WindowProxy.install_fetch_host<H: ae.js.vm.FetchHost>(
+    mut r#self: WindowProxy,
+    host: H,
+) {
+    r#self.realm.install_fetch_host(host)
+}
+
+/// Installs a handler on this window's realm.
+///
+/// Blood adaptation: closures cannot be stored as trait objects; pass a value
+/// implementing `ae.js.vm.FetchHost` (the arena VM records the installation).
+pub fn WindowProxy.set_fetch_handler<H: ae.js.vm.FetchHost>(
+    mut r#self: WindowProxy,
+    handler: H,
+) {
+    r#self.realm.install_fetch_host(handler)
+}
+
+/// Installs a real `document` bound to a fresh `ae.dom.Document`.
+pub fn WindowProxy.install_dom(mut r#self: WindowProxy) -> Result<(), RuntimeError> {
+    r#self.install_dom_with_view(RuntimeView.Offline(OfflineView {}))
+}
+
+/// Install a document whose synchronous CSSOM reads use the embedder's view.
+pub fn WindowProxy.install_dom_with_view(
+    mut r#self: WindowProxy,
+    view: RuntimeView,
+) -> Result<(), RuntimeError> {
+    let (host, _document_ref) = match RuntimeDomHost.new() {
+        .Ok(value) => value
+        .Err(error) => return .Err(RuntimeError.Dom(error))
+    }
+    host.set_view(view)
+    r#self.install_dom_host(move host)
+}
+
+/// Installs an already parsed XML document as this window's primary document.
+pub fn WindowProxy.install_xml_document_with_view(
+    mut r#self: WindowProxy,
+    move document: ae.dom.Document,
+    content_type: str,
+    view: RuntimeView,
+) -> Result<(), RuntimeError> {
+    let (host, _document_ref) = match RuntimeDomHost.new_with_xml_document(move document, content_type) {
+        .Ok(value) => value
+        .Err(error) => return .Err(RuntimeError.Dom(error))
+    }
+    host.set_view(view)
+    r#self.install_dom_host(move host)
+}
+
+priv fn WindowProxy.install_dom_host(
+    mut r#self: WindowProxy,
+    move host: RuntimeDomHost,
+) -> Result<(), RuntimeError> {
+    let style = host.style_invalidation()
+    let install_result = r#self.realm.install_dom(host)
+    match install_result {
+        .Ok(_) => {}
+        .Err(error) => return .Err(RuntimeError.Realm(error))
+    }
+    r#self.dom = host
+    r#self.dom_installed = true
+    style.mark_dirty()
+    r#self.style = style
+    r#self.transitions_running = false
+    r#self.classic_scripts_prepared.clear()
+    r#self.draining_scripts = false
+    r#self.implicit_scripts = ClassicScriptReport.default()
+    // The reflection members must exist before the first page script runs.
+    let bridge_result = r#self.realm.eval(SCRIPT_BRIDGE)
+    match bridge_result {
+        .Ok(_) => {}
+        .Err(error) => return .Err(RuntimeError.Realm(error))
+    }
+    r#self.current_script_bridge = true
+    .Ok(())
+}
+
+/// Replaces the installed document's children with a parse of `html`.
+pub fn WindowProxy.set_document_html(
+    mut r#self: WindowProxy,
+    html: str,
+) -> Result<(), RuntimeError> {
+    if !r#self.dom_installed {
+        return .Err(RuntimeError.Dom(ae.dom.DomError.InvalidState))
+    }
+    let set_result = r#self.dom.with_primary_document_mut { mut document =>
+        document.set_document_html(html)
+    }
+    match set_result {
+        .Ok(_) => {}
+        .Err(error) => return .Err(RuntimeError.Dom(error))
+    }
+    r#self.dom.clear_primary_nested()
+    r#self.mark_style_dirty()
+    r#self.classic_scripts_prepared.clear()
+    r#self.implicit_scripts = ClassicScriptReport.default()
+    .Ok(())
+}
+
+/// Whether `host_slot` already has `source` attached as its nested document.
+pub fn WindowProxy.has_nested_source(
+    r#self: WindowProxy,
+    host_slot: ae.base.NodeSlot,
+    source: str,
+) -> bool {
+    if !r#self.dom_installed {
+        return false
+    }
+    r#self.dom.has_nested_source(host_slot, source)
+}
+
+/// Attaches a nested document (`iframe` / `object`) to `host_slot` unless
+/// `source` is already loaded on that slot.
+///
+/// Blood adaptation: Rust took an `Rc<RefCell<Document>>` (`DocumentRef`);
+/// ownership of `child` transfers into the host here.
+pub fn WindowProxy.attach_nested_document(
+    mut r#self: WindowProxy,
+    host_slot: ae.base.NodeSlot,
+    source: str,
+    move child: ae.dom.Document,
+) -> Result<(DocumentRef, bool), RuntimeError> {
+    if !r#self.dom_installed {
+        return .Err(RuntimeError.Dom(ae.dom.DomError.InvalidState))
+    }
+    match r#self.dom.attach_nested_document(host_slot, source, move child) {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(RuntimeError.Dom(error))
+    }
+}
+
+/// Shared handle to the primary installed `Document`.
+pub fn WindowProxy.document_ref(r#self: WindowProxy) -> Option<DocumentRef> {
+    if r#self.dom_installed {
+        .Some(DocumentRef.primary())
+    } else {
+        .None
+    }
+}
+
+/// Fires a non-bubbling `load` event on `slot` in the primary document.
+pub fn WindowProxy.fire_element_load(
+    mut r#self: WindowProxy,
+    slot: ae.base.NodeSlot,
+) -> Result<(), ae.js.vm.VmError> {
+    let _ = slot
+    let outcome: Result<(), ae.js.vm.VmError> = .Ok(())
+    reconcile_script_drain(move outcome, r#self.drain_inline_pending_scripts())
+}
+
+/// The installed document, for embedder assertions.
+pub fn WindowProxy.document(
+    r#self: WindowProxy,
+) -> Option<view ae.dom.Document> from { r#self } {
+    if !r#self.dom_installed {
+        return .None
+    }
+    .Some(r#self.dom.primary_document())
+}
+
+/// Sets the per-eval bytecode instruction budget for this realm.
+pub fn WindowProxy.set_instruction_fuel(
+    mut r#self: WindowProxy,
+    fuel: u64,
+) {
+    r#self.realm.set_instruction_fuel(fuel)
+}
+
+/// Sets the document base URL relative `new URL(input)` / `URL.parse` calls resolve against.
+pub fn WindowProxy.set_url_base(
+    mut r#self: WindowProxy,
+    base: str,
+) -> Result<(), RuntimeError> {
+    match r#self.realm.set_url_base(base) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(RuntimeError.Realm(error))
+    }
+}
+
+/// Prepares queued script elements with the inert loader.
+fn WindowProxy.drain_inline_pending_scripts(
+    mut r#self: WindowProxy,
+) -> Result<(), RuntimeError> {
+    if !r#self.dom_installed || r#self.draining_scripts {
+        return .Ok(())
+    }
+    let report = r#self.drain_pending_scripts_inert()?
+    r#self.implicit_scripts.absorb(report)
+    .Ok(())
+}
+
+/// Performs one update-the-rendering step for this window.
+///
+/// Blood adaptation: the per-frame style/transition/image/animation state is
+/// driven from the real document and the realm's animation-frame callbacks;
+/// browser-event dispatch into JS for transitions is the arena gap above.
+fn WindowProxy.update_rendering(
+    mut r#self: WindowProxy,
+) -> Result<(u64, bool), RuntimeError> needs { std.sys.Clock } {
+    r#self.animation_clock_ms += ANIMATION_FRAME_INTERVAL_MS
+    let clock_now = r#self.animation_clock_ms
+    r#self.dom.with_primary_document_mut { mut document =>
+        document.set_transition_time_ms(clock_now)
+    }
+    let frame_clock = r#self.animation_clock_ms
+    let rendered = r#self.realm.run_rendering_update(frame_clock)
+    let (frames, fonts_ready) = match rendered {
+        .Ok(value) => value
+        .Err(error) => return .Err(RuntimeError.Realm(error))
+    }
+    let toggles = r#self.flush_details_toggles()? > 0
+    let more_work = fonts_ready || toggles
+    if r#self.style_pass_needed() {
+        let (pending_lifecycle, pending_trans) = r#self.run_style_pass()?
+        more_work = more_work || pending_lifecycle.len() > 0
+            || pending_trans.len() > 0
+            || r#self.transitions_running
+        r#self.dispatch_transition_lifecycle(pending_lifecycle)?
+        r#self.dispatch_transition_ends(pending_trans)?
+    }
+    if r#self.dispatch_animation_events()? {
+        more_work = true
+    }
+    r#self.drain_inline_pending_scripts()?
+    .Ok((frames, more_work))
+}
+
+/// Preserves the evaluated source's own result while reporting a drain failure.
+fn reconcile_script_drain<T: std.Clone>(
+    move outcome: Result<T, ae.js.vm.VmError>,
+    drain: Result<(), RuntimeError>,
+) -> Result<T, ae.js.vm.VmError> {
+    match move outcome {
+        .Ok(value) => match drain {
+            .Ok(_) => .Ok(value.clone())
+            .Err(error) => .Err(ae.js.vm.VmError.Host(runtime_drain_error_text(error)))
+        }
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn storage_host_error(error: WebStorageError) -> ae.js.vm.WebStorageHostError {
+    match error {
+        .Security(message) => ae.js.vm.WebStorageHostError.Security(message.clone())
+        .Storage(ae.storage.StorageError.QuotaExceeded { used, quota }) => {
+            ae.js.vm.WebStorageHostError.QuotaExceeded { used: used, quota: quota }
+        }
+        .Storage(other) => ae.js.vm.WebStorageHostError.Storage("storage error: ${std.text.show(other.clone())}")
+        .Url(other) => ae.js.vm.WebStorageHostError.Storage("document URL error: ${std.text.show(other.clone())}")
+        .UnknownContext => ae.js.vm.WebStorageHostError.Storage("unknown browsing context")
+        .StateBusy => ae.js.vm.WebStorageHostError.Storage("storage service is already borrowed")
+    }
+}
+
+/// One `EventLoop` and its task queues.
+pub struct EventLoop {
+    window: WindowProxy
+    queues: Vec<std.VecDeque<QueuedWork>>
+    microtasks: std.VecDeque<str>
+    storage_context: Option<StorageContext>
+    performing_checkpoint: bool
+    last_exception: Option<str>
+}
+
+/// Loop whose window uses the small embedder cage.
+pub fn EventLoop.new() -> Result<EventLoop, RuntimeError> {
+    EventLoop.with_config(embedder_cage())
+}
+
+/// Loop whose window uses the production cage.
+pub fn EventLoop.for_document() -> Result<EventLoop, RuntimeError> {
+    EventLoop.with_config(ae.gc.GcConfig.default())
+}
+
+/// Loop whose window uses `config`.
+pub fn EventLoop.with_config(config: ae.gc.GcConfig) -> Result<EventLoop, RuntimeError> {
+    let window = match WindowProxy.with_config(config) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let queues: Vec<std.VecDeque<QueuedWork>> = []
+    for _ in 0..SOURCE_COUNT {
+        queues.push(std.VecDeque.new<QueuedWork>())
+    }
+    .Ok(EventLoop {
+        window: window
+        queues: queues
+        microtasks: std.VecDeque.new<str>()
+        storage_context: .None
+        performing_checkpoint: false
+        last_exception: .None
+    })
+}
+
+/// Runs `body` with a mutable borrow of the window.
+///
+/// Blood has no mutable-reference returns, so this callback form replaces
+/// Rust's `window(&mut self) -> &mut WindowProxy`.
+pub fn EventLoop.with_window<R>(
+    mut r#self: EventLoop,
+    body: (mut WindowProxy) -> R,
+) -> R {
+    body(mut r#self.window)
+}
+
+/// Queues `task` on `source`.
+pub fn EventLoop.queue_task(
+    mut r#self: EventLoop,
+    source: TaskSource,
+    task: Task,
+) {
+    let index = source_index(source)
+    r#self.queues[index].push_back(QueuedWork.Task(task.clone()))
+}
+
+/// Attaches the storage context whose events this loop delivers.
+pub fn EventLoop.attach_storage_context(
+    mut r#self: EventLoop,
+    context: StorageContext,
+) {
+    r#self.storage_context = .Some(context)
+}
+
+/// Installs Web Storage in this loop's realm and attaches the same context's event queue.
+pub fn EventLoop.install_web_storage(
+    mut r#self: EventLoop,
+    context: StorageContext,
+) -> Result<(), RuntimeError> {
+    r#self.window.install_web_storage(context)?
+    r#self.attach_storage_context(context)
+    .Ok(())
+}
+
+/// Queues a microtask source. It runs at the next checkpoint.
+pub fn EventLoop.queue_microtask(
+    mut r#self: EventLoop,
+    script: str,
+) {
+    r#self.microtasks.push_back(script.clone())
+}
+
+/// Most recent task or microtask exception from the last `run_one`.
+pub fn EventLoop.last_exception(r#self: EventLoop) -> Option<str> {
+    r#self.last_exception.clone()
+}
+
+/// Runs the update-the-rendering animation-frame step for this loop's window.
+pub fn EventLoop.pump_animation_frames(
+    mut r#self: EventLoop,
+) -> Result<u64, RuntimeError> needs { std.sys.Clock } {
+    r#self.window.pump_animation_frames()
+}
+
+/// Runs one task, or only the checkpoint when every queue is empty.
+pub fn EventLoop.run_one(mut r#self: EventLoop) -> Turn {
+    r#self.last_exception = .None
+    r#self.flush_storage_events()
+    let turn = match r#self.pop_work() {
+        .Some(QueuedWork.Task(task)) => match r#self.window.eval(task.script) {
+            .Ok(outcome) => {
+                for microtask in move task.microtasks {
+                    r#self.microtasks.push_back(microtask)
+                }
+                Turn.Completed(outcome)
+            }
+            .Err(error) => {
+                let message = std.text.show(error)
+                r#self.last_exception = .Some(message.clone())
+                Turn.Threw(message)
+            }
+        }
+        .Some(QueuedWork.Storage(event)) => Turn.StorageEvent(event)
+        .None => Turn.Checkpoint
+    }
+    r#self.checkpoint()
+    turn
+}
+
+fn EventLoop.flush_storage_events(mut r#self: EventLoop) {
+    let context = match r#self.storage_context {
+        .Some(value) => value
+        .None => return
+    }
+    match context.take_storage_events() {
+        .Ok(events) => {
+            for event in move events {
+                let index = source_index(TaskSource.DomManipulation)
+                r#self.queues[index].push_back(QueuedWork.Storage(event))
+            }
+        }
+        .Err(error) => {
+            r#self.last_exception = .Some(std.text.show(error))
+        }
+    }
+}
+
+fn EventLoop.pop_work(mut r#self: EventLoop) -> Option<QueuedWork> {
+    for index in 0..r#self.queues.len() {
+        match r#self.queues[index].pop_front() {
+            .Some(work) => return .Some(work)
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Spec: WHATWG HTML, perform a microtask checkpoint.
+fn EventLoop.checkpoint(mut r#self: EventLoop) {
+    if r#self.performing_checkpoint {
+        return
+    }
+    r#self.performing_checkpoint = true
+    while r#self.microtasks.pop_front() is .Some(script) {
+        match r#self.window.eval(script) {
+            .Ok(_) => {}
+            .Err(error) => {
+                r#self.last_exception = .Some(std.text.show(error))
+            }
+        }
+    }
+    r#self.performing_checkpoint = false
+}
+
+/// Number of task sources, in priority order.
+priv const SOURCE_COUNT: u64 = 6
+
+priv fn source_index(source: TaskSource) -> u64 {
+    match source {
+        .UserInteraction => 0
+        .DomManipulation => 1
+        .Networking => 2
+        .HistoryTraversal => 3
+        .Timer => 4
+        .Idle => 5
+    }
+}
+
+priv fn embedder_cage() -> ae.gc.GcConfig {
+    ae.gc.GcConfig {
+        reserved_bytes: 64 * ae.gc.CAGE_CHUNK_SIZE
+        nursery_semi_space_bytes: ae.gc.CAGE_CHUNK_SIZE
+        tenure_age: 2
+    }
+}

@@ -1,0 +1,689 @@
+namespace ae.shell
+
+//! Live-window replay receipt: per-step verdicts and honest measurements.
+//!
+//! Spec: Aux Engine SPEC §21 (`ae-shell` headed reference browser) and the
+//! roadmap work-queue row that connects `replay` to the native event loop.
+//!
+//! `ae-shell replay --surface macos --window` drives the canonical eight-step
+//! journey through real `NSEvent`s on a real `NSWindow`. This module holds the
+//! parts of that run that do not touch the window: the step ledger, the
+//! measurement records (focus, per-click hit test, accessibility bounds,
+//! isolation, crash recovery, `BFCache`, startup, frame durations, RSS), the
+//! aggregation maths, and the receipt/JSON serialisers. The window half lives
+//! in `window_ui` so the maths here stays unit-testable without a
+//! `WindowServer`.
+
+/// Display refresh assumed when a display reports nothing usable. 60 Hz is the
+/// pre-`ProMotion` `AppKit` default, so a missing measurement never flatters
+/// the frame deadline.
+pub const FALLBACK_REFRESH_HZ: u32 = 60
+
+/// How a focus stop was reached.
+@derive(Copy, Eq)
+pub enum FocusCause {
+    /// Pointer click (focuses without matching `:focus-visible`, so no ring).
+    Click
+    /// `Tab` key (`:focus-visible` matches, so the ring paints).
+    Tab
+}
+
+/// Whether a correct focus from this cause paints the UA focus ring.
+pub fn FocusCause.expects_ring(r#self: FocusCause) -> bool {
+    r#self is .Tab
+}
+
+priv fn live_focus_cause_label(cause: FocusCause) -> str {
+    match cause {
+        .Click => "click"
+        .Tab => "tab"
+    }
+}
+
+/// One recorded journey step and whether it held on this host.
+@derive(Eq)
+pub struct StepVerdict {
+    /// Stable step name, identical to the synthetic replay's step names.
+    pub step: str
+    /// Whether every assertion of the step held.
+    pub passed: bool
+    /// Deterministic outcome summary (or the first failure).
+    pub detail: str
+}
+
+/// Records a passing step.
+pub fn StepVerdict.pass(step: str, detail: str) -> StepVerdict {
+    StepVerdict {
+        step: step.clone()
+        passed: true
+        detail: detail.clone()
+    }
+}
+
+/// Records a failing step.
+pub fn StepVerdict.fail(step: str, detail: str) -> StepVerdict {
+    StepVerdict {
+        step: step.clone()
+        passed: false
+        detail: detail.clone()
+    }
+}
+
+/// The verdict as the receipt/JSON word.
+pub fn StepVerdict.verdict(r#self: StepVerdict) -> str {
+    if r#self.passed { "pass" } else { "fail" }
+}
+
+/// One click the journey posted, with the element the engine actually hit.
+pub struct ClickRecord {
+    /// 1-based click index in the journey.
+    pub index: u32
+    /// The `id` the journey expects to be hit.
+    pub expected_id: str
+    /// Whether the expected element lives in the cross-site child frame.
+    pub expected_child_frame: bool
+    /// Posted point in window content points (AppKit origin, y up).
+    pub content_point: (f64, f64)
+    /// Posted point in page CSS pixels (after chrome and origin correction).
+    pub page_point: (f64, f64)
+    /// Hit element local name, if any element was hit.
+    pub hit_tag: Option<str>
+    /// Hit element `id`, if any.
+    pub hit_id: Option<str>
+    /// Whether the hit both landed in and came from the child frame.
+    pub in_child_frame: bool
+    /// Hit element bounds in root-viewport CSS pixels.
+    pub hit_bounds: Option<A11yBounds>
+    /// Whether the click landed on the expected element in the expected frame.
+    pub passed: bool
+}
+
+/// One focus stop, the element focus actually attached to, and ring evidence.
+pub struct FocusRecord {
+    /// 1-based focus index in the journey.
+    pub index: u32
+    /// How focus was requested.
+    pub cause: FocusCause
+    /// The `id` the journey expects to hold focus.
+    pub expected_id: str
+    /// The focused element's `id`, when focus attached to an element with one.
+    pub element: Option<str>
+    /// Whether the focused element lives in the cross-site child frame.
+    pub in_child_frame: bool
+    /// Count of UA focus-ring (`outline`) pixels painted around the element.
+    pub ring_pixels: u64
+    /// Whether any ring pixel painted.
+    pub ring_painted: bool
+    /// Whether element, frame, and ring painting all matched expectation.
+    pub passed: bool
+}
+
+/// One accessibility node touched by the journey, cross-checked two ways.
+pub struct A11yRecord {
+    /// Accessible name that identifies the node.
+    pub name: str
+    /// Formatted role.
+    pub role: str
+    /// Whether the node belongs to the cross-site child frame.
+    pub in_child_frame: bool
+    /// Bounds from the stitched tree, in root-viewport CSS pixels.
+    pub stitched_bounds: A11yBounds
+    /// Bounds recomputed from `Embed::accessibility_tree_with_slots` alone.
+    pub slot_bounds: Option<A11yBounds>
+    /// Absolute per-edge difference between the two sources, in CSS pixels.
+    pub slot_delta_px: f32
+    /// The journey's click point for this node, when it has one.
+    pub hit_point: Option<(f64, f64)>
+    /// Whether hit testing landed inside the node's accessible bounds.
+    pub hit_agrees: bool
+    /// Whether bounds are non-zero, both sources agree, and hit testing agrees.
+    pub passed: bool
+}
+
+/// Process, state, and crash-recovery isolation verdicts from the live session.
+@derive(Copy, Eq)
+pub struct IsolationVerdict {
+    /// Strict site-per-process inequality across root, child, replacement, and
+    /// second-site processes.
+    pub strict_process_isolation: bool
+    /// Realm-global and cookie/cache partition isolation.
+    pub strict_state_isolation: bool
+    /// Child renderer crash and restart recovered without disturbing root.
+    pub clean_crash_recovery: bool
+}
+
+/// `BFCache` round-trip verdict.
+@derive(Eq)
+pub struct BfcacheVerdict {
+    /// Whether `back()` restored the frozen root document with edits intact.
+    pub restored_back: bool
+    /// Whether the restore went through `PageShow { persisted: true }`.
+    pub persisted: bool
+    /// Whether `forward()` returned to the second site.
+    pub restored_forward: bool
+    /// Whether the whole round trip held.
+    pub passed: bool
+}
+
+/// Present durations against the display frame deadline.
+@derive(Eq)
+pub struct FrameStats {
+    /// Every measured present duration in microseconds, in present order.
+    pub durations_us: Vec<u64>
+    /// 50th-percentile present duration (nearest rank).
+    pub p50_us: u64
+    /// 99th-percentile present duration (nearest rank).
+    pub p99_us: u64
+    /// One display frame period in microseconds.
+    pub deadline_us: u64
+    /// Presents that took longer than one display frame.
+    pub dropped: u64
+    /// Display refresh the deadline was derived from, in Hz.
+    pub refresh_hz: u32
+}
+
+/// Aggregates `durations_us` against a `refresh_hz` display.
+///
+/// A zero or absent refresh falls back to [`FALLBACK_REFRESH_HZ`], so the
+/// deadline is never infinite.
+pub fn FrameStats.new(durations_us: Vec<u64>, refresh_hz: u32) -> FrameStats {
+        let refresh_hz = if refresh_hz == 0 {
+            FALLBACK_REFRESH_HZ
+        } else {
+            refresh_hz
+        }
+        let deadline_us = 1_000_000 / refresh_hz.to_u64()
+        let sorted = durations_us.clone()
+        sorted.sort()
+        let p50_us = percentile(sorted.view_of(), 50)
+        let p99_us = percentile(sorted.view_of(), 99)
+        let dropped: u64 = 0
+        for duration in durations_us.view_of() {
+            if duration > deadline_us {
+                dropped += 1
+            }
+        }
+    FrameStats {
+        durations_us: durations_us.clone()
+        p50_us: p50_us
+        p99_us: p99_us
+        deadline_us: deadline_us
+        dropped: dropped
+        refresh_hz: refresh_hz
+    }
+}
+
+/// Presents measured.
+pub fn FrameStats.frames(r#self: FrameStats) -> u64 {
+    r#self.durations_us.len()
+}
+
+/// Nearest-rank percentile of an ascending slice. An empty slice is 0.
+pub fn percentile(sorted: [u64], percent: u32) -> u64 {
+    if sorted.is_empty() {
+        return 0
+    }
+    let percent = std.num.min(percent, 100)
+    let len = sorted.len()
+    let rank = std.num.max(
+        (percent.to_u64() * len + 99) / 100,
+        1,
+    )
+    let index = std.u64.saturating_sub(std.num.min(rank, len), 1)
+    sorted[index]
+}
+
+/// One resident-memory sample and when it was taken.
+@derive(Copy, Eq)
+pub struct RssSample {
+    /// Resident set size in bytes.
+    pub resident_bytes: u64
+    /// High-water resident set size in bytes.
+    pub peak_resident_bytes: u64
+}
+
+/// Everything the live run measured, and every step verdict.
+pub struct LiveReplayReport {
+    /// Surface tag (`macos:layer-N`).
+    pub surface: str
+    /// Renderer launcher kind.
+    pub launcher: str
+    /// `NSWindow.windowNumber` the posted events carried.
+    pub window_number: i64
+    /// Window content size in points (`width`, `height`).
+    pub content_pts: (u32, u32)
+    /// Page viewport size in CSS pixels (`width`, `height`).
+    pub page_px: (u32, u32)
+    /// `(dx, dy)` between a posted content point and the content point the
+    /// pump read back; zero when `AppKit` round-trips the location unchanged.
+    pub location_offset: (f64, f64)
+    /// Per-step verdicts, in journey order.
+    pub steps: Vec<StepVerdict>
+    /// Per-click hit-test records.
+    pub clicks: Vec<ClickRecord>
+    /// Per-focus records.
+    pub focuses: Vec<FocusRecord>
+    /// Accessibility records for every node the journey touched.
+    pub a11y: Vec<A11yRecord>
+    /// Isolation verdicts.
+    pub isolation: IsolationVerdict
+    /// `BFCache` round-trip verdict.
+    pub bfcache: BfcacheVerdict
+    /// Process RSS at the start of the run.
+    pub rss_start: Option<RssSample>
+    /// Process RSS at the end of the run.
+    pub rss_end: Option<RssSample>
+    /// Cold start (process entry to first presented frame) in microseconds.
+    pub startup_us: u64
+    /// Present durations and their statistics.
+    pub frames: FrameStats
+    /// Why the pump returned.
+    pub close_reason: str
+    /// Events delivered to the window handler.
+    pub events_handled: u64
+    /// Steps that did not hold on this host.
+    pub failed_steps: Vec<str>
+}
+
+priv fn live_pass_word(passed: bool) -> str {
+    if passed { "pass" } else { "fail" }
+}
+
+priv fn live_bounds_text(bounds: Option<A11yBounds>) -> str {
+    match bounds {
+        .Some(value) => {
+            let out: str = ""
+            out.push(fmt_f64_fixed(value.x.to_f64(), 1))
+            out.push(",")
+            out.push(fmt_f64_fixed(value.y.to_f64(), 1))
+            out.push(",")
+            out.push(fmt_f64_fixed(value.width.to_f64(), 1))
+            out.push(",")
+            out.push(fmt_f64_fixed(value.height.to_f64(), 1))
+            out
+        }
+        .None => "-"
+    }
+}
+
+priv fn live_json_bounds(bounds: Option<A11yBounds>) -> str {
+    match bounds {
+        .Some(value) => "[${fmt_f64(value.x.to_f64())}, ${fmt_f64(value.y.to_f64())}, ${fmt_f64(value.width.to_f64())}, ${fmt_f64(value.height.to_f64())}]"
+        .None => "null"
+    }
+}
+
+priv fn live_json_rss(sample: Option<RssSample>) -> str {
+    match sample {
+        .Some(value) => "${value.resident_bytes}"
+        .None => "null"
+    }
+}
+
+priv fn live_json_opt_u64(value: Option<u64>) -> str {
+    match value {
+        .Some(inner) => "${inner}"
+        .None => "null"
+    }
+}
+
+priv fn live_json_opt_str(value: Option<str>) -> str {
+    match value {
+        .Some(text) => "\"${escape_json(text)}\""
+        .None => "null"
+    }
+}
+
+
+/// Whether every step held.
+pub fn LiveReplayReport.passed(r#self: LiveReplayReport) -> bool {
+    if !r#self.failed_steps.is_empty() {
+        return false
+    }
+    for step in r#self.steps.view_of() {
+        if !step.passed {
+            return false
+        }
+    }
+    true
+}
+
+/// Renders the human receipt: one line per step plus every measurement.
+pub fn LiveReplayReport.to_lines(r#self: LiveReplayReport) -> str {
+    let lines = Vec.new<str>()
+    lines.push("live_window=${r#self.surface}")
+    lines.push("live_launcher=${r#self.launcher}")
+    lines.push("window=created ${r#self.content_pts.0}x${r#self.content_pts.1} page=${r#self.page_px.0}x${r#self.page_px.1} number=${r#self.window_number} location_offset=${fmt_f64_fixed(r#self.location_offset.0, 2)},${fmt_f64_fixed(r#self.location_offset.1, 2)}")
+    let index: u64 = 0
+    for step in r#self.steps.view_of() {
+        lines.push("step=${index + 1} name=${step.step} verdict=${step.verdict()} detail=${step.detail}")
+        index += 1
+    }
+    for click in r#self.clicks.view_of() {
+        let hit_tag = match click.hit_tag.clone() {
+            .Some(value) => value
+            .None => "-"
+        }
+        let hit_id = match click.hit_id.clone() {
+            .Some(value) => value
+            .None => "-"
+        }
+        lines.push("click=${click.index} expected=${click.expected_id} page_point=${fmt_f64_fixed(click.page_point.0, 1)},${fmt_f64_fixed(click.page_point.1, 1)} hit=$hit_tag#$hit_id child=${click.in_child_frame} bounds=${live_bounds_text(click.hit_bounds)} verdict=${live_pass_word(click.passed)}")
+    }
+    for focus in r#self.focuses.view_of() {
+        let element = match focus.element.clone() {
+            .Some(value) => value
+            .None => "-"
+        }
+        lines.push("focus=${focus.index} by=${live_focus_cause_label(focus.cause)} expected=${focus.expected_id} element=$element child=${focus.in_child_frame} ring_pixels=${focus.ring_pixels} ring_painted=${focus.ring_painted} verdict=${live_pass_word(focus.passed)}")
+    }
+    for node in r#self.a11y.view_of() {
+        lines.push("a11y=${debug_quoted(node.name)} role=${node.role} child=${node.in_child_frame} bounds=${live_bounds_text(.Some(node.stitched_bounds))} slot_bounds=${live_bounds_text(node.slot_bounds)} delta_px=${fmt_f64_fixed(node.slot_delta_px.to_f64(), 2)} hit_agrees=${node.hit_agrees} verdict=${live_pass_word(node.passed)}")
+    }
+    lines.push("isolation=process:${r#self.isolation.strict_process_isolation} state:${r#self.isolation.strict_state_isolation} verdict=${live_pass_word(r#self.isolation.strict_process_isolation && r#self.isolation.strict_state_isolation)}")
+    lines.push("recovery=verdict=${live_pass_word(r#self.isolation.clean_crash_recovery)}")
+    lines.push("bfcache=restored_back:${r#self.bfcache.restored_back} persisted:${r#self.bfcache.persisted} restored_forward:${r#self.bfcache.restored_forward} verdict=${live_pass_word(r#self.bfcache.passed)}")
+    lines.push("startup_us=${r#self.startup_us}")
+    lines.push("frames=presented:${r#self.frames.frames()} p50_us:${r#self.frames.p50_us} p99_us:${r#self.frames.p99_us} deadline_us:${r#self.frames.deadline_us} refresh_hz:${r#self.frames.refresh_hz} dropped:${r#self.frames.dropped}")
+    let rss_start = match r#self.rss_start {
+        .Some(sample) => "${sample.resident_bytes}"
+        .None => "unknown"
+    }
+    let rss_end = match r#self.rss_end {
+        .Some(sample) => "${sample.resident_bytes}"
+        .None => "unknown"
+    }
+    let rss_peak = match r#self.rss_end {
+        .Some(sample) => "${sample.peak_resident_bytes}"
+        .None => "unknown"
+    }
+    lines.push("rss=start:$rss_start end:$rss_end peak:$rss_peak")
+    lines.push("events_handled=${r#self.events_handled}")
+    lines.push("close_reason=${r#self.close_reason}")
+    lines.push("result=${live_pass_word(r#self.passed())} steps=${r#self.steps.len()} failed=${r#self.failed_steps.len()}")
+    std.text.join(lines, "\n")
+}
+
+/// Renders the JSON receipt.
+pub fn LiveReplayReport.to_json(r#self: LiveReplayReport) -> str {
+    let out: str = ""
+    out.push("{\n")
+    out.push("  \"live_window\": \"${escape_json(r#self.surface)}\",\n")
+    out.push("  \"live_launcher\": \"${escape_json(r#self.launcher)}\",\n")
+    out.push("  \"window_number\": ${r#self.window_number},\n")
+    out.push("  \"content_pts\": [${r#self.content_pts.0}, ${r#self.content_pts.1}],\n")
+    out.push("  \"page_px\": [${r#self.page_px.0}, ${r#self.page_px.1}],\n")
+    out.push("  \"location_offset\": [${fmt_f64(r#self.location_offset.0)}, ${fmt_f64(r#self.location_offset.1)}],\n")
+    out.push("  \"steps\": [\n")
+    let step_count = r#self.steps.len()
+    let index: u64 = 0
+    for step in r#self.steps.view_of() {
+        let comma = if index + 1 == step_count { "" } else { "," }
+        out.push("    {\"step\": \"${escape_json(step.step)}\", \"verdict\": \"${step.verdict()}\", \"detail\": \"${escape_json(step.detail)}\"}$comma\n")
+        index += 1
+    }
+    out.push("  ],\n")
+    out.push("  \"clicks\": [\n")
+    let click_count = r#self.clicks.len()
+    index = 0
+    for click in r#self.clicks.view_of() {
+        let comma = if index + 1 == click_count { "" } else { "," }
+        let content_point = "[${fmt_f64(click.content_point.0)}, ${fmt_f64(click.content_point.1)}]"
+        let page_point = "[${fmt_f64(click.page_point.0)}, ${fmt_f64(click.page_point.1)}]"
+        out.push("    {\"index\": ${click.index}, \"expected\": \"${escape_json(click.expected_id)}\", \"content_point\": $content_point, \"page_point\": $page_point, \"hit_tag\": ${live_json_opt_str(click.hit_tag)}, \"hit_id\": ${live_json_opt_str(click.hit_id)}, \"in_child_frame\": ${click.in_child_frame}, \"hit_bounds\": ${live_json_bounds(click.hit_bounds)}, \"verdict\": \"${live_pass_word(click.passed)}\"}$comma\n")
+        index += 1
+    }
+    out.push("  ],\n")
+    out.push("  \"focus\": [\n")
+    let focus_count = r#self.focuses.len()
+    index = 0
+    for focus in r#self.focuses.view_of() {
+        let comma = if index + 1 == focus_count { "" } else { "," }
+        out.push("    {\"index\": ${focus.index}, \"by\": \"${live_focus_cause_label(focus.cause)}\", \"expected\": \"${escape_json(focus.expected_id)}\", \"element\": ${live_json_opt_str(focus.element)}, \"in_child_frame\": ${focus.in_child_frame}, \"ring_pixels\": ${focus.ring_pixels}, \"ring_painted\": ${focus.ring_painted}, \"verdict\": \"${live_pass_word(focus.passed)}\"}$comma\n")
+        index += 1
+    }
+    out.push("  ],\n")
+    out.push("  \"accessibility\": [\n")
+    let a11y_count = r#self.a11y.len()
+    index = 0
+    for node in r#self.a11y.view_of() {
+        let comma = if index + 1 == a11y_count { "" } else { "," }
+        out.push("    {\"name\": \"${escape_json(node.name)}\", \"role\": \"${escape_json(node.role)}\", \"in_child_frame\": ${node.in_child_frame}, \"bounds\": ${live_json_bounds(.Some(node.stitched_bounds))}, \"slot_bounds\": ${live_json_bounds(node.slot_bounds)}, \"delta_px\": ${fmt_f64(node.slot_delta_px.to_f64())}, \"hit_agrees\": ${node.hit_agrees}, \"verdict\": \"${live_pass_word(node.passed)}\"}$comma\n")
+        index += 1
+    }
+    out.push("  ],\n")
+    out.push("  \"isolation\": {\"strict_process_isolation\": ${r#self.isolation.strict_process_isolation}, \"strict_state_isolation\": ${r#self.isolation.strict_state_isolation}, \"clean_crash_recovery\": ${r#self.isolation.clean_crash_recovery}},\n")
+    out.push("  \"bfcache\": {\"restored_back\": ${r#self.bfcache.restored_back}, \"persisted\": ${r#self.bfcache.persisted}, \"restored_forward\": ${r#self.bfcache.restored_forward}, \"verdict\": \"${live_pass_word(r#self.bfcache.passed)}\"},\n")
+    out.push("  \"startup_us\": ${r#self.startup_us},\n")
+    out.push("  \"frames\": {\"presented\": ${r#self.frames.frames()}, \"p50_us\": ${r#self.frames.p50_us}, \"p99_us\": ${r#self.frames.p99_us}, \"deadline_us\": ${r#self.frames.deadline_us}, \"refresh_hz\": ${r#self.frames.refresh_hz}, \"dropped\": ${r#self.frames.dropped}},\n")
+    let peak: Option<u64> = match r#self.rss_end {
+        .Some(sample) => .Some(sample.peak_resident_bytes)
+        .None => .None
+    }
+    out.push("  \"rss\": {\"start\": ${live_json_rss(r#self.rss_start)}, \"end\": ${live_json_rss(r#self.rss_end)}, \"peak\": ${live_json_opt_u64(peak)}},\n")
+    out.push("  \"events_handled\": ${r#self.events_handled},\n")
+    out.push("  \"close_reason\": \"${escape_json(r#self.close_reason)}\",\n")
+    out.push("  \"failed_steps\": [")
+    let first = true
+    for step in r#self.failed_steps.view_of() {
+        if !first {
+            out.push(", ")
+        }
+        out.push("\"${escape_json(step)}\"")
+        first = false
+    }
+    out.push("],\n")
+    out.push("  \"result\": \"${live_pass_word(r#self.passed())}\"\n")
+    out.push("}")
+    out
+}
+
+/// Compares two accessibility bounds rectangles per edge.
+///
+/// Returns the largest absolute edge difference in CSS pixels, or
+/// [`f32::INFINITY`] when either side is missing.
+pub fn bounds_delta(left: Option<A11yBounds>, right: Option<A11yBounds>) -> f32 {
+    let (left, right) = match (left, right) {
+        (.Some(left), .Some(right)) => (left, right)
+        _ => return std.f32.INFINITY
+    }
+    let dx = left.x - right.x
+    let dy = left.y - right.y
+    let dw = left.width - right.width
+    let dh = left.height - right.height
+    let ax = if dx < 0.0 { -dx } else { dx }
+    let ay = if dy < 0.0 { -dy } else { dy }
+    let aw = if dw < 0.0 { -dw } else { dw }
+    let ah = if dh < 0.0 { -dh } else { dh }
+    std.f32.max(std.f32.max(ax, ay), std.f32.max(aw, ah))
+}
+
+// ---------------------------------------------------------------------------
+// Ported unit tests from crates/ae-shell/src/live_replay.rs.
+// ---------------------------------------------------------------------------
+
+priv fn live_bounds(x: f32, y: f32, width: f32, height: f32) -> A11yBounds {
+    A11yBounds {
+        x: x
+        y: y
+        width: width
+        height: height
+    }
+}
+
+priv fn live_report_sample() -> LiveReplayReport {
+    LiveReplayReport {
+        surface: "macos:layer-0"
+        launcher: "sandboxed-renderer"
+        window_number: 42
+        content_pts: (1024, 768)
+        page_px: (1024, 704)
+        location_offset: (0.0, 0.0)
+        steps: [
+            StepVerdict.pass("navigate_root_initial", "url=about:blank"),
+            StepVerdict.fail("hit_test_focus_and_type", "click 1 missed"),
+        ]
+        clicks: [
+            ClickRecord {
+                index: 1
+                expected_id: "search"
+                expected_child_frame: false
+                content_point: (30.0, 678.0)
+                page_point: (30.0, 26.0)
+                hit_tag: .Some("input")
+                hit_id: .Some("search")
+                in_child_frame: false
+                hit_bounds: .Some(live_bounds(12.0, 12.0, 220.0, 28.0))
+                passed: true
+            },
+        ]
+        focuses: [
+            FocusRecord {
+                index: 1
+                cause: FocusCause.Click
+                expected_id: "search"
+                element: .Some("search")
+                in_child_frame: false
+                ring_pixels: 0
+                ring_painted: false
+                passed: true
+            },
+        ]
+        a11y: [
+            A11yRecord {
+                name: "Workspace Search"
+                role: "TextField"
+                in_child_frame: false
+                stitched_bounds: live_bounds(12.0, 12.0, 220.0, 28.0)
+                slot_bounds: .Some(live_bounds(12.0, 12.0, 220.0, 28.0))
+                slot_delta_px: 0.0
+                hit_point: .Some((30.0, 26.0))
+                hit_agrees: true
+                passed: true
+            },
+        ]
+        isolation: IsolationVerdict {
+            strict_process_isolation: true
+            strict_state_isolation: true
+            clean_crash_recovery: true
+        }
+        bfcache: BfcacheVerdict {
+            restored_back: true
+            persisted: true
+            restored_forward: true
+            passed: true
+        }
+        rss_start: .Some(RssSample {
+            resident_bytes: 1_048_576
+            peak_resident_bytes: 2_097_152
+        })
+        rss_end: .Some(RssSample {
+            resident_bytes: 1_572_864
+            peak_resident_bytes: 4_194_304
+        })
+        startup_us: 1234
+        frames: FrameStats.new([500, 900, 12_000], 120)
+        close_reason: "timeout"
+        events_handled: 17
+        failed_steps: ["hit_test_focus_and_type"]
+    }
+}
+
+test "live replay percentile uses nearest rank and handles edges" {
+    let empty: Vec<u64> = []
+    assert percentile(empty.view_of(), 50) == 0
+    assert percentile([7], 99) == 7
+    assert percentile([1, 2, 3, 4], 50) == 2
+    assert percentile([1, 2, 3, 4], 99) == 4
+    assert percentile([1, 2, 3, 4], 0) == 1
+    assert percentile([1, 2, 3, 4], 100) == 4
+    let many: Vec<u64> = []
+    let n: u64 = 1
+    while n <= 100 {
+        many.push(n)
+        n += 1
+    }
+    assert percentile(many.view_of(), 50) == 50
+    assert percentile(many.view_of(), 99) == 99
+}
+
+test "live replay frame stats count dropped frames against the display deadline" {
+    let stats = FrameStats.new([100, 8333, 8334, 9000], 120)
+    assert stats.deadline_us == 8333
+    assert stats.frames() == 4
+    assert stats.dropped == 2
+    assert stats.p50_us == 8333
+    assert stats.p99_us == 9000
+    let empty_frames: Vec<u64> = []
+    let empty = FrameStats.new(empty_frames, 0)
+    assert empty.deadline_us == 1_000_000 / FALLBACK_REFRESH_HZ.to_u64()
+    assert empty.refresh_hz == FALLBACK_REFRESH_HZ
+    assert empty.p50_us == 0
+    assert empty.dropped == 0
+}
+
+test "live replay bounds delta reports the worst edge and infinity when missing" {
+    let left = live_bounds(1.0, 2.0, 3.0, 4.0)
+    assert bounds_delta(.Some(left), .Some(left)) == 0.0
+    assert bounds_delta(.Some(left), .Some(live_bounds(1.5, 2.0, 3.0, 4.0))) == 0.5
+    assert std.f32.is_infinite(bounds_delta(.Some(left), .None))
+    assert std.f32.is_infinite(bounds_delta(.None, .None))
+}
+
+test "live replay focus cause expects a ring only for keyboard focus" {
+    assert FocusCause.Tab.expects_ring()
+    assert !FocusCause.Click.expects_ring()
+}
+
+test "live replay verdicts serialise and name every failing step" {
+    let report = live_report_sample()
+    assert !report.passed()
+    assert report.failed_steps == ["hit_test_focus_and_type"]
+    let lines = report.to_lines()
+    assert lines.contains("step=2 name=hit_test_focus_and_type verdict=fail")
+    assert lines.contains("click=1 expected=search page_point=30.0,26.0")
+    assert lines.contains("focus=1 by=click expected=search")
+    assert lines.contains("a11y=\"Workspace Search\" role=TextField")
+    assert lines.contains("frames=presented:3 p50_us:900 p99_us:12000")
+    assert lines.contains("result=fail steps=2 failed=1")
+    assert lines.contains("rss=start:1048576 end:1572864 peak:4194304")
+    assert StepVerdict.pass("x", "y").verdict() == "pass"
+    assert StepVerdict.fail("x", "y").verdict() == "fail"
+}
+
+test "live replay json document carries every measurement" {
+    let json = live_report_sample().to_json()
+    let needles = [
+        "\"live_window\": \"macos:layer-0\"",
+        "\"window_number\": 42",
+        "\"verdict\": \"fail\"",
+        "\"hit_id\": \"search\"",
+        "\"hit_bounds\": [12, 12, 220, 28]",
+        "\"ring_painted\": false",
+        "\"slot_bounds\": [12, 12, 220, 28]",
+        "\"strict_process_isolation\": true",
+        "\"restored_back\": true",
+        "\"p99_us\": 12000",
+        "\"dropped\": 1",
+        "\"rss\": {\"start\": 1048576, \"end\": 1572864, \"peak\": 4194304}",
+        "\"failed_steps\": [\"hit_test_focus_and_type\"]",
+        "\"result\": \"fail\"",
+    ]
+    for needle in needles {
+        assert json.contains(needle)
+    }
+    assert json.trim_end().ends_with("}")
+}
+
+test "live replay json escapes strings and renders missing measurements as null" {
+    let report = live_report_sample()
+    report.close_reason = "user \"closed\"\n"
+    report.clicks[0].hit_id = .None
+    report.a11y.clear()
+    report.rss_start = .None
+    let json = report.to_json()
+    assert json.contains("\"hit_id\": null")
+    assert json.contains("\"rss\": {\"start\": null")
+    assert json.contains("user \\\"closed\\\"\\n")
+    assert json.contains("\"accessibility\": [\n  ]")
+}

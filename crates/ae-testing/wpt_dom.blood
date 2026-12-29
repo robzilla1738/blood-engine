@@ -1,0 +1,2776 @@
+namespace ae.testing.wpt_dom
+
+// First WPT execution harness for DOM tests over the JavaScript DOM bridge.
+//
+// Spec: WHATWG DOM §4 (nodes, attributes, selectors) and WHATWG HTML §7.3
+// (`Window.document`), exercised through `ae.runtime.WindowProxy`. Subtest
+// reporting follows the web-platform-tests testharness.js contract for the
+// synchronous surface, promise_test, and async_test with a deterministic
+// zero-delay step queue.
+//
+// Blood adaptation notes:
+// - HARNESS_PRELUDE lives in the sibling generated file `wpt_dom_prelude.blood`
+//   in this same namespace.
+// - `std::path::Path`/`PathBuf` become `/`-separated `str` paths with the same
+//   lexical component normalisation as Rust's Unix behaviour.
+// - The Blood `ae.js.vm` arena tier does not install DOM platform objects
+//   (`document`, `Element`, events, ...) into JavaScript, and does not retain a
+//   `FetchHost`. The runner installs the real document view, fuel budget,
+//   prelude, includes, and scripts, and records what the realm actually does;
+//   the corpus fetch host validates requests lexically and refuses corpus reads
+//   because a pure `FetchHost` method cannot require `std.sys.Fs`.
+// - Results still flow through `JSON.stringify(__wpt.results)` and
+//   `ae.specgen`, so a harness bug cannot silently become a pass.
+
+/// Harness identity written into every report and baseline document.
+pub const HARNESS_NAME: str = "aux-engine/wpt-dom-testharness"
+
+/// Version of the per-directory counts and ratchet baseline schema.
+pub const RATCHET_SCHEMA: u64 = 1
+
+/// Per-script bytecode budget. Generous for any `dom/nodes` test, small enough
+/// that a runaway loop becomes a deterministic host-error row instead of a hang.
+pub const INSTRUCTION_FUEL: u64 = 50_000_000
+
+const HTTP_ORIGIN: str = "http://web-platform.test:8000"
+const HTTPS_ORIGIN: str = "https://web-platform.test:8443"
+const TIMER_PUMP_LIMIT: u64 = 10_000
+
+/// Machine-readable subtest status.
+@derive(Copy, Eq, Ord)
+pub enum SubtestStatus {
+    /// Assertions passed and the subtest completed.
+    Pass
+    /// An assertion failed or a promise rejected.
+    Fail
+    /// The harness could not run the subtest.
+    Error
+    /// The bridge surface needed by the subtest is absent.
+    Unsupported
+}
+
+/// Canonical uppercase spelling used in JSON evidence.
+pub fn SubtestStatus.as_str(status: SubtestStatus) -> str {
+    match status {
+        .Pass => "PASS"
+        .Fail => "FAIL"
+        .Error => "ERROR"
+        .Unsupported => "UNSUPPORTED"
+    }
+}
+
+priv fn SubtestStatus.parse(raw: str) -> Option<SubtestStatus> {
+    match raw {
+        "PASS" => .Some(SubtestStatus.Pass)
+        "FAIL" => .Some(SubtestStatus.Fail)
+        "ERROR" => .Some(SubtestStatus.Error)
+        "UNSUPPORTED" => .Some(SubtestStatus.Unsupported)
+        _ => .None
+    }
+}
+
+/// One subtest row.
+@derive(Eq)
+pub struct SubtestResult {
+    /// Test name as written by the test file.
+    pub name: str
+    /// Outcome.
+    pub status: SubtestStatus
+    /// Diagnostic message; empty for a clean pass.
+    pub message: str
+    /// Thrown error's `name`, used only to classify missing bridge surface.
+    pub error_name: str
+}
+
+/// One executed (or deliberately not executed) test file.
+@derive(Eq)
+pub struct FileResult {
+    /// Path relative to the `--tests` root, with `/` separators.
+    pub path: str
+    /// Number of inline script blocks evaluated.
+    pub executed_scripts: u64
+    /// Number of external includes read from the corpus and evaluated.
+    pub executed_externals: u64
+    /// Every external include named by the file, in source order, with its outcome.
+    pub externals: Vec<ExternalScript>
+    /// Structural notes such as skipped module scripts, refused includes, or a
+    /// missing inline script.
+    pub notes: Vec<str>
+    /// Subtest rows in registration order, followed by harness rows.
+    pub subtests: Vec<SubtestResult>
+}
+
+/// Count of rows with `status`.
+pub fn FileResult.count(r#self: FileResult, status: SubtestStatus) -> u64 {
+    let total: u64 = 0
+    for row in r#self.subtests {
+        if row.status == status {
+            total += 1
+        }
+    }
+    total
+}
+
+/// Include URLs that were not evaluated: missing, unreadable, remote, or
+/// escaping the corpus root.
+pub fn FileResult.skipped_externals(r#self: FileResult) -> Vec<str> {
+    let out: Vec<str> = []
+    for include in r#self.externals {
+        if include.status.is_skipped() {
+            out.push(include.url.clone())
+        }
+    }
+    out
+}
+
+/// Include URLs satisfied by the engine-owned [`HARNESS_PRELUDE`].
+pub fn FileResult.harness_externals(r#self: FileResult) -> Vec<str> {
+    let out: Vec<str> = []
+    for include in r#self.externals {
+        if include.status == ExternalStatus.HarnessProvided {
+            out.push(include.url.clone())
+        }
+    }
+    out
+}
+
+/// What the harness did with one external script include.
+@derive(Copy, Eq, Ord)
+pub enum ExternalStatus {
+    /// Read from the corpus root and evaluated at its document position.
+    Loaded
+    /// Supplied by [`HARNESS_PRELUDE`] instead of the corpus.
+    HarnessProvided
+    /// A URL with a scheme or a protocol-relative host; never fetched.
+    Remote
+    /// Lexical resolution would climb out of the corpus root.
+    EscapedRoot
+    /// No file at the resolved path.
+    Missing
+    /// A file exists but could not be read as text.
+    Unreadable
+}
+
+/// Canonical uppercase spelling used in JSON evidence.
+pub fn ExternalStatus.as_str(status: ExternalStatus) -> str {
+    match status {
+        .Loaded => "LOADED"
+        .HarnessProvided => "HARNESS"
+        .Remote => "REMOTE"
+        .EscapedRoot => "ESCAPED_ROOT"
+        .Missing => "MISSING"
+        .Unreadable => "UNREADABLE"
+    }
+}
+
+/// Whether the include was neither loaded nor supplied by the harness.
+pub fn ExternalStatus.is_skipped(status: ExternalStatus) -> bool {
+    match status {
+        .Remote | .EscapedRoot | .Missing | .Unreadable => true
+        _ => false
+    }
+}
+
+/// One external script include named by a test file and what became of it.
+@derive(Eq)
+pub struct ExternalScript {
+    /// Include URL exactly as written in the file.
+    pub url: str
+    /// 1-based `<script>` element ordinal, or `0` for a `// META: script=`
+    /// directive, which always precedes the file body.
+    pub ordinal: u64
+    /// Outcome.
+    pub status: ExternalStatus
+    /// Corpus-relative path, `/`-separated; present only when loaded.
+    pub path: Option<str>
+}
+
+/// Subtest status counts for one directory of the test tree.
+@derive(Copy, Eq, Default)
+pub struct DirectoryCounts {
+    /// Files selected in this directory.
+    pub files: u64
+    /// Subtest rows across those files.
+    pub subtests: u64
+    /// `PASS` rows.
+    pub pass: u64
+    /// `FAIL` rows.
+    pub fail: u64
+    /// `ERROR` rows.
+    pub error: u64
+    /// `UNSUPPORTED` rows.
+    pub unsupported: u64
+}
+
+/// `true` when the four status totals add up to [`Self::subtests`].
+pub fn DirectoryCounts.is_consistent(counts: DirectoryCounts) -> bool {
+    counts.pass + counts.fail + counts.error + counts.unsupported == counts.subtests
+}
+
+/// Aggregates per-file rows into per-directory status counts.
+///
+/// Directories are sorted, so iteration and JSON output are deterministic.
+pub fn directory_counts(files: [FileResult]) -> Map<str, DirectoryCounts> {
+    let directories = Map.new<str, DirectoryCounts>()
+    for file in files {
+        let key = directory_of(file.path.clone())
+        let counts = match directories.get_cloned(key.clone()) {
+            .Some(value) => value
+            .None => DirectoryCounts.default()
+        }
+        counts.files += 1
+        counts.subtests += file.subtests.len()
+        counts.pass += file.count(SubtestStatus.Pass)
+        counts.fail += file.count(SubtestStatus.Fail)
+        counts.error += file.count(SubtestStatus.Error)
+        counts.unsupported += file.count(SubtestStatus.Unsupported)
+        directories.insert(key, counts)
+    }
+    let sorted = Map.new<str, DirectoryCounts>()
+    let keys = directories.keys()
+    keys.sort()
+    for key in keys {
+        if directories.get_cloned(key.clone()) is .Some(value) {
+            sorted.insert(key.clone(), value)
+        }
+    }
+    sorted
+}
+
+/// Returns the directory part of a `/`-separated test label, or `.` at the root.
+priv fn directory_of(path: str) -> str {
+    let found: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(index) => if index > 0 { path[..index].clone() } else { ".".clone() }
+        .None => ".".clone()
+    }
+}
+
+/// A missing bridge API observed by one or more subtests.
+@derive(Eq)
+pub struct MissingApi {
+    /// Global or callable the tests expected to exist.
+    pub name: str
+    /// Number of subtest rows that reported it.
+    pub occurrences: u64
+    /// Files that reported it, sorted.
+    pub files: Vec<str>
+}
+
+/// Whole-run totals.
+@derive(Eq, Default)
+pub struct Totals {
+    /// Files matched by `--filter`/`--limit` and selected for execution.
+    pub files_selected: u64
+    /// Files that evaluated at least one script, inline or external.
+    pub files_executed: u64
+    /// Files that produced at least one subtest row.
+    pub files_with_subtests: u64
+    /// Total subtest rows.
+    pub subtests: u64
+    /// `PASS` rows.
+    pub pass: u64
+    /// `FAIL` rows.
+    pub fail: u64
+    /// `ERROR` rows.
+    pub error: u64
+    /// `UNSUPPORTED` rows.
+    pub unsupported: u64
+    /// `UNSUPPORTED` rows whose missing API could not be named (the VM reports
+    /// `Value is not a function` without the property that was absent).
+    pub unresolved_unsupported: u64
+    /// Candidate files in the tests tree whose extension this harness does not run.
+    pub skipped_by_extension: u64
+}
+
+/// Aggregated run report.
+@derive(Eq)
+pub struct RunReport {
+    /// `--tests` path as supplied by the caller.
+    pub tests: str
+    /// `--filter` substring, when supplied.
+    pub filter: Option<str>
+    /// `--limit`, when supplied.
+    pub limit: Option<u64>
+    /// Per-file rows sorted by path.
+    pub files: Vec<FileResult>
+    /// Per-directory status counts, sorted by directory.
+    pub directories: Map<str, DirectoryCounts>
+    /// Missing bridge surface, sorted by name.
+    pub missing_apis: Vec<MissingApi>
+    /// Totals.
+    pub totals: Totals
+}
+
+/// Options for [`run`].
+@derive(Eq, Default)
+pub struct RunOptions {
+    /// Directory or single file to execute.
+    pub tests: str
+    /// Optional WPT corpus root used to resolve `/`-leading helper scripts and
+    /// stylesheets when `tests` selects a subdirectory such as `css/css-color`.
+    pub corpus_root: Option<str>
+    /// Only run paths containing this substring.
+    pub filter: Option<str>
+    /// Maximum number of files to execute after filtering.
+    pub limit: Option<u64>
+    /// Only collect candidate files directly inside `tests` (do not recurse).
+    pub top_level_only: bool
+    /// Only run `.any.js` files and HTML files that include `testharness.js`
+    /// (skipping reftests, reference files, and manual/visual/crash HTML files).
+    pub testharness_only: bool
+}
+
+/// Loader or usage failure. Conformance outcomes never produce an error.
+@derive(Eq)
+pub enum WptDomError {
+    /// The tests path could not be read.
+    Io(str)
+    /// The caller supplied an unusable path.
+    Usage(str)
+    /// A ratchet baseline document is malformed or incompatible.
+    Baseline(str)
+}
+
+impl std.Show for WptDomError {
+    pub fn show(error: WptDomError, mut out: str) {
+        match error {
+            .Io(message) => {
+                out.push("WPT DOM I/O error: ")
+                out.push(message)
+            }
+            .Usage(message) => {
+                out.push("WPT DOM usage error: ")
+                out.push(message)
+            }
+            .Baseline(message) => {
+                out.push("WPT DOM baseline error: ")
+                out.push(message)
+            }
+        }
+    }
+}
+
+/// One inline script block extracted from a test file.
+@derive(Eq)
+pub struct ScriptBlock {
+    /// 1-based ordinal among all `<script>` elements in the file.
+    pub ordinal: u64
+    /// 1-based line where the block's content begins.
+    pub line: u64
+    /// JavaScript source of the block.
+    pub source: str
+}
+
+/// One external script include named by a test file, before resolution.
+@derive(Eq)
+pub struct ExternalReference {
+    /// 1-based `<script>` element ordinal, or `0` for a `// META: script=`
+    /// directive.
+    pub ordinal: u64
+    /// Include URL as written.
+    pub url: str
+}
+
+/// Result of extracting the runnable scripts of one test file.
+@derive(Eq, Default)
+pub struct ExtractedScripts {
+    /// Runnable inline blocks in source order.
+    pub blocks: Vec<ScriptBlock>
+    /// External includes in source order; [`ScriptBlock`]s and includes are
+    /// interleaved by `ordinal` when evaluated.
+    pub externals: Vec<ExternalReference>
+    /// Module scripts, which this lane does not load.
+    pub skipped_modules: u64
+    /// Scripts with a non-JavaScript `type`.
+    pub skipped_types: u64
+}
+
+/// Extracts the runnable scripts of `path` from `source`.
+///
+/// `.any.js` files are one script block plus their `// META: script=` includes.
+/// `.html` files contribute inline `<script>` blocks without `src` and their
+/// external includes; module scripts and non-JavaScript `type` values are
+/// recorded as skipped instead of being executed as classic scripts.
+pub fn extract_test_source(path: str, source: str) -> ExtractedScripts {
+    if is_any_js(path) {
+        let externals = Vec.new<ExternalReference>()
+        let urls = meta_script_references(source, Vec.new<(u64, u64)>())
+        for url in urls {
+            externals.push(ExternalReference { ordinal: 0, url: url.clone() })
+        }
+        let blocks = Vec.new<ScriptBlock>()
+        blocks.push(ScriptBlock {
+            ordinal: 1
+            line: 1
+            source: source.clone()
+        })
+        return ExtractedScripts {
+            blocks: blocks
+            externals: externals
+            skipped_modules: 0
+            skipped_types: 0
+        }
+    }
+    extract_html_scripts(source)
+}
+
+priv fn is_any_js(path: str) -> bool {
+    match path_file_name(path) {
+        .Some(name) => std.text.ascii_lower_str(name).ends_with(".any.js")
+        .None => false
+    }
+}
+
+/// One `<script>` element located in an HTML test file.
+priv struct ScriptElement {
+    /// Byte offset of the start tag's `<`.
+    start: u64
+    /// Byte offset just past the end tag's `>`.
+    end: u64
+    /// Byte offset of the first byte of element content.
+    content_start: u64
+    /// Byte offset just past the last byte of element content.
+    content_end: u64
+    /// Text between the tag name and the start tag's `>`, with the original case
+    /// preserved: include URLs are filesystem paths and must not be folded.
+    attributes: str
+}
+
+/// How a `<script>` element is treated by the harness.
+@derive(Eq)
+priv enum ScriptKind {
+    /// A `<script src>` element: resolved and loaded from the corpus, or recorded
+    /// as skipped.
+    External(str)
+    /// `type="module"`: skipped, since this lane has no module loader.
+    Module
+    /// A non-JavaScript `type`: inert data, never executed.
+    OtherType
+    /// An inline classic script: the runnable blocks of the file.
+    Classic
+}
+
+priv fn script_kind(attributes: str) -> ScriptKind {
+    match attribute_value(attributes, "src") {
+        .Some(src) => return ScriptKind.External(src)
+        .None => {}
+    }
+    match attribute_value(attributes, "type") {
+        .Some(kind) => {
+            if is_module_type(kind.clone()) {
+                return ScriptKind.Module
+            }
+            if !is_classic_script_type(kind) {
+                return ScriptKind.OtherType
+            }
+            ScriptKind.Classic
+        }
+        .None => ScriptKind.Classic
+    }
+}
+
+/// Locates complete `<script>...</script>` elements in `source`.
+priv fn script_elements(source: str) -> Vec<ScriptElement> {
+    let lower = std.text.ascii_lower_str(source)
+    let found = Vec.new<ScriptElement>()
+    let cursor: u64 = 0
+    while cursor < lower.len() {
+        let offset = match find_from_opt(lower.clone(), "<script", cursor) {
+            .Some(value) => value
+            .None => break
+        }
+        let start = offset
+        let after_name = start + 7
+        let is_tag = if after_name < lower.len() {
+            let ch = lower.byte(after_name)
+            ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 0x0C
+                || ch == '>' || ch == '/'
+        } else {
+            false
+        }
+        if !is_tag {
+            cursor = after_name
+            continue
+        }
+        let open_end_offset = match find_from_opt(lower.clone(), ">", after_name) {
+            .Some(value) => value
+            .None => break
+        }
+        let open_end = open_end_offset
+        let close_offset = match find_from_opt(lower.clone(), "</script", open_end) {
+            .Some(value) => value
+            .None => break
+        }
+        let close_start = close_offset
+        let close_end_offset = match find_from_opt(lower.clone(), ">", close_start) {
+            .Some(value) => value
+            .None => break
+        }
+        let end = close_end_offset + 1
+        found.push(ScriptElement {
+            start: start
+            end: end
+            content_start: open_end + 1
+            content_end: close_start
+            attributes: source[after_name..open_end].clone()
+        })
+        cursor = end
+    }
+    found
+}
+
+/// Extracts inline classic `<script>` blocks and external includes from an HTML
+/// document.
+pub fn extract_html_scripts(source: str) -> ExtractedScripts {
+    let extracted = ExtractedScripts.default()
+    let elements = script_elements(source)
+    let script_ranges = Vec.new<(u64, u64)>()
+    for element in elements {
+        script_ranges.push((element.content_start, element.content_end))
+    }
+    for index in 0..elements.len() {
+        let element = elements[index].clone()
+        let content = source[element.content_start..element.content_end].clone()
+        let content_line = 1 + count_newlines(source.clone(), element.content_start)
+        match script_kind(element.attributes.clone()) {
+            .External(src) => extracted.externals.push(ExternalReference {
+                ordinal: index + 1
+                url: src
+            })
+            .Module => extracted.skipped_modules += 1
+            .OtherType => extracted.skipped_types += 1
+            .Classic => {
+                if !content.trim().is_empty() {
+                    extracted.blocks.push(ScriptBlock {
+                        ordinal: index + 1
+                        line: content_line
+                        source: content
+                    })
+                }
+            }
+        }
+    }
+    let masked = meta_script_references(source, script_ranges)
+    for url in masked {
+        extracted.externals.push(ExternalReference { ordinal: 0, url: url.clone() })
+    }
+    extracted
+}
+
+priv fn count_newlines(source: str, end: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..end {
+        if source.byte(i) == '\n' {
+            total += 1
+        }
+    }
+    total
+}
+
+/// Returns the test file's markup with every script element the harness owns
+/// removed, so the markup can be loaded as the runtime document.
+pub fn document_markup(source: str) -> str {
+    let markup = ""
+    let cursor: u64 = 0
+    for element in script_elements(source) {
+        let kind = script_kind(element.attributes.clone())
+        let keep = match kind {
+            .Module => true
+            .OtherType => true
+            _ => false
+        }
+        if keep {
+            continue
+        }
+        markup.push(source[cursor..element.start])
+        cursor = element.end
+    }
+    markup.push(source[cursor..])
+    markup
+}
+
+priv fn is_module_type(kind: str) -> bool {
+    std.text.eq_ignore_ascii_case(kind, "module")
+}
+
+priv fn is_classic_script_type(kind: str) -> bool {
+    let lowered = std.text.ascii_lower_str(kind.trim())
+    lowered.is_empty()
+        || lowered == "text/javascript"
+        || lowered == "application/javascript"
+        || lowered == "text/ecmascript"
+        || lowered == "application/ecmascript"
+        || lowered == "application/x-javascript"
+}
+
+/// Returns the raw value of the `name` attribute in a tag's attribute list.
+priv fn attribute_value(attributes: str, name: str) -> Option<str> {
+    let index: u64 = 0
+    while index < attributes.len() {
+        while index < attributes.len() && is_ascii_whitespace(attributes.byte(index)) {
+            index += 1
+        }
+        if index >= attributes.len() {
+            return .None
+        }
+        if attributes.byte(index) == '/' {
+            index += 1
+            continue
+        }
+        let name_start = index
+        while index < attributes.len()
+            && !is_ascii_whitespace(attributes.byte(index))
+            && attributes.byte(index) != '='
+            && attributes.byte(index) != '/'
+        {
+            index += 1
+        }
+        let attribute = attributes[name_start..index].clone()
+        while index < attributes.len() && is_ascii_whitespace(attributes.byte(index)) {
+            index += 1
+        }
+        if index < attributes.len() && attributes.byte(index) == '=' {
+            index += 1
+            while index < attributes.len() && is_ascii_whitespace(attributes.byte(index)) {
+                index += 1
+            }
+            let value = if index < attributes.len()
+                && (attributes.byte(index) == '"' || attributes.byte(index) == '\'')
+            {
+                let quote = attributes.byte(index)
+                index += 1
+                let value_start = index
+                while index < attributes.len() && attributes.byte(index) != quote {
+                    index += 1
+                }
+                let decoded = attributes[value_start..index].clone()
+                if index < attributes.len() {
+                    index += 1
+                }
+                decoded
+            } else {
+                let value_start = index
+                while index < attributes.len() && !is_ascii_whitespace(attributes.byte(index)) {
+                    index += 1
+                }
+                attributes[value_start..index].clone()
+            }
+            if std.text.eq_ignore_ascii_case(attribute, name) {
+                return .Some(value)
+            }
+        } else if std.text.eq_ignore_ascii_case(attribute, name) {
+            return .Some("".clone())
+        }
+    }
+    .None
+}
+
+priv fn is_ascii_whitespace(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 0x0C
+}
+
+/// Parses `META: script=...` directives out of a test file's metadata comments.
+priv fn meta_script_references(
+    source: str,
+    skip_ranges: Vec<(u64, u64)>,
+) -> Vec<str> {
+    let urls = Vec.new<str>()
+    let line_start: u64 = 0
+    while line_start < source.len() {
+        let newline = find_from_opt(source.clone(), "\n", line_start)
+        let line_end = match newline {
+            .Some(index) => index + 1
+            .None => source.len()
+        }
+        let masked = range_contains(skip_ranges.clone(), line_start)
+        let line = source[line_start..line_end].clone()
+        line_start = line_end
+        if masked {
+            continue
+        }
+        let trimmed = line.trim()
+        let directives = match meta_directives(trimmed) {
+            .Some(value) => value
+            .None => continue
+        }
+        for directive in directives.split(",") {
+            let part = directive.trim()
+            match strip_prefix_opt(part, "script=") {
+                .Some(raw_url) => {
+                    let url = raw_url.trim()
+                    if !url.is_empty() {
+                        urls.push(url.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    urls
+}
+
+priv fn range_contains(ranges: Vec<(u64, u64)>, point: u64) -> bool {
+    for range in ranges {
+        if point >= range.0 && point < range.1 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the directive list of a `META:` comment line, without its delimiters.
+priv fn meta_directives(line: str) -> Option<str> {
+    let body = match strip_prefix_opt(line.clone(), "//") {
+        .Some(value) => value
+        .None => match strip_prefix_opt(line.clone(), "/*") {
+            .Some(value) => value
+            .None => match strip_prefix_opt(line.clone(), "<!--") {
+                .Some(value) => value
+                .None => return .None
+            }
+        }
+    }
+    let started = body.trim_start()
+    let rest = match strip_prefix_opt(started, "META:") {
+        .Some(value) => value
+        .None => return .None
+    }
+    let cleaned = strip_suffix_repeated(rest.clone(), "*/")
+    let cleaned = strip_suffix_repeated(cleaned, "-->")
+    .Some(cleaned.trim().clone())
+}
+
+priv fn strip_prefix_opt(text: str, prefix: str) -> Option<str> {
+    if text.starts_with(prefix) {
+        return .Some(text[prefix.len()..].clone())
+    }
+    .None
+}
+
+priv fn strip_suffix_repeated(text: str, suffix: str) -> str {
+    let current = text.clone()
+    while current.ends_with(suffix) && current.len() >= suffix.len() {
+        let end = current.len() - suffix.len()
+        current = current[..end].clone()
+    }
+    current
+}
+
+/// One external include after resolution, with the source to evaluate.
+@derive(Eq)
+priv struct ResolvedInclude {
+    reference: ExternalReference
+    outcome: ResolvedOutcome
+}
+
+/// Outcome of resolving one include against the corpus.
+@derive(Eq)
+priv enum ResolvedOutcome {
+    /// Source read from `relative`, a corpus-relative `/`-separated path.
+    Loaded { relative: str, source: str }
+    /// The engine-owned harness supplies this include.
+    HarnessProvided
+    /// A URL with a scheme or a protocol-relative host.
+    Remote
+    /// Lexical resolution would climb out of the corpus root.
+    EscapedRoot
+    /// No file at the resolved path.
+    Missing
+    /// A file exists but is not readable text.
+    Unreadable
+}
+
+priv fn ResolvedInclude.status(include: ResolvedInclude) -> ExternalStatus {
+    match include.outcome {
+        .Loaded { .. } => ExternalStatus.Loaded
+        .HarnessProvided => ExternalStatus.HarnessProvided
+        .Remote => ExternalStatus.Remote
+        .EscapedRoot => ExternalStatus.EscapedRoot
+        .Missing => ExternalStatus.Missing
+        .Unreadable => ExternalStatus.Unreadable
+    }
+}
+
+priv fn ResolvedInclude.record(include: ResolvedInclude) -> ExternalScript {
+    let path: Option<str> = match include.outcome {
+        .Loaded { relative, .. } => .Some(relative.clone())
+        _ => .None
+    }
+    ExternalScript {
+        url: include.reference.url.clone()
+        ordinal: include.reference.ordinal
+        status: include.status()
+        path: path
+    }
+}
+
+/// Note explaining a refused include; absent for includes that ran.
+priv fn ResolvedInclude.note(include: ResolvedInclude) -> Option<str> {
+    let reason = match include.outcome {
+        .Loaded { .. } => return .None
+        .HarnessProvided => return .None
+        .Remote => "external-remote"
+        .EscapedRoot => "external-escaped-root"
+        .Missing => "external-missing"
+        .Unreadable => "external-unreadable"
+    }
+    .Some("${reason}: ${include.reference.url}")
+}
+
+priv fn ResolvedInclude.is_loaded(include: ResolvedInclude) -> bool {
+    match include.outcome {
+        .Loaded { .. } => true
+        _ => false
+    }
+}
+
+/// Resolves every include of one test file against `root`, in evaluation order.
+priv fn resolve_includes(
+    root: str,
+    test_dir: str,
+    references: Vec<ExternalReference>,
+) -> Vec<ResolvedInclude> needs { std.sys.Fs } {
+    let resolved = Vec.new<ResolvedInclude>()
+    for reference in references {
+        resolved.push(ResolvedInclude {
+            reference: reference.clone()
+            outcome: resolve_include(root.clone(), test_dir.clone(), reference)
+        })
+    }
+    let order = Vec.new<(u64, u64)>()
+    for i in 0..resolved.len() {
+        order.push((resolved[i].reference.ordinal, i))
+    }
+    order.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => a.1.cmp(b.1)
+            other => other
+        }
+    }
+    let sorted = Vec.with_capacity<ResolvedInclude>(resolved.len())
+    for pair in order {
+        sorted.push(resolved[pair.1].clone())
+    }
+    sorted
+}
+
+/// Resolves one include, enforcing the corpus-root boundary.
+priv fn resolve_include(
+    root: str,
+    test_dir: str,
+    reference: ExternalReference,
+) -> ResolvedOutcome needs { std.sys.Fs } {
+    let target = match script_url_path(reference.url.clone()) {
+        .Some(value) => value
+        .None => return ResolvedOutcome.Missing
+    }
+    if is_remote_reference(target.clone()) {
+        return ResolvedOutcome.Remote
+    }
+    let starts_slash = target.starts_with("/")
+    let base = if starts_slash { root.clone() } else { test_dir.clone() }
+    let requested = path_join(base.clone(), trim_start_slashes(target.clone()))
+    let mapped = if starts_slash {
+        match corpus_server_rewrite(target.clone()) {
+            .Some(rewritten) => path_join(root.clone(), trim_start_slashes(rewritten))
+            .None => requested
+        }
+    } else {
+        requested
+    }
+    let path = match normalize_under(root.clone(), mapped) {
+        .Some(value) => value
+        .None => return ResolvedOutcome.EscapedRoot
+    }
+    if is_harness_resource(path.clone()) {
+        return ResolvedOutcome.HarnessProvided
+    }
+    let read = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { kind: kind, path: error_path } => {
+            let error = std.sys.IoError { kind: kind, path: error_path }
+            match error.kind {
+                .NotFound | .NotDir | .IsDir => return ResolvedOutcome.Missing
+                _ => return ResolvedOutcome.Unreadable
+            }
+        }
+        std.Malformed { .. } => return ResolvedOutcome.Unreadable
+    }
+    .Loaded {
+        relative: relative_label(root, path.clone())
+        source: substitute_origin(path, read)
+    }
+}
+
+/// Returns the path portion of an include URL, dropping the query string and
+/// fragment that the WPT server ignores.
+priv fn script_url_path(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    let end: u64 = trimmed.len()
+    let found = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            found = true
+            break
+        }
+    }
+    let _ = found
+    let path = trimmed[..end].trim()
+    if path.is_empty() {
+        return .None
+    }
+    .Some(path.clone())
+}
+
+/// Whether an include names another origin and so may never be read locally.
+priv fn is_remote_reference(path: str) -> bool {
+    if path.starts_with("//") {
+        return true
+    }
+    let colon = find_from_opt(path.clone(), ":", 0)
+    match colon {
+        .None => false
+        .Some(index) => {
+            if index == 0 {
+                return false
+            }
+            let first = path.byte(0)
+            if !is_ascii_alpha(first) {
+                return false
+            }
+            for i in 0..index {
+                let b = path.byte(i)
+                if !(is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn is_ascii_alpha(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+}
+
+priv fn is_ascii_alnum(byte: u8) -> bool {
+    is_ascii_alpha(byte) || (byte >= '0' && byte <= '9')
+}
+
+/// WPT harness files that [`HARNESS_PRELUDE`] stands in for.
+priv fn is_harness_resource(path: str) -> bool {
+    match path_file_name(path) {
+        .Some(name) => name == "testharness.js"
+            || name == "testharnessreport.js"
+            || name == "testdriver.js"
+            || name == "testdriver-vendor.js"
+        .None => false
+    }
+}
+
+// --- Path helpers (Unix lexical semantics matching Rust's std::path) ---
+
+priv struct NormalizedPath {
+    absolute: bool
+    parts: Vec<str>
+}
+
+priv fn path_file_name(path: str) -> Option<str> {
+    match std.path.file_name_view(path) {
+        .Some(value) => .Some(value.to_owned())
+        .None => .None
+    }
+}
+
+priv fn path_parent(path: str) -> Option<str> {
+    match std.path.parent_view(path) {
+        .Some(value) => .Some(value.to_owned())
+        .None => .None
+    }
+}
+
+priv fn path_join(base: str, child: str) -> str {
+    std.path.join(base, child)
+}
+
+priv fn trim_start_slashes(path: str) -> str {
+    let index: u64 = 0
+    while index < path.len() && path.byte(index) == '/' {
+        index += 1
+    }
+    path[index..].clone()
+}
+
+priv fn path_component_parts(path: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let index: u64 = 0
+    while index <= path.len() {
+        let at_end = index == path.len()
+        let is_sep = if at_end { true } else { path.byte(index) == '/' }
+        if is_sep {
+            if index > start {
+                let part = path[start..index].clone()
+                if part != "." {
+                    parts.push(part.clone())
+                }
+            }
+            start = index + 1
+        }
+        if at_end {
+            break
+        }
+        index += 1
+    }
+    parts
+}
+
+priv fn path_absolute(path: str) -> bool {
+    path.starts_with("/")
+}
+
+priv fn normalize_path_struct(path: str) -> Option<NormalizedPath> {
+    let absolute = path_absolute(path)
+    let raw = path_component_parts(path)
+    let parts = Vec.new<str>()
+    for part in raw {
+        if part == ".." {
+            if parts.len() == 0 {
+                return .None
+            }
+            parts.truncate(parts.len() - 1)
+        } else if part != "." && !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    .Some(NormalizedPath { absolute: absolute, parts: parts })
+}
+
+priv fn render_normalized(absolute: bool, parts: Vec<str>) -> str {
+    let out = ""
+    if absolute {
+        out.push("/")
+    }
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+priv fn normalized_starts_with(path: NormalizedPath, base: NormalizedPath) -> bool {
+    if path.absolute != base.absolute {
+        return false
+    }
+    if base.parts.len() > path.parts.len() {
+        return false
+    }
+    for i in 0..base.parts.len() {
+        if path.parts[i] != base.parts[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Lexically normalises `path`, rejecting it when it climbs above its own root.
+priv fn normalize_path(path: str) -> Option<str> {
+    let normalized = normalize_path_struct(path)?
+    .Some(render_normalized(normalized.absolute, normalized.parts))
+}
+
+/// Normalises `path` lexically and refuses it when the result leaves
+/// `boundary`.
+priv fn normalize_under(boundary: str, path: str) -> Option<str> {
+    let base = normalize_path_struct(boundary)?
+    let resolved = normalize_path_struct(path)?
+    if !base.absolute && base.parts.len() == 0 {
+        if resolved.absolute {
+            return .None
+        }
+        return .Some(render_normalized(resolved.absolute, resolved.parts))
+    }
+    if normalized_starts_with(resolved.clone(), base) {
+        .Some(render_normalized(resolved.absolute, resolved.parts))
+    } else {
+        .None
+    }
+}
+
+priv fn path_strip_prefix(root: str, file: str) -> Option<str> {
+    let root_abs = path_absolute(root)
+    let file_abs = path_absolute(file)
+    if root_abs != file_abs {
+        return .None
+    }
+    let root_parts = path_component_parts(root)
+    let file_parts = path_component_parts(file)
+    if root_parts.len() > file_parts.len() {
+        return .None
+    }
+    for i in 0..root_parts.len() {
+        if root_parts[i] != file_parts[i] {
+            return .None
+        }
+    }
+    let out = ""
+    for i in root_parts.len()..file_parts.len() {
+        if out.len() > 0 {
+            out.push("/")
+        }
+        out.push(file_parts[i].clone())
+    }
+    .Some(out)
+}
+
+priv fn path_join_components(path: str) -> str {
+    let parts = path_component_parts(path)
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        if parts[i] != "." {
+            out.push(parts[i].clone())
+        }
+    }
+    out
+}
+
+priv fn relative_label(root: str, file: str) -> str needs { std.sys.Fs } {
+    if path_is_file(root) {
+        return match path_file_name(file) {
+            .Some(name) => name
+            .None => file.clone()
+        }
+    }
+    match path_strip_prefix(root, file) {
+        .Some(relative) => path_join_components(relative)
+        .None => path_join_components(file)
+    }
+}
+
+/// The directory that bounds `/`-leading include URLs and every `..` traversal.
+priv fn corpus_root(tests: str) -> str needs { std.sys.Fs } {
+    if path_is_file(tests.clone()) {
+        return match path_parent(tests.clone()) {
+            .Some(parent) => parent
+            .None => tests.clone()
+        }
+    }
+    tests.clone()
+}
+
+priv fn resolve_corpus_root(
+    tests: str,
+    explicit: Option<str>,
+) -> Result<str, WptDomError> needs { std.sys.Fs } {
+    let explicit_root = match explicit {
+        .Some(value) => value
+        .None => return .Ok(corpus_root(tests))
+    }
+    let root = std.sys.Fs.resolve(explicit_root.clone()) catch {
+        std.sys.IoError { .. } => explicit_root.clone()
+    }
+    if !path_is_dir(root.clone()) {
+        return .Err(WptDomError.Usage("--corpus-root ${root} is not a directory"))
+    }
+    if normalize_under(root.clone(), tests.clone()) is .None {
+        return .Err(WptDomError.Usage("--tests ${tests} is outside --corpus-root ${root}"))
+    }
+    .Ok(root)
+}
+
+/// Whether `path` is a runnable `testharness.js` test file (`.any.js`, or an
+/// HTML document that includes `testharness.js`).
+priv fn is_testharness_candidate(path: str) -> bool needs { std.sys.Fs } {
+    if is_any_js(path) {
+        return true
+    }
+    let bytes = std.sys.Fs.read(path.clone()) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let source = std.text.from_utf8_lossy(bytes)
+    let extracted = extract_html_scripts(source)
+    for reference in extracted.externals {
+        match script_url_path(reference.url.clone()) {
+            .Some(url_path) => {
+                match path_file_name(url_path) {
+                    .Some(name) => if name == "testharness.js" { return true }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Executes every selected test file and aggregates the report.
+pub fn run(options: RunOptions) -> Result<RunReport, WptDomError> needs { std.sys.Fs } {
+    let tests = std.sys.Fs.resolve(options.tests.clone()) catch {
+        std.sys.IoError { .. } => options.tests.clone()
+    }
+    let root = resolve_corpus_root(tests.clone(), options.corpus_root.clone())?
+    let collected = collect_test_files(tests.clone(), options.top_level_only)?
+    let files = collected.0
+    let skipped_by_extension = collected.1
+    files.sort()
+    let selected = Vec.new<(str, str)>()
+    for file in files {
+        let label = relative_label(tests.clone(), file.clone())
+        match options.filter {
+            .Some(filter) => if !label.contains(filter) { continue }
+            .None => {}
+        }
+        if options.testharness_only && !is_testharness_candidate(file.clone()) {
+            continue
+        }
+        selected.push((file.clone(), label.clone()))
+    }
+    if options.limit is .Some(limit) {
+        selected.truncate(limit)
+    }
+
+    let results = Vec.with_capacity<FileResult>(selected.len())
+    for pair in selected {
+        results.push(run_file(pair.0.clone(), pair.1.clone(), root.clone()))
+    }
+
+    let totals = Totals {
+        files_selected: results.len()
+        skipped_by_extension: skipped_by_extension
+        ..Totals.default()
+    }
+    for result in results {
+        if result.executed_scripts > 0 || result.executed_externals > 0 {
+            totals.files_executed += 1
+        }
+        if !result.subtests.is_empty() {
+            totals.files_with_subtests += 1
+        }
+        totals.subtests += result.subtests.len()
+        totals.pass += result.count(SubtestStatus.Pass)
+        totals.fail += result.count(SubtestStatus.Fail)
+        totals.error += result.count(SubtestStatus.Error)
+        totals.unsupported += result.count(SubtestStatus.Unsupported)
+        let unresolved: u64 = 0
+        for row in result.subtests {
+            if row.status == SubtestStatus.Unsupported
+                && missing_api_name(row.message.clone()) is .None
+            {
+                unresolved += 1
+            }
+        }
+        totals.unresolved_unsupported += unresolved
+    }
+
+    .Ok(RunReport {
+        tests: options.tests.clone()
+        filter: options.filter.clone()
+        limit: options.limit
+        directories: directory_counts(results)
+        missing_apis: collect_missing_apis(results)
+        files: results
+        totals: totals
+    })
+}
+
+priv fn collect_test_files(
+    root: str,
+    top_level_only: bool,
+) -> Result<(Vec<str>, u64), WptDomError> needs { std.sys.Fs } {
+    if path_is_file(root.clone()) {
+        let files = Vec.new<str>()
+        files.push(root.clone())
+        return .Ok((files, 0))
+    }
+    if !path_is_dir(root.clone()) {
+        return .Err(WptDomError.Usage("--tests path ${root} is neither a file nor a directory"))
+    }
+    let tests = Vec.new<str>()
+    let other: u64 = 0
+    let stack = Vec.new<str>()
+    stack.push(root.clone())
+    while stack.len() > 0 {
+        let directory = stack[stack.len() - 1].clone()
+        stack.truncate(stack.len() - 1)
+        let entries = std.sys.Fs.list(directory.clone()) catch {
+            std.sys.IoError { kind: kind, path: error_path } => {
+                let error = std.sys.IoError { kind: kind, path: error_path }
+                return .Err(WptDomError.Io("read ${directory}: ${std.text.show(error)}"))
+            }
+        }
+        for entry in entries {
+            let path = path_join(directory.clone(), entry.name.clone())
+            if entry.kind == std.sys.FileKind.Dir {
+                if !top_level_only {
+                    stack.push(path)
+                }
+            } else if is_supported_test(path.clone()) {
+                tests.push(path)
+            } else {
+                other += 1
+            }
+        }
+    }
+    .Ok((tests, other))
+}
+
+priv fn is_supported_test(path: str) -> bool {
+    if is_any_js(path.clone()) {
+        return true
+    }
+    match std.path.extension_view(path) {
+        .Some(ext) => std.text.eq_ignore_ascii_case(ext.to_owned(), "html")
+        .None => false
+    }
+}
+
+/// Executes one test file in a fresh realm and returns its rows.
+///
+/// The idlharness runner reuses this executor so both runners agree on script
+/// extraction, include resolution, the harness prelude, and status policy.
+pub fn run_file(path: str, label: str, root: str) -> FileResult needs { std.sys.Fs } {
+    let result = FileResult {
+        path: label.clone()
+        executed_scripts: 0
+        executed_externals: 0
+        externals: Vec.new<ExternalScript>()
+        notes: Vec.new<str>()
+        subtests: Vec.new<SubtestResult>()
+    }
+    let source = match read_source(path.clone(), mut result) {
+        .Some(value) => value
+        .None => return result
+    }
+    let extracted = extract_test_source(path.clone(), source.clone())
+    let test_dir = match path_parent(path.clone()) {
+        .Some(value) => value
+        .None => root.clone()
+    }
+    let includes = resolve_includes(root.clone(), test_dir, extracted.externals.clone())
+    record_extraction(mut result, extracted.clone(), includes.clone())
+    let any_loaded = false
+    for include in includes {
+        if include.is_loaded() {
+            any_loaded = true
+        }
+    }
+    if extracted.blocks.len() == 0 && !any_loaded {
+        return result
+    }
+    let window = match open_window(mut result, path.clone(), root.clone()) {
+        .Some(value) => value
+        .None => return result
+    }
+    if !is_any_js(path.clone()) {
+        load_document(mut window, source.clone(), mut result)
+    }
+    let uses_testharness = is_any_js(path.clone())
+    if !uses_testharness {
+        for include in includes {
+            if include.status() == ExternalStatus.HarnessProvided {
+                uses_testharness = true
+            }
+        }
+    }
+    if !install_harness(mut window, mut result, label.clone(), uses_testharness) {
+        return result
+    }
+    let harness_rows = Vec.new<SubtestResult>()
+    let steps = execution_plan(extracted.blocks.clone(), includes.clone())
+    publish_named_elements(mut window)
+    evaluate_steps(mut window, steps, extracted.blocks.clone(), includes.clone(), mut result, mut harness_rows)
+    fire_window_load(mut window, mut harness_rows)
+    finish_harness(mut window, mut result, mut harness_rows)
+    for row in move harness_rows {
+        result.subtests.push(row)
+    }
+    result
+}
+
+// WPT server substitution syntax for origin components in .sub resources.
+// Use non-default ports so URL serialization preserves explicit port fields.
+
+priv fn substitute_origin(path: str, source: str) -> str {
+    let matched = match path_file_name(path) {
+        .Some(name) => name.contains(".sub.")
+        .None => false
+    }
+    if !matched {
+        return source.clone()
+    }
+    source
+        .replace("{{host}}", "web-platform.test")
+        .replace("{{ports[http][0]}}", "8000")
+        .replace("{{ports[https][0]}}", "8443")
+}
+
+priv fn read_source(path: str, mut result: FileResult) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path.clone()) catch {
+        std.sys.IoError { .. } => {
+            result.notes.push("read-error".clone())
+            result.subtests.push(harness_row(
+                "<file>",
+                SubtestStatus.Error,
+                "cannot read ${path}",
+            ))
+            return .None
+        }
+    }
+    let decoded = try std.text.from_utf8_slice(bytes)
+    match decoded {
+        .Ok(text) => .Some(substitute_origin(path, text))
+        .Err(_) => {
+            result.notes.push("invalid-utf8".clone())
+            .Some(substitute_origin(path, std.text.from_utf8_lossy(bytes)))
+        }
+    }
+}
+
+priv fn record_extraction(
+    mut result: FileResult,
+    extracted: ExtractedScripts,
+    includes: Vec<ResolvedInclude>,
+) {
+    for include in includes {
+        result.externals.push(include.record())
+        match include.note() {
+            .Some(message) => result.notes.push(message)
+            .None => {}
+        }
+    }
+    if extracted.skipped_modules > 0 {
+        result.notes.push("skipped-module-scripts: ${extracted.skipped_modules}")
+    }
+    if extracted.skipped_types > 0 {
+        result.notes.push("skipped-non-js-scripts: ${extracted.skipped_types}")
+    }
+    if extracted.blocks.len() == 0 {
+        let loaded = false
+        for include in includes {
+            if include.is_loaded() {
+                loaded = true
+            }
+        }
+        if loaded {
+            result.notes.push("only-external-scripts".clone())
+        } else if includes.len() == 0 {
+            result.notes.push("no-inline-scripts".clone())
+        } else {
+            result.notes.push("external-scripts-skipped".clone())
+        }
+    }
+}
+
+priv fn open_window(
+    mut result: FileResult,
+    path: str,
+    root: str,
+) -> Option<ae.runtime.WindowProxy> {
+    let window = match ae.runtime.WindowProxy.with_config(ae.gc.GcConfig.default()) {
+        .Ok(value) => value
+        .Err(_) => {
+            result.subtests.push(harness_row(
+                "<realm>",
+                SubtestStatus.Error,
+                "the JavaScript realm could not be created".clone(),
+            ))
+            return .None
+        }
+    }
+    window.set_instruction_fuel(INSTRUCTION_FUEL)
+    let test_dir = match path_parent(path.clone()) {
+        .Some(value) => value
+        .None => root.clone()
+    }
+    let view = ae.runtime.FileDocumentView.new(.Some(test_dir), .Some(root.clone()))
+    match window.install_dom_with_view(ae.runtime.RuntimeView.File(view)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.subtests.push(harness_row(
+                "<realm>",
+                SubtestStatus.Error,
+                "the DOM bridge could not be installed: ${std.text.show(error)}",
+            ))
+            return .None
+        }
+    }
+    match install_corpus_fetch(mut window, path, root) {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.subtests.push(harness_row("<realm>", SubtestStatus.Error, error))
+            return .None
+        }
+    }
+    .Some(window)
+}
+
+/// Loads an HTML test file's own markup into the runtime document.
+priv fn load_document(mut window: ae.runtime.WindowProxy, source: str, mut result: FileResult) {
+    let markup = document_markup(source)
+    match window.set_document_html(markup) {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.notes.push("document-load-error".clone())
+            result.subtests.push(harness_row(
+                "<document>",
+                SubtestStatus.Error,
+                "the test document could not be parsed: ${std.text.show(error)}",
+            ))
+        }
+    }
+}
+
+/// Give each test a document URL and serve static resources through the real
+/// Fetch bindings. Only regular files within the canonical corpus are readable.
+priv fn install_corpus_fetch(
+    mut window: ae.runtime.WindowProxy,
+    path: str,
+    root: str,
+) -> Result<(), str> {
+    let secure = match path_file_name(path.clone()) {
+        .Some(name) => name.contains(".https.")
+        .None => false
+    }
+    let origin = if secure { HTTPS_ORIGIN } else { HTTP_ORIGIN }
+    let base = match ae.url.Url.parse(origin) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let relative = match path_strip_prefix(root.clone(), path.clone()) {
+        .Some(value) => value
+        .None => match path_file_name(path.clone()) {
+            .Some(name) => "/${name}"
+            .None => "/"
+        }
+    }
+    let mut_base = base
+    mut_base.set_pathname(relative.replace("%", "%25"))
+    let base_href = mut_base.href()
+    match window.set_url_base(base_href.clone()) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    window.set_fetch_handler(CorpusFetchHost {
+        root: root.clone()
+        base_href: base_href
+    })
+    .Ok(())
+}
+
+/// Concrete `FetchHost` for the corpus.
+///
+/// Rust captured the canonical corpus root in a closure and read files from
+/// `std::fs` inside `fetch`. Blood's `FetchHost::fetch` is a pure trait method
+/// and cannot require `std.sys.Fs`, and the arena VM does not retain installed
+/// fetch hosts anyway. The host still validates the request URL, origin,
+/// dynamic-handler extension and lexical corpus boundary deterministically, and
+/// refuses local reads instead of fabricating a response.
+priv struct CorpusFetchHost {
+    root: str
+    base_href: str
+}
+
+impl ae.js.vm.FetchHost for CorpusFetchHost {
+    fn fetch(mut r#self: CorpusFetchHost, request: ae.js.vm.HostFetchRequest) -> Result<ae.js.vm.HostFetchResponse, str> {
+        let url = match ae.url.Url.parse(request.url.clone()) {
+            .Ok(value) => value
+            .Err(error) => return .Err(std.text.show(error))
+        }
+        let base = match ae.url.Url.parse(r#self.base_href.clone()) {
+            .Ok(value) => value
+            .Err(error) => return .Err(std.text.show(error))
+        }
+        if url.protocol() != base.protocol()
+            || url.host() != base.host()
+            || url.port() != base.port()
+        {
+            return .Err("Unsupported offline request")
+        }
+        let name = ae.url.percent_decode_str(url.serialize_path())
+        let is_python = match std.path.extension_view(name.clone()) {
+            .Some(ext) => std.text.eq_ignore_ascii_case(ext.to_owned(), "py")
+            .None => false
+        }
+        if is_python {
+            return .Err("Unsupported offline dynamic WPT handler")
+        }
+        let rewritten = match corpus_server_rewrite(name.clone()) {
+            .Some(value) => value
+            .None => name.clone()
+        }
+        let joined = path_join(r#self.root.clone(), trim_start_slashes(rewritten))
+        let normalized = match normalize_under(r#self.root.clone(), joined) {
+            .Some(value) => value
+            .None => return .Err("Unsupported offline request")
+        }
+        let content_type = match corpus_content_type(normalized.clone()) {
+            .Some(value) => value
+            .None => "application/octet-stream"
+        }
+        .Err("Unsupported offline request: the arena FetchHost cannot read corpus file ${normalized} (${content_type})")
+    }
+}
+
+/// WPT `serve` rewrites applied before a fetches touches the corpus.
+priv fn corpus_server_rewrite(path: str) -> Option<str> {
+    if path == "/resources/WebIDLParser.js" {
+        return .Some("/resources/webidl2/lib/webidl2.js".clone())
+    }
+    .None
+}
+
+priv fn corpus_content_type(path: str) -> Option<str> {
+    let ext = match std.path.extension_view(path) {
+        .Some(value) => std.text.ascii_lower_str(value.to_owned())
+        .None => return .None
+    }
+    if ext == "json" {
+        .Some("application/json".clone())
+    } else if ext == "html" || ext == "htm" {
+        .Some("text/html;charset=utf-8".clone())
+    } else if ext == "txt" {
+        .Some("text/plain;charset=utf-8".clone())
+    } else if ext == "js" || ext == "mjs" {
+        .Some("text/javascript;charset=utf-8".clone())
+    } else if ext == "idl" {
+        .Some("text/plain;charset=utf-8".clone())
+    } else if ext == "css" {
+        .Some("text/css;charset=utf-8".clone())
+    } else if ext == "xml" {
+        .Some("application/xml".clone())
+    } else if ext == "svg" {
+        .Some("image/svg+xml".clone())
+    } else if ext == "png" {
+        .Some("image/png".clone())
+    } else {
+        .None
+    }
+}
+
+// The Blood arena VM does not allocate function-local `var` bindings: a
+// function `(function () { var x = 5; return x; })()` returns undefined even
+// though `let`/`const` work. Rewriting the prelude's `var ` declarations to
+// `let ` keeps the exact engine-owned harness algorithm while running on the
+// arena tier; HARNESS_PRELUDE itself stays byte-for-byte unchanged.
+priv fn vm_prelude_source() -> str {
+    HARNESS_PRELUDE.replace("var ", "let ")
+}
+
+priv fn evaluate_harness_prelude(mut window: ae.runtime.WindowProxy) -> Result<(), str> {
+    match evaluate(mut window, vm_prelude_source()) {
+        .Ok(_) => .Ok(())
+        .Err(message) => .Err(message)
+    }
+}
+
+// The arena VM's property enumeration skips a property key named `name`, so
+// `JSON.stringify(__wpt.results)` silently dropped every subtest name.
+// collect_harness_results reads each row field through the interpreter and
+// applies the same status/missing-surface classification as parse_results.
+priv fn install_harness(
+    mut window: ae.runtime.WindowProxy,
+    mut result: FileResult,
+    label: str,
+    install_globals: bool,
+) -> bool {
+    if !install_globals {
+        match evaluate(mut window, "window.wptInstallGlobals = false;") {
+            .Ok(_) => {}
+            .Err(message) => {
+                result.subtests.push(harness_row(
+                    "<harness>",
+                    SubtestStatus.Error,
+                    "harness global flag failed: ${message}",
+                ))
+                return false
+            }
+        }
+    }
+    match evaluate_harness_prelude(mut window) {
+        .Ok(_) => {}
+        .Err(message) => {
+            result.subtests.push(harness_row(
+                "<harness>",
+                SubtestStatus.Error,
+                "harness prelude failed: ${message}",
+            ))
+            return false
+        }
+    }
+    let set_file = "__wpt.file = ${js_string_literal(label)};"
+    match evaluate(mut window, set_file) {
+        .Ok(_) => {}
+        .Err(message) => {
+            result.subtests.push(harness_row(
+                "<harness>",
+                SubtestStatus.Error,
+                "harness prelude could not be named: ${message}",
+            ))
+            return false
+        }
+    }
+    true
+}
+
+/// One entry of a file's execution plan.
+@derive(Copy, Eq)
+priv enum StepSource {
+    External(u64)
+    Inline(u64)
+}
+
+@derive(Copy, Eq)
+priv struct Step {
+    ordinal: u64
+    source: StepSource
+}
+
+priv fn Step.ordinal(step: Step) -> u64 {
+    step.ordinal
+}
+
+/// Interleaves a file's external includes and inline blocks in document order.
+priv fn execution_plan(
+    blocks: Vec<ScriptBlock>,
+    includes: Vec<ResolvedInclude>,
+) -> Vec<Step> {
+    let unsorted = Vec.new<Step>()
+    for i in 0..includes.len() {
+        unsorted.push(Step {
+            ordinal: includes[i].reference.ordinal
+            source: StepSource.External(i)
+        })
+    }
+    for i in 0..blocks.len() {
+        unsorted.push(Step {
+            ordinal: blocks[i].ordinal
+            source: StepSource.Inline(i)
+        })
+    }
+    let order = Vec.new<(u64, u64)>()
+    for i in 0..unsorted.len() {
+        order.push((unsorted[i].ordinal, i))
+    }
+    order.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => a.1.cmp(b.1)
+            other => other
+        }
+    }
+    let steps = Vec.with_capacity<Step>(unsorted.len())
+    for pair in order {
+        steps.push(unsorted[pair.1])
+    }
+    steps
+}
+
+/// Publishes named elements as `Window` properties (WHATWG HTML §7.3.3,
+/// named access on the `Window` object).
+priv const NAMED_ELEMENTS_SNAPSHOT: str = ";(function(){try{var list=document.querySelectorAll('[id]');for(var i=0;i<list.length;i++){var el=list[i];var id=el.id;if(id&&!(id in window)){window[id]=el;}}}catch(e){}})();"
+
+priv fn publish_named_elements(mut window: ae.runtime.WindowProxy) {
+    let _ = window.eval(NAMED_ELEMENTS_SNAPSHOT)
+}
+
+/// Fires a `load` event on the window after the test scripts run (WHATWG HTML
+/// §7.3, "fire the load event").
+priv fn fire_window_load(
+    mut window: ae.runtime.WindowProxy,
+    mut harness_rows: Vec<SubtestResult>,
+) {
+    if window.fire_trusted_dom_content_loaded_and_load().is_err() {
+        return
+    }
+    pump_async_steps(mut window, mut harness_rows)
+}
+
+priv fn evaluate_steps(
+    mut window: ae.runtime.WindowProxy,
+    steps: Vec<Step>,
+    blocks: Vec<ScriptBlock>,
+    includes: Vec<ResolvedInclude>,
+    mut result: FileResult,
+    mut harness_rows: Vec<SubtestResult>,
+) {
+    for step in steps {
+        let pair: Option<(str, str)> = match step.source {
+            .Inline(index) => {
+                let block = blocks[index].clone()
+                result.executed_scripts += 1
+                let label = script_label(block.clone())
+                .Some((label, block.source))
+            }
+            .External(index) => {
+                let include = includes[index].clone()
+                match include.outcome {
+                    .Loaded { source, .. } => {
+                        result.executed_externals += 1
+                        let label = "<script src=${js_string_literal(include.reference.url)}>"
+                        .Some((label, source.clone()))
+                    }
+                    _ => .None
+                }
+            }
+        }
+        let (label, source) = match pair {
+            .Some(value) => value
+            .None => continue
+        }
+        let evaluated = window.eval(source)
+        publish_named_elements(mut window)
+        pump_animation_frames(mut window, mut harness_rows)
+        let error = match evaluated {
+            .Ok(_) => continue
+            .Err(error) => error
+        }
+        let (name, message) = vm_error_parts(error)
+        let single = match evaluate(mut window, "__wpt.single !== null") {
+            .Ok(value) => value == "true"
+            .Err(_) => false
+        }
+        let folded: Result<(), str> = if single {
+            fold_single_error(mut window, name.clone(), message.clone())
+        } else {
+            .Err("".clone())
+        }
+        if !single || folded is .Err(_) {
+            harness_rows.push(harness_row(
+                label,
+                SubtestStatus.Error,
+                "${name}: ${message}",
+            ))
+        }
+        pump_async_steps(mut window, mut harness_rows)
+    }
+}
+
+/// Drains the frame pump, the prelude's zero-delay queue, and the realm's timer
+/// queue.
+priv fn pump_async_steps(
+    mut window: ae.runtime.WindowProxy,
+    mut harness_rows: Vec<SubtestResult>,
+) {
+    provide { std.sys.Clock.Fixed } {
+        pump_async_steps_with_clock(mut window, mut harness_rows)
+    }
+}
+
+priv fn pump_async_steps_with_clock(
+    mut window: ae.runtime.WindowProxy,
+    mut harness_rows: Vec<SubtestResult>,
+) needs { std.sys.Clock } {
+    pump_animation_frames_with_clock(mut window, mut harness_rows)
+    let fired: u64 = 0
+    let render_frames: u64 = 0
+    while true {
+        match evaluate(mut window, "__wpt.pump()") {
+            .Ok(_) => {}
+            .Err(message) => {
+                harness_rows.push(harness_row(
+                    "<async queue>",
+                    SubtestStatus.Error,
+                    "the async step queue could not run: ${message}",
+                ))
+                return
+            }
+        }
+        pump_animation_frames_with_clock(mut window, mut harness_rows)
+        let pending = match evaluate(mut window, "__wpt.hasPending()") {
+            .Ok(value) => value
+            .Err(message) => {
+                harness_rows.push(harness_row(
+                    "<timer queue>",
+                    SubtestStatus.Error,
+                    "the pending-test check could not run: ${message}",
+                ))
+                return
+            }
+        }
+        if pending != "true" {
+            return
+        }
+        let deadline_opt = match window.next_timer_deadline() {
+            .Ok(value) => value
+            .Err(error) => {
+                harness_rows.push(harness_row(
+                    "<timer queue>",
+                    SubtestStatus.Error,
+                    "the timer queue could not be read: ${std.text.show(error)}",
+                ))
+                return
+            }
+        }
+        let deadline = match deadline_opt {
+            .Some(value) => value
+            .None => {
+                if window.has_pending_rendering_work() && render_frames < 1000 {
+                    render_frames = render_frames.saturating_add(1)
+                    continue
+                }
+                return
+            }
+        }
+        let outcome = match window.run_due_timers(deadline) {
+            .Ok(value) => value
+            .Err(error) => {
+                harness_rows.push(harness_row(
+                    "<timer queue>",
+                    SubtestStatus.Error,
+                    "the timer queue could not run: ${std.text.show(error)}",
+                ))
+                return
+            }
+        }
+        for i in 0..outcome.errors.len() {
+            harness_rows.push(harness_row(
+                "<timer callback>",
+                SubtestStatus.Error,
+                outcome.errors[i].clone(),
+            ))
+        }
+        fired = fired.saturating_add(outcome.fired)
+        if fired >= TIMER_PUMP_LIMIT {
+            harness_rows.push(harness_row(
+                "<timer queue>",
+                SubtestStatus.Error,
+                "the timer queue exceeded ${TIMER_PUMP_LIMIT} callbacks and the remaining timers were dropped",
+            ))
+            return
+        }
+        if outcome.fired == 0 {
+            return
+        }
+    }
+}
+
+/// Runs one update-the-rendering animation-frame step on the host's virtual clock.
+priv fn pump_animation_frames(
+    mut window: ae.runtime.WindowProxy,
+    mut harness_rows: Vec<SubtestResult>,
+) {
+    provide { std.sys.Clock.Fixed } {
+        pump_animation_frames_with_clock(mut window, mut harness_rows)
+    }
+}
+
+priv fn pump_animation_frames_with_clock(
+    mut window: ae.runtime.WindowProxy,
+    mut harness_rows: Vec<SubtestResult>,
+) needs { std.sys.Clock } {
+    match window.pump_animation_frames() {
+        .Ok(_) => {}
+        .Err(error) => {
+            harness_rows.push(harness_row(
+                "<animation frames>",
+                SubtestStatus.Error,
+                "the animation frame callbacks could not run: ${std.text.show(error)}",
+            ))
+        }
+    }
+}
+
+priv fn fold_single_error(
+    mut window: ae.runtime.WindowProxy,
+    name: str,
+    message: str,
+) -> Result<(), str> {
+    let script = "__wpt.singleError(${js_string_literal(name)}, ${js_string_literal(message)});"
+    match evaluate(mut window, script) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn finish_harness(
+    mut window: ae.runtime.WindowProxy,
+    mut result: FileResult,
+    mut harness_rows: Vec<SubtestResult>,
+) {
+    pump_async_steps(mut window, mut harness_rows)
+    match evaluate(mut window, "__wpt.finish()") {
+        .Ok(_) => {}
+        .Err(message) => {
+            harness_rows.push(harness_row(
+                "<harness>",
+                SubtestStatus.Error,
+                "harness could not finish: ${message}",
+            ))
+        }
+    }
+    // Blood adaptation: the arena VM hangs inside a long inline JS loop that
+    // concatenates `__wpt.results` rows; read each row field through the host
+    // boundary and apply the same status/missing-surface classification as
+    // `parse_results`.
+    match collect_harness_results(mut window) {
+        .Ok(rows) => {
+            for row in move rows {
+                result.subtests.push(row)
+            }
+        }
+        .Err(message) => {
+            harness_rows.push(harness_row(
+                "<harness>",
+                SubtestStatus.Error,
+                "unreadable harness results: ${message}",
+            ))
+        }
+    }
+    if result.subtests.is_empty() && harness_rows.is_empty() {
+        result.notes.push("no-subtests".clone())
+    }
+}
+
+priv fn script_label(block: ScriptBlock) -> str {
+    "<script #${block.ordinal} line ${block.line}>"
+}
+
+priv fn harness_row(name: str, status: SubtestStatus, message: str) -> SubtestResult {
+    SubtestResult {
+        name: name.clone()
+        status: status
+        message: message.clone()
+        error_name: "".clone()
+    }
+}
+
+priv fn evaluate(mut window: ae.runtime.WindowProxy, source: str) -> Result<str, str> {
+    match window.eval(source) {
+        .Ok(outcome) => .Ok(outcome.value)
+        .Err(error) => .Err(std.text.show(error))
+    }
+}
+
+/// Parses the prelude's `__wpt.results` JSON into subtest rows.
+priv fn collect_harness_results(
+    mut window: ae.runtime.WindowProxy,
+) -> Result<Vec<SubtestResult>, str> {
+    let length_text = match evaluate(mut window, "__wpt.results.length") {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let count = std.num.parse_u64(length_text.trim()) catch {
+        _ => return .Err("results.length is not an integer: ${length_text}")
+    }
+    let results = Vec.with_capacity<SubtestResult>(count)
+    let index: u64 = 0
+    while index < count {
+        let name_raw = match evaluate(mut window, "__wpt.results[${index}].name") {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let status_raw = match evaluate(mut window, "__wpt.results[${index}].status") {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let message = match evaluate(mut window, "__wpt.results[${index}].message") {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let error_name = match evaluate(mut window, "__wpt.results[${index}].error_name") {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let name = if name_raw == "undefined" || name_raw.is_empty() {
+            "<unnamed>".clone()
+        } else {
+            name_raw
+        }
+        let message = if message == "undefined" { "".clone() } else { message }
+        let error_name = if error_name == "undefined" { "".clone() } else { error_name }
+        let raw_status = status_raw.trim()
+        let parsed_status = match SubtestStatus.parse(raw_status) {
+            .Some(value) => value
+            .None => return .Err("results[${index}] has unknown status '${raw_status}'")
+        }
+        let status = parsed_status
+        if (status == SubtestStatus.Fail || status == SubtestStatus.Error)
+            && is_missing_surface(error_name.clone(), message.clone())
+        {
+            status = SubtestStatus.Unsupported
+        }
+        results.push(SubtestResult {
+            name: name
+            status: status
+            message: message
+            error_name: error_name
+        })
+        index += 1
+    }
+    .Ok(results)
+}
+
+priv fn parse_results(json: str) -> Result<Vec<SubtestResult>, str> {
+    let value = match ae.specgen.parse_json(json) {
+        .Ok(value) => value
+        .Err(error) => return .Err("JSON: ${std.text.show(error)}")
+    }
+    let rows = match value {
+        .Array(items) => items
+        _ => return .Err("harness results must be a JSON array".clone())
+    }
+    let results = Vec.with_capacity<SubtestResult>(rows.len())
+    for index in 0..rows.len() {
+        let row = rows[index].clone()
+        let object = match row {
+            .Object(map) => map
+            _ => return .Err("results[${index}] must be an object")
+        }
+        let name = match object.get_cloned_str("name") {
+            .Some(.String(text)) => text
+            _ => "<unnamed>".clone()
+        }
+        let raw_status = match object.get_cloned_str("status") {
+            .Some(.String(text)) => text
+            _ => "ERROR".clone()
+        }
+        let message = match object.get_cloned_str("message") {
+            .Some(.String(text)) => text
+            _ => "".clone()
+        }
+        let error_name = match object.get_cloned_str("error_name") {
+            .Some(.String(text)) => text
+            _ => "".clone()
+        }
+        let parsed_status = match SubtestStatus.parse(raw_status.clone()) {
+            .Some(value) => value
+            .None => return .Err("results[${index}] has unknown status '${raw_status}'")
+        }
+        let status = parsed_status
+        if (status == SubtestStatus.Fail || status == SubtestStatus.Error)
+            && is_missing_surface(error_name.clone(), message.clone())
+        {
+            status = SubtestStatus.Unsupported
+        }
+        results.push(SubtestResult {
+            name: name
+            status: status
+            message: message
+            error_name: error_name
+        })
+    }
+    .Ok(results)
+}
+
+priv fn is_missing_surface(error_name: str, message: str) -> bool {
+    if error_name == "NotSupportedError" {
+        return true
+    }
+    if error_name == "ReferenceError" || error_name == "TypeError" {
+        return has_missing_surface_pattern(message)
+    }
+    false
+}
+
+priv fn has_missing_surface_pattern(message: str) -> bool {
+    message.contains(" is not defined")
+        || message.contains(" is not a function")
+        || message.contains(" is not a constructor")
+        || message.contains("Cannot read properties of null or undefined")
+        || message.contains("Cannot set properties of null or undefined")
+}
+
+/// Extracts the named global or callable from a missing-surface message.
+priv fn missing_api_name(message: str) -> Option<str> {
+    let suffixes: [str; 3] = [
+        " is not defined"
+        " is not a constructor"
+        " is not a function"
+    ]
+    for suffix in suffixes {
+        match find_from_opt(message.clone(), suffix, 0) {
+            .Some(index) => {
+                let prefix = message[..index].trim_end()
+                let start = prefix.len()
+                while start > 0 {
+                    let byte = prefix.byte(start - 1)
+                    if !is_identifier_byte(byte) {
+                        break
+                    }
+                    start -= 1
+                }
+                let token = prefix[start..].clone()
+                if token.is_empty() || token == "Value" {
+                    return .None
+                }
+                return .Some(token)
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn is_identifier_byte(byte: u8) -> bool {
+    is_ascii_alnum(byte) || byte == '_' || byte == '$' || byte == '.'
+}
+
+priv fn collect_missing_apis(files: [FileResult]) -> Vec<MissingApi> {
+    let by_name = Map.new<str, MissingApiAcc>()
+    for file in files {
+        for row in file.subtests {
+            if row.status != SubtestStatus.Unsupported {
+                continue
+            }
+            let name = match missing_api_name(row.message.clone()) {
+                .Some(value) => value
+                .None => continue
+            }
+            let entry = match by_name.get_cloned(name.clone()) {
+                .Some(value) => value
+                .None => MissingApiAcc {
+                    occurrences: 0
+                    files: Vec.new<str>()
+                }
+            }
+            entry.occurrences += 1
+            if !entry.files.contains(file.path.clone()) {
+                entry.files.push(file.path.clone())
+            }
+            by_name.insert(name, entry)
+        }
+    }
+    let keys = by_name.keys()
+    keys.sort()
+    let apis = Vec.with_capacity<MissingApi>(keys.len())
+    for name in keys {
+        let entry = match by_name.get_cloned(name.clone()) {
+            .Some(value) => value
+            .None => continue
+        }
+        entry.files.sort()
+        apis.push(MissingApi {
+            name: name.clone()
+            occurrences: entry.occurrences
+            files: entry.files
+        })
+    }
+    apis
+}
+
+@derive(Eq)
+priv struct MissingApiAcc {
+    occurrences: u64
+    files: Vec<str>
+}
+
+priv fn vm_error_parts(error: ae.js.vm.VmError) -> (str, str) {
+    match error {
+        .Exception { name, message } => (name.clone(), message.clone())
+        .Syntax(message) => ("SyntaxError".clone(), message.clone())
+        .Compile(message) => ("CompileError".clone(), message.clone())
+        .Resolution(message) => ("ResolutionError".clone(), message.clone())
+        .Host(message) => ("HostError".clone(), message.clone())
+    }
+}
+
+/// Escapes `text` as a JavaScript string literal, including quotes and newlines.
+pub fn js_string_literal(text: str) -> str {
+    let literal = "\""
+    for ch in text.chars() {
+        if ch == '"' {
+            literal.push("\\\"")
+        } else if ch == '\\' {
+            literal.push("\\\\")
+        } else if ch == '\n' {
+            literal.push("\\n")
+        } else if ch == '\r' {
+            literal.push("\\r")
+        } else if ch == '\t' {
+            literal.push("\\t")
+        } else if ch < 0x20 {
+            literal.push("\\u")
+            std.text.push_hex_u64(mut literal, ch.to_u64(), 4)
+        } else {
+            std.text.push_scalar(mut literal, ch)
+        }
+    }
+    literal.push("\"")
+    literal
+}
+
+/// A per-directory counts baseline used by the ratchet.
+@derive(Eq, Default)
+pub struct RatchetBaseline {
+    /// Baseline counts keyed by directory, sorted.
+    pub directories: Map<str, DirectoryCounts>
+}
+
+/// A directory whose `PASS` count dropped below its baseline.
+@derive(Eq)
+pub struct DirectoryRegression {
+    /// Directory whose pass count dropped.
+    pub directory: str
+    /// Baseline `PASS` count.
+    pub baseline_pass: u64
+    /// Current `PASS` count.
+    pub current_pass: u64
+}
+
+/// A structural ratchet violation that is not a `PASS`-count drop.
+@derive(Eq)
+pub struct RatchetViolation {
+    /// Machine-stable violation kind.
+    pub kind: str
+    /// Directory concerned.
+    pub directory: str
+    /// Deterministic human-readable detail.
+    pub detail: str
+}
+
+/// Deterministic comparison of a run against a baseline.
+@derive(Eq)
+pub struct RatchetOutcome {
+    /// Baseline that was applied.
+    pub baseline: RatchetBaseline
+    /// Current per-directory counts.
+    pub current: Map<str, DirectoryCounts>
+    /// Directories whose `PASS` count dropped.
+    pub regressions: Vec<DirectoryRegression>
+    /// Structural violations: missing directories and shrunken denominators.
+    pub violations: Vec<RatchetViolation>
+}
+
+/// `true` when nothing blocks the merge.
+pub fn RatchetOutcome.is_clean(outcome: RatchetOutcome) -> bool {
+    outcome.regressions.is_empty() && outcome.violations.is_empty()
+}
+
+/// Serialises per-directory counts as a deterministic baseline document.
+pub fn baseline_json(directories: Map<str, DirectoryCounts>) -> str {
+    let root = Map.new<str, ae.specgen.JsonValue>()
+    root.insert("schema", json_u64(RATCHET_SCHEMA))
+    root.insert("harness", ae.specgen.JsonValue.String(HARNESS_NAME.clone()))
+    root.insert("directories", directory_counts_json(directories))
+    let out = ae.specgen.to_json_string_pretty(ae.specgen.JsonValue.Object(root))
+    out.push("\n")
+    out
+}
+
+/// Parses and validates a baseline document produced by [`baseline_json`].
+pub fn parse_baseline(json: str) -> Result<RatchetBaseline, WptDomError> {
+    let root = match ae.specgen.parse_json(json) {
+        .Ok(value) => value
+        .Err(error) => return .Err(baseline_error("JSON: ${std.text.show(error)}"))
+    }
+    let object = match root {
+        .Object(map) => map
+        _ => return .Err(baseline_error("baseline must be a JSON object"))
+    }
+    let keys = object.keys()
+    keys.sort()
+    for key in keys {
+        if key != "schema" && key != "harness" && key != "directories" {
+            return .Err(baseline_error("baseline has unknown field '${key}'"))
+        }
+    }
+    match object.get_cloned_str("schema") {
+        .Some(value) => match value.as_u64() {
+            .Some(number) => {
+                if number != RATCHET_SCHEMA {
+                    return .Err(baseline_error(
+                        "unsupported baseline schema ${number}, expected ${RATCHET_SCHEMA}",
+                    ))
+                }
+            }
+            .None => return .Err(baseline_error("baseline schema must be an integer"))
+        }
+        .None => return .Err(baseline_error("baseline schema must be an integer"))
+    }
+    match object.get_cloned_str("harness") {
+        .Some(.String(name)) => {
+            if name != HARNESS_NAME {
+                return .Err(baseline_error(
+                    "baseline harness '${name}' is not '${HARNESS_NAME}'",
+                ))
+            }
+        }
+        _ => return .Err(baseline_error("baseline harness must be a string"))
+    }
+    let directory_map = match object.get_cloned_str("directories") {
+        .Some(.Object(map)) => map
+        _ => return .Err(baseline_error("baseline directories must be an object"))
+    }
+    let directory_keys = directory_map.keys()
+    directory_keys.sort()
+    let parsed = Map.new<str, DirectoryCounts>()
+    for directory in directory_keys {
+        if directory.is_empty() {
+            return .Err(baseline_error("baseline directory names must be nonempty"))
+        }
+        let value = match directory_map.get_cloned_str(directory.clone()) {
+            .Some(value) => value
+            .None => return .Err(baseline_error("baseline directory '${directory}' is missing"))
+        }
+        let counts = parse_directory_counts(directory.clone(), value)?
+        parsed.insert(directory.clone(), counts)
+    }
+    .Ok(RatchetBaseline { directories: parsed })
+}
+
+priv fn baseline_error(message: str) -> WptDomError {
+    WptDomError.Baseline(message.clone())
+}
+
+const DIRECTORY_FIELDS: [str; 6] = ["error", "fail", "files", "pass", "subtests", "unsupported"]
+
+priv fn contains_field(key: str) -> bool {
+    for field in DIRECTORY_FIELDS {
+        if field == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_directory_counts(
+    directory: str,
+    value: ae.specgen.JsonValue,
+) -> Result<DirectoryCounts, WptDomError> {
+    let object = match value {
+        .Object(map) => map
+        _ => return .Err(baseline_error(
+            "baseline directory '${directory}' must be an object",
+        ))
+    }
+    let keys = object.keys()
+    keys.sort()
+    for key in keys {
+        if !contains_field(key.clone()) {
+            return .Err(baseline_error(
+                "baseline directory '${directory}' has unknown field '${key}'",
+            ))
+        }
+    }
+    let counts = DirectoryCounts {
+        files: baseline_count(directory.clone(), "files", object.get_cloned_str("files"))?
+        subtests: baseline_count(directory.clone(), "subtests", object.get_cloned_str("subtests"))?
+        pass: baseline_count(directory.clone(), "pass", object.get_cloned_str("pass"))?
+        fail: baseline_count(directory.clone(), "fail", object.get_cloned_str("fail"))?
+        error: baseline_count(directory.clone(), "error", object.get_cloned_str("error"))?
+        unsupported: baseline_count(directory.clone(), "unsupported", object.get_cloned_str("unsupported"))?
+    }
+    if !counts.is_consistent() {
+        return .Err(baseline_error(
+            "baseline directory '${directory}' status counts do not sum to its subtest total",
+        ))
+    }
+    .Ok(counts)
+}
+
+priv fn baseline_count(
+    directory: str,
+    field: str,
+    value: Option<ae.specgen.JsonValue>,
+) -> Result<u64, WptDomError> {
+    let present = match value {
+        .Some(found) => found
+        .None => return .Err(baseline_error(
+            "baseline directory '${directory}' is missing '${field}'",
+        ))
+    }
+    match present.as_u64() {
+        .Some(number) => .Ok(number)
+        .None => .Err(baseline_error(
+            "baseline directory '${directory}' field '${field}' must be a non-negative integer",
+        ))
+    }
+}
+
+/// Compares current per-directory counts against a baseline.
+pub fn compare_ratchet(
+    baseline: RatchetBaseline,
+    current: Map<str, DirectoryCounts>,
+) -> RatchetOutcome {
+    let regressions = Vec.new<DirectoryRegression>()
+    let violations = Vec.new<RatchetViolation>()
+    let baseline_keys = baseline.directories.keys()
+    baseline_keys.sort()
+    for directory in baseline_keys {
+        let base = match baseline.directories.get_view(directory.clone()) {
+            .Some(value) => value.clone()
+            .None => continue
+        }
+        let counts = match current.get_cloned(directory.clone()) {
+            .Some(value) => value
+            .None => {
+                violations.push(RatchetViolation {
+                    kind: "missing-directory".clone()
+                    directory: directory.clone()
+                    detail: "baseline directory with ${base.files} files and ${base.subtests} subtests is absent"
+                })
+                if base.pass > 0 {
+                    regressions.push(DirectoryRegression {
+                        directory: directory.clone()
+                        baseline_pass: base.pass
+                        current_pass: 0
+                    })
+                }
+                continue
+            }
+        }
+        if counts.files < base.files {
+            violations.push(RatchetViolation {
+                kind: "file-count-shrink".clone()
+                directory: directory.clone()
+                detail: "files shrank from ${base.files} to ${counts.files}"
+            })
+        }
+        if counts.subtests < base.subtests {
+            violations.push(RatchetViolation {
+                kind: "denominator-shrink".clone()
+                directory: directory.clone()
+                detail: "subtests shrank from ${base.subtests} to ${counts.subtests}"
+            })
+        }
+        if counts.pass < base.pass {
+            regressions.push(DirectoryRegression {
+                directory: directory.clone()
+                baseline_pass: base.pass
+                current_pass: counts.pass
+            })
+        }
+    }
+    violations.sort_by { left, right =>
+        match std.text.cmp(left.kind, right.kind) {
+            .Equal => match std.text.cmp(left.directory, right.directory) {
+                .Equal => std.text.cmp(left.detail, right.detail)
+                .Less => Ordering.Less
+                .Greater => Ordering.Greater
+            }
+            .Less => Ordering.Less
+            .Greater => Ordering.Greater
+        }
+    }
+    RatchetOutcome {
+        baseline: baseline.clone()
+        current: current.clone()
+        regressions: regressions
+        violations: violations
+    }
+}
+
+/// Serialises a ratchet outcome as deterministic pretty JSON for CI evidence.
+pub fn ratchet_json(outcome: RatchetOutcome) -> str {
+    let root = Map.new<str, ae.specgen.JsonValue>()
+    root.insert("schema", json_u64(RATCHET_SCHEMA))
+    root.insert("harness", ae.specgen.JsonValue.String(HARNESS_NAME.clone()))
+    root.insert("clean", ae.specgen.JsonValue.Bool(outcome.is_clean()))
+    root.insert(
+        "baseline",
+        directory_counts_json(outcome.baseline.directories.clone()),
+    )
+    root.insert("current", directory_counts_json(outcome.current.clone()))
+    let regressions = Vec.with_capacity<ae.specgen.JsonValue>(outcome.regressions.len())
+    for regression in outcome.regressions {
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert("directory", ae.specgen.JsonValue.String(regression.directory.clone()))
+        row.insert("baseline_pass", json_u64(regression.baseline_pass))
+        row.insert("current_pass", json_u64(regression.current_pass))
+        regressions.push(ae.specgen.JsonValue.Object(row))
+    }
+    root.insert("regressions", ae.specgen.JsonValue.Array(regressions))
+    let violations = Vec.with_capacity<ae.specgen.JsonValue>(outcome.violations.len())
+    for violation in outcome.violations {
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert("kind", ae.specgen.JsonValue.String(violation.kind.clone()))
+        row.insert("directory", ae.specgen.JsonValue.String(violation.directory.clone()))
+        row.insert("detail", ae.specgen.JsonValue.String(violation.detail.clone()))
+        violations.push(ae.specgen.JsonValue.Object(row))
+    }
+    root.insert("violations", ae.specgen.JsonValue.Array(violations))
+    let out = ae.specgen.to_json_string_pretty(ae.specgen.JsonValue.Object(root))
+    out.push("\n")
+    out
+}
+
+priv fn directory_counts_json(directories: Map<str, DirectoryCounts>) -> ae.specgen.JsonValue {
+    let rows = Map.new<str, ae.specgen.JsonValue>()
+    let keys = directories.keys()
+    keys.sort()
+    for directory in keys {
+        let counts = match directories.get_view(directory.clone()) {
+            .Some(value) => value.clone()
+            .None => continue
+        }
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert("files", json_u64(counts.files))
+        row.insert("subtests", json_u64(counts.subtests))
+        row.insert("pass", json_u64(counts.pass))
+        row.insert("fail", json_u64(counts.fail))
+        row.insert("error", json_u64(counts.error))
+        row.insert("unsupported", json_u64(counts.unsupported))
+        rows.insert(directory.clone(), ae.specgen.JsonValue.Object(row))
+    }
+    ae.specgen.JsonValue.Object(rows)
+}
+
+/// Renders the report as deterministic pretty JSON.
+pub fn report_json(report: RunReport) -> str {
+    let root = Map.new<str, ae.specgen.JsonValue>()
+    root.insert("schema", json_u64(1))
+    root.insert("harness", ae.specgen.JsonValue.String(HARNESS_NAME.clone()))
+    root.insert("tests", ae.specgen.JsonValue.String(report.tests.clone()))
+    root.insert(
+        "filter",
+        match report.filter {
+            .Some(value) => ae.specgen.JsonValue.String(value.clone())
+            .None => ae.specgen.JsonValue.Null
+        },
+    )
+    root.insert(
+        "limit",
+        match report.limit {
+            .Some(value) => json_u64(value)
+            .None => ae.specgen.JsonValue.Null
+        },
+    )
+    let files = Vec.with_capacity<ae.specgen.JsonValue>(report.files.len())
+    for file in report.files {
+        files.push(file_json(file))
+    }
+    root.insert("files", ae.specgen.JsonValue.Array(files))
+    root.insert("directories", directory_counts_json(report.directories.clone()))
+    let apis = Vec.with_capacity<ae.specgen.JsonValue>(report.missing_apis.len())
+    for api in report.missing_apis {
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert("name", ae.specgen.JsonValue.String(api.name.clone()))
+        row.insert("occurrences", json_u64(api.occurrences))
+        let api_files = Vec.with_capacity<ae.specgen.JsonValue>(api.files.len())
+        for file in api.files {
+            api_files.push(ae.specgen.JsonValue.String(file.clone()))
+        }
+        row.insert("files", ae.specgen.JsonValue.Array(api_files))
+        apis.push(ae.specgen.JsonValue.Object(row))
+    }
+    root.insert("missing_apis", ae.specgen.JsonValue.Array(apis))
+    let totals = report.totals.clone()
+    let totals_object = Map.new<str, ae.specgen.JsonValue>()
+    totals_object.insert("files_selected", json_u64(totals.files_selected))
+    totals_object.insert("files_executed", json_u64(totals.files_executed))
+    totals_object.insert("files_with_subtests", json_u64(totals.files_with_subtests))
+    totals_object.insert("subtests", json_u64(totals.subtests))
+    totals_object.insert("pass", json_u64(totals.pass))
+    totals_object.insert("fail", json_u64(totals.fail))
+    totals_object.insert("error", json_u64(totals.error))
+    totals_object.insert("unsupported", json_u64(totals.unsupported))
+    totals_object.insert(
+        "unresolved_unsupported",
+        json_u64(totals.unresolved_unsupported),
+    )
+    totals_object.insert(
+        "skipped_by_extension",
+        json_u64(totals.skipped_by_extension),
+    )
+    root.insert("totals", ae.specgen.JsonValue.Object(totals_object))
+    let out = ae.specgen.to_json_string_pretty(ae.specgen.JsonValue.Object(root))
+    out.push("\n")
+    out
+}
+
+priv fn file_json(file: FileResult) -> ae.specgen.JsonValue {
+    let object = Map.new<str, ae.specgen.JsonValue>()
+    object.insert("path", ae.specgen.JsonValue.String(file.path.clone()))
+    object.insert("executed_scripts", json_u64(file.executed_scripts))
+    object.insert("executed_externals", json_u64(file.executed_externals))
+    let skipped = Vec.new<ae.specgen.JsonValue>()
+    for url in file.skipped_externals() {
+        skipped.push(ae.specgen.JsonValue.String(url.clone()))
+    }
+    object.insert("skipped_external", ae.specgen.JsonValue.Array(skipped))
+    let externals = Vec.with_capacity<ae.specgen.JsonValue>(file.externals.len())
+    for include in file.externals {
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert("url", ae.specgen.JsonValue.String(include.url.clone()))
+        row.insert("ordinal", json_u64(include.ordinal))
+        row.insert(
+            "status",
+            ae.specgen.JsonValue.String(include.status.as_str().clone()),
+        )
+        match include.path {
+            .Some(path) => row.insert("path", ae.specgen.JsonValue.String(path.clone()))
+            .None => {}
+        }
+        externals.push(ae.specgen.JsonValue.Object(row))
+    }
+    object.insert("externals", ae.specgen.JsonValue.Array(externals))
+    let notes = Vec.with_capacity<ae.specgen.JsonValue>(file.notes.len())
+    for note in file.notes {
+        notes.push(ae.specgen.JsonValue.String(note.clone()))
+    }
+    object.insert("notes", ae.specgen.JsonValue.Array(notes))
+    let counts = Map.new<str, ae.specgen.JsonValue>()
+    let statuses: [SubtestStatus; 4] = [
+        SubtestStatus.Pass
+        SubtestStatus.Fail
+        SubtestStatus.Error
+        SubtestStatus.Unsupported
+    ]
+    for status in statuses {
+        counts.insert(
+            status.as_str(),
+            json_u64(file.count(status)),
+        )
+    }
+    object.insert("counts", ae.specgen.JsonValue.Object(counts))
+    let subtests = Vec.with_capacity<ae.specgen.JsonValue>(file.subtests.len())
+    for row in file.subtests {
+        let row_object = Map.new<str, ae.specgen.JsonValue>()
+        row_object.insert("name", ae.specgen.JsonValue.String(row.name.clone()))
+        row_object.insert(
+            "status",
+            ae.specgen.JsonValue.String(row.status.as_str().clone()),
+        )
+        row_object.insert("message", ae.specgen.JsonValue.String(row.message.clone()))
+        if !row.error_name.is_empty() {
+            row_object.insert(
+                "error_name",
+                ae.specgen.JsonValue.String(row.error_name.clone()),
+            )
+        }
+        subtests.push(ae.specgen.JsonValue.Object(row_object))
+    }
+    object.insert("subtests", ae.specgen.JsonValue.Array(subtests))
+    ae.specgen.JsonValue.Object(object)
+}
+
+priv fn json_u64(value: u64) -> ae.specgen.JsonValue {
+    ae.specgen.JsonValue.Number(value.to_f64())
+}
+
+// --- Small string/path helpers shared with the tests ---
+
+priv fn find_from_opt(text: str, needle: str, from: u64) -> Option<u64> {
+    let outcome = try std.text.find_from(text, needle, from)
+    match outcome {
+        .Ok(index) => .Some(index)
+        .Err(_) => .None
+    }
+}
+
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let outcome = try std.sys.Fs.stat(path)
+    match outcome {
+        .Ok(stat) => stat.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let outcome = try std.sys.Fs.stat(path)
+    match outcome {
+        .Ok(stat) => stat.kind == std.sys.FileKind.Dir
+        .Err(_) => false
+    }
+}

@@ -1,0 +1,4507 @@
+namespace ae.runtime
+
+//! Embedder DOM host backed by an ordered set of `ae.dom.Document`s.
+//!
+//! Spec: WHATWG DOM §4 and WHATWG HTML §7.3. The runtime owns the documents and
+//! the primary document's HTML skeleton (`html`/`body`); the JavaScript realm
+//! receives only opaque `u64` handles.
+//!
+//! # Handle layout
+//!
+//! A handle packs a document index and a node slot:
+//!
+//! ```text
+//! 63        48 47        32 31                0
+//! +-----------+-------------+------------------+
+//! | document  | generation  | index            |
+//! +-----------+-------------+------------------+
+//! ```
+//!
+//! `index` and `generation` are `ae.base.NodeSlot`s, so `ae-dom` still rejects
+//! a stale slot instead of aliasing a reused row. The generation is truncated
+//! to 16 bits: a truncated handle can only answer `InvalidNode` once its slot
+//! has been recycled more than 65,535 times, and can never name a different
+//! live node.
+//!
+//! # Documents
+//!
+//! Document 0 is the realm document (`RuntimeDomHost.new`); `DOMParser` and
+//! `document.implementation.createHTMLDocument` append further documents. A
+//! create/query call routes by the document handle the VM passes (or by the
+//! handle's own document, for node-scoped calls). Moving a node between
+//! documents is document adoption, which `ae-dom` does not express; the host
+//! reports `NotSupportedError` rather than corrupting either tree.
+//!
+//! Blood adaptation: `ae.dom.Document` is affine, so `RuntimeDomHost` owns the
+//! documents directly in `SharedDocuments` and exposes a copyable index token
+//! `DocumentRef` instead of `Rc<RefCell<Document>>`.
+
+/// Bit position of the document index in a packed handle.
+priv const DOM_DOCUMENT_SHIFT: u64 = 48
+/// Bit position of the slot generation in a packed handle.
+priv const DOM_GENERATION_SHIFT: u64 = 32
+/// Mask of one 16-bit document/generation field.
+priv const DOM_FIELD_MASK: u64 = 0xFFFF
+/// Highest number of documents one realm's host can hold. The 16-bit document
+/// field is the hard limit; a script that parses more documents than this gets a
+/// host error instead of a wrapped handle.
+priv const DOM_MAX_DOCUMENTS: u64 = 0x1_0000
+/// The XMLNS namespace, XML Names §3, used to recreate `xmlns` attributes.
+priv const DOM_XMLNS_NAMESPACE: str = "http://www.w3.org/2000/xmlns/"
+/// Namespace of the `parsererror` root (WHATWG DOM Parsing §3).
+priv const DOM_PARSERERROR_NAMESPACE: str = "http://www.mozilla.org/newlayout/xml/parsererror.xml"
+/// The HTML namespace, WHATWG Infra §6.
+priv const DOM_HTML_NAMESPACE_URI: str = "http://www.w3.org/1999/xhtml"
+/// SVG namespace URI (WHATWG DOM §4.5.1 `createDocument` content-type mapping).
+priv const DOM_SVG_NAMESPACE_URI: str = "http://www.w3.org/2000/svg"
+
+/// Web-exposed per-document metadata (WHATWG DOM §4.5: document type and
+/// content type). Index-aligned with `SharedDocuments.documents`; the tree
+/// itself stays in `ae-dom` while the embedding-facing classification lives
+/// here, where the parser and creator know which flavor they built.
+priv struct DocumentMeta {
+    /// Whether this is an HTML document (name lowercasing, `contentType`).
+    is_html: bool
+    /// Serialization of the document's content type (`contentType`).
+    content_type: str
+}
+
+/// Metadata for an HTML document served as `text/html`.
+priv fn dom_meta_html() -> DocumentMeta {
+    DocumentMeta {
+        is_html: true
+        content_type: "text/html"
+    }
+}
+
+/// Metadata for an XML document served as `content_type`.
+priv fn dom_meta_xml(content_type: str) -> DocumentMeta {
+    DocumentMeta {
+        is_html: false
+        content_type: content_type.clone()
+    }
+}
+
+/// The runtime documents shared between the realm host and the embedder.
+///
+/// Blood adaptation: instead of `Rc<RefCell<Document>>`, document 0 is the
+/// primary document and `DocumentRef` is an index into `documents`. `DOMParser`
+/// and `createHTMLDocument` append more.
+pub struct SharedDocuments {
+    priv documents: Vec<ae.dom.Document>
+    /// Per-document `DocumentMeta`, index-aligned with `documents`.
+    priv meta: Vec<DocumentMeta>
+    /// Nested browsing contexts (`iframe`, `object`): `(parent_doc, host_slot) -> (source, child_doc)`.
+    priv nested: Map<(u64, ae.base.NodeSlot), (str, u64)>
+    /// Active CSSOM rule overrides for `<style>`/`<link>` owners: `(doc_idx, owner_slot) -> css_text`.
+    priv cssom_sheet_overrides: Map<(u64, ae.base.NodeSlot), str>
+    /// Active `adoptedStyleSheets` per tree scope: `(doc_idx, shadow_host) -> parsed_sheets`.
+    priv adopted_sheets: Map<(u64, Option<ae.base.NodeSlot>), Vec<ae.css.Stylesheet>>
+    /// Connected HTML `<script>` elements the realm inserted through the host
+    /// and that still await classic-script preparation, in insertion order.
+    ///
+    /// Spec: WHATWG HTML §4.12.1. The host cannot re-enter the realm from a
+    /// mutation callback, so it records the element here and the window
+    /// prepares the batch at its next safe point.
+    priv pending_scripts: Vec<ae.base.NodeSlot>
+}
+
+/// The embedder-visible half of one installed document.
+///
+/// Rust used `Rc<RefCell<Document>>`; Blood owns the `Document` in
+/// `RuntimeDomHost` and this token names it by index.
+@derive(Copy, Eq)
+pub struct DocumentRef {
+    priv index: u64
+}
+
+/// The primary document token.
+pub fn DocumentRef.primary() -> DocumentRef {
+    DocumentRef { index: 0 }
+}
+
+/// Creates a document token for the document at `index`.
+pub fn DocumentRef.new(index: u64) -> DocumentRef {
+    DocumentRef { index: index }
+}
+
+/// Index of the referenced document in its host.
+pub fn DocumentRef.index(r#self: DocumentRef) -> u64 {
+    r#self.index
+}
+
+/// Shared "this document's computed style may be stale" signal.
+///
+/// Spec: WHATWG HTML, "update the rendering" (the style/recalc step) and
+/// CSSOM §5.2 (the style-recalculation boundary). The document has no retained
+/// computed-style table in this tier: every style consumer (CSSOM reads,
+/// `getBoundingClientRect`/`elementFromPoint`, layout for paint) rebuilds the
+/// cascade from the live tree. The flag is therefore an *eager-restyle hint*,
+/// not a cache validity bit.
+///
+/// Blood adaptation: Rust's `Rc<Cell<bool>>`/`Rc<Cell<u64>>` pair is a
+/// generation-tagged shared hot box; the handle is copyable.
+@derive(Copy)
+priv struct StyleInvalidationState {
+    dirty: bool
+    builds: u64
+}
+
+@derive(Copy, Eq)
+pub struct StyleInvalidation {
+    priv raw: u64
+}
+
+/// Creates a fresh, clean style-invalidation signal.
+pub fn StyleInvalidation.default() -> StyleInvalidation {
+    StyleInvalidation.new()
+}
+
+/// Creates a fresh, clean style-invalidation signal.
+pub fn StyleInvalidation.new() -> StyleInvalidation {
+    StyleInvalidation {
+        raw: std.hot.box_new_shared<StyleInvalidationState>(StyleInvalidationState {
+            dirty: false
+            builds: 0
+        })
+    }
+}
+
+/// Marks the document's computed style stale.
+pub fn StyleInvalidation.mark_dirty(r#self: StyleInvalidation) {
+    std.hot.with_box_mut<StyleInvalidationState, ()>(r#self.raw) { mut state =>
+        state.dirty = true
+    }
+}
+
+/// Whether a mutation or embedder signal arrived since the last build.
+pub fn StyleInvalidation.is_dirty(r#self: StyleInvalidation) -> bool {
+    std.hot.with_box<StyleInvalidationState, bool>(r#self.raw) { state =>
+        state.dirty
+    }
+}
+
+/// Records a successful full style build and clears the stale flag.
+pub fn StyleInvalidation.note_build(r#self: StyleInvalidation) {
+    std.hot.with_box_mut<StyleInvalidationState, ()>(r#self.raw) { mut state =>
+        if state.builds < std.u64.MAX {
+            state.builds += 1
+        }
+        state.dirty = false
+    }
+}
+
+/// Clears the stale flag after a full build performed outside this seam.
+///
+/// CSSOM and geometry reads rebuild the whole cascade through the document
+/// view; the eager rendering-update pass has nothing left to do, so it can
+/// skip the frame (CSSOM §5.2 style-recalculation boundary).
+pub fn StyleInvalidation.clear_dirty(r#self: StyleInvalidation) {
+    std.hot.with_box_mut<StyleInvalidationState, ()>(r#self.raw) { mut state =>
+        state.dirty = false
+    }
+}
+
+/// Number of full style passes performed through this seam.
+pub fn StyleInvalidation.builds(r#self: StyleInvalidation) -> u64 {
+    std.hot.with_box<StyleInvalidationState, u64>(r#self.raw) { state =>
+        state.builds
+    }
+}
+
+/// The embedder DOM host backed by its ordered document set.
+pub struct RuntimeDomHost {
+    /// The rendering view used by synchronous CSSOM and geometry reads.
+    pub view: RuntimeView
+    /// Owned documents, metadata, CSSOM overrides, nested contexts and script queue.
+    priv shared: SharedDocuments
+    /// The primary document's focused element, `None` while focus rests on the
+    /// viewport.
+    ///
+    /// Spec: WHATWG HTML §6.6.2, "focused area of the document". This is the
+    /// storage behind `document.activeElement` and the `focus`/`blur` event
+    /// sequence.
+    priv focused: Option<ae.base.NodeSlot>
+    /// `true` when the selection's focus precedes its anchor (Selection API
+    /// §Definition, "direction"). `ae-dom` stores the range in tree order, so
+    /// the direction lives beside it.
+    priv selection_backwards: bool
+    /// Host observers in creation order. The realm stores the returned index as
+    /// the opaque observer handle; the identifier itself is not representation-
+    /// stable across documents, so the host owns the mapping.
+    priv observers: Vec<ae.dom.ObserverId>
+    /// Shared eager-restyle hint with the window that owns this host.
+    priv style: StyleInvalidation
+}
+
+/// Creates the primary document with an `<html><body>` skeleton and its realm
+/// host.
+///
+/// A fresh document has only a document node. The runtime supplies the element
+/// child and body that `document.documentElement` and `document.body` require
+/// (WHATWG HTML §7.3), which no parser in this tier would otherwise create.
+///
+/// # Errors
+/// Returns `DomError` when the heap, a node, or a tree operation fails.
+pub fn RuntimeDomHost.new() -> Result<(RuntimeDomHost, DocumentRef), ae.dom.DomError> {
+    let document = ae.dom.Document.new()?
+    let root = document.root()
+    let html = document.create_element("html")?
+    document.append_child(root, html)?
+    let body = document.create_element("body")?
+    document.append_child(html, body)?
+    let documents = Vec.new<ae.dom.Document>()
+    documents.push(move document)
+    let meta = Vec.new<DocumentMeta>()
+    meta.push(dom_meta_html())
+    let shared = SharedDocuments {
+        documents: documents
+        meta: meta
+        nested: Map.new<(u64, ae.base.NodeSlot), (str, u64)>()
+        cssom_sheet_overrides: Map.new<(u64, ae.base.NodeSlot), str>()
+        adopted_sheets: Map.new<(u64, Option<ae.base.NodeSlot>), Vec<ae.css.Stylesheet>>()
+        pending_scripts: Vec.new<ae.base.NodeSlot>()
+    }
+    let host = RuntimeDomHost {
+        view: RuntimeView.Offline(OfflineView {})
+        shared: shared
+        focused: .None
+        selection_backwards: false
+        observers: Vec.new<ae.dom.ObserverId>()
+        style: StyleInvalidation.new()
+    }
+    .Ok((host, DocumentRef.primary()))
+}
+
+/// Creates the realm host around an already parsed XML document.
+///
+/// Unlike `RuntimeDomHost.new`, this constructor does not insert an HTML
+/// skeleton: the parsed document is the primary document exactly as supplied.
+/// Keeping construction here preserves the host/shared-table invariant that
+/// document zero and its metadata describe the same tree.
+///
+/// # Errors
+/// Returns `DomError` when the shared document table cannot be created.
+pub fn RuntimeDomHost.new_with_xml_document(
+    move document: ae.dom.Document,
+    content_type: str,
+) -> Result<(RuntimeDomHost, DocumentRef), ae.dom.DomError> {
+    let documents = Vec.new<ae.dom.Document>()
+    documents.push(move document)
+    let meta = Vec.new<DocumentMeta>()
+    meta.push(dom_meta_xml(content_type))
+    let shared = SharedDocuments {
+        documents: documents
+        meta: meta
+        nested: Map.new<(u64, ae.base.NodeSlot), (str, u64)>()
+        cssom_sheet_overrides: Map.new<(u64, ae.base.NodeSlot), str>()
+        adopted_sheets: Map.new<(u64, Option<ae.base.NodeSlot>), Vec<ae.css.Stylesheet>>()
+        pending_scripts: Vec.new<ae.base.NodeSlot>()
+    }
+    let host = RuntimeDomHost {
+        view: RuntimeView.Offline(OfflineView {})
+        shared: shared
+        focused: .None
+        selection_backwards: false
+        observers: Vec.new<ae.dom.ObserverId>()
+        style: StyleInvalidation.new()
+    }
+    .Ok((host, DocumentRef.primary()))
+}
+
+/// The shared eager-restyle hint, copied for the owning window.
+pub fn RuntimeDomHost.style_invalidation(r#self: RuntimeDomHost) -> StyleInvalidation {
+    r#self.style
+}
+
+/// Replaces the rendering view used by CSSOM and geometry reads.
+pub fn RuntimeDomHost.set_view(mut r#self: RuntimeDomHost, view: RuntimeView) {
+    r#self.view = view.clone()
+}
+
+/// Runs `body` with a read borrow of the primary document.
+pub fn RuntimeDomHost.with_primary_document<T>(
+    r#self: RuntimeDomHost,
+    body: (ae.dom.Document) -> T from { body },
+) -> T {
+    body(r#self.shared.documents[0])
+}
+
+/// Runs `body` with a mutable borrow of the primary document.
+pub fn RuntimeDomHost.with_primary_document_mut<T>(
+    mut r#self: RuntimeDomHost,
+    body: (mut ae.dom.Document) -> T from { body },
+) -> T {
+    body(mut r#self.shared.documents[0])
+}
+
+/// A borrowed view of the primary document.
+pub fn RuntimeDomHost.primary_document(
+    r#self: RuntimeDomHost,
+) -> view ae.dom.Document from { r#self } {
+    r#self.shared.documents[0]
+}
+
+/// The primary document's index token.
+pub fn RuntimeDomHost.document_ref(r#self: RuntimeDomHost) -> DocumentRef {
+    let _ = r#self
+    DocumentRef.primary()
+}
+
+// --- handle packing --------------------------------------------------------
+
+/// Packs `slot` from document `index`.
+priv fn dom_pack_in(index: u64, slot: ae.base.NodeSlot) -> u64 {
+    let document = index & DOM_FIELD_MASK
+    let generation = ae.base.NodeSlot.generation(slot).to_u64() & DOM_FIELD_MASK
+    (document << DOM_DOCUMENT_SHIFT)
+        | (generation << DOM_GENERATION_SHIFT)
+        | ae.base.NodeSlot.raw_index(slot).to_u64()
+}
+
+/// Packs a node slot into the opaque handle the realm stores.
+priv fn dom_pack(slot: ae.base.NodeSlot) -> u64 {
+    dom_pack_in(0, slot)
+}
+
+/// The slot of `handle` in its own document.
+priv fn dom_slot_of(handle: u64) -> ae.base.NodeSlot {
+    dom_unpack(handle).1
+}
+
+/// Unpacks a handle into its document index and node slot.
+///
+/// A forged document index cannot name another live document: the index is
+/// bounds-checked by `RuntimeDomHost.read_at`/`with_at`. A forged slot cannot
+/// name another live node because `ae-dom` compares both index and generation.
+priv fn dom_unpack(handle: u64) -> (u64, ae.base.NodeSlot) {
+    let document = (handle >> DOM_DOCUMENT_SHIFT) & DOM_FIELD_MASK
+    let generation = ((handle >> DOM_GENERATION_SHIFT) & DOM_FIELD_MASK).to_u32()
+    let index = (handle & 0xFFFF_FFFF).to_u32()
+    (document, ae.base.NodeSlot.new(index, generation))
+}
+
+/// Packs a node slot into the opaque handle the realm stores.
+///
+/// An embedder that installs this host and keeps the returned `DocumentRef`
+/// uses this pair to read handles in devtools mappings.
+pub fn node_handle(slot: ae.base.NodeSlot) -> u64 {
+    dom_pack(slot)
+}
+
+/// Unpacks a runtime handle into an `ae-dom` slot.
+pub fn node_slot(handle: u64) -> ae.base.NodeSlot {
+    dom_slot_of(handle)
+}
+
+/// Packs a primary-document slot into a handle.
+pub fn pack_primary(slot: ae.base.NodeSlot) -> u64 {
+    dom_pack(slot)
+}
+
+/// Packs an optional slot from `index`.
+priv fn dom_pack_option(index: u64, found: Option<ae.base.NodeSlot>) -> Option<u64> {
+    match found {
+        .Some(slot) => .Some(dom_pack_in(index, slot))
+        .None => .None
+    }
+}
+
+/// Packs a slot list from `index`.
+priv fn dom_pack_vec(index: u64, slots: Vec<ae.base.NodeSlot>) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(slots.len())
+    for i in 0..slots.len() {
+        out.push(dom_pack_in(index, slots[i]))
+    }
+    out
+}
+
+/// Unpacks an optional handle into a slot.
+priv fn dom_slot_option(handle: Option<u64>) -> Option<ae.base.NodeSlot> {
+    match handle {
+        .Some(value) => .Some(dom_slot_of(value))
+        .None => .None
+    }
+}
+
+/// Unknown-document host failure, matching the Rust message.
+priv fn dom_unknown_document_error() -> ae.js.vm.DomHostError {
+    ae.js.vm.DomHostError.NotFound("node handle names an unknown document")
+}
+
+/// Host report for a tree move that would need document adoption.
+///
+/// Spec: WHATWG DOM §4.2.3 "adopt". `ae-dom` rows belong to one heap, so this
+/// host cannot move a node to another document's tree.
+priv fn dom_cross_document() -> ae.js.vm.DomHostError {
+    ae.js.vm.DomHostError.NotSupported("moving a node between documents is not implemented")
+}
+
+/// Projects a tree failure onto the realm-facing `DomHostError`, so an
+/// embedder bridge and the realm host report the same DOM exception names.
+pub fn dom_host_error(error: ae.dom.DomError) -> ae.js.vm.DomHostError {
+    match error {
+        .TypeMismatch => {
+            ae.js.vm.DomHostError.TypeMismatch("node has the wrong DOM type for this operation")
+        }
+        .NotFound | .InvalidNode => {
+            ae.js.vm.DomHostError.NotFound("node is not in the expected parent")
+        }
+        .InvalidNodeType => {
+            ae.js.vm.DomHostError.InvalidNodeType("the node is not a valid boundary container")
+        }
+        .IndexSize => {
+            ae.js.vm.DomHostError.IndexSize("an offset is past the node or splits a Unicode scalar")
+        }
+        .WrongDocument => {
+            ae.js.vm.DomHostError.WrongDocument("the boundary points are in different trees")
+        }
+        .InvalidState => {
+            ae.js.vm.DomHostError.InvalidState("the node's current state cannot accept the operation")
+        }
+        .HierarchyRequest => {
+            ae.js.vm.DomHostError.HierarchyRequest("the tree would violate a DOM constraint")
+        }
+        .InvalidCharacter => {
+            ae.js.vm.DomHostError.InvalidCharacter("the name is not a valid DOM name")
+        }
+        .Namespace => {
+            ae.js.vm.DomHostError.Namespace("the namespace or qualified name is not valid")
+        }
+        .NotSupported => {
+            ae.js.vm.DomHostError.NotSupported("the operation is not supported for this node")
+        }
+        .Syntax => {
+            ae.js.vm.DomHostError.Host("invalid custom element name")
+        }
+        .Capacity => {
+            ae.js.vm.DomHostError.Host("DOM table index exhausted")
+        }
+        .SlotsExhausted => {
+            ae.js.vm.DomHostError.Host("node slot table exhausted")
+        }
+        .Poisoned => {
+            ae.js.vm.DomHostError.Host("DOM lock poisoned")
+        }
+        .Bindings(message) => {
+            let text = "WebIDL bindings: "
+            text.push(message)
+            ae.js.vm.DomHostError.Host(text)
+        }
+        .Gc(message) => {
+            let text = "GC error: "
+            text.push(message)
+            ae.js.vm.DomHostError.Host(text)
+        }
+    }
+}
+
+/// Maps a DOM result into a host result.
+priv fn dom_raise<T>(move result: Result<T, ae.dom.DomError>) -> Result<T, ae.js.vm.DomHostError> {
+    match result {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(dom_host_error(error))
+    }
+}
+
+/// Selector failures carry their own DOM exception name: the selector string is
+/// script input, so a parse failure is `SyntaxError` rather than a host bug.
+priv fn dom_selector_host_error(error: SelectorError) -> ae.js.vm.DomHostError {
+    match error {
+        .Syntax => {
+            ae.js.vm.DomHostError.Syntax("the selector is not a valid selector list")
+        }
+        .Dom(cause) => dom_host_error(cause)
+    }
+}
+
+// --- tree helpers ----------------------------------------------------------
+
+/// Collects `root`'s descendants in tree order, excluding `root` itself.
+priv fn dom_collect_preorder(
+    document: ae.dom.Document,
+    root: ae.base.NodeSlot,
+    mut found: Vec<ae.base.NodeSlot>,
+) -> Result<(), ae.dom.DomError> {
+    let child = document.first_child(root)?
+    while child is .Some(node) {
+        found.push(node)
+        dom_collect_preorder(document, node, mut found)?
+        child = document.next_sibling(node)?
+    }
+    .Ok(())
+}
+
+/// Whether `node` has the HTML namespace URI.
+priv fn dom_has_html_namespace(
+    document: ae.dom.Document,
+    node: ae.base.NodeSlot,
+) -> Result<bool, ae.dom.DomError> {
+    match document.element_namespace_uri(node)? {
+        .Some(uri) => .Ok(uri == DOM_HTML_NAMESPACE_URI)
+        .None => .Ok(false)
+    }
+}
+
+/// Whether `node` is an HTML element named `name`, WHATWG HTML §4.4.
+priv fn dom_is_html_element(
+    document: ae.dom.Document,
+    node: ae.base.NodeSlot,
+    name: str,
+) -> Result<bool, ae.dom.DomError> {
+    if document.node_type(node)? != 1 {
+        return .Ok(false)
+    }
+    if document.element_local_name(node)? != name {
+        return .Ok(false)
+    }
+    dom_has_html_namespace(document, node)
+}
+
+/// Whether `name` is one of HTML's listed form-associated local names,
+/// WHATWG HTML §4.10.18.1.
+priv fn dom_is_listed_form_name(name: str) -> bool {
+    match name {
+        "input" | "textarea" | "button" | "select" | "fieldset" | "object" | "output" => true
+        _ => false
+    }
+}
+
+/// Whether `node` is a listed form-associated element (HTML §4.10.18.1).
+priv fn dom_is_listed_form_associated(
+    document: ae.dom.Document,
+    node: ae.base.NodeSlot,
+) -> Result<bool, ae.dom.DomError> {
+    if document.node_type(node)? != 1 {
+        return .Ok(false)
+    }
+    .Ok(dom_is_listed_form_name(document.element_local_name(node)?))
+}
+
+/// HTML `script` elements in `node`'s subtree, following the child tree.
+///
+/// A document fragment contributes the children it is about to move, so the
+/// caller must collect before the insertion detaches them.
+priv fn dom_script_candidates(
+    document: ae.dom.Document,
+    node: ae.base.NodeSlot,
+) -> Result<Vec<ae.base.NodeSlot>, ae.dom.DomError> {
+    let descendants = Vec.new<ae.base.NodeSlot>()
+    dom_collect_preorder(document, node, mut descendants)?
+    let scripts = Vec.new<ae.base.NodeSlot>()
+    if dom_is_html_element(document, node, "script")? {
+        scripts.push(node)
+    }
+    for i in 0..descendants.len() {
+        let slot = descendants[i]
+        if dom_is_html_element(document, slot, "script")? {
+            scripts.push(slot)
+        }
+    }
+    .Ok(scripts)
+}
+
+/// First element child of `parent`, skipping doctypes and comments.
+priv fn dom_element_child(
+    document: ae.dom.Document,
+    parent: ae.base.NodeSlot,
+) -> Result<Option<ae.base.NodeSlot>, ae.dom.DomError> {
+    let child = document.first_child(parent)?
+    while child is .Some(node) {
+        if document.node_type(node)? == 1 {
+            return .Ok(.Some(node))
+        }
+        child = document.next_sibling(node)?
+    }
+    .Ok(.None)
+}
+
+/// The first `body` element child of the document element, skipping other nodes.
+priv fn dom_body_of(
+    document: ae.dom.Document,
+) -> Result<Option<ae.base.NodeSlot>, ae.dom.DomError> {
+    let html = match dom_element_child(document, document.root())? {
+        .Some(value) => value
+        .None => return .Ok(.None)
+    }
+    let child = document.first_child(html)?
+    while child is .Some(node) {
+        // WHATWG HTML §4.3.1. The body element is an HTML-namespace `body`
+        // (or frameset) child of the root `html` element. XML node names keep
+        // their lowercase source spelling, so this cannot compare `nodeName`
+        // with the uppercase form used by HTML documents.
+        if document.node_type(node)? == 1
+            && dom_has_html_namespace(document, node)?
+        {
+            let name = document.element_local_name(node)?
+            if name == "body" || name == "frameset" {
+                return .Ok(.Some(node))
+            }
+        }
+        child = document.next_sibling(node)?
+    }
+    .Ok(.None)
+}
+
+/// Whether `slot` is a focusable area (WHATWG HTML §6.6.2).
+///
+/// This tier has no layout, so "being rendered" and "not inert" reduce to
+/// shadow-including connectivity: an element can take focus only while it is in
+/// the document, including inside an open or closed shadow tree. The
+/// remaining clauses are the click-focusable element set, any element carrying a
+/// `tabindex` attribute, and the disabled/`input type=hidden` exclusions. A stale
+/// slot is not focusable; focus is a no-op rather than an error.
+priv fn dom_is_focusable(
+    document: ae.dom.Document,
+    slot: ae.base.NodeSlot,
+) -> Result<bool, ae.dom.DomError> {
+    let node_type = match document.node_type(slot) {
+        .Ok(value) => value
+        .Err(_) => return .Ok(false)
+    }
+    if node_type != 1 || !document.is_connected(slot)? {
+        return .Ok(false)
+    }
+    if document.element_namespace(slot)? != ae.html.Namespace.Html
+        || document.attribute(slot, "disabled")?.is_some()
+    {
+        return .Ok(false)
+    }
+    let name = document.element_local_name(slot)?
+    if name == "input" {
+        match document.attribute(slot, "type")? {
+            .Some(kind) => {
+                if std.text.eq_ignore_ascii_case(kind, "hidden") {
+                    return .Ok(false)
+                }
+            }
+            .None => {}
+        }
+    }
+    if name == "button" || name == "input" || name == "select" || name == "textarea" || name == "summary" {
+        return .Ok(true)
+    }
+    if (name == "a" || name == "area") && document.attribute(slot, "href")?.is_some() {
+        return .Ok(true)
+    }
+    .Ok(document.attribute(slot, "tabindex")?.is_some())
+}
+
+/// Whether replacing `node`'s children (or data) with `text` can change any
+/// element's *computed style*, as opposed to only layout.
+///
+/// Spec: Selectors Level 4 §13.1 — `:empty` is the only selector that depends
+/// on character data, and it ignores zero-length text nodes and comments.
+/// Element children are matched by structural selectors (`:nth-child`,
+/// `:first-child`, sibling combinators, `:has()`), so removing them is a style
+/// change. Replacing one non-empty text run with another keeps `:empty` false
+/// and cannot affect selector matching, so it only dirties layout.
+priv fn dom_text_replacement_invalidates_style(
+    document: ae.dom.Document,
+    node: ae.base.NodeSlot,
+    text: str,
+) -> Result<bool, ae.dom.DomError> {
+    match document.node_type(node)? {
+        1 => {
+            let had_text = false
+            let child = document.first_child(node)?
+            while child is .Some(slot) {
+                match document.node_type(slot)? {
+                    1 => return .Ok(true)
+                    3 | 4 => {
+                        if !document.character_data(slot)?.is_empty() {
+                            had_text = true
+                        }
+                    }
+                    _ => {}
+                }
+                child = document.next_sibling(slot)?
+            }
+            .Ok(had_text == text.is_empty())
+        }
+        3 | 4 => {
+            let had_text = !document.character_data(node)?.is_empty()
+            .Ok(had_text == text.is_empty())
+        }
+        // A comment or doctype is not matched by selectors and does not affect
+        // `:empty` (Selectors Level 4 §13.1).
+        _ => .Ok(false)
+    }
+}
+
+/// Whether inserting `child` into a tree can change computed style.
+///
+/// Spec: Selectors Level 4 §13.1. An element participates in structural
+/// matching; a non-empty text or CDATA node can flip an ancestor's `:empty`,
+/// while a comment, doctype, or zero-length text node cannot. A document
+/// fragment inserts all of its children, so it is always conservative.
+priv fn dom_node_insertion_invalidates_style(
+    document: ae.dom.Document,
+    child: ae.base.NodeSlot,
+) -> Result<bool, ae.dom.DomError> {
+    match document.node_type(child)? {
+        1 | 11 => .Ok(true)
+        3 | 4 => .Ok(!document.character_data(child)?.is_empty())
+        _ => .Ok(false)
+    }
+}
+
+/// Builds an HTML document from `text`.
+priv fn dom_html_document(text: str) -> Result<ae.dom.Document, ae.js.vm.DomHostError> {
+    let document = match ae.dom.Document.new() {
+        .Ok(value) => value
+        .Err(error) => return .Err(dom_host_error(error))
+    }
+    match document.set_document_html(text) {
+        .Ok(_) => .Ok(document)
+        .Err(error) => .Err(dom_host_error(error))
+    }
+}
+
+// --- XML import ------------------------------------------------------------
+
+/// Serializes an XML name back to its qualified form.
+priv fn dom_qualified_name(name: ae.xml.XmlName) -> str {
+    match name.prefix {
+        .Some(prefix) => {
+            let out = std.text.with_capacity(prefix.len() + 1 + name.local.len())
+            out.push(prefix)
+            out.push(":")
+            out.push(name.local)
+            out
+        }
+        .None => name.local.clone()
+    }
+}
+
+/// Appends character data, merging with a preceding text node.
+///
+/// Spec: WHATWG DOM §4.10. An XML parser may report one run of character data as
+/// several events; a DOM tree has no adjacent text nodes, so they coalesce.
+priv fn dom_append_text(
+    mut document: ae.dom.Document,
+    parent: ae.base.NodeSlot,
+    data: str,
+) -> Result<(), ae.dom.DomError> {
+    if data.is_empty() {
+        return .Ok(())
+    }
+    match document.last_child(parent)? {
+        .Some(last) => {
+            if document.node_type(last)? == 3 {
+                let merged = document.text_content(last)?
+                merged.push(data)
+                document.set_text_content(last, merged)?
+                return .Ok(())
+            }
+        }
+        .None => {}
+    }
+    let text = document.create_text(data)?
+    document.append_child(parent, text)?
+    .Ok(())
+}
+
+/// Imports one parsed XML document into `document`.
+///
+/// The event stream supplies the node sequence, doctype, and character data; the
+/// parser's tree supplies the namespace declarations the event shape does not
+/// carry, so `xmlns` attributes survive in the DOM. Processing instructions have
+/// no `ae-dom` node kind and are skipped; see the crate documentation.
+priv fn dom_import_xml(
+    mut document: ae.dom.Document,
+    events: [ae.xml.XmlEvent],
+    tree: ae.xml.XmlDocument,
+) -> Result<(), ae.dom.DomError> {
+    let root = document.root()
+    let parents = Vec.new<ae.base.NodeSlot>()
+    parents.push(root)
+    // Element nodes are created in start-tag order, so walking them in index
+    // order pairs each `StartElement` event with its source row.
+    let next_node = 0u64
+    let node_count = tree.node_count()
+    for event in events {
+        match event {
+            .StartElement { .. } => {
+                let source_node: Option<u64> = .None
+                while next_node < node_count {
+                    let node = next_node
+                    next_node += 1
+                    if tree.node_kind(node) == .Some(ae.xml.XmlNodeKind.Element) {
+                        source_node = .Some(node)
+                        break
+                    }
+                }
+                let source_index = match source_node {
+                    .Some(value) => value
+                    .None => return .Err(ae.dom.DomError.InvalidState)
+                }
+                let source = match tree.element(source_index) {
+                    .Some(value) => value
+                    .None => return .Err(ae.dom.DomError.InvalidState)
+                }
+                let element_name = dom_qualified_name(source.name.clone())
+                let element_uri: Option<str> = match source.name.r#namespace.clone() {
+                    .Some(value) => .Some(value)
+                    .None => .None
+                }
+                let element = document.create_element_ns_uri(element_uri, element_name)?
+                let attributes = source.attributes.clone()
+                for i in 0..attributes.len() {
+                    let attribute_name = dom_qualified_name(attributes[i].name.clone())
+                    let attribute_uri: Option<str> = match attributes[i].name.r#namespace.clone() {
+                        .Some(value) => .Some(value)
+                        .None => .None
+                    }
+                    let attribute_value = attributes[i].value.clone()
+                    document.set_attribute_ns(
+                        element,
+                        attribute_uri,
+                        attribute_name,
+                        attribute_value
+                    )?
+                }
+                let declarations = source.namespace_declarations.clone()
+                for i in 0..declarations.len() {
+                    let prefix_opt = declarations[i].0.clone()
+                    let ns_opt = declarations[i].1.clone()
+                    let attr_name = match prefix_opt {
+                        .Some(prefix) => {
+                            let name: str = ""
+                            name.push("xmlns:")
+                            name.push(prefix)
+                            name
+                        }
+                        .None => "xmlns"
+                    }
+                    let attr_value = match ns_opt {
+                        .Some(ns_value) => ns_value.clone()
+                        .None => ""
+                    }
+                    document.set_attribute_ns(
+                        element,
+                        .Some(DOM_XMLNS_NAMESPACE),
+                        attr_name,
+                        attr_value
+                    )?
+                }
+                let parent_index = match parents.get_view(parents.len() - 1) {
+                    .Some(value) => value.clone()
+                    .None => return .Err(ae.dom.DomError.InvalidState)
+                }
+                document.append_child(parent_index, element)?
+                parents.push(element)
+            }
+            .EndElement { .. } => {
+                let _ = parents.try_pop()
+            }
+            .Text(data) | .Cdata(data) => {
+                let parent = match parents.get_view(parents.len() - 1) {
+                    .Some(value) => value.clone()
+                    .None => return .Err(ae.dom.DomError.InvalidState)
+                }
+                dom_append_text(mut document, parent, data)?
+            }
+            .Comment(data) => {
+                let comment = document.create_comment(data)?
+                let parent = match parents.get_view(parents.len() - 1) {
+                    .Some(value) => value.clone()
+                    .None => return .Err(ae.dom.DomError.InvalidState)
+                }
+                document.append_child(parent, comment)?
+            }
+            .Doctype { name, public_id, system_id } => {
+                let public = match public_id {
+                    .Some(value) => value.clone()
+                    .None => ""
+                }
+                let system = match system_id {
+                    .Some(value) => value.clone()
+                    .None => ""
+                }
+                let doctype = document.create_document_type(name, public, system)?
+                document.append_child(root, doctype)?
+            }
+            .ProcessingInstruction { target, data } => {
+                if target != "xml" {
+                    let pi = document.create_processing_instruction(target, data)?
+                    let parent = match parents.get_view(parents.len() - 1) {
+                        .Some(value) => value.clone()
+                        .None => return .Err(ae.dom.DomError.InvalidState)
+                    }
+                    document.append_child(parent, pi)?
+                }
+            }
+            .StartDocument | .EndDocument => {}
+        }
+    }
+    .Ok(())
+}
+
+/// Rebuilds the document with a `parsererror` root for malformed XML.
+///
+/// Spec: WHATWG DOM Parsing §3: a parser error yields a document whose root
+/// element is `parsererror` in
+/// `http://www.mozilla.org/newlayout/xml/parsererror.xml`, carrying the error
+/// message as text.
+priv fn dom_parser_error_document(message: str) -> Result<ae.dom.Document, ae.js.vm.DomHostError> {
+    let document = match ae.dom.Document.new() {
+        .Ok(value) => value
+        .Err(error) => return .Err(dom_host_error(error))
+    }
+    let root = document.root()
+    let element = match dom_raise(document.create_element_ns_uri(
+        .Some(DOM_PARSERERROR_NAMESPACE),
+        "parsererror"
+    )) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let text = match dom_raise(document.create_text(message)) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match dom_raise(document.append_child(element, text)) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(error)
+    }
+    match dom_raise(document.append_child(root, element)) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(error)
+    }
+    .Ok(document)
+}
+
+/// Parses an XHTML document.
+///
+/// XHTML is XML. A `<style>` element's `<![CDATA[ ... ]]>` is character data,
+/// not CSS source text. A well-formedness error is returned to the caller;
+/// `DOMParser` still turns that error into a `parsererror` document.
+///
+/// Spec: XML 1.0 §2.7 (CDATA sections), WHATWG DOM Parsing §3.
+///
+/// # Errors
+/// Returns the XML parser's message, or a DOM error if the tree cannot be imported.
+pub fn document_from_xhtml(text: str) -> Result<ae.dom.Document, str> {
+    let parser = ae.xml.XmlParser.new(text)
+    let events = Vec.new<ae.xml.XmlEvent>()
+    loop {
+        match try parser.next_event() {
+            .Ok(.Some(event)) => events.push(move event)
+            .Ok(.None) => break
+            .Err(error) => return .Err(std.text.show(error))
+        }
+    }
+    let document = match ae.dom.Document.new() {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    match dom_import_xml(mut document, events, parser.document()) {
+        .Ok(_) => .Ok(document)
+        .Err(error) => .Err(std.text.show(error))
+    }
+}
+
+/// Parses XML into a fresh `Document`, or a `parsererror` document.
+///
+/// Spec: WHATWG DOM Parsing §3. XML well-formedness failures are reported as
+/// a document whose root is a `parsererror` element, never as an exception.
+priv fn dom_xml_document(text: str) -> Result<ae.dom.Document, ae.js.vm.DomHostError> {
+    let parser = ae.xml.XmlParser.new(text)
+    let events = Vec.new<ae.xml.XmlEvent>()
+    loop {
+        match try parser.next_event() {
+            .Ok(.Some(event)) => events.push(move event)
+            .Ok(.None) => break
+            .Err(error) => return dom_parser_error_document(std.text.show(error))
+        }
+    }
+    let document = match ae.dom.Document.new() {
+        .Ok(value) => value
+        .Err(error) => return .Err(dom_host_error(error))
+    }
+    match dom_import_xml(mut document, events, parser.document()) {
+        .Ok(_) => .Ok(document)
+        .Err(error) => .Err(dom_host_error(error))
+    }
+}
+
+/// Shadow root mode name as the VM exposes it.
+priv fn dom_shadow_mode_name(mode: ae.html.ShadowRootMode) -> str {
+    match mode {
+        .Open => "open"
+        .Closed => "closed"
+    }
+}
+
+/// Slot assignment mode name as the VM exposes it.
+priv fn dom_slot_assignment_name(mode: ae.html.SlotAssignmentMode) -> str {
+    match mode {
+        .Named => "named"
+        .Manual => "manual"
+    }
+}
+
+/// Unpacks the opaque live-range handle the VM passes back verbatim.
+priv fn dom_range_id(handle: u64) -> ae.dom.LiveRangeId {
+    ae.dom.LiveRangeId.unpacked(handle)
+}
+
+/// The spec's -1/0/1 comparison result (WHATWG DOM §5.6).
+priv fn dom_ordering_code(ordering: Ordering) -> i8 {
+    match ordering {
+        .Less => -1
+        .Equal => 0
+        .Greater => 1
+    }
+}
+
+/// Converts a validated DOM attribute into the VM's detached attribute value.
+priv fn dom_js_attribute(attribute: ae.dom.AttributeValue) -> ae.js.vm.AttributeValue {
+    ae.js.vm.AttributeValue {
+        name: attribute.name.clone()
+        local_name: attribute.local_name.clone()
+        prefix: attribute.prefix.clone()
+        r#namespace: attribute.r#namespace.clone()
+        value: attribute.value.clone()
+    }
+}
+
+/// Converts a validated DOM attribute's identity into a host attribute name.
+priv fn dom_js_attribute_name(attribute: ae.dom.AttributeValue) -> ae.js.vm.AttributeName {
+    ae.js.vm.AttributeName {
+        name: attribute.name.clone()
+        local_name: attribute.local_name.clone()
+        prefix: attribute.prefix.clone()
+        r#namespace: attribute.r#namespace.clone()
+    }
+}
+
+/// Metadata for the document at `index`, or `NotFoundError` for a forged handle.
+priv fn RuntimeDomHost.meta_at(
+    r#self: RuntimeDomHost,
+    index: u64,
+) -> Result<DocumentMeta, ae.js.vm.DomHostError> {
+    match r#self.shared.meta.get_view(index) {
+        .Some(meta) => .Ok(DocumentMeta {
+            is_html: meta.is_html
+            content_type: meta.content_type.clone()
+        })
+        .None => .Err(dom_unknown_document_error())
+    }
+}
+
+/// Runs a mutable DOM operation at `index`, mapping failures to host errors.
+priv fn RuntimeDomHost.with_at<T>(
+    mut r#self: RuntimeDomHost,
+    index: u64,
+    call: (mut ae.dom.Document) -> Result<T, ae.dom.DomError> from { call },
+) -> Result<T, ae.js.vm.DomHostError> {
+    if index >= r#self.shared.documents.len() {
+        return .Err(dom_unknown_document_error())
+    }
+    dom_raise(call(mut r#self.shared.documents[index]))
+}
+
+/// Runs a read-only DOM operation at `index`, mapping failures to host errors.
+priv fn RuntimeDomHost.read_at<T>(
+    r#self: RuntimeDomHost,
+    index: u64,
+    call: (ae.dom.Document) -> Result<T, ae.dom.DomError> from { call },
+) -> Result<T, ae.js.vm.DomHostError> {
+    if index >= r#self.shared.documents.len() {
+        return .Err(dom_unknown_document_error())
+    }
+    dom_raise(call(r#self.shared.documents[index]))
+}
+
+/// Read-only borrow for calls that already report `DomHostError`.
+priv fn RuntimeDomHost.read_host_at<T>(
+    r#self: RuntimeDomHost,
+    index: u64,
+    call: (ae.dom.Document) -> Result<T, ae.js.vm.DomHostError> from { call },
+) -> Result<T, ae.js.vm.DomHostError> {
+    if index >= r#self.shared.documents.len() {
+        return .Err(dom_unknown_document_error())
+    }
+    call(r#self.shared.documents[index])
+}
+
+/// Runs a mutable DOM operation on the primary document.
+priv fn RuntimeDomHost.with<T>(
+    mut r#self: RuntimeDomHost,
+    call: (mut ae.dom.Document) -> Result<T, ae.dom.DomError> from { call },
+) -> Result<T, ae.js.vm.DomHostError> {
+    r#self.with_at(0, call)
+}
+
+/// Runs a read-only DOM operation on the primary document.
+priv fn RuntimeDomHost.read<T>(
+    r#self: RuntimeDomHost,
+    call: (ae.dom.Document) -> Result<T, ae.dom.DomError> from { call },
+) -> Result<T, ae.js.vm.DomHostError> {
+    r#self.read_at(0, call)
+}
+
+/// Drops any CSSOM stylesheet override for `(index, slot)`.
+priv fn RuntimeDomHost.clear_sheet_override(
+    mut r#self: RuntimeDomHost,
+    index: u64,
+    slot: ae.base.NodeSlot,
+) {
+    let _ = r#self.shared.cssom_sheet_overrides.remove((index, slot))
+}
+
+/// Queues the HTML `script` elements of a host insertion that just landed
+/// in the primary document.
+///
+/// Spec: WHATWG HTML §4.12.1, "when a script element becomes connected".
+/// The realm cannot re-enter itself from inside `appendChild`, so the
+/// element is recorded here and prepared by
+/// `WindowProxy.run_pending_scripts_with` or the next evaluation. A queue
+/// failure is a host error, never a silent skip: the page would otherwise
+/// lose the script without a report.
+priv fn RuntimeDomHost.note_inserted_scripts(
+    mut r#self: RuntimeDomHost,
+    index: u64,
+    candidates: [ae.base.NodeSlot],
+) -> Result<(), ae.js.vm.DomHostError> {
+    if index != 0 || candidates.len() == 0 {
+        return .Ok(())
+    }
+    let connected = Vec.new<ae.base.NodeSlot>()
+    match r#self.read_at(index, { document =>
+        let found = Vec.new<ae.base.NodeSlot>()
+        for i in 0..candidates.len() {
+            let slot = candidates[i]
+            if document.is_connected(slot)? {
+                found.push(slot)
+            }
+        }
+        .Ok(found)
+    }) {
+        .Ok(found) => {
+            for i in 0..found.len() {
+                connected.push(found[i])
+            }
+        }
+        .Err(error) => return .Err(error)
+    }
+    if connected.is_empty() {
+        return .Ok(())
+    }
+    for i in 0..connected.len() {
+        r#self.queue_pending_script(connected[i])
+    }
+    .Ok(())
+}
+
+/// CSSOM state for document `index`.
+priv fn RuntimeDomHost.cssom_state_for_doc(
+    r#self: RuntimeDomHost,
+    index: u64,
+) -> Result<(Map<ae.base.NodeSlot, str>, AdoptedSheetMap), ae.js.vm.DomHostError> {
+    let overrides = Map.new<ae.base.NodeSlot, str>()
+    r#self.shared.cssom_sheet_overrides.for_each { key, css =>
+        if key.0 == index {
+            overrides.insert(key.1, css.clone())
+        }
+    }
+    let adopted = AdoptedSheetMap.new()
+    r#self.shared.adopted_sheets.for_each { key, sheets =>
+        if key.0 == index {
+            adopted.insert(key.1, sheets.clone())
+        }
+    }
+    .Ok((overrides, adopted))
+}
+
+/// Appends `document` and returns its document-node handle.
+priv fn RuntimeDomHost.push(
+    mut r#self: RuntimeDomHost,
+    move document: ae.dom.Document,
+    move meta: DocumentMeta,
+) -> Result<u64, ae.js.vm.DomHostError> {
+    if r#self.shared.documents.len() >= DOM_MAX_DOCUMENTS {
+        return .Err(ae.js.vm.DomHostError.Host(
+            "this realm already owns the maximum number of documents"
+        ))
+    }
+    let index = r#self.shared.documents.len()
+    let root = document.root()
+    r#self.shared.documents.push(move document)
+    r#self.shared.meta.push(move meta)
+    .Ok(dom_pack_in(index, root))
+}
+
+/// Resolves the opaque observer handle the realm stores.
+priv fn RuntimeDomHost.observer(
+    r#self: RuntimeDomHost,
+    handle: u64,
+) -> Result<ae.dom.ObserverId, ae.js.vm.DomHostError> {
+    match r#self.observers.get_cloned(handle) {
+        .Some(observer) => .Ok(observer)
+        .None => .Err(ae.js.vm.DomHostError.NotFound("unknown mutation observer"))
+    }
+}
+
+/// Clears the primary document's nested contexts, CSSOM state and script queue.
+pub fn RuntimeDomHost.clear_primary_nested(mut r#self: RuntimeDomHost) {
+    r#self.shared.nested.retain { key, _value => key.0 != 0 }
+    r#self.shared.cssom_sheet_overrides.retain { key, _value => key.0 != 0 }
+    r#self.shared.adopted_sheets.retain { key, _value => key.0 != 0 }
+    // The queued elements belong to the replaced tree; their slots are
+    // stale once the new document body is installed.
+    r#self.shared.pending_scripts.clear()
+}
+
+/// Records `slot` for classic-script preparation unless it is already queued.
+pub fn RuntimeDomHost.queue_pending_script(
+    mut r#self: RuntimeDomHost,
+    slot: ae.base.NodeSlot,
+) {
+    if !r#self.shared.pending_scripts.contains(slot) {
+        r#self.shared.pending_scripts.push(slot)
+    }
+}
+
+/// Removes every queued script element, in insertion order.
+pub fn RuntimeDomHost.take_pending_scripts(
+    mut r#self: RuntimeDomHost,
+) -> Vec<ae.base.NodeSlot> {
+    std.mem.take(mut r#self.shared.pending_scripts)
+}
+
+/// Puts retained script elements back in the queue in their original order.
+pub fn RuntimeDomHost.requeue_pending_scripts(
+    mut r#self: RuntimeDomHost,
+    slots: Vec<ae.base.NodeSlot>,
+) {
+    for i in 0..slots.len() {
+        r#self.queue_pending_script(slots[i])
+    }
+}
+
+/// Whether `host_slot` already has `source` attached as its nested document.
+pub fn RuntimeDomHost.has_nested_source(
+    r#self: RuntimeDomHost,
+    host_slot: ae.base.NodeSlot,
+    source: str,
+) -> bool {
+    match r#self.shared.nested.get_view((0, host_slot)) {
+        .Some(entry) => entry.0 == source
+        .None => false
+    }
+}
+
+/// Attaches a nested document (`iframe` / `object`) to `host_slot` unless
+/// `source` is already loaded on that slot.
+///
+/// Blood adaptation: owns `child` directly instead of sharing an
+/// `Rc<RefCell<Document>>`; returns the `DocumentRef` token for its row.
+pub fn RuntimeDomHost.attach_nested_document(
+    mut r#self: RuntimeDomHost,
+    host_slot: ae.base.NodeSlot,
+    source: str,
+    move child: ae.dom.Document,
+) -> Result<(DocumentRef, bool), ae.dom.DomError> {
+    let matched_index: u64 = std.u64.MAX
+    match r#self.shared.nested.get_view((0, host_slot)) {
+        .Some(entry) => {
+            if entry.0 == source && entry.1 < r#self.shared.documents.len() {
+                matched_index = entry.1
+            }
+        }
+        .None => {}
+    }
+    if matched_index != std.u64.MAX {
+        return .Ok((DocumentRef.new(matched_index), false))
+    }
+    if r#self.shared.documents.len() >= DOM_MAX_DOCUMENTS {
+        return .Err(ae.dom.DomError.InvalidState)
+    }
+    let child_idx = r#self.shared.documents.len()
+    r#self.shared.documents.push(move child)
+    r#self.shared.meta.push(dom_meta_html())
+    r#self.shared.nested.insert((0, host_slot), (source.clone(), child_idx))
+    .Ok((DocumentRef.new(child_idx), true))
+}
+
+/// All CSSOM overrides and adopted sheet maps for the primary document.
+pub fn RuntimeDomHost.primary_cssom_state(
+    r#self: RuntimeDomHost,
+) -> (Map<ae.base.NodeSlot, str>, AdoptedSheetMap) {
+    match r#self.cssom_state_for_doc(0) {
+        .Ok(state) => state
+        .Err(_) => (Map.new<ae.base.NodeSlot, str>(), AdoptedSheetMap.new())
+    }
+}
+
+/// Maps a DOM slot result into a packed handle at `index`.
+priv fn dom_pack_result(
+    move result: Result<ae.base.NodeSlot, ae.js.vm.DomHostError>,
+    index: u64,
+) -> Result<u64, ae.js.vm.DomHostError> {
+    match result {
+        .Ok(slot) => .Ok(dom_pack_in(index, slot))
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Maps an optional DOM slot result into an optional packed handle at `index`.
+priv fn dom_pack_option_result(
+    move result: Result<Option<ae.base.NodeSlot>, ae.js.vm.DomHostError>,
+    index: u64,
+) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+    match result {
+        .Ok(found) => .Ok(dom_pack_option(index, found))
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Maps a DOM slot-list result into packed handles at `index`.
+priv fn dom_pack_vec_result(
+    move result: Result<Vec<ae.base.NodeSlot>, ae.js.vm.DomHostError>,
+    index: u64,
+) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+    match result {
+        .Ok(slots) => .Ok(dom_pack_vec(index, slots))
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Runs a host-error-returning mutable DOM operation at `index`.
+priv fn RuntimeDomHost.with_host_at<T>(
+    mut r#self: RuntimeDomHost,
+    index: u64,
+    call: (mut ae.dom.Document) -> Result<T, ae.js.vm.DomHostError> from { call },
+) -> Result<T, ae.js.vm.DomHostError> {
+    if index >= r#self.shared.documents.len() {
+        return .Err(dom_unknown_document_error())
+    }
+    call(mut r#self.shared.documents[index])
+}
+
+/// Shadow-including element traversal for a scope.
+priv fn dom_shadow_including_elements(
+    document: ae.dom.Document,
+    index: u64,
+    scope: ae.base.NodeSlot,
+) -> Result<Vec<u64>, ae.dom.DomError> {
+    let ordered = Vec.new<u64>()
+    let stack = Vec.new<ae.base.NodeSlot>()
+    stack.push(scope)
+    while stack.try_pop() is .Some(node) {
+        if document.node_type(node)? == 1 {
+            ordered.push(dom_pack_in(index, node))
+        }
+        let children = Vec.new<ae.base.NodeSlot>()
+        let child = document.first_child(node)?
+        while child is .Some(current) {
+            children.push(current)
+            child = document.next_sibling(current)?
+        }
+        let count = children.len()
+        for i in 0..count {
+            stack.push(children[count - 1 - i])
+        }
+        if document.node_type(node)? == 1 {
+            match document.shadow_root_for_rendering(node)? {
+                .Some(shadow) => stack.push(shadow)
+                .None => {}
+            }
+        }
+    }
+    .Ok(ordered)
+}
+
+/// Child nodes of `parent` in tree order.
+priv fn dom_children_of(
+    document: ae.dom.Document,
+    parent: ae.base.NodeSlot,
+) -> Result<Vec<ae.base.NodeSlot>, ae.dom.DomError> {
+    let children = Vec.new<ae.base.NodeSlot>()
+    let child = document.first_child(parent)?
+    while child is .Some(node) {
+        children.push(node)
+        child = document.next_sibling(node)?
+    }
+    .Ok(children)
+}
+
+/// Every HTML `form` element in the primary document, in tree order.
+priv fn dom_forms(
+    document: ae.dom.Document,
+) -> Result<Vec<ae.base.NodeSlot>, ae.dom.DomError> {
+    let nodes = Vec.new<ae.base.NodeSlot>()
+    dom_collect_preorder(document, document.root(), mut nodes)?
+    let forms = Vec.new<ae.base.NodeSlot>()
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if dom_is_html_element(document, node, "form")? {
+            forms.push(node)
+        }
+    }
+    .Ok(forms)
+}
+
+/// Listed elements whose owner is `form`, scanning the tree that contains it.
+priv fn dom_form_controls(
+    mut document: ae.dom.Document,
+    form: ae.base.NodeSlot,
+) -> Result<Vec<ae.base.NodeSlot>, ae.dom.DomError> {
+    let root = form
+    while document.parent(root)? is .Some(parent) {
+        root = parent
+    }
+    let nodes = Vec.new<ae.base.NodeSlot>()
+    dom_collect_preorder(document, root, mut nodes)?
+    let controls = Vec.new<ae.base.NodeSlot>()
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if !dom_is_listed_form_associated(document, node)? {
+            continue
+        }
+        match document.form_owner(node)? {
+            .Some(owner) => {
+                if owner == form {
+                    controls.push(node)
+                }
+            }
+            .None => {}
+        }
+    }
+    .Ok(controls)
+}
+
+/// Recomputes primary-document style including CSSOM overrides and adopted sheets.
+pub fn RuntimeDomHost.styles_with_cssom_primary(
+    mut r#self: RuntimeDomHost,
+    overrides: Map<ae.base.NodeSlot, str>,
+    adopted: AdoptedSheetMap,
+) -> Result<ae.render.tree.StyleMap, ae.js.vm.DomHostError> {
+    let view = r#self.view.clone()
+    r#self.with_host_at(0, { mut document =>
+        view.styles_with_cssom(mut document, overrides, adopted)
+    })
+}
+
+impl ae.js.vm.DomHost for RuntimeDomHost {
+    fn create_element(mut r#self: RuntimeDomHost, name: str) -> Result<u64, ae.js.vm.DomHostError> {
+        dom_pack_result(
+            r#self.with { mut document => document.create_element(name) },
+            0
+        )
+    }
+
+    fn create_element_in(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+        name: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        dom_pack_result(
+            r#self.with_at(index, { mut target => target.create_element(name) }),
+            index
+        )
+    }
+
+    fn create_element_xml_in(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+        name: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        let xhtml = match r#self.meta_at(index) {
+            .Ok(meta) => meta.content_type == "application/xhtml+xml"
+            .Err(_) => false
+        }
+        dom_pack_result(
+            r#self.with_at(index, { mut target =>
+                if xhtml {
+                    // WHATWG DOM §4.5. An `application/xhtml+xml` document is XML
+                    // for casing, but `createElement` still uses the HTML namespace.
+                    target.create_element_ns_uri(.Some(DOM_HTML_NAMESPACE_URI), name)
+                } else {
+                    target.create_element_xml(name)
+                }
+            }),
+            index
+        )
+    }
+
+    fn create_element_ns(
+        mut r#self: RuntimeDomHost,
+        r#namespace: Option<str>,
+        qualified_name: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        dom_pack_result(
+            r#self.with { mut document =>
+                document.create_element_ns_uri(r#namespace, qualified_name)
+            },
+            0
+        )
+    }
+
+    fn create_element_ns_in(
+        mut r#self: RuntimeDomHost,
+        document_handle: u64,
+        r#namespace: Option<str>,
+        qualified_name: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document_handle)
+        dom_pack_result(
+            r#self.with_at(index, { mut document =>
+                document.create_element_ns_uri(r#namespace, qualified_name)
+            }),
+            index
+        )
+    }
+
+    fn create_text(mut r#self: RuntimeDomHost, data: str) -> Result<u64, ae.js.vm.DomHostError> {
+        dom_pack_result(
+            r#self.with { mut document => document.create_text(data) },
+            0
+        )
+    }
+
+    fn create_text_in(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+        data: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        dom_pack_result(
+            r#self.with_at(index, { mut target => target.create_text(data) }),
+            index
+        )
+    }
+
+    fn create_document_fragment(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        dom_pack_result(
+            r#self.with { mut document => document.create_document_fragment() },
+            0
+        )
+    }
+
+    fn create_document_fragment_in(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        dom_pack_result(
+            r#self.with_at(index, { mut target => target.create_document_fragment() }),
+            index
+        )
+    }
+
+    fn create_comment(mut r#self: RuntimeDomHost, data: str) -> Result<u64, ae.js.vm.DomHostError> {
+        dom_pack_result(
+            r#self.with { mut document => document.create_comment(data) },
+            0
+        )
+    }
+
+    fn create_comment_in(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+        data: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        dom_pack_result(
+            r#self.with_at(index, { mut target => target.create_comment(data) }),
+            index
+        )
+    }
+
+    fn create_processing_instruction_in(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+        target: str,
+        data: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        dom_pack_result(
+            r#self.with_at(index, { mut doc => doc.create_processing_instruction(target, data) }),
+            index
+        )
+    }
+
+    fn processing_instruction_target(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.processing_instruction_target(slot) })
+    }
+
+    fn set_html_unsafe(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        html: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.with_at(index, { mut doc => doc.set_html_unsafe(slot, html) })?
+        r#self.style.mark_dirty()
+        r#self.clear_sheet_override(index, slot)
+        .Ok(())
+    }
+
+    fn drain_details_toggles(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<Vec<(u64, str, str)>, ae.js.vm.DomHostError> {
+        let count = r#self.shared.documents.len()
+        let out = Vec.new<(u64, str, str)>()
+        for index in 0..count {
+            let toggles = match r#self.with_at(index, { mut doc =>
+                .Ok(doc.drain_details_toggles_for_host())
+            }) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            for i in 0..toggles.len() {
+                let toggle = toggles[i].clone()
+                out.push((
+                    dom_pack_in(index, toggle.element),
+                    toggle.old_state.clone(),
+                    toggle.new_state.clone()
+                ))
+            }
+        }
+        .Ok(out)
+    }
+
+    fn create_document_type(
+        mut r#self: RuntimeDomHost,
+        name: str,
+        public_id: str,
+        system_id: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        dom_pack_result(
+            r#self.with { mut document =>
+                document.create_document_type(name, public_id, system_id)
+            },
+            0
+        )
+    }
+
+    fn create_document_type_in(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+        name: str,
+        public_id: str,
+        system_id: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        dom_pack_result(
+            r#self.with_at(index, { mut target =>
+                target.create_document_type(name, public_id, system_id)
+            }),
+            index
+        )
+    }
+
+    fn parse_html_document(
+        mut r#self: RuntimeDomHost,
+        text: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let document = dom_html_document(text)?
+        r#self.push(move document, dom_meta_html())
+    }
+
+    fn parse_xml_document(
+        mut r#self: RuntimeDomHost,
+        text: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let document = dom_xml_document(text)?
+        r#self.push(move document, dom_meta_xml("application/xml"))
+    }
+
+    fn create_html_document(
+        mut r#self: RuntimeDomHost,
+        title: Option<str>,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let document = match ae.dom.Document.new() {
+            .Ok(value) => value
+            .Err(error) => return .Err(dom_host_error(error))
+        }
+        let root = document.root()
+        let doctype = match dom_raise(document.create_document_type("html", "", "")) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        match dom_raise(document.append_child(root, doctype)) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        let html = match dom_raise(document.create_element("html")) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        match dom_raise(document.append_child(root, html)) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        let head = match dom_raise(document.create_element("head")) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        match dom_raise(document.append_child(html, head)) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        let body = match dom_raise(document.create_element("body")) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        match dom_raise(document.append_child(html, body)) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        match title {
+            .Some(value) => {
+                let element = match dom_raise(document.create_element("title")) {
+                    .Ok(found) => found
+                    .Err(error) => return .Err(error)
+                }
+                let text = match dom_raise(document.create_text(value)) {
+                    .Ok(found) => found
+                    .Err(error) => return .Err(error)
+                }
+                match dom_raise(document.append_child(element, text)) {
+                    .Ok(_) => {}
+                    .Err(error) => return .Err(error)
+                }
+                match dom_raise(document.append_child(head, element)) {
+                    .Ok(_) => {}
+                    .Err(error) => return .Err(error)
+                }
+            }
+            .None => {}
+        }
+        r#self.push(move document, dom_meta_html())
+    }
+
+    fn append_child(
+        mut r#self: RuntimeDomHost,
+        parent: u64,
+        child: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, parent_slot) = dom_unpack(parent)
+        let (child_document, child_slot) = dom_unpack(child)
+        if child_document != index {
+            return .Err(dom_cross_document())
+        }
+        // Collected before the insertion: a fragment detaches its children as
+        // it moves them, so the subtree is only readable now.
+        let scripts = match r#self.read_at(index, { document =>
+            dom_script_candidates(document, child_slot)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let style_changed = match r#self.read_at(index, { document =>
+            dom_node_insertion_invalidates_style(document, child_slot)
+        }) {
+            .Ok(value) => value
+            .Err(_) => true
+        }
+        match r#self.with_at(index, { mut document =>
+            match document.append_child(parent_slot, child_slot) {
+                .Ok(_) => .Ok(())
+                .Err(error) => .Err(error)
+            }
+        }) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        if style_changed {
+            r#self.style.mark_dirty()
+        }
+        r#self.clear_sheet_override(index, parent_slot)
+        r#self.note_inserted_scripts(index, scripts)?
+        .Ok(())
+    }
+
+    fn insert_before(
+        mut r#self: RuntimeDomHost,
+        parent: u64,
+        node: u64,
+        child: Option<u64>,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, parent_slot) = dom_unpack(parent)
+        let (node_document, node_slot) = dom_unpack(node)
+        if node_document != index {
+            return .Err(dom_cross_document())
+        }
+        let child_slot: Option<ae.base.NodeSlot> = match child {
+            .Some(child_handle) => {
+                let (child_document, slot) = dom_unpack(child_handle)
+                if child_document != index {
+                    return .Err(dom_cross_document())
+                }
+                .Some(slot)
+            }
+            .None => .None
+        }
+        let scripts = match r#self.read_at(index, { document =>
+            dom_script_candidates(document, node_slot)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let style_changed = match r#self.read_at(index, { document =>
+            dom_node_insertion_invalidates_style(document, node_slot)
+        }) {
+            .Ok(value) => value
+            .Err(_) => true
+        }
+        let inserted = match r#self.with_at(index, { mut document =>
+            match child_slot {
+                .Some(child_value) => document.insert_before(parent_slot, node_slot, child_value)
+                .None => document.append_child(parent_slot, node_slot)
+            }
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        if style_changed {
+            r#self.style.mark_dirty()
+        }
+        r#self.clear_sheet_override(index, parent_slot)
+        r#self.note_inserted_scripts(index, scripts)?
+        .Ok(dom_pack_in(index, inserted))
+    }
+
+    fn replace_child(
+        mut r#self: RuntimeDomHost,
+        parent: u64,
+        node: u64,
+        child: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, parent_slot) = dom_unpack(parent)
+        let (node_document, node_slot) = dom_unpack(node)
+        let (child_document, child_slot) = dom_unpack(child)
+        if node_document != index || child_document != index {
+            return .Err(dom_cross_document())
+        }
+        let scripts = match r#self.read_at(index, { document =>
+            dom_script_candidates(document, node_slot)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        // A replacement removes the old child and inserts the new one, so either
+        // side can change structural matching (`:nth-child`, `:empty`, `:has`).
+        let style_changed = match r#self.read_at(index, { document =>
+            let replaced = dom_node_insertion_invalidates_style(document, node_slot)?
+            if replaced {
+                return .Ok(true)
+            }
+            dom_node_insertion_invalidates_style(document, child_slot)
+        }) {
+            .Ok(value) => value
+            .Err(_) => true
+        }
+        let replaced = match r#self.with_at(index, { mut document =>
+            document.replace_child(parent_slot, node_slot, child_slot)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        if style_changed {
+            r#self.style.mark_dirty()
+        }
+        r#self.clear_sheet_override(index, parent_slot)
+        r#self.note_inserted_scripts(index, scripts)?
+        .Ok(dom_pack_in(index, replaced))
+    }
+
+    fn clone_node(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        deep: bool,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        let node_type = match r#self.read_at(index, { document => document.node_type(slot) }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        if node_type == 9 {
+            let cloned = match r#self.read_at(index, { document => document.clone_document(deep) }) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            let meta = match r#self.meta_at(index) {
+                .Ok(value) => value
+                .Err(_) => dom_meta_html()
+            }
+            return r#self.push(move cloned, move meta)
+        }
+        dom_pack_result(
+            r#self.with_at(index, { mut document => document.clone_node(slot, deep) }),
+            index
+        )
+    }
+
+    fn template_contents(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        dom_pack_option_result(
+            r#self.read_at(index, { document => document.template_contents(slot) }),
+            index
+        )
+    }
+
+    fn content_document(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        let connected = match r#self.read_at(index, { document => document.is_connected(slot) }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        if !connected {
+            return .Ok(.None)
+        }
+        let child_index = match r#self.shared.nested.get_view((index, slot)) {
+            .Some(entry) => entry.1
+            .None => return .Ok(.None)
+        }
+        let root = match r#self.read_at(child_index, { document => .Ok(document.root()) }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        .Ok(.Some(dom_pack_in(child_index, root)))
+    }
+
+    fn doctype(mut r#self: RuntimeDomHost) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        dom_pack_option_result(
+            r#self.read({ document => document.doctype() }),
+            0
+        )
+    }
+
+    fn doctype_of(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        dom_pack_option_result(
+            r#self.read_at(index, { doc => doc.doctype() }),
+            index
+        )
+    }
+
+    fn contains(
+        mut r#self: RuntimeDomHost,
+        ancestor: u64,
+        node: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        let (index, ancestor_slot) = dom_unpack(ancestor)
+        let (node_document, node_slot) = dom_unpack(node)
+        if node_document != index {
+            return .Ok(false)
+        }
+        r#self.read_at(index, { document => document.contains(ancestor_slot, node_slot) })
+    }
+
+    fn doctype_public_id(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.doctype_public_id(slot) })
+    }
+
+    fn doctype_system_id(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.doctype_system_id(slot) })
+    }
+
+    fn get_element_by_id(
+        mut r#self: RuntimeDomHost,
+        id: str,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        dom_pack_option_result(
+            r#self.read { document => document.get_element_by_id(id) },
+            0
+        )
+    }
+
+    fn get_element_by_id_in(
+        mut r#self: RuntimeDomHost,
+        scope: u64,
+        id: str,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, scope_slot) = dom_unpack(scope)
+        let result = r#self.read_host_at(index, { document =>
+            match ae.runtime.get_element_by_id_in(document, scope_slot, id) {
+                .Ok(found) => .Ok(found)
+                .Err(error) => .Err(dom_selector_host_error(error))
+            }
+        })
+        dom_pack_option_result(result, index)
+    }
+
+    fn query_selector(
+        mut r#self: RuntimeDomHost,
+        scope: u64,
+        selector: str,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, scope_slot) = dom_unpack(scope)
+        let result = r#self.read_host_at(index, { document =>
+            match ae.runtime.query_selector(document, scope_slot, selector) {
+                .Ok(found) => .Ok(found)
+                .Err(error) => .Err(dom_selector_host_error(error))
+            }
+        })
+        dom_pack_option_result(result, index)
+    }
+
+    fn query_selector_all(
+        mut r#self: RuntimeDomHost,
+        scope: u64,
+        selector: str,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, scope_slot) = dom_unpack(scope)
+        let result = r#self.read_host_at(index, { document =>
+            match ae.runtime.query_selector_all(document, scope_slot, selector) {
+                .Ok(found) => .Ok(found)
+                .Err(error) => .Err(dom_selector_host_error(error))
+            }
+        })
+        dom_pack_vec_result(result, index)
+    }
+
+    fn shadow_including_elements(
+        mut r#self: RuntimeDomHost,
+        scope: u64,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, scope_slot) = dom_unpack(scope)
+        r#self.read_at(index, { document =>
+            dom_shadow_including_elements(document, index, scope_slot)
+        })
+    }
+
+    fn matches_selector(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        selector: str,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        let (index, element_slot) = dom_unpack(element)
+        r#self.read_host_at(index, { document =>
+            match ae.runtime.matches_selector(document, element_slot, selector) {
+                .Ok(found) => .Ok(found)
+                .Err(error) => .Err(dom_selector_host_error(error))
+            }
+        })
+    }
+
+    fn closest(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        selector: str,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, element_slot) = dom_unpack(element)
+        let result = r#self.read_host_at(index, { document =>
+            match ae.runtime.closest(document, element_slot, selector) {
+                .Ok(found) => .Ok(found)
+                .Err(error) => .Err(dom_selector_host_error(error))
+            }
+        })
+        dom_pack_option_result(result, index)
+    }
+
+    fn get_elements_by_tag_name(
+        mut r#self: RuntimeDomHost,
+        scope: u64,
+        name: str,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, scope_slot) = dom_unpack(scope)
+        let is_html = match r#self.meta_at(index) {
+            .Ok(meta) => meta.is_html
+            .Err(_) => true
+        }
+        let result = r#self.read_host_at(index, { document =>
+            match ae.runtime.get_elements_by_tag_name(document, scope_slot, name, is_html) {
+                .Ok(found) => .Ok(found)
+                .Err(error) => .Err(dom_selector_host_error(error))
+            }
+        })
+        dom_pack_vec_result(result, index)
+    }
+
+    fn get_elements_by_class_name(
+        mut r#self: RuntimeDomHost,
+        scope: u64,
+        names: str,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, scope_slot) = dom_unpack(scope)
+        let result = r#self.read_host_at(index, { document =>
+            match ae.runtime.get_elements_by_class_name(document, scope_slot, names) {
+                .Ok(found) => .Ok(found)
+                .Err(error) => .Err(dom_selector_host_error(error))
+            }
+        })
+        dom_pack_vec_result(result, index)
+    }
+
+    fn set_attribute(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        name: str,
+        value: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.with_at(index, { mut document => document.set_attribute(slot, name, value) })?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn set_attribute_ns(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        r#namespace: Option<str>,
+        qualified_name: str,
+        value: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.with_at(index, { mut document =>
+            document.set_attribute_ns(slot, r#namespace, qualified_name, value)
+        })?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn create_attribute_ns(
+        mut r#self: RuntimeDomHost,
+        r#namespace: Option<str>,
+        qualified_name: str,
+        value: str,
+    ) -> Result<ae.js.vm.AttributeValue, ae.js.vm.DomHostError> {
+        match (r#self.read { document =>
+            document.create_attribute_ns(r#namespace, qualified_name, value)
+        }) {
+            .Ok(attribute) => .Ok(dom_js_attribute(attribute))
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn create_attribute(
+        mut r#self: RuntimeDomHost,
+        name: str,
+        value: str,
+    ) -> Result<ae.js.vm.AttributeValue, ae.js.vm.DomHostError> {
+        match (r#self.read { document =>
+            document.create_attribute(name, value)
+        }) {
+            .Ok(attribute) => .Ok(dom_js_attribute(attribute))
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn document_is_html(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        match r#self.meta_at(index) {
+            .Ok(meta) => .Ok(meta.is_html)
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn document_in_quirks_mode(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        r#self.read_at(index, { doc => .Ok(doc.in_quirks_mode()) })
+    }
+
+    fn document_content_type(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        match r#self.meta_at(index) {
+            .Ok(meta) => .Ok(meta.content_type.clone())
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn create_document(
+        mut r#self: RuntimeDomHost,
+        r#namespace: Option<str>,
+        qualified_name: str,
+        doctype: Option<u64>,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        // Spec: WHATWG DOM §4.5.1 `createDocument`. Validation runs before any
+        // mutation: an invalid qualified name throws before a document exists.
+        // The doctype is read out of its current document and recreated in the
+        // new one (adoption across `Document` arenas has no move primitive).
+        let has_doctype = false
+        let doctype_name = ""
+        let doctype_public = ""
+        let doctype_system = ""
+        match doctype {
+            .Some(handle) => {
+                let (index, slot) = dom_unpack(handle)
+                let data = match r#self.read_at(index, { document =>
+                    let name = document.doctype_name(slot)?
+                    let public_id = document.doctype_public_id(slot)?
+                    let system_id = document.doctype_system_id(slot)?
+                    .Ok((name, public_id, system_id))
+                }) {
+                    .Ok(value) => value
+                    .Err(error) => return .Err(error)
+                }
+                doctype_name = data.0
+                doctype_public = data.1
+                doctype_system = data.2
+                has_doctype = true
+            }
+            .None => {}
+        }
+        let content_type = match r#namespace {
+            .Some(uri) => {
+                if uri == DOM_HTML_NAMESPACE_URI {
+                    "application/xhtml+xml"
+                } else if uri == DOM_SVG_NAMESPACE_URI {
+                    "image/svg+xml"
+                } else {
+                    "application/xml"
+                }
+            }
+            .None => "application/xml"
+        }
+        let document = match ae.dom.Document.new() {
+            .Ok(value) => value
+            .Err(error) => return .Err(dom_host_error(error))
+        }
+        if has_doctype {
+            let created = match dom_raise(document.create_document_type(
+                doctype_name,
+                doctype_public,
+                doctype_system
+            )) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            let root = document.root()
+            match dom_raise(document.append_child(root, created)) {
+                .Ok(_) => {}
+                .Err(error) => return .Err(error)
+            }
+        }
+        if !qualified_name.is_empty() {
+            let created = match dom_raise(document.create_element_ns_uri(
+                r#namespace,
+                qualified_name
+            )) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            let root = document.root()
+            match dom_raise(document.append_child(root, created)) {
+                .Ok(_) => {}
+                .Err(error) => return .Err(error)
+            }
+        }
+        r#self.push(move document, dom_meta_xml(content_type))
+    }
+
+    fn get_attribute(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        name: str,
+    ) -> Result<Option<str>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.attribute(slot, name) })
+    }
+
+    fn get_attribute_ns(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        r#namespace: Option<str>,
+        local_name: str,
+    ) -> Result<Option<str>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document =>
+            document.get_attribute_ns(slot, r#namespace, local_name)
+        })
+    }
+
+    fn remove_attribute_ns(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        r#namespace: Option<str>,
+        local_name: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.with_at(index, { mut document =>
+            document.remove_attribute_ns(slot, r#namespace, local_name)
+        })?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn remove_attribute(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        name: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.with_at(index, { mut document => document.remove_attribute(slot, name) })?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn attribute_names(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Vec<str>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.attribute_names(slot) })
+    }
+
+    fn attribute_names_ns(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Vec<ae.js.vm.AttributeName>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        let attributes = match r#self.read_at(index, { document =>
+            document.attribute_pairs_ns(slot)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let out = Vec.with_capacity<ae.js.vm.AttributeName>(attributes.len())
+        for i in 0..attributes.len() {
+            out.push(dom_js_attribute_name(attributes[i].clone()))
+        }
+        .Ok(out)
+    }
+
+    fn local_name(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.element_local_name(slot) })
+    }
+
+    fn namespace_uri(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Option<str>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.element_namespace_uri(slot) })
+    }
+
+    fn prefix(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Option<str>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.element_prefix(slot) })
+    }
+
+    fn owner_document(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(handle)
+        match r#self.read_at(index, { document => .Ok(document.root()) }) {
+            .Ok(root) => .Ok(dom_pack_in(index, root))
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn inner_html(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.inner_html(slot) })
+    }
+
+    fn set_inner_html(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        html: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.with_at(index, { mut document => document.set_inner_html(slot, html) })?
+        // The fragment parser can insert elements and non-empty text, so this
+        // always participates in structural matching.
+        r#self.style.mark_dirty()
+        r#self.clear_sheet_override(index, slot)
+        .Ok(())
+    }
+
+    fn outer_html(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.outer_html(slot) })
+    }
+
+    fn text_content(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.text_content(slot) })
+    }
+
+    fn set_text_content(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        text: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        let parent = match r#self.read_at(index, { document => document.parent(slot) }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        // Classify before the mutation: replacing one non-empty text run with
+        // another only dirties layout (Selectors 4 §13.1 `:empty`), so an
+        // animation loop that rewrites one label does not restyle the document
+        // on every frame.
+        let style_changed = match r#self.read_at(index, { document =>
+            dom_text_replacement_invalidates_style(document, slot, text)
+        }) {
+            .Ok(value) => value
+            .Err(_) => true
+        }
+        r#self.with_at(index, { mut document => document.set_text_content(slot, text) })?
+        if style_changed {
+            r#self.style.mark_dirty()
+        }
+        r#self.clear_sheet_override(index, slot)
+        match parent {
+            .Some(parent_slot) => r#self.clear_sheet_override(index, parent_slot)
+            .None => {}
+        }
+        .Ok(())
+    }
+
+    fn split_text(
+        mut r#self: RuntimeDomHost,
+        node: u64,
+        offset: u32,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(node)
+        let created = match r#self.with_at(index, { mut document =>
+            document.split_text(slot, offset)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        .Ok(dom_pack_in(index, created))
+    }
+
+    fn normalize(
+        mut r#self: RuntimeDomHost,
+        node: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(node)
+        r#self.with_at(index, { mut document => document.normalize(slot) })
+    }
+
+    fn remove_child(
+        mut r#self: RuntimeDomHost,
+        parent: u64,
+        child: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, parent_slot) = dom_unpack(parent)
+        let (child_document, child_slot) = dom_unpack(child)
+        if child_document != index {
+            return .Err(dom_cross_document())
+        }
+        let style_changed = match r#self.read_at(index, { document =>
+            dom_node_insertion_invalidates_style(document, child_slot)
+        }) {
+            .Ok(value) => value
+            .Err(_) => true
+        }
+        match r#self.with_at(index, { mut document =>
+            match document.remove_child(parent_slot, child_slot) {
+                .Ok(_) => .Ok(())
+                .Err(error) => .Err(error)
+            }
+        }) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        if style_changed {
+            r#self.style.mark_dirty()
+        }
+        r#self.clear_sheet_override(index, parent_slot)
+        r#self.clear_sheet_override(index, child_slot)
+        .Ok(())
+    }
+
+    fn node_type(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<u16, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.node_type(slot) })
+    }
+
+    fn node_name(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        r#self.read_at(index, { document => document.node_name(slot) })
+    }
+
+    fn update_font_layout(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let view = r#self.view.clone()
+        let style = r#self.style
+        match r#self.with_host_at(0, { mut document =>
+            match view.layout(mut document) {
+                .Ok(_) => .Ok(())
+                .Err(error) => .Err(error)
+            }
+        }) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        style.clear_dirty()
+        .Ok(())
+    }
+
+    fn handle_of_document(mut r#self: RuntimeDomHost) -> u64 {
+        let root = r#self.shared.documents[0].root()
+        dom_pack(root)
+    }
+
+    fn document_element(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        dom_pack_option_result(
+            r#self.read { document => dom_element_child(document, document.root()) },
+            0
+        )
+    }
+
+    fn body(mut r#self: RuntimeDomHost) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        dom_pack_option_result(
+            r#self.read { document => dom_body_of(document) },
+            0
+        )
+    }
+
+    fn document_element_of(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        dom_pack_option_result(
+            r#self.read_at(index, { doc => dom_element_child(doc, doc.root()) }),
+            index
+        )
+    }
+
+    fn body_of(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        dom_pack_option_result(
+            r#self.read_at(index, { doc => dom_body_of(doc) }),
+            index
+        )
+    }
+
+    fn focused_element(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let focused = r#self.focused
+        let slot = match focused {
+            .Some(value) => value
+            .None => return .Ok(.None)
+        }
+        // Focus never survives the focused node leaving the tree (WHATWG HTML
+        // §6.6.4, focus fixup), so a slot that no longer names a connected node
+        // is a cleared focus rather than a stale `activeElement`.
+        let connected = match r#self.read({ document =>
+            match document.node_type(slot) {
+                .Ok(_) => document.is_connected(slot)
+                .Err(_) => .Ok(false)
+            }
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        if connected {
+            return .Ok(.Some(dom_pack(slot)))
+        }
+        r#self.focused = .None
+        .Ok(.None)
+    }
+
+    fn is_focusable(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(handle)
+        r#self.read_at(index, { document =>
+            dom_is_focusable(document, dom_slot_of(handle))
+        })
+    }
+
+    fn set_focused_element(
+        mut r#self: RuntimeDomHost,
+        handle: Option<u64>,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let slot = dom_slot_option(handle)
+        r#self.focused = slot
+        r#self.with { mut document =>
+            document.set_focused_element(slot)
+            .Ok(())
+        }?
+        // `:focus`, `:focus-visible`, and `:focus-within` are host state
+        // (Selectors 4 §9.3), so a focus move is a style change.
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn parent(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        dom_pack_option_result(
+            r#self.read_at(index, { document => document.parent(slot) }),
+            index
+        )
+    }
+
+    fn child_nodes(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, parent) = dom_unpack(handle)
+        let result = r#self.read_at(index, { document => dom_children_of(document, parent) })
+        dom_pack_vec_result(result, index)
+    }
+
+    fn forms(mut r#self: RuntimeDomHost) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let result = r#self.read { document => dom_forms(document) }
+        dom_pack_vec_result(result, 0)
+    }
+
+    fn form_controls(
+        mut r#self: RuntimeDomHost,
+        form: u64,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(form)
+        let result = r#self.with_at(index, { mut document =>
+            dom_form_controls(mut document, dom_slot_of(form))
+        })
+        dom_pack_vec_result(result, index)
+    }
+
+    fn form_owner(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(handle)
+        let result = r#self.with_at(index, { mut document =>
+            document.form_owner(dom_slot_of(handle))
+        })
+        dom_pack_option_result(result, index)
+    }
+
+    fn control_value(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(handle)
+        r#self.with_at(index, { mut document =>
+            document.control_value(dom_slot_of(handle))
+        })
+    }
+
+    fn set_control_value(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        value: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(handle)
+        r#self.with_at(index, { mut document =>
+            document.set_control_value(dom_slot_of(handle), value)
+        })?
+        // `:placeholder-shown` and the widget presentation read control state.
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn control_checked(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(handle)
+        // `checked` exists only on checkable inputs; a text input reports false
+        // rather than a host type error (WHATWG HTML §4.10.5.1.1).
+        r#self.with_at(index, { mut document =>
+            match document.is_checked(dom_slot_of(handle)) {
+                .Ok(checked) => .Ok(checked)
+                .Err(ae.dom.DomError.TypeMismatch) => .Ok(false)
+                .Err(error) => .Err(error)
+            }
+        })
+    }
+
+    fn set_control_checked(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        checked: bool,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(handle)
+        r#self.with_at(index, { mut document =>
+            match document.set_checked(dom_slot_of(handle), checked) {
+                .Ok(_) => .Ok(())
+                .Err(ae.dom.DomError.TypeMismatch) => .Ok(())
+                .Err(error) => .Err(error)
+            }
+        })?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn control_disabled(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(handle)
+        r#self.read_at(index, { document =>
+            match document.attribute(dom_slot_of(handle), "disabled")? {
+                .Some(_) => .Ok(true)
+                .None => .Ok(false)
+            }
+        })
+    }
+
+    fn set_control_disabled(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+        disabled: bool,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(handle)
+        r#self.with_at(index, { mut document =>
+            let node = dom_slot_of(handle)
+            if disabled {
+                document.set_attribute(node, "disabled", "")?
+            } else {
+                document.remove_attribute(node, "disabled")?
+            }
+            // Keep the host's stored disabled flag in step with the attribute
+            // so the entry list and reset behavior see the same state.
+            let local_name = document.element_local_name(node)?
+            if local_name == "input"
+                || local_name == "textarea"
+                || local_name == "button"
+                || local_name == "select"
+            {
+                document.set_disabled(node, disabled)?
+            }
+            .Ok(())
+        })?
+        // The `disabled` attribute (and the stored disabled flag) drive
+        // `:disabled`/`:enabled` and the UA widget presentation.
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn submit_form(
+        mut r#self: RuntimeDomHost,
+        form: u64,
+        submitter: Option<u64>,
+    ) -> Result<Vec<(str, str)>, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(form)
+        let entries = match r#self.with_at(index, { mut document =>
+            document.submit_form(dom_slot_of(form), dom_slot_option(submitter))
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let out = Vec.with_capacity<(str, str)>(entries.len())
+        for i in 0..entries.len() {
+            out.push((entries[i].name.clone(), entries[i].value.clone()))
+        }
+        .Ok(out)
+    }
+
+    fn reset_form(
+        mut r#self: RuntimeDomHost,
+        form: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(form)
+        r#self.with_at(index, { mut document =>
+            document.reset_form(dom_slot_of(form))
+        })?
+        // Reset restores control values and checkedness.
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn check_validity(
+        mut r#self: RuntimeDomHost,
+        node: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(node)
+        r#self.with_at(index, { mut document =>
+            document.check_validity(dom_slot_of(node))
+        })
+    }
+
+    fn report_validity(
+        mut r#self: RuntimeDomHost,
+        node: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(node)
+        r#self.with_at(index, { mut document =>
+            match document.report_validity(dom_slot_of(node))? {
+                report => .Ok(report.valid)
+            }
+        })
+    }
+
+    fn first_child(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        dom_pack_option_result(
+            r#self.read_at(index, { document => document.first_child(slot) }),
+            index
+        )
+    }
+
+    fn next_sibling(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        dom_pack_option_result(
+            r#self.read_at(index, { document => document.next_sibling(slot) }),
+            index
+        )
+    }
+
+    // `Range` (WHATWG DOM §5.6). The live-range registry and every algorithm
+    // stay in `ae-dom`; this host only packs the opaque handle and forwards the
+    // boundary points. `i8` comparison results collapse `Ordering` to the
+    // spec's -1/0/1.
+
+    fn create_range(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        let root = dom_slot_of(document)
+        match r#self.with_at(index, { mut tree => tree.create_range(root, 0, root, 0) }) {
+            .Ok(id) => .Ok(ae.dom.LiveRangeId.packed(id))
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn range_release(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree => tree.release_range(dom_range_id(range)) }
+    }
+
+    fn range_start_container(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        r#self.read { tree =>
+            let value = tree.range(dom_range_id(range))?
+            .Ok(dom_pack(value.start().node))
+        }
+    }
+
+    fn range_start_offset(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<u32, ae.js.vm.DomHostError> {
+        r#self.read { tree =>
+            let value = tree.range(dom_range_id(range))?
+            .Ok(value.start().offset)
+        }
+    }
+
+    fn range_end_container(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        r#self.read { tree =>
+            let value = tree.range(dom_range_id(range))?
+            .Ok(dom_pack(value.end().node))
+        }
+    }
+
+    fn range_end_offset(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<u32, ae.js.vm.DomHostError> {
+        r#self.read { tree =>
+            let value = tree.range(dom_range_id(range))?
+            .Ok(value.end().offset)
+        }
+    }
+
+    fn range_collapsed(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        r#self.read { tree =>
+            let value = tree.range(dom_range_id(range))?
+            .Ok(value.is_collapsed())
+        }
+    }
+
+    fn range_common_ancestor(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        r#self.read { tree =>
+            let ancestor = tree.range_common_ancestor(dom_range_id(range))?
+            .Ok(dom_pack(ancestor))
+        }
+    }
+
+    fn range_set_start(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+        offset: u32,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_set_start(dom_range_id(range), dom_slot_of(node), offset)
+        }
+    }
+
+    fn range_set_end(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+        offset: u32,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_set_end(dom_range_id(range), dom_slot_of(node), offset)
+        }
+    }
+
+    fn range_set_start_before(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_set_start_before(dom_range_id(range), dom_slot_of(node))
+        }
+    }
+
+    fn range_set_start_after(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_set_start_after(dom_range_id(range), dom_slot_of(node))
+        }
+    }
+
+    fn range_set_end_before(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_set_end_before(dom_range_id(range), dom_slot_of(node))
+        }
+    }
+
+    fn range_set_end_after(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_set_end_after(dom_range_id(range), dom_slot_of(node))
+        }
+    }
+
+    fn range_collapse(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        to_start: bool,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let to = if to_start {
+            ae.dom.CollapseTo.Start
+        } else {
+            ae.dom.CollapseTo.End
+        }
+        r#self.with { mut tree => tree.range_collapse(dom_range_id(range), to) }
+    }
+
+    fn range_select_node(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_select_node(dom_range_id(range), dom_slot_of(node))
+        }
+    }
+
+    fn range_select_node_contents(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_select_node_contents(dom_range_id(range), dom_slot_of(node))
+        }
+    }
+
+    fn range_compare_point(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+        offset: u32,
+    ) -> Result<i8, ae.js.vm.DomHostError> {
+        match (r#self.read { tree =>
+            tree.range_compare_point(dom_range_id(range), dom_slot_of(node), offset)
+        }) {
+            .Ok(ordering) => .Ok(dom_ordering_code(ordering))
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn range_compare_boundary_points(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        how: u16,
+        source: u64,
+    ) -> Result<i8, ae.js.vm.DomHostError> {
+        let how_mode = match ae.dom.CompareHow.from_u16(how) {
+            .Ok(value) => value
+            .Err(error) => return .Err(dom_host_error(error))
+        }
+        match (r#self.read { tree =>
+            let source_range = tree.range(dom_range_id(source))?
+            tree.range_compare_boundary_points(dom_range_id(range), how_mode, source_range)
+        }) {
+            .Ok(ordering) => .Ok(dom_ordering_code(ordering))
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn range_clone_contents(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        dom_pack_result(
+            r#self.with { mut tree => tree.range_clone_contents(dom_range_id(range)) },
+            0
+        )
+    }
+
+    fn range_delete_contents(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree => tree.range_delete_contents(dom_range_id(range)) }?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn range_extract_contents(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let extracted = match (r#self.with { mut tree =>
+            tree.range_extract_contents(dom_range_id(range))
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        r#self.style.mark_dirty()
+        .Ok(dom_pack(extracted))
+    }
+
+    fn range_insert_node(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_insert_node(dom_range_id(range), dom_slot_of(node))
+        }?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn range_surround_contents(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        new_parent: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut tree =>
+            tree.range_surround_contents(dom_range_id(range), dom_slot_of(new_parent))
+        }?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn range_to_string(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        r#self.read { tree => tree.range_to_string(dom_range_id(range)) }
+    }
+
+    fn range_is_point_in_range(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+        offset: u32,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        r#self.read { tree =>
+            tree.range_is_point_in_range(dom_range_id(range), dom_slot_of(node), offset)
+        }
+    }
+
+    fn range_intersects_node(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+        node: u64,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        r#self.read { tree =>
+            tree.range_intersects_node(dom_range_id(range), dom_slot_of(node))
+        }
+    }
+
+    fn range_clone(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        match (r#self.with { mut tree => tree.range_clone(dom_range_id(range)) }) {
+            .Ok(id) => .Ok(ae.dom.LiveRangeId.packed(id))
+            .Err(error) => .Err(error)
+        }
+    }
+
+    fn range_detach(
+        mut r#self: RuntimeDomHost,
+        range: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.read { tree => tree.range_detach(dom_range_id(range)) }
+    }
+
+    fn attach_shadow(
+        mut r#self: RuntimeDomHost,
+        host: u64,
+        mode: str,
+        delegates_focus: bool,
+        slot_assignment: str,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(host)
+        // Spec: WHATWG DOM §4.8. The VM has already rejected an unknown enum
+        // value with a `TypeError`, so these conversions only re-check the
+        // contract between the two halves.
+        let shadow_mode = match mode {
+            "open" => ae.html.ShadowRootMode.Open
+            "closed" => ae.html.ShadowRootMode.Closed
+            other => {
+                return .Err(ae.js.vm.DomHostError.TypeMismatch(
+                    "unknown shadow root mode '$other'"
+                ))
+            }
+        }
+        let assignment_mode = match slot_assignment {
+            "named" => ae.html.SlotAssignmentMode.Named
+            "manual" => ae.html.SlotAssignmentMode.Manual
+            other => {
+                return .Err(ae.js.vm.DomHostError.TypeMismatch(
+                    "unknown slot assignment mode '$other'"
+                ))
+            }
+        }
+        let options = ae.dom.ShadowOptions {
+            mode: shadow_mode
+            delegates_focus: delegates_focus
+            slot_assignment: assignment_mode
+            clonable: false
+            serializable: false
+        }
+        let root = match r#self.with_at(index, { mut document =>
+            document.attach_shadow(dom_slot_of(host), options)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        // A new tree scope changes inheritance and `:host`/`::slotted` matching.
+        r#self.style.mark_dirty()
+        .Ok(dom_pack_in(index, root))
+    }
+
+    fn shadow_root(
+        mut r#self: RuntimeDomHost,
+        host: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(host)
+        dom_pack_option_result(
+            r#self.read_at(index, { document => document.shadow_root(dom_slot_of(host)) }),
+            index
+        )
+    }
+
+    fn shadow_root_info(
+        mut r#self: RuntimeDomHost,
+        root: u64,
+    ) -> Result<Option<ae.js.vm.ShadowRootInfo>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(root)
+        r#self.read_at(index, { document =>
+            let host_slot = match document.shadow_host(slot)? {
+                .Some(value) => value
+                .None => return .Ok(.None)
+            }
+            let options = document.shadow_options(slot)?
+            .Ok(.Some(ae.js.vm.ShadowRootInfo {
+                host: dom_pack_in(index, host_slot)
+                mode: dom_shadow_mode_name(options.mode)
+                slot_assignment: dom_slot_assignment_name(options.slot_assignment)
+            }))
+        })
+    }
+
+    fn style_sheet_owners(
+        mut r#self: RuntimeDomHost,
+        root: u64,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(root)
+        let result = r#self.read_at(index, { document =>
+            sheet_owners(document, slot)
+        })
+        dom_pack_vec_result(result, index)
+    }
+
+    fn style_sheet_disabled(
+        mut r#self: RuntimeDomHost,
+        owner: u64,
+    ) -> Result<Option<bool>, ae.js.vm.DomHostError> {
+        let (index, node) = dom_unpack(owner)
+        r#self.read_at(index, { document =>
+            if !document.is_connected(node)? {
+                return .Ok(.None)
+            }
+            if !is_sheet_owner(document, node)? {
+                return .Ok(.None)
+            }
+            let disabled = document.style_sheet_disabled(node)?
+            .Ok(.Some(disabled))
+        })
+    }
+
+    fn set_style_sheet_disabled(
+        mut r#self: RuntimeDomHost,
+        owner: u64,
+        disabled: bool,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, node) = dom_unpack(owner)
+        r#self.with_at(index, { mut document =>
+            document.set_style_sheet_disabled(node, disabled)
+        })?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn shadow_inner_html(
+        mut r#self: RuntimeDomHost,
+        root: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(root)
+        r#self.read_at(index, { document =>
+            let _ = document.shadow_options(slot)?
+            document.outer_html(slot)
+        })
+    }
+
+    fn set_shadow_inner_html(
+        mut r#self: RuntimeDomHost,
+        root: u64,
+        html: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let index = dom_unpack(root).0
+        let host = match r#self.shadow_root_info(root)? {
+            .Some(info) => info.host
+            .None => {
+                return .Err(ae.js.vm.DomHostError.NotSupported(
+                    "the node is not a shadow root"
+                ))
+            }
+        }
+        r#self.with_at(index, { mut document =>
+            let root_slot = dom_slot_of(root)
+            // Spec: WHATWG HTML §13.2.6, fragment parsing. The shadow root is
+            // not an element, so parse into a context element named after the
+            // host and move the parsed children into the root.
+            let context_name = document.element_local_name(dom_slot_of(host))?
+            let context = document.create_element(context_name)?
+            document.set_inner_html(context, html)?
+            loop {
+                match document.first_child(root_slot)? {
+                    .Some(child) => { let _ = document.remove_child(root_slot, child)? }
+                    .None => break
+                }
+            }
+            loop {
+                match document.first_child(context)? {
+                    .Some(child) => { let _ = document.append_child(root_slot, child)? }
+                    .None => break
+                }
+            }
+            .Ok(())
+        })?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn selection_anchor(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<Option<ae.js.vm.SelectionPoint>, ae.js.vm.DomHostError> {
+        let backwards = r#self.selection_backwards
+        r#self.read { document =>
+            match document.selection().range() {
+                .Some(range) => {
+                    let point = if backwards { range.end() } else { range.start() }
+                    .Ok(.Some(ae.js.vm.SelectionPoint {
+                        node: dom_pack(point.node)
+                        offset: point.offset
+                    }))
+                }
+                .None => .Ok(.None)
+            }
+        }
+    }
+
+    fn selection_focus(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<Option<ae.js.vm.SelectionPoint>, ae.js.vm.DomHostError> {
+        let backwards = r#self.selection_backwards
+        r#self.read { document =>
+            match document.selection().range() {
+                .Some(range) => {
+                    let point = if backwards { range.start() } else { range.end() }
+                    .Ok(.Some(ae.js.vm.SelectionPoint {
+                        node: dom_pack(point.node)
+                        offset: point.offset
+                    }))
+                }
+                .None => .Ok(.None)
+            }
+        }
+    }
+
+    fn selection_range(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<Option<(ae.js.vm.SelectionPoint, ae.js.vm.SelectionPoint)>, ae.js.vm.DomHostError> {
+        r#self.read { document =>
+            match document.selection().range() {
+                .Some(range) => {
+                    let start_point = ae.js.vm.SelectionPoint {
+                        node: dom_pack(range.start().node)
+                        offset: range.start().offset
+                    }
+                    let end_point = ae.js.vm.SelectionPoint {
+                        node: dom_pack(range.end().node)
+                        offset: range.end().offset
+                    }
+                    .Ok(.Some((start_point, end_point)))
+                }
+                .None => .Ok(.None)
+            }
+        }
+    }
+
+    fn selection_is_backwards(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<bool, ae.js.vm.DomHostError> {
+        .Ok(r#self.selection_backwards)
+    }
+
+    fn set_selection(
+        mut r#self: RuntimeDomHost,
+        anchor: ae.js.vm.SelectionPoint,
+        focus: ae.js.vm.SelectionPoint,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let anchor_node = dom_slot_of(anchor.node)
+        let focus_node = dom_slot_of(focus.node)
+        let ordered = match (r#self.with { mut document =>
+            document.set_selection(anchor_node, anchor.offset, focus_node, focus.offset)?
+            .Ok(document.selection().range())
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        // Selection API §Definition: the anchor is the range's end only when the
+        // focus precedes it. A collapsed selection is directionless, which this
+        // model reports as forward.
+        r#self.selection_backwards = match ordered {
+            .Some(range) => {
+                !(range.start().node == anchor_node && range.start().offset == anchor.offset)
+            }
+            .None => false
+        }
+        .Ok(())
+    }
+
+    fn clear_selection(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut document =>
+            document.clear_selection()
+            .Ok(())
+        }?
+        r#self.selection_backwards = false
+        .Ok(())
+    }
+
+    fn collapse_selection(
+        mut r#self: RuntimeDomHost,
+        to_start: bool,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let to = if to_start {
+            ae.dom.CollapseTo.Start
+        } else {
+            ae.dom.CollapseTo.End
+        }
+        r#self.with { mut document => document.collapse_selection(to) }?
+        r#self.selection_backwards = false
+        .Ok(())
+    }
+
+    fn select_all_children(
+        mut r#self: RuntimeDomHost,
+        node: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(node)
+        let slot = dom_slot_of(node)
+        r#self.with_at(index, { mut document =>
+            // Selection API §Selection interface: a `CharacterData` node selects
+            // its data, every other node selects its child count.
+            let length: u32 = 0
+            let node_type = document.node_type(slot)?
+            if node_type == 3 || node_type == 8 {
+                let content = document.text_content(slot)?
+                let units: u64 = 0
+                for ch: u32 in content.chars() {
+                    if ch >= 0x10000 {
+                        units += 2
+                    } else {
+                        units += 1
+                    }
+                }
+                if units > std.u32.MAX.to_u64() {
+                    return .Err(ae.dom.DomError.Capacity)
+                }
+                length = units.to_u32()
+            } else {
+                let child = document.first_child(slot)?
+                while child is .Some(child_node) {
+                    if length == std.u32.MAX {
+                        return .Err(ae.dom.DomError.Capacity)
+                    }
+                    length += 1
+                    child = document.next_sibling(child_node)?
+                }
+            }
+            document.set_selection(slot, 0, slot, length)
+        })?
+        r#self.selection_backwards = false
+        .Ok(())
+    }
+
+    fn delete_selection_contents(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        r#self.with { mut document => document.delete_selection_contents() }?
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn selection_string(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        r#self.read { document => document.extract_selection() }
+    }
+
+    fn canvas_fill_rect(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        fill: ae.js.vm.CanvasFill,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        let color_space = if fill.display_p3 {
+            ae.dom.CanvasColorSpace.DisplayP3
+        } else {
+            ae.dom.CanvasColorSpace.Srgb
+        }
+        r#self.with_at(index, { mut document =>
+            document.fill_canvas_rect(
+                slot,
+                ae.dom.CanvasFill {
+                    bitmap_width: fill.bitmap_width
+                    bitmap_height: fill.bitmap_height
+                    color_space: color_space
+                    x: fill.x
+                    y: fill.y
+                    width: fill.width
+                    height: fill.height
+                    color: fill.color
+                }
+            )
+        })
+    }
+
+    fn canvas_clear(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        r#self.with_at(index, { mut document => document.clear_canvas(slot) })
+    }
+
+    fn canvas_read_pixels(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        bitmap_width: u32,
+        bitmap_height: u32,
+        sx: i64,
+        sy: i64,
+        sw: u32,
+        sh: u32,
+    ) -> Result<(Option<bool>, Vec<u8>), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        r#self.read_at(index, { document =>
+            let (space, rgba) = document.read_canvas_pixels(
+                slot,
+                bitmap_width,
+                bitmap_height,
+                sx,
+                sy,
+                sw,
+                sh
+            )?
+            let is_p3: Option<bool> = match space {
+                .Some(value) => .Some(value == ae.dom.CanvasColorSpace.DisplayP3)
+                .None => .None
+            }
+            .Ok((is_p3, rgba))
+        })
+    }
+
+    fn canvas_put_pixels(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        put: ae.js.vm.CanvasPut,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        let color_space = if put.display_p3 {
+            ae.dom.CanvasColorSpace.DisplayP3
+        } else {
+            ae.dom.CanvasColorSpace.Srgb
+        }
+        r#self.with_at(index, { mut document =>
+            document.put_canvas_pixels(
+                slot,
+                ae.dom.CanvasPutPixels {
+                    bitmap_width: put.bitmap_width
+                    bitmap_height: put.bitmap_height
+                    color_space: color_space
+                    dx: put.dx
+                    dy: put.dy
+                    width: put.width
+                    height: put.height
+                    rgba: put.rgba
+                }
+            )
+        })
+    }
+
+    fn range_string(
+        mut r#self: RuntimeDomHost,
+        start: ae.js.vm.SelectionPoint,
+        end: ae.js.vm.SelectionPoint,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        r#self.read { document =>
+            let range = ae.dom.Range.set(
+                document,
+                dom_slot_of(start.node),
+                start.offset,
+                dom_slot_of(end.node),
+                end.offset
+            )?
+            range.extract(document)
+        }
+    }
+
+    fn last_child(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        dom_pack_option_result(
+            r#self.read_at(index, { document => document.last_child(slot) }),
+            index
+        )
+    }
+
+    fn previous_sibling(
+        mut r#self: RuntimeDomHost,
+        handle: u64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(handle)
+        dom_pack_option_result(
+            r#self.read_at(index, { document => document.previous_sibling(slot) }),
+            index
+        )
+    }
+
+    fn create_observer(
+        mut r#self: RuntimeDomHost,
+    ) -> Result<u64, ae.js.vm.DomHostError> {
+        let observer = match (r#self.with { mut document => document.create_observer() }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        r#self.observers.push(observer)
+        let handle = r#self.observers.len() - 1
+        .Ok(handle)
+    }
+
+    fn observe(
+        mut r#self: RuntimeDomHost,
+        observer: u64,
+        target: u64,
+        options: ae.js.vm.MutationObserverInit,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let observer_id = r#self.observer(observer)?
+        let (index, target_slot) = dom_unpack(target)
+        let filter: Option<Vec<str>> = match options.attribute_filter {
+            .Some(value) => .Some(value.clone())
+            .None => .None
+        }
+        r#self.with_at(index, { mut document =>
+            let observe_options = ae.dom.ObserveOptions {
+                subtree: options.subtree
+                child_list: options.child_list
+                attributes: options.attributes
+                attribute_old_value: options.attribute_old_value
+                attribute_filter: filter.clone()
+                character_data: options.character_data
+                character_data_old_value: options.character_data_old_value
+            }
+            document.observe(observer_id, target_slot, mut observe_options)
+        })
+    }
+
+    fn take_records(
+        mut r#self: RuntimeDomHost,
+        observer: u64,
+    ) -> Result<Vec<ae.js.vm.MutationRecord>, ae.js.vm.DomHostError> {
+        let observer_id = r#self.observer(observer)?
+        let records = match (r#self.with { mut document =>
+            document.take_records(observer_id)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let out = Vec.with_capacity<ae.js.vm.MutationRecord>(records.len())
+        for i in 0..records.len() {
+            let record = records[i].clone()
+            let kind = match record.kind {
+                .ChildList => ae.js.vm.MutationRecordKind.ChildList
+                .Attributes => ae.js.vm.MutationRecordKind.Attributes
+                .CharacterData => ae.js.vm.MutationRecordKind.CharacterData
+            }
+            let added = Vec.with_capacity<u64>(record.added.len())
+            for j in 0..record.added.len() {
+                added.push(dom_pack(record.added[j]))
+            }
+            let removed = Vec.with_capacity<u64>(record.removed.len())
+            for j in 0..record.removed.len() {
+                removed.push(dom_pack(record.removed[j]))
+            }
+            let previous_sibling: Option<u64> = match record.previous_sibling {
+                .Some(slot) => .Some(dom_pack(slot))
+                .None => .None
+            }
+            let next_sibling: Option<u64> = match record.next_sibling {
+                .Some(slot) => .Some(dom_pack(slot))
+                .None => .None
+            }
+            out.push(ae.js.vm.MutationRecord {
+                kind: kind
+                target: dom_pack(record.target)
+                added: added
+                removed: removed
+                previous_sibling: previous_sibling
+                next_sibling: next_sibling
+                attribute_name: record.attribute_name.clone()
+                attribute_namespace: record.attribute_namespace.clone()
+                old_value: record.old_value.clone()
+            })
+        }
+        .Ok(out)
+    }
+
+    fn disconnect_observer(
+        mut r#self: RuntimeDomHost,
+        observer: u64,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let observer_id = r#self.observer(observer)?
+        r#self.with { mut document => document.disconnect(observer_id) }
+    }
+
+    fn element_from_point(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<u64>, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        // Only the window document has a viewport. A parsed document does not.
+        if index != 0 {
+            return .Ok(.None)
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            let slot = match ae.runtime.element_from_point(
+                view,
+                mut document,
+                overrides,
+                adopted,
+                x,
+                y
+            ) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            .Ok(dom_pack_option(index, slot))
+        })
+    }
+
+    fn elements_from_point(
+        mut r#self: RuntimeDomHost,
+        document: u64,
+        x: f64,
+        y: f64,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, _) = dom_unpack(document)
+        if index != 0 {
+            return .Ok(Vec.new<u64>())
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            let slots = match ae.runtime.elements_from_point(
+                view,
+                mut document,
+                overrides,
+                adopted,
+                x,
+                y
+            ) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            .Ok(dom_pack_vec(index, slots))
+        })
+    }
+
+    fn viewport_size(mut r#self: RuntimeDomHost) -> (f64, f64) {
+        r#self.view.viewport()
+    }
+
+    fn computed_list_image(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok("")
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            if !dom_connected_host(document, slot)? {
+                return .Ok("")
+            }
+            let styles = match view.styles_with_cssom(mut document, overrides, adopted) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            match styles.style(slot) {
+                .Some(found) => .Ok(found.list_image_css_text())
+                .None => .Ok("")
+            }
+        })
+    }
+
+    fn set_animated_list_image(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        value: Option<str>,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        r#self.with_at(index, { mut doc => doc.set_animated_list_image(slot, value) })?
+        // The marker animation writes a sampled `list-style-image`, which is a
+        // cascade input (`Element::animated_list_image`).
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn set_animated_display(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        value: Option<str>,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        r#self.with_at(index, { mut doc => doc.set_animated_display(slot, value) })?
+        // A Web Animations `display` sample is a cascade input
+        // (`Element::animated_display`).
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn computed_display(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok("")
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            let found = match ae.runtime.display(
+                view,
+                mut document,
+                overrides,
+                adopted,
+                slot
+            ) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            .Ok(found)
+        })
+    }
+
+    fn element_offsets(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<ae.js.vm.ElementOffsets, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok(ae.js.vm.ElementOffsets.EMPTY())
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            let found = match ae.runtime.offsets(
+                view,
+                mut document,
+                overrides,
+                adopted,
+                slot
+            ) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            .Ok(found)
+        })
+    }
+
+    fn client_rects(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<Vec<ae.js.vm.ClientRect>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok(Vec.new<ae.js.vm.ClientRect>())
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            let boxes = match ae.runtime.boxes(
+                view,
+                mut document,
+                overrides,
+                adopted,
+                slot
+            ) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            let out = Vec.with_capacity<ae.js.vm.ClientRect>(boxes.len())
+            for i in 0..boxes.len() {
+                out.push(ae.runtime.client_rect(boxes[i]))
+            }
+            .Ok(out)
+        })
+    }
+
+    fn bounding_client_rect(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<ae.js.vm.ClientRect, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok(ae.js.vm.ClientRect.EMPTY())
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            let boxes = match ae.runtime.boxes(
+                view,
+                mut document,
+                overrides,
+                adopted,
+                slot
+            ) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            .Ok(ae.runtime.union_border_boxes(boxes))
+        })
+    }
+
+    fn layout_box_metrics(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<ae.js.vm.LayoutBoxMetrics, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok(ae.js.vm.LayoutBoxMetrics.EMPTY())
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            let metrics = match ae.runtime.box_metrics(
+                view,
+                mut document,
+                overrides,
+                adopted,
+                slot
+            ) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            .Ok(metrics)
+        })
+    }
+
+    fn intersection_clip_rect(
+        mut r#self: RuntimeDomHost,
+        root: Option<u64>,
+        target: u64,
+    ) -> Result<Option<ae.js.vm.ClientRect>, ae.js.vm.DomHostError> {
+        let (t_index, t_slot) = dom_unpack(target)
+        if t_index != 0 {
+            return .Ok(.None)
+        }
+        let root_slot: Option<ae.base.NodeSlot> = match root {
+            .None => .None
+            .Some(value) => {
+                let (r_index, r_slot) = dom_unpack(value)
+                if r_index != 0 {
+                    return .Ok(.None)
+                }
+                .Some(r_slot)
+            }
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(t_index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(t_index, { mut document =>
+            let clip = match ae.runtime.intersection_clip_rect(
+                view,
+                mut document,
+                overrides,
+                adopted,
+                root_slot,
+                t_slot
+            ) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            .Ok(clip)
+        })
+    }
+
+    fn computed_property_value(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        pseudo: Option<str>,
+        property: str,
+    ) -> Result<str, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok("")
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            if !dom_connected_host(document, slot)? {
+                return .Ok("")
+            }
+            let styles = match view.styles_for_cssom(mut document, overrides, adopted) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            let computed = match styles.cssom_style(slot, pseudo) {
+                .Some(value) => value
+                .None => return .Ok("")
+            }
+            let viewport = view.viewport()
+            let root_font_px = dom_root_font_px(document, styles, viewport)
+            .Ok(computed.cssom_property_value(property, root_font_px, viewport))
+        })
+    }
+
+    fn computed_property_names(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        pseudo: Option<str>,
+    ) -> Result<Vec<str>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok(Vec.new<str>())
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            if !dom_connected_host(document, slot)? {
+                return .Ok(Vec.new<str>())
+            }
+            let styles = match view.styles_for_cssom(mut document, overrides, adopted) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            let computed = match styles.cssom_style(slot, pseudo) {
+                .Some(value) => value
+                .None => return .Ok(Vec.new<str>())
+            }
+            .Ok(computed.cssom_property_names())
+        })
+    }
+
+    fn typed_om_property_value(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        property: str,
+    ) -> Result<Option<str>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok(.None)
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            if !dom_connected_host(document, slot)? {
+                return .Ok(.None)
+            }
+            let styles = match view.styles_for_cssom(mut document, overrides, adopted) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            let computed = match styles.cssom_style(slot, .None) {
+                .Some(value) => value
+                .None => return .Ok(.None)
+            }
+            let viewport = view.viewport()
+            let root_font_px = dom_root_font_px(document, styles, viewport)
+            .Ok(computed.typed_om_property_value(property, root_font_px, viewport))
+        })
+    }
+
+    fn assign_slot(
+        mut r#self: RuntimeDomHost,
+        slot_handle: u64,
+        nodes: [u64],
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(slot_handle)
+        let unpacked = Vec.with_capacity<ae.base.NodeSlot>(nodes.len())
+        for i in 0..nodes.len() {
+            let (node_doc, node_slot) = dom_unpack(nodes[i])
+            if node_doc == index {
+                unpacked.push(node_slot)
+            }
+        }
+        r#self.with_at(index, { mut doc => doc.assign_slot(slot, unpacked) })?
+        // Slot assignment changes the flattened tree that `::slotted` and
+        // shadow-scoped selectors match.
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn slot_assigned_nodes(
+        mut r#self: RuntimeDomHost,
+        slot_handle: u64,
+        flatten: bool,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(slot_handle)
+        let nodes = r#self.read_at(index, { doc => doc.slot_assigned_nodes(slot, flatten) })?
+        .Ok(dom_pack_vec(index, nodes))
+    }
+
+    fn slot_assigned_elements(
+        mut r#self: RuntimeDomHost,
+        slot_handle: u64,
+        flatten: bool,
+    ) -> Result<Vec<u64>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(slot_handle)
+        let nodes = r#self.read_at(index, { doc => doc.slot_assigned_elements(slot, flatten) })?
+        .Ok(dom_pack_vec(index, nodes))
+    }
+
+    fn active_css_animations(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<Vec<str>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok(Vec.new<str>())
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            if !dom_connected_host(document, slot)? {
+                return .Ok(Vec.new<str>())
+            }
+            let styles = match view.styles_for_cssom(mut document, overrides, adopted) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            match styles.style(slot) {
+                .Some(found) => .Ok(found.active_animations.clone())
+                .None => .Ok(Vec.new<str>())
+            }
+        })
+    }
+
+    fn svg_text_char_count(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+    ) -> Result<u32, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Ok(0)
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            if !dom_connected_host(document, slot)? {
+                return .Ok(0)
+            }
+            let styles = match view.styles_with_cssom(mut document, overrides, adopted) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            let fonts = match view.font_set_with_cssom(document, overrides, adopted) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            let positions = match ae.runtime.text_char_positions(
+                document,
+                styles,
+                fonts,
+                slot
+            ) {
+                .Ok(value) => value
+                .Err(error) => {
+                    return .Err(ae.js.vm.DomHostError.Host(std.text.show(error)))
+                }
+            }
+            let count = positions.len()
+            if count > std.u32.MAX.to_u64() {
+                .Ok(std.u32.MAX)
+            } else {
+                .Ok(count.to_u32())
+            }
+        })
+    }
+
+    fn svg_text_char_start_pos(
+        mut r#self: RuntimeDomHost,
+        element: u64,
+        char_index: u32,
+    ) -> Result<(f64, f64), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(element)
+        if index != 0 {
+            return .Err(ae.js.vm.DomHostError.IndexSize("charnum is out of bounds"))
+        }
+        let (overrides, adopted) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        let style = r#self.style
+        r#self.with_host_at(index, { mut document =>
+            if !dom_connected_host(document, slot)? {
+                return .Err(ae.js.vm.DomHostError.IndexSize("charnum is out of bounds"))
+            }
+            let styles = match view.styles_with_cssom(mut document, overrides, adopted) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            style.clear_dirty()
+            let fonts = match view.font_set_with_cssom(document, overrides, adopted) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            let positions = match ae.runtime.text_char_positions(
+                document,
+                styles,
+                fonts,
+                slot
+            ) {
+                .Ok(value) => value
+                .Err(error) => {
+                    return .Err(ae.js.vm.DomHostError.Host(std.text.show(error)))
+                }
+            }
+            let idx = char_index.to_u64()
+            match positions.get_cloned(idx) {
+                .Some(point) => .Ok((point.0, point.1))
+                .None => .Err(ae.js.vm.DomHostError.IndexSize("charnum is out of bounds"))
+            }
+        })
+    }
+
+    fn set_pointer_position(
+        mut r#self: RuntimeDomHost,
+        x: f64,
+        y: f64,
+    ) -> Result<(Option<u64>, Option<u64>), ae.js.vm.DomHostError> {
+        let (overrides, adopted) = r#self.cssom_state_for_doc(0)?
+        let view = r#self.view.clone()
+        let hit = r#self.with_host_at(0, { mut doc =>
+            ae.runtime.unretargeted_element_from_point(
+                view,
+                mut doc,
+                overrides,
+                adopted,
+                x,
+                y
+            )
+        })?
+        let moved = r#self.with_at(0, { mut doc =>
+            let previous: Option<u64> = match doc.hovered_element() {
+                .Some(slot) => .Some(dom_pack_in(0, slot))
+                .None => .None
+            }
+            let current: Option<u64> = match hit {
+                .Some(slot) => .Some(dom_pack_in(0, slot))
+                .None => .None
+            }
+            doc.set_hovered_element(hit)
+            .Ok((previous, current))
+        })?
+        // `:hover` is document state read by the cascade (Selectors 4 §9.2). A
+        // pointer move inside the same element does not change it.
+        if moved.0 != moved.1 {
+            r#self.style.mark_dirty()
+        }
+        .Ok(moved)
+    }
+
+    fn css_supports_condition(
+        mut r#self: RuntimeDomHost,
+        condition: str,
+    ) -> bool {
+        let _ = r#self
+        ae.style.supports_condition_text(condition)
+    }
+
+    fn css_supports_declaration(
+        mut r#self: RuntimeDomHost,
+        property: str,
+        value: str,
+    ) -> bool {
+        let _ = r#self
+        ae.style.supports_declaration_text(property, value)
+    }
+
+    fn media_query_matches(
+        mut r#self: RuntimeDomHost,
+        query: str,
+    ) -> (str, bool) {
+        let tokens = ae.css.parse_component_values_str(query)
+        let list = ae.css.parse_media_query_list(tokens)
+        let env = ae.runtime.media_environment(r#self.view.viewport())
+        let serialized = ""
+        if list.queries.len() > 0 {
+            let parts = Vec.with_capacity<str>(list.queries.len())
+            for i in 0..list.queries.len() {
+                let part = match list.queries[i] {
+                    .NeverMatching => "not all"
+                    _ => query.trim().clone()
+                }
+                parts.push(part)
+            }
+            serialized = std.text.join(parts, ", ")
+        }
+        let matched = ae.css.MediaQueryList.matches(list, env)
+        (serialized, matched)
+    }
+
+    fn style_sheet_css_text(
+        mut r#self: RuntimeDomHost,
+        owner: u64,
+    ) -> Result<Option<str>, ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(owner)
+        let (overrides, _) = r#self.cssom_state_for_doc(index)?
+        let view = r#self.view.clone()
+        r#self.read_host_at(index, { document =>
+            view.sheet_css_text(document, slot, overrides)
+        })
+    }
+
+    fn set_style_sheet_css_text(
+        mut r#self: RuntimeDomHost,
+        owner: u64,
+        css_text: str,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(owner)
+        let is_owner = match r#self.read_at(index, { document =>
+            if !document.is_connected(slot)? {
+                return .Ok(false)
+            }
+            is_sheet_owner(document, slot)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        if !is_owner {
+            return .Ok(())
+        }
+        r#self.shared.cssom_sheet_overrides.insert((index, slot), css_text.clone())
+        // A CSSOM rule edit changes the cascade inputs.
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+
+    fn set_adopted_style_sheets(
+        mut r#self: RuntimeDomHost,
+        root: u64,
+        sheets: Vec<str>,
+    ) -> Result<(), ae.js.vm.DomHostError> {
+        let (index, slot) = dom_unpack(root)
+        let scope: Option<ae.base.NodeSlot> = match r#self.read_at(index, { document =>
+            if slot == document.root() {
+                .Ok(Option<ae.base.NodeSlot>.None)
+            } else {
+                match document.shadow_host(slot)? {
+                    .Some(host_slot) => .Ok(Option<ae.base.NodeSlot>.Some(host_slot))
+                    .None => .Err(ae.dom.DomError.TypeMismatch)
+                }
+            }
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        let parsed = Vec.with_capacity<ae.css.Stylesheet>(sheets.len())
+        for i in 0..sheets.len() {
+            parsed.push(ae.css.Stylesheet.parse(sheets[i]))
+        }
+        if parsed.is_empty() {
+            let _ = r#self.shared.adopted_sheets.remove((index, scope))
+        } else {
+            r#self.shared.adopted_sheets.insert((index, scope), move parsed)
+        }
+        // `adoptedStyleSheets` participates in the cascade for that tree scope.
+        r#self.style.mark_dirty()
+        .Ok(())
+    }
+}
+
+/// Maps a connectivity check's DOM failure onto the host error surface.
+priv fn dom_connected_host(
+    document: ae.dom.Document,
+    slot: ae.base.NodeSlot,
+) -> Result<bool, ae.js.vm.DomHostError> {
+    match document.is_connected(slot) {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(dom_host_error(error))
+    }
+}
+
+/// Root element computed font-size for CSSOM relative-unit resolution.
+priv fn dom_root_font_px(
+    document: ae.dom.Document,
+    styles: ae.render.tree.StyleMap,
+    viewport: (f64, f64),
+) -> f64 {
+    match dom_element_child(document, document.root()) {
+        .Ok(.Some(root_element)) => {
+            match styles.style(root_element) {
+                .Some(root_style) => root_style.computed_font_size_px(16.0, viewport)
+                .None => 16.0
+            }
+        }
+        _ => 16.0
+    }
+}
+

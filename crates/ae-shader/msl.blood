@@ -1,0 +1,1418 @@
+namespace ae.shader
+
+// Clean-room Metal Shading Language (MSL 3.x) code generator.
+//
+// Spec: Apple Metal Shading Language Specification Version 3.x
+
+/// Emits valid Metal Shading Language (MSL 3.x) source from a validated ShaderModule.
+pub fn emit_msl(module: ShaderModule) -> Result<str, ShaderError> {
+    let _validated = validate_module(module)?
+    reject_metal_resource_slot_collisions(module)?
+    let emitter = MslEmitter.new(module)
+    emitter.emit_module()
+    let out = emitter.out
+    .Ok(out)
+}
+
+priv fn reject_metal_resource_slot_collisions(module: ShaderModule) -> Result<(), ShaderError> {
+    // Metal has independent buffer/texture/sampler index spaces but no bind-group
+    // concept. The current backend lowering uses `group * 8 + binding` inside each
+    // space. Until structured resource-interface metadata and dense backend slot
+    // allocation are implemented, any collision must be a compile error rather
+    // than silently aliasing two distinct WGSL resources to the same Metal slot.
+    let seen: Map<(u8, u32), (u32, u32)> = Map.new()
+    for global in module.globals {
+        match global.binding {
+            .Some(binding) => {
+                let slot_namespace: u8 = match global.ty {
+                    .Texture2d(_) => 1
+                    .Sampler => 2
+                    _ => 0
+                }
+                let flat = std.u32.saturating_add(
+                    std.u32.saturating_mul(binding.group, 8),
+                    binding.binding,
+                )
+                let pair = (binding.group, binding.binding)
+                match seen.replace((slot_namespace, flat), pair) {
+                    .Some(previous) => {
+                        if previous != pair {
+                            return .Err(ShaderError.single(ShaderDiagnostic.new(
+                                DiagnosticKind.Codegen,
+                                "Metal resource slot collision: group ${previous.0} binding ${previous.1} and group ${pair.0} binding ${pair.1} both map to namespace ${slot_namespace} slot ${flat}; structured resource-interface remapping is not yet implemented",
+                            )))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    .Ok(())
+}
+
+priv struct MslEmitter {
+    module: ShaderModule
+    struct_names: Set<str>
+    globals_by_name: Map<str, GlobalVar>
+    fn_globals: Map<str, Vec<str>>
+    stage_in_substitutions: Map<str, str>
+    stage_member_substitutions: Map<(str, str), str>
+    local_type_scopes: Vec<Map<str, Type>>
+    out: str
+}
+
+priv fn MslEmitter.new(module: ShaderModule) -> MslEmitter {
+    let struct_names: Set<str> = Set.new()
+    for s in module.structs {
+        struct_names.insert(s.name.clone())
+    }
+    let globals_by_name: Map<str, GlobalVar> = Map.new()
+    for g in module.globals {
+        globals_by_name.insert(g.name.clone(), g.clone())
+    }
+    let fn_globals = compute_transitive_globals(module)
+    MslEmitter {
+        module: module.clone(),
+        struct_names: struct_names,
+        globals_by_name: globals_by_name,
+        fn_globals: fn_globals,
+        stage_in_substitutions: Map.new(),
+        stage_member_substitutions: Map.new(),
+        local_type_scopes: [],
+        out: std.text.with_capacity(2048),
+    }
+}
+
+priv fn MslEmitter.emit_module(mut e: MslEmitter) {
+    e.out.push("#include <metal_stdlib>\n")
+    e.out.push("using namespace metal;\n\n")
+
+    for s in e.module.structs.clone() {
+        e.emit_struct(s)
+    }
+    for c in e.module.consts.clone() {
+        let inferred_ty: Type = match c.ty.clone() {
+            .Some(t) => t
+            .None => match e.infer_expr_type(c.init.clone(), 0) {
+                .Some(t) => t
+                .None => Type.Scalar(ScalarType.F32)
+            }
+        }
+        let ty_str = msl_type(inferred_ty)
+        e.out.push("constant ${ty_str} ${msl_ident(c.name)} = ")
+        e.emit_expr(c.init.clone())
+        e.out.push(";\n")
+    }
+    if e.module.consts.len() > 0 {
+        e.out.push("\n")
+    }
+
+    let functions = e.module.functions.clone()
+    for func in functions {
+        if func.stage is .None {
+            e.emit_helper_prototype(func)
+        }
+    }
+    let has_helpers: bool = false
+    for func in functions {
+        if func.stage is .None {
+            has_helpers = true
+        }
+    }
+    if has_helpers {
+        e.out.push("\n")
+    }
+
+    for func in functions {
+        e.emit_function(func)
+    }
+}
+
+priv fn MslEmitter.emit_helper_prototype(mut e: MslEmitter, func: Function) {
+    let ret_ty = msl_type(func.return_type.clone())
+    let param_parts: Vec<str> = []
+    for param in func.params {
+        param_parts.push("${msl_type(param.ty.clone())} ${msl_ident(param.name)}")
+    }
+    let used_globals: Vec<str> = match e.fn_globals.lookup(func.name) {
+        .Some(v) => v
+        .None => []
+    }
+    for gname in used_globals {
+        match e.globals_by_name.lookup(gname) {
+            .Some(g) => param_parts.push(msl_global_param(g, false))
+            .None => {}
+        }
+    }
+    e.out.push("${ret_ty} ${msl_ident(func.name)}(${std.text.join(param_parts, ", ")});\n")
+}
+
+priv fn MslEmitter.emit_struct(mut e: MslEmitter, s: StructDef) {
+    e.out.push("struct ${msl_ident(s.name)} {\n")
+    for field in s.fields {
+        let ty_str = msl_type(field.ty)
+        let attr: str = match field.binding {
+            .Some(b) => msl_struct_field_attr(b)
+            .None => ""
+        }
+        e.out.push("    ${ty_str} ${msl_ident(field.name)}${attr};\n")
+    }
+    e.out.push("};\n\n")
+}
+
+priv fn MslEmitter.emit_function(mut e: MslEmitter, func: Function) {
+    e.stage_in_substitutions.clear()
+    e.stage_member_substitutions.clear()
+
+    let consumed_params: Set<str> = Set.new()
+    let wrapper_fields: Vec<(str, Type, str)> = []
+    let generated_builtin_params: Vec<str> = []
+    let is_render_stage = match func.stage {
+        .Some(ShaderStage.Vertex) => true
+        .Some(ShaderStage.Fragment) => true
+        _ => false
+    }
+    if is_render_stage {
+        let next_input: u32 = 0
+        for param in func.params.clone() {
+            match param.binding {
+                .Some(IoBinding.Location { index, interpolation }) => {
+                    let field_name = "in${next_input}"
+                    next_input += 1
+                    let attr = stage_in_location_attr(func.stage, index, interpolation)
+                    wrapper_fields.push((field_name.clone(), param.ty.clone(), attr))
+                    e.stage_in_substitutions
+                        .insert(param.name.clone(), "__ae_stage_in.${field_name}")
+                    consumed_params.insert(param.name.clone())
+                    continue
+                }
+                _ => {}
+            }
+
+            if func.stage == .Some(ShaderStage.Vertex) && param.binding is .None {
+                match param.ty.clone() {
+                    .Struct(struct_name) => {
+                        match e.module.find_struct(struct_name) {
+                            .Some(sdef) => {
+                                consumed_params.insert(param.name.clone())
+                                for field in sdef.fields {
+                                    match field.binding {
+                                        .Some(IoBinding.Location { index, interpolation }) => {
+                                            let field_name = "in${next_input}"
+                                            next_input += 1
+                                            let attr = stage_in_location_attr(
+                                                func.stage,
+                                                index,
+                                                interpolation,
+                                            )
+                                            wrapper_fields.push((
+                                                field_name.clone(),
+                                                field.ty.clone(),
+                                                attr,
+                                            ))
+                                            e.stage_member_substitutions.insert(
+                                                (param.name.clone(), field.name.clone()),
+                                                "__ae_stage_in.${field_name}",
+                                            )
+                                        }
+                                        .Some(IoBinding.Builtin(builtin)) => {
+                                            let generated = "__ae_builtin_${next_input}"
+                                            next_input += 1
+                                            generated_builtin_params.push(
+                                                "${msl_type(field.ty.clone())} ${generated} [[${msl_builtin(builtin)}]]",
+                                            )
+                                            e.stage_member_substitutions.insert(
+                                                (param.name.clone(), field.name.clone()),
+                                                generated,
+                                            )
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if wrapper_fields.len() > 0 {
+        let wrapper_name = stage_in_wrapper_name(func)
+        e.out.push("struct ${wrapper_name} {\n")
+        for item in wrapper_fields.clone() {
+            let (field_name, ty, attr) = item
+            e.out.push("    ${msl_type(ty)} ${field_name} ${attr};\n")
+        }
+        e.out.push("};\n\n")
+    }
+
+    let stage_kw: str = match func.stage {
+        .Some(ShaderStage.Vertex) => "vertex "
+        .Some(ShaderStage.Fragment) => "fragment "
+        .Some(ShaderStage.Compute) => "kernel "
+        .None => ""
+    }
+    let ret_ty = msl_type(func.return_type.clone())
+    e.out.push("${stage_kw}${ret_ty} ${msl_ident(func.name)}(")
+
+    let param_parts: Vec<str> = []
+    if wrapper_fields.len() > 0 {
+        param_parts.push("${stage_in_wrapper_name(func)} __ae_stage_in [[stage_in]]")
+    }
+    for p in func.params.clone() {
+        if consumed_params.contains(p.name) {
+            continue
+        }
+        let ty_str = msl_type(p.ty.clone())
+        let attr: str = match func.stage {
+            .Some(ShaderStage.Fragment) => {
+                if p.binding is .None {
+                    match p.ty {
+                        .Struct(_) => " [[stage_in]]"
+                        _ => ""
+                    }
+                } else {
+                    match p.binding {
+                        .Some(binding) => msl_param_attr(ShaderStage.Fragment, binding)
+                        .None => ""
+                    }
+                }
+            }
+            .Some(stage) => {
+                match p.binding {
+                    .Some(binding) => msl_param_attr(stage, binding)
+                    .None => ""
+                }
+            }
+            .None => ""
+        }
+        param_parts.push("${ty_str} ${msl_ident(p.name)}${attr}")
+    }
+    for item in move generated_builtin_params {
+        param_parts.push(item)
+    }
+
+    let used_globals: Vec<str> = match e.fn_globals.lookup(func.name) {
+        .Some(v) => v
+        .None => []
+    }
+    for gname in used_globals.clone() {
+        match e.globals_by_name.lookup(gname) {
+            .Some(g) => {
+                // Metal forbids `thread` address-space parameters on entry points;
+                // `var<private>` globals are declared as thread-local variables
+                // inside entry points and threaded as `thread T&` to helpers only.
+                if func.stage is .Some(_) && g.address_space == AddressSpace.Private {
+                    continue
+                }
+                param_parts.push(msl_global_param(g, func.stage is .Some(_)))
+            }
+            .None => {}
+        }
+    }
+
+    e.out.push(std.text.join(param_parts, ", "))
+    e.out.push(") {\n")
+    if func.stage is .Some(_) {
+        for gname in used_globals {
+            match e.globals_by_name.lookup(gname) {
+                .Some(g) => {
+                    if g.address_space == AddressSpace.Private {
+                        let ty_str = msl_type(g.ty.clone())
+                        match g.init {
+                            .Some(init_expr) => {
+                                e.out.push("    thread ${ty_str} ${msl_ident(g.name)} = ")
+                                e.emit_expr(init_expr.clone())
+                                e.out.push(";\n")
+                            }
+                            .None => {
+                                e.out
+                                    .push("    thread ${ty_str} ${msl_ident(g.name)} = {};\n")
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    e.local_type_scopes.clear()
+    let root_scope: Map<str, Type> = Map.new()
+    for param in func.params {
+        root_scope.insert(param.name.clone(), param.ty.clone())
+    }
+    e.local_type_scopes.push(root_scope)
+    e.emit_stmts(move func.body.clone(), 1)
+    e.local_type_scopes.clear()
+    e.out.push("}\n\n")
+}
+
+priv fn MslEmitter.emit_scoped_stmts(mut e: MslEmitter, move stmts: Vec<Stmt>, indent: u64) {
+    e.local_type_scopes.push(Map.new())
+    e.emit_stmts(move stmts, indent)
+    let _ = e.local_type_scopes.pop() ?? Map.new()
+}
+
+priv fn MslEmitter.remember_local_type(
+    mut e: MslEmitter,
+    name: str,
+    explicit: Option<Type>,
+    init: Option<Expr>,
+) {
+    let ty: Option<Type> = match explicit {
+        .Some(t) => .Some(t.clone())
+        .None => match init {
+            .Some(expr) => e.infer_expr_type(expr, 0)
+            .None => .None
+        }
+    }
+    match ty {
+        .Some(t) => {
+            let last = e.local_type_scopes.len() - 1
+            e.local_type_scopes[last].insert(name.clone(), t)
+        }
+        .None => {}
+    }
+}
+
+priv fn MslEmitter.infer_expr_type(e: MslEmitter, expr: Expr, depth: u32) -> Option<Type> {
+    if depth > 16 {
+        return .None
+    }
+    match expr {
+        .BoolLit(_) => .Some(Type.Scalar(ScalarType.Bool))
+        .IntLit(_) => .Some(Type.Scalar(ScalarType.I32))
+        .UintLit(_) => .Some(Type.Scalar(ScalarType.U32))
+        .FloatLit(_) => .Some(Type.Scalar(ScalarType.F32))
+        .Ident(name) => {
+            let i = e.local_type_scopes.len()
+            let idx = i
+            while idx > 0 {
+                let j = idx - 1
+                match e.local_type_scopes[j].lookup(name) {
+                    .Some(ty) => return .Some(ty)
+                    .None => {}
+                }
+                idx -= 1
+            }
+            if idx == 0 {
+                // fall through to globals/constants
+            }
+            match e.globals_by_name.lookup(name) {
+                .Some(global) => return .Some(global.ty.clone())
+                .None => {}
+            }
+            let constant = match find_msl_const(e.module, name) {
+                .Some(c) => c
+                .None => return .None
+            }
+            match constant.ty {
+                .Some(ty) => .Some(ty)
+                .None => e.infer_expr_type(constant.init, depth + 1)
+            }
+        }
+        .Unary { op, expr: inner } => {
+            if op == UnaryOp.Not {
+                match e.infer_expr_type(inner.get(), depth + 1) {
+                    .Some(ty) => .Some(match ty {
+                        .Vector { size, .. } => {
+                            Type.Vector { size: size, scalar: ScalarType.Bool }
+                        }
+                        _ => Type.Scalar(ScalarType.Bool),
+                    }),
+                    .None => .None,
+                }
+            } else {
+                e.infer_expr_type(inner.get(), depth + 1)
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            let lt = e.infer_expr_type(lhs.get(), depth + 1)?
+            let rt = e.infer_expr_type(rhs.get(), depth + 1)?
+            if matches_bool_binary(op) {
+                return .Some(match lt {
+                    .Vector { size, .. } => Type.Vector { size: size, scalar: ScalarType.Bool },
+                    _ => Type.Scalar(ScalarType.Bool),
+                })
+            }
+            match (lt, rt) {
+                (.Vector { .. }, _) => .Some(lt.clone())
+                (_, .Vector { .. }) => .Some(rt)
+                (.Matrix { .. }, _) => .Some(lt)
+                (_, .Matrix { .. }) => .Some(rt)
+                (.Scalar(ScalarType.F32), _) => .Some(lt)
+                (_, .Scalar(ScalarType.F32)) => .Some(rt)
+                _ => .Some(lt)
+            }
+        }
+        .Member { base, field } => {
+            let base_ty = e.infer_expr_type(base.get(), depth + 1)?
+            match base_ty {
+                .Struct(name) => match e.module.find_struct(name) {
+                    .Some(sdef) => {
+                        for f in sdef.fields {
+                            if f.name == field {
+                                return .Some(f.ty.clone())
+                            }
+                        }
+                        .None
+                    }
+                    .None => .None
+                }
+                .Vector { scalar, .. } => {
+                    let len = field.len()
+                    if len == 1 {
+                        .Some(Type.Scalar(scalar))
+                    } else if len >= 2 && len <= 4 {
+                        .Some(Type.Vector { size: len.to_u8(), scalar: scalar })
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        .Index { base, .. } => {
+            let bt = e.infer_expr_type(base.get(), depth + 1)?
+            match bt {
+                .Array { elem, .. } => .Some(elem.get())
+                .Vector { scalar, .. } => .Some(Type.Scalar(scalar))
+                .Matrix { rows, scalar, .. } => .Some(Type.Vector { size: rows, scalar: scalar })
+                _ => .None
+            }
+        }
+        .TypeConstruct { ty, .. } => .Some(ty.clone()),
+        .Call { callee, args } => {
+            match e.module.find_function(callee) {
+                .Some(func) => return .Some(func.return_type.clone())
+                .None => {}
+            }
+            if e.struct_names.contains(callee) {
+                return .Some(Type.Struct(callee.clone()))
+            }
+            match callee {
+                "textureSample" | "textureLoad" => .Some(Type.vec_f32(4))
+                "textureDimensions" => .Some(Type.vec_u32(2))
+                "dot" | "distance" | "length" => .Some(Type.Scalar(ScalarType.F32))
+                "arrayLength" => .Some(Type.Scalar(ScalarType.U32))
+                "select" => {
+                    if args.len() > 0 {
+                        e.infer_expr_type(args[0].clone(), depth + 1)
+                    } else {
+                        .None
+                    }
+                }
+                _ => {
+                    if args.len() > 0 {
+                        e.infer_expr_type(args[0].clone(), depth + 1)
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn find_msl_const(module: ShaderModule, name: str) -> Option<ConstDecl> {
+    for constant in module.consts {
+        if constant.name == name {
+            return .Some(constant.clone())
+        }
+    }
+    .None
+}
+
+priv fn matches_bool_binary(op: BinaryOp) -> bool {
+    match op {
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or => true
+        _ => false
+    }
+}
+
+priv fn MslEmitter.expr_is_float(e: MslEmitter, expr: Expr) -> bool {
+    match e.infer_expr_type(expr, 0) {
+        .Some(ty) => ty.scalar() == .Some(ScalarType.F32)
+        .None => false
+    }
+}
+
+priv fn MslEmitter.emit_stmts(mut e: MslEmitter, move stmts: Vec<Stmt>, indent: u64) {
+    for stmt in move stmts {
+        e.emit_stmt(stmt, indent)
+    }
+}
+
+priv fn MslEmitter.emit_stmt(mut e: MslEmitter, move stmt: Stmt, indent: u64) {
+    let pad = std.text.repeat("    ", indent)
+    match stmt {
+        .Let { name, ty, init, .. } => {
+            let ty_str: str = match ty.clone() {
+                .Some(t) => msl_type(t)
+                .None => "auto"
+            }
+            e.out.push("${pad}const ${ty_str} ${msl_ident(name)} = ")
+            e.emit_expr(init.clone())
+            e.out.push(";\n")
+            e.remember_local_type(name, ty, .Some(init))
+        }
+        .Var { name, ty, init, .. } => {
+            let ty_str: str = match ty.clone() {
+                .Some(t) => msl_type(t.clone())
+                .None => "auto"
+            }
+            match init.clone() {
+                .Some(init_expr) => {
+                    e.out.push("${pad}${ty_str} ${msl_ident(name)} = ")
+                    e.emit_expr(init_expr)
+                    e.out.push(";\n")
+                }
+                .None => {
+                    e.out.push("${pad}${ty_str} ${msl_ident(name)} = {};\n")
+                }
+            }
+            e.remember_local_type(name, ty, init)
+        }
+        .Assign { target, op, value, .. } => {
+            e.out.push(pad)
+            let target_float = e.expr_is_float(target.clone())
+            let value_float = e.expr_is_float(value.clone())
+            if op == AssignOp.ModAssign
+                && (target_float
+                    || value_float
+                    || looks_float(target.clone())
+                    || looks_float(value.clone()))
+            {
+                e.emit_expr(target.clone())
+                e.out.push(" = fmod(")
+                e.emit_expr(target)
+                e.out.push(", ")
+                e.emit_expr(value)
+                e.out.push(");\n")
+            } else {
+                e.emit_expr(target)
+                e.out.push(" ${msl_assign_op(op)} ")
+                e.emit_expr(value)
+                e.out.push(";\n")
+            }
+        }
+        .Expr { expr, .. } => {
+            e.out.push(pad)
+            e.emit_expr(expr)
+            e.out.push(";\n")
+        }
+        .If { cond, then_block, else_block, .. } => {
+            e.out.push("${pad}if (")
+            e.emit_expr(cond)
+            e.out.push(") {\n")
+            e.emit_scoped_stmts(then_block, indent + 1)
+            if else_block.len() == 0 {
+                e.out.push("${pad}}\n")
+            } else {
+                e.out.push("${pad}} else {\n")
+                e.emit_scoped_stmts(else_block, indent + 1)
+                e.out.push("${pad}}\n")
+            }
+        }
+        .For { init, cond, update, body, .. } => {
+            e.local_type_scopes.push(Map.new())
+            e.out.push("${pad}for (")
+            match init {
+                .Some(init_stmt) => e.emit_inline_stmt(init_stmt.get())
+                .None => {}
+            }
+            e.out.push("; ")
+            match cond {
+                .Some(c) => e.emit_expr(c)
+                .None => {}
+            }
+            e.out.push("; ")
+            match update {
+                .Some(upd_stmt) => e.emit_inline_stmt(upd_stmt.get())
+                .None => {}
+            }
+            e.out.push(") {\n")
+            e.emit_scoped_stmts(body, indent + 1)
+            e.out.push("${pad}}\n")
+            let _ = e.local_type_scopes.pop() ?? Map.new()
+        }
+        .While { cond, body, .. } => {
+            e.out.push("${pad}while (")
+            e.emit_expr(cond)
+            e.out.push(") {\n")
+            e.emit_scoped_stmts(body, indent + 1)
+            e.out.push("${pad}}\n")
+        }
+        .Loop { body, .. } => {
+            e.out.push("${pad}while (true) {\n")
+            e.emit_scoped_stmts(body, indent + 1)
+            e.out.push("${pad}}\n")
+        }
+        .Break(_) => e.out.push("${pad}break;\n"),
+        .Continue(_) => e.out.push("${pad}continue;\n"),
+        .Discard(_) => e.out.push("${pad}discard_fragment();\n"),
+        .Return { value, .. } => {
+            match value {
+                .Some(expr) => {
+                    e.out.push("${pad}return ")
+                    e.emit_expr(expr)
+                    e.out.push(";\n")
+                }
+                .None => {
+                    e.out.push("${pad}return;\n")
+                }
+            }
+        }
+    }
+}
+
+priv fn MslEmitter.emit_inline_stmt(mut e: MslEmitter, move stmt: Stmt) {
+    match stmt {
+        .Var { name, ty, init, .. } => {
+            let ty_str: str = match ty.clone() {
+                .Some(t) => msl_type(t)
+                .None => "auto"
+            }
+            e.out.push("${ty_str} ${msl_ident(name)}")
+            match init.clone() {
+                .Some(init_expr) => {
+                    e.out.push(" = ")
+                    e.emit_expr(init_expr)
+                }
+                .None => {}
+            }
+            e.remember_local_type(name, ty, init)
+        }
+        .Let { name, ty, init, .. } => {
+            let ty_str: str = match ty.clone() {
+                .Some(t) => msl_type(t)
+                .None => "auto"
+            }
+            e.out.push("const ${ty_str} ${msl_ident(name)} = ")
+            e.emit_expr(init.clone())
+            e.remember_local_type(name, ty, .Some(init))
+        }
+        .Assign { target, op, value, .. } => {
+            let target_float = e.expr_is_float(target.clone())
+            let value_float = e.expr_is_float(value.clone())
+            if op == AssignOp.ModAssign
+                && (target_float
+                    || value_float
+                    || looks_float(target.clone())
+                    || looks_float(value.clone()))
+            {
+                e.emit_expr(target.clone())
+                e.out.push(" = fmod(")
+                e.emit_expr(target)
+                e.out.push(", ")
+                e.emit_expr(value)
+                e.out.push(")")
+            } else {
+                e.emit_expr(target)
+                e.out.push(" ${msl_assign_op(op)} ")
+                e.emit_expr(value)
+            }
+        }
+        .Expr { expr, .. } => e.emit_expr(expr),
+        _ => {}
+    }
+}
+
+priv fn MslEmitter.emit_expr(mut e: MslEmitter, move expr: Expr) {
+    match expr {
+        .BoolLit(v) => {
+            if v {
+                e.out.push("true")
+            } else {
+                e.out.push("false")
+            }
+        }
+        .IntLit(v) => {
+            e.out.push("${v}")
+        }
+        .UintLit(v) => {
+            e.out.push("${v}u")
+        }
+        .FloatLit(v) => {
+            e.out.push("${format_f32(v)}f")
+        }
+        .Ident(name) => {
+            match e.stage_in_substitutions.lookup(name.clone()) {
+                .Some(substitution) => e.out.push(substitution)
+                .None => e.out.push(msl_ident(name))
+            }
+        }
+        .Unary { op, expr: inner } => {
+            let sym: str = match op {
+                .Neg => "-"
+                .Not => "!"
+                .BitNot => "~"
+            }
+            e.out.push("(${sym}")
+            e.emit_expr(inner.get())
+            e.out.push(")")
+        }
+        .Binary { op, lhs, rhs } => {
+            let lhs_float = e.expr_is_float(lhs.get().clone())
+            let rhs_float = e.expr_is_float(rhs.get().clone())
+            if op == BinaryOp.Mod
+                && (lhs_float
+                    || rhs_float
+                    || looks_float(lhs.get().clone())
+                    || looks_float(rhs.get().clone()))
+            {
+                e.out.push("fmod(")
+                e.emit_expr(lhs.get())
+                e.out.push(", ")
+                e.emit_expr(rhs.get())
+                e.out.push(")")
+                return
+            }
+            e.out.push("(")
+            e.emit_expr(lhs.get())
+            e.out.push(" ${msl_binop(op)} ")
+            e.emit_expr(rhs.get())
+            e.out.push(")")
+        }
+        .Member { base, field } => {
+            let substituted: Option<str> = .None
+            match base.get() {
+                .Ident(base_name) => {
+                    substituted = e.stage_member_substitutions.lookup((base_name.clone(), field.clone()))
+                }
+                _ => {}
+            }
+            match substituted {
+                .Some(substitution) => e.out.push(substitution)
+                .None => {
+                    e.emit_expr(base.get())
+                    e.out.push(".")
+                    e.out.push(msl_ident(field))
+                }
+            }
+        }
+        .Index { base, index } => {
+            e.emit_expr(base.get())
+            e.out.push("[")
+            e.emit_expr(index.get())
+            e.out.push("]")
+        }
+        .TypeConstruct { ty, args } => {
+            let is_array = match ty {
+                .Array { .. } => true
+                _ => false
+            }
+            if is_array {
+                let ty_str = msl_type(ty.clone())
+                e.out.push("${ty_str}{{")
+                let i: u64 = 0
+                for arg in move args {
+                    if i > 0 {
+                        e.out.push(", ")
+                    }
+                    e.emit_expr(arg)
+                    i += 1
+                }
+                e.out.push("}}")
+                return
+            }
+            let ty_str = msl_type(ty)
+            e.out.push("${ty_str}(")
+            let i: u64 = 0
+            for arg in move args {
+                if i > 0 {
+                    e.out.push(", ")
+                }
+                e.emit_expr(arg)
+                i += 1
+            }
+            e.out.push(")")
+        }
+        .Call { callee, args } => e.emit_call(callee, move args),
+    }
+}
+
+priv fn MslEmitter.emit_call(mut e: MslEmitter, callee: str, move args: Vec<Expr>) {
+    if callee == "textureSample" && args.len() == 3 {
+        e.emit_expr(args[0].clone())
+        e.out.push(".sample(")
+        e.emit_expr(args[1].clone())
+        e.out.push(", ")
+        e.emit_expr(args[2].clone())
+        e.out.push(")")
+        return
+    }
+    if callee == "textureLoad" && args.len() == 3 {
+        e.emit_expr(args[0].clone())
+        e.out.push(".read(uint2(")
+        e.emit_expr(args[1].clone())
+        e.out.push("), uint(")
+        e.emit_expr(args[2].clone())
+        e.out.push("))")
+        return
+    }
+    if callee == "textureDimensions" && args.len() > 0 {
+        e.out.push("uint2(")
+        e.emit_expr(args[0].clone())
+        if args.len() > 1 {
+            let lod = args[1].clone()
+            e.out.push(".get_width(uint(")
+            e.emit_expr(lod.clone())
+            e.out.push(")), ")
+            e.emit_expr(args[0].clone())
+            e.out.push(".get_height(uint(")
+            e.emit_expr(lod)
+            e.out.push(")))")
+        } else {
+            e.out.push(".get_width(), ")
+            e.emit_expr(args[0].clone())
+            e.out.push(".get_height())")
+        }
+        return
+    }
+    if callee == "select" && args.len() == 3 {
+        e.out.push("metal::select(")
+        let i: u64 = 0
+        for arg in move args {
+            if i > 0 {
+                e.out.push(", ")
+            }
+            e.emit_expr(arg)
+            i += 1
+        }
+        e.out.push(")")
+        return
+    }
+    if e.struct_names.contains(callee) {
+        e.out.push("${msl_ident(callee)}{")
+        let i: u64 = 0
+        for arg in move args {
+            if i > 0 {
+                e.out.push(", ")
+            }
+            e.emit_expr(arg)
+            i += 1
+        }
+        e.out.push("}")
+        return
+    }
+
+    e.out.push("${msl_ident(callee)}(")
+    let first = true
+    for arg in move args {
+        if !first {
+            e.out.push(", ")
+        }
+        first = false
+        e.emit_expr(arg)
+    }
+    match e.fn_globals.lookup(callee) {
+        .Some(extra_globals) => {
+            for gname in extra_globals {
+                if !first {
+                    e.out.push(", ")
+                }
+                first = false
+                e.out.push(msl_ident(gname))
+            }
+        }
+        .None => {}
+    }
+    e.out.push(")")
+}
+
+priv fn stage_in_wrapper_name(func: Function) -> str {
+    "__AeStageIn_${msl_ident(func.name)}"
+}
+
+priv fn stage_in_location_attr(
+    stage: Option<ShaderStage>,
+    index: u32,
+    interpolation: Option<Interpolation>,
+) -> str {
+    if stage == .Some(ShaderStage.Vertex) {
+        "[[attribute(${index})]]"
+    } else {
+        let interp: str = match interpolation {
+            .Some(Interpolation.Flat) => " [[flat]]"
+            .Some(Interpolation.Linear) => " [[center_no_perspective]]"
+            .Some(Interpolation.Perspective) => ""
+            .None => ""
+        }
+        "[[user(loc${index})]]${interp}"
+    }
+}
+
+/// Emits a deterministic Metal-safe identifier. Normal ASCII identifiers are
+/// preserved for readable entry-point lookup; reserved words, leading-underscore
+/// identifiers, and non-ASCII WGSL identifiers use an injective hexadecimal
+/// escaping. In particular the valid WGSL entry-point name `main` never collides
+/// with Metal's reserved `main` symbol.
+priv fn msl_ident(name: str) -> str {
+    let len = name.len()
+    let normal_ascii = len > 0
+    if len > 0 {
+        let first = name.byte(0)
+        if !(first >= 'a' && first <= 'z') && !(first >= 'A' && first <= 'Z') {
+            normal_ascii = false
+        }
+    }
+    if normal_ascii {
+        let i = 0
+        while i < len {
+            let b = name.byte(i)
+            let alnum = (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '_'
+            if !alnum {
+                normal_ascii = false
+            }
+            i += 1
+        }
+    }
+    let reserved = match name {
+        "main" | "template" | "class" | "namespace" | "union" | "enum" | "operator"
+        | "friend" | "this" | "new" | "delete" | "const" | "constexpr" | "auto"
+        | "inline" | "static" | "extern" | "virtual" | "using" | "metal" => true
+        _ => false
+    }
+    if normal_ascii && !reserved {
+        return name.clone()
+    }
+    let out = "_ae"
+    let i = 0
+    while i < len {
+        let b = name.byte(i).to_u64()
+        out.push_byte(std.enc.hex_digit_lower(b >> 4))
+        out.push_byte(std.enc.hex_digit_lower(b & 15))
+        i += 1
+    }
+    out
+}
+
+priv fn msl_scalar(s: ScalarType) -> str {
+    match s {
+        .Bool => "bool"
+        .I32 => "int"
+        .U32 => "uint"
+        .F32 => "float"
+    }
+}
+
+priv fn msl_type(ty: Type) -> str {
+    match ty.clone() {
+        .Void => "void"
+        .Scalar(s) => msl_scalar(s).clone()
+        .Vector { size, scalar } => "${msl_scalar(scalar)}${size}"
+        .Matrix { cols, rows, scalar } => "${msl_scalar(scalar)}${cols}x${rows}"
+        .Array { elem, count } => {
+            let e = msl_type(elem.get())
+            match count {
+                .Some(n) => "array<${e}, ${n}>"
+                .None => e
+            }
+        }
+        .Struct(name) => msl_ident(name)
+        .Texture2d(s) => "texture2d<${msl_scalar(s)}>"
+        .Sampler => "sampler"
+    }
+}
+
+priv fn msl_struct_field_attr(binding: IoBinding) -> str {
+    match binding {
+        .Builtin(b) => " [[${msl_builtin(b)}]]"
+        .Location { index, interpolation } => {
+            let interp: str = match interpolation {
+                .Some(Interpolation.Flat) => " [[flat]]"
+                .Some(Interpolation.Linear) => " [[center_no_perspective]]"
+                .Some(Interpolation.Perspective) => ""
+                .None => ""
+            }
+            " [[user(loc${index})]]${interp}"
+        }
+    }
+}
+
+priv fn msl_param_attr(stage: ShaderStage, binding: IoBinding) -> str {
+    match binding {
+        .Builtin(b) => " [[${msl_builtin(b)}]]"
+        .Location { index, interpolation } => {
+            if stage == ShaderStage.Vertex {
+                " [[attribute(${index})]]"
+            } else {
+                let interp: str = match interpolation {
+                    .Some(Interpolation.Flat) => " [[flat]]"
+                    .Some(Interpolation.Linear) => " [[center_no_perspective]]"
+                    .Some(Interpolation.Perspective) => ""
+                    .None => ""
+                }
+                " [[user(loc${index})]]${interp}"
+            }
+        }
+    }
+}
+
+priv fn msl_builtin(b: Builtin) -> str {
+    match b {
+        .VertexIndex => "vertex_id"
+        .InstanceIndex => "instance_id"
+        .Position => "position"
+        .FrontFacing => "front_facing"
+        .FragDepth => "depth(any)"
+        .LocalInvocationId => "thread_position_in_threadgroup"
+        .GlobalInvocationId => "thread_position_in_grid"
+        .WorkgroupId => "threadgroup_position_in_grid"
+        .NumWorkgroups => "threadgroups_per_grid"
+        .LocalInvocationIndex => "thread_index_in_threadgroup"
+    }
+}
+
+priv fn msl_global_param(g: GlobalVar, include_slot_attr: bool) -> str {
+    let slot: u32 = match g.binding {
+        .Some(binding) => binding.flat_slot()
+        .None => 0
+    }
+    let name = msl_ident(g.name)
+    match g.address_space {
+        .Uniform => {
+            let ty = msl_type(g.ty)
+            if include_slot_attr {
+                "constant ${ty}& ${name} [[buffer(${slot})]]"
+            } else {
+                "constant ${ty}& ${name}"
+            }
+        }
+        .Storage { read_write } => {
+            let qual: str = if read_write { "device" } else { "const device" }
+            let (ty, sigil): (str, str) = match g.ty.clone() {
+                .Array { elem, count: .None } => (msl_type(elem.get()), "*")
+                other => (msl_type(other), "&")
+            }
+            if include_slot_attr {
+                "${qual} ${ty}${sigil} ${name} [[buffer(${slot})]]"
+            } else {
+                "${qual} ${ty}${sigil} ${name}"
+            }
+        }
+        .Handle => {
+            match g.ty.clone() {
+                .Texture2d(s) => {
+                    let st = msl_scalar(s)
+                    if include_slot_attr {
+                        "texture2d<${st}> ${name} [[texture(${slot})]]"
+                    } else {
+                        "texture2d<${st}> ${name}"
+                    }
+                }
+                .Sampler => {
+                    if include_slot_attr {
+                        "sampler ${name} [[sampler(${slot})]]"
+                    } else {
+                        "sampler ${name}"
+                    }
+                }
+                other => "${msl_type(other)} ${name}"
+            }
+        }
+        .Workgroup => {
+            let ty = msl_type(g.ty)
+            "threadgroup ${ty}& ${name}"
+        }
+        .Private => {
+            let ty = msl_type(g.ty)
+            "thread ${ty}& ${name}"
+        }
+    }
+}
+
+priv fn msl_assign_op(op: AssignOp) -> str {
+    match op {
+        .Assign => "="
+        .AddAssign => "+="
+        .SubAssign => "-="
+        .MulAssign => "*="
+        .DivAssign => "/="
+        .ModAssign => "%="
+        .BitAndAssign => "&="
+        .BitOrAssign => "|="
+        .BitXorAssign => "^="
+        .ShlAssign => "<<="
+        .ShrAssign => ">>="
+    }
+}
+
+priv fn msl_binop(op: BinaryOp) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Mod => "%"
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .And => "&&"
+        .Or => "||"
+        .BitAnd => "&"
+        .BitOr => "|"
+        .BitXor => "^"
+        .Shl => "<<"
+        .Shr => ">>"
+    }
+}
+
+priv fn looks_float(expr: Expr) -> bool {
+    match expr {
+        .FloatLit(_) => true
+        .TypeConstruct { ty, .. } => ty.scalar() == .Some(ScalarType.F32)
+        .Unary { expr: inner, .. } => looks_float(inner.get())
+        .Binary { lhs, rhs, .. } => looks_float(lhs.get()) || looks_float(rhs.get())
+        _ => false
+    }
+}
+
+priv fn format_f32(v: f32) -> str {
+    let s = "${v}"
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        s
+    } else {
+        let out = s.clone()
+        out.push(".0")
+        out
+    }
+}
+
+priv fn compute_transitive_globals(module: ShaderModule) -> Map<str, Vec<str>> {
+    let global_set: Set<str> = Set.new()
+    for g in module.globals {
+        global_set.insert(g.name.clone())
+    }
+    let fn_set: Set<str> = Set.new()
+    for f in module.functions {
+        fn_set.insert(f.name.clone())
+    }
+
+    let direct_globals: Map<str, Set<str>> = Map.new()
+    let direct_calls: Map<str, Set<str>> = Map.new()
+
+    for func in module.functions.clone() {
+        let g_used: Set<str> = Set.new()
+        let f_called: Set<str> = Set.new()
+        collect_refs_in_stmts(
+            func.body.clone(),
+            global_set,
+            fn_set,
+            mut g_used,
+            mut f_called,
+        )
+        direct_globals.insert(func.name.clone(), g_used)
+        direct_calls.insert(func.name.clone(), f_called)
+    }
+
+    // Fixed-point transitive closure.
+    let changed: bool = true
+    while changed {
+        changed = false
+        for func in module.functions.clone() {
+            let fname = func.name.clone()
+            let callees: Vec<str> = match direct_calls.lookup(fname.clone()) {
+                .Some(s) => s.items()
+                .None => []
+            }
+            let to_add: Vec<str> = []
+            for callee in callees {
+                match direct_globals.lookup(callee) {
+                    .Some(cg) => {
+                        for g in cg.items() {
+                            to_add.push(g.clone())
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            let entry: Set<str> = match direct_globals.lookup(fname.clone()) {
+                .Some(s) => s
+                .None => Set.new()
+            }
+            for g in to_add {
+                if entry.insert(g.clone()) {
+                    changed = true
+                }
+            }
+            direct_globals.insert(fname, entry)
+        }
+    }
+
+    // Preserve deterministic declaration order from `module.globals`.
+    let ordered: Map<str, Vec<str>> = Map.new()
+    for func in module.functions {
+        let used: Option<Set<str>> = direct_globals.lookup(func.name.clone())
+        let list: Vec<str> = []
+        for g in module.globals {
+            match used.clone() {
+                .Some(set) => {
+                    if set.contains(g.name) {
+                        list.push(g.name.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        ordered.insert(func.name.clone(), list)
+    }
+    ordered
+}
+
+priv fn collect_refs_in_stmts(
+    stmts: Vec<Stmt>,
+    globals: Set<str>,
+    funcs: Set<str>,
+    mut g_out: Set<str>,
+    mut f_out: Set<str>,
+) {
+    for stmt in stmts {
+        match stmt.clone() {
+            .Let { init, .. } => {
+                collect_refs_in_expr(init, globals, funcs, mut g_out, mut f_out)
+            }
+            .Var { init, .. } => {
+                match init {
+                    .Some(e) => {
+                        collect_refs_in_expr(e, globals, funcs, mut g_out, mut f_out)
+                    }
+                    .None => {}
+                }
+            }
+            .Assign { target, value, .. } => {
+                collect_refs_in_expr(target, globals, funcs, mut g_out, mut f_out)
+                collect_refs_in_expr(value, globals, funcs, mut g_out, mut f_out)
+            }
+            .Expr { expr, .. } => {
+                collect_refs_in_expr(expr, globals, funcs, mut g_out, mut f_out)
+            }
+            .If { cond, then_block, else_block, .. } => {
+                collect_refs_in_expr(cond, globals, funcs, mut g_out, mut f_out)
+                collect_refs_in_stmts(
+                    then_block,
+                    globals,
+                    funcs,
+                    mut g_out,
+                    mut f_out,
+                )
+                collect_refs_in_stmts(
+                    else_block,
+                    globals,
+                    funcs,
+                    mut g_out,
+                    mut f_out,
+                )
+            }
+            .For { init, cond, update, body, .. } => {
+                match init {
+                    .Some(i) => {
+                        let inner = i.get()
+                        let single: Vec<Stmt> = [inner]
+                        collect_refs_in_stmts(
+                            single,
+                            globals,
+                            funcs,
+                            mut g_out,
+                            mut f_out,
+                        )
+                    }
+                    .None => {}
+                }
+                match cond {
+                    .Some(c) => {
+                        collect_refs_in_expr(c, globals, funcs, mut g_out, mut f_out)
+                    }
+                    .None => {}
+                }
+                match update {
+                    .Some(u) => {
+                        let inner = u.get()
+                        let single: Vec<Stmt> = [inner]
+                        collect_refs_in_stmts(
+                            single,
+                            globals,
+                            funcs,
+                            mut g_out,
+                            mut f_out,
+                        )
+                    }
+                    .None => {}
+                }
+                collect_refs_in_stmts(body, globals, funcs, mut g_out, mut f_out)
+            }
+            .While { cond, body, .. } => {
+                collect_refs_in_expr(cond, globals, funcs, mut g_out, mut f_out)
+                collect_refs_in_stmts(body, globals, funcs, mut g_out, mut f_out)
+            }
+            .Loop { body, .. } => {
+                collect_refs_in_stmts(body, globals, funcs, mut g_out, mut f_out)
+            }
+            .Return { value, .. } => {
+                match value {
+                    .Some(v) => {
+                        collect_refs_in_expr(v, globals, funcs, mut g_out, mut f_out)
+                    }
+                    .None => {}
+                }
+            }
+            .Break(_) | .Continue(_) | .Discard(_) => {}
+        }
+    }
+}
+
+priv fn collect_refs_in_expr(
+    move expr: Expr,
+    globals: Set<str>,
+    funcs: Set<str>,
+    mut g_out: Set<str>,
+    mut f_out: Set<str>,
+) {
+    match expr {
+        .Ident(name) => {
+            if globals.contains(name) {
+                let _ = g_out.insert(name.clone())
+            }
+        }
+        .Unary { expr: inner, .. } => {
+            collect_refs_in_expr(inner.get(), globals, funcs, mut g_out, mut f_out)
+        }
+        .Binary { lhs, rhs, .. } => {
+            collect_refs_in_expr(lhs.get(), globals, funcs, mut g_out, mut f_out)
+            collect_refs_in_expr(rhs.get(), globals, funcs, mut g_out, mut f_out)
+        }
+        .Member { base, .. } => {
+            collect_refs_in_expr(base.get(), globals, funcs, mut g_out, mut f_out)
+        }
+        .Index { base, index } => {
+            collect_refs_in_expr(base.get(), globals, funcs, mut g_out, mut f_out)
+            collect_refs_in_expr(index.get(), globals, funcs, mut g_out, mut f_out)
+        }
+        .TypeConstruct { args, .. } => {
+            for a in move args {
+                collect_refs_in_expr(a, globals, funcs, mut g_out, mut f_out)
+            }
+        }
+        .Call { callee, args } => {
+            if funcs.contains(callee) {
+                let _ = f_out.insert(callee.clone())
+            }
+            for a in move args {
+                collect_refs_in_expr(a, globals, funcs, mut g_out, mut f_out)
+            }
+        }
+        .BoolLit(_) | .IntLit(_) | .UintLit(_) | .FloatLit(_) => {}
+    }
+}

@@ -1,0 +1,332 @@
+namespace ae.gc
+
+//! Bump-allocated generational nursery with From/To survivor semi-spaces and remembered set.
+//!
+//! Spec: SPEC.md §9 (Generational Bump-Allocated Nursery & Copying Minor Scavenger).
+
+/// One semi-space inside the nursery cell_region of the 32 GiB cage.
+@derive(Copy)
+pub struct SemiSpace {
+    pub base_offset: u64
+    pub capacity: u64
+    pub cursor: u64
+    pub committed_end: u64
+}
+
+pub fn SemiSpace.new(base_offset: u64, capacity: u64) -> SemiSpace {
+    SemiSpace {
+        base_offset: base_offset
+        capacity: capacity
+        cursor: base_offset
+        committed_end: base_offset
+    }
+}
+
+pub fn SemiSpace.base_offset(semi: SemiSpace) -> u64 {
+    semi.base_offset
+}
+
+pub fn SemiSpace.end_offset(semi: SemiSpace) -> u64 {
+    semi.base_offset + semi.capacity
+}
+
+pub fn SemiSpace.used_bytes(semi: SemiSpace) -> u64 {
+    semi.cursor - semi.base_offset
+}
+
+pub fn SemiSpace.capacity(semi: SemiSpace) -> u64 {
+    semi.capacity
+}
+
+pub fn SemiSpace.try_bump_alloc(
+    mut semi: SemiSpace,
+    mut cage: HeapCage,
+    size: u64,
+    align: u64,
+) -> Result<Option<CompressedPtr>, GcError> {
+    let eff_align = max_u64(align, CAGE_ALIGNMENT)
+    let eff_size = max_u64(size, CAGE_ALIGNMENT)
+    let aligned = match align_up_u64(semi.cursor, eff_align) {
+        .Some(v) => v
+        .None => return .Ok(.None)
+    }
+    let next_cursor = match add_u64(aligned, eff_size) {
+        .Some(v) => v
+        .None => return .Ok(.None)
+    }
+    if next_cursor > SemiSpace.end_offset(semi) {
+        return .Ok(.None)
+    }
+    if next_cursor > semi.committed_end {
+        let aligned_target = match align_up_u64(next_cursor, CAGE_CHUNK_SIZE) {
+            .Some(v) => v
+            .None => SemiSpace.end_offset(semi)
+        }
+        let commit_target = min_u64(aligned_target, SemiSpace.end_offset(semi))
+        let commit_len = commit_target - semi.committed_end
+        if commit_len > 0 {
+            gc_commit(mut cage, semi.committed_end, commit_len)?
+            semi.committed_end = commit_target
+        }
+    }
+    semi.cursor = next_cursor
+    match CompressedPtr.from_offset(aligned) {
+        .Ok(ptr) => .Ok(.Some(ptr))
+        .Err(err) => .Err(GcError.Cage(err))
+    }
+}
+
+pub fn SemiSpace.reset(
+    mut semi: SemiSpace,
+    mut cage: HeapCage,
+    release_excess_pages: bool,
+) -> Result<(), GcError> {
+    semi.cursor = semi.base_offset
+    if release_excess_pages && semi.committed_end > semi.base_offset + CAGE_CHUNK_SIZE {
+        let release_start = semi.base_offset + CAGE_CHUNK_SIZE
+        let release_len = semi.committed_end - release_start
+        gc_decommit(mut cage, release_start, release_len)?
+        semi.committed_end = release_start
+    }
+    .Ok(())
+}
+
+/// Precise remembered object set tracking old-to-young references.
+pub struct RememberedSet {
+    old_owners: Set<CompressedPtr> = Set.new<CompressedPtr>()
+}
+
+pub fn RememberedSet.new() -> RememberedSet {
+    RememberedSet { old_owners: Set.new<CompressedPtr>() }
+}
+
+/// Records an old-space object whose `GcField` was updated to point into the nursery.
+pub fn RememberedSet.record_old_to_young(
+    mut remembered: RememberedSet,
+    owner: CompressedPtr,
+) {
+    if CompressedPtr.offset(owner) is .Some(_) {
+        let _inserted = remembered.old_owners.insert(owner)
+    }
+}
+
+/// Returns all currently remembered old-space owners.
+pub fn RememberedSet.owners(remembered: RememberedSet) -> Vec<CompressedPtr> {
+    let out: Vec<CompressedPtr> = []
+    let view = remembered.old_owners.items_view()
+    for i in 0..view.len() {
+        out.push(view[i])
+    }
+    out
+}
+
+/// Number of remembered old-space owner objects.
+pub fn RememberedSet.owner_count(remembered: RememberedSet) -> u64 {
+    remembered.old_owners.len()
+}
+
+/// Removes a swept or relocated old-space owner.
+pub fn RememberedSet.remove(mut remembered: RememberedSet, owner: CompressedPtr) {
+    let _removed = remembered.old_owners.remove(owner)
+}
+
+/// Replaces the remembered set with a freshly rebuilt set of old owners.
+pub fn RememberedSet.replace_owners(
+    mut remembered: RememberedSet,
+    move new_owners: Set<CompressedPtr>,
+) {
+    remembered.old_owners = new_owners
+}
+
+/// Updates remembered old-space owner addresses after moving collection.
+pub fn RememberedSet.apply_forwarding(
+    mut remembered: RememberedSet,
+    forwarding: Map<CompressedPtr, CompressedPtr>,
+) {
+    if remembered.old_owners.is_empty() || forwarding.len() == 0 {
+        return
+    }
+    let updated = Set.new<CompressedPtr>()
+    let view = remembered.old_owners.items_view()
+    for i in 0..view.len() {
+        let owner = view[i]
+        let next = forwarding.lookup(owner) ?? owner
+        let _inserted = updated.insert(next)
+    }
+    remembered.old_owners = updated
+}
+
+/// Dual-semispace bump-allocated nursery with generational tenuring threshold.
+pub struct NurserySpace {
+    pub from_space: SemiSpace
+    pub to_space: SemiSpace
+    pub region_start: u64
+    pub region_end: u64
+    pub tenure_age: u8
+    pub max_nursery_object_size: u64
+    pub remembered: RememberedSet
+}
+
+/// Initializes a From/To nursery pair inside `[base_offset, base_offset + 2 * semi_space_bytes)`.
+pub fn NurserySpace.new(base_offset: u64, semi_space_bytes: u64, tenure_age: u8) -> NurserySpace {
+    let from_space = SemiSpace.new(base_offset, semi_space_bytes)
+    let to_space = SemiSpace.new(base_offset + semi_space_bytes, semi_space_bytes)
+    let eighth = semi_space_bytes / 8
+    let max_obj = if eighth > 4096 { 4096 } else { eighth }
+    NurserySpace {
+        from_space: from_space
+        to_space: to_space
+        region_start: base_offset
+        region_end: base_offset + semi_space_bytes * 2
+        tenure_age: tenure_age
+        max_nursery_object_size: max_obj
+        remembered: RememberedSet.new()
+    }
+}
+
+pub fn NurserySpace.region_end(space: NurserySpace) -> u64 {
+    space.region_end
+}
+
+pub fn NurserySpace.tenure_age(space: NurserySpace) -> u8 {
+    space.tenure_age
+}
+
+pub fn NurserySpace.max_object_size(space: NurserySpace) -> u64 {
+    space.max_nursery_object_size
+}
+
+pub fn NurserySpace.used_in_from_space(space: NurserySpace) -> u64 {
+    SemiSpace.used_bytes(space.from_space)
+}
+
+pub fn NurserySpace.semi_space_capacity(space: NurserySpace) -> u64 {
+    SemiSpace.capacity(space.from_space)
+}
+
+/// Returns `true` if `ptr` lies inside either nursery semi-space.
+pub fn NurserySpace.contains(space: NurserySpace, ptr: CompressedPtr) -> bool {
+    match CompressedPtr.offset(ptr) {
+        .Some(off) => off >= space.region_start && off < space.region_end
+        .None => false
+    }
+}
+
+/// Returns `true` if `ptr` lies in the currently active From-Space.
+pub fn NurserySpace.in_from_space(space: NurserySpace, ptr: CompressedPtr) -> bool {
+    match CompressedPtr.offset(ptr) {
+        .Some(off) => {
+            off >= SemiSpace.base_offset(space.from_space)
+                && off < SemiSpace.end_offset(space.from_space)
+        }
+        .None => false
+    }
+}
+
+/// Attempts fast bump allocation inside From-Space.
+pub fn NurserySpace.try_alloc(
+    mut space: NurserySpace,
+    mut cage: HeapCage,
+    size: u64,
+    align: u64,
+) -> Result<Option<CompressedPtr>, GcError> {
+    if size > space.max_nursery_object_size {
+        return .Ok(.None)
+    }
+    SemiSpace.try_bump_alloc(mut space.from_space, mut cage, size, align)
+}
+
+/// Allocates a survivor slot inside To-Space during minor scavenge.
+pub fn NurserySpace.try_alloc_survivor(
+    mut space: NurserySpace,
+    mut cage: HeapCage,
+    size: u64,
+    align: u64,
+) -> Result<Option<CompressedPtr>, GcError> {
+    SemiSpace.try_bump_alloc(mut space.to_space, mut cage, size, align)
+}
+
+/// Resets the evacuated From-Space and swaps From <-> To semi-spaces.
+pub fn NurserySpace.finish_scavenge(
+    mut space: NurserySpace,
+    mut cage: HeapCage,
+    release_excess_pages: bool,
+) -> Result<(), GcError> {
+    SemiSpace.reset(mut space.from_space, mut cage, release_excess_pages)?
+    let tmp = space.from_space
+    space.from_space = space.to_space
+    space.to_space = tmp
+    .Ok(())
+}
+
+/// Returns `true` when From-Space usage has exceeded the minor-GC trigger threshold (75%).
+pub fn NurserySpace.should_scavenge(space: NurserySpace) -> bool {
+    SemiSpace.used_bytes(space.from_space) * 4 >= SemiSpace.capacity(space.from_space) * 3
+}
+
+/// Returns `true` if `ptr` lies in the first (initially active) semi-space.
+pub fn NurserySpace.in_initial_from_space(space: NurserySpace, ptr: CompressedPtr) -> bool {
+    let first_end = space.region_start + SemiSpace.capacity(space.from_space)
+    match CompressedPtr.offset(ptr) {
+        .Some(off) => off >= space.region_start && off < first_end
+        .None => false
+    }
+}
+
+/// Swaps the two empty semi-spaces before snapshot restoration when needed.
+pub fn NurserySpace.swap_empty_spaces_for_restore(mut space: NurserySpace) {
+    if SemiSpace.used_bytes(space.from_space) == 0 && SemiSpace.used_bytes(space.to_space) == 0 {
+        let tmp = space.from_space
+        space.from_space = space.to_space
+        space.to_space = tmp
+    }
+}
+
+/// Commits and reserves the exact address of a nursery cell being restored from a snapshot.
+pub fn NurserySpace.restore_slot(
+    mut space: NurserySpace,
+    mut cage: HeapCage,
+    ptr: CompressedPtr,
+    size: u64,
+) -> Result<(), GcError> {
+    if !NurserySpace.in_from_space(space, ptr) {
+        return .Err(GcError.InvalidPointer(ptr))
+    }
+    let offset = match CompressedPtr.offset(ptr) {
+        .Some(off) => off
+        .None => return .Err(GcError.InvalidPointer(ptr))
+    }
+    let eff_size = max_u64(size, CAGE_ALIGNMENT)
+    let end = match add_u64(offset, eff_size) {
+        .Some(v) => v
+        .None => return .Err(GcError.ObjectTooLarge { size: size })
+    }
+    if end > SemiSpace.end_offset(space.from_space) {
+        return .Err(GcError.ObjectTooLarge { size: size })
+    }
+    let contiguous_len = end - SemiSpace.base_offset(space.from_space)
+    gc_commit(mut cage, SemiSpace.base_offset(space.from_space), contiguous_len)?
+    if end > space.from_space.cursor {
+        space.from_space.cursor = end
+    }
+    if end > space.from_space.committed_end {
+        let aligned_target = match align_up_u64(end, CAGE_CHUNK_SIZE) {
+            .Some(v) => v
+            .None => SemiSpace.end_offset(space.from_space)
+        }
+        space.from_space.committed_end = min_u64(
+            aligned_target,
+            SemiSpace.end_offset(space.from_space)
+        )
+    }
+    .Ok(())
+}
+
+/// Discards unregistered destination allocations made while preflighting a scavenge.
+pub fn NurserySpace.reset_to_space_after_aborted_scavenge(mut space: NurserySpace) {
+    space.to_space.cursor = space.to_space.base_offset
+}
+
+pub fn NurserySpace.remembered(space: NurserySpace) -> RememberedSet {
+    space.remembered.clone()
+}

@@ -1,0 +1,443 @@
+namespace ae.gc
+
+//! Concurrent Snapshot-At-The-Beginning (SATB) marking coordinator and pause telemetry.
+//!
+//! Spec: SPEC.md §9 (Concurrent SATB Marking, target p99 STW pause < 0.5 ms).
+//!
+//! Blood has no unsafe or thread-pinned shared heap handles. The coordinator preserves the
+//! SATB queues, counters, epoch protocol, and pause telemetry; the heap drains the marker
+//! queues deterministically at `wait_for_concurrent_marking` / collection safepoints.
+
+const WORKER_BATCH_SIZE: u64 = 64
+
+/// Summary statistics for stop-the-world (STW) GC pauses.
+pub struct PauseStats {
+    priv samples: Vec<std.time.Duration>
+}
+
+pub fn PauseStats.new() -> PauseStats {
+    PauseStats { samples: [] }
+}
+
+/// Records a single STW pause duration.
+pub fn PauseStats.record(mut stats: PauseStats, duration: std.time.Duration) {
+    stats.samples.push(duration)
+}
+
+/// Total number of recorded STW pauses.
+pub fn PauseStats.count(stats: PauseStats) -> u64 {
+    stats.samples.len()
+}
+
+/// Maximum observed STW pause duration.
+pub fn PauseStats.max(stats: PauseStats) -> std.time.Duration {
+    if stats.samples.len() == 0 {
+        return std.time.nanos(0)
+    }
+    let best = stats.samples[0]
+    for i in 1..stats.samples.len() {
+        if stats.samples[i] > best {
+            best = stats.samples[i]
+        }
+    }
+    best
+}
+
+/// Percentile pause duration (e.g., `0.99` for p99, `0.50` for median).
+pub fn PauseStats.percentile(stats: PauseStats, quantile: f64) -> std.time.Duration {
+    if stats.samples.len() == 0 {
+        return std.time.nanos(0)
+    }
+    let sorted = stats.samples.clone()
+    sorted.sort()
+    let idx = exact_percentile_index(sorted.len(), quantile)
+    sorted[idx]
+}
+
+/// Convenience helper returning p99 STW pause duration.
+pub fn PauseStats.p99(stats: PauseStats) -> std.time.Duration {
+    PauseStats.percentile(stats, 0.99)
+}
+
+/// Convenience helper returning p50 (median) STW pause duration.
+pub fn PauseStats.p50(stats: PauseStats) -> std.time.Duration {
+    PauseStats.percentile(stats, 0.50)
+}
+
+/// Multiplies two u64 values into a 128-bit (hi, lo) pair without u128 arithmetic.
+priv fn mul_wide_u64(a: u64, b: u64) -> (u64, u64) {
+    let mask: u64 = 0xFFFF_FFFF
+    let a_lo = a & mask
+    let a_hi = a >> 32
+    let b_lo = b & mask
+    let b_hi = b >> 32
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32) + (p1 & mask) + (p2 & mask)
+    let lo = (p0 & mask) | ((mid & mask) << 32)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    (hi, lo)
+}
+
+/// Computes `ceil((hi<<64 | lo) / 2^shift)` clamped to `limit` (`u64`).
+priv fn div_pow2_ceil_clamped(hi: u64, lo: u64, shift: u64, limit: u64) -> u64 {
+    if shift >= 128 {
+        return 1
+    }
+    if shift >= 64 {
+        let s = shift - 64
+        if s == 0 {
+            if hi >= limit {
+                return limit
+            }
+            let q = hi
+            if lo != 0 {
+                if q >= limit { return limit }
+                return q + 1
+            }
+            return q
+        }
+        if s >= 64 {
+            // hi >> s == 0, only remainder can matter
+            if hi == 0 {
+                return 1
+            }
+            return limit
+        }
+        let quotient = hi >> s
+        if quotient >= limit {
+            return limit
+        }
+        let mask = (1 << s) - 1
+        let remainder_nonzero = (hi & mask) != 0 || lo != 0
+        if remainder_nonzero {
+            if quotient + 1 >= limit { return limit }
+            return quotient + 1
+        }
+        return quotient
+    }
+    // shift < 64
+    let s = shift
+    if s == 0 {
+        if hi != 0 || lo >= limit {
+            return limit
+        }
+        return lo
+    }
+    if (hi >> s) != 0 {
+        return limit
+    }
+    let quotient = (hi << (64 - s)) | (lo >> s)
+    if quotient >= limit {
+        return limit
+    }
+    let mask = (1 << s) - 1
+    let remainder_nonzero = (lo & mask) != 0
+    if remainder_nonzero {
+        if quotient + 1 >= limit { return limit }
+        return quotient + 1
+    }
+    quotient
+}
+
+/// Computes `ceil((len - 1) * quantile)` using the exact IEEE-754 rational value of `quantile`.
+fn exact_percentile_index(len: u64, quantile: f64) -> u64 {
+    if len <= 1 || std.f64.is_nan(quantile) || quantile <= 0.0 {
+        return 0
+    }
+    let last = len - 1
+    if quantile >= 1.0 {
+        return last
+    }
+    let bits = quantile.to_bits()
+    let exponent_bits = (bits >> 52) & 0x7ff
+    let fraction = bits & ((1 << 52) - 1)
+    let mantissa: u64 = if exponent_bits == 0 { fraction } else { (1 << 52) | fraction }
+    let denominator_shift: u64 = if exponent_bits == 0 {
+        1074
+    } else {
+        1075 - exponent_bits
+    }
+    let (hi, lo) = mul_wide_u64(mantissa, last)
+    if hi == 0 && lo == 0 {
+        return 0
+    }
+    div_pow2_ceil_clamped(hi, lo, denominator_shift, last)
+}
+
+/// Manages the SATB work queues, epoch, and stop-the-world pause coordination.
+pub struct SatbCoordinator {
+    pub active: bool
+    pub pause_requested: bool
+    pub epoch: u32
+    pub satb_buffer: Vec<CompressedPtr>
+    pub gray_queue: std.VecDeque<CompressedPtr>
+    pub mutator_gray_queue: std.VecDeque<CompressedPtr>
+    pub marked_concurrently: u64
+    pub satb_barrier_hits: u64
+    pub trace_panics: u64
+}
+
+pub fn SatbCoordinator.new() -> SatbCoordinator {
+    SatbCoordinator {
+        active: false
+        pause_requested: false
+        epoch: 0
+        satb_buffer: []
+        gray_queue: std.VecDeque.new<CompressedPtr>()
+        mutator_gray_queue: std.VecDeque.new<CompressedPtr>()
+        marked_concurrently: 0
+        satb_barrier_hits: 0
+        trace_panics: 0
+    }
+}
+
+pub fn SatbCoordinator.is_active(coord: SatbCoordinator) -> bool {
+    coord.active
+}
+
+pub fn SatbCoordinator.current_epoch(coord: SatbCoordinator) -> u32 {
+    coord.epoch
+}
+
+/// Advances to a fresh marking epoch (O(1) implicit White reset across the heap).
+pub fn SatbCoordinator.next_epoch(mut coord: SatbCoordinator) -> u32 {
+    let prev = coord.epoch
+    let next = prev.wrapping_add(1)
+    if next == 0 {
+        coord.epoch = 1
+        1
+    } else {
+        coord.epoch = next
+        next
+    }
+}
+
+/// Records an overwritten old reference in the SATB pre-write buffer during active marking.
+pub fn SatbCoordinator.record_pre_write(mut coord: SatbCoordinator, old_ptr: CompressedPtr) {
+    if CompressedPtr.is_null(old_ptr) || !coord.active {
+        return
+    }
+    coord.satb_barrier_hits += 1
+    coord.satb_buffer.push(old_ptr)
+}
+
+/// Records a resurrected weak referent during active SATB marking (read barrier).
+pub fn SatbCoordinator.record_weak_resurrection(
+    mut coord: SatbCoordinator,
+    ptr: CompressedPtr,
+) {
+    coord.record_pre_write(ptr)
+}
+
+/// Starts a concurrent SATB mark cycle.
+pub fn SatbCoordinator.start_cycle(
+    mut coord: SatbCoordinator,
+    epoch: u32,
+    initial_gray: Vec<CompressedPtr>,
+) {
+    coord.pause_requested = false
+    coord.gray_queue.clear()
+    for i in 0..initial_gray.len() {
+        coord.gray_queue.push_back(initial_gray[i])
+    }
+    coord.mutator_gray_queue.clear()
+    coord.satb_buffer.clear()
+    coord.epoch = epoch
+    coord.active = true
+}
+
+/// Pauses the marker before mutation/STW work.
+pub fn SatbCoordinator.pause_worker(mut coord: SatbCoordinator) {
+    coord.pause_requested = true
+}
+
+/// Resumes the marker if an active SATB cycle is still running.
+pub fn SatbCoordinator.resume_worker_if_active(mut coord: SatbCoordinator) {
+    coord.pause_requested = false
+}
+
+/// Pops up to `WORKER_BATCH_SIZE` gray entries.
+pub fn SatbCoordinator.pop_gray_batch(
+    mut coord: SatbCoordinator,
+    mut out: Vec<CompressedPtr>,
+) {
+    for _ in 0..WORKER_BATCH_SIZE {
+        match coord.gray_queue.pop_front() {
+            .Some(ptr) => out.push(ptr)
+            .None => break
+        }
+    }
+}
+
+/// Re-enqueues newly grayed objects discovered while draining nursery SATB work.
+pub fn SatbCoordinator.push_gray_batch(
+    mut coord: SatbCoordinator,
+    sync_gray: Vec<CompressedPtr>,
+    local_gray: Vec<CompressedPtr>,
+) {
+    for i in 0..sync_gray.len() {
+        coord.gray_queue.push_back(sync_gray[i])
+    }
+    for i in 0..local_gray.len() {
+        coord.mutator_gray_queue.push_back(local_gray[i])
+    }
+}
+
+/// Waits for the marker to finish draining (synchronous model: no background worker to wait on).
+pub fn SatbCoordinator.wait_until_idle(coord: SatbCoordinator) {
+    let _ = coord
+}
+
+/// Takes currently queued `!Sync` objects that must be traced on the owning mutator thread.
+pub fn SatbCoordinator.take_mutator_gray(
+    mut coord: SatbCoordinator,
+) -> Vec<CompressedPtr> {
+    let out: Vec<CompressedPtr> = []
+    while coord.mutator_gray_queue.len() > 0 {
+        match coord.mutator_gray_queue.pop_front() {
+            .Some(ptr) => out.push(ptr)
+            .None => break
+        }
+    }
+    out
+}
+
+/// Drains all remaining gray, mutator-gray, and SATB pre-write pointers for Final Remark.
+pub fn SatbCoordinator.drain_remaining_for_remark(
+    mut coord: SatbCoordinator,
+) -> (Vec<CompressedPtr>, Vec<CompressedPtr>) {
+    coord.pause_worker()
+    let remaining_gray: Vec<CompressedPtr> = []
+    while coord.gray_queue.len() > 0 {
+        match coord.gray_queue.pop_front() {
+            .Some(ptr) => remaining_gray.push(ptr)
+            .None => break
+        }
+    }
+    while coord.mutator_gray_queue.len() > 0 {
+        match coord.mutator_gray_queue.pop_front() {
+            .Some(ptr) => remaining_gray.push(ptr)
+            .None => break
+        }
+    }
+    let satb_entries: Vec<CompressedPtr> = []
+    let saved = coord.satb_buffer.clone()
+    coord.satb_buffer = []
+    for i in 0..saved.len() {
+        satb_entries.push(saved[i])
+    }
+    (remaining_gray, satb_entries)
+}
+
+/// Applies moving-collector forwarding to all queued gray and SATB entries.
+pub fn SatbCoordinator.apply_forwarding(
+    mut coord: SatbCoordinator,
+    forwarding: Map<CompressedPtr, CompressedPtr>,
+) {
+    coord.pause_worker()
+    let gray_items = coord.gray_queue.len()
+    for _ in 0..gray_items {
+        match coord.gray_queue.pop_front() {
+            .Some(ptr) => {
+                let next = forwarding.lookup(ptr) ?? ptr
+                coord.gray_queue.push_back(next)
+            }
+            .None => break
+        }
+    }
+    let mut_items = coord.mutator_gray_queue.len()
+    for _ in 0..mut_items {
+        match coord.mutator_gray_queue.pop_front() {
+            .Some(ptr) => {
+                let next = forwarding.lookup(ptr) ?? ptr
+                coord.mutator_gray_queue.push_back(next)
+            }
+            .None => break
+        }
+    }
+    for i in 0..coord.satb_buffer.len() {
+        let ptr = coord.satb_buffer[i]
+        coord.satb_buffer[i] = forwarding.lookup(ptr) ?? ptr
+    }
+}
+
+/// Ends the active SATB marking cycle after Final Remark completes.
+pub fn SatbCoordinator.finish_cycle(mut coord: SatbCoordinator) {
+    coord.active = false
+    coord.pause_requested = false
+}
+
+/// Total worker-contained trace panics.
+pub fn SatbCoordinator.trace_panic_count(coord: SatbCoordinator) -> u64 {
+    coord.trace_panics
+}
+
+/// Total objects traced concurrently across the heap's lifetime.
+pub fn SatbCoordinator.marked_concurrently_count(coord: SatbCoordinator) -> u64 {
+    coord.marked_concurrently
+}
+
+/// Total pre-write SATB barrier captures across the heap's lifetime.
+pub fn SatbCoordinator.satb_barrier_hits(coord: SatbCoordinator) -> u64 {
+    coord.satb_barrier_hits
+}
+
+pub fn SatbCoordinator.record_marked_concurrently(
+    mut coord: SatbCoordinator,
+    count: u64,
+) {
+    coord.marked_concurrently += count
+}
+
+/// Takes matching work from the queues using `pred` (kept for API fidelity).
+pub fn SatbCoordinator.take_matching_work_nursery(
+    mut coord: SatbCoordinator,
+    nursery: NurserySpace,
+) -> (Vec<CompressedPtr>, Vec<CompressedPtr>) {
+    let matching_gray: Vec<CompressedPtr> = []
+    let keep_gray = std.VecDeque.new<CompressedPtr>()
+    while coord.gray_queue.len() > 0 {
+        match coord.gray_queue.pop_front() {
+            .Some(ptr) => {
+                if NurserySpace.in_from_space(nursery, ptr) {
+                    matching_gray.push(ptr)
+                } else {
+                    keep_gray.push_back(ptr)
+                }
+            }
+            .None => break
+        }
+    }
+    coord.gray_queue = keep_gray
+    let keep_local = std.VecDeque.new<CompressedPtr>()
+    while coord.mutator_gray_queue.len() > 0 {
+        match coord.mutator_gray_queue.pop_front() {
+            .Some(ptr) => {
+                if NurserySpace.in_from_space(nursery, ptr) {
+                    matching_gray.push(ptr)
+                } else {
+                    keep_local.push_back(ptr)
+                }
+            }
+            .None => break
+        }
+    }
+    coord.mutator_gray_queue = keep_local
+    let matching_satb: Vec<CompressedPtr> = []
+    let keep_satb: Vec<CompressedPtr> = []
+    let saved = coord.satb_buffer.clone()
+    coord.satb_buffer = []
+    for i in 0..saved.len() {
+        let ptr = saved[i]
+        if NurserySpace.in_from_space(nursery, ptr) {
+            matching_satb.push(ptr)
+        } else {
+            keep_satb.push(ptr)
+        }
+    }
+    coord.satb_buffer = keep_satb
+    (matching_gray, matching_satb)
+}

@@ -1,0 +1,1199 @@
+namespace ae.testing.bin.jit_bench
+
+//! Deterministic Tier 0 / Tier 1 JIT performance harness.
+//!
+//! Ported from `crates/ae-testing/src/bin/jit_bench.rs`.
+//!
+//! The harness generates a fixed set of straight-line arithmetic workloads from
+//! a seed, evaluates each one through the Tier 0 interpreter (`ae.js.vm.Realm`),
+//! through `ae.jit.eval` (Tier 1 where a leaf is emitted, otherwise the Tier 0
+//! fallback), and through `ae.jit.emit` (the JIT build path). It reports median
+//! and MAD nanoseconds, logical operations per second, compile time, emitted
+//! code size, deoptimization counts and rate, and the tier split as stable JSON
+//! (`aux-engine-jit-bench/1`).
+//!
+//! Every evaluation's result is checked against an oracle computed with the same
+//! expression in Blood. A wrong value is a harness error, never a fast result.
+//! For a given engine build, the workload sources and every non-timing field are
+//! a pure function of the seed and options: two runs with the same seed and
+//! options are byte-identical except for the timing fields. `--clock virtual`
+//! replaces the process clock with a synthetic, deterministic clock so the whole
+//! document is byte-identical; it exists to pin the schema and prove determinism,
+//! never as performance evidence.
+//!
+//! Blood adaptations:
+//! - `std.os.args()` excludes the program name, so option parsing starts at index 0.
+//! - `std::time::Instant` maps to `std.perf.now_ns()` (u64 nanoseconds).
+//! - `std.sys.Host` supplies the environment, filesystem, stdio, and random services.
+//!
+//! Document shape (stable for `aux-engine-jit-bench/1`):
+//!
+//! ```text
+//! { "schema", "engine", "clock", "seed", "iterations", "warmup", "method",
+//!   "workloads": [ { "name", "source", "operations",
+//!                    "expected": { "kind", "value" },
+//!                    "jit": { "state", "code_size_state", "code_size_bytes",
+//!                             "compile": { "samples", "median_ns", "mad_ns" },
+//!                             "deopts", "deopt_rate" },
+//!                    "tier0": { "samples", "median_ns", "mad_ns",
+//!                               "ops_per_sec", "ops_per_sec_mad" },
+//!                    "tier1": <tier0 shape> or null } ],
+//!   "tier_split": { "workloads": { "emitted", "deopt" },
+//!                   "evaluations": { "tier0", "tier1" } },
+//!   "deopt": { "evaluations", "count", "rate" } }
+//! ```
+
+/// Stable schema identifier of a JIT bench document.
+pub const SCHEMA: str = "aux-engine-jit-bench/1"
+/// Seed meaning "AUXJIT" in ASCII.
+pub const DEFAULT_SEED: u64 = 0x4155_584A_4954
+pub const DEFAULT_ITERATIONS: u64 = 21
+pub const DEFAULT_WARMUP: u64 = 3
+
+const TIER0_SALT: u64 = 0x7430
+const TIER1_SALT: u64 = 0x7431
+const COMPILE_SALT: u64 = 0x7432
+
+pub const METHOD_TIER0: str = "ae_js_vm::Realm::eval in a freshly constructed realm per sample, after one untimed eval of the same source; realm bootstrap, the warm-up eval, and the append-only link growth are outside the timed region"
+pub const METHOD_TIER1: str = "ae_jit::eval: an emitted leaf is compiled, published through ae-codegen W^X, and called on every evaluation; emitted workloads only, because ae_jit::eval constructs a fresh realm on a fallback"
+pub const METHOD_COMPILE: str = "ae_jit::emit: parse, bytecode, lowering, codegen, W^X publication, and one call"
+pub const METHOD_DEOPT: str = "an ae_jit::eval evaluation whose outcome was the Tier 0 interpreter fallback; counted per workload, its latency is not reported"
+pub const METHOD_OPERATIONS: str = "arithmetic operators the workload expression evaluates per evaluation; Tier 1 may fold constant integer chains during compilation"
+pub const METHOD_CODE_SIZE: str = "emitted bytes when the leaf is stable; null when a multi-lane immediate is blinded with a per-compile random key"
+pub const METHOD_CLOCK: str = "process is the monotonic Instant; virtual is deterministic synthetic samples for byte-identical schema and determinism tests, never performance evidence"
+
+// --- errors and options -----------------------------------------------------
+
+@derive(Eq)
+pub enum BenchError {
+    Args(str)
+    Io(str)
+    Vm(str)
+    Jit(str)
+    Oracle {
+        workload: str
+        detail: str
+    }
+    UnstableTier {
+        workload: str
+    }
+    UnstableCodeSize {
+        workload: str
+    }
+}
+
+impl std.Show for BenchError {
+    pub fn show(error: BenchError, mut out: str) {
+        match error {
+            .Args(message) | .Io(message) => out.push(message)
+            .Vm(message) => {
+                out.push("tier 0 realm: ")
+                out.push(message)
+            }
+            .Jit(message) => {
+                out.push("tier 1 emit: ")
+                out.push(message)
+            }
+            .Oracle { workload, detail } => {
+                out.push("workload '")
+                out.push(workload)
+                out.push("' oracle mismatch: ")
+                out.push(detail)
+            }
+            .UnstableTier { workload } => {
+                out.push("workload '")
+                out.push(workload)
+                out.push("' changed tier between evaluations")
+            }
+            .UnstableCodeSize { workload } => {
+                out.push("workload '")
+                out.push(workload)
+                out.push("' emitted code size changed between compiles; declare the leaf blinded")
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Clock {
+    Process
+    Virtual
+}
+
+pub fn Clock.as_str(clock: Clock) -> str {
+    match clock {
+        .Process => "process"
+        .Virtual => "virtual"
+    }
+}
+
+@derive(Eq)
+pub struct Options {
+    pub out: Option<str>
+    pub seed: u64
+    pub iterations: u64
+    pub warmup: u64
+    pub clock: Clock
+}
+
+impl std.Default for Options {
+    pub fn default() -> Options {
+        Options {
+            out: .None
+            seed: DEFAULT_SEED
+            iterations: DEFAULT_ITERATIONS
+            warmup: DEFAULT_WARMUP
+            clock: Clock.Process
+        }
+    }
+}
+
+/// Command-line entry point returning the process exit status.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    match execute(args) {
+        .Ok(_) => 0
+        .Err(error) => {
+            std.sys.Stdio.eprintln("jit-bench: ${std.text.show(error)}")
+            1
+        }
+    }
+}
+
+priv fn execute(args: [str]) -> Result<(), BenchError> needs { std.sys.Host } {
+    let options = parse_options(args)?
+    let report = measure(options)?
+    let json = report_json(report)
+    match options.out {
+        .Some(path) => {
+            std.sys.write_text(path.clone(), json.clone()) catch {
+                error => {
+                    return .Err(BenchError.Io(
+                        "write ${path}: ${std.text.show(error)}",
+                    ))
+                }
+            }
+        }
+        .None => {
+            std.sys.Stdio.write_out(std.bytes.of_str(json)) catch {
+                error => {
+                    return .Err(BenchError.Io(
+                        "write stdout: ${std.text.show(error)}",
+                    ))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn parse_options(args: [str]) -> Result<Options, BenchError> {
+    let options = Options.default()
+    let index: u64 = 0
+    while index < args.len() {
+        let argument = args[index]
+        match argument {
+            "--out" => {
+                index += 1
+                if index >= args.len() {
+                    return .Err(BenchError.Args("missing --out value"))
+                }
+                options.out = .Some(args[index].clone())
+            }
+            "--seed" => {
+                index += 1
+                options.seed = parse_u64_value(args, index, "--seed")?
+            }
+            "--iterations" => {
+                index += 1
+                options.iterations = parse_u64_value(args, index, "--iterations")?
+            }
+            "--warmup" => {
+                index += 1
+                options.warmup = parse_u64_value(args, index, "--warmup")?
+            }
+            "--clock" => {
+                index += 1
+                if index >= args.len() {
+                    return .Err(BenchError.Args("missing --clock value"))
+                }
+                let value = args[index]
+                if value == "process" {
+                    options.clock = Clock.Process
+                } else if value == "virtual" {
+                    options.clock = Clock.Virtual
+                } else {
+                    return .Err(BenchError.Args(
+                        "unknown --clock value '${value}'; expected process or virtual",
+                    ))
+                }
+            }
+            other => {
+                return .Err(BenchError.Args("unknown argument '${other}'"))
+            }
+        }
+        index += 1
+    }
+    if options.iterations == 0 {
+        return .Err(BenchError.Args("--iterations must be at least 1"))
+    }
+    std.u64.checked_add(options.iterations, options.warmup) catch {
+        _ => return .Err(BenchError.Args("--iterations plus --warmup overflows"))
+    }
+    .Ok(options)
+}
+
+priv fn parse_u64_value(
+    args: [str],
+    index: u64,
+    flag: str,
+) -> Result<u64, BenchError> {
+    if index >= args.len() {
+        return .Err(BenchError.Args("missing ${flag} value"))
+    }
+    let value = args[index]
+    let parsed = std.num.parse_u64(value) catch {
+        _ => return .Err(BenchError.Args("invalid ${flag} value '${value}'"))
+    }
+    .Ok(parsed)
+}
+
+// --- deterministic workloads -------------------------------------------------
+
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: mix64(seed) | 1 }
+}
+
+pub fn Rng.next(mut rng: Rng) -> u64 {
+    let value = rng.state
+    value ^= value >> 12
+    value ^= value << 25
+    value ^= value >> 27
+    rng.state = value
+    std.u64.wrapping_mul(value, 0x2545_F491_4F6C_DD1D)
+}
+
+pub fn Rng.below(mut rng: Rng, bound: u64) -> u64 {
+    rng.next() % bound
+}
+
+pub fn mix64(value: u64) -> u64 {
+    let mixed = value
+    mixed ^= mixed >> 30
+    mixed = std.u64.wrapping_mul(mixed, 0xBF58_476D_1CE4_E5B9)
+    mixed ^= mixed >> 27
+    mixed = std.u64.wrapping_mul(mixed, 0x94D0_49BB_1331_11EB)
+    mixed ^ (mixed >> 31)
+}
+
+priv fn small_integer(mut rng: Rng, bound: u64) -> i64 {
+    rng.below(bound).to_i64()
+}
+
+priv fn eighth(mut rng: Rng) -> f64 {
+    let numerator = 1 + rng.below(15)
+    numerator.to_f64() / 8.0
+}
+
+@derive(Copy, Eq)
+pub enum CodeSize {
+    Stable
+    Blinded
+}
+
+@derive(Copy, Eq)
+pub enum Expected {
+    Integer(i64)
+    Number(f64)
+}
+
+pub fn Expected.kind(expected: Expected) -> str {
+    match expected {
+        .Integer(_) => "integer"
+        .Number(_) => "number"
+    }
+}
+
+pub fn Expected.text(expected: Expected) -> str {
+    match expected {
+        .Integer(value) => i64_text(value)
+        .Number(value) => f64_text(value)
+    }
+}
+
+@derive(Eq)
+pub struct Workload {
+    pub name: str
+    pub source: str
+    pub operations: u64
+    pub expected: Expected
+    pub code_size: CodeSize
+}
+
+priv fn i64_text(value: i64) -> str {
+    let out = ""
+    std.text.push_i64(mut out, value)
+    out
+}
+
+priv fn f64_text(value: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest(mut out, value)
+    if out.ends_with(".0") {
+        let trimmed: view str = out[..out.len() - 2]
+        return trimmed.to_owned()
+    }
+    out
+}
+
+pub fn workloads(seed: u64) -> Vec<Workload> {
+    let rng = Rng.new(seed)
+    let out = Vec.with_capacity<Workload>(9)
+    out.push(int_add_mul(mut rng))
+    out.push(int_bitwise(mut rng))
+    out.push(int_wide(mut rng))
+    out.push(f64_add_mul(mut rng))
+    out.push(f64_div(mut rng))
+    out.push(f64_rem(mut rng))
+    out.push(deopt_call(mut rng))
+    out.push(deopt_loop(mut rng))
+    out.push(deopt_property(mut rng))
+    out
+}
+
+priv fn int_add_mul(mut rng: Rng) -> Workload {
+    let start = 1 + small_integer(mut rng, 7)
+    let value = start
+    let source = i64_text(start)
+    for _ in 0..6 {
+        if rng.below(2) == 0 {
+            let operand = 1 + small_integer(mut rng, 6)
+            value += operand
+            source = "(${source} + ${operand})"
+        } else {
+            let operand = 1 + small_integer(mut rng, 3)
+            value *= operand
+            source = "(${source} * ${operand})"
+        }
+    }
+    Workload {
+        name: "int-add-mul"
+        source: source
+        operations: 6
+        expected: Expected.Integer(value)
+        code_size: CodeSize.Stable
+    }
+}
+
+priv fn int_bitwise(mut rng: Rng) -> Workload {
+    let start = 1 + small_integer(mut rng, 255)
+    let and_mask = 1 + small_integer(mut rng, 255)
+    let or_bits = 1 + small_integer(mut rng, 255)
+    let xor_bits = 1 + small_integer(mut rng, 255)
+    let left = 1 + small_integer(mut rng, 4)
+    let right = small_integer(mut rng, 4)
+    let bits = ((start & and_mask) | or_bits) ^ xor_bits
+    let value = (bits << left) >> right
+    Workload {
+        name: "int-bitwise"
+        source: "((((${start} & ${and_mask}) | ${or_bits}) ^ ${xor_bits}) << ${left}) >>> ${right}"
+        operations: 5
+        expected: Expected.Integer(value)
+        code_size: CodeSize.Stable
+    }
+}
+
+priv fn int_wide(mut rng: Rng) -> Workload {
+    let addend = 1 + small_integer(mut rng, 1000)
+    let factor = 1 + small_integer(mut rng, 9)
+    Workload {
+        name: "int-wide"
+        source: "(1000000 + ${addend}) * ${factor}"
+        operations: 2
+        expected: Expected.Integer((1_000_000 + addend) * factor)
+        code_size: CodeSize.Blinded
+    }
+}
+
+priv fn f64_add_mul(mut rng: Rng) -> Workload {
+    let value = eighth(mut rng)
+    let source = f64_text(value)
+    for _ in 0..5 {
+        let operand = eighth(mut rng)
+        let choice = rng.below(3)
+        if choice == 0 {
+            value += operand
+            source = "(${source} + ${f64_text(operand)})"
+        } else if choice == 1 {
+            value -= operand
+            source = "(${source} - ${f64_text(operand)})"
+        } else {
+            value *= operand
+            source = "(${source} * ${f64_text(operand)})"
+        }
+    }
+    Workload {
+        name: "f64-add-mul"
+        source: source
+        operations: 5
+        expected: Expected.Number(value)
+        code_size: CodeSize.Stable
+    }
+}
+
+priv fn f64_div(mut rng: Rng) -> Workload {
+    let numerator = eighth(mut rng)
+    let denominator = eighth(mut rng)
+    let offset = eighth(mut rng)
+    Workload {
+        name: "f64-div"
+        source: "(${f64_text(numerator)} / ${f64_text(denominator)}) + ${f64_text(offset)}"
+        operations: 2
+        expected: Expected.Number(numerator / denominator + offset)
+        code_size: CodeSize.Stable
+    }
+}
+
+priv fn f64_rem(mut rng: Rng) -> Workload {
+    let first = eighth(mut rng)
+    let second = eighth(mut rng)
+    let left = first + second
+    let right = eighth(mut rng)
+    let offset = eighth(mut rng)
+    Workload {
+        name: "f64-rem"
+        source: "(${f64_text(left)} % ${f64_text(right)}) + ${f64_text(offset)}"
+        operations: 3
+        expected: Expected.Number(left % right + offset)
+        code_size: CodeSize.Stable
+    }
+}
+
+priv fn deopt_call(mut rng: Rng) -> Workload {
+    let delta = 1 + small_integer(mut rng, 20)
+    let argument = small_integer(mut rng, 40)
+    Workload {
+        name: "deopt-call"
+        source: "function add${delta}(a) { return a + ${delta} } add${delta}(${argument})"
+        operations: 1
+        expected: Expected.Integer(argument + delta)
+        code_size: CodeSize.Stable
+    }
+}
+
+priv fn deopt_loop(mut rng: Rng) -> Workload {
+    let rounds = 1 + small_integer(mut rng, 5)
+    Workload {
+        name: "deopt-loop"
+        source: "i = 0; while (i < ${rounds}) { i = i + 1 } i"
+        operations: std.i64.cast_unsigned(rounds)
+        expected: Expected.Integer(rounds)
+        code_size: CodeSize.Stable
+    }
+}
+
+priv fn deopt_property(mut rng: Rng) -> Workload {
+    let addend = small_integer(mut rng, 20)
+    Workload {
+        name: "deopt-property"
+        source: "'auxjit'.length + ${addend}"
+        operations: 1
+        expected: Expected.Integer(6 + addend)
+        code_size: CodeSize.Stable
+    }
+}
+
+// --- measurement -------------------------------------------------------------
+
+pub struct Stats {
+    pub samples: Vec<f64>
+}
+
+pub fn Stats.new(move samples: Vec<f64>) -> Stats {
+    Stats { samples: samples }
+}
+
+pub fn Stats.median(stats: Stats) -> f64 {
+    median(stats.samples)
+}
+
+pub fn Stats.mad(stats: Stats) -> f64 {
+    median_absolute_deviation(stats.samples)
+}
+
+pub fn Stats.ops_per_sec(stats: Stats, operations: u64) -> f64 {
+    let nanos = std.f64.max(stats.median(), 1.0)
+    operations_as_f64(operations) * 1_000_000_000.0 / nanos
+}
+
+pub fn Stats.ops_per_sec_mad(stats: Stats, operations: u64) -> f64 {
+    let scale = operations_as_f64(operations) * 1_000_000_000.0
+    let rates = Vec.with_capacity<f64>(stats.samples.len())
+    for i in 0..stats.samples.len() {
+        let sample = stats.samples[i]
+        rates.push(scale / std.f64.max(sample, 1.0))
+    }
+    median_absolute_deviation(rates)
+}
+
+pub fn median(samples: [f64]) -> f64 {
+    let sorted = Vec.with_capacity<f64>(samples.len())
+    for i in 0..samples.len() {
+        sorted.push(samples[i])
+    }
+    sorted.sort_by { a, b => jit_bench_f64_total_cmp(a, b) }
+    let middle = sorted.len() / 2
+    if sorted.len() % 2 == 0 && middle > 0 {
+        jit_bench_f64_midpoint(sorted[middle - 1], sorted[middle])
+    } else if middle < sorted.len() {
+        sorted[middle]
+    } else {
+        0.0
+    }
+}
+
+pub fn median_absolute_deviation(samples: [f64]) -> f64 {
+    let center = median(samples)
+    let deviations = Vec.with_capacity<f64>(samples.len())
+    for i in 0..samples.len() {
+        deviations.push(std.f64.abs(samples[i] - center))
+    }
+    median(deviations)
+}
+
+priv fn jit_bench_f64_total_cmp(left: f64, right: f64) -> std.Ordering {
+    let lb = std.f64.to_bits(left)
+    let rb = std.f64.to_bits(right)
+    let sign: u64 = 9223372036854775808
+    if (lb >> 63) == 1 {
+        lb = lb ^ 18446744073709551615
+    } else {
+        lb = lb | sign
+    }
+    if (rb >> 63) == 1 {
+        rb = rb ^ 18446744073709551615
+    } else {
+        rb = rb | sign
+    }
+    if lb < rb {
+        .Less
+    } else if lb > rb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn jit_bench_f64_midpoint(left: f64, right: f64) -> f64 {
+    if (left >= 0.0 && right >= 0.0) || (left <= 0.0 && right <= 0.0) {
+        if left < right {
+            return left + (right - left) / 2.0
+        }
+        return right + (left - right) / 2.0
+    }
+    left * 0.5 + right * 0.5
+}
+
+priv fn operations_as_f64(operations: u64) -> f64 {
+    operations.to_f64()
+}
+
+priv fn ratio(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        return 0.0
+    }
+    part.to_f64() / whole.to_f64()
+}
+
+pub struct Ticker {
+    pub clock: Clock
+    pub step: u64
+}
+
+pub fn Ticker.new(clock: Clock) -> Ticker {
+    Ticker { clock: clock, step: 0 }
+}
+
+/// Captures the process clock start (0 for the virtual clock).
+pub fn Ticker.sample_start(ticker: Ticker) -> u64 {
+    match ticker.clock {
+        .Process => std.perf.now_ns()
+        .Virtual => 0
+    }
+}
+
+/// Finishes one timed operation and returns its elapsed nanoseconds.
+pub fn Ticker.sample_end(
+    mut ticker: Ticker,
+    salt: u64,
+    started: u64,
+) -> f64 {
+    match ticker.clock {
+        .Process => (std.perf.now_ns() - started).to_f64()
+        .Virtual => {
+            ticker.step = std.u64.wrapping_add(ticker.step, 1)
+            virtual_nanoseconds(salt, ticker.step)
+        }
+    }
+}
+
+priv fn virtual_nanoseconds(salt: u64, step: u64) -> f64 {
+    // Synthetic 1-10 us samples. Virtual clock mode exists so a run is
+    // byte-identical; these numbers are never performance evidence.
+    let mixed = mix64(
+        salt ^ std.u64.wrapping_mul(step, 0x9E37_79B9_7F4A_7C15),
+    )
+    1_000.0 + (mixed % 9_000).to_f64()
+}
+
+@derive(Copy, Eq)
+pub enum JitState {
+    Emitted
+    Deopt
+}
+
+pub fn JitState.as_str(state: JitState) -> str {
+    match state {
+        .Emitted => "emitted"
+        .Deopt => "deopt"
+    }
+}
+
+pub struct WorkloadReport {
+    pub workload: Workload
+    pub state: JitState
+    pub code_size_bytes: Option<u64>
+    pub compile: Stats
+    pub tier0: Stats
+    pub tier1: Stats
+    pub deopts: u64
+}
+
+pub struct Report {
+    pub clock: Clock
+    pub seed: u64
+    pub iterations: u64
+    pub warmup: u64
+    pub workloads: Vec<WorkloadReport>
+}
+
+pub fn measure(options: Options) -> Result<Report, BenchError> needs { std.sys.Random } {
+    let ticker = Ticker.new(options.clock)
+    let reports = Vec.new<WorkloadReport>()
+    let items = workloads(options.seed)
+    for i in 0..items.len() {
+        let report = measure_workload(
+            items[i].clone(),
+            options,
+            mut ticker,
+        )?
+        reports.push(report)
+    }
+    .Ok(Report {
+        clock: options.clock
+        seed: options.seed
+        iterations: options.iterations
+        warmup: options.warmup
+        workloads: reports
+    })
+}
+
+priv fn measure_workload(
+    move workload: Workload,
+    options: Options,
+    mut ticker: Ticker,
+) -> Result<WorkloadReport, BenchError> needs { std.sys.Random } {
+    let tier0 = measure_tier0(workload, options, mut ticker)?
+    let compiled = measure_compile(workload, options, mut ticker)?
+    let (state, code_size_bytes, compile) = compiled
+    let tiered = measure_tiered(workload, options, mut ticker, state)?
+    let (tier1, deopts) = tiered
+    .Ok(WorkloadReport {
+        workload: workload
+        state: state
+        code_size_bytes: code_size_bytes
+        compile: compile
+        tier0: tier0
+        tier1: tier1
+        deopts: deopts
+    })
+}
+
+pub fn interpreter_cage() -> ae.gc.GcConfig {
+    // Same cage as `ae_jit`'s Tier 0 fallback, so both interpreter paths run
+    // under the same heap budget.
+    ae.gc.GcConfig {
+        reserved_bytes: 64 * ae.gc.CAGE_CHUNK_SIZE
+        nursery_semi_space_bytes: ae.gc.CAGE_CHUNK_SIZE
+        tenure_age: 2
+    }
+}
+
+priv fn measure_tier0(
+    workload: Workload,
+    options: Options,
+    mut ticker: Ticker,
+) -> Result<Stats, BenchError> {
+    let salt = salt(workload.name, TIER0_SALT)
+    let samples = Vec.with_capacity<f64>(options.iterations)
+    for _ in 0..options.iterations {
+        // Linking is append-only, so a reused realm grows its bytecode on every
+        // eval and later samples would be slower. A fresh realm per sample keeps
+        // the sample independent of the iteration count. Bootstrap and a warm-up
+        // eval of the same source are outside the timed region so the sample is
+        // steady-state interpretation, not first-eval cold start.
+        let realm = match ae.js.vm.Realm.with_config(interpreter_cage()) {
+            .Ok(value) => value
+            .Err(error) => {
+                return .Err(BenchError.Vm(std.text.show(error)))
+            }
+        }
+        let warm = match realm.eval(workload.source.clone()) {
+            .Ok(outcome) => outcome.value
+            .Err(error) => {
+                return .Err(BenchError.Vm(std.text.show(error)))
+            }
+        }
+        verify_tier0(workload, warm)?
+        let started = ticker.sample_start()
+        let completion = match realm.eval(workload.source.clone()) {
+            .Ok(outcome) => outcome.value
+            .Err(error) => {
+                return .Err(BenchError.Vm(std.text.show(error)))
+            }
+        }
+        let elapsed = ticker.sample_end(salt, started)
+        verify_tier0(workload, completion)?
+        samples.push(elapsed)
+    }
+    .Ok(Stats.new(move samples))
+}
+
+priv fn measure_compile(
+    workload: Workload,
+    options: Options,
+    mut ticker: Ticker,
+) -> Result<(JitState, Option<u64>, Stats), BenchError> needs { std.sys.Random } {
+    let salt = salt(workload.name, COMPILE_SALT)
+    let state: Option<JitState> = .None
+    let code_size: Option<u64> = .None
+    let samples = Vec.with_capacity<f64>(options.iterations)
+    let total = std.u64.checked_add(options.iterations, options.warmup) catch {
+        _ => return .Err(BenchError.Args("--iterations plus --warmup overflows"))
+    }
+    for index in 0..total {
+        let started = ticker.sample_start()
+        let emitted = match ae.jit.emit(workload.source.clone()) {
+            .Ok(value) => value
+            .Err(error) => {
+                return .Err(BenchError.Jit(std.text.show(error)))
+            }
+        }
+        let elapsed = ticker.sample_end(salt, started)
+        let attempt = match emitted {
+            .Some(_) => JitState.Emitted
+            .None => JitState.Deopt
+        }
+        match state {
+            .None => state = .Some(attempt)
+            .Some(existing) => {
+                if existing != attempt {
+                    return .Err(BenchError.UnstableTier {
+                        workload: workload.name.clone()
+                    })
+                }
+            }
+        }
+        match emitted {
+            .Some(leaf) => {
+                let size = leaf.code.bytes().len()
+                if workload.code_size == CodeSize.Stable {
+                    match code_size {
+                        .None => code_size = .Some(size)
+                        .Some(existing) => {
+                            if existing != size {
+                                return .Err(BenchError.UnstableCodeSize {
+                                    workload: workload.name.clone()
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        if index >= options.warmup {
+            samples.push(elapsed)
+        }
+    }
+    let resolved_state = match state {
+        .Some(value) => value
+        .None => {
+            return .Err(BenchError.UnstableTier {
+                workload: workload.name.clone()
+            })
+        }
+    }
+    .Ok((resolved_state, code_size, Stats.new(move samples)))
+}
+
+priv fn measure_tiered(
+    workload: Workload,
+    options: Options,
+    mut ticker: Ticker,
+    state: JitState,
+) -> Result<(Stats, u64), BenchError> needs { std.sys.Random } {
+    let salt = salt(workload.name, TIER1_SALT)
+    let samples = Vec.with_capacity<f64>(options.iterations)
+    let deopts: u64 = 0
+    let total = std.u64.checked_add(options.iterations, options.warmup) catch {
+        _ => return .Err(BenchError.Args("--iterations plus --warmup overflows"))
+    }
+    for index in 0..total {
+        let started = ticker.sample_start()
+        let outcome = match ae.jit.eval(workload.source.clone()) {
+            .Ok(value) => value
+            .Err(error) => {
+                return .Err(BenchError.Jit(std.text.show(error)))
+            }
+        }
+        let elapsed = ticker.sample_end(salt, started)
+        let deoptimized = match outcome {
+            .Emitted { value: emitted_value, .. } => {
+                verify_emitted(workload, emitted_value)?
+                false
+            }
+            .Deoptimized(value) => {
+                verify_tier0(workload, value)?
+                true
+            }
+        }
+        let outcome_state = if deoptimized {
+            JitState.Deopt
+        } else {
+            JitState.Emitted
+        }
+        if outcome_state != state {
+            return .Err(BenchError.UnstableTier {
+                workload: workload.name.clone()
+            })
+        }
+        if index >= options.warmup {
+            if deoptimized {
+                deopts += 1
+            }
+            samples.push(elapsed)
+        }
+    }
+    .Ok((Stats.new(move samples), deopts))
+}
+
+priv fn verify_tier0(
+    workload: Workload,
+    completion: str,
+) -> Result<(), BenchError> {
+    let expected_text = Expected.text(workload.expected)
+    let matches = match workload.expected {
+        .Integer(expected) => {
+            let parsed = std.num.parse_i64(completion) catch {
+                _ => {
+                    return .Err(BenchError.Oracle {
+                        workload: workload.name.clone()
+                        detail: "Tier 0 returned '${completion}', expected ${expected_text}"
+                    })
+                }
+            }
+            parsed == expected
+        }
+        .Number(expected) => {
+            let parsed = std.num.parse_f64(completion) catch {
+                _ => {
+                    return .Err(BenchError.Oracle {
+                        workload: workload.name.clone()
+                        detail: "Tier 0 returned '${completion}', expected ${expected_text}"
+                    })
+                }
+            }
+            std.f64.to_bits(parsed) == std.f64.to_bits(expected)
+        }
+    }
+    if matches {
+        .Ok(())
+    } else {
+        .Err(BenchError.Oracle {
+            workload: workload.name.clone()
+            detail: "Tier 0 returned '${completion}', expected ${expected_text}"
+        })
+    }
+}
+
+priv fn verify_emitted(
+    workload: Workload,
+    value: u64,
+) -> Result<(), BenchError> {
+    let matches = match workload.expected {
+        .Integer(expected) => value == std.i64.cast_unsigned(expected)
+        .Number(expected) => {
+            let integer_bits = std.f64.to_bits(
+                std.i64.to_f64(std.u64.cast_signed(value)),
+            )
+            let float_bits = std.f64.to_bits(std.f64.from_bits(value))
+            integer_bits == std.f64.to_bits(expected)
+                || float_bits == std.f64.to_bits(expected)
+        }
+    }
+    if matches {
+        .Ok(())
+    } else {
+        let hex = ""
+        std.text.push_hex_u64(mut hex, value, 0)
+        .Err(BenchError.Oracle {
+            workload: workload.name.clone()
+            detail: "Tier 1 returned 0x${hex}, expected ${Expected.text(workload.expected)}"
+        })
+    }
+}
+
+priv fn salt(name: str, pipeline: u64) -> u64 {
+    let hash: u64 = 0xCBF2_9CE4_8422_2325
+    for i in 0..name.len() {
+        hash ^= name.byte(i).to_u64()
+        hash = std.u64.wrapping_mul(hash, 0x0000_0100_0000_01B3)
+    }
+    hash ^ pipeline
+}
+
+// --- stable JSON -------------------------------------------------------------
+
+pub fn report_json(report: Report) -> str {
+    let root = Map.new<str, ae.specgen.JsonValue>()
+    root.insert(
+        "schema",
+        ae.specgen.JsonValue.String(SCHEMA.clone()),
+    )
+    root.insert(
+        "engine",
+        ae.specgen.JsonValue.String("aux-engine".clone()),
+    )
+    root.insert(
+        "clock",
+        ae.specgen.JsonValue.String(report.clock.as_str()),
+    )
+    root.insert("seed", json_u64(report.seed))
+    root.insert("iterations", json_u64(report.iterations))
+    root.insert("warmup", json_u64(report.warmup))
+    root.insert("method", method_json())
+    let workload_rows = Vec.with_capacity<ae.specgen.JsonValue>(
+        report.workloads.len(),
+    )
+    for i in 0..report.workloads.len() {
+        workload_rows.push(workload_json(report.workloads[i]))
+    }
+    root.insert("workloads", ae.specgen.JsonValue.Array(workload_rows))
+    root.insert("tier_split", tier_split_json(report))
+    root.insert("deopt", deopt_json(report))
+    let out = ae.specgen.to_json_string_pretty(
+        ae.specgen.JsonValue.Object(root),
+    )
+    out.push("\n")
+    out
+}
+
+priv fn method_json() -> ae.specgen.JsonValue {
+    let method = Map.new<str, ae.specgen.JsonValue>()
+    method.insert(
+        "tier0",
+        ae.specgen.JsonValue.String(METHOD_TIER0.clone()),
+    )
+    method.insert(
+        "tier1",
+        ae.specgen.JsonValue.String(METHOD_TIER1.clone()),
+    )
+    method.insert(
+        "compile",
+        ae.specgen.JsonValue.String(METHOD_COMPILE.clone()),
+    )
+    method.insert(
+        "deopt",
+        ae.specgen.JsonValue.String(METHOD_DEOPT.clone()),
+    )
+    method.insert(
+        "operations",
+        ae.specgen.JsonValue.String(METHOD_OPERATIONS.clone()),
+    )
+    method.insert(
+        "code_size",
+        ae.specgen.JsonValue.String(METHOD_CODE_SIZE.clone()),
+    )
+    method.insert(
+        "clock",
+        ae.specgen.JsonValue.String(METHOD_CLOCK.clone()),
+    )
+    ae.specgen.JsonValue.Object(method)
+}
+
+priv fn workload_json(report: WorkloadReport) -> ae.specgen.JsonValue {
+    let row = Map.new<str, ae.specgen.JsonValue>()
+    row.insert(
+        "name",
+        ae.specgen.JsonValue.String(report.workload.name.clone()),
+    )
+    row.insert(
+        "source",
+        ae.specgen.JsonValue.String(report.workload.source.clone()),
+    )
+    row.insert(
+        "operations",
+        json_u64(report.workload.operations),
+    )
+    let expected = Map.new<str, ae.specgen.JsonValue>()
+    expected.insert(
+        "kind",
+        ae.specgen.JsonValue.String(
+            Expected.kind(report.workload.expected),
+        ),
+    )
+    expected.insert(
+        "value",
+        ae.specgen.JsonValue.String(
+            Expected.text(report.workload.expected),
+        ),
+    )
+    row.insert("expected", ae.specgen.JsonValue.Object(expected))
+    row.insert("jit", jit_json(report))
+    row.insert(
+        "tier0",
+        tier0_json(report.tier0, report.workload.operations),
+    )
+    row.insert(
+        "tier1",
+        match report.state {
+            .Emitted => ae.specgen.JsonValue.Object(
+                throughput_json(report.tier1, report.workload.operations),
+            )
+            .Deopt => ae.specgen.JsonValue.Null
+        },
+    )
+    ae.specgen.JsonValue.Object(row)
+}
+
+priv fn jit_json(report: WorkloadReport) -> ae.specgen.JsonValue {
+    let code_size_state = match report.state {
+        .Deopt => "none"
+        .Emitted => match report.workload.code_size {
+            .Stable => "stable"
+            .Blinded => "blinded"
+        }
+    }
+    let jit = Map.new<str, ae.specgen.JsonValue>()
+    jit.insert(
+        "state",
+        ae.specgen.JsonValue.String(JitState.as_str(report.state)),
+    )
+    jit.insert(
+        "code_size_state",
+        ae.specgen.JsonValue.String(code_size_state.clone()),
+    )
+    jit.insert(
+        "code_size_bytes",
+        match report.code_size_bytes {
+            .Some(value) => json_u64(value)
+            .None => ae.specgen.JsonValue.Null
+        },
+    )
+    jit.insert(
+        "compile",
+        ae.specgen.JsonValue.Object(stats_json(report.compile)),
+    )
+    jit.insert("deopts", json_u64(report.deopts))
+    jit.insert(
+        "deopt_rate",
+        ae.specgen.JsonValue.Number(
+            ratio(report.deopts, report.tier1.samples.len()),
+        ),
+    )
+    ae.specgen.JsonValue.Object(jit)
+}
+
+priv fn stats_json(
+    stats: Stats,
+) -> Map<str, ae.specgen.JsonValue> {
+    let row = Map.new<str, ae.specgen.JsonValue>()
+    row.insert("samples", json_u64(stats.samples.len()))
+    row.insert("median_ns", ae.specgen.JsonValue.Number(stats.median()))
+    row.insert("mad_ns", ae.specgen.JsonValue.Number(stats.mad()))
+    row
+}
+
+priv fn throughput_json(
+    stats: Stats,
+    operations: u64,
+) -> Map<str, ae.specgen.JsonValue> {
+    let row = stats_json(stats)
+    row.insert(
+        "ops_per_sec",
+        ae.specgen.JsonValue.Number(stats.ops_per_sec(operations)),
+    )
+    row.insert(
+        "ops_per_sec_mad",
+        ae.specgen.JsonValue.Number(
+            stats.ops_per_sec_mad(operations),
+        ),
+    )
+    row
+}
+
+priv fn tier0_json(stats: Stats, operations: u64) -> ae.specgen.JsonValue {
+    ae.specgen.JsonValue.Object(throughput_json(stats, operations))
+}
+
+priv fn tier_split_json(report: Report) -> ae.specgen.JsonValue {
+    let emitted: u64 = 0
+    let evaluations: u64 = 0
+    let tier0: u64 = 0
+    for i in 0..report.workloads.len() {
+        let workload = report.workloads[i]
+        if workload.state == JitState.Emitted {
+            emitted += 1
+        }
+        evaluations += workload.tier1.samples.len()
+        tier0 += workload.deopts
+    }
+    let deopt = report.workloads.len() - emitted
+    let workloads = Map.new<str, ae.specgen.JsonValue>()
+    workloads.insert("emitted", json_u64(emitted))
+    workloads.insert("deopt", json_u64(deopt))
+    let evaluation_row = Map.new<str, ae.specgen.JsonValue>()
+    evaluation_row.insert("tier0", json_u64(tier0))
+    evaluation_row.insert("tier1", json_u64(evaluations - tier0))
+    let row = Map.new<str, ae.specgen.JsonValue>()
+    row.insert("workloads", ae.specgen.JsonValue.Object(workloads))
+    row.insert(
+        "evaluations",
+        ae.specgen.JsonValue.Object(evaluation_row),
+    )
+    ae.specgen.JsonValue.Object(row)
+}
+
+priv fn deopt_json(report: Report) -> ae.specgen.JsonValue {
+    let evaluations: u64 = 0
+    let count: u64 = 0
+    for i in 0..report.workloads.len() {
+        let workload = report.workloads[i]
+        evaluations += workload.tier1.samples.len()
+        count += workload.deopts
+    }
+    let row = Map.new<str, ae.specgen.JsonValue>()
+    row.insert("evaluations", json_u64(evaluations))
+    row.insert("count", json_u64(count))
+    row.insert("rate", ae.specgen.JsonValue.Number(ratio(count, evaluations)))
+    ae.specgen.JsonValue.Object(row)
+}
+
+priv fn json_u64(value: u64) -> ae.specgen.JsonValue {
+    ae.specgen.JsonValue.Number(value.to_f64())
+}

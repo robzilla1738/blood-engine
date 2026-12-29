@@ -1,0 +1,2375 @@
+namespace ae.wasm
+
+//! Interpreter call stack, continuation control, GC object arenas, and the
+//! instruction step loop.
+//!
+//! Spec: WebAssembly 3.0 §4 (Execution), §4.2 (Store), §4.4 (Instructions),
+//! and §4.6.5 (Memory Instructions); GC, exceptions, stack switching,
+//! memory64, threads atomics, wide arithmetic, and fixed-width SIMD extend
+//! the core numeric interpreter.
+
+/// One `resume` boundary: `base` is the activation count below the
+/// continuation's frames, and `handlers` is the resume instruction's `on`
+/// table snapshot.
+priv struct CallBoundary {
+    base: u64
+    handlers: Vec<ResumeHandler>
+}
+
+/// Remove the last activation from a non-empty vector, or report a broken
+/// invariant.
+priv fn vm_pop_activation(
+    mut activations: Vec<Activation>,
+    detail: str,
+) -> Result<Activation, Error> {
+    if activations.len() == 0 {
+        return .Err(Error.broken(detail))
+    }
+    match (try activations.pop()).ok() {
+        .Some(frame) => .Ok(frame),
+        .None => .Err(Error.broken(detail)),
+    }
+}
+
+/// Parameter count of the function type wrapped by continuation type `cont`.
+priv fn vm_cont_params_in(types: [DefType], type_index: u32) -> Result<u64, Error> {
+    let at = to_index(type_index)?
+    if at >= types.len() {
+        return .Err(Error.broken("cont type"))
+    }
+    let func_index: u32 = match types[at].composite {
+        .Cont(func) => func,
+        _ => return .Err(Error.broken("cont type")),
+    }
+    let func_at = match to_index(func_index) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(Error.broken("cont type")),
+    }
+    if func_at >= types.len() {
+        return .Err(Error.broken("cont type"))
+    }
+    match types[func_at].composite {
+        .Func(func) => .Ok(func.params.len()),
+        _ => .Err(Error.broken("cont type")),
+    }
+}
+
+/// Canonical structural key of one type index in the executing module.
+pub fn StoreInner.type_key(inner: StoreInner, env: u64, type_index: u32) -> Result<str, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(type_index)?
+    if at >= inner.instances[env].module.types.len() {
+        return .Err(Error.broken("type"))
+    }
+    .Ok(inner.instances[env].module.types[at].canon_key.clone())
+}
+
+/// Validated field layout of one struct type in the executing module.
+pub fn StoreInner.struct_field_types(
+    inner: StoreInner,
+    env: u64,
+    type_index: u32,
+) -> Result<Vec<FieldType>, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(type_index)?
+    if at >= inner.instances[env].module.types.len() {
+        return .Err(Error.broken("struct type"))
+    }
+    match inner.instances[env].module.types[at].composite {
+        .Struct(strukt) => .Ok(strukt.fields.clone()),
+        _ => .Err(Error.broken("struct type")),
+    }
+}
+
+/// Runtime type test: whether `value`'s type is a subtype of `heap`.
+/// Indexed targets compare canonical type keys through the store-wide
+/// transitive supertype closure.
+pub fn StoreInner.ref_type_matches(
+    inner: StoreInner,
+    env: u64,
+    value: Value,
+    heap: HeapType,
+) -> Result<bool, Error> {
+    let object_key: Option<str> = match value {
+        .StructRef(index) => {
+            let at = to_index(index)?
+            if at >= inner.structs.len() {
+                return .Err(Error.broken("struct object"))
+            }
+            .Some(inner.structs[at].type_key.clone())
+        }
+        .ArrayRef(index) => {
+            let at = to_index(index)?
+            if at >= inner.arrays.len() {
+                return .Err(Error.broken("array object"))
+            }
+            .Some(inner.arrays[at].type_key.clone())
+        }
+        .FuncRef(.Some(index)) => {
+            let at = to_index(index)?
+            if at >= inner.funcs.len() {
+                return .Err(Error.broken("function"))
+            }
+            .Some(inner.funcs[at].canon_key.clone())
+        }
+        _ => .None,
+    }
+    match heap {
+        .Abstract(abstract_heap) => .Ok(abstract_hierarchy(value, abstract_heap)),
+        .Index(type_index) => {
+            let key = match object_key {
+                .Some(key) => key,
+                .None => return .Ok(false),
+            }
+            let target = inner.type_key(env, type_index)?
+            if key == target {
+                return .Ok(true)
+            }
+            match inner.type_ancestors.get_view(key) {
+                .Some(ancestors) => {
+                    for ancestor in ancestors {
+                        if ancestor == target {
+                            return .Ok(true)
+                        }
+                    }
+                    .Ok(false)
+                }
+                .None => .Ok(false),
+            }
+        }
+    }
+}
+
+/// Element storage type of one array type in the executing module.
+pub fn StoreInner.array_elem_storage(
+    inner: StoreInner,
+    env: u64,
+    type_index: u32,
+) -> Result<StorageType, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(type_index)?
+    if at >= inner.instances[env].module.types.len() {
+        return .Err(Error.broken("array type"))
+    }
+    match inner.instances[env].module.types[at].composite {
+        .Array(array) => .Ok(array.field.storage),
+        _ => .Err(Error.broken("array type")),
+    }
+}
+
+/// Read `length` elements of `storage` little-endian from data segment
+/// `data` at byte `offset`, trapping with memory bounds when the range
+/// leaves the segment.
+pub fn StoreInner.read_data_elements(
+    inner: StoreInner,
+    env: u64,
+    data: u32,
+    offset: u32,
+    length: u32,
+    storage: StorageType,
+) -> Result<Vec<Value>, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(data)?
+    if at >= inner.instances[env].module.data.len() {
+        return .Err(Error.broken("data"))
+    }
+    let bytes = inner.instances[env].module.data[at].bytes
+    let width = storage_width(storage)
+    let total = length.to_u64() * width
+    let end = offset.to_u64() + total
+    if end > bytes.len() {
+        return .Err(Error.Trap(Trap.OutOfBoundsMemory))
+    }
+    let base = offset.to_u64()
+    let count = to_index(length)?
+    let values: Vec<Value> = Vec.with_capacity<Value>(count)
+    let index: u64 = 0
+    while index < count {
+        let at_byte = base + index * width
+        let slice = bytes[at_byte..at_byte + width]
+        values.push(decode_storage_value(slice, storage)?)
+        index += 1
+    }
+    .Ok(values)
+}
+
+/// Length in items of one element segment.
+pub fn StoreInner.elem_segment_len(inner: StoreInner, env: u64, elem: u32) -> Result<u64, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(elem)?
+    if at >= inner.instances[env].elements.len() {
+        return .Err(Error.broken("element"))
+    }
+    .Ok(inner.instances[env].elements[at].len())
+}
+
+/// Evaluate one item of an element segment to its reference value.
+pub fn StoreInner.elem_segment_value(
+    inner: StoreInner,
+    env: u64,
+    elem: u32,
+    item: u32,
+) -> Result<Value, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let at = to_index(elem)?
+    if at >= inner.instances[env].elements.len() {
+        return .Err(Error.broken("element"))
+    }
+    let item_at = to_index(item)?
+    if item_at >= inner.instances[env].elements[at].len() {
+        return .Err(Error.broken("element"))
+    }
+    .Ok(inner.instances[env].elements[at][item_at])
+}
+
+/// Allocate one array object in the store arena.
+pub fn StoreInner.alloc_array(
+    mut inner: StoreInner,
+    move type_key: str,
+    move elements: Vec<Value>,
+) -> Result<u32, Error> {
+    let len = inner.arrays.len()
+    if len > std.u32.MAX.to_u64() {
+        return .Err(Error.broken("array arena"))
+    }
+    inner.arrays.push(ArrayObj {
+        type_key: type_key
+        elements: elements
+    })
+    .Ok(len.to_u32())
+}
+
+/// Length of an allocated array object.
+pub fn StoreInner.array_len(inner: StoreInner, index: u32) -> Result<u32, Error> {
+    let at = to_index(index)?
+    if at >= inner.arrays.len() {
+        return .Err(Error.broken("array object"))
+    }
+    let len = inner.arrays[at].elements.len()
+    if len > std.u32.MAX.to_u64() {
+        return .Err(Error.broken("array object"))
+    }
+    .Ok(len.to_u32())
+}
+
+/// Read one element of an allocated array object.
+pub fn StoreInner.array_elem(
+    inner: StoreInner,
+    index: u32,
+    elem: u64,
+) -> Result<Value, Error> {
+    let at = to_index(index)?
+    if at >= inner.arrays.len() {
+        return .Err(Error.broken("array object"))
+    }
+    if elem >= inner.arrays[at].elements.len() {
+        return .Err(Error.broken("array object"))
+    }
+    .Ok(inner.arrays[at].elements[elem])
+}
+
+/// Write one element of an allocated array object.
+pub fn StoreInner.set_array_elem(
+    mut inner: StoreInner,
+    index: u32,
+    elem: u64,
+    value: Value,
+) -> Result<(), Error> {
+    let at = to_index(index)?
+    if at >= inner.arrays.len() {
+        return .Err(Error.broken("array object"))
+    }
+    if elem >= inner.arrays[at].elements.len() {
+        return .Err(Error.broken("array element"))
+    }
+    inner.arrays[at].elements[elem] = value
+    .Ok(())
+}
+
+/// Allocate one struct object in the store arena.
+pub fn StoreInner.alloc_struct(
+    mut inner: StoreInner,
+    move type_key: str,
+    move fields: Vec<Value>,
+) -> Result<u32, Error> {
+    let len = inner.structs.len()
+    if len > std.u32.MAX.to_u64() {
+        return .Err(Error.broken("struct arena"))
+    }
+    inner.structs.push(StructObj {
+        type_key: type_key
+        fields: fields
+    })
+    .Ok(len.to_u32())
+}
+
+/// Read one field of an allocated struct object.
+pub fn StoreInner.struct_field(
+    inner: StoreInner,
+    index: u32,
+    field: u64,
+) -> Result<Value, Error> {
+    let at = to_index(index)?
+    if at >= inner.structs.len() {
+        return .Err(Error.broken("struct object"))
+    }
+    if field >= inner.structs[at].fields.len() {
+        return .Err(Error.broken("struct object"))
+    }
+    .Ok(inner.structs[at].fields[field])
+}
+
+/// Write one field of an allocated struct object.
+pub fn StoreInner.set_struct_field(
+    mut inner: StoreInner,
+    index: u32,
+    field: u64,
+    value: Value,
+) -> Result<(), Error> {
+    let at = to_index(index)?
+    if at >= inner.structs.len() {
+        return .Err(Error.broken("struct object"))
+    }
+    if field >= inner.structs[at].fields.len() {
+        return .Err(Error.broken("struct field"))
+    }
+    inner.structs[at].fields[field] = value
+    .Ok(())
+}
+
+/// Clone the body of one defined function.
+pub fn StoreInner.body(inner: StoreInner, env: u64, index: u64) -> Result<Body, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    if index >= inner.instances[env].module.funcs.len() {
+        return .Err(Error.broken("function"))
+    }
+    match inner.instances[env].module.funcs[index].kind {
+        .Defined(body) => .Ok(body.clone()),
+        .Import | .Pending => .Err(Error.broken("function")),
+    }
+}
+
+/// Copy one instruction out of a defined function body.
+pub fn StoreInner.op_at(
+    inner: StoreInner,
+    env: u64,
+    index: u64,
+    pc: u64,
+) -> Result<Op, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    if index >= inner.instances[env].module.funcs.len() {
+        return .Err(Error.broken("function"))
+    }
+    match inner.instances[env].module.funcs[index].kind {
+        .Defined(body) => {
+            if pc >= body.ops.len() {
+                return .Err(Error.broken("pc"))
+            }
+            .Ok(body.ops[pc])
+        }
+        .Import | .Pending => .Err(Error.broken("function")),
+    }
+}
+
+/// Number of leading arguments `cont.bind` consumes for these types.
+pub fn StoreInner.cont_bind_arity(
+    inner: StoreInner,
+    env: u64,
+    source: u32,
+    target: u32,
+) -> Result<u64, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let types = inner.instances[env].module.types
+    let source_func = vm_cont_params_in(types, source)?
+    let target_func = vm_cont_params_in(types, target)?
+    if source_func > target_func {
+        .Ok(source_func - target_func)
+    } else {
+        .Ok(0)
+    }
+}
+
+/// Parameter count of the function type wrapped by continuation type `cont`.
+pub fn StoreInner.cont_params_len(inner: StoreInner, env: u64, cont: u32) -> Result<u64, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    vm_cont_params_in(inner.instances[env].module.types, cont)
+}
+
+/// Build one interpreter activation for a defined function, materializing
+/// its arguments and declared locals and installing the function frame.
+pub fn StoreInner.activation(
+    inner: StoreInner,
+    env: u64,
+    index: u64,
+    args: [Value],
+) -> Result<Activation, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    let sig = inner.signature(env, index)?
+    if index >= inner.instances[env].module.funcs.len() {
+        return .Err(Error.broken("function"))
+    }
+    let (groups, ops_len) = match inner.instances[env].module.funcs[index].kind {
+        .Defined(body) => (body.locals.clone(), body.ops.len()),
+        .Import | .Pending => return .Err(Error.broken("function")),
+    }
+    let locals = materialize(inner.instances[env].module.types, sig, groups, args)?
+    if ops_len == 0 {
+        return .Err(Error.broken("function"))
+    }
+    let end = ops_len - 1
+    let count = sig.results.len()
+    if count > std.u32.MAX.to_u64() {
+        return .Err(Error.broken("results"))
+    }
+    let results = count.to_u32()
+    let ctrls: Vec<Frame> = [Frame {
+        base: 0
+        branch: results
+        results: results
+        end: end
+        restart: .None
+        catches: .None
+    }]
+    let loop_hits: Map<u64, u32> = Map.new()
+    .Ok(Activation {
+        env: env
+        func: index
+        locals: locals
+        stack: []
+        ctrls: ctrls
+        pc: 0
+        loop_hits: loop_hits
+    })
+}
+
+/// Invoke one host import and check its result count and result types.
+pub fn StoreInner.call_host(
+    mut inner: StoreInner,
+    index: u64,
+    hosts: [HostFunc],
+    args: [Value],
+) -> Result<Vec<Value>, Error> {
+    if index >= inner.funcs.len() {
+        return .Err(Error.broken("host"))
+    }
+    let sig = inner.funcs[index].ty.clone()
+    let host_index = match inner.funcs[index].kind {
+        .Host(host) => host,
+        .Wasm { .. } => return .Err(Error.broken("host")),
+    }
+    if host_index >= hosts.len() {
+        return .Err(Error.broken("host"))
+    }
+    let results = match hosts[host_index].call(args) {
+        .Ok(results) => results,
+        .Err(trap) => return .Err(Error.Trap(trap)),
+    }
+    if results.len() != sig.results.len() {
+        return .Err(Error.Trap(Trap.HostSignature))
+    }
+    let empty_types: Vec<DefType> = []
+    let slot: u64 = 0
+    while slot < results.len() {
+        if !fits(empty_types, results[slot], sig.results[slot]) {
+            return .Err(Error.Trap(Trap.HostSignature))
+        }
+        slot += 1
+    }
+    .Ok(results)
+}
+
+/// Attempt on-stack replacement of the innermost activation's counted loop
+/// when it is warm enough and a compiled loop plan exists.
+pub fn StoreInner.try_osr_step(mut inner: StoreInner, mut activations: Vec<Activation>) -> bool {
+    if inner.jit_mode == WasmJitMode.Interpreted {
+        return false
+    }
+    if activations.len() == 0 {
+        return false
+    }
+    let last = activations.len() - 1
+    if activations[last].ctrls.len() == 0 {
+        return false
+    }
+    let top_ctrl = activations[last].ctrls[activations[last].ctrls.len() - 1]
+    let pc = activations[last].pc
+    if top_ctrl.restart != .Some(pc) || activations[last].stack.len() != top_ctrl.base {
+        return false
+    }
+    let env = activations[last].env
+    let func = activations[last].func
+    if env >= inner.instances.len() {
+        return false
+    }
+    if !inner.instances[env].jit.has_loops_in_func(func) {
+        return false
+    }
+    if !inner.instances[env].jit.is_loop_entry(func, pc) {
+        return false
+    }
+    let current = match activations[last].loop_hits.lookup(pc) {
+        .Some(hits) => hits,
+        .None => 0u32,
+    }
+    if current == std.u32.MAX {
+        return false
+    }
+    let next = current + 1
+    activations[last].loop_hits.insert(pc, next)
+    if next <= OSR_WARMUP_ITERATIONS {
+        return false
+    }
+    let mode = inner.jit_mode
+    let outcome = inner.instances[env].jit.run_loop_osr(
+        mode,
+        func,
+        pc,
+        mut activations[last].locals,
+    )
+    match outcome {
+        .Completed { end_pc } => {
+            activations[last].pc = end_pc
+            true
+        }
+        .GuardExit => {
+            activations[last].loop_hits.insert(pc, std.u32.MAX)
+            false
+        }
+        .NotCompiled | .YieldedToInterpreter => false,
+    }
+}
+
+/// Whether an error is the internal unwind signal raised when a `throw` leaves
+/// its function frame with no catching handler.
+priv fn vm_is_uncaught(error: Error) -> bool {
+    match error {
+        .Trap(.UncaughtException) => true,
+        _ => false,
+    }
+}
+
+/// Whether any handler table entry matches `tag` in the selected handler mode.
+priv fn vm_handler_has_tag(handlers: [ResumeHandler], tag: u32, want_switch: bool) -> bool {
+    let i: u64 = 0
+    while i < handlers.len() {
+        let handler = handlers[i]
+        match handler {
+            .Tag { tag: t, .. } => {
+                if !want_switch && t == tag {
+                    return true
+                }
+            }
+            .Switch { tag: t } => {
+                if want_switch && t == tag {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// First `on $tag $label` handler in a resume handler table.
+priv fn vm_find_tag_handler(handlers: [ResumeHandler], tag: u32) -> Option<ResumeHandler> {
+    let i: u64 = 0
+    while i < handlers.len() {
+        let handler = handlers[i]
+        match handler {
+            .Tag { tag: t, .. } => {
+                if t == tag {
+                    return .Some(handler)
+                }
+            }
+            .Switch { .. } => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Unwind one uncaught exception across activation frames until a parent frame
+/// catches it or the activation stack is exhausted.
+priv fn vm_unwind(
+    mut inner: StoreInner,
+    mut activations: Vec<Activation>,
+    mut boundaries: Vec<CallBoundary>,
+    uncaught: Error,
+) -> Result<Flow, Error> {
+    let current = uncaught.clone()
+    loop {
+        if activations.len() > 0 {
+            activations.truncate(activations.len() - 1)
+        }
+        if boundaries.len() > 0 && boundaries[boundaries.len() - 1].base == activations.len() {
+            boundaries.truncate(boundaries.len() - 1)
+        }
+        if activations.len() == 0 {
+            inner.pending_exception = .None
+            return .Err(current)
+        }
+        let pending = std.mem.take(mut inner.pending_exception)
+        match move pending {
+            .Some(pair) => {
+                let ptag = pair.0
+                let pargs = pair.1
+                let pexn = pair.2
+                let pidx = activations.len() - 1
+                let penv = activations[pidx].env
+                let pfunc = activations[pidx].func
+                let ppc = activations[pidx].pc
+                let pstack = std.mem.take(mut activations[pidx].stack)
+                let pctrls = std.mem.take(mut activations[pidx].ctrls)
+                let outcome = inner.dispatch_exception(
+                    penv,
+                    pfunc,
+                    ptag,
+                    pargs,
+                    pexn,
+                    mut ppc,
+                    mut pstack,
+                    mut pctrls,
+                )
+                activations[pidx].pc = ppc
+                activations[pidx].stack = move pstack
+                activations[pidx].ctrls = move pctrls
+                match outcome {
+                    .Ok(_) => return .Ok(Flow.Next),
+                    .Err(again) => {
+                        if vm_is_uncaught(again) {
+                            current = again
+                        } else {
+                            inner.pending_exception = .None
+                            return .Err(again)
+                        }
+                    }
+                }
+            }
+            .None => return .Err(current),
+        }
+    }
+}
+
+/// Handle one `resume`, `resume_throw`, or `resume_throw_ref` flow transfer.
+/// Returns `Some(results)` when a fresh host-function continuation completes
+/// synchronously.
+priv fn vm_resume(
+    mut inner: StoreInner,
+    hosts: [HostFunc],
+    mut activations: Vec<Activation>,
+    mut boundaries: Vec<CallBoundary>,
+    cont: Value,
+    resume_args: Vec<Value>,
+    handler_start: u32,
+    handler_len: u32,
+    throw_payload: Option<(u32, Vec<Value>)>,
+    throw_resolved: bool,
+) -> Result<Option<Vec<Value>>, Error> {
+    let cont_id = match cont {
+        .ContRef(.Some(id)) => id,
+        _ => return .Err(Error.from_trap(Trap.NullContinuation)),
+    }
+    if activations.len() == 0 {
+        return .Err(Error.broken("resume"))
+    }
+    let env_index = activations.len() - 1
+    let frame_env = activations[env_index].env
+    let frame_func = activations[env_index].func
+    let body = inner.body(frame_env, frame_func)?
+    let start = to_index(handler_start)?
+    let len_index = to_index(handler_len)?
+    let end = std.u64.checked_add(start, len_index) catch {
+        _ => return .Err(Error.broken("resume handlers"))
+    }
+    if start > end || end > body.resume_handlers.len() {
+        return .Err(Error.broken("resume handlers"))
+    }
+    let handlers: Vec<ResumeHandler> = []
+    let hi: u64 = start
+    while hi < end {
+        let handler = body.resume_handlers[hi]
+        match handler {
+            .Tag { tag, label } => {
+                let resolved = inner.tag_identity(frame_env, tag)?
+                handlers.push(ResumeHandler.Tag { tag: resolved, label: label })
+            }
+            .Switch { tag } => {
+                let resolved = inner.tag_identity(frame_env, tag)?
+                handlers.push(ResumeHandler.Switch { tag: resolved })
+            }
+        }
+        hi += 1
+    }
+    let cont_at = to_index(cont_id)?
+    if cont_at >= inner.conts.len() {
+        return .Err(Error.broken("continuation"))
+    }
+    let consumed = inner.conts[cont_at].frames.len() == 0
+        && inner.conts[cont_at].fresh.is_none()
+    if consumed {
+        return .Err(Error.from_trap(Trap.ContinuationConsumed))
+    }
+    let captured = std.mem.take(mut inner.conts[cont_at].frames)
+    let fresh = std.mem.take(mut inner.conts[cont_at].fresh)
+    let bound = std.mem.take(mut inner.conts[cont_at].bound)
+    let captured_boundaries = std.mem.take(mut inner.conts[cont_at].boundaries)
+    boundaries.push(CallBoundary {
+        base: activations.len()
+        handlers: handlers
+    })
+    let has_throw = throw_payload.is_some()
+    match move fresh {
+        .Some(pair) => {
+            let func_addr = pair.0
+            let all_args: Vec<Value> = []
+            if !has_throw {
+                for value in bound {
+                    all_args.push(value)
+                }
+                for value in resume_args {
+                    all_args.push(value)
+                }
+            }
+            let depth_before = activations.len()
+            match inner.link(hosts, mut activations, func_addr, all_args)? {
+                .Some(done) => return .Ok(.Some(done)),
+                .None => {}
+            }
+            if activations.len() == depth_before {
+                boundaries.truncate(boundaries.len() - 1)
+            }
+        }
+        .None => {
+            let frame_base = activations.len()
+            for frame in move captured {
+                activations.push(frame)
+            }
+            let bi: u64 = 0
+            while bi < captured_boundaries.len() {
+                boundaries.push(CallBoundary {
+                    base: frame_base + captured_boundaries[bi].0
+                    handlers: captured_boundaries[bi].1.clone()
+                })
+                bi += 1
+            }
+            boundaries.sort_by { a, b => a.base.cmp(b.base) }
+            if activations.len() == 0 {
+                return .Err(Error.broken("resume"))
+            }
+            let top = activations.len() - 1
+            if !has_throw {
+                for value in bound {
+                    activations[top].stack.push(value)
+                }
+                for value in resume_args {
+                    activations[top].stack.push(value)
+                }
+            }
+        }
+    }
+    match throw_payload {
+        .Some(pair) => {
+            let throw_tag = pair.0
+            let payload = pair.1.clone()
+            let resolved_tag = if throw_resolved {
+                throw_tag
+            } else {
+                inner.tag_identity(frame_env, throw_tag)?
+            }
+            if activations.len() == 0 {
+                return .Err(Error.broken("resume throw"))
+            }
+            let inner_index = activations.len() - 1
+            let inner_env = activations[inner_index].env
+            let inner_func = activations[inner_index].func
+            let inner_pc = activations[inner_index].pc
+            let inner_stack = std.mem.take(mut activations[inner_index].stack)
+            let inner_ctrls = std.mem.take(mut activations[inner_index].ctrls)
+            let first_outcome = inner.dispatch_exception(
+                inner_env,
+                inner_func,
+                resolved_tag,
+                payload,
+                .None,
+                mut inner_pc,
+                mut inner_stack,
+                mut inner_ctrls,
+            )
+            activations[inner_index].pc = inner_pc
+            activations[inner_index].stack = move inner_stack
+            activations[inner_index].ctrls = move inner_ctrls
+            let caught = first_outcome.is_ok()
+            while !caught {
+                if activations.len() > 0 {
+                    activations.truncate(activations.len() - 1)
+                }
+                if boundaries.len() > 0
+                    && boundaries[boundaries.len() - 1].base == activations.len()
+                {
+                    boundaries.truncate(boundaries.len() - 1)
+                }
+                if activations.len() == 0 {
+                    inner.pending_exception = .None
+                    return .Err(Error.from_trap(Trap.UncaughtException))
+                }
+                inner.pending_exception = .Some((resolved_tag, payload.clone(), .None))
+                let pending = std.mem.take(mut inner.pending_exception)
+                match move pending {
+                    .Some(ptuple) => {
+                        let ptag = ptuple.0
+                        let pargs = ptuple.1
+                        let pexn = ptuple.2
+                        let pidx = activations.len() - 1
+                        let penv = activations[pidx].env
+                        let pfunc = activations[pidx].func
+                        let ppc = activations[pidx].pc
+                        let pstack = std.mem.take(mut activations[pidx].stack)
+                        let pctrls = std.mem.take(mut activations[pidx].ctrls)
+                        let outcome = inner.dispatch_exception(
+                            penv,
+                            pfunc,
+                            ptag,
+                            pargs,
+                            pexn,
+                            mut ppc,
+                            mut pstack,
+                            mut pctrls,
+                        )
+                        activations[pidx].pc = ppc
+                        activations[pidx].stack = move pstack
+                        activations[pidx].ctrls = move pctrls
+                        if outcome.is_ok() {
+                            caught = true
+                        }
+                    }
+                    .None => return .Err(Error.from_trap(Trap.UncaughtException)),
+                }
+            }
+            inner.pending_exception = .None
+        }
+        .None => {}
+    }
+    .Ok(.None)
+}
+
+/// Wasm frames live on `activations`, not the Rust call stack, so a deep
+/// guest recursion traps instead of aborting the process.
+pub fn StoreInner.call(
+    mut inner: StoreInner,
+    hosts: [HostFunc],
+    index: u32,
+    args: [Value],
+) -> Result<Vec<Value>, Error> {
+    let activations: Vec<Activation> = []
+    match inner.link(hosts, mut activations, index, args)? {
+        .Some(done) => return .Ok(done),
+        .None => {}
+    }
+    let boundaries: Vec<CallBoundary> = []
+    loop {
+        if inner.try_osr_step(mut activations) {
+            continue
+        }
+        if activations.len() == 0 {
+            return .Err(Error.broken("call"))
+        }
+        let last = activations.len() - 1
+        let env = activations[last].env
+        let func = activations[last].func
+        let current_pc = activations[last].pc
+        let op = inner.op_at(env, func, current_pc)?
+        activations[last].pc = current_pc + 1
+        let flow_result = inner.step(op, mut activations[last])
+        let flow = match flow_result {
+            .Ok(flow) => flow,
+            .Err(error) => {
+                if vm_is_uncaught(error) {
+                    let unwound = vm_unwind(mut inner, mut activations, mut boundaries, error)
+                    match unwound {
+                        .Ok(flow) => flow,
+                        .Err(other) => return .Err(other),
+                    }
+                } else {
+                    return .Err(error)
+                }
+            }
+        }
+        match move flow {
+            .Next => {}
+            .Done(values) => {
+                if activations.len() > 0 {
+                    activations.truncate(activations.len() - 1)
+                }
+                if boundaries.len() > 0
+                    && boundaries[boundaries.len() - 1].base == activations.len()
+                {
+                    boundaries.truncate(boundaries.len() - 1)
+                }
+                if activations.len() == 0 {
+                    return .Ok(values)
+                }
+                let parent = activations.len() - 1
+                for value in values {
+                    activations[parent].stack.push(value)
+                }
+            }
+            .Call(callee, callee_args) => {
+                match inner.link(hosts, mut activations, callee, callee_args)? {
+                    .Some(done) => return .Ok(done),
+                    .None => {}
+                }
+            }
+            .ReturnCall(callee, callee_args) => {
+                if activations.len() == 0 {
+                    return .Err(Error.broken("call"))
+                }
+                activations.truncate(activations.len() - 1)
+                match inner.link(hosts, mut activations, callee, callee_args)? {
+                    .Some(done) => return .Ok(done),
+                    .None => {}
+                }
+            }
+            .Resume {
+                cont,
+                args: resume_args,
+                handler_start,
+                handler_len,
+            } => {
+                let outcome = vm_resume(
+                    mut inner,
+                    hosts,
+                    mut activations,
+                    mut boundaries,
+                    cont,
+                    resume_args,
+                    handler_start,
+                    handler_len,
+                    .None,
+                    false,
+                )?
+                match outcome {
+                    .Some(done) => return .Ok(done),
+                    .None => {}
+                }
+            }
+            .ResumeThrow {
+                cont,
+                tag,
+                args: resume_args,
+                handler_start,
+                handler_len,
+                resolved,
+            } => {
+                let payload: (u32, Vec<Value>) = (tag, resume_args.clone())
+                let outcome = vm_resume(
+                    mut inner,
+                    hosts,
+                    mut activations,
+                    mut boundaries,
+                    cont,
+                    resume_args,
+                    handler_start,
+                    handler_len,
+                    .Some(payload),
+                    resolved,
+                )?
+                match outcome {
+                    .Some(done) => return .Ok(done),
+                    .None => {}
+                }
+            }
+            .Suspend { tag, args: sus_args } => {
+                let handling: Option<u64> = .None
+                let pos: u64 = boundaries.len()
+                while pos > 0 {
+                    pos -= 1
+                    if vm_handler_has_tag(boundaries[pos].handlers, tag, false) {
+                        handling = .Some(pos)
+                        break
+                    }
+                }
+                let position = match handling {
+                    .Some(value) => value,
+                    .None => return .Err(Error.from_trap(Trap.UnhandledSuspension)),
+                }
+                let base = boundaries[position].base
+                let captured: Vec<Activation> = []
+                while activations.len() > base {
+                    let frame = vm_pop_activation(mut activations, "suspend")?
+                    captured.push(frame)
+                }
+                captured.reverse()
+                let inner_boundaries: Vec<(u64, Vec<ResumeHandler>)> = []
+                let bi = position + 1
+                while bi < boundaries.len() {
+                    inner_boundaries.push((
+                        boundaries[bi].base - base,
+                        boundaries[bi].handlers.clone(),
+                    ))
+                    bi += 1
+                }
+                inner.conts.push(Continuation {
+                    frames: captured
+                    fresh: .None
+                    bound: []
+                    boundaries: inner_boundaries
+                })
+                let new_cont_raw = inner.conts.len() - 1
+                let new_cont: u32 = if new_cont_raw > std.u32.MAX.to_u64() {
+                    std.u32.MAX
+                } else {
+                    new_cont_raw.to_u32()
+                }
+                let handler = match vm_find_tag_handler(boundaries[position].handlers, tag) {
+                    .Some(value) => value,
+                    .None => return .Err(Error.broken("suspend handler")),
+                }
+                boundaries.truncate(position + 1)
+                if boundaries.len() > 0 {
+                    boundaries.truncate(boundaries.len() - 1)
+                }
+                match handler {
+                    .Tag { label, .. } => {
+                        if activations.len() == 0 {
+                            return .Err(Error.broken("suspend"))
+                        }
+                        let parent = activations.len() - 1
+                        for value in sus_args {
+                            activations[parent].stack.push(value)
+                        }
+                        activations[parent].stack.push(Value.ContRef(.Some(new_cont)))
+                        let ppc = activations[parent].pc
+                        let pstack = std.mem.take(mut activations[parent].stack)
+                        let pctrls = std.mem.take(mut activations[parent].ctrls)
+                        jump(label, mut pstack, mut pctrls, mut ppc)?
+                        activations[parent].pc = ppc
+                        activations[parent].stack = move pstack
+                        activations[parent].ctrls = move pctrls
+                    }
+                    .Switch { .. } => {
+                        return .Err(Error.from_trap(Trap.UnhandledSuspension))
+                    }
+                }
+            }
+            .Switch {
+                cont,
+                tag,
+                args: switch_args,
+            } => {
+                let target_id = match cont {
+                    .ContRef(.Some(id)) => id,
+                    _ => return .Err(Error.from_trap(Trap.NullContinuation)),
+                }
+                let handling: Option<u64> = .None
+                let pos: u64 = boundaries.len()
+                while pos > 0 {
+                    pos -= 1
+                    if vm_handler_has_tag(boundaries[pos].handlers, tag, true) {
+                        handling = .Some(pos)
+                        break
+                    }
+                }
+                let position = match handling {
+                    .Some(value) => value,
+                    .None => return .Err(Error.from_trap(Trap.UnhandledSuspension)),
+                }
+                let base = boundaries[position].base
+                let captured: Vec<Activation> = []
+                while activations.len() > base {
+                    let frame = vm_pop_activation(mut activations, "switch")?
+                    captured.push(frame)
+                }
+                captured.reverse()
+                let inner_boundaries: Vec<(u64, Vec<ResumeHandler>)> = []
+                let bi = position + 1
+                while bi < boundaries.len() {
+                    inner_boundaries.push((
+                        boundaries[bi].base - base,
+                        boundaries[bi].handlers.clone(),
+                    ))
+                    bi += 1
+                }
+                inner.conts.push(Continuation {
+                    frames: captured
+                    fresh: .None
+                    bound: []
+                    boundaries: inner_boundaries
+                })
+                let captured_raw = inner.conts.len() - 1
+                let captured_id: u32 = if captured_raw > std.u32.MAX.to_u64() {
+                    std.u32.MAX
+                } else {
+                    captured_raw.to_u32()
+                }
+                switch_args.push(Value.ContRef(.Some(captured_id)))
+                boundaries.truncate(position + 1)
+                let target_at = to_index(target_id)?
+                if target_at >= inner.conts.len() {
+                    return .Err(Error.broken("continuation"))
+                }
+                let consumed = inner.conts[target_at].frames.len() == 0
+                    && inner.conts[target_at].fresh.is_none()
+                if consumed {
+                    return .Err(Error.from_trap(Trap.ContinuationConsumed))
+                }
+                let captured_frames = std.mem.take(mut inner.conts[target_at].frames)
+                let fresh = std.mem.take(mut inner.conts[target_at].fresh)
+                let bound = std.mem.take(mut inner.conts[target_at].bound)
+                let captured_boundaries = std.mem.take(mut inner.conts[target_at].boundaries)
+                match move fresh {
+                    .Some(pair) => {
+                        let func_addr = pair.0
+                        let all_args: Vec<Value> = []
+                        for value in bound {
+                            all_args.push(value)
+                        }
+                        for value in switch_args {
+                            all_args.push(value)
+                        }
+                        match inner.link(hosts, mut activations, func_addr, all_args)? {
+                            .Some(done) => return .Ok(done),
+                            .None => {}
+                        }
+                    }
+                    .None => {
+                        let frame_base = activations.len()
+                        for frame in move captured_frames {
+                            activations.push(frame)
+                        }
+                        let ci: u64 = 0
+                        while ci < captured_boundaries.len() {
+                            boundaries.push(CallBoundary {
+                                base: frame_base + captured_boundaries[ci].0
+                                handlers: captured_boundaries[ci].1.clone()
+                            })
+                            ci += 1
+                        }
+                        boundaries.sort_by { a, b => a.base.cmp(b.base) }
+                        if activations.len() == 0 {
+                            return .Err(Error.broken("switch"))
+                        }
+                        let top = activations.len() - 1
+                        for value in bound {
+                            activations[top].stack.push(value)
+                        }
+                        for value in switch_args {
+                            activations[top].stack.push(value)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sign- or zero-extend a packed `i8`/`i16` field or array element.
+priv fn vm_unpack_field(
+    value: Value,
+    sign: Option<bool>,
+    storage: StorageType,
+) -> Result<Value, Error> {
+    match sign {
+        .Some(signed) => match storage {
+            .I8 => unpacked_packed(value, 8, signed),
+            .I16 => unpacked_packed(value, 16, signed),
+            _ => .Ok(value),
+        },
+        .None => .Ok(value),
+    }
+}
+
+/// Whether a reference value is null in any hierarchy representation.
+priv fn vm_is_null_value(value: Value) -> bool {
+    match value {
+        .NullRef(_) | .ExternRef(.None) | .FuncRef(.None) | .ExnRef(.None) => true,
+        _ => false,
+    }
+}
+
+/// Whether a heap reference operand is non-null.
+priv fn vm_ref_nonnull(reference: HeapRef) -> bool {
+    match reference {
+        .Func(.Some(_)) | .Exn(.Some(_)) | .Extern(.Some(_)) | .I31(_) | .Struct(_) | .Array(_) => {
+            true
+        }
+        .Func(.None) | .Exn(.None) | .Extern(.None) | .Null(_) => false,
+    }
+}
+
+/// Execute one validated instruction against the current frame state and
+/// return the requested control-flow transition.
+pub fn StoreInner.step(
+    mut inner: StoreInner,
+    op: Op,
+    mut frame: Activation,
+) -> Result<Flow, Error> {
+    let env = frame.env
+    let func_index = frame.func
+    let pc = frame.pc
+    let stack = std.mem.take(mut frame.stack)
+    let ctrls = std.mem.take(mut frame.ctrls)
+    let locals = std.mem.take(mut frame.locals)
+    let result = vm_step_body(
+        mut inner,
+        env,
+        func_index,
+        op,
+        mut pc,
+        mut stack,
+        mut ctrls,
+        mut locals,
+    )
+    frame.pc = pc
+    frame.stack = move stack
+    frame.ctrls = move ctrls
+    frame.locals = move locals
+    result
+}
+
+priv fn vm_step_body(
+    mut inner: StoreInner,
+    env: u64,
+    func_index: u64,
+    op: Op,
+    mut pc: u64,
+    mut stack: Vec<Value>,
+    mut ctrls: Vec<Frame>,
+    mut locals: Vec<Value>,
+) -> Result<Flow, Error> {
+    if env >= inner.instances.len() {
+        return .Err(Error.broken("instance"))
+    }
+    match op {
+        .ContNew(type_index) => {
+            let _ = type_index
+            let func = match pop(mut stack)? {
+                .FuncRef(func) => func,
+                _ => return .Err(Error.broken("funcref operand")),
+            }
+            let func_index_value = match func {
+                .Some(value) => value,
+                .None => return .Err(Error.from_trap(Trap.NullFunctionReference)),
+            }
+            inner.conts.push(Continuation {
+                frames: []
+                fresh: .Some((func_index_value, []))
+                bound: []
+                boundaries: []
+            })
+            let raw = inner.conts.len() - 1
+            let index: u32 = if raw > std.u32.MAX.to_u64() {
+                std.u32.MAX
+            } else {
+                raw.to_u32()
+            }
+            stack.push(Value.ContRef(.Some(index)))
+            return .Ok(Flow.Next)
+        }
+        .ContBind(source, target) => {
+            let params = inner.cont_bind_arity(env, source, target)?
+            let cont = pop_contref(mut stack)?
+            let bind_args = pop_args(mut stack, params)?
+            let cont_id = match cont {
+                .Some(value) => value,
+                .None => return .Err(Error.from_trap(Trap.NullContinuation)),
+            }
+            let cont_at = to_index(cont_id)?
+            if cont_at >= inner.conts.len() {
+                return .Err(Error.broken("continuation"))
+            }
+            let consumed = inner.conts[cont_at].frames.len() == 0
+                && inner.conts[cont_at].fresh.is_none()
+            if consumed {
+                return .Err(Error.from_trap(Trap.ContinuationConsumed))
+            }
+            let frames = std.mem.take(mut inner.conts[cont_at].frames)
+            let fresh = std.mem.take(mut inner.conts[cont_at].fresh)
+            let prior = std.mem.take(mut inner.conts[cont_at].bound)
+            let prior_boundaries = std.mem.take(mut inner.conts[cont_at].boundaries)
+            for value in bind_args {
+                prior.push(value)
+            }
+            inner.conts.push(Continuation {
+                frames: frames
+                fresh: fresh
+                bound: prior
+                boundaries: prior_boundaries
+            })
+            let raw = inner.conts.len() - 1
+            let index: u32 = if raw > std.u32.MAX.to_u64() {
+                std.u32.MAX
+            } else {
+                raw.to_u32()
+            }
+            stack.push(Value.ContRef(.Some(index)))
+            return .Ok(Flow.Next)
+        }
+        .Suspend(tag) => {
+            let tag_at = to_index(tag)?
+            if tag_at >= inner.instances[env].module.tags.len() {
+                return .Err(Error.broken("tag"))
+            }
+            let type_index = inner.instances[env].module.tags[tag_at]
+            let sig = match inner.func_type_at(env, type_index) {
+                .Ok(value) => value,
+                .Err(_) => return .Err(Error.broken("tag")),
+            }
+            let args = pop_args(mut stack, sig.params.len())?
+            let tag_id = inner.tag_identity(env, tag)?
+            return .Ok(Flow.Suspend { tag: tag_id, args: args })
+        }
+        .Resume {
+            cont,
+            handler_start,
+            handler_len,
+        } => {
+            let params = inner.cont_params_len(env, cont)?
+            let reference = pop_contref(mut stack)?
+            let args = pop_args(mut stack, params)?
+            return .Ok(Flow.Resume {
+                cont: Value.ContRef(reference)
+                args: args
+                handler_start: handler_start
+                handler_len: handler_len
+            })
+        }
+        .ResumeThrow {
+            cont,
+            tag,
+            handler_start,
+            handler_len,
+        } => {
+            let _ = cont
+            let tag_at = to_index(tag)?
+            if tag_at >= inner.instances[env].module.tags.len() {
+                return .Err(Error.broken("tag"))
+            }
+            let type_index = inner.instances[env].module.tags[tag_at]
+            let sig = match inner.func_type_at(env, type_index) {
+                .Ok(value) => value,
+                .Err(_) => return .Err(Error.broken("tag")),
+            }
+            let reference = pop_contref(mut stack)?
+            let args = pop_args(mut stack, sig.params.len())?
+            return .Ok(Flow.ResumeThrow {
+                cont: Value.ContRef(reference)
+                tag: tag
+                args: args
+                handler_start: handler_start
+                handler_len: handler_len
+                resolved: false
+            })
+        }
+        .ResumeThrowRef {
+            cont,
+            handler_start,
+            handler_len,
+        } => {
+            let _ = cont
+            let reference = pop_contref(mut stack)?
+            let exn = pop_exnref(mut stack)?
+            let exn_id = match exn {
+                .Some(value) => value,
+                .None => return .Err(Error.from_trap(Trap.NullReference)),
+            }
+            let exn_at = match to_index(exn_id) {
+                .Ok(value) => value,
+                .Err(_) => return .Err(Error.broken("exnref")),
+            }
+            if exn_at >= inner.exceptions.len() {
+                return .Err(Error.broken("exnref"))
+            }
+            let tag = inner.exceptions[exn_at].tag
+            let args = inner.exceptions[exn_at].payload.clone()
+            return .Ok(Flow.ResumeThrow {
+                cont: Value.ContRef(reference)
+                tag: tag
+                args: args
+                handler_start: handler_start
+                handler_len: handler_len
+                resolved: true
+            })
+        }
+        .Switch(cont, tag) => {
+            let params_raw = inner.cont_params_len(env, cont)?
+            let params: u64 = if params_raw > 0 { params_raw - 1 } else { 0 }
+            let reference = pop_contref(mut stack)?
+            let args = pop_args(mut stack, params)?
+            let tag_id = inner.tag_identity(env, tag)?
+            return .Ok(Flow.Switch {
+                cont: Value.ContRef(reference)
+                tag: tag_id
+                args: args
+            })
+        }
+        .Unreachable => return .Err(Error.from_trap(Trap.Unreachable)),
+        .Throw(index) => {
+            let tag_at = to_index(index)?
+            if tag_at >= inner.instances[env].module.tags.len() {
+                return .Err(Error.broken("tag"))
+            }
+            let type_index = inner.instances[env].module.tags[tag_at]
+            let sig = match inner.func_type_at(env, type_index) {
+                .Ok(value) => value,
+                .Err(_) => return .Err(Error.broken("tag")),
+            }
+            let args = pop_args(mut stack, sig.params.len())?
+            let ai: u64 = 0
+            while ai < args.len() {
+                if !inner.fits_env(env, args[ai], sig.params[ai]) {
+                    return .Err(Error.broken("throw"))
+                }
+                ai += 1
+            }
+            let tag_id = inner.tag_identity(env, index)?
+            inner.dispatch_exception(
+                env,
+                func_index,
+                tag_id,
+                args,
+                .None,
+                mut pc,
+                mut stack,
+                mut ctrls,
+            )?
+        }
+        .ThrowRef => {
+            let exn = pop_exnref(mut stack)?
+            let exn_id = match exn {
+                .Some(value) => value,
+                .None => return .Err(Error.from_trap(Trap.NullReference)),
+            }
+            let exn_at = to_index(exn_id)?
+            if exn_at >= inner.exceptions.len() {
+                return .Err(Error.broken("exception"))
+            }
+            let tag = inner.exceptions[exn_at].tag
+            let args = inner.exceptions[exn_at].payload.clone()
+            inner.dispatch_exception(
+                env,
+                func_index,
+                tag,
+                args,
+                .Some(exn_id),
+                mut pc,
+                mut stack,
+                mut ctrls,
+            )?
+        }
+        .Nop => {}
+        .Else => {
+            if ctrls.len() == 0 {
+                return .Err(Error.broken("control"))
+            }
+            let end = ctrls[ctrls.len() - 1].end
+            pc = end
+        }
+        .Block { params, results, end } => {
+            enter(stack, mut ctrls, params, results, end, .None, .None)?
+        }
+        .Loop { params, results, end } => {
+            enter(stack, mut ctrls, params, results, end, .Some(pc), .None)?
+        }
+        .If {
+            params,
+            results,
+            else_at,
+            end,
+            has_else,
+        } => {
+            let cond = pop_i32(mut stack)?
+            enter(stack, mut ctrls, params, results, end, .None, .None)?
+            if cond == 0 {
+                if has_else {
+                    let else_at_index = to_index(else_at)?
+                    pc = if else_at_index == std.u64.MAX {
+                        std.u64.MAX
+                    } else {
+                        else_at_index + 1
+                    }
+                } else {
+                    pc = to_index(end)?
+                }
+            }
+        }
+        .TryTable {
+            params,
+            results,
+            end,
+            catch_start,
+            catch_len,
+        } => {
+            enter(
+                stack,
+                mut ctrls,
+                params,
+                results,
+                end,
+                .None,
+                .Some((catch_start, catch_len)),
+            )?
+        }
+        .End => {
+            let done = end_frame(mut stack, mut ctrls)?
+            match done {
+                .Some(values) => return .Ok(Flow.Done(values)),
+                .None => return .Ok(Flow.Next),
+            }
+        }
+        .Br(label) => {
+            jump(label, mut stack, mut ctrls, mut pc)?
+        }
+        .BrIf(label) => {
+            if pop_i32(mut stack)? != 0 {
+                jump(label, mut stack, mut ctrls, mut pc)?
+            }
+        }
+        .BrOnCast {
+            label,
+            rt2_nullable,
+            rt2_heap,
+            fail: fail_polarity,
+        } => {
+            if stack.len() == 0 {
+                return .Err(Error.broken("stack"))
+            }
+            let value = stack[stack.len() - 1]
+            let is_null = vm_is_null_value(value)
+            let matches_target = inner.ref_type_matches(env, value, rt2_heap)?
+                || (rt2_nullable && is_null)
+            if matches_target != fail_polarity {
+                jump(label, mut stack, mut ctrls, mut pc)?
+            }
+        }
+        .BrOnNull(label) => {
+            match pop_heap_ref(mut stack)? {
+                .Func(.None) | .Exn(.None) | .Extern(.None) | .Null(_) => {
+                    jump(label, mut stack, mut ctrls, mut pc)?
+                }
+                other => push_heap_ref(mut stack, other),
+            }
+        }
+        .BrOnNonNull(label) => {
+            match pop_heap_ref(mut stack)? {
+                .Func(.None) | .Exn(.None) | .Extern(.None) | .Null(_) => {}
+                other => {
+                    push_heap_ref(mut stack, other)
+                    jump(label, mut stack, mut ctrls, mut pc)?
+                }
+            }
+        }
+        .BrTable {
+            start,
+            len,
+            default,
+        } => {
+            let index = pop_i32(mut stack)?
+            let label = inner.branch_label(env, func_index, start, len, default, index)?
+            jump(label, mut stack, mut ctrls, mut pc)?
+        }
+        .Return => {
+            let depth_raw: u64 = if ctrls.len() > 0 { ctrls.len() - 1 } else { 0 }
+            if depth_raw > std.u32.MAX.to_u64() {
+                return .Err(Error.broken("return"))
+            }
+            let depth = depth_raw.to_u32()
+            jump(depth, mut stack, mut ctrls, mut pc)?
+        }
+        .Call(index) => {
+            let sig = inner.signature(env, to_index(index)?)?
+            let args = pop_args(mut stack, sig.params.len())?
+            let ai: u64 = 0
+            while ai < args.len() {
+                if !inner.fits_env(env, args[ai], sig.params[ai]) {
+                    return .Err(Error.broken("call"))
+                }
+                ai += 1
+            }
+            let func_at = to_index(index)?
+            if func_at >= inner.instances[env].funcs.len() {
+                return .Err(Error.broken("function"))
+            }
+            let func = inner.instances[env].funcs[func_at]
+            return .Ok(Flow.Call(func, args))
+        }
+        .ReturnCall(index) => {
+            let sig = inner.signature(env, to_index(index)?)?
+            let args = pop_args(mut stack, sig.params.len())?
+            let ai: u64 = 0
+            while ai < args.len() {
+                if !inner.fits_env(env, args[ai], sig.params[ai]) {
+                    return .Err(Error.broken("call"))
+                }
+                ai += 1
+            }
+            let func_at = to_index(index)?
+            if func_at >= inner.instances[env].funcs.len() {
+                return .Err(Error.broken("function"))
+            }
+            let func = inner.instances[env].funcs[func_at]
+            return .Ok(Flow.ReturnCall(func, args))
+        }
+        .CallIndirect {
+            type_index,
+            table_index,
+        } => {
+            let index = pop_addr(mut stack)?
+            let expected = inner.func_type_at(env, type_index)?
+            let args = pop_args(mut stack, expected.params.len())?
+            let ai: u64 = 0
+            while ai < args.len() {
+                if !inner.fits_env(env, args[ai], expected.params[ai]) {
+                    return .Err(Error.broken("call"))
+                }
+                ai += 1
+            }
+            let func = inner.table_func(env, table_index, index)?
+            if !inner.canon_key_subtype(func, env, type_index)? {
+                return .Err(Error.from_trap(Trap.IndirectCallTypeMismatch))
+            }
+            return .Ok(Flow.Call(func, args))
+        }
+        .ReturnCallIndirect {
+            type_index,
+            table_index,
+        } => {
+            let index = pop_addr(mut stack)?
+            let expected = inner.func_type_at(env, type_index)?
+            let args = pop_args(mut stack, expected.params.len())?
+            let ai: u64 = 0
+            while ai < args.len() {
+                if !inner.fits_env(env, args[ai], expected.params[ai]) {
+                    return .Err(Error.broken("call"))
+                }
+                ai += 1
+            }
+            let func = inner.table_func(env, table_index, index)?
+            if inner.func_canon_key(func)? != inner.type_canon_key(env, type_index)? {
+                return .Err(Error.from_trap(Trap.IndirectCallTypeMismatch))
+            }
+            return .Ok(Flow.ReturnCall(func, args))
+        }
+        .CallRef { type_index } => {
+            let resolved = inner.resolve_call_ref(env, mut stack, type_index)?
+            let func = resolved.0
+            let args = resolved.1
+            return .Ok(Flow.Call(func, args))
+        }
+        .ReturnCallRef { type_index } => {
+            let resolved = inner.resolve_call_ref(env, mut stack, type_index)?
+            let func = resolved.0
+            let args = resolved.1
+            return .Ok(Flow.ReturnCall(func, args))
+        }
+        .TableSize(table) => {
+            let shared = inner.table_instance(env, table)?
+            let len = std.hot.with_box<TableInstance, u64>(shared.raw) { t => t.len() }
+            let wide = std.hot.with_box<TableInstance, bool>(shared.raw) { t => t.table64 }
+            if wide {
+                stack.push(Value.I64(len))
+            } else {
+                if len > std.u32.MAX.to_u64() {
+                    return .Err(Error.broken("table"))
+                }
+                stack.push(Value.I32(len.to_u32()))
+            }
+        }
+        .TableInit { elem, table } => {
+            inner.table_init(env, mut stack, elem, table)?
+        }
+        .TableCopy { dst, src } => {
+            inner.table_copy(env, mut stack, dst, src)?
+        }
+        .TableGrow(table) => {
+            inner.table_grow(env, mut stack, table)?
+        }
+        .TableFill(table) => {
+            inner.table_fill(env, mut stack, table)?
+        }
+        .TableGet(table) => {
+            let index = pop_addr(mut stack)?
+            let value = inner.table_get(env, table, index)?
+            stack.push(value)
+        }
+        .TableSet(table) => {
+            let nullable = inner.table_nullable(env, table)?
+            let shared = inner.table_instance(env, table)?
+            let kind = std.hot.with_box<TableInstance, ElemKind>(shared.raw) { t => t.kind() }
+            match kind {
+                .Func => {
+                    let value = pop_funcref(mut stack)?
+                    reject_null_write(nullable, value.is_some())?
+                    let index = pop_addr(mut stack)?
+                    inner.write_func(env, table, index, value)?
+                }
+                .Extern => {
+                    let value = pop_externref(mut stack)?
+                    reject_null_write(nullable, value.is_some())?
+                    let index = pop_addr(mut stack)?
+                    inner.write_extern(env, table, index, value)?
+                }
+                .Refs => {
+                    let value = pop(mut stack)?
+                    let valid = match value {
+                        .NullRef(_)
+                        | .I31Ref(_)
+                        | .StructRef(_)
+                        | .ArrayRef(_)
+                        | .ExnRef(_)
+                        | .ContRef(_)
+                        | .ExternRef(_)
+                        | .FuncRef(_) => true,
+                        _ => false,
+                    }
+                    if !valid {
+                        return .Err(Error.broken("table"))
+                    }
+                    reject_null_write(nullable, !ref_is_null(value))?
+                    let index = pop_addr(mut stack)?
+                    inner.write_refs(env, table, index, value)?
+                }
+            }
+        }
+        .RefNull => stack.push(Value.FuncRef(.None)),
+        .RefNullExn => stack.push(Value.ExnRef(.None)),
+        .RefNullExtern => stack.push(Value.ExternRef(.None)),
+        .RefNullTyped(heap) => stack.push(Value.NullRef(heap)),
+        .RefIsNull => {
+            let is_null = match pop_heap_ref(mut stack)? {
+                .Func(value) => value.is_none()
+                .Exn(value) => value.is_none()
+                .Extern(value) => value.is_none()
+                .Null(_) => true
+                .I31(_) | .Struct(_) | .Array(_) => false
+            }
+            stack.push(Value.I32(if is_null { 1u32 } else { 0u32 }))
+        }
+        .RefAsNonNull => {
+            match pop_heap_ref(mut stack)? {
+                .Func(.None) | .Exn(.None) | .Extern(.None) | .Null(_) => {
+                    return .Err(Error.from_trap(Trap.NullReference))
+                }
+                other => push_heap_ref(mut stack, other),
+            }
+        }
+        .RefI31 => {
+            let bits = pop_i32(mut stack)?
+            stack.push(Value.I31Ref(bits & 0x7FFF_FFFF))
+        }
+        .I31Get { signed } => {
+            match pop_heap_ref(mut stack)? {
+                .I31(bits) => {
+                    let value: u32 = if signed {
+                        let shifted = (bits << 1).to_i32() >> 1
+                        shifted.to_u32()
+                    } else {
+                        bits
+                    }
+                    stack.push(Value.I32(value))
+                }
+                .Func(_) | .Exn(_) | .Extern(_) | .Struct(_) | .Array(_) => {
+                    return .Err(Error.broken("i31 operand"))
+                }
+                .Null(_) => return .Err(Error.from_trap(Trap.NullI31Reference)),
+            }
+        }
+        .StructNew(type_index) => {
+            let fields = inner.struct_field_types(env, type_index)?
+            let values: Vec<Value> = Vec.with_capacity<Value>(fields.len())
+            let count = fields.len()
+            let fi: u64 = 0
+            while fi < count {
+                values.push(pop(mut stack)?)
+                fi += 1
+            }
+            values.reverse()
+            let key = inner.type_key(env, type_index)?
+            let index = inner.alloc_struct(move key, move values)?
+            stack.push(Value.StructRef(index))
+        }
+        .StructNewDefault(type_index) => {
+            let fields = inner.struct_field_types(env, type_index)?
+            let values: Vec<Value> = Vec.with_capacity<Value>(fields.len())
+            let count = fields.len()
+            let fi: u64 = 0
+            while fi < count {
+                values.push(default_storage_value(fields[fi].storage))
+                fi += 1
+            }
+            let key = inner.type_key(env, type_index)?
+            let index = inner.alloc_struct(move key, move values)?
+            stack.push(Value.StructRef(index))
+        }
+        .StructGet {
+            type_index,
+            field,
+            sign,
+        } => {
+            let fields = inner.struct_field_types(env, type_index)?
+            let index = match pop_heap_ref(mut stack)? {
+                .Struct(value) => value
+                .Null(_) => return .Err(Error.from_trap(Trap.NullStructReference)),
+                _ => return .Err(Error.broken("struct operand")),
+            }
+            let field_at = to_index(field)?
+            if field_at >= fields.len() {
+                return .Err(Error.broken("struct field"))
+            }
+            let storage = fields[field_at].storage
+            let value = inner.struct_field(index, field_at)?
+            let unpacked = vm_unpack_field(value, sign, storage)?
+            stack.push(unpacked)
+        }
+        .StructSet { type_index, field } => {
+            let fields = inner.struct_field_types(env, type_index)?
+            let field_at = to_index(field)?
+            if field_at >= fields.len() {
+                return .Err(Error.broken("struct field"))
+            }
+            let storage = fields[field_at].storage
+            let _ = storage
+            let value = pop(mut stack)?
+            let index = match pop_heap_ref(mut stack)? {
+                .Struct(inner_index) => inner_index
+                .Null(_) => return .Err(Error.from_trap(Trap.NullStructReference)),
+                _ => return .Err(Error.broken("struct operand")),
+            }
+            inner.set_struct_field(index, field_at, value)?
+        }
+        .ArrayNew(type_index) => {
+            let _ = inner.array_elem_storage(env, type_index)?
+            let length = pop_i32(mut stack)?
+            let init = pop(mut stack)?
+            let elements: Vec<Value> = Vec.filled<Value>(to_index(length)?, move init)
+            let key = inner.type_key(env, type_index)?
+            let index = inner.alloc_array(move key, move elements)?
+            stack.push(Value.ArrayRef(index))
+        }
+        .ArrayNewDefault(type_index) => {
+            let storage = inner.array_elem_storage(env, type_index)?
+            let length = pop_i32(mut stack)?
+            let default = default_storage_value(storage)
+            let elements: Vec<Value> = Vec.filled<Value>(to_index(length)?, move default)
+            let key = inner.type_key(env, type_index)?
+            let index = inner.alloc_array(move key, move elements)?
+            stack.push(Value.ArrayRef(index))
+        }
+        .ArrayNewFixed { type_index, count } => {
+            let _ = inner.array_elem_storage(env, type_index)?
+            let elements: Vec<Value> = Vec.with_capacity<Value>(to_index(count)?)
+            let ci: u32 = 0
+            while ci < count {
+                elements.push(pop(mut stack)?)
+                ci += 1
+            }
+            elements.reverse()
+            let key = inner.type_key(env, type_index)?
+            let index = inner.alloc_array(move key, move elements)?
+            stack.push(Value.ArrayRef(index))
+        }
+        .ArrayGet { type_index, sign } => {
+            let storage = inner.array_elem_storage(env, type_index)?
+            let index = pop_i32(mut stack)?
+            let array = match pop_heap_ref(mut stack)? {
+                .Array(value) => value
+                .Null(_) => return .Err(Error.from_trap(Trap.NullArrayReference)),
+                _ => return .Err(Error.broken("array operand")),
+            }
+            let length = inner.array_len(array)?
+            if index >= length {
+                return .Err(Error.from_trap(Trap.OutOfBoundsArray))
+            }
+            let value = inner.array_elem(array, to_index(index)?)?
+            let unpacked = vm_unpack_field(value, sign, storage)?
+            stack.push(unpacked)
+        }
+        .ArraySet(type_index) => {
+            let _ = inner.array_elem_storage(env, type_index)?
+            let value = pop(mut stack)?
+            let index = pop_i32(mut stack)?
+            let array = match pop_heap_ref(mut stack)? {
+                .Array(value) => value
+                .Null(_) => return .Err(Error.from_trap(Trap.NullArrayReference)),
+                _ => return .Err(Error.broken("array operand")),
+            }
+            let length = inner.array_len(array)?
+            if index >= length {
+                return .Err(Error.from_trap(Trap.OutOfBoundsArray))
+            }
+            inner.set_array_elem(array, to_index(index)?, value)?
+        }
+        .ArrayLen => {
+            let array = match pop_heap_ref(mut stack)? {
+                .Array(value) => value
+                .Null(_) => return .Err(Error.from_trap(Trap.NullArrayReference)),
+                _ => return .Err(Error.broken("array operand")),
+            }
+            let length = inner.array_len(array)?
+            stack.push(Value.I32(length))
+        }
+        .ArrayNewData { type_index, data } => {
+            let storage = inner.array_elem_storage(env, type_index)?
+            let length = pop_i32(mut stack)?
+            let offset = pop_i32(mut stack)?
+            let values = inner.read_data_elements(env, data, offset, length, storage)?
+            let key = inner.type_key(env, type_index)?
+            let index = inner.alloc_array(move key, move values)?
+            stack.push(Value.ArrayRef(index))
+        }
+        .ArrayNewElem { type_index, elem } => {
+            let _ = inner.array_elem_storage(env, type_index)?
+            let length = pop_i32(mut stack)?
+            let offset = pop_i32(mut stack)?
+            let seg_len = inner.elem_segment_len(env, elem)?
+            let end = offset.to_u64() + length.to_u64()
+            if end > seg_len {
+                return .Err(Error.from_trap(Trap.OutOfBoundsTable))
+            }
+            let values: Vec<Value> = Vec.with_capacity<Value>(to_index(length)?)
+            let item: u64 = 0
+            let count = length.to_u64()
+            while item < count {
+                let item_at = (offset.to_u64() + item).to_u32()
+                values.push(inner.elem_segment_value(env, elem, item_at)?)
+                item += 1
+            }
+            let key = inner.type_key(env, type_index)?
+            let index = inner.alloc_array(move key, move values)?
+            stack.push(Value.ArrayRef(index))
+        }
+        .ArrayFill(type_index) => {
+            let _ = inner.array_elem_storage(env, type_index)?
+            let length = pop_i32(mut stack)?
+            let value = pop(mut stack)?
+            let start = pop_i32(mut stack)?
+            let array = match pop_heap_ref(mut stack)? {
+                .Array(found) => found
+                .Null(_) => return .Err(Error.from_trap(Trap.NullArrayReference)),
+                _ => return .Err(Error.broken("array operand")),
+            }
+            let len = inner.array_len(array)?
+            let end = start.to_u64() + length.to_u64()
+            if end > len.to_u64() {
+                return .Err(Error.from_trap(Trap.OutOfBoundsArray))
+            }
+            let slot: u32 = start
+            let stop: u32 = start + length
+            while slot < stop {
+                inner.set_array_elem(array, to_index(slot)?, value)?
+                slot += 1
+            }
+        }
+        .ArrayCopy { dst, src: _ } => {
+            let _ = inner.array_elem_storage(env, dst)?
+            let length = pop_i32(mut stack)?
+            let src_index = pop_i32(mut stack)?
+            let src_array = match pop_heap_ref(mut stack)? {
+                .Array(found) => found
+                .Null(_) => return .Err(Error.from_trap(Trap.NullArrayReference)),
+                _ => return .Err(Error.broken("array operand")),
+            }
+            let dst_index = pop_i32(mut stack)?
+            let dst_array = match pop_heap_ref(mut stack)? {
+                .Array(found) => found
+                .Null(_) => return .Err(Error.from_trap(Trap.NullArrayReference)),
+                _ => return .Err(Error.broken("array operand")),
+            }
+            let src_len = inner.array_len(src_array)?
+            let dst_len = inner.array_len(dst_array)?
+            let src_end = src_index.to_u64() + length.to_u64()
+            let dst_end = dst_index.to_u64() + length.to_u64()
+            if src_end > src_len.to_u64() || dst_end > dst_len.to_u64() {
+                return .Err(Error.from_trap(Trap.OutOfBoundsArray))
+            }
+            let snapshot: Vec<Value> = Vec.with_capacity<Value>(to_index(length)?)
+            let item: u64 = 0
+            let count = length.to_u64()
+            while item < count {
+                let src_pos = (src_index.to_u64() + item).to_u32()
+                snapshot.push(inner.array_elem(src_array, to_index(src_pos)?)?)
+                item += 1
+            }
+            let offset: u64 = 0
+            while offset < snapshot.len() {
+                let dst_pos = (dst_index.to_u64() + offset).to_u32()
+                inner.set_array_elem(dst_array, to_index(dst_pos)?, snapshot[offset])?
+                offset += 1
+            }
+        }
+        .ArrayInitData { type_index, data } => {
+            let storage = inner.array_elem_storage(env, type_index)?
+            let length = pop_i32(mut stack)?
+            let offset = pop_i32(mut stack)?
+            let start = pop_i32(mut stack)?
+            let array = match pop_heap_ref(mut stack)? {
+                .Array(found) => found
+                .Null(_) => return .Err(Error.from_trap(Trap.NullArrayReference)),
+                _ => return .Err(Error.broken("array operand")),
+            }
+            let len = inner.array_len(array)?
+            let end = start.to_u64() + length.to_u64()
+            if end > len.to_u64() {
+                return .Err(Error.from_trap(Trap.OutOfBoundsArray))
+            }
+            let values = inner.read_data_elements(env, data, offset, length, storage)?
+            let slot: u64 = 0
+            while slot < values.len() {
+                let dst_pos = (start.to_u64() + slot).to_u32()
+                inner.set_array_elem(array, to_index(dst_pos)?, values[slot])?
+                slot += 1
+            }
+        }
+        .ArrayInitElem { type_index, elem } => {
+            let _ = inner.array_elem_storage(env, type_index)?
+            let length = pop_i32(mut stack)?
+            let offset = pop_i32(mut stack)?
+            let start = pop_i32(mut stack)?
+            let array = match pop_heap_ref(mut stack)? {
+                .Array(found) => found
+                .Null(_) => return .Err(Error.from_trap(Trap.NullArrayReference)),
+                _ => return .Err(Error.broken("array operand")),
+            }
+            let len = inner.array_len(array)?
+            let end = start.to_u64() + length.to_u64()
+            if end > len.to_u64() {
+                return .Err(Error.from_trap(Trap.OutOfBoundsArray))
+            }
+            let seg_len = inner.elem_segment_len(env, elem)?
+            let seg_end = offset.to_u64() + length.to_u64()
+            if seg_end > seg_len {
+                return .Err(Error.from_trap(Trap.OutOfBoundsTable))
+            }
+            let item: u64 = 0
+            let count = length.to_u64()
+            while item < count {
+                let source_pos = (offset.to_u64() + item).to_u32()
+                let value = inner.elem_segment_value(env, elem, source_pos)?
+                let dst_pos = (start.to_u64() + item).to_u32()
+                inner.set_array_elem(array, to_index(dst_pos)?, value)?
+                item += 1
+            }
+        }
+        .AnyConvertExtern => {
+            if stack.len() > 0 {
+                let top_index = stack.len() - 1
+                let top = stack[top_index]
+                let restore: Option<Value> = match top {
+                    .ExternRef(.None) => .Some(Value.NullRef(AbstractHeap.None)),
+                    .ExternRef(.Some(id)) => match inner.extern_object(id) {
+                        .Some(obj) => match obj {
+                            .Struct(index) => .Some(Value.StructRef(index)),
+                            .Array(index) => .Some(Value.ArrayRef(index)),
+                            .I31(bits) => .Some(Value.I31Ref(bits)),
+                        },
+                        .None => .None,
+                    },
+                    _ => .None,
+                }
+                match restore {
+                    .Some(value) => stack[top_index] = value,
+                    .None => {}
+                }
+            }
+        }
+        .ExternConvertAny => {
+            if stack.len() > 0 {
+                let top_index = stack.len() - 1
+                let top = stack[top_index]
+                let convert: Option<Value> = match top {
+                    .NullRef(_) => .Some(Value.ExternRef(.None)),
+                    .StructRef(index) => .Some(Value.ExternRef(.Some(
+                        inner.intern_extern(InternedObject.Struct(index))?,
+                    ))),
+                    .ArrayRef(index) => .Some(Value.ExternRef(.Some(
+                        inner.intern_extern(InternedObject.Array(index))?,
+                    ))),
+                    .I31Ref(bits) => .Some(Value.ExternRef(.Some(
+                        inner.intern_extern(InternedObject.I31(bits))?,
+                    ))),
+                    _ => .None,
+                }
+                match convert {
+                    .Some(value) => stack[top_index] = value,
+                    .None => {}
+                }
+            }
+        }
+        .RefTest { nullable, heap } => {
+            let value = pop(mut stack)?
+            let is_null = vm_is_null_value(value)
+            let result = inner.ref_type_matches(env, value, heap)? || (nullable && is_null)
+            stack.push(Value.I32(if result { 1u32 } else { 0u32 }))
+        }
+        .RefCast { nullable, heap } => {
+            let value = pop(mut stack)?
+            let is_null = vm_is_null_value(value)
+            let result = inner.ref_type_matches(env, value, heap)? || (nullable && is_null)
+            if result {
+                stack.push(value)
+            } else {
+                return .Err(Error.from_trap(Trap.CastFailure))
+            }
+        }
+        .RefEq => {
+            let right = pop_heap_ref(mut stack)?
+            let left = pop_heap_ref(mut stack)?
+            let left_nonnull = vm_ref_nonnull(left)
+            let right_nonnull = vm_ref_nonnull(right)
+            let equal = match (left, right) {
+                (.I31(a), .I31(b)) => a == b,
+                (.Struct(a), .Struct(b)) => a == b,
+                (.Array(a), .Array(b)) => a == b,
+                _ => !left_nonnull && !right_nonnull,
+            }
+            stack.push(Value.I32(if equal { 1u32 } else { 0u32 }))
+        }
+        .RefFunc(index) => {
+            let func_at = to_index(index)?
+            if func_at >= inner.instances[env].funcs.len() {
+                return .Err(Error.broken("function"))
+            }
+            let func = inner.instances[env].funcs[func_at]
+            stack.push(Value.FuncRef(.Some(func)))
+        }
+        .Drop => {
+            let _ = pop(mut stack)?
+        }
+        .Select => {
+            let cond = pop_i32(mut stack)?
+            let second = pop(mut stack)?
+            let first = pop(mut stack)?
+            stack.push(if cond == 0 { second } else { first })
+        }
+        .LocalGet(index) => {
+            let at = to_index(index)?
+            if at >= locals.len() {
+                return .Err(Error.broken("local"))
+            }
+            stack.push(locals[at])
+        }
+        .LocalSet(index) => {
+            let value = pop(mut stack)?
+            let at = to_index(index)?
+            if at >= locals.len() {
+                return .Err(Error.broken("local"))
+            }
+            locals[at] = value
+        }
+        .LocalTee(index) => {
+            if stack.len() == 0 {
+                return .Err(Error.broken("local"))
+            }
+            let value = stack[stack.len() - 1]
+            let at = to_index(index)?
+            if at >= locals.len() {
+                return .Err(Error.broken("local"))
+            }
+            locals[at] = value
+        }
+        .GlobalGet(index) => {
+            let at = to_index(index)?
+            if at >= inner.instances[env].globals.len() {
+                return .Err(Error.broken("global"))
+            }
+            let value = inner.instances[env].globals[at].get()
+            stack.push(value)
+        }
+        .GlobalSet(index) => {
+            let value = pop(mut stack)?
+            inner.set_global(env, index, value)?
+        }
+        .Mem { op: mem_op, mem, offset } => {
+            inner.memory_op(env, mut stack, mem_op, mem, offset)?
+        }
+        .AtomicMem { op: atomic_op, mem, offset } => {
+            inner.atomic_memory_op(env, mut stack, atomic_op, mem, offset)?
+        }
+        .AtomicWait32 { mem, offset } => {
+            inner.atomic_wait(env, mut stack, mem, offset, false)?
+        }
+        .AtomicWait64 { mem, offset } => {
+            inner.atomic_wait(env, mut stack, mem, offset, true)?
+        }
+        .AtomicNotify { mem, offset } => {
+            inner.atomic_notify(env, mut stack, mem, offset)?
+        }
+        .AtomicFence => {}
+        .Wide(wide_op) => {
+            StoreInner.wide_op(mut stack, wide_op)?
+        }
+        .MemorySize(index) => {
+            let at = to_index(index)?
+            if at >= inner.instances[env].memories.len() {
+                return .Err(Error.broken("memory"))
+            }
+            let memory = inner.instances[env].memories[at]
+            if memory.is_memory64() {
+                stack.push(Value.I64(memory.pages()))
+            } else {
+                let pages = memory.pages()
+                if pages > std.u32.MAX.to_u64() {
+                    return .Err(Error.broken("memory"))
+                }
+                stack.push(Value.I32(pages.to_u32()))
+            }
+        }
+        .MemoryGrow(index) => {
+            let at = to_index(index)?
+            if at >= inner.instances[env].memories.len() {
+                return .Err(Error.broken("memory"))
+            }
+            let memory = inner.instances[env].memories[at]
+            let delta = pop_addr(mut stack)?
+            let result = match memory.grow_pages(delta) {
+                .Some(old) => old,
+                .None => std.u64.MAX,
+            }
+            if memory.is_memory64() {
+                stack.push(Value.I64(result))
+            } else {
+                let out: u32 = if result > std.u32.MAX.to_u64() {
+                    std.u32.MAX
+                } else {
+                    result.to_u32()
+                }
+                stack.push(Value.I32(out))
+            }
+        }
+        .MemoryFill(index) => {
+            inner.memory_fill(env, mut stack, index)?
+        }
+        .MemoryCopy { dst, src } => {
+            inner.memory_copy(env, mut stack, dst, src)?
+        }
+        .MemoryInit { data, mem } => {
+            inner.memory_init(env, mut stack, data, mem)?
+        }
+        .DataDrop { data } => {
+            inner.data_drop(env, data)?
+        }
+        .ElemDrop { elem } => {
+            inner.elem_drop(env, elem)?
+        }
+        .I32Const(bits) => stack.push(Value.I32(bits)),
+        .I64Const(bits) => stack.push(Value.I64(bits)),
+        .F32Const(bits) => stack.push(Value.F32(bits)),
+        .F64Const(bits) => stack.push(Value.F64(bits)),
+        .Unary(width, unary_op) => {
+            let value = pop(mut stack)?
+            stack.push(unary(width, unary_op, value)?)
+        }
+        .Binary(width, binary_op) => {
+            let right = pop(mut stack)?
+            let left = pop(mut stack)?
+            stack.push(binary(width, binary_op, left, right)?)
+        }
+        .Compare(width, cmp_op) => {
+            let right = pop(mut stack)?
+            let left = pop(mut stack)?
+            stack.push(Value.I32(compare(width, cmp_op, left, right)?))
+        }
+        .FloatUnary(width, float_unary_op) => {
+            let value = pop(mut stack)?
+            stack.push(float_unary(width, float_unary_op, value)?)
+        }
+        .FloatBinary(width, float_binary_op) => {
+            let right = pop(mut stack)?
+            let left = pop(mut stack)?
+            stack.push(float_binary(width, float_binary_op, left, right)?)
+        }
+        .FloatCompare(width, float_cmp_op) => {
+            let right = pop(mut stack)?
+            let left = pop(mut stack)?
+            stack.push(Value.I32(float_compare(width, float_cmp_op, left, right)?))
+        }
+        .Convert(cvt) => {
+            let value = pop(mut stack)?
+            stack.push(convert(cvt, value)?)
+        }
+        .Simd(simd) => {
+            inner.simd_op(env, mut stack, simd)?
+        }
+    }
+    .Ok(Flow.Next)
+}
+
+/// Dispatch a call to a store function instance address: compiled leaves and
+/// host imports return synchronously, while interpreted functions push one
+/// new activation.
+pub fn StoreInner.link(
+    mut inner: StoreInner,
+    hosts: [HostFunc],
+    mut activations: Vec<Activation>,
+    index: u32,
+    args: [Value],
+) -> Result<Option<Vec<Value>>, Error> {
+    if activations.len() >= MAX_WASM_ACTIVATIONS {
+        return .Err(Error.resource("call depth"))
+    }
+    let at = to_index(index)?
+    if at >= inner.funcs.len() {
+        return .Err(Error.broken("function"))
+    }
+    let wasm: Option<(u64, u64)> = match inner.funcs[at].kind {
+        .Host(_) => .None,
+        .Wasm { env: wasm_env, index: wasm_index } => .Some((wasm_env, wasm_index)),
+    }
+    match wasm {
+        .Some(pair) => {
+            let wasm_env = pair.0
+            let wasm_index = pair.1
+            let mode = inner.jit_mode
+            if wasm_env < inner.instances.len() {
+                match inner.instances[wasm_env].jit.try_call(mode, wasm_index, args) {
+                    .Some(results) => {
+                        if activations.len() > 0 {
+                            let last = activations.len() - 1
+                            for value in results {
+                                activations[last].stack.push(value)
+                            }
+                            return .Ok(.None)
+                        }
+                        return .Ok(.Some(results))
+                    }
+                    .None => {}
+                }
+            }
+            let frame = inner.activation(wasm_env, wasm_index, args)?
+            activations.push(frame)
+            return .Ok(.None)
+        }
+        .None => {}
+    }
+    let results = inner.call_host(at, hosts, args)?
+    if activations.len() > 0 {
+        let last = activations.len() - 1
+        for value in results {
+            activations[last].stack.push(value)
+        }
+        .Ok(.None)
+    } else {
+        .Ok(.Some(results))
+    }
+}

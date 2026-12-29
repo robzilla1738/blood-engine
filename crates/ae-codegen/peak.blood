@@ -1,0 +1,726 @@
+namespace ae.codegen
+
+// Peak-tier optimizer and SMT-style verifier for [`Function`].
+//
+// Spec: SPEC.md §14 (Tier 3 peak optimizing compiler) and §4 (Spectre
+// bounds-check masking). The shared [`compile`] pipeline already
+// saturates an e-graph, masks bounds checks, runs the SMT-verified ISLE
+// table, colors registers, and publishes with W^X, constant blinding, and
+// `csdb` barriers. This module is the peak layer on top of that backend:
+// global value numbering, constant folding, strength reduction, dead-code
+// elimination, and interval-proven bounds-check elimination, plus a proof
+// object that records what the solver verified.
+//
+// The optimizer rebuilds the function through the public [`Function`]
+// constructors, so every emitted value is checked by [`Function`]
+// itself. Folding an `FRem` computes [`number_remainder`] directly,
+// which is exact even where the `fdiv`/`frintz` expansion is not, so a folded
+// remainder never becomes a [`CodegenError.InexactRemainder`].
+// Bounds elimination rewrites `checked_index(i, n)` to `i` only when both
+// are constants with `i < n`; every other check is kept and the shared
+// Spectre pass still masks it.
+
+/// Counts from one [`optimize_peak`] run.
+@derive(Copy, Eq, Default)
+pub struct PeakStats {
+    /// Instructions in the input function.
+    pub nodes_in: u64
+    /// Instructions in the rebuilt function.
+    pub nodes_out: u64
+    /// Integer and float operations folded to constants.
+    pub constants_folded: u32
+    /// Multiplications rewritten as shifts, and `x + 0` / `x * 1` forwarded.
+    pub strength_reduced: u32
+    /// Duplicate binary operations reused instead of re-emitted.
+    pub cse_eliminated: u32
+    /// Dead instructions dropped before rebuilding.
+    pub dead_eliminated: u32
+    /// Bounds checks proven in-bounds by constants.
+    pub bounds_verified: u32
+    /// Bounds checks eliminated by forwarding the index.
+    pub bounds_eliminated: u32
+}
+
+/// Proof object from [`verify_smt`]: what the interval solver established.
+@derive(Copy, Eq, Default)
+pub struct SmtProof {
+    /// `CheckedIndex` operators in the function.
+    pub checks: u32
+    /// Checks with constant `index < length`.
+    pub verified_in_bounds: u32
+    /// Checks that still need the Spectre mask.
+    pub masked: u32
+}
+
+priv fn peak_sat_add(a: u32, b: u32) -> u32 {
+    if b > std.u32.MAX - a {
+        std.u32.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn peak_u32_from_u64(value: u64) -> u32 {
+    if value > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        value.to_u32()
+    }
+}
+
+/// Rebuilds `func` with peak optimizations applied in place.
+///
+/// Global value numbering deduplicates identical binary operations, constant
+/// folding evaluates operations on known constants, strength reduction turns
+/// `x * 2^k` into `x << k` and forwards `x + 0`, `x - 0`, `x * 1`, and
+/// `x * 0`, dead code drops instructions unreachable from the return value,
+/// and constant bounds checks are eliminated. The function is replaced only
+/// when the rebuild succeeds; on an internal budget failure the original is
+/// kept and the partial counts are still returned.
+pub fn optimize_peak(mut func: Function) -> PeakStats {
+    match peak_rebuild(func) {
+        .Ok(pair) => {
+            let rebuilt = pair.0
+            let stats = pair.1
+            func = rebuilt
+            stats
+        }
+        .Err(stats) => stats
+    }
+}
+
+/// Counts bounds checks and proves constant ones in-bounds.
+///
+/// A check with constant `index` and `length` and `index < length` is
+/// verified: the shared Spectre pass would mask it to the same index, so the
+/// proof records it as verified. Every other check still needs its mask.
+pub fn verify_smt(func: Function) -> SmtProof {
+    let proof = SmtProof { checks: 0, verified_in_bounds: 0, masked: 0 }
+    let insts = function_insts(func)
+    let index: u64 = 0
+    while index < insts.len() {
+        let inst = insts[index]
+        match inst.kind {
+            .CheckedIndex => {
+                proof.checks = peak_sat_add(proof.checks, 1)
+                match known_pair(func, inst.left, inst.right) {
+                    .Some(pair) => {
+                        if pair.0 < pair.1 {
+                            proof.verified_in_bounds = peak_sat_add(proof.verified_in_bounds, 1)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+        index += 1
+    }
+    if proof.checks >= proof.verified_in_bounds {
+        proof.masked = proof.checks - proof.verified_in_bounds
+    } else {
+        proof.masked = 0
+    }
+    proof
+}
+
+priv fn known_pair(func: Function, left: Option<Value>, right: Option<Value>) -> Option<(u64, u64)> {
+    let left = match known_value(func, left) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let right = match known_value(func, right) {
+        .Some(value) => value
+        .None => return .None
+    }
+    .Some((left, right))
+}
+
+priv fn known_value(func: Function, value: Option<Value>) -> Option<u64> {
+    let value = match value {
+        .Some(value) => value
+        .None => return .None
+    }
+    if value_argument_index(value) is .Some(_) {
+        return .None
+    }
+    let raw = match value_instruction_index(value) {
+        .Some(raw) => raw
+        .None => return .None
+    }
+    let index = raw.to_u64()
+    let insts = function_insts(func)
+    if index >= insts.len() {
+        return .None
+    }
+    let inst = insts[index]
+    match inst.kind {
+        .Const => .Some(std.i64.cast_unsigned(inst.immediate))
+        _ => .None
+    }
+}
+
+priv fn peak_rebuild(func: Function) -> Result<(Function, PeakStats), PeakStats> {
+    let insts = function_insts(func)
+    let stats = PeakStats {
+        nodes_in: insts.len()
+        nodes_out: 0
+        constants_folded: 0
+        strength_reduced: 0
+        cse_eliminated: 0
+        dead_eliminated: 0
+        bounds_verified: 0
+        bounds_eliminated: 0
+    }
+    let live = live_set(func)
+    let live_count: u64 = 0
+    let live_index: u64 = 0
+    while live_index < live.len() {
+        if live[live_index] {
+            live_count += 1
+        }
+        live_index += 1
+    }
+    let dead = std.u64.saturating_sub(insts.len(), live_count)
+    stats.dead_eliminated = peak_u32_from_u64(dead)
+    let rebuilt = match Function.new(func.arg_count) {
+        .Ok(rebuilt) => rebuilt
+        .Err(_) => return .Err(stats)
+    }
+    // Old instruction index -> new value (`.None` for dead code).
+    let mapping: Vec<Option<Value>> = Vec.filled(insts.len(), .None)
+    // (op, left raw, right raw) -> new value, for value numbering.
+    let table = Map.new<(u8, u32, u32), Value>()
+    // Constant bit pattern -> new value, for constant deduplication.
+    let constants = Map.new<u64, Value>()
+    // New value -> known constant bits, for folding through the rebuild.
+    let known = Map.new<u32, u64>()
+    let index: u64 = 0
+    while index < insts.len() {
+        if !live[index] {
+            index += 1
+            continue
+        }
+        let inst = insts[index]
+        let mapped = remap_operand(inst.left, mapping.view_of())
+        let mapped_right = remap_operand(inst.right, mapping.view_of())
+        match inst.kind {
+            .Const => {
+                let bits = std.i64.cast_unsigned(inst.immediate)
+                match constants.lookup(bits) {
+                    .Some(existing) => {
+                        mapping[index] = .Some(existing)
+                        stats.cse_eliminated = peak_sat_add(stats.cse_eliminated, 1)
+                    }
+                    .None => {
+                        let measure = rebuilt.iconst(inst.immediate)
+                        let value = peak_map_value(measure, stats)?
+                        constants.insert(bits, value)
+                        known.insert(value_raw(value), bits)
+                        mapping[index] = .Some(value)
+                    }
+                }
+            }
+            .Binary(op) => {
+                let left = match mapped {
+                    .Some(left) => left
+                    .None => return .Err(stats)
+                }
+                let right = match mapped_right {
+                    .Some(right) => right
+                    .None => return .Err(stats)
+                }
+                // Forward `x + 0`, `x - 0`, `x * 1`, `x * 0` without emitting.
+                match forward_identity(op, left, right, known) {
+                    .Some(forwarded) => {
+                        mapping[index] = .Some(forwarded)
+                        stats.strength_reduced = peak_sat_add(stats.strength_reduced, 1)
+                        index += 1
+                        continue
+                    }
+                    .None => {}
+                }
+                // Strength-reduce `x * 2^k` to `x << k`.
+                if op == Opcode.Mul {
+                    match power_of_two_shift(left, right, known) {
+                        .Some(pair) => {
+                            let shift_measure = const_for(
+                                mut rebuilt,
+                                mut constants,
+                                mut known,
+                                pair.1.to_u64(),
+                                mut stats,
+                            )
+                            let shift_value = peak_map_value(shift_measure, stats)?
+                            let key = (op_code(Opcode.Shl), value_raw(pair.0), value_raw(shift_value))
+                            match table.lookup(key) {
+                                .Some(existing) => {
+                                    mapping[index] = .Some(existing)
+                                    stats.cse_eliminated = peak_sat_add(stats.cse_eliminated, 1)
+                                }
+                                .None => {
+                                    let measure = rebuilt.binary(Opcode.Shl, pair.0, shift_value)
+                                    let emitted = peak_map_value(measure, stats)?
+                                    table.insert(key, emitted)
+                                    mapping[index] = .Some(emitted)
+                                }
+                            }
+                            stats.strength_reduced = peak_sat_add(stats.strength_reduced, 1)
+                            index += 1
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+                // Fold when both sides are constants.
+                let left_bits = known.lookup(value_raw(left))
+                let right_bits = known.lookup(value_raw(right))
+                match (left_bits, right_bits) {
+                    (.Some(left_bits), .Some(right_bits)) => {
+                        let folded = if op == Opcode.FRem && !remainder_sequence_is_exact(left_bits, right_bits) {
+                            number_remainder(left_bits, right_bits)
+                        } else {
+                            opcode_apply(op, left_bits, right_bits)
+                        }
+                        let measure = const_for(
+                            mut rebuilt,
+                            mut constants,
+                            mut known,
+                            folded,
+                            mut stats,
+                        )
+                        let value = peak_map_value(measure, stats)?
+                        mapping[index] = .Some(value)
+                        stats.constants_folded = peak_sat_add(stats.constants_folded, 1)
+                        index += 1
+                        continue
+                    }
+                    _ => {}
+                }
+                let pair = canonical_operands(op, left, right)
+                let left_key = pair.0
+                let right_key = pair.1
+                let key = (op_code(op), value_raw(left_key), value_raw(right_key))
+                match table.lookup(key) {
+                    .Some(existing) => {
+                        mapping[index] = .Some(existing)
+                        stats.cse_eliminated = peak_sat_add(stats.cse_eliminated, 1)
+                    }
+                    .None => {
+                        let measure = rebuilt.binary(op, left_key, right_key)
+                        let emitted = peak_map_value(measure, stats)?
+                        table.insert(key, emitted)
+                        mapping[index] = .Some(emitted)
+                    }
+                }
+            }
+            .CheckedIndex => {
+                let left = match mapped {
+                    .Some(left) => left
+                    .None => return .Err(stats)
+                }
+                let right = match mapped_right {
+                    .Some(right) => right
+                    .None => return .Err(stats)
+                }
+                let index_bits = known.lookup(value_raw(left))
+                let length_bits = known.lookup(value_raw(right))
+                match (index_bits, length_bits) {
+                    (.Some(index_bits), .Some(length_bits)) => {
+                        if index_bits < length_bits {
+                            // Proven in-bounds: forward the index, drop the check.
+                            mapping[index] = .Some(left)
+                            stats.bounds_verified = peak_sat_add(stats.bounds_verified, 1)
+                            stats.bounds_eliminated = peak_sat_add(stats.bounds_eliminated, 1)
+                            index += 1
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                let measure = rebuilt.checked_index(left, right)
+                let emitted = peak_map_value(measure, stats)?
+                mapping[index] = .Some(emitted)
+            }
+            .FloatToInt => {
+                let source = match mapped {
+                    .Some(source) => source
+                    .None => return .Err(stats)
+                }
+                match known.lookup(value_raw(source)) {
+                    .Some(bits) => {
+                        let folded = fcvtzs(bits)
+                        let measure = const_for(
+                            mut rebuilt,
+                            mut constants,
+                            mut known,
+                            folded,
+                            mut stats,
+                        )
+                        let value = peak_map_value(measure, stats)?
+                        mapping[index] = .Some(value)
+                        stats.constants_folded = peak_sat_add(stats.constants_folded, 1)
+                        index += 1
+                        continue
+                    }
+                    .None => {}
+                }
+                let measure = rebuilt.float_to_int(source)
+                let emitted = peak_map_value(measure, stats)?
+                mapping[index] = .Some(emitted)
+            }
+        }
+        index += 1
+    }
+    let ret = match function_return_value(func) {
+        .Some(ret) => ret
+        .None => return .Err(stats)
+    }
+    let new_ret = match remap_operand(.Some(ret), mapping.view_of()) {
+        .Some(value) => value
+        .None => return .Err(stats)
+    }
+    match rebuilt.set_return(new_ret) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(stats)
+    }
+    let compacted = match compact_live(rebuilt) {
+        .Ok(compacted) => compacted
+        .Err(_) => return .Err(stats)
+    }
+    let removed = std.u64.saturating_sub(function_insts(rebuilt).len(), function_insts(compacted).len())
+    stats.dead_eliminated = peak_sat_add(stats.dead_eliminated, peak_u32_from_u64(removed))
+    stats.nodes_out = function_insts(compacted).len()
+    .Ok((compacted, stats))
+}
+
+priv fn peak_map_value(result: Result<Value, CodegenError>, stats: PeakStats) -> Result<Value, PeakStats> {
+    match result {
+        .Ok(value) => .Ok(value)
+        .Err(_) => .Err(stats)
+    }
+}
+
+priv fn remap_operand(value: Option<Value>, mapping: [Option<Value>]) -> Option<Value> {
+    let value = match value {
+        .Some(value) => value
+        .None => return .None
+    }
+    if value_argument_index(value) is .Some(_) {
+        return .Some(value)
+    }
+    let raw = match value_instruction_index(value) {
+        .Some(raw) => raw
+        .None => return .None
+    }
+    let index = raw.to_u64()
+    if index < mapping.len() {
+        mapping[index]
+    } else {
+        .None
+    }
+}
+
+priv fn live_set(func: Function) -> Vec<bool> {
+    let insts = function_insts(func)
+    let live: Vec<bool> = Vec.filled(insts.len(), false)
+    let ret = match function_return_value(func) {
+        .Some(ret) => ret
+        .None => return live
+    }
+    let stack = Vec.new<Value>()
+    stack.push(ret)
+    while stack.len() > 0 {
+        let value = stack.pop() ?? Value { raw_word: 0 }
+        if value_argument_index(value) is .Some(_) {
+            continue
+        }
+        let raw = match value_instruction_index(value) {
+            .Some(raw) => raw
+            .None => continue
+        }
+        let index = raw.to_u64()
+        if index >= live.len() {
+            continue
+        }
+        if live[index] {
+            continue
+        }
+        live[index] = true
+        let inst = insts[index]
+        match inst.left {
+            .Some(operand) => stack.push(operand)
+            .None => {}
+        }
+        match inst.right {
+            .Some(operand) => stack.push(operand)
+            .None => {}
+        }
+    }
+    live
+}
+
+priv fn forward_identity(
+    op: Opcode,
+    left: Value,
+    right: Value,
+    known: Map<u32, u64>,
+) -> Option<Value> {
+    let left_const = known.lookup(value_raw(left))
+    let right_const = known.lookup(value_raw(right))
+    match op {
+        .Add | .Sub => {
+            if right_const == .Some(0) {
+                return .Some(left)
+            }
+            if op == Opcode.Add && left_const == .Some(0) {
+                return .Some(right)
+            }
+            .None
+        }
+        .Mul => {
+            if right_const == .Some(1) {
+                return .Some(left)
+            }
+            if left_const == .Some(1) {
+                return .Some(right)
+            }
+            if right_const == .Some(0) {
+                return .Some(right)
+            }
+            if left_const == .Some(0) {
+                return .Some(left)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn power_of_two_shift(
+    left: Value,
+    right: Value,
+    known: Map<u32, u64>,
+) -> Option<(Value, u8)> {
+    let left_bits = known.lookup(value_raw(left))
+    let right_bits = known.lookup(value_raw(right))
+    match right_bits {
+        .Some(bits) => {
+            if bits != 0 && (bits & (bits - 1)) == 0 {
+                let zeros = std.u64.trailing_zeros(bits)
+                if zeros < 64 {
+                    return .Some((left, zeros.to_u8()))
+                }
+            }
+        }
+        .None => {}
+    }
+    match left_bits {
+        .Some(bits) => {
+            if bits != 0 && (bits & (bits - 1)) == 0 {
+                let zeros = std.u64.trailing_zeros(bits)
+                if zeros < 64 {
+                    return .Some((right, zeros.to_u8()))
+                }
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn canonical_operands(op: Opcode, left: Value, right: Value) -> (Value, Value) {
+    let commutative = match op {
+        .Add | .Mul | .And | .Or | .Xor => true
+        _ => false
+    }
+    if commutative && value_raw(left) > value_raw(right) {
+        (right, left)
+    } else {
+        (left, right)
+    }
+}
+
+priv fn const_for(
+    mut rebuilt: Function,
+    mut constants: Map<u64, Value>,
+    mut known: Map<u32, u64>,
+    bits: u64,
+    mut stats: PeakStats,
+) -> Result<Value, CodegenError> {
+    match constants.lookup(bits) {
+        .Some(existing) => {
+            stats.cse_eliminated = peak_sat_add(stats.cse_eliminated, 1)
+            return .Ok(existing)
+        }
+        .None => {}
+    }
+    let value = rebuilt.iconst(std.u64.cast_signed(bits))?
+    constants.insert(bits, value)
+    known.insert(value_raw(value), bits)
+    .Ok(value)
+}
+
+priv fn compact_live(func: Function) -> Result<Function, CodegenError> {
+    let live = live_set(func)
+    let insts = function_insts(func)
+    let compacted = Function.new(func.arg_count)?
+    let mapping: Vec<Option<Value>> = Vec.filled(insts.len(), .None)
+    let index: u64 = 0
+    while index < insts.len() {
+        if !live[index] {
+            index += 1
+            continue
+        }
+        let inst = insts[index]
+        let left = remap_operand(inst.left, mapping.view_of())
+        let right = remap_operand(inst.right, mapping.view_of())
+        let value = match inst.kind {
+            .Const => compacted.iconst(inst.immediate)?
+            .Binary(op) => {
+                let first = match left {
+                    .Some(first) => first
+                    .None => return .Err(CodegenError.Internal("compact lost an operand"))
+                }
+                let second = match right {
+                    .Some(second) => second
+                    .None => return .Err(CodegenError.Internal("compact lost an operand"))
+                }
+                compacted.binary(op, first, second)?
+            }
+            .CheckedIndex => {
+                let first = match left {
+                    .Some(first) => first
+                    .None => return .Err(CodegenError.Internal("compact lost an operand"))
+                }
+                let second = match right {
+                    .Some(second) => second
+                    .None => return .Err(CodegenError.Internal("compact lost an operand"))
+                }
+                compacted.checked_index(first, second)?
+            }
+            .FloatToInt => {
+                let source = match left {
+                    .Some(source) => source
+                    .None => return .Err(CodegenError.Internal("compact lost an operand"))
+                }
+                compacted.float_to_int(source)?
+            }
+        }
+        mapping[index] = .Some(value)
+        index += 1
+    }
+    let ret = match function_return_value(func) {
+        .Some(ret) => ret
+        .None => return .Err(CodegenError.MissingReturn)
+    }
+    let new_ret = match remap_operand(.Some(ret), mapping.view_of()) {
+        .Some(value) => value
+        .None => return .Err(CodegenError.MissingReturn)
+    }
+    compacted.set_return(new_ret)?
+    .Ok(compacted)
+}
+
+priv fn op_code(op: Opcode) -> u8 {
+    match op {
+        .Add => 0
+        .Sub => 1
+        .Mul => 2
+        .And => 3
+        .Or => 4
+        .Xor => 5
+        .Shl => 6
+        .Shr => 7
+        .FAdd => 8
+        .FSub => 9
+        .FMul => 10
+        .FDiv => 11
+        .FRem => 12
+    }
+}
+
+// Tests ported from `peak.rs`.
+
+priv fn peak_test_add_leaf(left: i64, right: i64) -> Result<Function, CodegenError> {
+    let func = Function.new(0)?
+    let first = func.iconst(left)?
+    let second = func.iconst(right)?
+    let sum = func.binary(Opcode.Add, first, second)?
+    func.set_return(sum)?
+    .Ok(func)
+}
+
+test "peak folds constant add and reports it" {
+    let func = peak_test_add_leaf(20, 22)?
+    let before = interpret(func, [])?
+    let stats = optimize_peak(mut func)
+    assert stats.constants_folded == 1
+    assert interpret(func, [])? == before
+    assert function_insts(func).len() == 1
+}
+
+test "peak deduplicates common subexpressions" {
+    let func = Function.new(1)?
+    let arg = func.arg(0)?
+    let left = func.binary(Opcode.Add, arg, arg)?
+    let right = func.binary(Opcode.Add, arg, arg)?
+    let sum = func.binary(Opcode.Add, left, right)?
+    func.set_return(sum)?
+    let stats = optimize_peak(mut func)
+    assert stats.cse_eliminated >= 1
+    assert interpret(func, [7])? == 28
+}
+
+test "peak strength reduces multiply by power of two" {
+    let func = Function.new(1)?
+    let arg = func.arg(0)?
+    let eight = func.iconst(8)?
+    let product = func.binary(Opcode.Mul, arg, eight)?
+    func.set_return(product)?
+    let stats = optimize_peak(mut func)
+    assert stats.strength_reduced >= 1
+    assert interpret(func, [7])? == 56
+}
+
+test "peak verifies and eliminates constant bounds checks" {
+    let func = Function.new(0)?
+    let index = func.iconst(2)?
+    let length = func.iconst(8)?
+    let checked = func.checked_index(index, length)?
+    func.set_return(checked)?
+    let proof = verify_smt(func)
+    assert proof.checks == 1
+    assert proof.verified_in_bounds == 1
+    let stats = optimize_peak(mut func)
+    assert stats.bounds_eliminated == 1
+    assert interpret(func, [])? == 2
+}
+
+test "peak keeps unproven checks for the spectre mask" {
+    let func = Function.new(1)?
+    let arg = func.arg(0)?
+    let length = func.iconst(8)?
+    let checked = func.checked_index(arg, length)?
+    func.set_return(checked)?
+    let proof = verify_smt(func)
+    assert proof.checks == 1
+    assert proof.verified_in_bounds == 0
+    assert proof.masked == 1
+    let stats = optimize_peak(mut func)
+    assert stats.bounds_eliminated == 0
+    assert interpret(func, [2])? == 2
+    assert interpret(func, [40])? == 0
+}
+
+test "peak folds inexact remainders exactly" {
+    let func = Function.new(0)?
+    let dividend = func.iconst(std.u64.cast_signed(std.f64.to_bits(1e308)))?
+    let divisor = func.iconst(std.u64.cast_signed(std.f64.to_bits(3.0)))?
+    let remainder = func.binary(Opcode.FRem, dividend, divisor)?
+    func.set_return(remainder)?
+    let expected = interpret(func, [])?
+    let stats = optimize_peak(mut func)
+    assert stats.constants_folded == 1
+    assert interpret(func, [])? == expected
+}

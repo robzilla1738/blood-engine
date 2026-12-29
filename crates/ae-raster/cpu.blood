@@ -1,0 +1,1791 @@
+namespace ae.raster
+
+// Exact deterministic CPU reference rasterizer.
+//
+// This implementation uses ordered IEEE-754 binary32 arithmetic and never calls
+// `mul_add`/FMA. It is the canonical golden oracle for all GPU backends.
+//
+// Spec: Aux Engine SPEC §13 (Exact Deterministic CPU Rasterizer);
+// SVG 2 §9.4.3 (fill rules); Compositing and Blending 1 §5.1 (`source-over`).
+
+/// Anti-aliasing sample count per axis used by the canonical rasterizer.
+pub const REFERENCE_SAMPLES_PER_AXIS: u32 = 8
+/// Flattening tolerance shared by CPU and hybrid GPU rasterization.
+pub const REFERENCE_FLATTEN_TOLERANCE: f32 = 0.0625
+
+/// Deterministic CPU reference rasterizer.
+@derive(Copy, Default, Eq)
+pub struct CpuRasterizer {}
+
+/// Creates a reference rasterizer.
+pub fn CpuRasterizer.new() -> CpuRasterizer {
+    CpuRasterizer {}
+}
+
+/// Rasterizes a complete display scene with deterministic ordered arithmetic.
+pub fn CpuRasterizer.rasterize(
+    rasterizer: CpuRasterizer,
+    scene: DisplayScene,
+) -> Result<Image, RasterError> {
+    let _ = rasterizer
+    scene.validate()?
+    let width = scene.width.to_u64()
+    let height = scene.height.to_u64()
+    let pixel_count = width * height
+    let stack: Vec<Vec<PremulLinearColor>> = []
+    let background = PremulLinearColor.from_straight(scene.background)
+    stack.push(Vec.filled<PremulLinearColor>(pixel_count, background))
+
+    for command in scene.commands {
+        match command {
+            .BeginLayer => {
+                let clear = transparent()
+                stack.push(Vec.filled<PremulLinearColor>(pixel_count, clear))
+            }
+            .EndLayer { opacity, filter } => {
+                composite_top_layer(mut stack, opacity, filter, scene.width, scene.height)?
+            }
+            _ => {
+                let popped = try stack.pop()
+                let frame = match popped {
+                    .Ok(value) => value
+                    .Err(_) => return .Err(RasterError.Validation(
+                        "raster framebuffer is missing",
+                    ))
+                }
+                draw_command(mut frame, scene.width, scene.height, command)?
+                stack.push(frame)
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return .Err(RasterError.Validation("opacity layer was not closed"))
+    }
+    let popped = try stack.pop()
+    let framebuffer = match popped {
+        .Ok(value) => value
+        .Err(_) => return .Err(RasterError.Validation(
+            "raster framebuffer is missing",
+        ))
+    }
+
+    let pixels: Vec<u8> = Vec.with_capacity(pixel_count * 4)
+    for color in framebuffer {
+        let encoded = color.to_straight().to_rgba8_srgb()
+        pixels.push_bytes(encoded)
+    }
+    Image.new(scene.width, scene.height, move pixels)
+}
+
+priv fn composite_top_layer(
+    mut stack: Vec<Vec<PremulLinearColor>>,
+    opacity: f32,
+    filter: LayerFilter,
+    width: u32,
+    height: u32,
+) -> Result<(), RasterError> {
+    if stack.len() < 2 {
+        return .Err(RasterError.Validation(
+            "opacity layer ended before it began",
+        ))
+    }
+    let popped_layer = try stack.pop()
+    let layer = match popped_layer {
+        .Ok(value) => value
+        .Err(_) => return .Err(RasterError.Validation(
+            "opacity layer ended before it began",
+        ))
+    }
+    let popped_parent = try stack.pop()
+    let parent = match popped_parent {
+        .Ok(value) => value
+        .Err(_) => return .Err(RasterError.Validation(
+            "opacity layer ended before it began",
+        ))
+    }
+    if parent.len() != layer.len() {
+        return .Err(RasterError.Validation(
+            "opacity layer size does not match its parent",
+        ))
+    }
+    // A blur reads the whole composited layer, so it runs once over the layer
+    // buffer before the per-pixel composite (Filter Effects 1 §8.3).
+    let per_pixel_filter = match filter {
+        .Blur { radius } => {
+            blur_layer(mut layer, width, height, radius)?
+            LayerFilter.None
+        }
+        _ => filter
+    }
+    for index in 0..layer.len() {
+        let src = layer[index]
+        let filtered = apply_layer_filter(src, per_pixel_filter)
+        if filtered.a <= 0.0 || opacity <= 0.0 {
+            continue
+        }
+        let scaled = PremulLinearColor {
+            r: filtered.r * opacity
+            g: filtered.g * opacity
+            b: filtered.b * opacity
+            a: filtered.a * opacity
+        }
+        parent[index] = composite_srgb(scaled, parent[index])
+    }
+    stack.push(parent)
+    .Ok(())
+}
+
+/// A transparent premultiplied linear color.
+priv fn transparent() -> PremulLinearColor {
+    PremulLinearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+}
+
+/// Applies a separable Gaussian blur to one premultiplied linear-light layer.
+///
+/// Spec: Filter Effects 1 §8.3 — the `blur()` radius is the Gaussian standard
+/// deviation, the filter region outside the layer is transparent, and the
+/// result is clipped to the layer's bounds. Three box passes approximate the
+/// Gaussian (the standard `boxes-for-gauss` construction); premultiplied linear
+/// color makes the convolution commute with alpha, so all four channels blur
+/// together.
+priv fn blur_layer(
+    mut layer: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    radius: f32,
+) -> Result<(), RasterError> {
+    if !std.f32.is_finite(radius) || radius < 0.0 {
+        return .Err(RasterError.Validation(
+            "blur radius must be finite and non-negative, got $radius",
+        ))
+    }
+    if radius < 0.5 {
+        return .Ok(())
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || layer.len() != w * h {
+        return .Err(RasterError.Validation(
+            "blur layer size does not match its bounds",
+        ))
+    }
+    // Standard deviation to an odd box width for a three-pass approximation.
+    let ideal = std.f32.sqrt((12.0 * radius * radius / 3.0) + 1.0)
+    let box_width: i64 = std.f32.round(ideal).to_i64() | 1
+    let box_width = if box_width < 1 { 1 } else { box_width }
+    let box_radius: u64 = ((box_width - 1) / 2).to_u64()
+    if box_radius == 0 {
+        return .Ok(())
+    }
+    let scratch = Vec.filled<PremulLinearColor>(layer.len(), transparent())
+    for _ in 0..3 {
+        box_pass_horizontal(layer, mut scratch, w, h, box_radius)
+        box_pass_vertical(scratch, mut layer, w, h, box_radius)
+    }
+    .Ok(())
+}
+
+/// One horizontal box pass with a transparent border, using a sliding window.
+priv fn box_pass_horizontal(
+    source: [PremulLinearColor],
+    mut destination: Vec<PremulLinearColor>,
+    width: u64,
+    height: u64,
+    radius: u64,
+) {
+    if width == 0 {
+        return
+    }
+    let window = box_window(radius)
+    for y in 0..height {
+        let row = y * width
+        let sum = transparent()
+        let prime_limit = if radius < width - 1 { radius } else { width - 1 }
+        for sample in 0..=prime_limit {
+            accumulate(mut sum, source[row + sample])
+        }
+        for x in 0..width {
+            destination[row + x] = PremulLinearColor {
+                r: sum.r / window
+                g: sum.g / window
+                b: sum.b / window
+                a: sum.a / window
+            }
+            // Advance: add x + radius + 1, drop x - radius.
+            let added_opt: Option<u64> = match checked_add_u64(x, radius) {
+                .Some(value) => checked_add_u64(value, 1)
+                .None => Option<u64>.None
+            }
+            if added_opt is .Some(added) && added < width {
+                accumulate(mut sum, source[row + added])
+            }
+            if x >= radius {
+                let removed = x - radius
+                subtract(mut sum, source[row + removed])
+            }
+        }
+    }
+}
+
+/// One vertical box pass with a transparent border, using a sliding window.
+priv fn box_pass_vertical(
+    source: [PremulLinearColor],
+    mut destination: Vec<PremulLinearColor>,
+    width: u64,
+    height: u64,
+    radius: u64,
+) {
+    if height == 0 || width == 0 {
+        return
+    }
+    let window = box_window(radius)
+    for x in 0..width {
+        let sum = transparent()
+        let prime_limit = if radius < height - 1 { radius } else { height - 1 }
+        for sample in 0..=prime_limit {
+            accumulate(mut sum, source[sample * width + x])
+        }
+        for y in 0..height {
+            destination[y * width + x] = PremulLinearColor {
+                r: sum.r / window
+                g: sum.g / window
+                b: sum.b / window
+                a: sum.a / window
+            }
+            let added_opt: Option<u64> = match checked_add_u64(y, radius) {
+                .Some(value) => checked_add_u64(value, 1)
+                .None => Option<u64>.None
+            }
+            if added_opt is .Some(added) && added < height {
+                accumulate(mut sum, source[added * width + x])
+            }
+            if y >= radius {
+                let removed = y - radius
+                subtract(mut sum, source[removed * width + x])
+            }
+        }
+    }
+}
+
+priv fn box_window(radius: u64) -> f32 {
+    let doubled = std.u64.saturating_mul(radius, 2)
+    let raw = std.u64.saturating_add(doubled, 1)
+    if raw <= 65535 {
+        std.u64.to_f32(raw)
+    } else {
+        1.0
+    }
+}
+
+priv fn checked_add_u64(left: u64, right: u64) -> Option<u64> {
+    if left > std.u64.MAX - right {
+        return .None
+    }
+    .Some(left + right)
+}
+
+priv fn checked_mul_u64(left: u64, right: u64) -> Option<u64> {
+    if left == 0 || right == 0 {
+        return .Some(0)
+    }
+    if left > std.u64.MAX / right {
+        return .None
+    }
+    .Some(left * right)
+}
+
+priv fn accumulate(mut sum: PremulLinearColor, pixel: PremulLinearColor) {
+    sum.r += pixel.r
+    sum.g += pixel.g
+    sum.b += pixel.b
+    sum.a += pixel.a
+}
+
+priv fn subtract(mut sum: PremulLinearColor, pixel: PremulLinearColor) {
+    sum.r -= pixel.r
+    sum.g -= pixel.g
+    sum.b -= pixel.b
+    sum.a -= pixel.a
+}
+
+/// Per-pixel layer filters (`invert()` and `grayscale()`) run on straight
+/// gamma-encoded sRGB while preserving alpha. Identity amounts skip the
+/// transfer so samples stay bit-exact.
+///
+/// Spec: CSS Filter Effects Module Level 1 §6 and §9.3.
+priv fn apply_layer_filter(src: PremulLinearColor, filter: LayerFilter) -> PremulLinearColor {
+    if src.a <= 0.0 {
+        return src
+    }
+    match filter {
+        .None => src
+        .Blur { .. } => src
+        .Invert { amount } => {
+            let straight_r = invert_channel(src.r / src.a, amount)
+            let straight_g = invert_channel(src.g / src.a, amount)
+            let straight_b = invert_channel(src.b / src.a, amount)
+            PremulLinearColor {
+                r: straight_r * src.a
+                g: straight_g * src.a
+                b: straight_b * src.a
+                a: src.a
+            }
+        }
+        .Grayscale { amount } => {
+            let (straight_r, straight_g, straight_b) = grayscale_rgb(
+                src.r / src.a,
+                src.g / src.a,
+                src.b / src.a,
+                amount,
+            )
+            PremulLinearColor {
+                r: straight_r * src.a
+                g: straight_g * src.a
+                b: straight_b * src.a
+                a: src.a
+            }
+        }
+    }
+}
+
+/// Draws one axis-aligned solid or gradient box.
+///
+/// The box snaps to the device pixel grid first ([`Rect::pixel_snap`]), so the
+/// coverage test below only ever returns `0.0` or `1.0` for the box edges and a
+/// flat box paints hard-edged pixels exactly like a browser background. Clips
+/// stay analytic so a fractional overflow clip keeps its sub-pixel edge.
+priv fn rasterize_rect(
+    mut framebuffer: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    rect: Rect,
+    clip: Option<Rect>,
+    color_at: (f32, f32) -> LinearColor,
+) -> Result<(), RasterError> {
+    if rect.is_empty() {
+        return .Ok(())
+    }
+    let snapped = rect.pixel_snap()
+    let effective = match clip {
+        .Some(clip_rect) => match snapped.intersection(clip_rect) {
+            .Some(intersection) => intersection
+            .None => return .Ok(())
+        }
+        .None => snapped
+    }
+    let bounds = match effective.pixel_bounds(width, height) {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let (x0, y0, x1, y1) = bounds
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let center_x = exact_u32_to_f32(x) + 0.5
+            let center_y = exact_u32_to_f32(y) + 0.5
+            let coverage = rect_coverage(effective, center_x, center_y)
+            if coverage == 0.0 {
+                continue
+            }
+            let color = PremulLinearColor.from_straight(color_at(center_x, center_y))
+                .scaled_coverage(coverage)
+            blend_pixel(mut framebuffer, width, x, y, color)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn rasterize_path(
+    mut framebuffer: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    segments: [LineSegment],
+    fill_rule: FillRule,
+    color: LinearColor,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    if segments.is_empty() {
+        return .Ok(())
+    }
+    let min_x = std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_x = std.f32.NEG_INFINITY
+    let max_y = std.f32.NEG_INFINITY
+    for segment in segments {
+        min_x = std.f32.min(std.f32.min(min_x, segment.from.x), segment.to.x)
+        min_y = std.f32.min(std.f32.min(min_y, segment.from.y), segment.to.y)
+        max_x = std.f32.max(std.f32.max(max_x, segment.from.x), segment.to.x)
+        max_y = std.f32.max(std.f32.max(max_y, segment.from.y), segment.to.y)
+    }
+    let bounds = Rect { x0: min_x, y0: min_y, x1: max_x, y1: max_y }
+    let clipped_bounds = match clip {
+        .Some(clip_rect) => match bounds.intersection(clip_rect) {
+            .Some(intersection) => intersection
+            .None => return .Ok(())
+        }
+        .None => bounds
+    }
+    let pixel_box = match clipped_bounds.pixel_bounds(width, height) {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let (x0, y0, x1, y1) = pixel_box
+
+    // Per-scanline edge filtering: a segment can only contribute to pixels on
+    // the sub-scanlines it crosses, so each sub-scanline evaluates the winding
+    // over its active edges instead of every segment in the path. The
+    // predicates are the exact half-open rules the per-sample functions use,
+    // so coverage is bit-identical to the unfiltered evaluation.
+    let samples = REFERENCE_SAMPLES_PER_AXIS.to_u64()
+    let active: Vec<Vec<LineSegment>> = []
+    for _ in 0..samples {
+        active.push(Vec.new<LineSegment>())
+    }
+    let sample_count = REFERENCE_SAMPLES_PER_AXIS.to_u64() * REFERENCE_SAMPLES_PER_AXIS.to_u64()
+    for y in y0..y1 {
+        for sample_y_index in 0..samples {
+            let sample_y = sample_y_index.to_u32()
+            let py = exact_u32_to_f32(y)
+                + ((exact_u32_to_f32(sample_y) + 0.5)
+                    / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS))
+            active[sample_y_index].clear()
+            for segment in segments {
+                let crosses = match fill_rule {
+                    .NonZero => {
+                        let edge_y0 = segment.from.y
+                        let edge_y1 = segment.to.y
+                        (edge_y0 <= py && edge_y1 > py) || (edge_y1 <= py && edge_y0 > py)
+                    }
+                    .EvenOdd => (segment.from.y <= py) != (segment.to.y <= py)
+                }
+                if crosses {
+                    active[sample_y_index].push(segment)
+                }
+            }
+        }
+        for x in x0..x1 {
+            let covered: u32 = 0
+            for sample_y_index in 0..samples {
+                let bucket = active[sample_y_index]
+                if bucket.is_empty() {
+                    continue
+                }
+                let sample_y = sample_y_index.to_u32()
+                let py = exact_u32_to_f32(y)
+                    + ((exact_u32_to_f32(sample_y) + 0.5)
+                        / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS))
+                for sample_x in 0..REFERENCE_SAMPLES_PER_AXIS {
+                    let px = exact_u32_to_f32(x)
+                        + ((exact_u32_to_f32(sample_x) + 0.5)
+                            / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS))
+                    let in_clip = match clip {
+                        .Some(clip_rect) => px >= clip_rect.x0
+                            && px < clip_rect.x1
+                            && py >= clip_rect.y0
+                            && py < clip_rect.y1
+                        .None => true
+                    }
+                    if in_clip && sample_is_filled(px, py, bucket, fill_rule) {
+                        covered += 1
+                    }
+                }
+            }
+            let coverage = exact_u32_to_f32(covered)
+                / exact_u32_to_f32(sample_count.to_u32())
+            if coverage == 0.0 {
+                continue
+            }
+            blend_pixel(
+                mut framebuffer,
+                width,
+                x,
+                y,
+                PremulLinearColor.from_straight(color).scaled_coverage(coverage),
+            )?
+        }
+    }
+    .Ok(())
+}
+
+/// Origin and width of the coverage buffer that holds one glyph run.
+@derive(Copy)
+priv struct CoverageSpan {
+    column: u32
+    row: u32
+    width: u32
+}
+
+/// One glyph mask placed on the device grid, clipped to the framebuffer.
+@derive(Copy)
+priv struct PlacedGlyph {
+    glyph_index: u64
+    origin_x: f32
+    origin_y: f32
+    x0: u32
+    y0: u32
+    x1: u32
+    y1: u32
+}
+
+/// Composites one placed glyph run over the framebuffer.
+///
+/// Masks in one run share a uniform color (group opacity is already baked into
+/// that color by the painter). Their coverages are source-over combined first,
+/// then the color blends once. Blending each glyph on its own would source-over
+/// the group opacity at every overlap.
+///
+/// Each mask is sampled bilinearly at the destination pixel centers, so a
+/// fractional pen position keeps its subpixel phase instead of snapping to a whole
+/// pixel (see [`crate::glyph`]).
+///
+/// Spec: Compositing and Blending Level 1 §5.1 (`source-over`); CSS Color 3 §3.2
+/// (opacity applies to the element as one group).
+priv fn rasterize_glyph_run(
+    mut framebuffer: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    glyphs: [GlyphPlacement],
+    color: LinearColor,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    let placed: Vec<PlacedGlyph> = []
+    for glyph_index in 0..glyphs.len() {
+        let glyph = glyphs[glyph_index]
+        match place_glyph(glyph_index, glyph, clip, width, height)? {
+            .Some(span) => placed.push(span)
+            .None => {}
+        }
+    }
+    let (x0, y0, x1, y1) = match union_span(placed) {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let premultiplied = PremulLinearColor.from_straight(color)
+    // A zero-alpha run cannot change a pixel. Non-finite origins were already rejected.
+    if premultiplied.a <= 0.0 {
+        return .Ok(())
+    }
+    let span_w = x1 - x0
+    let span_h = y1 - y0
+    let len = match checked_mul_u64(span_w.to_u64(), span_h.to_u64()) {
+        .Some(value) => value
+        .None => return .Err(RasterError.Validation(
+            "glyph coverage buffer overflows usize",
+        ))
+    }
+    let coverage = Vec.filled<f32>(len, 0.0)
+    let span = CoverageSpan { column: x0, row: y0, width: span_w }
+    for glyph in placed {
+        accumulate_glyph_coverage(mut coverage, span, glyph, clip, glyphs)?
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let sample = coverage_at(coverage, x - x0, y - y0, span_w)?
+            if sample == 0.0 {
+                continue
+            }
+            blend_pixel(
+                mut framebuffer,
+                width,
+                x,
+                y,
+                premultiplied.scaled_coverage(sample),
+            )?
+        }
+    }
+    .Ok(())
+}
+
+/// Resolves one glyph onto the pixels it can touch.
+///
+/// Empty masks are skipped. A non-finite pen is rejected before any pixel is written.
+priv fn place_glyph(
+    glyph_index: u64,
+    glyph: GlyphPlacement,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Result<Option<PlacedGlyph>, RasterError> {
+    let mask = glyph.mask
+    if mask.is_empty() {
+        return .Ok(.None)
+    }
+    let origin_x = glyph.x + mask_offset(mask.left)
+    let origin_y = glyph.y + mask_offset(mask.top)
+    if !std.f32.is_finite(origin_x) || !std.f32.is_finite(origin_y) {
+        return .Err(RasterError.Validation(
+            "glyph placement resolves to a non-finite origin",
+        ))
+    }
+    let bounds = Rect {
+        x0: origin_x - 1.0
+        y0: origin_y - 1.0
+        x1: origin_x + exact_u32_to_f32(mask.width) + 1.0
+        y1: origin_y + exact_u32_to_f32(mask.height) + 1.0
+    }
+    let clipped = match clip {
+        .Some(clip_rect) => match bounds.intersection(clip_rect) {
+            .Some(intersection) => intersection
+            .None => return .Ok(.None)
+        }
+        .None => bounds
+    }
+    let pixel_box = match clipped.pixel_bounds(width, height) {
+        .Some(value) => value
+        .None => return .Ok(.None)
+    }
+    let (x0, y0, x1, y1) = pixel_box
+    .Ok(.Some(PlacedGlyph {
+        glyph_index: glyph_index
+        origin_x: origin_x
+        origin_y: origin_y
+        x0: x0
+        y0: y0
+        x1: x1
+        y1: y1
+    }))
+}
+
+/// Pixel span covering every placed glyph. `None` when nothing was placed.
+priv fn union_span(placed: [PlacedGlyph]) -> Option<(u32, u32, u32, u32)> {
+    if placed.len() == 0 {
+        return .None
+    }
+    let first = placed[0]
+    let x0 = first.x0
+    let y0 = first.y0
+    let x1 = first.x1
+    let y1 = first.y1
+    for index in 1..placed.len() {
+        let glyph = placed[index]
+        x0 = std.num.min(x0, glyph.x0)
+        y0 = std.num.min(y0, glyph.y0)
+        x1 = std.num.max(x1, glyph.x1)
+        y1 = std.num.max(y1, glyph.y1)
+    }
+    .Some((x0, y0, x1, y1))
+}
+
+/// Source-over one glyph's mask into the run's coverage buffer.
+///
+/// `acc = acc + c * (1 - acc)`. Identical ink is commutative, so glyph order does
+/// not change the combined coverage of one uniform color.
+priv fn accumulate_glyph_coverage(
+    mut coverage: Vec<f32>,
+    span: CoverageSpan,
+    glyph: PlacedGlyph,
+    clip: Option<Rect>,
+    glyphs: [GlyphPlacement],
+) -> Result<(), RasterError> {
+    for y in glyph.y0..glyph.y1 {
+        let center_y = exact_u32_to_f32(y) + 0.5
+        let row_in_clip = match clip {
+            .Some(clip_rect) => !(center_y < clip_rect.y0 || center_y >= clip_rect.y1)
+            .None => true
+        }
+        if !row_in_clip {
+            continue
+        }
+        for x in glyph.x0..glyph.x1 {
+            let center_x = exact_u32_to_f32(x) + 0.5
+            let in_clip = match clip {
+                .Some(clip_rect) => !(center_x < clip_rect.x0 || center_x >= clip_rect.x1)
+                .None => true
+            }
+            if !in_clip {
+                continue
+            }
+            let sample = glyphs[glyph.glyph_index].mask.sample(
+                center_x - glyph.origin_x,
+                center_y - glyph.origin_y,
+            )
+            if sample == 0.0 {
+                continue
+            }
+            let index = coverage_index(x - span.column, y - span.row, span.width)?
+            if index < coverage.len() {
+                let current = coverage[index]
+                coverage[index] = current + sample * (1.0 - current)
+            } else {
+                return .Err(RasterError.Validation(
+                    "glyph coverage index outside the run buffer",
+                ))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Coverage stored for one pixel of the run's union span.
+priv fn coverage_at(
+    coverage: [f32],
+    local_x: u32,
+    local_y: u32,
+    span_w: u32,
+) -> Result<f32, RasterError> {
+    let index = coverage_index(local_x, local_y, span_w)?
+    if index < coverage.len() {
+        .Ok(coverage[index])
+    } else {
+        .Err(RasterError.Validation(
+            "glyph coverage index outside the run buffer",
+        ))
+    }
+}
+
+priv fn coverage_index(local_x: u32, local_y: u32, span_w: u32) -> Result<u64, RasterError> {
+    let x = local_x.to_u64()
+    let y = local_y.to_u64()
+    let width = span_w.to_u64()
+    match checked_mul_u64(y, width) {
+        .Some(row) => match checked_add_u64(row, x) {
+            .Some(index) => .Ok(index)
+            .None => .Err(RasterError.Validation(
+                "glyph coverage index overflows usize",
+            ))
+        }
+        .None => .Err(RasterError.Validation(
+            "glyph coverage index overflows usize",
+        ))
+    }
+}
+
+/// Converts a mask offset to binary32. Mask edges are bounded by the atlas, so the
+/// integer is exactly representable.
+priv fn mask_offset(value: i32) -> f32 {
+    std.i32.to_f32(value)
+}
+
+/// Spec: CSS Backgrounds 3 §2.4. Keep the tile origin fixed when clipping.
+/// Euclidean remainder also handles pixels to the left or above the origin.
+priv fn image_sample(center: f32, origin: f32, span: f32, pixels: f32, repeat: bool) -> f32 {
+    let offset = center - origin
+    let distance = if repeat {
+        std.f32.rem_euclid(offset, span)
+    } else {
+        offset
+    }
+    std.f32.clamp(
+        std.f32.floor((distance / span) * pixels),
+        0.0,
+        pixels - 1.0,
+    )
+}
+
+/// Blits an sRGB image over the destination rect with nearest-neighbour
+/// sampling, premultiplied source-over compositing, and an effect opacity.
+///
+/// Spec: CSS Images 3 §5.3 (default object sizing maps the whole image onto
+/// the destination); Compositing and Blending Level 1 §5.1 (`source-over`).
+priv fn rasterize_image(
+    mut framebuffer: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    rect: Rect,
+    tile: Option<Rect>,
+    image: Image,
+    opacity: f32,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    if opacity == 0.0 {
+        return .Ok(())
+    }
+    let bounds = rect
+    let clipped_bounds = match clip {
+        .Some(clip_rect) => match bounds.intersection(clip_rect) {
+            .Some(intersection) => intersection
+            .None => return .Ok(())
+        }
+        .None => bounds
+    }
+    let pixel_box = match clipped_bounds.pixel_bounds(width, height) {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let (x0, y0, x1, y1) = pixel_box
+    let repeat = tile.is_some()
+    let effective_clip: Option<Rect> = if repeat {
+        .Some(clipped_bounds)
+    } else {
+        clip
+    }
+    let destination = match tile {
+        .Some(tile_rect) => tile_rect
+        .None => rect
+    }
+    let dest_w = destination.width()
+    let dest_h = destination.height()
+    if !std.f32.is_finite(dest_w)
+        || !std.f32.is_finite(dest_h)
+        || dest_w <= 0.0
+        || dest_h <= 0.0
+    {
+        return .Ok(())
+    }
+    let src_w = exact_u32_to_f32(image.width)
+    let src_h = exact_u32_to_f32(image.height)
+    for y in y0..y1 {
+        let center_y = exact_u32_to_f32(y) + 0.5
+        let row_in_clip = match effective_clip {
+            .Some(clip_rect) => !(center_y < clip_rect.y0 || center_y >= clip_rect.y1)
+            .None => true
+        }
+        if !row_in_clip {
+            continue
+        }
+        let src_y = image_sample(center_y, destination.y0, dest_h, src_h, repeat)
+        for x in x0..x1 {
+            let center_x = exact_u32_to_f32(x) + 0.5
+            let in_clip = match effective_clip {
+                .Some(clip_rect) => !(center_x < clip_rect.x0 || center_x >= clip_rect.x1)
+                .None => true
+            }
+            if !in_clip {
+                continue
+            }
+            let src_x = image_sample(center_x, destination.x0, dest_w, src_w, repeat)
+            let sx = src_x.to_u32()
+            let sy = src_y.to_u32()
+            let pixel = match image.pixel(sx, sy) {
+                .Some(value) => value
+                .None => continue
+            }
+            let color = match Color.srgb(
+                std.u8.to_f32(pixel[0]) / 255.0,
+                std.u8.to_f32(pixel[1]) / 255.0,
+                std.u8.to_f32(pixel[2]) / 255.0,
+                std.u8.to_f32(pixel[3]) / 255.0 * opacity,
+            ) {
+                .Ok(value) => value
+                .Err(_) => return .Err(RasterError.Validation(
+                    "image pixel is not representable",
+                ))
+            }
+            blend_pixel(
+                mut framebuffer,
+                width,
+                x,
+                y,
+                PremulLinearColor.from_straight(color.to_linear_srgb()),
+            )?
+        }
+    }
+    .Ok(())
+}
+
+/// Draws one display-list command into the working framebuffer.
+///
+/// Split from [`CpuRasterizer::rasterize`] so the top-level loop stays a
+/// readable dispatch instead of one long function.
+priv fn draw_command(
+    mut framebuffer: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    command: DisplayCommand,
+) -> Result<(), RasterError> {
+    match command {
+        .SolidRect { rect, color, clip } => {
+            rasterize_rect(mut framebuffer, width, height, rect, clip, { _, _ => color })?
+        }
+        .LinearGradientRect { rect, gradient, clip } => {
+            gradient.validate()?
+            rasterize_rect(
+                mut framebuffer,
+                width,
+                height,
+                rect,
+                clip,
+                { x, y => gradient_color(
+                    gradient.x0,
+                    gradient.y0,
+                    gradient.x1,
+                    gradient.y1,
+                    gradient.start_color,
+                    gradient.end_color,
+                    gradient.start_pos,
+                    gradient.end_pos,
+                    gradient.interpolation,
+                    x,
+                    y,
+                ) },
+            )?
+        }
+        .FillPath { path, fill_rule, color, clip } => {
+            let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?
+            rasterize_path(
+                mut framebuffer,
+                width,
+                height,
+                segments,
+                fill_rule,
+                color,
+                clip,
+            )?
+        }
+        .GlyphRun { glyphs, color, clip } => {
+            rasterize_glyph_run(mut framebuffer, width, height, glyphs, color, clip)?
+        }
+        .Image { rect, image, opacity, clip } => {
+            rasterize_image(
+                mut framebuffer,
+                width,
+                height,
+                rect,
+                .None,
+                image,
+                opacity,
+                clip,
+            )?
+        }
+        .RepeatedImage { rect, tile, image, opacity, clip } => {
+            rasterize_image(
+                mut framebuffer,
+                width,
+                height,
+                rect,
+                .Some(tile),
+                image,
+                opacity,
+                clip,
+            )?
+        }
+        .BeginLayer => {
+            return .Err(RasterError.Validation(
+                "opacity layers are applied around drawing commands",
+            ))
+        }
+        .EndLayer { .. } => {
+            return .Err(RasterError.Validation(
+                "opacity layers are applied around drawing commands",
+            ))
+        }
+    }
+    .Ok(())
+}
+
+priv fn blend_pixel(
+    mut framebuffer: Vec<PremulLinearColor>,
+    width: u32,
+    x: u32,
+    y: u32,
+    color: PremulLinearColor,
+) -> Result<(), RasterError> {
+    let width_u64 = width.to_u64()
+    let x_u64 = x.to_u64()
+    let y_u64 = y.to_u64()
+    let row = match checked_mul_u64(y_u64, width_u64) {
+        .Some(value) => value
+        .None => return .Err(RasterError.Validation("pixel index overflows usize"))
+    }
+    let index = match checked_add_u64(row, x_u64) {
+        .Some(value) => value
+        .None => return .Err(RasterError.Validation("pixel index overflows usize"))
+    }
+    if index >= framebuffer.len() {
+        return .Err(RasterError.Validation("pixel index outside framebuffer"))
+    }
+    let dst = framebuffer[index]
+    framebuffer[index] = composite_srgb(color, dst)
+    .Ok(())
+}
+
+/// Porter-Duff source-over performed in sRGB-encoded space.
+///
+/// Spec: Compositing and Blending Level 1 §5.1 (`source-over`); the CSS
+/// compositing color space defaults to sRGB, so a translucent gray over
+/// white is `0.4*102 + 0.6*255 = 194` (WPT `hsla-clamp`), not the
+/// linear-light `211` a linear blend would produce. Transparent pixels keep
+/// the canonical transparent-black form.
+priv fn composite_srgb(
+    src: PremulLinearColor,
+    dst: PremulLinearColor,
+) -> PremulLinearColor {
+    if src.a <= 0.0 {
+        return dst
+    }
+    // Straighten both sides; a zero alpha carries no color by construction.
+    let src_a = std.f32.clamp(src.a, 0.0, 1.0)
+    let sr = if src_a <= 0.0 { 0.0 } else { srgb_encode(src.r / src_a) }
+    let sg = if src_a <= 0.0 { 0.0 } else { srgb_encode(src.g / src_a) }
+    let sb = if src_a <= 0.0 { 0.0 } else { srgb_encode(src.b / src_a) }
+    let dst_a = std.f32.clamp(dst.a, 0.0, 1.0)
+    let dr = if dst_a <= 0.0 { 0.0 } else { srgb_encode(dst.r / dst_a) }
+    let dg = if dst_a <= 0.0 { 0.0 } else { srgb_encode(dst.g / dst_a) }
+    let db = if dst_a <= 0.0 { 0.0 } else { srgb_encode(dst.b / dst_a) }
+    let out_a = src_a + dst_a * (1.0 - src_a)
+    if out_a <= 0.0 {
+        return PremulLinearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    }
+    let or = (sr * src_a + dr * dst_a * (1.0 - src_a)) / out_a
+    let og = (sg * src_a + dg * dst_a * (1.0 - src_a)) / out_a
+    let ob = (sb * src_a + db * dst_a * (1.0 - src_a)) / out_a
+    PremulLinearColor {
+        r: srgb_decode(or) * out_a
+        g: srgb_decode(og) * out_a
+        b: srgb_decode(ob) * out_a
+        a: out_a
+    }
+}
+
+/// Conservative pixel footprint overlap for an axis-aligned rectangle.
+///
+/// `center_x`/`center_y` are the center coordinates of a unit square pixel.
+pub fn rect_coverage(rect: Rect, center_x: f32, center_y: f32) -> f32 {
+    let overlap_x = axis_coverage(rect.x0, rect.x1, center_x)
+    let overlap_y = axis_coverage(rect.y0, rect.y1, center_y)
+    overlap_x * overlap_y
+}
+
+priv fn axis_coverage(edge0: f32, edge1: f32, center: f32) -> f32 {
+    let lo = center - 0.5
+    let hi = center + 0.5
+    std.f32.clamp(
+        std.f32.min(edge1, hi) - std.f32.max(edge0, lo),
+        0.0,
+        1.0,
+    )
+}
+
+priv fn premultiply_gradient(color: LinearColor, encoded: bool) -> [f32; 4] {
+    let r = if encoded { srgb_encode(color.r) } else { color.r }
+    let g = if encoded { srgb_encode(color.g) } else { color.g }
+    let b = if encoded { srgb_encode(color.b) } else { color.b }
+    let out: [f32; 4] = [r * color.a, g * color.a, b * color.a, color.a]
+    out
+}
+
+priv fn gradient_channel(
+    from: [f32; 4],
+    to: [f32; 4],
+    index: u64,
+    t: f32,
+    a: f32,
+    encoded: bool,
+) -> f32 {
+    let premultiplied = from[index] + ((to[index] - from[index]) * t)
+    let straight = premultiplied / a
+    if encoded { srgb_decode(straight) } else { straight }
+}
+
+/// Deterministic two-stop linear-gradient interpolation at a pixel center.
+///
+/// Spec: CSS Images 3 §3.1 (the color at a point on the gradient line),
+/// CSS Images 3 §3.2 (stop positions along the line), and CSS Color 4 §12.2
+/// (interpolation is premultiplied by alpha, in the named interpolation
+/// space). Stop positions are fractions of the whole gradient line and may
+/// lie outside `[0, 1]`; equal positions are a hard stop where the end color
+/// takes over. A degenerate line (rejected by scene validation on the
+/// rasterization path) yields the end color here.
+pub fn gradient_color(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    start: LinearColor,
+    end: LinearColor,
+    start_pos: f32,
+    end_pos: f32,
+    interpolation: ColorSpace,
+    x: f32,
+    y: f32,
+) -> LinearColor {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len_sq = (dx * dx) + (dy * dy)
+    if len_sq == 0.0 {
+        return end
+    }
+    let numerator = ((x - x0) * dx) + ((y - y0) * dy)
+    let line_t = std.f32.clamp(numerator / len_sq, 0.0, 1.0)
+    let t = if end_pos > start_pos {
+        std.f32.clamp((line_t - start_pos) / (end_pos - start_pos), 0.0, 1.0)
+    } else if line_t < start_pos {
+        0.0
+    } else {
+        1.0
+    }
+    let encoded = interpolation == ColorSpace.Srgb
+    let from = premultiply_gradient(start, encoded)
+    let to = premultiply_gradient(end, encoded)
+    let a = from[3] + ((to[3] - from[3]) * t)
+    if a == 0.0 {
+        return LinearColor.TRANSPARENT
+    }
+    let r = gradient_channel(from, to, 0, t, a, encoded)
+    let g = gradient_channel(from, to, 1, t, a, encoded)
+    let b = gradient_channel(from, to, 2, t, a, encoded)
+    LinearColor { r: r, g: g, b: b, a: a }
+}
+
+/// Returns whether one point is inside the flattened path under `fill_rule`.
+///
+/// This exact crossing/winding evaluation is mirrored by the Tier B GPU shader.
+pub fn sample_is_filled(
+    x: f32,
+    y: f32,
+    segments: [LineSegment],
+    fill_rule: FillRule,
+) -> bool {
+    match fill_rule {
+        .NonZero => winding_number(x, y, segments) != 0
+        .EvenOdd => crossing_parity(x, y, segments)
+    }
+}
+
+priv fn winding_number(x: f32, y: f32, segments: [LineSegment]) -> i32 {
+    let winding: i32 = 0
+    for segment in segments {
+        let x0 = segment.from.x
+        let y0 = segment.from.y
+        let x1 = segment.to.x
+        let y1 = segment.to.y
+        let is_left = ((x1 - x0) * (y - y0)) - ((x - x0) * (y1 - y0))
+        if y0 <= y {
+            if y1 > y && is_left > 0.0 {
+                winding += 1
+            }
+        } else if y1 <= y && is_left < 0.0 {
+            winding -= 1
+        }
+    }
+    winding
+}
+
+priv fn crossing_parity(x: f32, y: f32, segments: [LineSegment]) -> bool {
+    let inside = false
+    for segment in segments {
+        let x0 = segment.from.x
+        let y0 = segment.from.y
+        let x1 = segment.to.x
+        let y1 = segment.to.y
+        if (y0 <= y) != (y1 <= y) {
+            let x_intersection = x0 + (((y - y0) * (x1 - x0)) / (y1 - y0))
+            if x_intersection > x {
+                inside = !inside
+            }
+        }
+    }
+    inside
+}
+
+// ---------------------------------------------------------------------------
+// Ported unit tests
+// ---------------------------------------------------------------------------
+
+priv fn cpu_test_alpha(image: Image, x: u32, y: u32) -> u8 {
+    match image.pixel(x, y) {
+        .Some(pixel) => pixel[3]
+        .None => 0
+    }
+}
+
+priv fn cpu_test_rows(pixels: [u8]) -> Vec<[u8; 4]> {
+    let rows: Vec<[u8; 4]> = []
+    if pixels.len() % 4 != 0 {
+        return rows
+    }
+    for index in 0..(pixels.len() / 4) {
+        let at = index * 4
+        rows.push([pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]])
+    }
+    rows
+}
+
+priv fn cpu_test_gradient_stop(x: f32, start_pos: f32, end_pos: f32) -> LinearColor {
+    gradient_color(
+        0.0,
+        0.0,
+        100.0,
+        0.0,
+        LinearColor.BLACK,
+        LinearColor.WHITE,
+        start_pos,
+        end_pos,
+        ColorSpace.LinearSrgb,
+        x,
+        0.0,
+    )
+}
+
+test "blur_layer_spreads_ink_past_the_shape_edge" {
+    let scene = DisplayScene.new(
+        16,
+        16,
+        LinearColor.TRANSPARENT,
+        [
+            DisplayCommand.BeginLayer,
+            DisplayCommand.SolidRect {
+                rect: Rect.new(6.0, 6.0, 10.0, 10.0)?
+                color: LinearColor.BLACK
+                clip: .None
+            },
+            DisplayCommand.EndLayer {
+                opacity: 1.0
+                filter: LayerFilter.Blur { radius: 2.0 }
+            },
+        ],
+    )?
+    let output = CpuRasterizer.new().rasterize(scene)?
+    // The shape's interior stays dark, and the blur spreads alpha into the
+    // pixels just outside the unblurred edge.
+    // A 4x4 square under sigma 2 has a soft, partly transparent core.
+    assert cpu_test_alpha(output, 8, 8) > 50
+    assert cpu_test_alpha(output, 4, 8) > 10
+    assert cpu_test_alpha(output, 12, 8) > 10
+    assert cpu_test_alpha(output, 0, 0) < 10
+}
+
+test "blur_layer_rejects_a_negative_radius" {
+    let scene = DisplayScene.new(
+        4,
+        4,
+        LinearColor.TRANSPARENT,
+        [
+            DisplayCommand.BeginLayer,
+            DisplayCommand.EndLayer {
+                opacity: 1.0
+                filter: LayerFilter.Blur { radius: -1.0 }
+            },
+        ],
+    )?
+    assert CpuRasterizer.new().rasterize(scene).is_err()
+}
+
+test "repeated_image_keeps_partial_tiles_on_all_four_edges" {
+    let red: [u8; 4] = [255, 0, 0, 255]
+    let green: [u8; 4] = [0, 255, 0, 255]
+    let blue: [u8; 4] = [0, 0, 255, 255]
+    let white: [u8; 4] = [255, 255, 255, 255]
+    let pixels: Vec<u8> = []
+    pixels.push_bytes(red)
+    pixels.push_bytes(green)
+    pixels.push_bytes(blue)
+    pixels.push_bytes(white)
+    let image = Image.new(2, 2, move pixels)?
+    let scene = DisplayScene.new(
+        6,
+        4,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.RepeatedImage {
+            rect: Rect.new(0.0, 0.0, 6.0, 4.0)?
+            tile: Rect.new(1.0, 1.0, 3.0, 3.0)?
+            image: image
+            opacity: 1.0
+            clip: .None
+        }],
+    )?
+    let output = CpuRasterizer.new().rasterize(scene)?
+    let first_row: [[u8; 4]; 6] = [white, blue, white, blue, white, blue]
+    let second_row: [[u8; 4]; 6] = [green, red, green, red, green, red]
+    let expected: Vec<[u8; 4]> = []
+    for _ in 0..2 {
+        for pixel in first_row {
+            expected.push(pixel)
+        }
+        for pixel in second_row {
+            expected.push(pixel)
+        }
+    }
+    assert cpu_test_rows(output.pixels.view_of()) == expected
+}
+
+test "repeated_image_samples_centers_through_clip_and_opacity" {
+    let pixels: Vec<u8> = [255, 0, 0, 255, 0, 255, 0, 128]
+    let image = Image.new(2, 1, move pixels)?
+    let scene = DisplayScene.new(
+        7,
+        2,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.RepeatedImage {
+            rect: Rect.new(0.0, 0.75, 7.0, 2.0)?
+            tile: Rect.new(0.5, 0.0, 4.5, 1.0)?
+            image: image
+            opacity: 0.5
+            clip: .Some(Rect.new(1.5, 0.0, 5.5, 2.0)?)
+        }],
+    )?
+    let output = CpuRasterizer.new().rasterize(scene)?
+    let clear: [u8; 4] = [0, 0, 0, 0]
+    let red: [u8; 4] = [255, 0, 0, 128]
+    let green: [u8; 4] = [0, 255, 0, 64]
+    let expected: Vec<[u8; 4]> = []
+    for _ in 0..7 {
+        expected.push(clear)
+    }
+    expected.push(clear)
+    expected.push(red)
+    expected.push(green)
+    expected.push(green)
+    expected.push(red)
+    expected.push(clear)
+    expected.push(clear)
+    assert cpu_test_rows(output.pixels.view_of()) == expected
+}
+
+test "repeated_image_rejects_a_zero_period" {
+    let pixels: Vec<u8> = [255, 255, 255, 255]
+    let image = Image.new(1, 1, move pixels)?
+    let scene = DisplayScene.new(
+        1,
+        1,
+        LinearColor.WHITE,
+        [DisplayCommand.RepeatedImage {
+            rect: Rect.new(0.0, 0.0, 1.0, 1.0)?
+            tile: Rect.new(0.0, 0.0, 1.0, 0.0)?
+            image: image
+            opacity: 1.0
+            clip: .None
+        }],
+    )
+    assert scene.is_err()
+}
+
+test "integer_rect_produces_exact_pixels" {
+    let red = LinearColor.new(1.0, 0.0, 0.0, 1.0)?
+    let scene = DisplayScene.new(
+        4,
+        4,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.SolidRect {
+            rect: Rect.new(1.0, 1.0, 3.0, 3.0)?
+            color: red
+            clip: .None
+        }],
+    )?
+    let image = CpuRasterizer.new().rasterize(scene)?
+    assert image.pixel(0, 0) == .Some([0, 0, 0, 0])
+    assert image.pixel(1, 1) == .Some([255, 0, 0, 255])
+    assert image.pixel(2, 2) == .Some([255, 0, 0, 255])
+    assert image.pixel(3, 3) == .Some([0, 0, 0, 0])
+}
+
+/// A flat box edge snaps to the nearest pixel boundary, so the boundary
+/// pixels are fully covered instead of blended: `1.4..2.6` covers exactly
+/// pixels 1 and 2 and nothing is left half-covered.
+///
+/// Spec: CSS Backgrounds 3 §2.4; a translucent color must paint like its
+/// pre-composited opaque equivalent, which only holds under full coverage.
+test "fractional_rect_snaps_its_edges_to_whole_pixels" {
+    let scene = DisplayScene.new(
+        4,
+        4,
+        LinearColor.WHITE,
+        [DisplayCommand.SolidRect {
+            rect: Rect.new(1.4, 1.4, 2.6, 2.6)?
+            color: LinearColor.new(1.0, 0.0, 0.0, 0.5)?
+            clip: .None
+        }],
+    )
+    let image = CpuRasterizer.new().rasterize(scene?)?
+    // 0.5 red over white in sRGB space is 255 red, 127 green and blue.
+    let ink: Option<[u8; 4]> = .Some([255, 127, 127, 255])
+    let covered: [(u32, u32); 4] = [(1, 1), (2, 1), (1, 2), (2, 2)]
+    for point in covered {
+        assert image.pixel(point.0, point.1) == ink
+    }
+    let clear: [(u32, u32); 4] = [(0, 1), (3, 1), (1, 0), (1, 3)]
+    let white: Option<[u8; 4]> = .Some([255, 255, 255, 255])
+    for point in clear {
+        assert image.pixel(point.0, point.1) == white
+    }
+}
+
+/// A sub-pixel box must still paint: snapping widens the zero-width span to
+/// one whole pixel rather than dropping the box.
+///
+/// Spec: CSS Backgrounds 3 §2.4 and CSS 2.2 §8.5.3 (a hairline border is
+/// painted, never discarded).
+test "sub_pixel_rect_still_paints_one_pixel" {
+    let scene = DisplayScene.new(
+        4,
+        4,
+        LinearColor.WHITE,
+        [
+            DisplayCommand.SolidRect {
+                rect: Rect.new(1.6, 0.0, 1.9, 4.0)?
+                color: LinearColor.BLACK
+                clip: .None
+            },
+            DisplayCommand.SolidRect {
+                rect: Rect.new(0.0, 2.1, 4.0, 2.2)?
+                color: LinearColor.BLACK
+                clip: .None
+            },
+        ],
+    )
+    let image = CpuRasterizer.new().rasterize(scene?)?
+    // Both spans round onto a single row/column and cover it fully.
+    assert image.pixel(2, 0) == .Some([0, 0, 0, 255])
+    assert image.pixel(2, 3) == .Some([0, 0, 0, 255])
+    assert image.pixel(0, 2) == .Some([0, 0, 0, 255])
+    assert image.pixel(3, 2) == .Some([0, 0, 0, 255])
+    assert image.pixel(2, 2) == .Some([0, 0, 0, 255])
+    // And they do not smear over their neighbours.
+    assert image.pixel(1, 0) == .Some([255, 255, 255, 255])
+    assert image.pixel(3, 0) == .Some([255, 255, 255, 255])
+    assert image.pixel(0, 1) == .Some([255, 255, 255, 255])
+    assert image.pixel(3, 1) == .Some([255, 255, 255, 255])
+    assert image.pixel(0, 3) == .Some([255, 255, 255, 255])
+}
+
+/// Snapping is per box, so two abutting boxes that share a fractional edge
+/// agree on it: no seam of the backdrop shows between them and neither
+/// box bleeds into the other.
+test "abutting_fractional_rects_share_one_snapped_edge" {
+    let scene = DisplayScene.new(
+        6,
+        1,
+        LinearColor.WHITE,
+        [
+            DisplayCommand.SolidRect {
+                rect: Rect.new(0.0, 0.0, 2.7, 1.0)?
+                color: LinearColor.new(1.0, 0.0, 0.0, 0.5)?
+                clip: .None
+            },
+            DisplayCommand.SolidRect {
+                rect: Rect.new(2.7, 0.0, 6.0, 1.0)?
+                color: LinearColor.new(0.0, 0.0, 1.0, 0.5)?
+                clip: .None
+            },
+        ],
+    )
+    let image = CpuRasterizer.new().rasterize(scene?)?
+    let red: Option<[u8; 4]> = .Some([255, 127, 127, 255])
+    let blue: Option<[u8; 4]> = .Some([127, 127, 255, 255])
+    assert image.pixel(2, 0) == red
+    assert image.pixel(3, 0) == blue
+    assert image.pixel(2, 0) != .Some([255, 255, 255, 255])
+}
+
+test "overlapping_opacity_group_stays_uniform" {
+    let blue = LinearColor.new(0.0, 0.0, 1.0, 1.0)?
+    let left = Rect.new(0.0, 0.0, 10.0, 10.0)?
+    let right = Rect.new(5.0, 0.0, 15.0, 10.0)?
+    let grouped = DisplayScene.new(
+        20,
+        10,
+        LinearColor.WHITE,
+        [
+            DisplayCommand.BeginLayer,
+            DisplayCommand.SolidRect {
+                rect: left
+                color: blue
+                clip: .None
+            },
+            DisplayCommand.SolidRect {
+                rect: right
+                color: blue
+                clip: .None
+            },
+            DisplayCommand.EndLayer {
+                opacity: 0.5
+                filter: LayerFilter.None
+            },
+        ],
+    )?
+    let single = DisplayScene.new(
+        20,
+        10,
+        LinearColor.WHITE,
+        [DisplayCommand.SolidRect {
+            rect: left
+            color: LinearColor.new(0.0, 0.0, 1.0, 0.5)?
+            clip: .None
+        }],
+    )?
+    let grouped_image = CpuRasterizer.new().rasterize(grouped)?
+    let single_image = CpuRasterizer.new().rasterize(single)?
+    let sample = single_image.pixel(2, 2)
+    assert grouped_image.pixel(2, 2) == sample
+    assert grouped_image.pixel(7, 2) == sample
+    assert grouped_image.pixel(12, 2) == sample
+
+    let per_item = DisplayScene.new(
+        20,
+        10,
+        LinearColor.WHITE,
+        [
+            DisplayCommand.SolidRect {
+                rect: left
+                color: LinearColor.new(0.0, 0.0, 1.0, 0.5)?
+                clip: .None
+            },
+            DisplayCommand.SolidRect {
+                rect: right
+                color: LinearColor.new(0.0, 0.0, 1.0, 0.5)?
+                clip: .None
+            },
+        ],
+    )?
+    let per_item_image = CpuRasterizer.new().rasterize(per_item)?
+    assert grouped_image.pixel(7, 2) != per_item_image.pixel(7, 2)
+}
+
+test "invert_of_opaque_yellow_is_blue" {
+    let scene = DisplayScene.new(
+        4,
+        4,
+        LinearColor.TRANSPARENT,
+        [
+            DisplayCommand.BeginLayer,
+            DisplayCommand.SolidRect {
+                rect: Rect.new(0.0, 0.0, 4.0, 4.0)?
+                color: LinearColor.new(1.0, 1.0, 0.0, 1.0)?
+                clip: .None
+            },
+            DisplayCommand.EndLayer {
+                opacity: 1.0
+                filter: LayerFilter.Invert { amount: 1.0 }
+            },
+        ],
+    )?
+    let image = CpuRasterizer.new().rasterize(scene)?
+    assert image.pixel(1, 1) == .Some([0, 0, 255, 255])
+}
+
+test "a_layer_must_be_closed" {
+    let opened = DisplayScene.new(
+        1,
+        1,
+        LinearColor.WHITE,
+        [DisplayCommand.BeginLayer],
+    )
+    assert opened.is_err()
+}
+
+test "triangle_path_is_antialiased_deterministically" {
+    let builder = Path.builder()
+    builder.move_to(1.0, 1.0)?
+    builder.line_to(7.0, 1.0)?
+    builder.line_to(4.0, 7.0)?
+    builder.close()
+    let scene = DisplayScene.new(
+        8,
+        8,
+        LinearColor.WHITE,
+        [DisplayCommand.FillPath {
+            path: builder.finish()
+            fill_rule: FillRule.NonZero
+            color: LinearColor.BLACK
+            clip: .None
+        }],
+    )?
+    let first = CpuRasterizer.new().rasterize(scene)?
+    let scene_again = DisplayScene.new(
+        8,
+        8,
+        LinearColor.WHITE,
+        [DisplayCommand.FillPath {
+            path: {
+                let builder = Path.builder()
+                builder.move_to(1.0, 1.0)?
+                builder.line_to(7.0, 1.0)?
+                builder.line_to(4.0, 7.0)?
+                builder.close()
+                builder.finish()
+            }
+            fill_rule: FillRule.NonZero
+            color: LinearColor.BLACK
+            clip: .None
+        }],
+    )
+    let second = CpuRasterizer.new().rasterize(scene_again?)?
+    assert first == second
+    let has_partial = false
+    for value in first.pixels {
+        if value != 0 && value != 255 {
+            has_partial = true
+        }
+    }
+    assert has_partial
+}
+
+test "glyph_run_composites_its_mask_at_the_pen_origin" {
+    let mask = GlyphMask {
+        left: 1
+        top: 1
+        width: 2
+        height: 2
+        coverage: Vec.filled<u8>(4, 255)
+    }
+    let scene = DisplayScene.new(
+        8,
+        8,
+        LinearColor.WHITE,
+        [DisplayCommand.GlyphRun {
+            glyphs: [GlyphPlacement { mask: mask, x: 2.0, y: 2.0 }]
+            color: LinearColor.BLACK
+            clip: .None
+        }],
+    )?
+    let image = CpuRasterizer.new().rasterize(scene)?
+    // Origin (2,2) plus the mask's (1,1) offset puts ink on (3,3)..(4,4).
+    assert image.pixel(3, 3) == .Some([0, 0, 0, 255])
+    assert image.pixel(4, 4) == .Some([0, 0, 0, 255])
+    assert image.pixel(2, 2) == .Some([255, 255, 255, 255])
+    assert image.pixel(5, 3) == .Some([255, 255, 255, 255])
+}
+
+/// Overlapping masks of one translucent run blend the group opacity once.
+///
+/// Spec: CSS Color 3 §3.2. Two fully covered pixels of black at alpha 0.5
+/// over white must match a single glyph. Source-over of the color twice
+/// would darken the overlap (0.5 over 0.5 is 0.75).
+test "overlapping_translucent_glyphs_blend_as_one_group" {
+    let color = LinearColor.new(0.0, 0.0, 0.0, 0.5)?
+    let wide = GlyphMask {
+        left: 0
+        top: 0
+        width: 2
+        height: 1
+        coverage: Vec.filled<u8>(2, 255)
+    }
+    let overlap = GlyphMask {
+        left: 0
+        top: 0
+        width: 1
+        height: 1
+        coverage: Vec.filled<u8>(1, 255)
+    }
+    let once = DisplayScene.new(
+        3,
+        1,
+        LinearColor.WHITE,
+        [DisplayCommand.GlyphRun {
+            glyphs: [GlyphPlacement { mask: wide.clone(), x: 0.0, y: 0.0 }]
+            color: color
+            clip: .None
+        }],
+    )?
+    let twice = DisplayScene.new(
+        3,
+        1,
+        LinearColor.WHITE,
+        [DisplayCommand.GlyphRun {
+            glyphs: [
+                GlyphPlacement { mask: wide, x: 0.0, y: 0.0 },
+                GlyphPlacement { mask: overlap, x: 0.0, y: 0.0 },
+            ]
+            color: color
+            clip: .None
+        }],
+    )?
+    let single = CpuRasterizer.new().rasterize(once)?
+    let grouped = CpuRasterizer.new().rasterize(twice)?
+    let ink = single.pixel(0, 0)
+    assert grouped.pixel(0, 0) == ink
+    assert grouped.pixel(1, 0) == single.pixel(1, 0)
+    assert grouped.pixel(2, 0) == .Some([255, 255, 255, 255])
+    assert ink != .Some([0, 0, 0, 255])
+    assert ink != .Some([255, 255, 255, 255])
+}
+
+test "gradient_encoded_srgb_midpoint_matches_legacy_interpolation" {
+    // CSS Color 4: legacy colors interpolate in gamma-encoded sRGB, so the
+    // red-to-green midpoint is (128, 128, 0), not the linear-light value.
+    let red = LinearColor.new(1.0, 0.0, 0.0, 1.0)?
+    let green = LinearColor.new(0.0, 1.0, 0.0, 1.0)?
+    let mid = gradient_color(
+        0.0,
+        0.0,
+        100.0,
+        0.0,
+        red,
+        green,
+        0.0,
+        1.0,
+        ColorSpace.Srgb,
+        50.0,
+        0.0,
+    )
+    let rgba = mid.to_rgba8_srgb()
+    let r = rgba[0]
+    let g = rgba[1]
+    let b = rgba[2]
+    let a = rgba[3]
+    assert r >= 127 && r <= 128
+    assert g >= 127 && g <= 128
+    assert (b, a) == (0, 255)
+}
+
+test "gradient_linear_midpoint_matches_srgb_linear_interpolation" {
+    let red = LinearColor.new(1.0, 0.0, 0.0, 1.0)?
+    let green = LinearColor.new(0.0, 1.0, 0.0, 1.0)?
+    let mid = gradient_color(
+        0.0,
+        0.0,
+        100.0,
+        0.0,
+        red,
+        green,
+        0.0,
+        1.0,
+        ColorSpace.LinearSrgb,
+        50.0,
+        0.0,
+    )
+    let rgba = mid.to_rgba8_srgb()
+    let r = rgba[0]
+    let g = rgba[1]
+    let b = rgba[2]
+    let a = rgba[3]
+    assert r >= 186 && r <= 189
+    assert g >= 186 && g <= 189
+    assert (b, a) == (0, 255)
+}
+
+test "gradient_interpolates_premultiplied_alpha" {
+    // Transparent red contributes no red at the midpoint (CSS Color 4
+    // premultiplied interpolation); a straight-alpha lerp would.
+    let clear_red = LinearColor.new(1.0, 0.0, 0.0, 0.0)?
+    let blue = LinearColor.new(0.0, 0.0, 1.0, 1.0)?
+    let mid = gradient_color(
+        0.0,
+        0.0,
+        100.0,
+        0.0,
+        clear_red,
+        blue,
+        0.0,
+        1.0,
+        ColorSpace.LinearSrgb,
+        50.0,
+        0.0,
+    )
+    assert mid.r == 0.0
+    assert mid.g == 0.0
+    assert mid.b == 1.0
+    assert mid.a == 0.5
+}
+
+test "gradient_stop_positions_offset_clamp_and_hard_stop" {
+    let black = LinearColor.BLACK
+    let white = LinearColor.WHITE
+    // Offset stops: solid before 25%, solid after 75%, midpoint at 50%.
+    assert cpu_test_gradient_stop(0.0, 0.25, 0.75) == black
+    assert cpu_test_gradient_stop(100.0, 0.25, 0.75) == white
+    let mid = cpu_test_gradient_stop(50.0, 0.25, 0.75)
+    assert std.f32.abs(mid.r - 0.5) < 1e-6
+    // Hard stop: black before the shared position, white at and after it.
+    assert cpu_test_gradient_stop(25.0, 0.5, 0.5) == black
+    assert cpu_test_gradient_stop(50.0, 0.5, 0.5) == white
+    assert cpu_test_gradient_stop(75.0, 0.5, 0.5) == white
+}
+
+test "glyph_run_with_no_glyphs_paints_nothing" {
+    let scene = DisplayScene.new(
+        4,
+        4,
+        LinearColor.WHITE,
+        [DisplayCommand.GlyphRun {
+            glyphs: []
+            color: LinearColor.BLACK
+            clip: .None
+        }],
+    )?
+    let image = CpuRasterizer.new().rasterize(scene)?
+    let rows = cpu_test_rows(image.pixels.view_of())
+    let white: [u8; 4] = [255, 255, 255, 255]
+    for pixel in rows {
+        assert pixel == white
+    }
+}

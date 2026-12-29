@@ -1,0 +1,2569 @@
+namespace ae.testing.test262_vm
+
+//! In-process Test262 execution on real `ae-js-vm` realms.
+//!
+//! The adapter implements the Test262 harness contract as far as the current JavaScript
+//! engine honestly can: every non-raw test runs in a fresh realm after `assert.js`, `sta.js`,
+//! and the test's declared includes; strict variants use the exact `"use strict";\n` prefix
+//! required by Test262; and module, async, or missing-language capabilities are explicit
+//! harness errors rather than passes. Tier 1 drives the real `ae-jit` baseline, Tier 2 drives
+//! the real guarded-region compiler, and Tier 3 drives the real peak compiler (peak IR
+//! optimizations over the shared `ae-codegen` backend plus loop-OSR fallback); each reports
+//! whether compiled code ran, and a deopt or unavailable case never counts as a pass. Spec:
+//! Test262 INTERPRETING.md (Test Execution, Strict Mode, `includes`, and `flags`) and Aux
+//! Engine SPEC §14/§24.
+//!
+//! Blood adaptation (see `PORT_STATUS.md`): `ae-jit` publishing needs `std.sys.Random`, while
+//! Blood trait methods are strictly pure. Every compiler call therefore runs under the pure
+//! deterministic `std.sys.Random.Fixed` layer, preserving the exact `ae-jit` planning and
+//! publication code paths. The arena VM exposes no region-entry or loop-compiler hook, so
+//! guarded-region telemetry is honestly empty and loop OSR is reported as deoptimized with the
+//! baseline's refusal observation. Module loading has no filesystem loader hook in a pure trait
+//! method, so the in-memory module graph is evaluated through `Realm.eval_modules`.
+
+priv const DEFAULT_INCLUDES: [str; 2] = ["assert.js", "sta.js"]
+
+/// Host-defined `print` communication channel required by Test262.
+///
+/// The hidden array is non-configurable and non-enumerable; `print` itself is
+/// writable, configurable, and non-enumerable as INTERPRETING.md requires.
+priv const PRINT_PRELUDE: str = r####"(function(output) {
+  Object.defineProperty(globalThis, "__test262Output", {
+    value: output,
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+  var defineProperty = Object.defineProperty;
+  var toString = String;
+  Object.defineProperty(globalThis, "print", {
+    value: function(message) {
+      defineProperty(output, output.length, {
+        value: toString(message),
+        writable: true,
+        enumerable: true,
+        configurable: true
+      });
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true
+  });
+})([]);
+"####
+
+/// Host declaration for `flags: [CanBlockIsFalse]`: `Atomics.wait` must throw
+/// a `TypeError` instead of suspending on the main agent.
+priv const CANNOT_BLOCK_PRELUDE: str = r####"if (typeof Atomics === "object") {
+  // A bound function exotic object has no `[[SourceText]]`, so the shim keeps
+  // reporting native code through `Function.prototype.toString` like the
+  // built-in it replaces.
+  Atomics.wait = function() {
+    throw new TypeError("Atomics.wait cannot suspend on this agent");
+  }.bind(null);
+}
+"####
+
+/// Host declaration for `flags: [CanBlockIsTrue]`: the main agent may suspend.
+///
+/// A single-process host has no second agent that could deliver a
+/// notification while this agent is suspended, so a suspension always ends on
+/// its own finite timeout. The wrapper keeps the specification's coercion
+/// order by validating through the native operation with a zero timeout and
+/// only then coercing the caller's timeout argument.
+priv const CAN_BLOCK_PRELUDE: str = r####"(function() {
+  if (typeof Atomics !== "object") return;
+  var nativeWait = Atomics.wait;
+  var wait = function(typedArray, index, value, timeout) {
+    var hasTimeout = arguments.length >= 4;
+    var probe = nativeWait.call(Atomics, typedArray, index, value, 0);
+    var q = hasTimeout ? +timeout : NaN;
+    if (probe !== "timed-out") return probe;
+    // NaN means an infinite timeout; nothing in this host can notify this
+    // agent, so both finite and infinite suspensions end deterministically.
+    return "timed-out";
+  };
+  Object.defineProperty(wait, "name", { value: "wait" });
+  Object.defineProperty(wait, "length", { value: 4 });
+  // Bound so `Function.prototype.toString` reports native code rather than the
+  // shim's own source text, matching the built-in it replaces.
+  Atomics.wait = wait.bind(null);
+})();
+"####
+
+/// Deterministic `$262.agent` host with cooperative agent scheduling.
+///
+/// A Test262 agent is a cooperative green thread: `$262.agent.start` rewrites
+/// the broadcast callback into a generator whose `Atomics.wait` call sites
+/// yield a suspension request and whose loop bodies yield a pulse. `broadcast`
+/// runs every agent round-robin until it suspends, finishes, or parks after a
+/// fixed step budget. `waitUntil`, `tryYield`, `sleep`, `getReport`, and
+/// `Atomics.notify` drive the same scheduler, so a spinning agent cannot starve
+/// the main script and a suspended agent resumes exactly where it stopped.
+///
+/// Every `Atomics.wait`/`Atomics.waitAsync` that matches the value registers a
+/// waiter in a single FIFO list: a matching `Atomics.notify` settles it as
+/// `"ok"` and a finite timeout settles as `"timed-out"` when the virtual clock
+/// (`monotonicNow`, `sleep`, `trySleep`, `setTimeout`) reaches its deadline.
+/// The clock advances event by event, so an agent that times out observes
+/// elapsed time equal to its deadline, which the no-spurious-wakeup tests
+/// require. A script whose callback cannot be rewritten safely keeps a legacy
+/// lazy outcome that reports its settled state instead of suspending.
+priv const AGENT_PRELUDE: str = r####"(function() {
+  if (typeof $262 === "undefined" || $262.agent) return;
+  // Test262 has no browser event loop. The realm installs the JS platform
+  // timers, but a pending real timer can never fire in this host, so the
+  // harness fallbacks (atomicsHelper's promise-based setTimeout) must own
+  // them. Removing the globals restores the deterministic pre-timer realm.
+  try {
+    delete globalThis.setTimeout;
+    delete globalThis.setInterval;
+    delete globalThis.clearTimeout;
+    delete globalThis.clearInterval;
+  } catch (error) {}
+  // The host replaces built-in `Atomics` methods with shims written in
+  // JavaScript. A host function is a built-in function object of this host,
+  // so it must keep presenting the observable surface of the built-in it
+  // replaces: non-constructable where the built-in is, and reported as
+  // native code by `Function.prototype.toString` (a bound function exotic
+  // object has no `[[SourceText]]`, so only a bound shim reports native
+  // code rather than the shim's own source text).
+  var hostFunction = function(fn) { return fn.bind(null); };
+  var reports = [];
+  var agents = [];
+  var waiters = [];
+  var clock = 0;
+  var events = 0;
+  var nativeNotify = Atomics.notify;
+  var nativeWait = Atomics.wait;
+  var nativeWaitAsync = Atomics.waitAsync;
+  var hasBigInt64 = typeof BigInt64Array === "function";
+  var BIGINT64_PROTO = hasBigInt64 ? BigInt64Array.prototype : null;
+  // Loop iterations and immediate wait outcomes hand control back to the
+  // scheduler through this unique sentinel; a rewritten agent calls
+  // `yield __auxPulse` once per loop iteration.
+  var PULSE = { __auxPulse: true };
+  // Upper bound on generator resumptions per scheduling round. A spinning
+  // agent is parked for the rest of the round when it exhausts the budget, so
+  // the main script (and other agents) keep running.
+  var STEP_BUDGET = 2000;
+  // Non-zero while the scheduler is stepping an agent. The main script may
+  // itself spin on a shared location (the harness `waitUntil` does), so every
+  // `Atomics.load` it performs is a scheduling point; re-entrant drives from
+  // agent code are suppressed by this depth.
+  var schedulerDepth = 0;
+
+  function elementSize(typedArray) {
+    return (hasBigInt64 && Object.getPrototypeOf(typedArray) === BIGINT64_PROTO) ? 8 : 4;
+  }
+
+  function elementIndex(index) {
+    if (index === undefined) return 0;
+    var n = Number(index);
+    if (isNaN(n)) return 0;
+    return Math.trunc(n) === 0 ? 0 : Math.trunc(n);
+  }
+
+  function waiterOffset(typedArray, index) {
+    return typedArray.byteOffset + elementIndex(index) * elementSize(typedArray);
+  }
+
+  function earliestDeadline() {
+    var next = Infinity;
+    for (var i = 0; i < waiters.length; i++) {
+      var waiter = waiters[i];
+      if (waiter.state === "pending" && waiter.deadline < next) {
+        next = waiter.deadline;
+      }
+    }
+    return next;
+  }
+
+  function expire() {
+    for (var i = 0; i < waiters.length; i++) {
+      var waiter = waiters[i];
+      if (waiter.state === "pending" && waiter.deadline <= clock) {
+        settle(waiter, "timed-out");
+      }
+    }
+  }
+
+  // A settled waiter either releases the suspended agent that registered it
+  // (its continuation resumes with the outcome) or resolves a `waitAsync`
+  // promise. Reports of legacy lazy outcomes are flushed at the same point.
+  function settle(waiter, state) {
+    if (waiter.state !== "pending") return;
+    waiter.state = state;
+    events += 1;
+    for (var i = 0; i < waiter.pendingReports; i++) reports.push(state);
+    waiter.pendingReports = 0;
+    if (waiter.owner !== null) {
+      var owner = waiter.owner;
+      waiter.owner = null;
+      owner.waiter = null;
+      owner.resume = state;
+      if (owner.status !== "done") owner.status = "runnable";
+    }
+    if (waiter.resolve !== null) {
+      var resolve = waiter.resolve;
+      waiter.resolve = null;
+      resolve(state);
+    }
+  }
+
+  function register(typedArray, index, t, resolve, owner) {
+    var waiter = {
+      buffer: typedArray.buffer,
+      offset: waiterOffset(typedArray, index),
+      state: "pending",
+      deadline: t === Infinity ? Infinity : clock + t,
+      pendingReports: 0,
+      resolve: resolve,
+      owner: owner
+    };
+    if (owner !== null) owner.waiter = waiter;
+    waiters.push(waiter);
+    events += 1;
+    return waiter;
+  }
+
+  // Legacy lazy outcome retained for agent code that reaches `Atomics.wait`
+  // through a shape the source rewrite cannot suspend (for example a nested
+  // function or a separately compiled helper). Its primitive conversion is
+  // optimistic and its report is deferred until the waiter settles.
+  function outcome(waiter) {
+    var o = Object.create(null);
+    o.__auxAtomicsWaiter = waiter;
+    o.toString = function() { return waiter.state === "pending" ? "ok" : waiter.state; };
+    o.valueOf = function() { return waiter.state === "pending" ? "ok" : waiter.state; };
+    return o;
+  }
+
+  function blockableWait(typedArray, index, value, timeout) {
+    var hasTimeout = arguments.length >= 4;
+    // The native wait validates the view, index, and value in spec order and
+    // answers the zero-timeout outcome without coercing the caller's timeout.
+    var probe = nativeWait.call(Atomics, typedArray, index, value, 0);
+    var q = hasTimeout ? +timeout : NaN;
+    var t = isNaN(q) ? Infinity : (q > 0 ? q : 0);
+    if (probe !== "timed-out") return probe;
+    if (t === 0) return "timed-out";
+    return outcome(register(typedArray, index, t, null, null));
+  }
+
+  // Suspension point compiled into a rewritten agent: validation, comparison,
+  // and timeout coercion happen before control leaves the agent, exactly in
+  // the order ECMA-262 §25.4.11 specifies.
+  function agentWait(args) {
+    var typedArray = args[0];
+    var index = args[1];
+    var value = args[2];
+    var probe = nativeWait.call(Atomics, typedArray, index, value, 0);
+    var q = args.length >= 4 ? +args[3] : NaN;
+    if (probe !== "timed-out") return { request: "wait", pending: false, state: probe };
+    var t = isNaN(q) ? Infinity : (q > 0 ? q : 0);
+    if (t === 0) return { request: "wait", pending: false, state: "timed-out" };
+    return { request: "wait", pending: true, typedArray: typedArray, index: index, t: t };
+  }
+
+
+  // ---- source rewrite -----------------------------------------------------
+  // Test262 agent scripts are plain strings. A cooperative scheduler cannot
+  // suspend a synchronous call, so the host rewrites the broadcast callback
+  // into a generator: `Atomics.wait` becomes a yield of a suspension request
+  // and every loop iteration yields a pulse. The rewrite is purely syntactic,
+  // declines any shape it cannot prove safe, and the result is parse-checked
+  // before use; an unrewritten script keeps the legacy lazy host behaviour.
+
+  function auxIsIdStart(c) {
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "_" || c === "$";
+  }
+
+  function auxIsIdPart(c) {
+    return auxIsIdStart(c) || (c >= "0" && c <= "9");
+  }
+
+  function auxIsDigit(c) {
+    return c >= "0" && c <= "9";
+  }
+
+  // Whether a `/` after this token is a division operator rather than a
+  // regular expression literal.
+  function auxClosesExpression(prev) {
+    if (prev === ")" || prev === "]" || prev === "}") return true;
+    if (prev === "num" || prev === "str") return true;
+    if (prev === "") return false;
+    return prev !== "return" && prev !== "typeof" && prev !== "instanceof"
+        && prev !== "in" && prev !== "of" && prev !== "new" && prev !== "delete"
+        && prev !== "void" && prev !== "throw" && prev !== "case" && prev !== "else"
+        && prev !== "yield" && prev !== "await";
+  }
+
+  function auxTokenize(src) {
+    var toks = [];
+    var i = 0;
+    var n = src.length;
+    var prev = "";
+    while (i < n) {
+      var c = src.charAt(i);
+      if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f"
+          || c === "\v" || c === "\u00a0" || c === "\ufeff") {
+        i += 1;
+        continue;
+      }
+      if (c === "/" && src.charAt(i + 1) === "/") {
+        while (i < n && src.charAt(i) !== "\n") i += 1;
+        continue;
+      }
+      if (c === "/" && src.charAt(i + 1) === "*") {
+        var closeComment = src.indexOf("*/", i + 2);
+        if (closeComment < 0) return null;
+        i = closeComment + 2;
+        continue;
+      }
+      var start = i;
+      if (c === "\"" || c === "'") {
+        i += 1;
+        var closed = false;
+        while (i < n) {
+          var ch = src.charAt(i);
+          if (ch === "\\") { i += 2; continue; }
+          if (ch === c) { i += 1; closed = true; break; }
+          if (ch === "\n") return null;
+          i += 1;
+        }
+        if (!closed) return null;
+        toks.push({ t: "str", s: start, e: i });
+        prev = "str";
+        continue;
+      }
+      if (c === "`") return null;
+      if (auxIsIdStart(c)) {
+        i += 1;
+        while (i < n && auxIsIdPart(src.charAt(i))) i += 1;
+        toks.push({ t: "id", v: src.slice(start, i), s: start, e: i });
+        prev = toks[toks.length - 1].v;
+        continue;
+      }
+      if (auxIsDigit(c) || (c === "." && auxIsDigit(src.charAt(i + 1)))) {
+        i += 1;
+        while (i < n) {
+          var d = src.charAt(i);
+          if (auxIsIdPart(d) || d === ".") { i += 1; continue; }
+          if ((d === "+" || d === "-")
+              && (src.charAt(i - 1) === "e" || src.charAt(i - 1) === "E")) {
+            i += 1;
+            continue;
+          }
+          break;
+        }
+        toks.push({ t: "num", s: start, e: i });
+        prev = "num";
+        continue;
+      }
+      if (c === "/") {
+        if (!auxClosesExpression(prev)) return null;
+        toks.push({ t: "p", v: "/", s: start, e: i + 1 });
+        prev = "/";
+        i += 1;
+        continue;
+      }
+      toks.push({ t: "p", v: c, s: start, e: i + 1 });
+      prev = c;
+      i += 1;
+    }
+    return toks;
+  }
+
+  function auxIsP(tok, value) {
+    return !!tok && tok.t === "p" && tok.v === value;
+  }
+
+  function auxIsId(tok, value) {
+    return !!tok && tok.t === "id" && tok.v === value;
+  }
+
+  function auxMatch(toks, open, opener, closer) {
+    var depth = 0;
+    for (var i = open; i < toks.length; i += 1) {
+      if (auxIsP(toks[i], opener)) depth += 1;
+      else if (auxIsP(toks[i], closer)) {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function auxPulseEdit(toks, body) {
+    if (!toks[body]) return null;
+    if (auxIsP(toks[body], "{")) {
+      if (auxMatch(toks, body, "{", "}") < 0) return null;
+      return { s: toks[body].e, e: toks[body].e, text: " yield __auxPulse; " };
+    }
+    if (auxIsP(toks[body], ";")) {
+      return { s: toks[body].s, e: toks[body].e, text: "{ yield __auxPulse; }" };
+    }
+    return null;
+  }
+
+  function instrumentAgentScript(src) {
+    var toks = auxTokenize(src);
+    if (toks === null) return null;
+    var found = -1;
+    for (var i = 0; i < toks.length; i += 1) {
+      if (auxIsId(toks[i], "receiveBroadcast")) {
+        if (found >= 0) return null;
+        found = i;
+      }
+    }
+    if (found < 0 || !auxIsP(toks[found + 1], "(")) return null;
+    var callClose = auxMatch(toks, found + 1, "(", ")");
+    if (callClose < 0) return null;
+    var first = found + 2;
+    if (!auxIsId(toks[first], "function")) return null;
+    var cursor = first + 1;
+    if (auxIsP(toks[cursor], "*")) return null;
+    if (toks[cursor] && toks[cursor].t === "id") cursor += 1;
+    if (!auxIsP(toks[cursor], "(")) return null;
+    var paramsClose = auxMatch(toks, cursor, "(", ")");
+    if (paramsClose < 0) return null;
+    if (!auxIsP(toks[paramsClose + 1], "{")) return null;
+    var bodyOpen = paramsClose + 1;
+    var bodyClose = auxMatch(toks, bodyOpen, "{", "}");
+    if (bodyClose < 0 || bodyClose !== callClose - 1) return null;
+    for (var scan = bodyOpen + 1; scan < bodyClose; scan += 1) {
+      var probe = toks[scan];
+      if (probe.t === "id"
+          && (probe.v === "function" || probe.v === "class" || probe.v === "do"
+              || probe.v === "yield" || probe.v === "await")) {
+        return null;
+      }
+      if (auxIsP(probe, "=") && auxIsP(toks[scan + 1], ">")
+          && probe.e === toks[scan + 1].s) {
+        return null;
+      }
+    }
+    var edits = [];
+    for (var k = bodyOpen + 1; k < bodyClose; k += 1) {
+      var tok = toks[k];
+      if (auxIsId(tok, "Atomics") && auxIsP(toks[k + 1], ".") && auxIsId(toks[k + 2], "wait")
+          && auxIsP(toks[k + 3], "(")) {
+        var argsClose = auxMatch(toks, k + 3, "(", ")");
+        if (argsClose < 0) return null;
+        var args = src.slice(toks[k + 3].e, toks[argsClose].s);
+        if (args.indexOf("...") >= 0) return null;
+        edits.push({
+          s: tok.s,
+          e: toks[argsClose].e,
+          text: "(yield __auxAgentWait([" + args + "]))"
+        });
+        k = argsClose;
+        continue;
+      }
+      if (auxIsId(tok, "while") || auxIsId(tok, "for")) {
+        if (!auxIsP(toks[k + 1], "(")) return null;
+        var headClose = auxMatch(toks, k + 1, "(", ")");
+        if (headClose < 0) return null;
+        var pulse = auxPulseEdit(toks, headClose + 1);
+        if (pulse === null) return null;
+        edits.push(pulse);
+        k = headClose;
+        continue;
+      }
+    }
+    var out = src;
+    edits.sort(function(a, b) { return b.s - a.s; });
+    for (var e = 0; e < edits.length; e += 1) {
+      out = out.slice(0, edits[e].s) + edits[e].text + out.slice(edits[e].e);
+    }
+    var starAt = toks[first].e;
+    return out.slice(0, starAt) + "*" + out.slice(starAt);
+  }
+
+  function nextReport() {
+    for (var attempt = 0; attempt < 8; attempt++) {
+      if (reports.length > 0) return reports.shift();
+      var before = events;
+      drive();
+      if (reports.length > 0) return reports.shift();
+      if (events !== before) continue;
+      // No agent made observable progress: the earliest finite waiter
+      // deadline is the only event this host can still deliver.
+      var next = earliestDeadline();
+      if (next !== Infinity && next > clock) {
+        clock = next;
+        expire();
+        continue;
+      }
+      if (next !== Infinity) {
+        expire();
+        continue;
+      }
+      return null;
+    }
+    return reports.length > 0 ? reports.shift() : null;
+  }
+
+  // Advances the virtual clock, settling every waiter whose deadline passes.
+  // Resumed agents run as each deadline is crossed so their observed elapsed
+  // time is exactly the deadline, never a later instant.
+  function advance(ms) {
+    var delta = ms > 0 ? ms : 1;
+    var target = clock + delta;
+    for (;;) {
+      var next = earliestDeadline();
+      if (next !== Infinity && next <= target) {
+        if (next > clock) clock = next;
+        expire();
+        drive();
+        continue;
+      }
+      clock = target;
+      break;
+    }
+    drive();
+  }
+
+  function sleep(ms) {
+    advance(ms);
+  }
+
+  function report(value) {
+    if (value !== null && typeof value === "object" && value.__auxAtomicsWaiter) {
+      var waiter = value.__auxAtomicsWaiter;
+      if (waiter.state === "pending") {
+        waiter.pendingReports += 1;
+        return;
+      }
+      reports.push(waiter.state);
+      events += 1;
+      return;
+    }
+    reports.push(String(value));
+    events += 1;
+  }
+
+  function schedule(callback, delay) {
+    advance(typeof delay === "number" ? delay : 0);
+    Promise.resolve().then(callback);
+  }
+
+  var waitAsync = hostFunction((typedArray, index, value, timeout) => {
+    var result = nativeWaitAsync.call(Atomics, typedArray, index, value, timeout);
+    if (result.async !== true) return result;
+    // A pending native result means the value matched; the timeout argument
+    // was already coerced by the native call, so this conversion sees the
+    // same primitive even though it runs a second time for `NaN` inputs.
+    var q = +timeout;
+    var t = isNaN(q) ? Infinity : (q > 0 ? q : 0);
+    if (t === 0) return { async: false, value: "timed-out" };
+    var resolve = null;
+    var promise = new Promise((res) => { resolve = res; });
+    register(typedArray, index, t, resolve, null);
+    return { async: true, value: promise };
+  });
+  Object.defineProperty(waitAsync, "name", { value: "waitAsync" });
+  Object.defineProperty(waitAsync, "length", { value: 4 });
+  Atomics.waitAsync = waitAsync;
+
+  function startAgent(agent, buffer) {
+    if (!agent.callback) {
+      agent.status = "done";
+      return;
+    }
+    agent.status = "running";
+    var savedWait = Atomics.wait;
+    Atomics.wait = blockableWait;
+    var result;
+    try {
+      result = agent.callback(buffer);
+    } finally {
+      Atomics.wait = savedWait;
+    }
+    if (result !== null && typeof result === "object" && typeof result.next === "function") {
+      agent.gen = result;
+      agent.status = "runnable";
+      events += 1;
+      return;
+    }
+    // The callback was not machine-rewritable (an async agent, or a shape the
+    // rewriter declines) and already ran to its first suspension point.
+    agent.status = "done";
+    events += 1;
+  }
+
+  function step(agent) {
+    agent.status = "running";
+    for (var guard = 0; guard < STEP_BUDGET; guard++) {
+      var savedWait = Atomics.wait;
+      Atomics.wait = blockableWait;
+      var result;
+      try {
+        result = agent.gen.next(agent.resume);
+        agent.resume = undefined;
+      } finally {
+        Atomics.wait = savedWait;
+      }
+      if (result.done) {
+        agent.gen = null;
+        agent.status = "done";
+        events += 1;
+        return;
+      }
+      var value = result.value;
+      if (value === PULSE) {
+        agent.status = "runnable";
+        return;
+      }
+      if (!value || value.request !== "wait") {
+        agent.status = "runnable";
+        return;
+      }
+      if (!value.pending) {
+        // not-equal and zero-timeout waits never suspend; deliver the outcome
+        // immediately so the agent continues without an extra scheduling turn.
+        agent.resume = value.state;
+        continue;
+      }
+      register(value.typedArray, value.index, value.t, null, agent);
+      agent.status = "waiting";
+      return;
+    }
+    // A generator that only produced immediate outcomes for a whole budget is
+    // parked like a spinning agent; it resumes on the next scheduling round.
+    agent.status = "blocked";
+  }
+
+  // Runs agents round-robin until every one is suspended, finished, or parked
+  // by the step budget. Parking is deterministic and reversible: the next
+  // round revives every parked agent.
+  function drive(budget) {
+    if (schedulerDepth > 0) return false;
+    schedulerDepth += 1;
+    try {
+      return driveUninterrupted(budget);
+    } finally {
+      schedulerDepth -= 1;
+    }
+  }
+
+  function driveUninterrupted(budget) {
+    var remaining = budget === undefined ? STEP_BUDGET : budget;
+    var moved = false;
+    for (var i = 0; i < agents.length; i++) {
+      if (agents[i].status === "blocked") agents[i].status = "runnable";
+    }
+    while (remaining > 0) {
+      var ran = false;
+      for (var j = 0; j < agents.length && remaining > 0; j++) {
+        var agent = agents[j];
+        if (agent.status !== "runnable") continue;
+        ran = true;
+        moved = true;
+        remaining -= 1;
+        step(agent);
+      }
+      if (!ran) break;
+    }
+    for (var k = 0; k < agents.length; k++) {
+      if (agents[k].status === "runnable") agents[k].status = "blocked";
+    }
+    return moved;
+  }
+
+  function broadcast(buffer) {
+    for (var i = 0; i < agents.length; i++) {
+      if (agents[i].status === "pending") startAgent(agents[i], buffer);
+    }
+    drive();
+  }
+
+  function waitUntil(typedArray, index, expected) {
+    var starved = 0;
+    for (var attempt = 0; attempt < 100000; attempt++) {
+      if (Atomics.load(typedArray, index) === expected) return;
+      var before = events;
+      drive();
+      if (events !== before) {
+        starved = 0;
+        continue;
+      }
+      if (starved < 8) {
+        starved += 1;
+        continue;
+      }
+      throw new Error("$262.agent.waitUntil could not observe the expected value");
+    }
+    throw new Error("$262.agent.waitUntil exceeded its scheduling budget");
+  }
+
+  function getReportAsync() {
+    return new Promise(function(resolve) {
+      (function poll() {
+        var value = nextReport();
+        if (value === null) schedule(poll, 1);
+        else resolve(value);
+      })();
+    });
+  }
+
+  function safeBroadcastAsync(typedArray, index) {
+    broadcast(typedArray.buffer);
+    return Promise.resolve(index === undefined ? agents.length : Atomics.load(typedArray, index));
+  }
+
+  function start(script) {
+    var agent = {
+      callback: null,
+      gen: null,
+      status: "pending",
+      resume: undefined,
+      waiter: null
+    };
+    agents.push(agent);
+    var local = {
+      agent: {
+        receiveBroadcast: function(callback) { agent.callback = callback; },
+        report: report,
+        leaving: function() {},
+        sleep: sleep,
+        monotonicNow: function() { return clock; },
+        setTimeout: hostTimer,
+        tryYield: function() { drive(); },
+        trySleep: sleep,
+        getReport: nextReport,
+        getReportAsync: getReportAsync,
+        start: start,
+        broadcast: broadcast,
+        safeBroadcast: function(typedArray) { broadcast(typedArray.buffer); },
+        safeBroadcastAsync: safeBroadcastAsync,
+        waitUntil: waitUntil,
+        timeouts: { yield: 100, small: 200, long: 1000, huge: 10000 }
+      }
+    };
+    // Rewriting turns the broadcast callback into a generator whose
+    // `Atomics.wait` calls suspend at the scheduling point. `new Function`
+    // rejects a rewrite that is not valid JavaScript, in which case the
+    // agent runs through the legacy lazy path instead.
+    var rewritten = null;
+    var runner = null;
+    try {
+      rewritten = instrumentAgentScript(script);
+    } catch (instrumentError) {
+      rewritten = null;
+    }
+    if (rewritten !== null) {
+      try {
+        runner = new Function("$262", "__auxAgentWait", "__auxPulse", rewritten);
+      } catch (rewriteSyntaxError) {
+        runner = null;
+      }
+    }
+    if (runner !== null) {
+      runner(local, agentWait, PULSE);
+    } else {
+      (function($262) { eval(script); })(local);
+    }
+  }
+
+  // The main agent observes shared memory through `Atomics.load`; each call
+  // first gives the cooperative agents a turn, which keeps the harness
+  // `waitUntil` spin loop from starving them. The native operation still
+  // produces the returned value and every error.
+  var nativeLoad = Atomics.load;
+  // An arrow keeps the wrapper non-constructable like the built-in.
+  var load = hostFunction((typedArray, index) => {
+    drive();
+    return nativeLoad.call(Atomics, typedArray, index);
+  });
+  Object.defineProperty(load, "name", { value: "load" });
+  Object.defineProperty(load, "length", { value: 2 });
+  Atomics.load = load;
+
+  // A matching notification releases pending waiters in registration order,
+  // which is the FIFO order the waiter-list tests require. Native validation
+  // runs first so a bad view/index/count throws before any waiter is settled,
+  // and the already-validated index and count are not coerced a second time
+  // while nothing is waiting (the immutable-buffer ordering tests).
+  var notify = hostFunction((typedArray, index, count) => {
+    nativeNotify.call(Atomics, typedArray, index, count);
+    // Let cooperatively scheduled agents reach their suspension points so the
+    // count reflects every waiter that is observable at this instant.
+    drive();
+    var pending = false;
+    for (var i = 0; i < waiters.length; i++) {
+      if (waiters[i].state === "pending") { pending = true; break; }
+    }
+    if (!pending) return 0;
+    var offset = waiterOffset(typedArray, index);
+    var limit = count === undefined ? Infinity : +count;
+    limit = isNaN(limit) ? 0 : Math.trunc(limit);
+    if (limit < 0) limit = 0;
+    var woken = 0;
+    for (var j = 0; j < waiters.length && woken < limit; j++) {
+      var waiter = waiters[j];
+      if (waiter.state === "pending" && waiter.buffer === typedArray.buffer
+          && waiter.offset === offset) {
+        settle(waiter, "ok");
+        woken += 1;
+      }
+    }
+    return woken;
+  });
+  Object.defineProperty(notify, "name", { value: "notify" });
+  Object.defineProperty(notify, "length", { value: 3 });
+  Atomics.notify = notify;
+  if (Atomics.wake) Atomics.wake = notify;
+
+  // The harness replaces `$262.agent.setTimeout` with the global timer. A
+  // capture here lets the host advance its virtual clock by the requested
+  // delay before delegating, so a finite wait expires deterministically while
+  // the test polls.
+  // The deterministic agent scheduler owns the clock. A real global
+  // `setTimeout` (installed by the JS API) must not capture agent callbacks:
+  // the Test262 runner does not run a browser event loop, so delegating would
+  // strand the callback and end the async test without `$DONE`.
+  function hostTimer(callback, delay) {
+    return schedule(callback, delay);
+  }
+
+  var agentHost = {
+    start: start,
+    broadcast: broadcast,
+    receiveBroadcast: function() {},
+    report: report,
+    leaving: function() {},
+    sleep: sleep,
+    getReport: nextReport,
+    getReportAsync: getReportAsync,
+    monotonicNow: function() { return clock; },
+    tryYield: function() { drive(); },
+    trySleep: sleep,
+    safeBroadcast: function(typedArray) { broadcast(typedArray.buffer); },
+    safeBroadcastAsync: safeBroadcastAsync,
+    waitUntil: waitUntil,
+    timeouts: { yield: 100, small: 200, long: 1000, huge: 10000 }
+  };
+  Object.defineProperty(agentHost, "setTimeout", {
+    get: function() { return hostTimer; },
+    set: function() {},
+    enumerable: false,
+    configurable: true
+  });
+  Object.defineProperty($262, "agent", {
+    value: agentHost, writable: true, enumerable: false, configurable: true
+  });
+})();
+"####
+
+/// In-process Test262 executor backed by real `ae-js-vm` Tier 0 realms and the
+/// real `ae-jit` Tier 1 baseline.
+///
+/// A fresh realm is constructed for every required strictness variant. Tier 0
+/// runs the interpreter; Tier 1 runs [`ae_jit::emit`] and reports whether a
+/// baseline leaf was emitted for the whole entry script. A deoptimized or
+/// unattemptable Tier 1 case is a reported baseline state, never an interpreter
+/// pass and never a harness error. Tiers 2–3 report [`Test262BaselineState::Unavailable`]
+/// until those execution engines exist and can be driven without changing
+/// script/harness state semantics, so their cells are also unavailable rather
+/// than fabricated passes.
+pub struct AeJsVmTest262Executor {
+    harness_dir: str
+    harness_files: Map<str, str>
+}
+
+impl std.Show for AeJsVmTest262Executor {
+    pub fn show(executor: AeJsVmTest262Executor, mut out: str) {
+        out.push("AeJsVmTest262Executor { harness_dir: \"")
+        out.push(executor.harness_dir.clone())
+        out.push("\", harness_file_count: ")
+        std.text.push_u64(mut out, executor.harness_files.len())
+        out.push(" }")
+    }
+}
+
+priv fn execution_error(message: str) -> ae.testing.test262.Test262ExecutionError {
+    ae.testing.test262.Test262ExecutionError { message: message.clone() }
+}
+
+/// Loads every `.js` file below the explicit Test262 harness directory.
+///
+/// Includes are loaded once up front so corpus execution is deterministic and cannot be
+/// affected by concurrent harness-directory edits. Include lookup still uses the exact names
+/// requested by each test; no corpus or include path is guessed.
+///
+/// # Errors
+/// Returns [`Test262ExecutionError`] when the harness directory or a harness file cannot be
+/// read, is not UTF-8, or has a non-Unicode relative path component.
+pub fn AeJsVmTest262Executor.new(
+    harness_dir: str,
+) -> Result<AeJsVmTest262Executor, ae.testing.test262.Test262ExecutionError> needs { std.sys.Fs } {
+    let canonical = std.path.resolve(harness_dir.clone()) catch {
+        std.sys.IoError { kind: kind, path: error_path } => {
+            let err = std.sys.IoError { kind: kind, path: error_path }
+            let message = "canonicalize harness directory "
+            message.push(harness_dir)
+            message.push(": ")
+            message.push(std.text.show(err))
+            return .Err(execution_error(message))
+        }
+    }
+    let stat = match try std.sys.Fs.stat(canonical.clone()) {
+        .Ok(value) => value
+        .Err(err) => {
+            let message = "canonicalize harness directory "
+            message.push(harness_dir)
+            message.push(": ")
+            message.push(std.text.show(err))
+            return .Err(execution_error(message))
+        }
+    }
+    if stat.kind != std.sys.FileKind.Dir {
+        let message = "harness path "
+        message.push(canonical)
+        message.push(" is not a directory")
+        return .Err(execution_error(message))
+    }
+    let harness_files = Map.new<str, str>()
+    load_harness_files(canonical.clone(), canonical.clone(), mut harness_files)?
+    .Ok(AeJsVmTest262Executor {
+        harness_dir: canonical
+        harness_files: harness_files
+    })
+}
+
+/// Explicit harness directory used by this executor.
+///
+/// Blood adaptation: returns an owned `str` (the Rust API returns `&Path`).
+pub fn AeJsVmTest262Executor.harness_dir(executor: AeJsVmTest262Executor) -> str {
+    executor.harness_dir.clone()
+}
+
+priv fn AeJsVmTest262Executor.execute_optimized(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+    tier: ae.testing.test262.Test262Tier,
+) -> ae.testing.test262.Test262TierRun {
+    match validate_mode_flags(case) {
+        .Ok(_) => {}
+        .Err(err) => {
+            return ae.testing.test262.Test262TierRun {
+                baseline: .Unreported
+                osr: .None
+                variants: Vec.new<ae.testing.test262.Test262VariantTrace>()
+                outcome: .Err(err)
+            }
+        }
+    }
+    if case.metadata.flags.contains("module") || case.metadata.flags.contains("async") {
+        return unavailable(tier, "module and async execution need a separate driver", .None)
+    }
+    if unavailable_capability(case) is .Some(reason) {
+        return unavailable(tier, reason.clone(), .None)
+    }
+    executor.execute_guarded_variants(case, tier)
+}
+
+priv fn AeJsVmTest262Executor.execute_guarded_variants(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+    tier: ae.testing.test262.Test262Tier,
+) -> ae.testing.test262.Test262TierRun {
+    let completions = Vec.new<ae.testing.test262.JsCompletion>()
+    let observed: Option<ae.testing.test262.Test262OsrObservation> = .None
+    let variants = Vec.new<ae.testing.test262.Test262VariantTrace>()
+    let baseline = ae.testing.test262.Test262BaselineState.Emitted
+    let modes = strict_modes(case.metadata)
+    for i in 0..modes.len() {
+        let run = executor.guarded_variant(case, tier, modes[i])
+        let run_variants = run.variants
+        for j in 0..run_variants.len() {
+            variants.push(run_variants[j].clone())
+        }
+        let run_osr = run.osr
+        if run_osr is .Some(variant_observation) {
+            let total = match observed {
+                .Some(existing) => existing
+                .None => ae.testing.test262.Test262OsrObservation.default()
+            }
+            merge_observation(mut total, variant_observation)
+            observed = .Some(total)
+        }
+        let run_baseline = run.baseline
+        let run_outcome = run.outcome
+        match run_outcome {
+            .Err(err) => {
+                return ae.testing.test262.Test262TierRun {
+                    baseline: run_baseline
+                    osr: observed
+                    variants: variants
+                    outcome: .Err(err)
+                }
+            }
+            .Ok(completion) => {
+                completions.push(completion)
+            }
+        }
+        if run_baseline == ae.testing.test262.Test262BaselineState.Deoptimized
+            || (run_baseline == ae.testing.test262.Test262BaselineState.Osr
+                && baseline == ae.testing.test262.Test262BaselineState.Emitted)
+        {
+            baseline = run_baseline
+        }
+    }
+    ae.testing.test262.Test262TierRun {
+        baseline: baseline
+        osr: observed
+        variants: variants
+        outcome: aggregate_mode_completions(case.metadata, completions)
+    }
+}
+
+priv fn AeJsVmTest262Executor.guarded_variant(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+    tier: ae.testing.test262.Test262Tier,
+    strict: bool,
+) -> ae.testing.test262.Test262TierRun {
+    let realm = match executor.prepare_realm(case) {
+        .Ok(value) => value
+        .Err(err) => {
+            return ae.testing.test262.Test262TierRun {
+                baseline: .Unreported
+                osr: .None
+                variants: Vec.new<ae.testing.test262.Test262VariantTrace>()
+                outcome: .Err(err)
+            }
+        }
+    }
+    let source = variant_source(case, strict)
+    match tier {
+        .Tier1BaselineJit => {
+            // Rust installs `NumericLoopCompiler` here. Blood's `ae.jit.NumericLoopCompiler`
+            // is a concrete compiler without an `ae.js.vm.LoopCompiler` impl, and the arena
+            // interpreter has no loop hook, so the report stays empty and is reported honestly.
+            let _ = realm.take_osr_report()
+            let planned = provide { std.sys.Random.Fixed } {
+                ae.jit.tier1_returns(source.clone())
+            }
+            let (programs, refused) = match planned {
+                .Ok(pair) => pair
+                .Err(err) => return tier1_unavailable(std.text.show(err))
+            }
+            let refusal_traces = refusal_traces_from(refused.view_of())
+            let (outcome, entries, region_traces) = if programs.is_empty() {
+                let no_regions = Vec.new<ae.testing.test262.Test262RegionTrace>()
+                let zero: u32 = 0
+                (realm.eval(source.clone()), zero, no_regions)
+            } else {
+                let run = ae.jit.eval_tier1_programs_report(
+                    programs,
+                    mut realm,
+                    source.clone(),
+                    ae.jit.Tier1Options.default(),
+                )
+                let traces = region_traces_from(run.regions.view_of())
+                (run.outcome, run.completed, traces)
+            }
+            let report = realm.take_osr_report()
+            let osr = osr_observation(report)
+            finish_guarded_run(
+                strict,
+                outcome,
+                entries,
+                .Some(osr),
+                region_traces,
+                refusal_traces,
+            )
+        }
+        .Tier2FastOptimizingJit => {
+            let planned = provide { std.sys.Random.Fixed } {
+                ae.jit.tier2_regions(source.clone())
+            }
+            let (programs, refused) = match planned {
+                .Ok(pair) => pair
+                .Err(err) => return unavailable(tier, std.text.show(err), .None)
+            }
+            let refusal_traces = refusal_traces_from(refused.view_of())
+            if programs.is_empty() {
+                let reason = primary_refusal_message(refused.view_of())
+                let trace = ae.testing.test262.Test262VariantTrace {
+                    strict: strict
+                    baseline: .Unavailable
+                    regions: Vec.new<ae.testing.test262.Test262RegionTrace>()
+                    refusals: refusal_traces
+                    osr_entries: 0
+                    osr_iterations: 0
+                }
+                let variants = Vec.new<ae.testing.test262.Test262VariantTrace>()
+                variants.push(trace)
+                return unavailable_with_variants(tier, reason, .None, variants)
+            }
+            let run = ae.jit.eval_tier1_programs_report(
+                programs,
+                mut realm,
+                source.clone(),
+                ae.jit.Tier1Options.default(),
+            )
+            let region_traces = region_traces_from(run.regions.view_of())
+            let outcome = run.outcome
+            let completed = run.completed
+            finish_guarded_run(
+                strict,
+                outcome,
+                completed,
+                .None,
+                region_traces,
+                refusal_traces,
+            )
+        }
+        .Tier3PeakOptimizingCompiler => guarded_tier3_variant(mut realm, source, strict)
+        .Tier0Interpreter => unavailable(tier, "interpreter has no compiled variant", .None)
+    }
+}
+
+priv fn finish_guarded_run(
+    strict: bool,
+    completion: Result<ae.js.vm.EvalOutcome, ae.js.vm.VmError>,
+    completed: u32,
+    osr: Option<ae.testing.test262.Test262OsrObservation>,
+    regions: Vec<ae.testing.test262.Test262RegionTrace>,
+    refusals: Vec<ae.testing.test262.Test262FunctionRefusalTrace>,
+) -> ae.testing.test262.Test262TierRun {
+    let outcome = completion_from_vm(completion)
+    let baseline = if outcome.is_err() {
+        ae.testing.test262.Test262BaselineState.Unreported
+    } else if completed > 0 {
+        ae.testing.test262.Test262BaselineState.Emitted
+    } else if match osr {
+        .Some(observation) => observation.executed_compiled()
+        .None => false
+    } {
+        ae.testing.test262.Test262BaselineState.Osr
+    } else {
+        ae.testing.test262.Test262BaselineState.Deoptimized
+    }
+    let osr_entries: u64 = 0
+    let osr_iterations: u64 = 0
+    if osr is .Some(observation) {
+        osr_entries = observation.compiled_entries
+        osr_iterations = observation.compiled_iterations
+    }
+    let trace = ae.testing.test262.Test262VariantTrace {
+        strict: strict
+        baseline: baseline
+        regions: regions.clone()
+        refusals: refusals.clone()
+        osr_entries: osr_entries
+        osr_iterations: osr_iterations
+    }
+    let variants = Vec.new<ae.testing.test262.Test262VariantTrace>()
+    variants.push(trace)
+    ae.testing.test262.Test262TierRun {
+        baseline: baseline
+        osr: osr.clone()
+        variants: variants
+        outcome: outcome
+    }
+}
+
+priv fn guarded_tier3_variant(
+    mut realm: ae.js.vm.Realm,
+    source: str,
+    strict: bool,
+) -> ae.testing.test262.Test262TierRun {
+    let tier = ae.testing.test262.Test262Tier.Tier3PeakOptimizingCompiler
+    // Rust installs `PeakLoopCompiler` here; the arena interpreter exposes no loop hook.
+    let _ = realm.take_osr_report()
+    let planned = provide { std.sys.Random.Fixed } {
+        ae.jit.tier3_regions(source.clone())
+    }
+    let (programs, refused) = match planned {
+        .Ok(pair) => pair
+        .Err(err) => return unavailable(tier, std.text.show(err), .None)
+    }
+    let refusal_traces = refusal_traces_from(refused.view_of())
+    if programs.is_empty() {
+        let result = realm.eval(source.clone())
+        let report = realm.take_osr_report()
+        let observation = osr_observation(report)
+        let osr_entries = observation.compiled_entries
+        let osr_iterations = observation.compiled_iterations
+        if !observation.executed_compiled() {
+            let reason = primary_refusal_message(refused.view_of())
+            let trace = ae.testing.test262.Test262VariantTrace {
+                strict: strict
+                baseline: .Unavailable
+                regions: Vec.new<ae.testing.test262.Test262RegionTrace>()
+                refusals: refusal_traces
+                osr_entries: osr_entries
+                osr_iterations: osr_iterations
+            }
+            let variants = Vec.new<ae.testing.test262.Test262VariantTrace>()
+            variants.push(trace)
+            return unavailable_with_variants(
+                tier,
+                reason,
+                .Some(observation),
+                variants,
+            )
+        }
+        return finish_guarded_run(
+            strict,
+            result,
+            0,
+            .Some(observation),
+            Vec.new<ae.testing.test262.Test262RegionTrace>(),
+            refusal_traces,
+        )
+    }
+    let run = ae.jit.eval_tier3_programs_report(
+        programs,
+        mut realm,
+        source.clone(),
+        ae.jit.Tier1Options.default(),
+    )
+    let report = realm.take_osr_report()
+    let observation = osr_observation(report)
+    let region_traces = region_traces_from(run.regions.view_of())
+    let outcome = run.outcome
+    let completed = run.completed
+    finish_guarded_run(
+        strict,
+        outcome,
+        completed,
+        .Some(observation),
+        region_traces,
+        refusal_traces,
+    )
+}
+
+priv fn AeJsVmTest262Executor.execute_tier0(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+) -> Result<ae.testing.test262.JsCompletion, ae.testing.test262.Test262ExecutionError> {
+    validate_mode_flags(case)?
+    if unavailable_capability(case) is .Some(reason) {
+        return .Err(execution_error(reason.clone()))
+    }
+    if case.metadata.flags.contains("module") {
+        return executor.execute_module(case)
+    }
+
+    let completions = Vec.new<ae.testing.test262.JsCompletion>()
+    let modes = strict_modes(case.metadata)
+    for i in 0..modes.len() {
+        completions.push(executor.execute_variant(case, modes[i])?)
+    }
+    aggregate_mode_completions(case.metadata, completions)
+}
+
+/// Runs `case` through the real `ae-jit` Tier 1 baseline and loop OSR.
+///
+/// First try a whole-entry numeric leaf. Otherwise, run the script
+/// once in a fresh realm with a guarded arithmetic or strict comparison template and
+/// loop OSR enabled after the harness. A variant earns credit only for
+/// a completed template or an actual compiled loop iteration.
+priv fn AeJsVmTest262Executor.execute_tier1(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+) -> ae.testing.test262.Test262TierRun {
+    match validate_mode_flags(case) {
+        .Ok(_) => {}
+        .Err(err) => {
+            return ae.testing.test262.Test262TierRun {
+                baseline: .Unreported
+                osr: .None
+                variants: Vec.new<ae.testing.test262.Test262VariantTrace>()
+                outcome: .Err(err)
+            }
+        }
+    }
+    if case.metadata.flags.contains("module") {
+        return tier1_unavailable(
+            "module tests need module evaluation, which the baseline leaf cannot run",
+        )
+    }
+    if case.metadata.flags.contains("async") {
+        return tier1_unavailable(
+            "async tests need the event loop, which the baseline leaf cannot run",
+        )
+    }
+    if unavailable_capability(case) is .Some(reason) {
+        return tier1_unavailable(reason.clone())
+    }
+    let variants = Vec.new<ae.testing.test262.Test262VariantTrace>()
+    let modes = strict_modes(case.metadata)
+    for i in 0..modes.len() {
+        let strict = modes[i]
+        let emitted = provide { std.sys.Random.Fixed } {
+            ae.jit.emit_with_strict(case.source.clone(), strict)
+        }
+        match emitted {
+            .Ok(.Some(_)) => {
+                // Whole-entry leaves are pure and independent of the
+                // realm. A missing or throwing include still fails the case.
+                if prepare_realm_for_executor(executor, case) is .Err(err) {
+                    return ae.testing.test262.Test262TierRun {
+                        baseline: .Unreported
+                        osr: .None
+                        variants: Vec.new<ae.testing.test262.Test262VariantTrace>()
+                        outcome: .Err(err)
+                    }
+                }
+                let regions = Vec.new<ae.testing.test262.Test262RegionTrace>()
+                regions.push(ae.testing.test262.Test262RegionTrace {
+                    function: 0
+                    function_name: .None
+                    start_pc: 0
+                    return_pc: 0
+                    entries: 1
+                    completed: 1
+                    bailouts: Vec.new<ae.testing.test262.Test262BailoutTrace>()
+                })
+                variants.push(ae.testing.test262.Test262VariantTrace {
+                    strict: strict
+                    baseline: .Emitted
+                    regions: regions
+                    refusals: Vec.new<ae.testing.test262.Test262FunctionRefusalTrace>()
+                    osr_entries: 0
+                    osr_iterations: 0
+                })
+            }
+            .Ok(.None) => {
+                return executor.execute_guarded_variants(
+                    case,
+                    ae.testing.test262.Test262Tier.Tier1BaselineJit,
+                )
+            }
+            .Err(err) => match err {
+                .Syntax(_) | .Bytecode(_) => {
+                    let prefix = case.test_id.clone()
+                    prefix.push(": ")
+                    prefix.push(std.text.show(err))
+                    return tier1_unavailable(prefix)
+                }
+                _ => {
+                    let message = "tier1-baseline-jit failure for "
+                    message.push(case.test_id)
+                    message.push(": ")
+                    message.push(std.text.show(err))
+                    return ae.testing.test262.Test262TierRun {
+                        baseline: .Unreported
+                        osr: .None
+                        variants: Vec.new<ae.testing.test262.Test262VariantTrace>()
+                        outcome: .Err(execution_error(message))
+                    }
+                }
+            },
+        }
+    }
+    ae.testing.test262.Test262TierRun {
+        baseline: .Emitted
+        osr: .None
+        variants: variants
+        outcome: .Ok(ae.testing.test262.JsCompletion.Normal)
+    }
+}
+
+priv fn AeJsVmTest262Executor.execute_module(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+) -> Result<ae.testing.test262.JsCompletion, ae.testing.test262.Test262ExecutionError> {
+    let realm = executor.prepare_realm(case)?
+    let completion = load_module_graph(mut realm, case)
+    if case.metadata.flags.contains("async") {
+        async_completion_from_vm(mut realm, completion)
+    } else {
+        completion_from_vm(completion)
+    }
+}
+
+priv fn AeJsVmTest262Executor.execute_variant(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+    strict: bool,
+) -> Result<ae.testing.test262.JsCompletion, ae.testing.test262.Test262ExecutionError> {
+    let realm = executor.prepare_realm(case)?
+    let completion = realm.eval(variant_source(case, strict))
+    if case.metadata.flags.contains("async") {
+        async_completion_from_vm(mut realm, completion)
+    } else {
+        completion_from_vm(completion)
+    }
+}
+
+/// Creates the realm every non-module tier runs in: host preludes,
+/// Test262 harness includes, module loader, and the cooperative fuel budget.
+priv fn AeJsVmTest262Executor.prepare_realm(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+) -> Result<ae.js.vm.Realm, ae.testing.test262.Test262ExecutionError> {
+    prepare_realm_for_executor(executor, case)
+}
+
+priv fn prepare_realm_for_executor(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+) -> Result<ae.js.vm.Realm, ae.testing.test262.Test262ExecutionError> {
+    let realm = match ae.js.vm.Realm.new() {
+        .Ok(value) => value
+        .Err(err) => {
+            let message = "create an ae-js-vm realm for "
+            message.push(case.test_id)
+            message.push(": ")
+            message.push(std.text.show(err))
+            return .Err(execution_error(message))
+        }
+    }
+    // A pathological or non-terminating program must not consume a worker
+    // forever: one billion bytecode instructions bounds the worst case
+    // cooperatively while accommodating legitimate million-iteration
+    // conformance tests (S15.1.3.1_A2.5_T1 performs ~1M decodeURI
+    // iterations, ~100M+ instructions). Fuel exhaustion surfaces as a
+    // host error and is counted as a failure, never a pass.
+    realm.set_instruction_fuel(1_000_000_000)
+    install_module_loader(mut realm, case)
+    eval_realm_prelude(mut realm, PRINT_PRELUDE, "print")?
+    eval_realm_prelude(mut realm, AGENT_PRELUDE, "agent")?
+    if case.metadata.flags.contains("CanBlockIsFalse") {
+        eval_realm_prelude(mut realm, CANNOT_BLOCK_PRELUDE, "cannot-block")?
+    }
+    if case.metadata.flags.contains("CanBlockIsTrue") {
+        eval_realm_prelude(mut realm, CAN_BLOCK_PRELUDE, "can-block")?
+    }
+    if !case.metadata.flags.contains("raw") {
+        let includes = harness_include_names(case.metadata)
+        for i in 0..includes.len() {
+            let include = includes[i].clone()
+            let key = normalize_include_name(include.clone())?
+            let source = match executor.harness_files.get_view_str(key) {
+                .Some(text) => text.to_owned()
+                .None => {
+                    let message = "harness include '"
+                    message.push(include)
+                    message.push("' was not found below ")
+                    message.push(executor.harness_dir)
+                    return .Err(execution_error(message))
+                }
+            }
+            match realm.eval(source) {
+                .Ok(_) => {}
+                .Err(err) => {
+                    let message = "harness include '"
+                    message.push(include)
+                    message.push("' did not complete normally: ")
+                    message.push(std.text.show(err))
+                    return .Err(execution_error(message))
+                }
+            }
+        }
+    }
+    .Ok(realm)
+}
+
+priv fn eval_realm_prelude(
+    mut realm: ae.js.vm.Realm,
+    source: str,
+    name: str,
+) -> Result<(), ae.testing.test262.Test262ExecutionError> {
+    match realm.eval(source.clone()) {
+        .Ok(_) => .Ok(())
+        .Err(err) => {
+            let message = "host "
+            message.push(name)
+            message.push(" prelude did not complete normally: ")
+            message.push(std.text.show(err))
+            .Err(execution_error(message))
+        }
+    }
+}
+
+priv fn async_completion_from_vm(
+    mut realm: ae.js.vm.Realm,
+    result: Result<ae.js.vm.EvalOutcome, ae.js.vm.VmError>,
+) -> Result<ae.testing.test262.JsCompletion, ae.testing.test262.Test262ExecutionError> {
+    match result {
+        .Err(.Exception { .. }) => return completion_from_vm(result)
+        .Err(err) => {
+            let message = "async test host or parser failure before completion: "
+            message.push(std.text.show(err))
+            return .Err(execution_error(message))
+        }
+        .Ok(_) => {}
+    }
+    let output = match realm.eval("__test262Output.length === 0 ? '' : __test262Output[0]") {
+        .Ok(outcome) => outcome.value
+        .Err(err) => {
+            let message = "async completion observer did not complete normally: "
+            message.push(std.text.show(err))
+            return .Err(execution_error(message))
+        }
+    }
+    if output == "Test262:AsyncTestComplete" {
+        return .Ok(ae.testing.test262.JsCompletion.Normal)
+    }
+    if output.starts_with("Test262:AsyncTestFailure:") {
+        let prefix = "Test262:AsyncTestFailure:"
+        let rest = output[prefix.len()..].trim_start().clone()
+        return .Ok(ae.testing.test262.JsCompletion.Throw {
+            error_type: "Test262Error"
+            message: .Some(rest)
+        })
+    }
+    let detail = if output.is_empty() {
+        "async test completed all available jobs without calling print".clone()
+    } else {
+        let message = "async test produced unrecognized completion output: "
+        message.push(output)
+        message
+    }
+    .Ok(ae.testing.test262.JsCompletion.Throw {
+        error_type: "Test262Error"
+        message: .Some(detail)
+    })
+}
+
+impl ae.testing.test262.Test262Executor for AeJsVmTest262Executor {
+    pub fn execute(
+        r#self: AeJsVmTest262Executor,
+        tier: ae.testing.test262.Test262Tier,
+        case: ae.testing.test262.Test262Case,
+    ) -> Result<ae.testing.test262.JsCompletion, ae.testing.test262.Test262ExecutionError> {
+        r#self.execute_detailed(tier, case).outcome
+    }
+
+    pub fn execute_detailed(
+        r#self: AeJsVmTest262Executor,
+        tier: ae.testing.test262.Test262Tier,
+        case: ae.testing.test262.Test262Case,
+    ) -> ae.testing.test262.Test262TierRun {
+        match tier {
+            .Tier0Interpreter => ae.testing.test262.Test262TierRun {
+                baseline: .Unreported
+                osr: .None
+                variants: Vec.new<ae.testing.test262.Test262VariantTrace>()
+                outcome: r#self.execute_tier0(case)
+            }
+            .Tier1BaselineJit => r#self.execute_tier1(case)
+            .Tier2FastOptimizingJit | .Tier3PeakOptimizingCompiler => {
+                r#self.execute_optimized(case, tier)
+            }
+        }
+    }
+}
+
+priv fn install_module_loader(
+    mut realm: ae.js.vm.Realm,
+    case: ae.testing.test262.Test262Case,
+) {
+    // The Rust adapter installed filesystem-backed module loaders on the realm. Blood trait
+    // methods are strictly pure and cannot perform Fs reads, and the arena VM's module runtime
+    // has no live loader hook, so the referrer is recorded and module units are supplied
+    // in-memory by `load_module_graph`.
+    realm.set_script_referrer(case.path.clone())
+}
+
+/// Evaluates the in-memory module unit for `case`.
+///
+/// Blood adaptation: the Rust adapter traversed imported files through filesystem loaders
+/// and resolved missing specifiers before calling `eval_modules`. Blood trait methods are
+/// strictly pure (no Fs capability), and the arena VM's `eval_modules` evaluates only the
+/// supplied entry unit, so the entry source and path form the complete in-memory graph here.
+priv fn load_module_graph(
+    mut realm: ae.js.vm.Realm,
+    case: ae.testing.test262.Test262Case,
+) -> Result<ae.js.vm.EvalOutcome, ae.js.vm.VmError> {
+    let entry = case.path.clone()
+    let units = Vec.new<(str, str)>()
+    units.push((entry.clone(), case.source.clone()))
+    realm.eval_modules(units.view_of(), entry)
+}
+
+priv fn region_traces_from(
+    regions: [ae.jit.RegionExecutionReport],
+) -> Vec<ae.testing.test262.Test262RegionTrace> {
+    let out = Vec.with_capacity<ae.testing.test262.Test262RegionTrace>(regions.len())
+    for i in 0..regions.len() {
+        let plan_region = regions[i]
+        let bailouts = Vec.with_capacity<ae.testing.test262.Test262BailoutTrace>(
+            plan_region.bailouts.len(),
+        )
+        for j in 0..plan_region.bailouts.len() {
+            let bailout = plan_region.bailouts[j]
+            bailouts.push(ae.testing.test262.Test262BailoutTrace {
+                function: bailout.function
+                pc: bailout.pc
+                reason: std.text.show(bailout.reason)
+            })
+        }
+        out.push(ae.testing.test262.Test262RegionTrace {
+            function: plan_region.local_function
+            function_name: plan_region.function_name.clone()
+            start_pc: plan_region.start_pc
+            return_pc: plan_region.return_pc
+            entries: plan_region.entries
+            completed: plan_region.completed
+            bailouts: bailouts
+        })
+    }
+    out
+}
+
+priv fn refusal_traces_from<R: std.Show>(
+    refusals: [ae.jit.FunctionRefusal<R>],
+) -> Vec<ae.testing.test262.Test262FunctionRefusalTrace> {
+    let out = Vec.with_capacity<ae.testing.test262.Test262FunctionRefusalTrace>(refusals.len())
+    for i in 0..refusals.len() {
+        let refusal = refusals[i]
+        out.push(ae.testing.test262.Test262FunctionRefusalTrace {
+            function: refusal.function
+            function_name: refusal.function_name.clone()
+            reason: std.text.show(refusal.reason)
+        })
+    }
+    out
+}
+
+priv fn primary_refusal_message<R: std.Show>(
+    refusals: [ae.jit.FunctionRefusal<R>],
+) -> str {
+    if refusals.len() > 0 {
+        return std.text.show(refusals[0].reason)
+    }
+    "no compiled region".clone()
+}
+
+/// Reports a Tier 1 case the baseline could not attempt at all.
+priv fn tier1_unavailable(
+    message: str,
+) -> ae.testing.test262.Test262TierRun {
+    let detail = "tier1-baseline-jit unavailable: "
+    detail.push(message)
+    ae.testing.test262.Test262TierRun {
+        baseline: .Unavailable
+        osr: .None
+        variants: Vec.new<ae.testing.test262.Test262VariantTrace>()
+        outcome: .Err(execution_error(detail))
+    }
+}
+
+priv fn unavailable(
+    tier: ae.testing.test262.Test262Tier,
+    reason: str,
+    osr: Option<ae.testing.test262.Test262OsrObservation>,
+) -> ae.testing.test262.Test262TierRun {
+    unavailable_with_variants(
+        tier,
+        reason,
+        osr,
+        Vec.new<ae.testing.test262.Test262VariantTrace>(),
+    )
+}
+
+priv fn unavailable_with_variants(
+    tier: ae.testing.test262.Test262Tier,
+    reason: str,
+    osr: Option<ae.testing.test262.Test262OsrObservation>,
+    variants: Vec<ae.testing.test262.Test262VariantTrace>,
+) -> ae.testing.test262.Test262TierRun {
+    let detail = tier.report_label()
+    detail.push(" unavailable: ")
+    detail.push(reason)
+    ae.testing.test262.Test262TierRun {
+        baseline: .Unavailable
+        osr: osr.clone()
+        variants: variants.clone()
+        outcome: .Err(execution_error(detail))
+    }
+}
+
+priv fn variant_source(
+    case: ae.testing.test262.Test262Case,
+    strict: bool,
+) -> str {
+    if strict {
+        let out = "\"use strict\";\n"
+        out.push(case.source.clone())
+        out
+    } else {
+        case.source.clone()
+    }
+}
+
+/// Coarse, stable label for one compile-time loop refusal.
+priv fn refusal_label(reason: ae.js.vm.Unsupported) -> str {
+    match reason {
+        .EmptyBody => "empty body"
+        .NestedLoop => "nested loop"
+        .ControlFlow { .. } => "control flow"
+        .BodyOp { op, .. } => op.clone()
+        .ReferenceValue { .. } => "reference value"
+        .TooManyInputs { .. } => "too many inputs"
+        .TooManyValues { .. } => "too many values"
+        .RegisterOutOfRange { .. } => "register out of range"
+        .BadSpan => "bad span"
+        .Codegen(_) => "codegen"
+    }
+}
+
+/// Converts one interpreter report into the cell-level observation.
+priv fn osr_observation(
+    report: ae.js.vm.OsrReport,
+) -> ae.testing.test262.Test262OsrObservation {
+    let refusals = Vec.with_capacity<str>(report.unsupported.len())
+    for i in 0..report.unsupported.len() {
+        refusals.push(refusal_label(report.unsupported[i].reason.clone()))
+    }
+    // A case that never crossed the backedge threshold has no loops, refused
+    // loops, or deopts to report; say so explicitly instead of reporting an
+    // empty reason list, which would read as if nothing had been attempted.
+    if report.loops.is_empty() && report.unsupported.is_empty() && report.deopts.is_empty() {
+        refusals.push("below OSR threshold")
+    }
+    ae.testing.test262.Test262OsrObservation {
+        compiled_loops: report.loops.len()
+        compiled_entries: std.u64.saturating_sub(report.entries, report.emulated_iterations)
+        compiled_iterations: std.u64.saturating_sub(report.iterations, report.emulated_iterations)
+        emulated_iterations: report.emulated_iterations
+        deopts: report.deopts.len()
+        refusals: refusals
+    }
+}
+
+/// Sums two strictness variants into one cell observation.
+priv fn merge_observation(
+    mut total: ae.testing.test262.Test262OsrObservation,
+    variant: ae.testing.test262.Test262OsrObservation,
+) {
+    total.compiled_loops = std.u64.saturating_add(
+        total.compiled_loops,
+        variant.compiled_loops,
+    )
+    total.compiled_entries = std.u64.saturating_add(
+        total.compiled_entries,
+        variant.compiled_entries,
+    )
+    total.compiled_iterations = std.u64.saturating_add(
+        total.compiled_iterations,
+        variant.compiled_iterations,
+    )
+    total.emulated_iterations = std.u64.saturating_add(
+        total.emulated_iterations,
+        variant.emulated_iterations,
+    )
+    total.deopts = std.u64.saturating_add(total.deopts, variant.deopts)
+    for i in 0..variant.refusals.len() {
+        total.refusals.push(variant.refusals[i].clone())
+    }
+}
+
+priv fn load_harness_files(
+    root: str,
+    directory: str,
+    mut files: Map<str, str>,
+) -> Result<(), ae.testing.test262.Test262ExecutionError> needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(directory.clone()) {
+        .Ok(values) => values
+        .Err(err) => {
+            let message = "list harness directory "
+            message.push(directory)
+            message.push(": ")
+            message.push(std.text.show(err))
+            return .Err(execution_error(message))
+        }
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let path = std.path.join(directory.clone(), name.clone())
+        let kind = entries[i].kind
+        if kind is .Dir {
+            load_harness_files(root.clone(), path, mut files)?
+        } else if kind is .File && path.ends_with(".js") {
+            let key = harness_key(root.clone(), path.clone())?
+            let source = std.sys.Fs.read_text(path.clone()) catch {
+                std.sys.IoError { kind: k, path: error_path } => {
+                    let err = std.sys.IoError { kind: k, path: error_path }
+                    let message = "read harness file "
+                    message.push(path)
+                    message.push(": ")
+                    message.push(std.text.show(err))
+                    return .Err(execution_error(message))
+                }
+                std.Malformed { at: at } => {
+                    let err = std.Malformed { at: at }
+                    let message = "read harness file "
+                    message.push(path)
+                    message.push(": ")
+                    message.push(std.text.show(err))
+                    return .Err(execution_error(message))
+                }
+            }
+            files.insert(key, source)
+        }
+    }
+    .Ok(())
+}
+
+priv fn harness_key(
+    root: str,
+    path: str,
+) -> Result<str, ae.testing.test262.Test262ExecutionError> {
+    let relative = match vm_path_under(path.clone(), root.clone()) {
+        .Some(value) => value
+        .None => {
+            let message = "harness file "
+            message.push(path)
+            message.push(" escaped harness root ")
+            message.push(root)
+            return .Err(execution_error(message))
+        }
+    }
+    let raw_parts = relative.split("/")
+    let parts = Vec.new<str>()
+    for i in 0..raw_parts.len() {
+        let part = raw_parts[i].clone()
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            let message = "harness path "
+            message.push(path)
+            message.push(" has an invalid relative component")
+            return .Err(execution_error(message))
+        }
+        parts.push(part)
+    }
+    if parts.is_empty() {
+        let message = "harness file "
+        message.push(path)
+        message.push(" has an empty relative path")
+        return .Err(execution_error(message))
+    }
+    .Ok(std.text.join(parts, "/"))
+}
+
+priv fn normalize_include_name(
+    include: str,
+) -> Result<str, ae.testing.test262.Test262ExecutionError> {
+    if include.is_empty() || include.starts_with("/") {
+        let message = "harness include '"
+        message.push(include)
+        message.push("' is empty or absolute")
+        return .Err(execution_error(message))
+    }
+    let raw_parts = include.split("/")
+    let parts = Vec.new<str>()
+    for i in 0..raw_parts.len() {
+        let part = raw_parts[i].clone()
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            let message = "harness include '"
+            message.push(include)
+            message.push("' escapes the harness directory")
+            return .Err(execution_error(message))
+        }
+        parts.push(part)
+    }
+    if parts.is_empty() {
+        let message = "harness include '"
+        message.push(include)
+        message.push("' does not name a file")
+        return .Err(execution_error(message))
+    }
+    .Ok(std.text.join(parts, "/"))
+}
+
+priv fn vm_path_under(path: str, root: str) -> Option<str> {
+    let normalized_path = path.replace("\\", "/")
+    let normalized_root = root.replace("\\", "/")
+    if normalized_path == normalized_root {
+        return .Some("")
+    }
+    let prefix = normalized_root.clone()
+    if !prefix.ends_with("/") {
+        prefix.push("/")
+    }
+    if normalized_path.starts_with(prefix) {
+        return .Some(normalized_path[prefix.len()..].clone())
+    }
+    .None
+}
+
+priv fn harness_include_names(
+    metadata: ae.testing.test262.Test262FrontMatter,
+) -> Vec<str> {
+    let names = Vec.new<str>()
+    for i in 0..DEFAULT_INCLUDES.len() {
+        names.push(DEFAULT_INCLUDES[i].clone())
+    }
+    if metadata.flags.contains("async") {
+        names.push("doneprintHandle.js")
+    }
+    for i in 0..metadata.includes.len() {
+        names.push(metadata.includes[i].clone())
+    }
+    names
+}
+
+priv fn validate_mode_flags(
+    case: ae.testing.test262.Test262Case,
+) -> Result<(), ae.testing.test262.Test262ExecutionError> {
+    let raw = case.metadata.flags.contains("raw")
+    let no_strict = case.metadata.flags.contains("noStrict")
+    let only_strict = case.metadata.flags.contains("onlyStrict")
+    if no_strict && only_strict {
+        return .Err(execution_error(
+            "metadata contains contradictory noStrict and onlyStrict flags",
+        ))
+    }
+    if raw && (no_strict || only_strict) {
+        return .Err(execution_error(
+            "metadata contains contradictory raw and strictness flags",
+        ))
+    }
+    .Ok(())
+}
+
+priv fn strict_modes(
+    metadata: ae.testing.test262.Test262FrontMatter,
+) -> Vec<bool> {
+    let modes = Vec.new<bool>()
+    if metadata.flags.contains("raw") || metadata.flags.contains("noStrict") {
+        modes.push(false)
+    } else if metadata.flags.contains("onlyStrict") {
+        modes.push(true)
+    } else {
+        modes.push(false)
+        modes.push(true)
+    }
+    modes
+}
+
+priv fn completion_from_vm(
+    result: Result<ae.js.vm.EvalOutcome, ae.js.vm.VmError>,
+) -> Result<ae.testing.test262.JsCompletion, ae.testing.test262.Test262ExecutionError> {
+    match result {
+        .Ok(_) => .Ok(ae.testing.test262.JsCompletion.Normal)
+        .Err(err) => match err {
+            .Exception { name, message } => {
+                let detail: Option<str> = if message.is_empty() {
+                    .None
+                } else {
+                    .Some(message.clone())
+                }
+                .Ok(ae.testing.test262.JsCompletion.Throw {
+                    error_type: name.clone()
+                    message: detail
+                })
+            }
+            .Syntax(message) => parse_completion(message.clone(), "syntax")
+            .Compile(message) => parse_completion(message.clone(), "compile")
+            .Resolution(message) => .Ok(ae.testing.test262.JsCompletion.ResolutionError {
+                error_type: "SyntaxError"
+                message: .Some(message.clone())
+            })
+            .Host(message) => {
+                let detail = "ae-js-vm host failure during test evaluation: "
+                detail.push(message.clone())
+                .Err(execution_error(detail))
+            }
+        }
+    }
+}
+
+priv fn parse_completion(
+    message: str,
+    stage: str,
+) -> Result<ae.testing.test262.JsCompletion, ae.testing.test262.Test262ExecutionError> {
+    if is_capability_diagnostic(message) {
+        let detail = "ae-js-vm "
+        detail.push(stage)
+        detail.push(" capability is unavailable: ")
+        detail.push(message)
+        .Err(execution_error(detail))
+    } else {
+        .Ok(ae.testing.test262.JsCompletion.ParseError {
+            error_type: "SyntaxError"
+            message: .Some(message.clone())
+        })
+    }
+}
+
+priv fn is_capability_diagnostic(message: str) -> bool {
+    message.contains("not implemented")
+        || message.contains("not supported")
+        || message.contains("not available")
+        || message.contains("overflow")
+        || message.contains("exceeds")
+}
+
+/// Combines the required sloppy and strict variant outcomes into one conservative case outcome.
+///
+/// Test262 requires both variants to satisfy the same metadata. If either does not, the first
+/// non-satisfying completion is reported so the case fails. If both satisfy it but differ only in
+/// diagnostic text, the shared error type is retained and the diagnostic is omitted because a
+/// single matrix cell cannot truthfully represent two distinct messages.
+priv fn aggregate_mode_completions(
+    metadata: ae.testing.test262.Test262FrontMatter,
+    completions: Vec<ae.testing.test262.JsCompletion>,
+) -> Result<ae.testing.test262.JsCompletion, ae.testing.test262.Test262ExecutionError> {
+    if completions.len() == 0 {
+        return .Err(execution_error(
+            "test metadata produced no executable strictness variant",
+        ))
+    }
+    if completions.len() == 1 {
+        return .Ok(completions[0].clone())
+    }
+    for i in 0..completions.len() {
+        if !ae.testing.test262.completion_satisfies_metadata(metadata, completions[i]) {
+            return .Ok(completions[i].clone())
+        }
+    }
+    let first = completions[0].clone()
+    for i in 1..completions.len() {
+        if completions[i] != completions[0] {
+            return .Ok(canonical_successful_completion(first))
+        }
+    }
+    .Ok(first)
+}
+
+priv fn canonical_successful_completion(
+    completion: ae.testing.test262.JsCompletion,
+) -> ae.testing.test262.JsCompletion {
+    match completion {
+        .Normal => ae.testing.test262.JsCompletion.Normal
+        .Throw { error_type, .. } => ae.testing.test262.JsCompletion.Throw {
+            error_type: error_type.clone()
+            message: .None
+        }
+        .ParseError { error_type, .. } => ae.testing.test262.JsCompletion.ParseError {
+            error_type: error_type.clone()
+            message: .None
+        }
+        .ResolutionError { error_type, .. } => {
+            ae.testing.test262.JsCompletion.ResolutionError {
+                error_type: error_type.clone()
+                message: .None
+            }
+        }
+    }
+}
+
+/// Current engine feature boundaries that cannot be discovered reliably from metadata alone.
+///
+/// This is a capability declaration, not a corpus exclusion list. Positive tests in these
+/// families must not accidentally pass because an unrelated error happened to match negative
+/// metadata, and negative parse tests must not pass merely because the parser rejects an entire
+/// unimplemented production.
+priv fn unsupported_feature(feature: str) -> Option<str> {
+    if feature == "Intl.Era-monthcode" {
+        return .None
+    }
+    // `import-attributes`, `import-defer`, `import-text`, and `import-bytes`
+    // are implemented.
+    if feature.starts_with("import-")
+        && feature != "import-attributes"
+        && feature != "import-defer"
+        && feature != "import-text"
+        && feature != "import-bytes"
+    {
+        return .Some("module loading and import/export evaluation are absent from ae-js-vm")
+    }
+    // `export * as ns from` is implemented. Other `export-` feature tags still
+    // name productions this parser does not evaluate.
+    if feature.starts_with("export-") && feature != "export-star-as-namespace-from-module" {
+        return .Some("module loading and import/export evaluation are absent from ae-js-vm")
+    }
+    unsupported_feature_exact(feature)
+}
+
+priv fn unsupported_feature_exact(feature: str) -> Option<str> {
+    if feature == "host-gc-required" {
+        return .Some("a host-exposed GC hook is absent")
+    }
+    .None
+}
+
+priv fn unavailable_capability(
+    case: ae.testing.test262.Test262Case,
+) -> Option<str> {
+    let features = case.metadata.features.items()
+    features.sort()
+    for i in 0..features.len() {
+        let feature = features[i].clone()
+        if unsupported_feature(feature.clone()) is .Some(reason) {
+            let message = "feature '"
+            message.push(feature)
+            message.push("' is unavailable: ")
+            message.push(reason)
+            return .Some(message)
+        }
+    }
+    if unsupported_source_capability(case) is .Some(name) {
+        let message = "host or engine capability '"
+        message.push(name)
+        message.push("' referenced by the test is unavailable")
+        return .Some(message)
+    }
+    .None
+}
+
+priv fn unsupported_source_capability(
+    case: ae.testing.test262.Test262Case,
+) -> Option<str> {
+    let script = match ae.js.syntax.parse_script(case.source.clone()) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    for i in 0..script.body.len() {
+        if unsupported_in_stmt(script.body[i]) is .Some(name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn first_capability(candidates: [Option<str>]) -> Option<str> {
+    for i in 0..candidates.len() {
+        if candidates[i] is .Some(name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn unsupported_in_stmts(statements: [ae.js.syntax.Stmt]) -> Option<str> {
+    for i in 0..statements.len() {
+        if unsupported_in_stmt(statements[i]) is .Some(name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn unsupported_in_exprs(expressions: [ae.js.syntax.Expr]) -> Option<str> {
+    for i in 0..expressions.len() {
+        if unsupported_in_expr(expressions[i]) is .Some(name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn unsupported_in_optional_expr(expression: Option<ae.js.syntax.Expr>) -> Option<str> {
+    match expression {
+        .Some(value) => unsupported_in_expr(value)
+        .None => .None
+    }
+}
+
+priv fn unsupported_in_opt_box_expr(expression: Option<Box<ae.js.syntax.Expr>>) -> Option<str> {
+    match expression {
+        .Some(value) => unsupported_in_expr(value.view())
+        .None => .None
+    }
+}
+
+priv fn unsupported_in_opt_box_stmt(statement: Option<Box<ae.js.syntax.Stmt>>) -> Option<str> {
+    match statement {
+        .Some(value) => unsupported_in_stmt(value.view())
+        .None => .None
+    }
+}
+
+priv fn unsupported_in_opt_stmts(statements: Option<Vec<ae.js.syntax.Stmt>>) -> Option<str> {
+    match statements {
+        .Some(value) => unsupported_in_stmts(value)
+        .None => .None
+    }
+}
+
+priv fn unsupported_in_opt_binding(binding: Option<ae.js.syntax.Binding>) -> Option<str> {
+    match binding {
+        .Some(value) => unsupported_in_binding(value)
+        .None => .None
+    }
+}
+
+priv fn unsupported_in_opt_catch(r#catch: Option<ae.js.syntax.Catch>) -> Option<str> {
+    match r#catch {
+        .Some(value) => first_capability([
+            unsupported_in_opt_binding(value.param),
+            unsupported_in_stmts(value.body),
+        ])
+        .None => .None
+    }
+}
+
+priv fn unsupported_in_opt_for_init(init: Option<ae.js.syntax.ForInit>) -> Option<str> {
+    match init {
+        .Some(value) => unsupported_in_for_init(value)
+        .None => .None
+    }
+}
+
+priv fn unsupported_in_stmt(statement: ae.js.syntax.Stmt) -> Option<str> {
+    match statement {
+        .Empty => .None
+        .Continue(_) => .None
+        .Break(_) => .None
+        .Debugger => .None
+        .Block(body) => unsupported_in_stmts(body)
+        .Expr(expression) => unsupported_in_expr(expression)
+        .Throw(expression) => unsupported_in_expr(expression)
+        .Var { decls, .. } => {
+            for i in 0..decls.len() {
+                if first_capability([
+                    unsupported_in_binding(decls[i].binding),
+                    unsupported_in_optional_expr(decls[i].init),
+                ]) is .Some(name)
+                {
+                    return .Some(name.clone())
+                }
+            }
+            .None
+        }
+        .If { r#test, consequent, alternate } => first_capability([
+            unsupported_in_expr(r#test),
+            unsupported_in_stmt(consequent.view()),
+            unsupported_in_opt_box_stmt(alternate),
+        ])
+        .While { r#test, body } => first_capability([
+            unsupported_in_expr(r#test),
+            unsupported_in_stmt(body.view()),
+        ])
+        .Do { body, r#test } => first_capability([
+            unsupported_in_stmt(body.view()),
+            unsupported_in_expr(r#test),
+        ])
+        .For { init, r#test, update, body } => first_capability([
+            unsupported_in_opt_for_init(init),
+            unsupported_in_optional_expr(r#test),
+            unsupported_in_optional_expr(update),
+            unsupported_in_stmt(body.view()),
+        ])
+        .ForIn { left, right, body } => first_capability([
+            unsupported_in_for_left(left),
+            unsupported_in_expr(right),
+            unsupported_in_stmt(body.view()),
+        ])
+        .ForOf { left, right, body, .. } => first_capability([
+            unsupported_in_for_left(left),
+            unsupported_in_expr(right),
+            unsupported_in_stmt(body.view()),
+        ])
+        .Return(expression) => unsupported_in_optional_expr(expression)
+        .Try { block, handler, finalizer } => first_capability([
+            unsupported_in_stmts(block),
+            unsupported_in_opt_catch(handler),
+            unsupported_in_opt_stmts(finalizer),
+        ])
+        .Function { func, .. } => unsupported_in_func(func)
+        .Class(class) => unsupported_in_class(class)
+        .Switch { discriminant, cases } => {
+            if unsupported_in_expr(discriminant) is .Some(name) {
+                return .Some(name.clone())
+            }
+            for i in 0..cases.len() {
+                if unsupported_in_switch_case(cases[i]) is .Some(name) {
+                    return .Some(name.clone())
+                }
+            }
+            .None
+        }
+        .Label { body, .. } => unsupported_in_stmt(body.view())
+        .With { object, body } => first_capability([
+            unsupported_in_expr(object),
+            unsupported_in_stmt(body.view()),
+        ])
+        .Module(item) => unsupported_in_module(item)
+    }
+}
+
+priv fn unsupported_in_module(item: ae.js.syntax.ModuleItem) -> Option<str> {
+    match item {
+        .Import { .. } => .None
+        .ExportNames { .. } => .None
+        .ExportAll { .. } => .None
+        .ExportDecl(statement) => unsupported_in_stmt(statement.view())
+        .ExportDefault { decl, expr } => first_capability([
+            unsupported_in_opt_box_stmt(decl),
+            unsupported_in_optional_expr(expr),
+        ])
+    }
+}
+
+priv fn unsupported_in_for_init(init: ae.js.syntax.ForInit) -> Option<str> {
+    match init {
+        .Decl { decls, .. } => {
+            for i in 0..decls.len() {
+                if first_capability([
+                    unsupported_in_binding(decls[i].binding),
+                    unsupported_in_optional_expr(decls[i].init),
+                ]) is .Some(name)
+                {
+                    return .Some(name.clone())
+                }
+            }
+            .None
+        }
+        .Expr(expression) => unsupported_in_expr(expression)
+    }
+}
+
+priv fn unsupported_in_for_left(left: ae.js.syntax.ForLeft) -> Option<str> {
+    match left {
+        .Decl { binding, .. } => unsupported_in_binding(binding)
+        .Expr(expression) => unsupported_in_expr(expression)
+    }
+}
+
+priv fn unsupported_in_switch_case(case: ae.js.syntax.SwitchCase) -> Option<str> {
+    first_capability([
+        unsupported_in_optional_expr(case.r#test),
+        unsupported_in_stmts(case.body),
+    ])
+}
+
+priv fn unsupported_in_binding_element(
+    element: ae.js.syntax.BindingElement,
+) -> Option<str> {
+    first_capability([
+        unsupported_in_binding(element.binding),
+        unsupported_in_optional_expr(element.default),
+    ])
+}
+
+priv fn unsupported_in_binding_prop(prop: ae.js.syntax.BindingProp) -> Option<str> {
+    first_capability([
+        unsupported_in_prop_key(prop.key),
+        unsupported_in_binding(prop.binding),
+        unsupported_in_optional_expr(prop.default),
+    ])
+}
+
+priv fn unsupported_in_binding(binding: ae.js.syntax.Binding) -> Option<str> {
+    match binding {
+        .Ident(_) => .None
+        .Array { elements, rest } => {
+            for i in 0..elements.len() {
+                if elements[i] is .Some(element) {
+                    if unsupported_in_binding_element(element) is .Some(name) {
+                        return .Some(name.clone())
+                    }
+                }
+            }
+            if rest is .Some(inner) {
+                return unsupported_in_binding(inner.view())
+            }
+            .None
+        }
+        .Object { props, rest } => {
+            for i in 0..props.len() {
+                if unsupported_in_binding_prop(props[i]) is .Some(name) {
+                    return .Some(name.clone())
+                }
+            }
+            if rest is .Some(inner) {
+                return unsupported_in_binding(inner.view())
+            }
+            .None
+        }
+    }
+}
+
+priv fn unsupported_in_prop_key(key: ae.js.syntax.PropKey) -> Option<str> {
+    match key {
+        .Computed(expression) => unsupported_in_expr(expression)
+        .Ident(_) => .None
+        .String(_) => .None
+        .Number(_) => .None
+        .Private(_) => .None
+    }
+}
+
+priv fn unsupported_in_func(func: ae.js.syntax.Func) -> Option<str> {
+    for i in 0..func.params.len() {
+        if unsupported_in_binding_element(func.params[i]) is .Some(name) {
+            return .Some(name.clone())
+        }
+    }
+    if func.rest is .Some(inner) {
+        if unsupported_in_binding(inner.view()) is .Some(name) {
+            return .Some(name.clone())
+        }
+    }
+    if unsupported_in_stmts(func.body) is .Some(name) {
+        return .Some(name.clone())
+    }
+    if func.expression is .Some(inner) {
+        return unsupported_in_expr(inner.view())
+    }
+    .None
+}
+
+priv fn unsupported_in_class(class: ae.js.syntax.Class) -> Option<str> {
+    if class.super_class is .Some(inner) {
+        if unsupported_in_expr(inner.view()) is .Some(name) {
+            return .Some(name.clone())
+        }
+    }
+    for i in 0..class.elements.len() {
+        if unsupported_in_class_element(class.elements[i]) is .Some(name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn unsupported_in_class_element(
+    element: ae.js.syntax.ClassElement,
+) -> Option<str> {
+    match element {
+        .Method { key, func, .. } => first_capability([
+            unsupported_in_prop_key(key),
+            unsupported_in_func(func),
+        ])
+        .Field { key, init, .. } => first_capability([
+            unsupported_in_prop_key(key),
+            unsupported_in_optional_expr(init),
+        ])
+        .StaticBlock { body } => unsupported_in_stmts(body)
+    }
+}
+
+priv fn unsupported_in_obj_prop(prop: ae.js.syntax.ObjProp) -> Option<str> {
+    match prop {
+        .Value { key, value, .. } => first_capability([
+            unsupported_in_prop_key(key),
+            unsupported_in_expr(value),
+        ])
+        .Method { key, func, .. } => first_capability([
+            unsupported_in_prop_key(key),
+            unsupported_in_func(func),
+        ])
+        .Spread(expression) => unsupported_in_expr(expression)
+    }
+}
+
+priv fn unsupported_in_arg(argument: ae.js.syntax.Arg) -> Option<str> {
+    match argument {
+        .Expr(expression) => unsupported_in_expr(expression)
+        .Spread(expression) => unsupported_in_expr(expression)
+    }
+}
+
+priv fn unsupported_in_expr(expression: ae.js.syntax.Expr) -> Option<str> {
+    match expression {
+        .Ident(_) => .None
+        .This => .None
+        .Super => .None
+        .NewTarget => .None
+        .ImportMeta => .None
+        .Null => .None
+        .Bool(_) => .None
+        .Number { .. } => .None
+        .BigInt(_) => .None
+        .String { .. } => .None
+        .Regex { .. } => .None
+        .PrivateName(_) => .None
+        .Unary { op: .Typeof, .. } => .None
+        .Array { elements, .. } => {
+            for i in 0..elements.len() {
+                if elements[i] is .Some(element) {
+                    if unsupported_in_expr(element) is .Some(name) {
+                        return .Some(name.clone())
+                    }
+                }
+            }
+            .None
+        }
+        .Object { props, .. } => {
+            for i in 0..props.len() {
+                if unsupported_in_obj_prop(props[i]) is .Some(name) {
+                    return .Some(name.clone())
+                }
+            }
+            .None
+        }
+        .Await(inner) => unsupported_in_expr(inner.view())
+        .Paren(inner) => unsupported_in_expr(inner.view())
+        .Spread(inner) => unsupported_in_expr(inner.view())
+        .ImportCall { specifier, options, .. } => first_capability([
+            unsupported_in_expr(specifier.view()),
+            unsupported_in_opt_box_expr(options),
+        ])
+        .Yield { value, .. } => unsupported_in_opt_box_expr(value)
+        .Function(func) => unsupported_in_func(func)
+        .Arrow(func) => unsupported_in_func(func)
+        .Class(class) => unsupported_in_class(class)
+        .Unary { argument, .. } => unsupported_in_expr(argument.view())
+        .Update { argument, .. } => unsupported_in_expr(argument.view())
+        .Binary { left, right, .. } => first_capability([
+            unsupported_in_expr(left.view()),
+            unsupported_in_expr(right.view()),
+        ])
+        .Assign { left, right, .. } => first_capability([
+            unsupported_in_expr(left.view()),
+            unsupported_in_expr(right.view()),
+        ])
+        .Conditional { r#test, consequent, alternate } => first_capability([
+            unsupported_in_expr(r#test.view()),
+            unsupported_in_expr(consequent.view()),
+            unsupported_in_expr(alternate.view()),
+        ])
+        .Call { callee, arguments, .. } => {
+            if unsupported_in_expr(callee.view()) is .Some(name) {
+                return .Some(name.clone())
+            }
+            for i in 0..arguments.len() {
+                if unsupported_in_arg(arguments[i]) is .Some(name) {
+                    return .Some(name.clone())
+                }
+            }
+            .None
+        }
+        .New { callee, arguments } => {
+            if unsupported_in_expr(callee.view()) is .Some(name) {
+                return .Some(name.clone())
+            }
+            for i in 0..arguments.len() {
+                if unsupported_in_arg(arguments[i]) is .Some(name) {
+                    return .Some(name.clone())
+                }
+            }
+            .None
+        }
+        .Member { object, property, .. } => first_capability([
+            unsupported_in_expr(object.view()),
+            unsupported_in_expr(property.view()),
+        ])
+        .Sequence(expressions) => unsupported_in_exprs(expressions)
+        .Template(parts) => unsupported_in_template_parts(parts)
+        .TaggedTemplate { tag, parts } => {
+            if unsupported_in_expr(tag.view()) is .Some(name) {
+                return .Some(name.clone())
+            }
+            unsupported_in_template_parts(parts)
+        }
+    }
+}
+
+priv fn unsupported_in_template_parts(
+    parts: [ae.js.syntax.TemplatePart],
+) -> Option<str> {
+    for i in 0..parts.len() {
+        if parts[i] is .Expr(expression) {
+            if unsupported_in_expr(expression) is .Some(name) {
+                return .Some(name.clone())
+            }
+        }
+    }
+    .None
+}

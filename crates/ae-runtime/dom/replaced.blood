@@ -1,0 +1,1481 @@
+namespace ae.runtime
+
+//! Replaced elements: image decoding, intrinsic size, and used-size resolution.
+//!
+//! Spec: CSS 2.2 §10.3.2 and §10.6.2 (used size of an inline replaced
+//! element; the identical rule covers the block-level, float, and absolutely
+//! positioned replaced boxes of §10.3.4, §10.3.6, §10.3.8, §10.6.4, §10.6.6,
+//! and §10.6.8), §10.5 (percentage heights); CSS Sizing 4 §5 (`aspect-ratio`);
+//! CSS Images 3 §4.1 (intrinsic dimensions); WHATWG HTML
+//! §2.4.4 (rules for parsing non-negative integers), §4.8.4 (`img`), and
+//! §4.8.16 (dimension attributes); PNG Specification (Second Edition); RFC 1950
+//! and RFC 1951 (zlib); RFC 2397 and WHATWG Fetch (`data:` URLs); WHATWG Infra
+//! Standard (forgiving-base64 decode); RFC 4648 §4 (base64 alphabet).
+//!
+//! # Scope
+//!
+//! An `<img>` is a replaced element: its used size comes from the decoded
+//! image's intrinsic size, from the presentational `width`/`height` hints, and
+//! from the cascaded `width`/`height` — never from its content. This module owns
+//! the three pieces layout and painting share:
+//!
+//! 1. [`decode_image`] turns encoded bytes into a [`DecodedImage`] through
+//!    `ae-codec`, the crate's image decoder. PNG is decoded; every other
+//!    format returns [`ImageError::UnsupportedFormat`] instead of a guessed
+//!    size. [`decode_data_url`] handles `data:` URLs, which are a transport
+//!    (RFC 2397), not a second image decoder.
+//! 2. [`ImageResources`] holds one [`ImageState`] per source URL, so layout and
+//!    painting share one decode. A missing, pending, failed, or unsupported
+//!    resource is a state, never a size.
+//! 3. [`ReplacedElement`] resolves the used content-box size from the resource
+//!    state, the `width`/`height` attributes, and the cascaded sizes, keeping
+//!    the intrinsic aspect ratio when exactly one axis is definite.
+//!
+//! `ae-raster` is not a dependency of this crate. Painting takes the pixels with
+//! [`DecodedImage::raster_pixels`] (or [`DecodedImage::into_raster_pixels`]),
+//! which is exactly the `(width, height, straight RGBA8)` shape
+//! `ae_raster::scene::Image::new` accepts, so neither tier needs a second decode
+//! or a second pixel format.
+//!
+//! # Gaps, stated rather than approximated
+//!
+//! - No 300×150 default object size is substituted for a resource that is
+//!   absent or failed. CSS Images 3 §4.3.1's default object size is for an image
+//!   that exists but has no intrinsic dimensions, which a decoded PNG cannot be;
+//!   the typed [`ImageError`] is returned instead.
+//! - `min-width`, `max-width`, `min-height`, and `max-height` are layout's
+//!   constraint layer (CSS 2.2 §10.4); this module resolves the preferred size.
+//! - `srcset`, `sizes`, and density correction belong to the fetch layer: one
+//!   decoded image pixel is one CSS pixel here.
+//! - `image-orientation` and EXIF orientation are not applied, and the codec
+//!   decodes non-interlaced 8-bit PNG only (the decoder's own documented limit).
+//! - The computed `aspect-ratio` value is not parsed out of
+//!   [`ComputedStyle`] tokens. A caller that resolves
+//!   the property passes the ratio through [`ReplacedElement::aspect_ratio`].
+
+/// WHATWG DOM §4.4 `ELEMENT_NODE`.
+priv const REPLACED_ELEMENT_NODE: u16 = 1
+
+/// Bytes scanned for an SVG root when sniffing a text-encoded image.
+priv const REPLACED_SVG_SNIFF_BYTES: u64 = 1024
+
+/// The container format of an encoded image, sniffed from its first bytes.
+@derive(Copy, Eq, Hash)
+pub enum ImageFormat {
+    /// PNG, decoded by `ae-codec`.
+    Png
+    /// JPEG (JFIF/EXIF). No decoder in this tier.
+    Jpeg
+    /// `GIF87a` or `GIF89a`. No decoder in this tier.
+    Gif
+    /// WebP (RIFF container). No decoder in this tier.
+    WebP
+    /// SVG (XML text). No decoder in this tier; `ae-layout` sizes inline SVG.
+    Svg
+    /// No image signature matched.
+    Unknown
+}
+
+/// The format's name, for error messages.
+pub fn ImageFormat.name(r#self: ImageFormat) -> str {
+    match r#self {
+        .Png => "PNG"
+        .Jpeg => "JPEG"
+        .Gif => "GIF"
+        .WebP => "WebP"
+        .Svg => "SVG"
+        .Unknown => "unknown"
+    }
+}
+
+/// Identifies the container format of `bytes` without decoding them.
+///
+/// The signature tests are the format specifications': the PNG signature
+/// (PNG Specification §5.2), the JPEG `SOI`+marker prefix, `GIF87a`/`GIF89a`,
+/// the WebP `RIFF`/`WEBP` tags, and an SVG root element in the leading text.
+pub fn sniff_format(bytes: [u8]) -> ImageFormat {
+    if std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n") {
+        ImageFormat.Png
+    } else if std.bytes.starts_with(bytes, b"\xFF\xD8\xFF") {
+        ImageFormat.Jpeg
+    } else if std.bytes.starts_with(bytes, b"GIF87a") || std.bytes.starts_with(bytes, b"GIF89a") {
+        ImageFormat.Gif
+    } else if replaced_is_webp(bytes) {
+        ImageFormat.WebP
+    } else if replaced_looks_like_svg(bytes) {
+        ImageFormat.Svg
+    } else {
+        ImageFormat.Unknown
+    }
+}
+
+/// Whether `bytes` is a RIFF container tagged `WEBP`.
+priv fn replaced_is_webp(bytes: [u8]) -> bool {
+    if bytes.len() < 12 {
+        return false
+    }
+    std.bytes.starts_with(bytes, b"RIFF")
+        && std.bytes.eq_ignore_ascii_case(bytes, 8, 12, "WEBP")
+}
+
+/// Whether `bytes` starts an XML document that contains an `svg` root.
+priv fn replaced_looks_like_svg(bytes: [u8]) -> bool {
+    let text: [u8] = if std.bytes.starts_with(bytes, b"\xEF\xBB\xBF") {
+        bytes[3..]
+    } else {
+        bytes
+    }
+    let start = text.len()
+    for i in 0..text.len() {
+        if !replaced_is_ascii_whitespace_byte(text[i]) {
+            start = i
+            break
+        }
+    }
+    if start == text.len() {
+        return false
+    }
+    let head: [u8] = text[start..]
+    if head.len() == 0 || head[0] != '<' {
+        return false
+    }
+    let window_len: u64 = if head.len() < REPLACED_SVG_SNIFF_BYTES {
+        head.len()
+    } else {
+        REPLACED_SVG_SNIFF_BYTES
+    }
+    let window: [u8] = head[..window_len]
+    if window.len() < 4 {
+        return false
+    }
+    let last_start = window.len() - 4
+    for i in 0..=last_start {
+        if std.bytes.eq_ignore_ascii_case(window, i, i + 4, "<svg") {
+            return true
+        }
+    }
+    false
+}
+
+/// Why a replaced element has no usable intrinsic size.
+///
+/// Every variant is a fact about the resource or the transport. None of them
+/// stands for a guessed dimension: a caller that needs a size for a failed
+/// image gets this reason instead.
+@derive(Eq)
+pub enum ImageError {
+    /// The element carries no `src`, so it has no image resource at all.
+    NoSource
+    /// The resource table holds no bytes for this URL: the fetch has not run.
+    NotLoaded
+    /// The fetch is in flight; a slow resource is pending, not failed.
+    Loading
+    /// The fetch failed (network error, HTTP error status, blocked scheme).
+    FetchFailed(str)
+    /// No decoder exists in this tier for the sniffed format.
+    UnsupportedFormat(ImageFormat)
+    /// The decoder rejected the bytes.
+    Decode(ae.codec.CodecError)
+    /// The `data:` URL is malformed.
+    InvalidDataUrl(str)
+}
+
+/// Whether the resource may still produce an intrinsic size later.
+pub fn ImageError.is_pending(r#self: ImageError) -> bool {
+    r#self is .Loading
+}
+
+impl std.Show for ImageError {
+    pub fn show(error: ImageError, mut out: str) {
+        match error {
+            .NoSource => out.push("the element has no image source")
+            .NotLoaded => out.push("no bytes are available for the image source")
+            .Loading => out.push("the image is still loading")
+            .FetchFailed(reason) => {
+                out.push("the image fetch failed: ")
+                out.push(reason)
+            }
+            .UnsupportedFormat(format) => {
+                out.push("unsupported image format: ")
+                out.push(ImageFormat.name(format))
+            }
+            .Decode(codec_error) => {
+                out.push("the image bytes are not decodable: ")
+                out.push(std.text.show(codec_error))
+            }
+            .InvalidDataUrl(reason) => {
+                out.push("the data: URL is invalid: ")
+                out.push(reason)
+            }
+        }
+    }
+}
+
+/// The intrinsic size of an image, in CSS pixels.
+///
+/// CSS Images 3 §4.1: the intrinsic width and height of a raster image are its
+/// pixel dimensions. Density correction is the fetch layer's (see the module
+/// docs).
+@derive(Copy, Eq, Hash)
+pub struct IntrinsicSize {
+    /// Intrinsic width in CSS px.
+    pub width: u32
+    /// Intrinsic height in CSS px.
+    pub height: u32
+}
+
+/// The intrinsic aspect ratio `width / height`, when both are positive.
+pub fn IntrinsicSize.ratio(r#self: IntrinsicSize) -> Option<f64> {
+    if r#self.width > 0 && r#self.height > 0 {
+        .Some(r#self.width.to_f64() / r#self.height.to_f64())
+    } else {
+        .None
+    }
+}
+
+/// Decoded pixels and the intrinsic size of one image.
+///
+/// The buffer is `ae-codec`'s straight (non-premultiplied) RGBA8, row-major,
+/// top to bottom. `ae-runtime` has no second image decoder.
+@derive(Eq)
+pub struct DecodedImage {
+    /// The decoder's buffer.
+    image: ae.codec.Image
+}
+
+/// Wraps an already-decoded `ae-codec` image.
+pub fn DecodedImage.from_codec_image(move image: ae.codec.Image) -> DecodedImage {
+    DecodedImage { image: image }
+}
+
+/// Width in pixels.
+pub fn DecodedImage.width(r#self: DecodedImage) -> u32 {
+    r#self.image.width()
+}
+
+/// Height in pixels.
+pub fn DecodedImage.height(r#self: DecodedImage) -> u32 {
+    r#self.image.height()
+}
+
+/// The intrinsic size (CSS Images 3 §4.1).
+pub fn DecodedImage.intrinsic_size(r#self: DecodedImage) -> IntrinsicSize {
+    IntrinsicSize {
+        width: r#self.image.width()
+        height: r#self.image.height()
+    }
+}
+
+/// Straight RGBA8 pixels, four bytes per pixel.
+pub fn DecodedImage.rgba(r#self: DecodedImage) -> [u8] {
+    r#self.image.rgba()
+}
+
+/// The pixels in the shape the raster tier paints from.
+///
+/// `(width, height, straight RGBA8)` is exactly what
+/// `ae_raster::scene::Image::new` consumes, borrowed instead of owned.
+pub fn DecodedImage.raster_pixels(r#self: DecodedImage) -> (u32, u32, [u8]) {
+    let width = r#self.width()
+    let height = r#self.height()
+    let pixels = r#self.rgba()
+    (width, height, pixels)
+}
+
+/// Owned pixels for a raster `Image`, copying the decoder's buffer.
+pub fn DecodedImage.into_raster_pixels(move r#self: DecodedImage) -> (u32, u32, Vec<u8>) {
+    let width = r#self.width()
+    let height = r#self.height()
+    let pixels = r#self.rgba().to_vec()
+    (width, height, pixels)
+}
+
+/// The decoder's image, for a caller that needs the codec type itself.
+pub fn DecodedImage.codec_image(r#self: DecodedImage) -> view ae.codec.Image {
+    r#self.image
+}
+
+/// Decodes encoded image bytes into straight RGBA8 through `ae-codec`.
+///
+/// # Errors
+/// Returns [`ImageError::Decode`] when the bytes are empty, truncated, or fail
+/// the PNG checks, and [`ImageError::UnsupportedFormat`] when the sniffed format
+/// has no decoder in this tier.
+pub fn decode_image(bytes: [u8]) -> Result<DecodedImage, ImageError> {
+    if bytes.len() == 0 {
+        return .Err(ImageError.Decode(ae.codec.CodecError.Truncated))
+    }
+    match sniff_format(bytes) {
+        .Png => match ae.codec.decode_png(bytes) {
+            .Ok(image) => .Ok(DecodedImage.from_codec_image(move image))
+            .Err(error) => .Err(ImageError.Decode(error))
+        }
+        format => .Err(ImageError.UnsupportedFormat(format))
+    }
+}
+
+/// Decodes an image carried inline by a `data:` URL.
+///
+/// Spec: RFC 2397 (`data:[<mediatype>][;<parameter>...][;base64],<data>`) and
+/// WHATWG Fetch (`data:` URLs). The payload is taken verbatim from the source
+/// text; [`ae_url::Url`] identifies and validates the scheme, the `base64`
+/// parameter selects RFC 4648 §4 decoding, and everything else is
+/// percent-decoded by [`ae_url::percent_decode_bytes`]. A fragment is not part
+/// of the payload.
+///
+/// # Errors
+/// Returns [`ImageError::InvalidDataUrl`] when the source is not a valid `data:`
+/// URL or its base64 payload is malformed, and otherwise the failures
+/// [`decode_image`] reports.
+pub fn decode_data_url(text: str) -> Result<DecodedImage, ImageError> {
+    let url = match ae.url.Url.parse(text) {
+        .Ok(value) => value
+        .Err(_) => return .Err(ImageError.InvalidDataUrl("the source is not a valid URL"))
+    }
+    if url.scheme() != "data" {
+        return .Err(ImageError.InvalidDataUrl("the source scheme is not data"))
+    }
+    let comma = match std.text.find_sub_in(text, 0, text.len(), ",") {
+        .Some(index) => index
+        .None => return .Err(ImageError.InvalidDataUrl("the data: URL has no comma"))
+    }
+    let metadata: str = text[0..comma].clone()
+    let after_comma: str = text[comma + 1..].clone()
+    let hash = match std.text.find_sub_in(after_comma, 0, after_comma.len(), "#") {
+        .Some(index) => index
+        .None => after_comma.len()
+    }
+    let payload: str = after_comma[0..hash].clone()
+    let base64 = false
+    let parameters = metadata.split(";")
+    for i in 1..parameters.len() {
+        if std.text.eq_ignore_ascii_case(parameters[i], "base64") {
+            base64 = true
+        }
+    }
+    let bytes: Vec<u8> = if base64 {
+        match replaced_forgiving_base64_decode(payload) {
+            .Some(value) => value
+            .None => return .Err(ImageError.InvalidDataUrl("the base64 payload is invalid"))
+        }
+    } else {
+        ae.url.percent_decode_bytes(payload)
+    }
+    decode_image(bytes)
+}
+
+/// Decodes standard base64 with the leniency `data:` URLs require.
+///
+/// Spec: WHATWG Infra Standard, "forgiving-base64 decode"; RFC 4648 §4 for the
+/// alphabet and padding. ASCII whitespace is ignored, padding is optional, and a
+/// length congruent to one modulo four is a failure. Unused trailing bits are
+/// ignored, as the forgiving algorithm specifies.
+priv fn replaced_forgiving_base64_decode(input: str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = Vec.with_capacity<u8>(input.len())
+    for i in 0..input.len() {
+        let byte = input.byte(i)
+        if !replaced_is_ascii_whitespace_byte(byte) {
+            cleaned.push(byte)
+        }
+    }
+    if cleaned.is_empty() {
+        return .Some(Vec.new<u8>())
+    }
+    let cleaned_len = cleaned.len()
+    let body_len: u64 = if cleaned_len % 4 == 0 {
+        if cleaned_len >= 2 && cleaned[cleaned_len - 2] == '=' && cleaned[cleaned_len - 1] == '=' {
+            cleaned_len - 2
+        } else if cleaned_len >= 1 && cleaned[cleaned_len - 1] == '=' {
+            cleaned_len - 1
+        } else {
+            cleaned_len
+        }
+    } else {
+        cleaned_len
+    }
+    if body_len % 4 == 1 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(body_len / 4 * 3 + 2)
+    let start: u64 = 0
+    while start < body_len {
+        let remaining = body_len - start
+        let group_len: u64 = if remaining < 4 { remaining } else { 4 }
+        let first = replaced_sextet(cleaned[start])?
+        let second = replaced_sextet(cleaned[start + 1])?
+        let triple: u32 = (first.to_u32() << 18) | (second.to_u32() << 12)
+        if group_len >= 3 {
+            triple |= replaced_sextet(cleaned[start + 2])?.to_u32() << 6
+        }
+        if group_len == 4 {
+            triple |= replaced_sextet(cleaned[start + 3])?.to_u32()
+        }
+        let high = ((triple >> 16) & 0xFF).to_u8()
+        let middle = ((triple >> 8) & 0xFF).to_u8()
+        let low = (triple & 0xFF).to_u8()
+        out.push(high)
+        if group_len >= 3 {
+            out.push(middle)
+        }
+        if group_len == 4 {
+            out.push(low)
+        }
+        start += group_len
+    }
+    .Some(out)
+}
+
+/// One base64 sextet, or `None` outside the RFC 4648 §4 alphabet.
+priv fn replaced_sextet(byte: u8) -> Option<u8> {
+    if byte >= 'A' && byte <= 'Z' {
+        return .Some(byte - 'A')
+    }
+    if byte >= 'a' && byte <= 'z' {
+        return .Some(byte - 'a' + 26)
+    }
+    if byte >= '0' && byte <= '9' {
+        return .Some(byte - '0' + 52)
+    }
+    if byte == '+' {
+        return .Some(62)
+    }
+    if byte == '/' {
+        return .Some(63)
+    }
+    .None
+}
+
+/// Infra's ASCII whitespace: TAB, LF, FF, CR, and SPACE.
+priv fn replaced_is_ascii_whitespace_byte(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == 0x0C || byte == '\r'
+}
+
+/// The state of one image resource.
+@derive(Eq)
+pub enum ImageState {
+    /// The fetch is in flight; no intrinsic size exists yet.
+    Loading
+    /// The bytes decoded to pixels.
+    Ready(DecodedImage)
+    /// The resource is absent, failed, or undecodable, with the reason kept.
+    Unavailable(ImageError)
+}
+
+/// One [`ImageState`] per source URL, shared by layout and painting.
+///
+/// The embedder installs a state when a fetch settles; layout asks for the
+/// element's state and painting asks for the same pixels. An absent URL is not
+/// invented into a size: [`ReplacedElement::image`] reports
+/// [`ImageError::NotLoaded`] for it.
+@derive(Default, Eq)
+pub struct ImageResources {
+    /// States keyed by the `src` text exactly as the element carries it.
+    entries: Map<str, ImageState>
+}
+
+/// Creates an empty resource table.
+pub fn ImageResources.new() -> ImageResources {
+    ImageResources.default()
+}
+
+/// Decodes `bytes` and records the outcome for `url`.
+pub fn ImageResources.insert_encoded(
+    mut r#self: ImageResources,
+    url: str,
+    bytes: [u8],
+) {
+    let state = match decode_image(bytes) {
+        .Ok(image) => ImageState.Ready(image)
+        .Err(error) => ImageState.Unavailable(error)
+    }
+    r#self.store(url, move state)
+}
+
+/// Records already-decoded pixels for `url`.
+pub fn ImageResources.insert_ready(
+    mut r#self: ImageResources,
+    url: str,
+    move image: DecodedImage,
+) {
+    let state = ImageState.Ready(move image)
+    r#self.store(url, move state)
+}
+
+/// Records that the fetch for `url` is in flight.
+pub fn ImageResources.insert_loading(mut r#self: ImageResources, url: str) {
+    let state = ImageState.Loading
+    r#self.store(url, move state)
+}
+
+/// Records that `url` is unavailable for `error`'s reason.
+pub fn ImageResources.insert_unavailable(
+    mut r#self: ImageResources,
+    url: str,
+    move error: ImageError,
+) {
+    let state = ImageState.Unavailable(move error)
+    r#self.store(url, move state)
+}
+
+/// Decodes a `data:` URL and records the outcome under its own text.
+///
+/// A malformed URL or payload becomes an [`ImageState::Unavailable`] entry,
+/// exactly as a fetch failure does; [`Self::state`] reports the typed reason.
+pub fn ImageResources.insert_data_url(mut r#self: ImageResources, text: str) {
+    let state = match decode_data_url(text) {
+        .Ok(image) => ImageState.Ready(image)
+        .Err(error) => ImageState.Unavailable(error)
+    }
+    r#self.store(text, move state)
+}
+
+/// The recorded state of `url`, if any.
+pub fn ImageResources.state(
+    r#self: ImageResources,
+    url: str,
+) -> Option<view ImageState> {
+    r#self.entries.get_view_str(url)
+}
+
+/// The decoded image for `url`, if it decoded.
+pub fn ImageResources.image(
+    r#self: ImageResources,
+    url: str,
+) -> Option<view DecodedImage> {
+    match r#self.entries.get_view_str(url) {
+        .Some(state) => match state {
+            .Ready(image) => .Some(image)
+            .Loading => .None
+            .Unavailable(_) => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn ImageResources.store(
+    mut r#self: ImageResources,
+    url: str,
+    move state: ImageState,
+) {
+    r#self.entries.insert(url.clone(), move state)
+}
+
+/// One specified dimension of a replaced element.
+@derive(Default, Eq)
+pub enum SpecifiedSize {
+    /// `auto`: the used value comes from the intrinsic size (CSS 2.2 §10.3.2).
+    @std.Default(default)
+    Auto
+    /// A `<length-percentage>` from the cascade or a dimension attribute.
+    Css(ae.css.LengthPercentage)
+}
+
+/// A specified length in CSS pixels.
+pub fn SpecifiedSize.px(value: f64) -> SpecifiedSize {
+    SpecifiedSize.Css(ae.css.LengthPercentage.Length(value, ae.css.LengthUnit.Px))
+}
+
+/// A specified percentage; `50.0` is `50%`.
+pub fn SpecifiedSize.percent(percent: f64) -> SpecifiedSize {
+    SpecifiedSize.Css(ae.css.LengthPercentage.Percentage(percent))
+}
+
+/// Reads one computed sizing property.
+///
+/// A missing property, `auto`, and every value the cascade leaves as a
+/// keyword or token stream report [`Self::Auto`]. A keyword size such as
+/// `max-content` is layout's own sizing algorithm, not a definite px size,
+/// and this resolver must not guess one.
+pub fn SpecifiedSize.from_computed_style(
+    style: ae.style.ComputedStyle,
+    property: str,
+) -> SpecifiedSize {
+    match style.get(property).cloned() {
+        .Some(value) => match value {
+            .LengthPercentage(length) => SpecifiedSize.Css(length)
+            .Percentage(percent) => {
+                SpecifiedSize.Css(ae.css.LengthPercentage.Percentage(percent))
+            }
+            _ => SpecifiedSize.Auto
+        }
+        .None => SpecifiedSize.Auto
+    }
+}
+
+/// Resolves against `context`, `None` for `auto` and for a percentage with
+/// no basis. Negative and non-finite results are returned as-is; the sizing
+/// resolver rejects them.
+priv fn SpecifiedSize.resolve(
+    r#self: SpecifiedSize,
+    context: ae.css.ValueContext,
+) -> Option<f64> {
+    match r#self {
+        .Auto => .None
+        .Css(value) => ae.css.LengthPercentage.resolve(value, context)
+    }
+}
+
+/// The definite size of a containing block, in CSS px.
+@derive(Copy, Eq)
+pub struct ContainingSize {
+    /// The containing block's width; always definite for block layout.
+    pub width: f64
+    /// The containing block's height; `None` when it depends on content.
+    pub height: Option<f64>
+}
+
+/// One containing block size.
+pub fn ContainingSize.new(width: f64, height: Option<f64>) -> ContainingSize {
+    ContainingSize { width: width, height: height }
+}
+
+/// The used content-box size of a replaced element, in CSS px.
+@derive(Copy, Eq)
+pub struct UsedSize {
+    /// Used width.
+    pub width: f64
+    /// Used height.
+    pub height: f64
+}
+
+/// The used aspect ratio `width / height`, when both are positive.
+pub fn UsedSize.ratio(r#self: UsedSize) -> Option<f64> {
+    if r#self.width > 0.0 && r#self.height > 0.0 {
+        .Some(r#self.width / r#self.height)
+    } else {
+        .None
+    }
+}
+
+/// The axis a sizing error belongs to, named as the CSS property.
+@derive(Copy, Eq, Hash)
+pub enum SizeAxis {
+    /// The `width` property.
+    Width
+    /// The `height` property.
+    Height
+}
+
+/// The CSS property name of this axis.
+pub fn SizeAxis.property(r#self: SizeAxis) -> str {
+    match r#self {
+        .Width => "width"
+        .Height => "height"
+    }
+}
+
+/// Why a replaced element's used size is not known.
+@derive(Eq)
+pub enum ReplacedSizeError {
+    /// An `auto` dimension needs the intrinsic size, which the resource does
+    /// not provide. The wrapped reason is the resource state.
+    NoIntrinsicSize(ImageError)
+    /// An `auto` dimension needs an aspect ratio, and no usable one applies.
+    NoAspectRatio
+    /// A specified dimension resolved to a negative or non-finite value.
+    InvalidSize(SizeAxis)
+}
+
+impl std.Show for ReplacedSizeError {
+    pub fn show(error: ReplacedSizeError, mut out: str) {
+        match error {
+            .NoIntrinsicSize(reason) => {
+                out.push("the replaced element has no intrinsic size: ")
+                out.push(std.text.show(reason))
+            }
+            .NoAspectRatio => {
+                out.push("no aspect ratio is available for the auto dimension")
+            }
+            .InvalidSize(axis) => {
+                out.push("the used ")
+                out.push(SizeAxis.property(axis))
+                out.push(" is negative or not finite")
+            }
+        }
+    }
+}
+
+/// The replaced content behind one `<img>` element.
+///
+/// The fields are the inputs layout and painting need: the source URL, the
+/// HTML dimension attributes, the cascaded `width`/`height`, and an explicit
+/// aspect ratio. [`Self::used_size`] combines them.
+@derive(Default, Eq)
+pub struct ReplacedElement {
+    /// The `src` text, `None` when the attribute is absent or empty.
+    pub source: Option<str>
+    /// The `width` attribute in CSS px (WHATWG HTML §4.8.16).
+    pub width_attribute: Option<f64>
+    /// The `height` attribute in CSS px (WHATWG HTML §4.8.16).
+    pub height_attribute: Option<f64>
+    /// The cascaded `width`; [`SpecifiedSize::Auto`] when not resolved.
+    pub width: SpecifiedSize
+    /// The cascaded `height`; [`SpecifiedSize::Auto`] when not resolved.
+    pub height: SpecifiedSize
+    /// An explicit ratio that overrides the intrinsic one (CSS Sizing 4 §5.1,
+    /// `aspect-ratio` without `auto`). `None` uses the intrinsic ratio; a
+    /// non-positive or non-finite value is ignored.
+    pub aspect_ratio: Option<f64>
+}
+
+/// Reads an `<img>` element's replaced-content inputs.
+///
+/// Spec: WHATWG HTML §4.8.4 (`src`) and §4.8.16 (`width`/`height`). An
+/// invalid dimension attribute is ignored, and an empty `src` is treated as
+/// no source: this tier has no document base URL to resolve it against.
+///
+/// Returns `Ok(None)` for any node that is not an HTML `<img>` element, so a
+/// caller walking the tree can pass every node.
+///
+/// # Errors
+/// Returns [`DomError`] when the node or an attribute cannot be read.
+pub fn ReplacedElement.from_img(
+    document: ae.dom.Document,
+    slot: ae.base.NodeSlot,
+) -> Result<Option<ReplacedElement>, ae.dom.DomError> {
+    if !replaced_is_html_img(document, slot)? {
+        return .Ok(.None)
+    }
+    let source: Option<str> = match document.attribute(slot, "src")? {
+        .Some(value) => {
+            if value.is_empty() {
+                .None
+            } else {
+                .Some(value)
+            }
+        }
+        .None => .None
+    }
+    let width_attribute: Option<f64> = match document.attribute(slot, "width")? {
+        .Some(value) => parse_dimension_attribute(value)
+        .None => .None
+    }
+    let height_attribute: Option<f64> = match document.attribute(slot, "height")? {
+        .Some(value) => parse_dimension_attribute(value)
+        .None => .None
+    }
+    .Ok(.Some(ReplacedElement {
+        source: source
+        width_attribute: width_attribute
+        height_attribute: height_attribute
+        ..ReplacedElement.default()
+    }))
+}
+
+/// Applies the cascaded `width` and `height`.
+///
+/// An author's `width: auto` is indistinguishable from the initial value in
+/// [`ComputedStyle`], so the dimension attribute hint still applies through
+/// [`SpecifiedSize::from_computed_style`].
+pub fn ReplacedElement.with_style(
+    move r#self: ReplacedElement,
+    style: ae.style.ComputedStyle,
+) -> ReplacedElement {
+    r#self.width = SpecifiedSize.from_computed_style(style, "width")
+    r#self.height = SpecifiedSize.from_computed_style(style, "height")
+    r#self
+}
+
+/// The decoded image behind this element.
+///
+/// # Errors
+/// Returns the typed resource reason: [`ImageError::NoSource`] when the
+/// element has no `src`, [`ImageError::NotLoaded`] when the table holds no
+/// bytes for it, [`ImageError::Loading`] while the fetch is in flight, and
+/// the recorded fetch, format, or decode failure otherwise.
+pub fn ReplacedElement.image(
+    r#self: ReplacedElement,
+    resources: ImageResources,
+) -> Result<view DecodedImage, ImageError> {
+    let url: view str = match r#self.source {
+        .Some(value) => value
+        .None => return .Err(ImageError.NoSource)
+    }
+    match resources.state(url) {
+        .Some(state) => match state {
+            .Ready(image) => .Ok(image)
+            .Unavailable(error) => .Err(error.clone())
+            .Loading => .Err(ImageError.Loading)
+        }
+        .None => .Err(ImageError.NotLoaded)
+    }
+}
+
+/// Computes the used content-box size.
+///
+/// Spec: CSS 2.2 §10.3.2 and §10.6.2 (used size of a replaced element),
+/// §10.5 (a percentage height against an indefinite containing block is
+/// `auto`), CSS Sizing 4 §5.1 (aspect ratio). The dimension attributes are
+/// presentational hints below author CSS, so a definite cascaded size wins
+/// and an `auto` one keeps the hint.
+///
+/// Both axes `auto` uses the intrinsic size. One defined axis preserves the
+/// intrinsic (or explicit) ratio on the other. Two defined axes are used as
+/// given. An `auto` axis with no intrinsic size or ratio is
+/// [`ReplacedSizeError::NoIntrinsicSize`] — the typed reason, never a
+/// placeholder dimension. Explicit dimensions still size a failed image's
+/// box, which is what a broken-image placeholder occupies.
+///
+/// # Errors
+/// Returns [`ReplacedSizeError::NoIntrinsicSize`] when an `auto` axis needs
+/// a missing or undecodable image, [`ReplacedSizeError::NoAspectRatio`] when
+/// the image has no usable ratio, and [`ReplacedSizeError::InvalidSize`] for
+/// a negative or non-finite specified dimension.
+pub fn ReplacedElement.used_size(
+    r#self: ReplacedElement,
+    resources: ImageResources,
+    containing: ContainingSize,
+    context: ae.css.ValueContext,
+) -> Result<UsedSize, ReplacedSizeError> {
+    let intrinsic: Result<IntrinsicSize, ImageError> = match r#self.image(resources) {
+        .Ok(image) => .Ok(image.intrinsic_size())
+        .Err(error) => .Err(error)
+    }
+    let ratio: Option<f64> = match r#self.aspect_ratio {
+        .Some(value) => {
+            if std.f64.is_finite(value) && value > 0.0 {
+                .Some(value)
+            } else {
+                replaced_intrinsic_ratio(intrinsic)
+            }
+        }
+        .None => replaced_intrinsic_ratio(intrinsic)
+    }
+    let width_context = ae.css.ValueContext {
+        percentage_basis: .Some(containing.width),
+        ..context
+    }
+    let height_context = ae.css.ValueContext {
+        percentage_basis: containing.height,
+        ..context
+    }
+    let width = replaced_resolve_size(
+        r#self.effective_width(),
+        width_context,
+        SizeAxis.Width,
+    )?
+    let height = replaced_resolve_size(
+        r#self.effective_height(),
+        height_context,
+        SizeAxis.Height,
+    )?
+    match (width, height) {
+        (.Some(width), .Some(height)) => .Ok(UsedSize { width: width, height: height })
+        (.Some(width), .None) => match ratio {
+            .Some(ratio) => .Ok(UsedSize {
+                width: width
+                height: width / ratio
+            })
+            .None => .Err(replaced_no_ratio_error(intrinsic))
+        }
+        (.None, .Some(height)) => match ratio {
+            .Some(ratio) => .Ok(UsedSize {
+                width: height * ratio
+                height: height
+            })
+            .None => .Err(replaced_no_ratio_error(intrinsic))
+        }
+        (.None, .None) => match intrinsic {
+            .Ok(size) => .Ok(UsedSize {
+                width: size.width.to_f64()
+                height: size.height.to_f64()
+            })
+            .Err(error) => .Err(ReplacedSizeError.NoIntrinsicSize(error))
+        }
+    }
+}
+
+/// The width after applying the presentational hint.
+priv fn ReplacedElement.effective_width(r#self: ReplacedElement) -> SpecifiedSize {
+    if r#self.width is .Auto {
+        match r#self.width_attribute {
+            .Some(value) => SpecifiedSize.px(value)
+            .None => SpecifiedSize.Auto
+        }
+    } else {
+        r#self.width.clone()
+    }
+}
+
+/// The height after applying the presentational hint.
+priv fn ReplacedElement.effective_height(r#self: ReplacedElement) -> SpecifiedSize {
+    if r#self.height is .Auto {
+        match r#self.height_attribute {
+            .Some(value) => SpecifiedSize.px(value)
+            .None => SpecifiedSize.Auto
+        }
+    } else {
+        r#self.height.clone()
+    }
+}
+
+/// Parses an HTML dimension attribute into CSS pixels.
+///
+/// Spec: WHATWG HTML §2.4.4, "rules for parsing non-negative integers". A
+/// value that is not a non-negative integer (including a negative number, a
+/// fraction, a unit suffix, or an overflow) is invalid, and HTML §4.8.16 makes
+/// an invalid dimension attribute contribute nothing.
+pub fn parse_dimension_attribute(value: str) -> Option<f64> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        if !std.text.is_ascii_digit(trimmed.byte(i)) {
+            return .None
+        }
+    }
+    let pixels: u64 = 0
+    for i in 0..trimmed.len() {
+        let digit = trimmed.byte(i) - '0'
+        pixels = pixels * 10 + digit.to_u64()
+        if pixels > 4_294_967_295 {
+            return .None
+        }
+    }
+    .Some(pixels.to_f64())
+}
+
+/// Resolves one specified axis, rejecting negative and non-finite values.
+priv fn replaced_resolve_size(
+    specified: SpecifiedSize,
+    context: ae.css.ValueContext,
+    axis: SizeAxis,
+) -> Result<Option<f64>, ReplacedSizeError> {
+    let value = match specified.resolve(context) {
+        .Some(value) => value
+        .None => return .Ok(.None)
+    }
+    if std.f64.is_finite(value) && value >= 0.0 {
+        .Ok(.Some(value))
+    } else {
+        .Err(ReplacedSizeError.InvalidSize(axis))
+    }
+}
+
+/// Intrinsic ratio of a resource result, if the image decoded.
+priv fn replaced_intrinsic_ratio(intrinsic: Result<IntrinsicSize, ImageError>) -> Option<f64> {
+    match intrinsic {
+        .Ok(size) => size.ratio()
+        .Err(_) => .None
+    }
+}
+
+/// The typed reason a ratio-derived axis cannot be resolved.
+priv fn replaced_no_ratio_error(
+    intrinsic: Result<IntrinsicSize, ImageError>,
+) -> ReplacedSizeError {
+    match intrinsic {
+        .Ok(_) => ReplacedSizeError.NoAspectRatio
+        .Err(error) => ReplacedSizeError.NoIntrinsicSize(error.clone())
+    }
+}
+
+/// Whether `slot` is an HTML `<img>` element.
+priv fn replaced_is_html_img(
+    document: ae.dom.Document,
+    slot: ae.base.NodeSlot,
+) -> Result<bool, ae.dom.DomError> {
+    if document.node_type(slot)? != REPLACED_ELEMENT_NODE {
+        return .Ok(false)
+    }
+    .Ok(document.element_namespace(slot)? is .Html
+        && document.element_local_name(slot)? == "img")
+}
+
+// ---------------------------------------------------------------------------
+// Tests ported from crates/ae-runtime/src/dom/replaced.rs.
+// ---------------------------------------------------------------------------
+
+/// A 3×2 straight RGBA8 PNG: three red pixels over three green pixels.
+priv const REPLACED_TEST_PNG_3X2: str = "89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a0000001149444154789c63f8cfc0f01f8641080e0198810bf5a066ecb20000000049454e44ae426082"
+
+/// A 1×1 RGBA PNG whose pixel is `#112233FF`.
+priv const REPLACED_TEST_PNG_1X1: str = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c48900000010494441547801010500faff00112233ff02140166b9e1fac10000000049454e44ae426082"
+
+/// `REPLACED_TEST_PNG_1X1` as base64, for a `data:` URL.
+priv const REPLACED_TEST_PNG_1X1_BASE64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4AQEFAPr/ABEiM/8CFAFmueH6wQAAAABJRU5ErkJggg=="
+
+/// `REPLACED_TEST_PNG_1X1` percent-encoded byte by byte, for a `data:` URL.
+priv const REPLACED_TEST_PNG_1X1_PERCENT: str = "%89%50%4E%47%0D%0A%1A%0A%00%00%00%0D%49%48%44%52%00%00%00%01%00%00%00%01%08%06%00%00%00%1F%15%C4%89%00%00%00%10%49%44%41%54%78%01%01%05%00%FA%FF%00%11%22%33%FF%02%14%01%66%B9%E1%FA%C1%00%00%00%00%49%45%4E%44%AE%42%60%82"
+
+/// Test-only failure carrying a description, since `str` is not a raisable error.
+@derive(Eq)
+priv enum ReplacedTestFailure {
+    Detail(str)
+}
+
+impl std.Show for ReplacedTestFailure {
+    pub fn show(error: ReplacedTestFailure, mut out: str) {
+        match error {
+            .Detail(message) => out.push(message)
+        }
+    }
+}
+
+priv fn replaced_test_nibble(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' {
+        return .Some(byte - '0')
+    }
+    if byte >= 'a' && byte <= 'f' {
+        return .Some(byte - 'a' + 10)
+    }
+    if byte >= 'A' && byte <= 'F' {
+        return .Some(byte - 'A' + 10)
+    }
+    .None
+}
+
+priv fn replaced_test_bytes(hex: str) -> Result<Vec<u8>, ReplacedTestFailure> {
+    if hex.len() % 2 != 0 {
+        return .Err(ReplacedTestFailure.Detail("odd hex length"))
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(hex.len() / 2)
+    let index: u64 = 0
+    while index < hex.len() {
+        let hi = match replaced_test_nibble(hex.byte(index)) {
+            .Some(value) => value
+            .None => return .Err(ReplacedTestFailure.Detail("invalid hex digit"))
+        }
+        let lo = match replaced_test_nibble(hex.byte(index + 1)) {
+            .Some(value) => value
+            .None => return .Err(ReplacedTestFailure.Detail("invalid hex digit"))
+        }
+        out.push((hi << 4) | lo)
+        index += 2
+    }
+    .Ok(out)
+}
+
+priv fn replaced_test_decoded(hex: str) -> Result<DecodedImage, ReplacedTestFailure> {
+    let raw = replaced_test_bytes(hex)?
+    match decode_image(raw) {
+        .Ok(image) => .Ok(image)
+        .Err(error) => .Err(ReplacedTestFailure.Detail(std.text.show(error)))
+    }
+}
+
+priv fn replaced_test_near(label: str, actual: f64, expected: f64) -> bool {
+    std.f64.abs(actual - expected) <= 0.01
+}
+
+priv fn replaced_test_check_size(
+    label: str,
+    actual: UsedSize,
+    width: f64,
+    height: f64,
+) {
+    assert replaced_test_near("$label width", actual.width, width)
+    assert replaced_test_near("$label height", actual.height, height)
+}
+
+priv fn replaced_test_context() -> ae.css.ValueContext {
+    ae.css.ValueContext.default()
+}
+
+priv fn replaced_test_resources_with_png() -> Result<ImageResources, ReplacedTestFailure> {
+    let resources = ImageResources.new()
+    let raw = replaced_test_bytes(REPLACED_TEST_PNG_3X2)?
+    resources.insert_encoded("a.png", raw)
+    .Ok(resources)
+}
+
+priv fn replaced_test_element(source: Option<str>) -> ReplacedElement {
+    ReplacedElement {
+        source: source.clone()
+        ..ReplacedElement.default()
+    }
+}
+
+priv fn replaced_test_style(entries: [(str, ae.style.PropertyValue)]) -> ae.style.ComputedStyle {
+    let style = ae.style.ComputedStyle.default()
+    for i in 0..entries.len() {
+        style.properties.insert(
+            entries[i].0.clone(),
+            entries[i].1.clone(),
+        )
+    }
+    style
+}
+
+priv fn replaced_test_px(value: f64) -> ae.style.PropertyValue {
+    ae.style.PropertyValue.LengthPercentage(
+        ae.css.LengthPercentage.Length(value, ae.css.LengthUnit.Px)
+    )
+}
+
+priv fn replaced_test_bytes_eq(actual: [u8], expected: [u8]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "replaced decodes_png_and_reports_the_intrinsic_size" {
+    let image = replaced_test_decoded(REPLACED_TEST_PNG_3X2)?
+    assert image.width() == 3
+    assert image.height() == 2
+    assert image.intrinsic_size() == IntrinsicSize { width: 3, height: 2 }
+    assert image.intrinsic_size().ratio() == .Some(1.5)
+    assert image.rgba().len() == 3 * 2 * 4
+    // Row-major, straight RGBA: red row, then green row.
+    assert replaced_test_bytes_eq(image.rgba()[0..4], [255, 0, 0, 255])
+    assert replaced_test_bytes_eq(image.rgba()[12..16], [0, 255, 0, 255])
+    let (width, height, pixels) = image.raster_pixels()
+    assert (width, height) == (3, 2)
+    assert pixels.len() == image.rgba().len()
+    let (width, height, owned) = image.into_raster_pixels()
+    assert (width, height) == (3, 2)
+    assert owned.len() == 3 * 2 * 4
+}
+
+test "replaced both_auto_axes_use_the_intrinsic_size" {
+    let resources = replaced_test_resources_with_png()?
+    let size = replaced_test_element(.Some("a.png")).used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )?
+    replaced_test_check_size("auto", size, 3.0, 2.0)
+}
+
+test "replaced dimension_attributes_override_the_intrinsic_size" {
+    let resources = replaced_test_resources_with_png()?
+    let element = ReplacedElement {
+        source: .Some("a.png")
+        width_attribute: .Some(40.0)
+        height_attribute: .Some(30.0)
+        ..ReplacedElement.default()
+    }
+    let size = element.used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )?
+    replaced_test_check_size("attributes", size, 40.0, 30.0)
+}
+
+test "replaced one_dimension_attribute_preserves_the_aspect_ratio" {
+    let resources = replaced_test_resources_with_png()?
+    let containing = ContainingSize.new(800.0, .Some(600.0))
+    let wide = ReplacedElement {
+        source: .Some("a.png")
+        width_attribute: .Some(90.0)
+        ..ReplacedElement.default()
+    }
+    replaced_test_check_size(
+        "width hint",
+        wide.used_size(resources, containing, replaced_test_context())?,
+        90.0,
+        60.0,
+    )
+    let tall = ReplacedElement {
+        source: .Some("a.png")
+        height_attribute: .Some(90.0)
+        ..ReplacedElement.default()
+    }
+    replaced_test_check_size(
+        "height hint",
+        tall.used_size(resources, containing, replaced_test_context())?,
+        135.0,
+        90.0,
+    )
+}
+
+test "replaced css_size_overrides_the_dimension_attribute" {
+    let resources = replaced_test_resources_with_png()?
+    let start = ReplacedElement {
+        source: .Some("a.png")
+        width_attribute: .Some(40.0)
+        ..ReplacedElement.default()
+    }
+    let element = start.with_style(
+        replaced_test_style([("width", replaced_test_px(100.0))])
+    )
+    assert element.width == SpecifiedSize.px(100.0)
+    assert element.height == SpecifiedSize.Auto
+    let size = element.used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )?
+    replaced_test_check_size("css width", size, 100.0, 66.666_666_666_666_67)
+}
+
+test "replaced percentage_width_resolves_against_the_containing_block" {
+    let resources = replaced_test_resources_with_png()?
+    let by_length_percentage = replaced_test_element(.Some("a.png")).with_style(
+        replaced_test_style([(
+            "width",
+            ae.style.PropertyValue.LengthPercentage(
+                ae.css.LengthPercentage.Percentage(50.0)
+            ),
+        )])
+    )
+    let size = by_length_percentage.used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )?
+    replaced_test_check_size("50% width", size, 400.0, 266.666_666_666_666_7)
+
+    let by_percentage = replaced_test_element(.Some("a.png")).with_style(
+        replaced_test_style([("width", ae.style.PropertyValue.Percentage(25.0))])
+    )
+    let size = by_percentage.used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )?
+    replaced_test_check_size("25% width", size, 200.0, 133.333_333_333_333_34)
+}
+
+test "replaced percentage_height_resolves_against_the_containing_block_height" {
+    let resources = replaced_test_resources_with_png()?
+    let element = replaced_test_element(.Some("a.png")).with_style(
+        replaced_test_style([(
+            "height",
+            ae.style.PropertyValue.LengthPercentage(
+                ae.css.LengthPercentage.Percentage(50.0)
+            ),
+        )])
+    )
+    let size = element.used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )?
+    replaced_test_check_size("50% height", size, 450.0, 300.0)
+}
+
+test "replaced indefinite_percentage_height_falls_back_to_auto" {
+    let resources = replaced_test_resources_with_png()?
+    let element = replaced_test_element(.Some("a.png")).with_style(
+        replaced_test_style([(
+            "height",
+            ae.style.PropertyValue.LengthPercentage(
+                ae.css.LengthPercentage.Percentage(50.0)
+            ),
+        )])
+    )
+    let size = element.used_size(
+        resources,
+        ContainingSize.new(800.0, .None),
+        replaced_test_context(),
+    )?
+    replaced_test_check_size("indefinite height", size, 3.0, 2.0)
+}
+
+test "replaced missing_resource_is_typed_not_guessed" {
+    let resources = replaced_test_resources_with_png()?
+    let containing = ContainingSize.new(800.0, .Some(600.0))
+    let absent = replaced_test_element(.None)
+    assert absent.image(resources) is .Err(ImageError.NoSource)
+    assert absent.used_size(resources, containing, replaced_test_context())
+        is .Err(ReplacedSizeError.NoIntrinsicSize(ImageError.NoSource))
+
+    let missing = replaced_test_element(.Some("missing.png"))
+    assert missing.image(resources) is .Err(ImageError.NotLoaded)
+    assert missing.used_size(resources, containing, replaced_test_context())
+        is .Err(ReplacedSizeError.NoIntrinsicSize(ImageError.NotLoaded))
+
+    resources.insert_loading("slow.png")
+    let slow = replaced_test_element(.Some("slow.png"))
+    assert slow.image(resources) is .Err(ImageError.Loading)
+    assert slow.used_size(resources, containing, replaced_test_context())
+        is .Err(ReplacedSizeError.NoIntrinsicSize(ImageError.Loading))
+    assert ImageError.Loading.is_pending()
+
+    resources.insert_unavailable("gone.png", ImageError.FetchFailed("404"))
+    let failed = replaced_test_element(.Some("gone.png"))
+    assert failed.used_size(resources, containing, replaced_test_context())
+        is .Err(ReplacedSizeError.NoIntrinsicSize(ImageError.FetchFailed("404")))
+
+    // Explicit dimensions do not need the image: the placeholder box keeps
+    // the specified size instead of guessing one.
+    let placeholder = ReplacedElement {
+        source: .Some("gone.png")
+        width_attribute: .Some(50.0)
+        height_attribute: .Some(20.0)
+        ..ReplacedElement.default()
+    }
+    replaced_test_check_size(
+        "placeholder",
+        placeholder.used_size(resources, containing, replaced_test_context())?,
+        50.0,
+        20.0,
+    )
+}
+
+test "replaced corrupt_bytes_are_a_decode_error_not_a_size" {
+    let corrupt = replaced_test_bytes(REPLACED_TEST_PNG_3X2)?
+    corrupt.truncate(20)
+    let resources = ImageResources.new()
+    resources.insert_encoded("corrupt.png", corrupt)
+    assert resources.state("corrupt.png")
+        is .Some(ImageState.Unavailable(ImageError.Decode(_)))
+    assert resources.image("corrupt.png").is_none()
+    let size = replaced_test_element(.Some("corrupt.png")).used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )
+    assert size is .Err(ReplacedSizeError.NoIntrinsicSize(ImageError.Decode(_)))
+
+    let garbage = ImageResources.new()
+    garbage.insert_encoded("garbage.png", b"not an image at all")
+    assert garbage.state("garbage.png")
+        is .Some(ImageState.Unavailable(ImageError.UnsupportedFormat(ImageFormat.Unknown)))
+
+    let empty = ImageResources.new()
+    empty.insert_encoded("empty.png", b"")
+    assert empty.state("empty.png")
+        is .Some(ImageState.Unavailable(ImageError.Decode(ae.codec.CodecError.Truncated)))
+}
+
+test "replaced unsupported_formats_are_named" {
+    let gif = b"GIF89a\x01\x00\x01\x00"
+    assert sniff_format(gif) == ImageFormat.Gif
+    assert decode_image(gif) == .Err(ImageError.UnsupportedFormat(ImageFormat.Gif))
+
+    let jpeg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF"
+    assert sniff_format(jpeg) == ImageFormat.Jpeg
+    assert decode_image(jpeg) == .Err(ImageError.UnsupportedFormat(ImageFormat.Jpeg))
+
+    let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 "
+    assert sniff_format(webp) == ImageFormat.WebP
+    assert decode_image(webp) == .Err(ImageError.UnsupportedFormat(ImageFormat.WebP))
+
+    let svg = b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+    assert sniff_format(svg) == ImageFormat.Svg
+    assert decode_image(svg) == .Err(ImageError.UnsupportedFormat(ImageFormat.Svg))
+
+    assert sniff_format(b"\x00\x01\x02") == ImageFormat.Unknown
+}
+
+test "replaced data_url_decodes_base64_and_percent_payloads" {
+    let direct = replaced_test_decoded(REPLACED_TEST_PNG_1X1)?
+    let base64 = "data:image/png;base64,${REPLACED_TEST_PNG_1X1_BASE64}"
+    let image = decode_data_url(base64)?
+    assert image.intrinsic_size() == IntrinsicSize { width: 1, height: 1 }
+    assert replaced_test_bytes_eq(image.rgba(), [0x11, 0x22, 0x33, 0xFF])
+    assert image == direct
+
+    let percent = "data:image/png,${REPLACED_TEST_PNG_1X1_PERCENT}"
+    let image = decode_data_url(percent)?
+    assert image.intrinsic_size() == IntrinsicSize { width: 1, height: 1 }
+    assert image == direct
+
+    // Forgiving base64: padding is optional in the algorithm the Infra
+    // standard defines for `data:` URL payloads.
+    let base64_end = REPLACED_TEST_PNG_1X1_BASE64.len()
+    while base64_end > 0 && REPLACED_TEST_PNG_1X1_BASE64.byte(base64_end - 1) == '=' {
+        base64_end -= 1
+    }
+    let unpadded = "data:image/png;base64,${REPLACED_TEST_PNG_1X1_BASE64[0..base64_end]}"
+    assert decode_data_url(unpadded)? == direct
+
+    let resources = ImageResources.new()
+    resources.insert_data_url(base64)
+    let size = replaced_test_element(.Some(base64)).used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )?
+    replaced_test_check_size("data url", size, 1.0, 1.0)
+
+    assert decode_data_url("data:image/gif;base64,R0lGODlhAQABAAA=")
+        == .Err(ImageError.UnsupportedFormat(ImageFormat.Gif))
+    assert decode_data_url("https://example.com/a.png")
+        == .Err(ImageError.InvalidDataUrl("the source scheme is not data"))
+    assert decode_data_url("data:image/png;base64,!!!!")
+        == .Err(ImageError.InvalidDataUrl("the base64 payload is invalid"))
+    assert decode_data_url("data:image/png")
+        == .Err(ImageError.InvalidDataUrl("the data: URL has no comma"))
+}
+
+test "replaced explicit_aspect_ratio_overrides_the_intrinsic_one" {
+    let resources = replaced_test_resources_with_png()?
+    let element = ReplacedElement {
+        source: .Some("a.png")
+        width_attribute: .Some(100.0)
+        aspect_ratio: .Some(2.0)
+        ..ReplacedElement.default()
+    }
+    let size = element.used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )?
+    replaced_test_check_size("ratio override", size, 100.0, 50.0)
+    assert size.ratio() == .Some(2.0)
+}
+
+test "replaced dimension_attribute_parsing_follows_html" {
+    assert parse_dimension_attribute("40") == .Some(40.0)
+    assert parse_dimension_attribute(" 40 ") == .Some(40.0)
+    assert parse_dimension_attribute("\u{0C}40\n") == .Some(40.0)
+    assert parse_dimension_attribute("0040") == .Some(40.0)
+    assert parse_dimension_attribute("0") == .Some(0.0)
+    assert parse_dimension_attribute("4.5") == .None
+    assert parse_dimension_attribute("-1") == .None
+    assert parse_dimension_attribute("+1") == .None
+    assert parse_dimension_attribute("40px") == .None
+    assert parse_dimension_attribute("") == .None
+    assert parse_dimension_attribute("  ") == .None
+    assert parse_dimension_attribute("4294967296") == .None
+    assert parse_dimension_attribute("4294967295") == .Some(4_294_967_295.0)
+}
+
+test "replaced from_img_reads_the_element_and_ignores_invalid_attributes" {
+    let document = ae.dom.Document.new()?
+    let root = document.root()
+    let html = document.create_element("html")?
+    document.append_child(root, html)?
+    let body = document.create_element("body")?
+    document.append_child(html, body)?
+    let img = document.create_element("img")?
+    document.append_child(body, img)?
+    document.set_attribute(img, "src", "a.png")?
+    document.set_attribute(img, "width", "40")?
+    document.set_attribute(img, "height", "tall")?
+
+    let element = ReplacedElement.from_img(document, img)?
+        .ok_or(ReplacedTestFailure.Detail("the img element produced no replaced element"))?
+    assert element.source == .Some("a.png")
+    assert element.width_attribute == .Some(40.0)
+    assert element.height_attribute == .None
+    assert element.width == SpecifiedSize.Auto
+
+    let other = document.create_element("div")?
+    document.append_child(body, other)?
+    assert ReplacedElement.from_img(document, other)?.is_none()
+    let text = document.create_text("plain text")?
+    document.append_child(body, text)?
+    assert ReplacedElement.from_img(document, text)?.is_none()
+
+    document.set_attribute(img, "src", "")?
+    let empty = ReplacedElement.from_img(document, img)?
+        .ok_or(ReplacedTestFailure.Detail("the img element produced no replaced element"))?
+    assert empty.source.is_none()
+}
+
+test "replaced invalid_sizes_are_reported_per_axis" {
+    let resources = replaced_test_resources_with_png()?
+    let element = replaced_test_element(.Some("a.png")).with_style(
+        replaced_test_style([("width", replaced_test_px(-5.0))])
+    )
+    let size = element.used_size(
+        resources,
+        ContainingSize.new(800.0, .Some(600.0)),
+        replaced_test_context(),
+    )
+    assert size == .Err(ReplacedSizeError.InvalidSize(SizeAxis.Width))
+    assert SizeAxis.Width.property() == "width"
+    assert SizeAxis.Height.property() == "height"
+}

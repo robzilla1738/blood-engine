@@ -1,0 +1,1293 @@
+namespace ae.shell.headless
+
+//! HTTP document and subresource loader for the headless renderer.
+//!
+//! References resolve against the document's final URL with `ae.url`. Only
+//! `http` and `https` are fetched, through `ae.net.HttpClient`, which follows
+//! redirects. A non-success status, a rejected content type, or a transport
+//! error becomes a [`ResourceFailure`]. The bytes are not replaced with an
+//! empty sheet, a blank image, or a fallback font.
+//!
+//! Blood adaptation: the bounded prefetch pool runs sequentially over the same
+//! cache and keys (Blood 0.0.26 has no shared mutable client pool), and the
+//! HTTP fetch services (`Net`, `Clock`, `Dns`) are declared on the methods
+//! that perform transport I/O.
+
+/// A document fetched for [`render_url`] or a headed navigation.
+@derive(Eq)
+pub struct FetchedDocument {
+    /// Decoded HTML or XHTML source.
+    pub html: str
+    /// Final URL after redirects. Subresources resolve against this URL.
+    pub final_url: str
+    /// Final HTTP status.
+    pub status: u16
+    /// Final `Content-Type` field value.
+    pub content_type: str
+}
+
+/// Why the main document could not be fetched or decoded.
+@derive(Eq)
+pub enum NetworkError {
+    /// The URL did not parse.
+    InvalidUrl(str)
+    /// The scheme was not `http` or `https`.
+    UnsupportedScheme(str)
+    /// DNS, TCP, TLS, protocol, or redirect failure.
+    Transport(str)
+    /// The final status was outside 200-299.
+    Status {
+        /// Final URL.
+        url: str
+        /// HTTP status.
+        status: u16
+    }
+    /// The final content type was missing or not HTML.
+    ContentType {
+        /// Final URL.
+        url: str
+        /// Raw `Content-Type`, or an empty string when the field was absent.
+        content_type: str
+    }
+    /// The URL has no tuple origin, so it cannot form a partition key.
+    Partition(str)
+    /// The fetch exceeded its wall-clock budget.
+    Timeout {
+        /// URL being fetched when the budget expired.
+        url: str
+        /// The last stage that ran out of budget.
+        stage: ae.net.TimeoutStage
+    }
+}
+
+impl std.Show for NetworkError {
+    pub fn show(r#self: NetworkError, mut out: str) {
+        match r#self {
+            .InvalidUrl(message) => {
+                out.push("invalid document URL: ")
+                out.push(message)
+            }
+            .UnsupportedScheme(scheme) => {
+                out.push("unsupported document scheme ")
+                out.push(scheme)
+            }
+            .Transport(message) => {
+                out.push("document fetch failed: ")
+                out.push(message)
+            }
+            .Status { url, status } => {
+                out.push("document ")
+                out.push(url)
+                out.push(" returned HTTP ")
+                std.text.push_u64(mut out, status.to_u64())
+            }
+            .ContentType { url, content_type } => {
+                out.push("document ")
+                out.push(url)
+                out.push(" content type \"")
+                out.push(content_type)
+                out.push("\" is not HTML")
+            }
+            .Partition(url) => {
+                out.push("document ")
+                out.push(url)
+                out.push(" has no network partition")
+            }
+            .Timeout { url, stage } => {
+                out.push("document ")
+                out.push(url)
+                out.push(" fetch timed out during ")
+                out.push(std.text.show(stage))
+            }
+        }
+    }
+}
+
+/// Cached fetch result, ready or failed.
+pub enum NetSlot {
+    Ready {
+        content_type: Option<str>
+        body: Vec<u8>
+    }
+    Failed(ResourceFailure)
+}
+
+/// Fetch budgets and prefetch width for HTTP(S) documents and subresources.
+///
+/// Every HTTP fetch is bounded. The document has its own budget; subresources
+/// share a per-page budget, and each one has a smaller individual budget so a
+/// single stalled peer cannot consume the whole page. When either expires the
+/// resource is recorded as [`ResourceFailureReason.Deadline`] and the page
+/// still renders with that use site unloaded. Values above 24 hours are clamped
+/// to that bound.
+@derive(Copy, Eq)
+pub struct NetworkPolicy {
+    /// Whole-document fetch budget, including redirects. Default 30 s.
+    pub document_timeout: std.time.Duration
+    /// One subresource fetch budget, including redirects. Default 10 s.
+    pub resource_timeout: std.time.Duration
+    /// Wall-clock budget for subresource fetches in one page render, measured
+    /// from when that render's loader opens (after the document has been
+    /// fetched). Default 45 s.
+    pub page_deadline: std.time.Duration
+    /// Maximum concurrent prefetch connections. Clamped to 1-16. Default 6.
+    pub prefetch_workers: u64
+}
+
+/// Largest worker count [`NetworkPolicy.prefetch_workers`] can select.
+pub const NetworkPolicy.MAX_PREFETCH_WORKERS: u64 = 16
+
+/// The configured worker count clamped to a usable range.
+pub fn NetworkPolicy.workers(r#self: NetworkPolicy) -> u64 {
+    if r#self.prefetch_workers < 1 {
+        return 1
+    }
+    if r#self.prefetch_workers > NetworkPolicy.MAX_PREFETCH_WORKERS {
+        return NetworkPolicy.MAX_PREFETCH_WORKERS
+    }
+    r#self.prefetch_workers
+}
+
+impl std.Default for NetworkPolicy {
+    pub fn default() -> NetworkPolicy {
+        NetworkPolicy {
+            document_timeout: std.time.seconds(30)
+            resource_timeout: std.time.seconds(10)
+            page_deadline: std.time.seconds(45)
+            prefetch_workers: 6
+        }
+    }
+}
+
+/// Upper bound on any configured budget: 24 hours in nanoseconds.
+priv const MAX_FETCH_BUDGET_NS: i64 = 86_400_000_000_000
+
+/// Narrows a configured budget to the maximum usable span.
+priv fn net_clamped_budget(duration: std.time.Duration) -> std.time.Duration {
+    if duration.ns > MAX_FETCH_BUDGET_NS {
+        return std.time.Duration { ns: MAX_FETCH_BUDGET_NS }
+    }
+    if duration.ns < 0 {
+        return std.time.Duration { ns: 0 }
+    }
+    duration
+}
+
+/// Minimum of two durations as a plain value.
+priv fn net_duration_min(a: std.time.Duration, b: std.time.Duration) -> std.time.Duration {
+    if a.ns <= b.ns { a } else { b }
+}
+
+/// Adds a bounded duration to an instant reading, saturating instead of wrapping.
+priv fn net_deadline_after(now: u64, duration: std.time.Duration) -> u64 {
+    let bounded = net_clamped_budget(duration)
+    let delta = if bounded.ns <= 0 { 0 } else { bounded.ns.to_u64() }
+    let room = std.u64.MAX - now
+    if delta > room { std.u64.MAX } else { now + delta }
+}
+
+/// Remaining nanoseconds from `now` until `deadline`, or zero.
+priv fn net_remaining(deadline: u64, now: u64) -> u64 {
+    if deadline > now { deadline - now } else { 0 }
+}
+
+/// Which content-type acceptance rule a subresource read applies.
+@derive(Copy, Eq)
+pub enum MimeKind {
+    Css
+    Script
+    Binary
+}
+
+/// Content of a fetched subresource ready for a use site.
+pub struct ReadyBody {
+    pub content_type: Option<str>
+    pub body: Vec<u8>
+}
+
+/// HTTP sibling of the filesystem page loader.
+///
+/// A read returns only after its reference is resolved: either the bytes are
+/// cached, the fetch finished, or the typed failure was recorded. Independent
+/// references can be fetched ahead of the ordered read loop through
+/// `prefetch`; the cache, keys, and content-type decisions are the same ones a
+/// synchronous read uses.
+pub struct NetLoader {
+    pub base: ae.url.Url
+    pub partition: ae.net.NetworkPartitionKey
+    pub policy: NetworkPolicy
+    /// Expiry of the shared per-page subresource budget, in monotonic ns.
+    pub deadline_ns: u64
+    pub client: ae.net.HttpClient
+    pub cache: Map<str, NetSlot>
+    pub failures: Vec<ResourceFailure>
+}
+
+/// Loader whose base is `document_url`.
+///
+/// # Errors
+/// Returns [`NetworkError`] when the URL is not an `http` or `https` URL
+/// with a tuple origin, or when the HTTP client cannot be built.
+pub fn NetLoader.open(
+    document_url: str,
+    policy: NetworkPolicy,
+) -> Result<NetLoader, NetworkError> needs { std.sys.Clock } {
+    let base = parse_http_url(document_url)?
+    let session = session_for(base.clone(), policy.resource_timeout)?
+    let client = session.0
+    let partition = session.1
+    let now = std.sys.Clock.now()
+    // An absurd policy must not overflow the deadline; clamp to the bound.
+    let deadline_ns = net_deadline_after(now, policy.page_deadline)
+    .Ok(NetLoader {
+        base: base
+        partition: partition
+        policy: policy
+        deadline_ns: deadline_ns
+        client: client
+        cache: Map.new<str, NetSlot>()
+        failures: Vec.new<ResourceFailure>()
+    })
+}
+
+/// Records one failure once, in first-seen order.
+pub fn NetLoader.record(
+    mut r#self: NetLoader,
+    failure: ResourceFailure,
+) {
+    if !r#self.failures.contains(failure.clone()) {
+        r#self.failures.push(failure.clone())
+    }
+}
+
+/// Budget for the next fetch: the smaller of the per-resource limit and
+/// what remains of the page budget, or `None` when the page budget expired.
+pub fn NetLoader.next_budget(
+    r#self: NetLoader,
+) -> Option<std.time.Duration> needs { std.sys.Clock } {
+    let remaining = net_remaining(r#self.deadline_ns, std.sys.Clock.now())
+    if remaining == 0 {
+        return .None
+    }
+    let resource_ns = net_clamped_budget(r#self.policy.resource_timeout).ns
+    let budget_ns: u64 = if resource_ns <= 0 {
+        0
+    } else if resource_ns.to_u64() < remaining {
+        resource_ns.to_u64()
+    } else {
+        remaining
+    }
+    if budget_ns == 0 {
+        return .None
+    }
+    .Some(std.time.Duration { ns: budget_ns.to_i64() })
+}
+
+/// Loads one reference, consulting the resolved key cache first.
+pub fn NetLoader.load(
+    mut r#self: NetLoader,
+    href: str,
+) -> Result<ReadyBody, ResourceFailure> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Dns,
+} {
+    let key = match resolve_reference(r#self.base, href) {
+        .Ok(value) => value
+        .Err(failure) => {
+            r#self.record(failure.clone())
+            return .Err(failure)
+        }
+    }
+    let hit = r#self.cached(key.clone())
+    if hit is .Some(_) {
+        let cached_result: Result<ReadyBody, ResourceFailure> = match hit {
+            .Some(result) => result
+            .None => Result.Err(ResourceFailure.new(
+                href,
+                .Some(key.clone()),
+                ResourceFailureReason.Transport("loader is already fetching".clone()),
+            ))
+        }
+        let failed = match cached_result.clone() {
+            .Err(failure) => {
+                r#self.record(ResourceFailure.new(
+                    href,
+                    .Some(key.clone()),
+                    failure.reason,
+                ))
+                true
+            }
+            .Ok(_) => false
+        }
+        let _ = failed
+        return cached_result
+    }
+    let budget = match r#self.next_budget() {
+        .Some(value) => value
+        .None => {
+            let failure = ResourceFailure.new(
+                href,
+                .Some(key.clone()),
+                ResourceFailureReason.Deadline,
+            )
+            r#self.record(failure.clone())
+            return .Err(failure)
+        }
+    }
+    let partition = r#self.partition.clone()
+    let outcome = fetch_body(
+        mut r#self.client,
+        partition,
+        href,
+        key.clone(),
+        budget,
+    )
+    match outcome {
+        .Ok(body) => {
+            r#self.store_ready(key, body.clone())
+            .Ok(body)
+        }
+        .Err(failure) => {
+            r#self.store_failed(key, failure.clone())
+            r#self.record(failure.clone())
+            .Err(failure)
+        }
+    }
+}
+
+/// Fetches independent references ahead of the ordered read loop.
+///
+/// Blood adaptation: the prefetch runs sequentially over the same cache
+/// and per-key keys a worker pool would fill; a fresh network window opens
+/// for each phase exactly as in the Rust implementation.
+pub fn NetLoader.prefetch(
+    mut r#self: NetLoader,
+    hrefs: [str],
+) needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    if hrefs.len() == 0 {
+        return
+    }
+    r#self.deadline_ns = net_deadline_after(std.sys.Clock.now(), r#self.policy.page_deadline)
+    let keys = r#self.uncached_keys(hrefs)
+    if keys.len() == 0 {
+        return
+    }
+    let partition = r#self.partition.clone()
+    let policy = r#self.policy
+    let deadline_ns = r#self.deadline_ns
+    for key in keys {
+        let remaining = net_remaining(deadline_ns, std.sys.Clock.now())
+        if remaining == 0 {
+            break
+        }
+        let resource_ns = net_clamped_budget(policy.resource_timeout).ns
+        let budget_ns: u64 = if resource_ns <= 0 {
+            0
+        } else if resource_ns.to_u64() < remaining {
+            resource_ns.to_u64()
+        } else {
+            remaining
+        }
+        let budget = std.time.Duration { ns: budget_ns.to_i64() }
+        match fetch_body(
+            mut r#self.client,
+            partition.clone(),
+            key.clone(),
+            key.clone(),
+            budget,
+        ) {
+            .Ok(body) => r#self.store_ready(key, body),
+            .Err(failure) => r#self.store_failed(key, failure)
+        }
+    }
+}
+
+/// Resolves `hrefs`, de-duplicates, and keeps only keys not already cached.
+pub fn NetLoader.uncached_keys(
+    r#self: NetLoader,
+    hrefs: [str],
+) -> Vec<str> {
+    let seen = Set.new<str>()
+    let keys = Vec.new<str>()
+    for href in hrefs {
+        let key = match resolve_reference(r#self.base, href) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        if r#self.cache.contains(key.clone()) || !seen.insert(key.clone()) {
+            continue
+        }
+        keys.push(key)
+    }
+    keys
+}
+
+/// Returns one cached body or failure by resolved key.
+pub fn NetLoader.cached(
+    r#self: NetLoader,
+    key: str,
+) -> Option<Result<ReadyBody, ResourceFailure>> {
+    let slot = match r#self.cache.get_cloned(key) {
+        .Some(value) => value
+        .None => return .None
+    }
+    match slot {
+        .Ready { content_type, body } => .Some(.Ok(ReadyBody {
+            content_type: content_type
+            body: body
+        }))
+        .Failed(failure) => .Some(.Err(failure))
+    }
+}
+
+/// Stores a successful fetch in the resolved-key cache.
+pub fn NetLoader.store_ready(
+    mut r#self: NetLoader,
+    key: str,
+    body: ReadyBody,
+) {
+    r#self.cache.insert(key.clone(), NetSlot.Ready {
+        content_type: body.content_type.clone()
+        body: body.body.clone()
+    })
+}
+
+/// Stores a failed fetch in the resolved-key cache.
+pub fn NetLoader.store_failed(
+    mut r#self: NetLoader,
+    key: str,
+    failure: ResourceFailure,
+) {
+    r#self.cache.insert(key.clone(), NetSlot.Failed(failure.clone()))
+}
+
+/// Loads `href` and applies the content-type acceptance rule.
+pub fn NetLoader.read_accepted(
+    mut r#self: NetLoader,
+    href: str,
+    kind: MimeKind,
+) -> Option<ReadyBody> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let body = match r#self.load(href) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    match type_decision(body.clone(), kind) {
+        .Ok(_) => .Some(body)
+        .Err(reason) => {
+            let resolved = r#self.resolve_key(href)
+            r#self.record(ResourceFailure.new(href, resolved, reason))
+            .None
+        }
+    }
+}
+
+/// Reads stylesheet text.
+pub fn NetLoader.read_text(
+    mut r#self: NetLoader,
+    href: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let body = r#self.read_accepted(href, MimeKind.Css)?
+    .Some(decode_subresource(body.body, body.content_type))
+}
+
+/// Reads classic script source.
+pub fn NetLoader.read_script(
+    mut r#self: NetLoader,
+    href: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let body = r#self.read_accepted(href, MimeKind.Script)?
+    .Some(decode_subresource(body.body, body.content_type))
+}
+
+/// Reads binary subresource bytes.
+pub fn NetLoader.read_bytes(
+    mut r#self: NetLoader,
+    href: str,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let body = r#self.read_accepted(href, MimeKind.Binary)?
+    .Some(body.body)
+}
+
+/// Loads a nested HTML subdocument.
+pub fn NetLoader.read_subdocument(
+    mut r#self: NetLoader,
+    href: str,
+) -> Option<SubdocumentLoad> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let resolved = match resolve_reference(r#self.base, href) {
+        .Ok(url) => url
+        .Err(failure) => {
+            r#self.record(failure)
+            return .None
+        }
+    }
+    let budget = match r#self.next_budget() {
+        .Some(value) => net_duration_min(r#self.policy.document_timeout, value)
+        .None => {
+            r#self.record(ResourceFailure.new(
+                href,
+                .Some(resolved),
+                ResourceFailureReason.Deadline,
+            ))
+            return .None
+        }
+    }
+    let fetched = match fetch_document_with(resolved.clone(), budget) {
+        .Ok(value) => value
+        .Err(error) => {
+            r#self.record(ResourceFailure.new(
+                href,
+                .Some(resolved),
+                subdocument_reason(error),
+            ))
+            return .None
+        }
+    }
+    .Some(SubdocumentLoad {
+        html: fetched.html
+        document_dir: .None
+        document_url: .Some(fetched.final_url)
+    })
+}
+
+/// Resolves `href` against the loader's base URL without fetching.
+pub fn NetLoader.resolve_key(
+    r#self: NetLoader,
+    href: str,
+) -> Option<str> {
+    match resolve_reference(r#self.base, href) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+}
+
+/// Resolves an import reference against `parent` or the document base.
+pub fn NetLoader.resolve_import_value(
+    r#self: NetLoader,
+    parent: Option<str>,
+    href: str,
+) -> Option<str> {
+    let base = match parent {
+        .Some(url) => match ae.url.Url.parse_with_base(url, .Some(r#self.base.clone())) {
+            .Ok(value) => value
+            .Err(_) => return .None
+        }
+        .None => r#self.base.clone()
+    }
+    match resolve_reference(base, href) {
+        .Ok(key) => .Some(key)
+        .Err(_) => .None
+    }
+}
+
+/// Resolves an import reference, recording a resolution failure.
+pub fn NetLoader.resolve_import(
+    mut r#self: NetLoader,
+    parent: Option<str>,
+    href: str,
+) -> Option<str> {
+    let base = match parent {
+        .Some(url) => match ae.url.Url.parse_with_base(url, .Some(r#self.base.clone())) {
+            .Ok(value) => value
+            .Err(_) => return .None
+        }
+        .None => r#self.base.clone()
+    }
+    match resolve_reference(base, href) {
+        .Ok(key) => .Some(key)
+        .Err(failure) => {
+            r#self.record(failure)
+            .None
+        }
+    }
+}
+
+/// Failures recorded so far, in first-seen order.
+pub fn NetLoader.failures(r#self: NetLoader) -> Vec<ResourceFailure> {
+    r#self.failures.clone()
+}
+
+/// HTTP loaders settle subresources before the load event.
+pub fn NetLoader.settles_before_load(r#self: NetLoader) -> bool {
+    let _ = r#self
+    true
+}
+
+/// Fetches one subresource with `budget` bounding every stage and the total.
+fn fetch_body(
+    mut client: ae.net.HttpClient,
+    partition: ae.net.NetworkPartitionKey,
+    reference: str,
+    url: str,
+    budget: std.time.Duration,
+) -> Result<ReadyBody, ResourceFailure> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Dns,
+} {
+    client.timeouts.total = .Some(budget)
+    let response = match client.fetch(ae.net.FetchRequest.get(url, partition)) {
+        .Ok(value) => value
+        .Err(error) => return .Err(transport_failure(reference, error))
+    }
+    if response.status < 200 || response.status >= 300 {
+        return .Err(ResourceFailure.new(
+            reference,
+            .Some(response.url.clone()),
+            ResourceFailureReason.HttpStatus(response.status),
+        ))
+    }
+    let content_type = content_type_of(response)
+    .Ok(ReadyBody {
+        content_type: content_type
+        body: response.body
+    })
+}
+
+/// Splits `keys` round-robin into at most `count` buckets.
+pub fn split_buckets(
+    keys: Vec<str>,
+    count: u64,
+) -> Vec<Vec<str>> {
+    let buckets: Vec<Vec<str>> = Vec.new()
+    if count > 0 {
+        for _ in 0..count {
+            buckets.push(Vec.new<str>())
+        }
+    }
+    let index: u64 = 0
+    for key in keys {
+        if count > 0 {
+            let slot = index % count
+            buckets[slot].push(key.clone())
+        }
+        index += 1
+    }
+    let kept: Vec<Vec<str>> = Vec.new()
+    for bucket in buckets {
+        if bucket.len() > 0 {
+            kept.push(bucket.clone())
+        }
+    }
+    kept
+}
+
+/// Whether a script-supplied header is permitted by Fetch §2.2.2.
+pub fn script_header_allowed(
+    name: str,
+    value: str,
+) -> bool {
+    match name {
+        "accept-charset"
+        | "accept-encoding"
+        | "access-control-request-headers"
+        | "access-control-request-method"
+        | "connection"
+        | "content-length"
+        | "cookie"
+        | "cookie2"
+        | "date"
+        | "dnt"
+        | "expect"
+        | "host"
+        | "keep-alive"
+        | "referer"
+        | "set-cookie"
+        | "te"
+        | "trailer"
+        | "transfer-encoding"
+        | "upgrade"
+        | "via" => false
+        "x-http-method" | "x-http-method-override" | "x-method-override" => {
+            let allowed = true
+            for method in value.split(",") {
+                let upper = std.text.ascii_upper_str(method.trim())
+                if upper == "CONNECT" || upper == "TRACE" || upper == "TRACK" {
+                    allowed = false
+                }
+            }
+            allowed
+        }
+        // `origin` is allowed when synthesized by the VM's Fetch CORS layer.
+        "origin" => true
+        _ => !name.starts_with("proxy-") && !name.starts_with("sec-")
+    }
+}
+
+/// Fetches the main resource, checks status and content type, and decodes it.
+///
+/// # Errors
+/// Returns [`NetworkError`] when the URL is not fetchable HTML, the status is
+/// not successful, or the transport fails. Redirects are followed by the client.
+/// The returned [`FetchedDocument.final_url`] is the URL after those redirects.
+pub fn fetch_document(
+    url: str,
+) -> Result<FetchedDocument, NetworkError> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Dns,
+} {
+    let policy = NetworkPolicy.default()
+    fetch_document_with(url, policy.document_timeout)
+}
+
+/// Fetches the main resource under an explicit overall deadline.
+pub fn fetch_document_with(
+    url: str,
+    budget: std.time.Duration,
+) -> Result<FetchedDocument, NetworkError> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Dns,
+} {
+    let parsed = parse_http_url(url)?
+    let session = session_for(parsed.clone(), budget)?
+    let client = session.0
+    let partition = session.1
+    let serialized = parsed.serialize(true)
+    let response = match client.fetch(ae.net.FetchRequest.get(serialized, partition)) {
+        .Ok(value) => value
+        .Err(error) => return .Err(map_client(parsed.href(), error))
+    }
+    if response.status < 200 || response.status >= 300 {
+        return .Err(NetworkError.Status {
+            url: response.url.clone()
+            status: response.status
+        })
+    }
+    let content_type = require_html(response)?
+    let html = decode_document(response.body, content_type.clone())
+    .Ok(FetchedDocument {
+        html: html
+        final_url: response.url
+        status: response.status
+        content_type: content_type
+    })
+}
+
+/// Fetches a document with a form `POST` body.
+///
+/// Spec: WHATWG HTML §4.10.22.3 step 26 (`Submit as entity body`).
+pub fn fetch_document_post(
+    url: str,
+    body: [u8],
+    content_type: str,
+) -> Result<FetchedDocument, NetworkError> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Dns,
+} {
+    let parsed = parse_http_url(url)?
+    let policy = NetworkPolicy.default()
+    let session = session_for(parsed.clone(), policy.document_timeout)?
+    let client = session.0
+    let partition = session.1
+    let request = ae.net.FetchRequest.get(parsed.serialize(true), partition)
+    request.method = "POST".clone()
+    request.body = body.to_vec()
+    let name_outcome = ae.net.HeaderName.new("content-type")
+    let name = match name_outcome {
+        .Ok(value) => value
+        .Err(error) => return .Err(NetworkError.Transport(std.text.show(error)))
+    }
+    let value_outcome = ae.net.HeaderValue.from_str_value(content_type)
+    let value = match value_outcome {
+        .Ok(value) => value
+        .Err(error) => return .Err(NetworkError.Transport(std.text.show(error)))
+    }
+    request.headers.set(name, value)
+    let response = match client.fetch(request) {
+        .Ok(value) => value
+        .Err(error) => return .Err(map_client(parsed.href(), error))
+    }
+    if response.status < 200 || response.status >= 300 {
+        return .Err(NetworkError.Status {
+            url: response.url.clone()
+            status: response.status
+        })
+    }
+    let response_type = require_html(response.clone())?
+    let html = decode_document(response.body, response_type.clone())
+    .Ok(FetchedDocument {
+        html: html
+        final_url: response.url
+        status: response.status
+        content_type: response_type
+    })
+}
+
+/// Fetches a classic script's source over `http` or `https`.
+///
+/// Spec: WHATWG HTML §4.12.1.
+pub fn fetch_script(
+    url: str,
+) -> Result<str, NetworkError> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Dns,
+} {
+    let parsed = parse_http_url(url)?
+    let policy = NetworkPolicy.default()
+    let session = session_for(parsed.clone(), policy.document_timeout)?
+    let client = session.0
+    let partition = session.1
+    let response = match client.fetch(ae.net.FetchRequest.get(parsed.serialize(true), partition)) {
+        .Ok(value) => value
+        .Err(error) => return .Err(map_client(parsed.href(), error))
+    }
+    if response.status < 200 || response.status >= 300 {
+        return .Err(NetworkError.Status {
+            url: response.url.clone()
+            status: response.status
+        })
+    }
+    let content_type = content_type_of(response) ?? ""
+    let javascript = match ae.net.MimeType.parse(content_type) {
+        .Some(mime) => script_mime(mime)
+        .None => false
+    }
+    if !javascript {
+        return .Err(NetworkError.ContentType {
+            url: response.url.clone()
+            content_type: content_type
+        })
+    }
+    .Ok(decode_subresource(response.body, .Some(content_type)))
+}
+
+/// Resolves `href` against `base` to an `http` or `https` URL without a fragment.
+pub fn resolve_reference(
+    base: ae.url.Url,
+    href: str,
+) -> Result<str, ResourceFailure> {
+    let reference = href.trim()
+    if reference.is_empty() {
+        return .Err(ResourceFailure.new(
+            href,
+            .None,
+            ResourceFailureReason.Empty,
+        ))
+    }
+    let parsed = ae.url.Url.parse_with_base(reference, .Some(base.clone()))
+    let url = match parsed {
+        .Ok(value) => value
+        .Err(error) => {
+            return .Err(ResourceFailure.new(
+                href,
+                .None,
+                ResourceFailureReason.Unresolvable(std.text.show(error)),
+            ))
+        }
+    }
+    let scheme = url.scheme()
+    if !(scheme == "http" || scheme == "https") {
+        return .Err(ResourceFailure.new(
+            href,
+            .Some(url.serialize(true)),
+            ResourceFailureReason.UnsupportedScheme(scheme.to_owned()),
+        ))
+    }
+    .Ok(url.serialize(true))
+}
+
+/// Parses `url` and requires an `http` or `https` scheme.
+fn parse_http_url(url: str) -> Result<ae.url.Url, NetworkError> {
+    let parsed_value = match ae.url.Url.parse(url) {
+        .Ok(value) => value
+        .Err(error) => return .Err(NetworkError.InvalidUrl(std.text.show(error)))
+    }
+    let scheme = parsed_value.scheme().to_owned()
+    if !(scheme == "http" || scheme == "https") {
+        return .Err(NetworkError.UnsupportedScheme(scheme))
+    }
+    .Ok(parsed_value)
+}
+
+/// Builds a client and partition key for `url` under `budget`.
+fn session_for(
+    url: ae.url.Url,
+    budget: std.time.Duration,
+) -> Result<(ae.net.HttpClient, ae.net.NetworkPartitionKey), NetworkError> {
+    let partition = ae.net.NetworkPartitionKey.from_urls(
+        ae.base.StoragePartitionId.new(0),
+        url.clone(),
+        url.clone(),
+    )
+    let key = match partition {
+        .Some(value) => value
+        .None => return .Err(NetworkError.Partition(url.href()))
+    }
+    let client = new_client(budget)?
+    .Ok((client, key))
+}
+
+/// Builds a client whose stage and total budgets cannot exceed `budget`.
+fn new_client(
+    budget: std.time.Duration,
+) -> Result<ae.net.HttpClient, NetworkError> {
+    let bounded = net_clamped_budget(budget)
+    let client = match ae.net.HttpClient.new(user_agent()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(NetworkError.Transport(std.text.show(error)))
+    }
+    client.timeouts = ae.net.Timeouts {
+        connect: bounded
+        read: bounded
+        write: bounded
+        total: .Some(bounded)
+    }
+    .Ok(client)
+}
+
+fn user_agent() -> ae.net.UserAgent {
+    let platform = match std.os.target() {
+        .MacOs => ae.net.Platform.MacOs
+        .Windows => ae.net.Platform.Windows
+        _ => ae.net.Platform.Linux
+    }
+    ae.net.UserAgent.chromium_compatible(platform, 131)
+}
+
+fn transport_failure(
+    url: str,
+    error: ae.net.ClientError,
+) -> ResourceFailure {
+    let reason = match error {
+        .Timeout(_) => ResourceFailureReason.Deadline
+        .InvalidUrl(message) => {
+            if message.contains("unsupported") {
+                ResourceFailureReason.UnsupportedScheme(message.clone())
+            } else {
+                ResourceFailureReason.Unresolvable(message.clone())
+            }
+        }
+        other => ResourceFailureReason.Transport(std.text.show(other))
+    }
+    ResourceFailure.new(url, .Some(url.clone()), reason)
+}
+
+/// Maps a subdocument fetch error onto the page's resource-failure record.
+fn subdocument_reason(error: NetworkError) -> ResourceFailureReason {
+    match error {
+        .Status { status, .. } => ResourceFailureReason.HttpStatus(status)
+        .ContentType { content_type, .. } => ResourceFailureReason.ContentType(content_type.clone())
+        .UnsupportedScheme(scheme) => ResourceFailureReason.UnsupportedScheme(scheme.clone())
+        .Timeout { .. } => ResourceFailureReason.Deadline
+        other => ResourceFailureReason.Transport(std.text.show(other))
+    }
+}
+
+fn map_client(
+    url: str,
+    error: ae.net.ClientError,
+) -> NetworkError {
+    match error {
+        .Timeout(stage) => NetworkError.Timeout {
+            url: url.clone()
+            stage: stage
+        }
+        .InvalidUrl(message) => {
+            if message.contains("unsupported") {
+                NetworkError.UnsupportedScheme(message.clone())
+            } else {
+                NetworkError.InvalidUrl(message.clone())
+            }
+        }
+        other => {
+            let text: str = url.clone()
+            text.push(": ")
+            text.push(std.text.show(other))
+            NetworkError.Transport(text)
+        }
+    }
+}
+
+fn content_type_of(response: ae.net.FetchResponse) -> Option<str> {
+    match response.headers.get("content-type") {
+        .Some(value) => value.as_str()
+        .None => .None
+    }
+}
+
+fn require_html(response: ae.net.FetchResponse) -> Result<str, NetworkError> {
+    let raw = content_type_of(response.clone()) ?? ""
+    let html = match ae.net.MimeType.parse(raw.clone()) {
+        .Some(mime) => is_html_document(mime)
+        .None => false
+    }
+    if html {
+        .Ok(raw)
+    } else {
+        .Err(NetworkError.ContentType {
+            url: response.url.clone()
+            content_type: raw
+        })
+    }
+}
+
+fn is_html_document(mime: ae.net.MimeType) -> bool {
+    (mime.type_name == "text" && mime.subtype == "html")
+        || (mime.type_name == "application" && mime.subtype == "xhtml+xml")
+}
+
+fn decode_document(
+    body: [u8],
+    content_type: str,
+) -> str {
+    let transport: Option<ae.encoding.Encoding> = match ae.net.MimeType.parse(content_type) {
+        .Some(mime) => mime.charset_encoding()
+        .None => .None
+    }
+    let decision = ae.encoding.determine_character_encoding(body, transport, .None)
+    ae.encoding.decode_with_bom_sniffing(body, decision.encoding).text
+}
+
+fn decode_subresource(
+    body: [u8],
+    content_type: Option<str>,
+) -> str {
+    let transport: Option<ae.encoding.Encoding> = match content_type {
+        .Some(raw) => match ae.net.MimeType.parse(raw) {
+            .Some(mime) => mime.charset_encoding()
+            .None => .None
+        }
+        .None => .None
+    }
+    let fallback = transport ?? ae.encoding.UTF_8
+    ae.encoding.decode_with_bom_sniffing(body, fallback).text
+}
+
+fn type_decision(
+    body: ReadyBody,
+    kind: MimeKind,
+) -> Result<(), ResourceFailureReason> {
+    let raw = match body.content_type.clone() {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let mime = match ae.net.MimeType.parse(raw.clone()) {
+        .Some(value) => value
+        .None => return .Err(ResourceFailureReason.ContentType(raw))
+    }
+    let accepted = match kind {
+        .Css => css_mime(mime)
+        .Script => script_mime(mime)
+        .Binary => binary_mime(mime)
+    }
+    if accepted {
+        .Ok(())
+    } else {
+        .Err(ResourceFailureReason.ContentType(raw))
+    }
+}
+
+fn css_mime(mime: ae.net.MimeType) -> bool {
+    mime.type_name == "text" && mime.subtype == "css"
+}
+
+/// Whether `mime` is one of the HTML spec's JavaScript MIME type essences
+/// (WHATWG HTML §4.12.1). Parameters are ignored; the type and subtype are
+/// compared case-insensitively through [`MimeType`]'s normalization.
+fn script_mime(mime: ae.net.MimeType) -> bool {
+    if mime.type_name == "application" {
+        return mime.subtype == "ecmascript"
+            || mime.subtype == "javascript"
+            || mime.subtype == "x-ecmascript"
+            || mime.subtype == "x-javascript"
+    }
+    if mime.type_name == "text" {
+        return mime.subtype == "ecmascript"
+            || mime.subtype == "javascript"
+            || mime.subtype == "javascript1.0"
+            || mime.subtype == "javascript1.1"
+            || mime.subtype == "javascript1.2"
+            || mime.subtype == "javascript1.3"
+            || mime.subtype == "javascript1.4"
+            || mime.subtype == "javascript1.5"
+            || mime.subtype == "jscript"
+            || mime.subtype == "livescript"
+            || mime.subtype == "x-ecmascript"
+            || mime.subtype == "x-javascript"
+    }
+    false
+}
+
+fn binary_mime(mime: ae.net.MimeType) -> bool {
+    !(mime.type_name == "text" && mime.subtype == "html")
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests ported from crates/ae-shell-headless/src/net_loader.rs
+// ---------------------------------------------------------------------------
+
+priv fn net_loader_test_base() -> Result<ae.url.Url, ae.url.UrlError> {
+    ae.url.Url.parse("http://127.0.0.1:9/nested/dir/index.html")
+}
+
+priv fn net_loader_must_resolve(
+    base: ae.url.Url,
+    href: str,
+) -> Result<str, ResourceFailure> {
+    resolve_reference(base, href)
+}
+
+test "net_loader resolves_relative_and_absolute_http_references" {
+    let base = net_loader_test_base()?
+    assert net_loader_must_resolve(base.clone(), "style.css")? == "http://127.0.0.1:9/nested/dir/style.css"
+    assert net_loader_must_resolve(base.clone(), "/pixel.png")? == "http://127.0.0.1:9/pixel.png"
+    assert net_loader_must_resolve(base.clone(), "face.ttf#glyph")? == "http://127.0.0.1:9/nested/dir/face.ttf"
+}
+
+test "net_loader rejects_non_http_references" {
+    let base = net_loader_test_base()?
+    let data = resolve_reference(base.clone(), "data:text/plain,hi")
+    assert data is .Err(_)
+    match data {
+        .Err(failure) => {
+            match failure.reason {
+                .UnsupportedScheme(_) => {}
+                _ => assert false
+            }
+        }
+        .Ok(_) => assert false
+    }
+    let empty = resolve_reference(base.clone(), "  ")
+    assert empty is .Err(_)
+    match empty {
+        .Err(failure) => assert failure.reason == ResourceFailureReason.Empty
+        .Ok(_) => assert false
+    }
+}
+
+test "net_loader network_policy_defaults_and_worker_clamp" {
+    let policy = NetworkPolicy.default()
+    assert policy.document_timeout == std.time.seconds(30)
+    assert policy.resource_timeout == std.time.seconds(10)
+    assert policy.page_deadline == std.time.seconds(45)
+    assert policy.prefetch_workers == 6
+    assert policy.workers() == 6
+    let zero = NetworkPolicy {
+        prefetch_workers: 0
+        ..policy
+    }
+    assert zero.workers() == 1
+    let max = NetworkPolicy {
+        prefetch_workers: std.u64.MAX
+        ..policy
+    }
+    assert max.workers() == NetworkPolicy.MAX_PREFETCH_WORKERS
+}
+
+test "net_loader split_buckets_assigns_each_key_once" {
+    let keys: Vec<str> = ["a", "b", "c", "d", "e"]
+    let buckets = split_buckets(keys.clone(), 3)
+    assert buckets.len() == 3
+    let seen: Vec<str> = []
+    for bucket in buckets {
+        for key in bucket {
+            seen.push(key.clone())
+        }
+    }
+    seen.sort()
+    let expected = keys.clone()
+    expected.sort()
+    assert seen == expected
+}
+
+test "net_loader script_header_allowed_blocks_forbidden_names" {
+    assert !script_header_allowed("cookie", "a=b")
+    assert !script_header_allowed("sec-fetch-mode", "navigate")
+    assert script_header_allowed("x-custom", "value")
+    assert script_header_allowed("x-http-method", "GET")
+    assert !script_header_allowed("x-http-method", "GET, TRACE")
+}
+
+test "net_loader document_fetch_rejects_bad_urls_without_network" {
+    provide { std.sys.Host } {
+        let scheme = fetch_document("ftp://example.com/x")
+        assert scheme is .Err(_)
+        match scheme {
+            .Err(error) => {
+                match error {
+                    .UnsupportedScheme(_) => {}
+                    _ => assert false
+                }
+            }
+            .Ok(_) => assert false
+        }
+        let invalid = fetch_document("not a url")
+        assert invalid is .Err(_)
+    }
+}
+
+test "net_loader document_fetch_checks_status_type_charset_and_redirect" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ae.net.ScriptedResponse>()
+        responses.push(
+            ae.net.ScriptedResponse.ok(b"hello").header("content-type", "text/plain"),
+        )
+        responses.push(
+            ae.net.ScriptedResponse.with_status(404, b"missing")
+                .header("content-type", "text/plain"),
+        )
+        responses.push(ae.net.ScriptedResponse.redirect(302, "/page.html"))
+        responses.push(
+            ae.net.ScriptedResponse.ok(b"<p>caf\xe9</p>")
+                .header("content-type", "text/html; charset=windows-1252"),
+        )
+        let server = match ae.net.ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let root = server.url("")
+        let plain = fetch_document("${root}/plain")
+        assert plain is .Err(_)
+        match plain {
+            .Err(error) => {
+                match error {
+                    .ContentType { .. } => {}
+                    _ => assert false
+                }
+            }
+            .Ok(_) => assert false
+        }
+        let missing = fetch_document("${root}/missing")
+        assert missing is .Err(_)
+        match missing {
+            .Err(error) => {
+                match error {
+                    .Status { status, .. } => assert status == 404
+                    _ => assert false
+                }
+            }
+            .Ok(_) => assert false
+        }
+        let document = match fetch_document("${root}/go") {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                ae.net.ScriptedServer.finish(server)
+                return
+            }
+        }
+        assert document.status == 200
+        assert document.final_url.ends_with("/page.html")
+        assert document.html == "<p>café</p>"
+        let ftp = fetch_document("ftp://example.com/x")
+        assert ftp is .Err(_)
+        match ftp {
+            .Err(error) => {
+                match error {
+                    .UnsupportedScheme(_) => {}
+                    _ => assert false
+                }
+            }
+            .Ok(_) => assert false
+        }
+        let recorded = ae.net.ScriptedServer.finish(server)
+        assert recorded.len() >= 4
+    }
+}

@@ -1,0 +1,280 @@
+namespace ae.testing.startup
+
+// Cold-start and spare-pool launch budget checks for the pinned perf lab.
+//
+// Spec: Aux Engine SPEC §1 (cold start to first paint under 150 ms,
+// site-isolated renderer launch under 5 ms from a pre-warmed spare pool)
+// and §23 (pre-warmed spare renderer pool, `CoW` shared mappings).
+//
+// The cold-start proxy measures an in-process boot (event loop, DOM host,
+// first evaluation) plus an offline first paint (`render_html`) on a tiny
+// document. The full shell-binary wall time is captured by
+// `tools/perf/lab.sh` around the `render` CLI. The spare-pool proxy times
+// `RendererPool::acquire_for_site` on a pre-warmed pool, so process spawn is
+// excluded by construction; the spawn cost is reported separately and is not
+// subject to the 5 ms budget.
+
+/// Cold start to first paint budget in nanoseconds (150 ms).
+pub const COLD_START_BUDGET_NS: u64 = 150_000_000
+
+/// Pre-warmed spare assign budget in nanoseconds (5 ms).
+pub const SPARE_ASSIGN_BUDGET_NS: u64 = 5_000_000
+
+/// Tiny first-paint document: one styled heading and one paragraph.
+priv const FIRST_PAINT_DOCUMENT: str = "<!DOCTYPE html><html><head><title>lab</title><style>h1{color:#123456}p{margin:0}</style></head><body><h1>aux engine</h1><p>first paint</p></body></html>"
+
+/// One cold-start measurement, in nanoseconds.
+@derive(Copy, Eq)
+pub struct ColdStartSample {
+    /// Event-loop creation with the default GC configuration.
+    pub boot_ns: u64
+    /// DOM host install plus first trivial evaluation.
+    pub first_eval_ns: u64
+    /// Offline first paint of the tiny document.
+    pub first_paint_ns: u64
+    /// Sum of the three stages.
+    pub total_ns: u64
+}
+
+/// One spare-pool measurement, in nanoseconds.
+@derive(Copy, Eq)
+pub struct SpareAssignSample {
+    /// Pre-warmed `acquire_for_site` (spawn excluded, IPC included).
+    pub assign_ns: u64
+    /// Full `warm_spare` spawn cost, reported separately, never gated.
+    pub spawn_ns: u64
+}
+
+/// Startup bench failure.
+@derive(Eq)
+pub enum StartupError {
+    /// The event loop, DOM host, or evaluation failed.
+    Harness(str)
+    /// Offline first paint failed.
+    Render(str)
+    /// The renderer binary or spare pool failed.
+    Spare(str)
+}
+
+impl std.Show for StartupError {
+    pub fn show(err: StartupError, mut out: str) {
+        match err {
+            .Harness(message) => {
+                out.push("startup harness: ")
+                out.push(message)
+            }
+            .Render(message) => {
+                out.push("first paint failed: ")
+                out.push(message)
+            }
+            .Spare(message) => {
+                out.push("spare pool: ")
+                out.push(message)
+            }
+        }
+    }
+}
+
+/// Measures one cold-start proxy sample.
+///
+/// # Errors
+/// Returns [`StartupError`] when the event loop, DOM host, evaluation, or
+/// first paint fails.
+pub fn sample_cold_start() -> Result<ColdStartSample, StartupError> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+} {
+    let started_boot = std.perf.now_ns()
+    let shell = match ae.runtime.EventLoop.with_config(ae.gc.GcConfig.default()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(StartupError.Harness(std.text.show(error)))
+    }
+    let boot_ns = startup_elapsed_ns(started_boot)
+
+    let started_eval = std.perf.now_ns()
+    let install = shell.with_window { mut window => window.install_dom() }
+    match install {
+        .Ok(_) => {}
+        .Err(error) => return .Err(StartupError.Harness(std.text.show(error)))
+    }
+    let eval_result = shell.with_window { mut window => window.eval("1 + 2") }
+    let outcome = match eval_result {
+        .Ok(value) => value
+        .Err(error) => return .Err(StartupError.Harness(std.text.show(error)))
+    }
+    if outcome.value.trim() != "3" {
+        return .Err(StartupError.Harness(
+            "first evaluation returned '${outcome.value}', expected '3'",
+        ))
+    }
+    let first_eval_ns = startup_elapsed_ns(started_eval)
+
+    let started_paint = std.perf.now_ns()
+    let options = ae.shell.headless.RenderOptions.default()
+    let page = match ae.shell.headless.render_html(FIRST_PAINT_DOCUMENT, options) {
+        .Ok(value) => value
+        .Err(error) => return .Err(StartupError.Render(std.text.show(error)))
+    }
+    if page.png.is_empty() || page.width == 0 || page.height == 0 {
+        return .Err(StartupError.Render("first paint produced an empty canvas"))
+    }
+    let first_paint_ns = startup_elapsed_ns(started_paint)
+
+    let total_ns = std.u64.checked_add(boot_ns, first_eval_ns) catch {
+        _ => return .Err(StartupError.Harness("cold-start total overflow"))
+    }
+    total_ns = std.u64.checked_add(total_ns, first_paint_ns) catch {
+        _ => return .Err(StartupError.Harness("cold-start total overflow"))
+    }
+    .Ok(ColdStartSample {
+        boot_ns: boot_ns
+        first_eval_ns: first_eval_ns
+        first_paint_ns: first_paint_ns
+        total_ns: total_ns
+    })
+}
+
+/// Whether a cold-start sample meets the 150 ms budget.
+pub fn check_cold_start(sample: ColdStartSample) -> bool {
+    sample.total_ns <= COLD_START_BUDGET_NS
+}
+
+/// Whether a spare assign meets the 5 ms budget (spawn excluded).
+pub fn check_spare_assign(sample: SpareAssignSample) -> bool {
+    sample.assign_ns <= SPARE_ASSIGN_BUDGET_NS
+}
+
+/// Locates the built `ae-renderer` binary above the current executable.
+///
+/// # Errors
+/// Returns [`StartupError.Spare`] when no binary is found.
+pub fn locate_renderer_binary() -> Result<str, StartupError> needs { std.sys.Env, std.sys.Fs } {
+    // Blood adaptation: std.os.argv0_bytes provides the program's own path
+    // where Rust's std::env::current_exe reads it from the OS.
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(value) => value
+        .None => return .Err(StartupError.Spare("current executable: program name unavailable"))
+    }
+    let current = match try { argv0.to_str()? } {
+        .Ok(value) => value
+        .Err(_) => {
+            return .Err(StartupError.Spare(
+                "current executable: program name is not valid UTF-8",
+            ))
+        }
+    }
+    let dir = match try { std.path.parent(current)? } {
+        .Ok(value) => value
+        .Err(_) => return .Err(StartupError.Spare("current executable has no parent directory"))
+    }
+    let direct = std.path.join(dir.clone(), "ae-renderer")
+    if startup_is_file(direct) {
+        return .Ok(direct)
+    }
+    let ancestor = dir
+    loop {
+        let parent = match try { std.path.parent(ancestor.clone())? } {
+            .Ok(value) => value
+            .Err(_) => break
+        }
+        let candidate = std.path.join(parent.clone(), "ae-renderer")
+        if startup_is_file(candidate) {
+            return .Ok(candidate)
+        }
+        if parent.is_empty() {
+            break
+        }
+        ancestor = parent
+    }
+    .Err(StartupError.Spare(
+        "ae-renderer binary not found; run `cargo build --workspace` first",
+    ))
+}
+
+/// Measures one pre-warmed spare assign cycle.
+///
+/// `warm_spare` spawns the idle renderer (timed separately as `spawn_ns`),
+/// then only the `acquire_for_site` IPC is timed as `assign_ns`. The acquired
+/// renderer is shut down before returning.
+///
+/// # Errors
+/// Returns [`StartupError.Spare`] when spawn, assign, ping, or shutdown fails.
+pub fn sample_spare_assign(renderer_binary: str) -> Result<SpareAssignSample, StartupError> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+} {
+    // Blood adaptation: RendererPool is linear and has no public shutdown
+    // method, so the pre-warmed spare cycle is driven through IsolatedSession,
+    // which owns the pool and consumes it on shutdown. The root renderer is
+    // spawned before the timed stages; warm_spare and assigning a spare to
+    // https://example.com still produce spawn_ns and assign_ns.
+    let partition = ae.base.StoragePartitionId.new(1)
+    let session = match ae.kernel.IsolatedSession.new(
+        renderer_binary,
+        partition,
+        "https://root.invalid/",
+        ae.kernel.IsolationMode.Site,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(StartupError.Spare(std.text.show(error)))
+    }
+    let started_spawn = std.perf.now_ns()
+    match session.warm_spare() {
+        .Ok(_) => {}
+        .Err(error) => {
+            startup_shutdown_session_quiet(move session)
+            return .Err(StartupError.Spare(std.text.show(error)))
+        }
+    }
+    let spawn_ns = startup_elapsed_ns(started_spawn)
+
+    let started_assign = std.perf.now_ns()
+    let process_id = match session.process_for_url("https://example.com/", ae.kernel.IsolationMode.Site) {
+        .Ok(value) => value
+        .Err(error) => {
+            startup_shutdown_session_quiet(move session)
+            return .Err(StartupError.Spare(std.text.show(error)))
+        }
+    }
+    let assign_ns = startup_elapsed_ns(started_assign)
+    match session.ping_process(process_id, 0xA0E0_1AB0) {
+        .Ok(_) => {}
+        .Err(error) => {
+            startup_shutdown_session_quiet(move session)
+            return .Err(StartupError.Spare(std.text.show(error)))
+        }
+    }
+    let outcome = session.shutdown()
+    match outcome {
+        .Ok(_) => .Ok(SpareAssignSample {
+            assign_ns: assign_ns
+            spawn_ns: spawn_ns
+        })
+        .Err(error) => .Err(StartupError.Spare(std.text.show(error)))
+    }
+}
+
+priv fn startup_shutdown_session_quiet(move session: ae.kernel.IsolatedSession)
+    needs { std.sys.Net, std.sys.Process } {
+    match session.shutdown() {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn startup_elapsed_ns(started: u64) -> u64 {
+    std.u64.saturating_sub(std.perf.now_ns(), started)
+}
+
+priv fn startup_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let outcome = try std.sys.Fs.stat(path)
+    match outcome {
+        .Ok(stat) => stat.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}

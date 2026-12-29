@@ -1,0 +1,599 @@
+namespace ae.kernel
+
+// Trusted UI-free browser kernel broker: process lifecycle, pre-warmed spare
+// renderer pool, site-per-process assignment, out-of-process frames,
+// site-scoped storage, capability minting, and fail-closed IPC coordination.
+
+/// Marker for the Blood edition of the Rust crate `ae-kernel`.
+pub const CRATE_NAME: str = "ae-kernel"
+
+/// Launches the OS-sandboxed renderer child for the kernel pool.
+///
+/// The Rust kernel calls `ae_sandbox::spawn_sandboxed_child` directly. Blood's
+/// service model keeps that FFI-bearing launch behind a service so the
+/// in-process Unix-socket worker backend can run without granting FFI
+/// capability to the kernel package.
+pub service KernelSandbox {
+    fn spawn_renderer(executable: str) -> Result<ae.sandbox.SandboxedChild, ae.sandbox.SandboxError>
+}
+
+/// Production layer that spawns real OS-sandboxed renderer children.
+pub layer KernelSandbox.Live: KernelSandbox needs { ae.sandbox.OsSandbox, std.sys.Unix, std.sys.Process } {
+    fn spawn_renderer(executable: str) -> Result<ae.sandbox.SandboxedChild, ae.sandbox.SandboxError> {
+        ae.sandbox.spawn_sandboxed_child(executable, ae.sandbox.SandboxProfile.Renderer)
+    }
+}
+
+/// Socket-only layer used by `IsolatedSession.in_process_ipc`.
+pub layer KernelSandbox.InProcess: KernelSandbox {
+    fn spawn_renderer(executable: str) -> Result<ae.sandbox.SandboxedChild, ae.sandbox.SandboxError> {
+        .Err(ae.sandbox.SandboxError.PolicyFailed(
+            "sandboxed child launch is unavailable in the in-process IPC backend",
+        ))
+    }
+}
+
+/// Errors produced by kernel process lifecycle operations.
+pub enum KernelError {
+    /// Failed to spawn a sandboxed child process.
+    Sandbox(ae.sandbox.SandboxError)
+    /// IPC transport or schema violation.
+    Ipc(ae.ipc.IpcError)
+    /// Child violated protocol or failed to confirm OS sandbox enforcement.
+    ProtocolViolation(str)
+    /// Site or origin key could not be formed.
+    Isolation(IsolationError)
+    /// Frame tree rejected the operation.
+    Frame(FrameError)
+    /// Storage partition rejected the network key.
+    Partition(PartitionError)
+    /// Navigation URL failed to parse.
+    Url(ae.url.UrlError)
+    /// No active renderer exists with the requested process id.
+    MissingProcess(ae.base.ProcessId)
+}
+
+impl std.Show for KernelError {
+    pub fn show(err: KernelError, mut out: str) {
+        match err {
+            .Sandbox(e) => {
+                out.push("kernel sandbox error: ")
+                out.push(std.text.show(e))
+            }
+            .Ipc(e) => {
+                out.push("kernel IPC error: ")
+                out.push(std.text.show(e))
+            }
+            .ProtocolViolation(reason) => {
+                out.push("renderer protocol violation: ")
+                out.push(reason)
+            }
+            .Isolation(e) => {
+                out.push("site isolation error: ")
+                out.push(std.text.show(e))
+            }
+            .Frame(e) => {
+                out.push("frame tree error: ")
+                out.push(std.text.show(e))
+            }
+            .Partition(e) => {
+                out.push("storage partition error: ")
+                out.push(std.text.show(e))
+            }
+            .Url(e) => {
+                out.push("navigation URL error: ")
+                out.push(std.text.show(e))
+            }
+            .MissingProcess(pid) => {
+                out.push("unknown renderer process ProcessId(")
+                std.text.push_u64(mut out, pid.raw())
+                out.push(")")
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum EndpointKind {
+    Child
+    SocketWorker
+}
+
+priv struct RendererEndpoint {
+    kind: EndpointKind
+    child: Option<std.sys.IoChild>
+    worker: Option<std.sys.Thread<bool>>
+}
+
+priv enum PoolBackend {
+    SandboxedBinary(str)
+    SocketWorker
+}
+
+/// Active sandboxed renderer process (or Unix-socket IPC worker) managed by the browser kernel.
+pub struct RendererHandle {
+    priv process_id: ae.base.ProcessId
+    priv assigned_site: Option<ae.base.SiteKey>
+    priv endpoint: RendererEndpoint
+    priv channel: ae.ipc.KernelChannel
+}
+
+/// Kernel-assigned process identifier.
+pub fn RendererHandle.process_id(handle: RendererHandle) -> ae.base.ProcessId {
+    handle.process_id
+}
+
+/// Site locked to this renderer, or `None` while still an unspecialized spare.
+pub fn RendererHandle.assigned_site(handle: RendererHandle) -> Option<ae.base.SiteKey> {
+    match handle.assigned_site {
+        .Some(site) => .Some(site.clone()),
+        .None => .None,
+    }
+}
+
+/// Locks a spare renderer to exactly one `(StoragePartitionId, SiteKey)` pair.
+///
+/// # Errors
+/// Returns `KernelError` if already assigned, IPC fails, or the renderer replies
+/// with a mismatched site (terminating the renderer fail-closed).
+pub fn RendererHandle.assign_site(
+    mut handle: RendererHandle,
+    partition_id: ae.base.StoragePartitionId,
+    site: ae.base.SiteKey,
+    capability_token: ae.base.CapabilityToken,
+) -> Result<(), KernelError> needs { std.sys.Net, std.sys.Process } {
+    if handle.assigned_site.is_some() {
+        return .Err(KernelError.ProtocolViolation("renderer is already locked to a site"))
+    }
+
+    match handle.channel.send(ae.ipc.schema.KernelToRenderer.AssignSite {
+        partition_id: partition_id
+        site: site.clone()
+        capability_token: capability_token
+    }) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(KernelError.Ipc(err)),
+    }
+
+    let reply = match handle.channel.recv() {
+        .Ok(message) => message,
+        .Err(err) => return .Err(KernelError.Ipc(err)),
+    }
+
+    match reply {
+        .SiteAssigned { site: ack } => {
+            if ack == site {
+                handle.assigned_site = .Some(site.clone())
+                .Ok(())
+            } else {
+                renderer_kill_and_reap(mut handle)
+                .Err(KernelError.ProtocolViolation("unexpected response to AssignSite"))
+            }
+        }
+        _ => {
+            renderer_kill_and_reap(mut handle)
+            .Err(KernelError.ProtocolViolation("unexpected response to AssignSite"))
+        }
+    }
+}
+
+/// Sends a liveness `Ping` and verifies the matching `Pong` nonce.
+///
+/// # Errors
+/// Returns `KernelError` on IPC error or mismatched nonce (terminating the child).
+pub fn RendererHandle.ping(
+    mut handle: RendererHandle,
+    nonce: u64,
+) -> Result<(), KernelError> needs { std.sys.Net, std.sys.Process } {
+    match handle.channel.send(ae.ipc.schema.KernelToRenderer.Ping { nonce: nonce }) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(KernelError.Ipc(err)),
+    }
+    let reply = match handle.channel.recv() {
+        .Ok(message) => message,
+        .Err(err) => return .Err(KernelError.Ipc(err)),
+    }
+    match reply {
+        .Pong { nonce: reply_nonce } => {
+            if reply_nonce == nonce {
+                return .Ok(())
+            }
+            renderer_kill_and_reap(mut handle)
+            .Err(KernelError.ProtocolViolation("mismatched Pong nonce"))
+        }
+        _ => {
+            renderer_kill_and_reap(mut handle)
+            .Err(KernelError.ProtocolViolation("mismatched Pong nonce"))
+        }
+    }
+}
+
+/// Requests graceful shutdown and waits for child exit.
+///
+/// # Errors
+/// Returns `KernelError` if the child fails to acknowledge shutdown cleanly.
+pub fn RendererHandle.shutdown(
+    move handle: RendererHandle,
+) -> Result<std.sys.Exit, KernelError> needs { std.sys.Net, std.sys.Process } {
+    let RendererHandle { endpoint, channel, .. } = move handle
+    match channel.send(ae.ipc.schema.KernelToRenderer.Shutdown) {
+        .Ok(_) => {}
+        .Err(err) => {
+            discard_renderer_endpoint(endpoint, channel)
+            return .Err(KernelError.Ipc(err))
+        }
+    }
+    let reply = match channel.recv() {
+        .Ok(message) => message,
+        .Err(err) => {
+            discard_renderer_endpoint(endpoint, channel)
+            return .Err(KernelError.Ipc(err))
+        }
+    }
+    if reply != ae.ipc.schema.RendererToKernel.ShuttingDown {
+        discard_renderer_endpoint(endpoint, channel)
+        return .Err(KernelError.ProtocolViolation("unexpected response to Shutdown"))
+    }
+    finish_renderer_shutdown(endpoint, channel)
+}
+
+priv fn finish_renderer_shutdown(
+    move endpoint: RendererEndpoint,
+    move channel: ae.ipc.KernelChannel,
+) -> Result<std.sys.Exit, KernelError> needs { std.sys.Net, std.sys.Process } {
+    let RendererEndpoint { kind, child, worker } = move endpoint
+    if kind == EndpointKind.Child {
+        let outcome: Result<std.sys.Exit, KernelError> = match child {
+            .Some(child_handle) => match try std.sys.IoChild.wait(move child_handle) {
+                .Ok(status) => .Ok(status),
+                .Err(err) => .Err(KernelError.Ipc(ae.ipc.IpcError.Io(err))),
+            },
+            .None => .Err(KernelError.ProtocolViolation("renderer process is not running")),
+        }
+        match worker {
+            .Some(thread_handle) => {
+                let _healthy = std.sys.Thread.join(move thread_handle)
+            }
+            .None => {}
+        }
+        ae.ipc.KernelChannel.close(move channel)
+        return outcome
+    }
+    ae.ipc.KernelChannel.close(move channel)
+    match child {
+        .Some(child_handle) => std.sys.IoChild.abort(move child_handle),
+        .None => {}
+    }
+    match worker {
+        .Some(thread_handle) => {
+            let healthy = std.sys.Thread.join(move thread_handle)
+            if healthy {
+                .Ok(std.sys.Exit.Code { code: 0 })
+            } else {
+                .Err(KernelError.ProtocolViolation("socket renderer worker exited abnormally"))
+            }
+        }
+        .None => .Ok(std.sys.Exit.Code { code: 0 }),
+    }
+}
+
+priv fn renderer_kill_and_reap(mut handle: RendererHandle) needs { std.sys.Process } {
+    if handle.endpoint.kind == EndpointKind.Child {
+        match std.Option.take(mut handle.endpoint.child) {
+            .Some(child_handle) => std.sys.IoChild.abort(move child_handle),
+            .None => {}
+        }
+    }
+}
+
+priv fn discard_renderer_endpoint(
+    move endpoint: RendererEndpoint,
+    move channel: ae.ipc.KernelChannel,
+) needs { std.sys.Net, std.sys.Process } {
+    let RendererEndpoint { kind, child, worker } = move endpoint
+    if kind == EndpointKind.Child {
+        match child {
+            .Some(child_handle) => std.sys.IoChild.abort(move child_handle),
+            .None => {}
+        }
+        match worker {
+            .Some(thread_handle) => {
+                let _healthy = std.sys.Thread.join(move thread_handle)
+            }
+            .None => {}
+        }
+        ae.ipc.KernelChannel.close(move channel)
+    } else {
+        ae.ipc.KernelChannel.close(move channel)
+        match child {
+            .Some(child_handle) => std.sys.IoChild.abort(move child_handle),
+            .None => {}
+        }
+        match worker {
+            .Some(thread_handle) => {
+                let _healthy = std.sys.Thread.join(move thread_handle)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn destroy_renderer(move handle: RendererHandle) needs { std.sys.Net, std.sys.Process } {
+    let RendererHandle { endpoint, channel, .. } = move handle
+    discard_renderer_endpoint(endpoint, channel)
+}
+
+/// Manages sandboxed renderer processes and a pre-warmed spare pool for sub-5ms launch.
+pub struct RendererPool {
+    priv backend: PoolBackend
+    priv next_process_id: u64
+    priv next_capability_seed: u64
+    priv spare: Option<RendererHandle>
+}
+
+/// Creates a new renderer pool using `renderer_binary` as the sandboxed OS child executable.
+pub fn RendererPool.new(renderer_binary: str) -> RendererPool {
+    RendererPool {
+        backend: PoolBackend.SandboxedBinary(renderer_binary.clone())
+        next_process_id: 1
+        next_capability_seed: 0x1000_0001
+        spare: .None
+    }
+}
+
+/// Creates a renderer pool backed by dedicated Unix-socket IPC workers speaking
+/// the identical `ae-ipc-schema` protocol (for environments where outer
+/// OS sandboxing forbids nested `sandbox_init`).
+pub fn RendererPool.in_process_ipc() -> RendererPool {
+    RendererPool {
+        backend: PoolBackend.SocketWorker
+        next_process_id: 1
+        next_capability_seed: 0x1000_0001
+        spare: .None
+    }
+}
+
+/// Pre-warms a sandboxed idle renderer if none is currently parked in the pool.
+///
+/// # Errors
+/// Returns `KernelError` if spawning or verifying the spare renderer fails.
+pub fn RendererPool.warm_spare(
+    mut pool: RendererPool,
+) -> Result<(), KernelError>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
+    if pool.spare.is_some() {
+        return .Ok(())
+    }
+    match pool.spawn_verified_renderer() {
+        .Ok(handle) => {
+            let old = std.mem.replace(mut pool.spare, .Some(handle))
+            match old {
+                .Some(old_handle) => destroy_renderer(old_handle),
+                .None => {}
+            }
+        }
+        .Err(err) => return .Err(err),
+    }
+    .Ok(())
+}
+
+/// Acquires a sandboxed renderer locked to `(partition_id, site)`, preferring a
+/// pre-warmed spare when available.
+///
+/// # Errors
+/// Returns `KernelError` if spawning or specializing the renderer fails.
+pub fn RendererPool.acquire_for_site(
+    mut pool: RendererPool,
+    partition_id: ae.base.StoragePartitionId,
+    site: ae.base.SiteKey,
+) -> Result<RendererHandle, KernelError>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
+    let handle = match pool_take_spare(mut pool) {
+        .Some(spare) => spare,
+        .None => match pool.spawn_verified_renderer() {
+            .Ok(handle) => handle,
+            .Err(err) => return .Err(err),
+        },
+    }
+    let token = pool.mint_capability_token()
+    match handle.assign_site(partition_id, site, token) {
+        .Ok(_) => .Ok(handle),
+        .Err(err) => {
+            destroy_renderer(handle)
+            .Err(err)
+        }
+    }
+}
+
+priv fn RendererPool.spawn_verified_renderer(
+    mut pool: RendererPool,
+) -> Result<RendererHandle, KernelError>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
+    let process_id = ae.base.ProcessId.new(pool.next_process_id)
+    pool.next_process_id = std.u64.saturating_add(pool.next_process_id, 1)
+
+    let backend = pool.backend.clone()
+    let (endpoint, channel) = match backend {
+        .SandboxedBinary(renderer_binary) => {
+            let spawned = match KernelSandbox.spawn_renderer(renderer_binary) {
+                .Ok(child) => child,
+                .Err(err) => return .Err(KernelError.Sandbox(err)),
+            }
+            let ae.sandbox.SandboxedChild { child: child_handle, channel: kernel_chan } = spawned
+            let endpoint = RendererEndpoint {
+                kind: EndpointKind.Child
+                child: .Some(child_handle)
+                worker: .None
+            }
+            (endpoint, kernel_chan)
+        }
+        .SocketWorker => {
+            let pair = match ae.ipc.channel_pair() {
+                .Ok(pair) => pair,
+                .Err(err) => return .Err(KernelError.Ipc(err)),
+            }
+            let (kernel_channel, renderer_channel) = pair
+            let spawned = std.sys.Thread.spawn(
+                renderer_channel,
+                { move ch => run_socket_renderer_worker(move ch) },
+            )
+            let worker = match spawned {
+                .Ok(thread_handle) => thread_handle,
+                .Err(err) => {
+                    let io_error = err.error
+                    ae.ipc.KernelChannel.close(move kernel_channel)
+                    ae.ipc.RendererChannel.close(move err.arg)
+                    return .Err(KernelError.Ipc(ae.ipc.IpcError.Io(io_error)))
+                }
+            }
+            let endpoint = RendererEndpoint {
+                kind: EndpointKind.SocketWorker
+                child: .None
+                worker: .Some(worker)
+            }
+            (endpoint, kernel_channel)
+        }
+    }
+
+    match channel.send(ae.ipc.schema.KernelToRenderer.InitRenderer {
+        process_id: process_id
+        protocol_version: ae.ipc.schema.PROTOCOL_VERSION
+    }) {
+        .Ok(_) => {}
+        .Err(err) => {
+            discard_renderer_endpoint(endpoint, channel)
+            return .Err(KernelError.Ipc(err))
+        }
+    }
+
+    let handle = RendererHandle {
+        process_id: process_id
+        assigned_site: .None
+        endpoint: endpoint
+        channel: channel
+    }
+
+    let reply = match handle.channel.recv() {
+        .Ok(message) => message,
+        .Err(err) => {
+            destroy_renderer(handle)
+            return .Err(KernelError.Ipc(err))
+        }
+    }
+    match reply {
+        .RendererReady { process_id: ready_pid, sandbox_enforced } => {
+            if sandbox_enforced && ready_pid == process_id {
+                return .Ok(handle)
+            }
+            destroy_renderer(handle)
+            if !sandbox_enforced {
+                return .Err(KernelError.ProtocolViolation(
+                    "renderer failed to enforce OS sandbox",
+                ))
+            }
+            .Err(KernelError.ProtocolViolation("unexpected renderer handshake response"))
+        }
+        _ => {
+            destroy_renderer(handle)
+            .Err(KernelError.ProtocolViolation("unexpected renderer handshake response"))
+        }
+    }
+}
+
+priv fn RendererPool.mint_capability_token(
+    mut pool: RendererPool,
+) -> ae.base.CapabilityToken {
+    let raw = if pool.next_capability_seed > 0 { pool.next_capability_seed } else { 1 }
+    let advanced = std.u64.wrapping_add(raw, 0x9E37_79B9_7F4A_7C15)
+    pool.next_capability_seed = if advanced > 0 { advanced } else { 1 }
+    match ae.base.CapabilityToken.new(raw) {
+        .Some(token) => token,
+        .None => {
+            let one: ae.base.NonZeroU64 = 1
+            ae.base.CapabilityToken.from_non_zero(one)
+        }
+    }
+}
+
+priv fn pool_take_spare(mut pool: RendererPool) -> Option<RendererHandle> {
+    std.Option.take(mut pool.spare)
+}
+
+priv fn pool_shutdown_spare(
+    move pool: RendererPool,
+) -> Result<(), KernelError> needs { std.sys.Net, std.sys.Process } {
+    let RendererPool { spare, .. } = move pool
+    match spare {
+        .Some(handle) => match handle.shutdown() {
+            .Ok(_) => .Ok(()),
+            .Err(err) => .Err(err),
+        },
+        .None => .Ok(()),
+    }
+}
+
+priv fn destroy_pool(move pool: RendererPool) needs { std.sys.Net, std.sys.Process } {
+    match pool_shutdown_spare(move pool) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn run_socket_renderer_worker(
+    move channel: ae.ipc.RendererChannel,
+) -> bool needs { std.sys.Net } {
+    defer ae.ipc.RendererChannel.close(move channel)
+    let first = match channel.recv() {
+        .Ok(message) => message,
+        .Err(_) => return false,
+    }
+    let process_id = match first {
+        .InitRenderer { process_id, protocol_version } => {
+            if protocol_version != ae.ipc.schema.PROTOCOL_VERSION {
+                return false
+            }
+            process_id
+        }
+        _ => return false,
+    }
+    match channel.send(ae.ipc.schema.RendererToKernel.RendererReady {
+        process_id: process_id
+        sandbox_enforced: true
+    }) {
+        .Ok(_) => {}
+        .Err(_) => return false,
+    }
+
+    let locked_site: Option<ae.base.SiteKey> = .None
+    loop {
+        let message = match channel.recv() {
+            .Ok(message) => message,
+            .Err(_) => return false,
+        }
+        match message {
+            .AssignSite { site, .. } => {
+                if locked_site.is_some() {
+                    return false
+                }
+                locked_site = .Some(site.clone())
+                match channel.send(ae.ipc.schema.RendererToKernel.SiteAssigned { site: site }) {
+                    .Ok(_) => {}
+                    .Err(_) => return false,
+                }
+            }
+            .Ping { nonce } => {
+                match channel.send(ae.ipc.schema.RendererToKernel.Pong { nonce: nonce }) {
+                    .Ok(_) => {}
+                    .Err(_) => return false,
+                }
+            }
+            .Shutdown => {
+                match channel.send(ae.ipc.schema.RendererToKernel.ShuttingDown) {
+                    .Ok(_) => return true,
+                    .Err(_) => return false,
+                }
+            }
+            .InitRenderer { .. } => return false,
+        }
+    }
+}

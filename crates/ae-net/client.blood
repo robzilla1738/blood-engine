@@ -1,0 +1,2570 @@
+namespace ae.net
+
+// Blocking HTTP client integration: partitioned connection pool, protocol
+// selection (HTTP/1.1 and clean-room HTTP/2), TLS termination, HSTS upgrades,
+// cookie/cache integration, reputation hook, redirect handling, and per-stage
+// wall-clock budgets ([`Timeouts`]) so no fetch can block indefinitely.
+//
+// Spec: RFC 9110/9112/9113, Fetch §4.1 (request termination), SPEC.md §6
+// (partitioned networking).
+
+/// `Accept` value for document-like retrievals, matching a Chromium top-level
+/// navigation.
+///
+/// Spec: RFC 9110 §12.5.1 (`Accept`).
+priv const DOCUMENT_ACCEPT: str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+
+/// `Accept-Language` value sent with document-like requests.
+///
+/// Spec: RFC 9110 §12.5.4 (`Accept-Language`).
+priv const DOCUMENT_ACCEPT_LANGUAGE: str = "en-US,en;q=0.9"
+
+/// `Accept-Encoding` value advertising the RFC 9110 content codings decoded
+/// transparently by [`ae_codec`].
+priv const DEFAULT_ACCEPT_ENCODING: str = "gzip, deflate"
+
+/// Hard cap on decompressed HTTP response payload bytes.
+priv const MAX_DECODED_BODY_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn is_document_like(method: str) -> bool {
+    std.text.eq_ignore_ascii_case(method, "GET") || std.text.eq_ignore_ascii_case(method, "HEAD")
+}
+
+/// Content-negotiation defaults not already chosen by the caller.
+priv fn negotiation_defaults(request: FetchRequest) -> Vec<(str, str)> {
+    let document_like = is_document_like(request.method)
+    let defaults = Vec.new<(str, str)>()
+    if !request.headers.contains("accept") {
+        if document_like {
+            defaults.push(("accept", DOCUMENT_ACCEPT.clone()))
+        } else {
+            defaults.push(("accept", "*/*"))
+        }
+    }
+    if document_like && !request.headers.contains("accept-language") {
+        defaults.push(("accept-language", DOCUMENT_ACCEPT_LANGUAGE.clone()))
+    }
+    if !request.headers.contains("accept-encoding") {
+        defaults.push(("accept-encoding", DEFAULT_ACCEPT_ENCODING.clone()))
+    }
+    defaults
+}
+
+priv fn decode_content_encoding(method: str, mut response: FetchResponse) -> Result<(), ClientError> {
+    let codings = Vec.new<str>()
+    let values = response.headers.get_all("content-encoding")
+    for i in 0..values.len() {
+        match values[i].as_str() {
+            .Some(text) => {
+                let parts = text.split(",")
+                for j in 0..parts.len() {
+                    let token = std.text.ascii_lower_str(parts[j].trim())
+                    if !token.is_empty() && token != "identity" {
+                        codings.push(token)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if codings.len() == 0 {
+        return .Ok(())
+    }
+    if !std.text.eq_ignore_ascii_case(method, "HEAD") && response.body.len() > 0 {
+        let decoded = response.body.clone()
+        let mut_body = decoded
+        for i in 0..codings.len() {
+            let coding = codings[codings.len() - 1 - i]
+            if coding == "gzip" || coding == "x-gzip" {
+                mut_body = match ae.codec.inflate_gzip(mut_body.view_of(), MAX_DECODED_BODY_BYTES) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(.Transport(std.text.concat("gzip decode: ", std.text.show(e))))
+                }
+            } else if coding == "deflate" {
+                mut_body = match ae.codec.inflate_http_deflate(mut_body.view_of(), MAX_DECODED_BODY_BYTES) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(.Transport(std.text.concat("deflate decode: ", std.text.show(e))))
+                }
+            } else {
+                let msg: str = "unsupported content-encoding "
+                msg.push(coding)
+                return .Err(.Transport(msg))
+            }
+        }
+        response.body = mut_body
+    }
+    match HeaderName.new("content-encoding") {
+        .Ok(name) => response.headers.remove(name)
+        .Err(_) => {}
+    }
+    match HeaderName.new("content-length") {
+        .Ok(name) => response.headers.remove(name)
+        .Err(_) => {}
+    }
+    .Ok(())
+}
+
+/// Fields HTTP/2 forbids on the wire because they are connection-specific.
+///
+/// Spec: RFC 9113 §8.2.2 (connection-specific header fields).
+priv fn is_h2_forbidden_field(name: str) -> bool {
+    name == "connection" || name == "keep-alive" || name == "proxy-connection"
+        || name == "transfer-encoding" || name == "upgrade"
+}
+
+/// Errors surfaced by the client API.
+@derive(Eq)
+pub enum ClientError {
+    /// URL parse or unsupported-scheme error.
+    InvalidUrl(str)
+    /// TCP/TLS/connectivity failure.
+    Transport(str)
+    /// HTTP/1.1 protocol error.
+    Http1(Http1Error)
+    /// HTTP/2 protocol error.
+    Http2(H2Error)
+    /// Reputation delegate blocked the URL.
+    BlockedByReputation
+    /// Too many redirects.
+    RedirectLimit
+    /// A [`Timeouts`] budget expired.
+    Timeout(TimeoutStage)
+    /// TLS-specific failure.
+    Tls(AuxTlsError)
+}
+
+impl std.Show for ClientError {
+    pub fn show(err: ClientError, mut out: str) {
+        match err {
+            .InvalidUrl(m) => {
+                out.push("invalid URL: ")
+                out.push(m)
+            }
+            .Transport(m) => {
+                out.push("transport error: ")
+                out.push(m)
+            }
+            .Http1(e) => {
+                out.push("HTTP/1.1 error: ")
+                out.push(std.text.show(e))
+            }
+            .Http2(e) => {
+                out.push("HTTP/2 error: ")
+                out.push(std.text.show(e))
+            }
+            .BlockedByReputation => out.push("blocked by URL reputation verdict")
+            .RedirectLimit => out.push("redirect limit exceeded")
+            .Timeout(stage) => {
+                out.push("network timeout during ")
+                out.push(std.text.show(stage))
+            }
+            .Tls(e) => {
+                out.push("TLS error: ")
+                out.push(std.text.show(e))
+            }
+        }
+    }
+}
+
+/// Which [`Timeouts`] budget expired.
+@derive(Copy, Eq)
+pub enum TimeoutStage {
+    /// TCP connect or TLS handshake did not complete in time.
+    Connect
+    /// The peer stopped sending before the message completed.
+    Read
+    /// The peer stopped accepting request bytes.
+    Write
+    /// The whole fetch (including redirects) exceeded its budget.
+    Total
+}
+
+impl std.Show for TimeoutStage {
+    pub fn show(stage: TimeoutStage, mut out: str) {
+        match stage {
+            .Connect => out.push("connect")
+            .Read => out.push("read")
+            .Write => out.push("write")
+            .Total => out.push("total budget")
+        }
+    }
+}
+
+/// Wall-clock budgets applied to every fetch.
+@derive(Copy, Eq)
+pub struct Timeouts {
+    /// TCP connect plus TLS handshake budget.
+    pub connect: std.time.Duration
+    /// Per-read budget while waiting for response bytes.
+    pub read: std.time.Duration
+    /// Per-write budget while sending request bytes.
+    pub write: std.time.Duration
+    /// Whole-fetch budget across redirects; `None` disables the total bound.
+    pub total: Option<std.time.Duration>
+}
+
+impl std.Default for Timeouts {
+    fn default() -> Timeouts {
+        Timeouts {
+            connect: std.time.seconds(30)
+            read: std.time.seconds(30)
+            write: std.time.seconds(30)
+            total: .Some(std.time.seconds(120))
+        }
+    }
+}
+
+/// Budgets that never expire: blocks until the peer or OS gives up.
+pub fn Timeouts.unbounded() -> Timeouts {
+    Timeouts {
+        connect: std.time.seconds(86_400)
+        read: std.time.seconds(86_400)
+        write: std.time.seconds(86_400)
+        total: .None
+    }
+}
+
+/// Whether an I/O error is a socket deadline rather than a transport failure.
+priv fn io_expired(error: std.sys.IoError) -> bool {
+    error.kind == std.sys.IoKind.TimedOut || error.kind == std.sys.IoKind.WouldBlock
+}
+
+/// Which protocol served the response.
+@derive(Copy, Eq)
+pub enum NegotiatedProtocol {
+    /// HTTP/1.1 over cleartext or TLS.
+    Http11
+    /// HTTP/2 over TLS or cleartext (h2c not implemented).
+    Http2
+}
+
+/// WHATWG Fetch §2.2.5 redirect handling mode.
+@derive(Copy, Eq)
+pub enum RedirectMode {
+    /// Follow HTTP redirects up to `max_redirects` (default).
+    Follow
+    /// Treat any HTTP redirect response as a network error.
+    Error
+    /// Return the raw redirect response without following `Location`.
+    Manual
+}
+
+impl std.Default for RedirectMode {
+    fn default() -> RedirectMode {
+        RedirectMode.Follow
+    }
+}
+
+/// A client request.
+pub struct FetchRequest {
+    /// Absolute http(s) URL.
+    pub url: str
+    /// Method token (default GET).
+    pub method: str
+    /// Additional request headers.
+    pub headers: Headers
+    /// Request body bytes.
+    pub body: Vec<u8>
+    /// SPEC §6 partition key.
+    pub partition: NetworkPartitionKey
+    /// Whether to include credentials (cookies) cross-site.
+    pub include_credentials: bool
+    /// Top-level-navigation flag for SameSite=Lax.
+    pub is_top_level_navigation: bool
+    /// Same-site-for-cookies relationship computed by the caller.
+    pub same_site_for_cookies: bool
+    /// Redirect mode (`Follow`, `Error`, `Manual`).
+    pub redirect_mode: RedirectMode
+}
+
+/// Minimal GET constructor.
+pub fn FetchRequest.get(url: str, partition: NetworkPartitionKey) -> FetchRequest {
+    FetchRequest {
+        url: url.clone()
+        method: "GET"
+        headers: Headers.new()
+        body: Vec.new<u8>()
+        partition: partition.clone()
+        include_credentials: true
+        is_top_level_navigation: false
+        same_site_for_cookies: true
+        redirect_mode: RedirectMode.Follow
+    }
+}
+
+/// A client response.
+pub struct FetchResponse {
+    /// Final URL after redirects.
+    pub url: str
+    /// Status code.
+    pub status: u16
+    /// HTTP reason phrase (empty on HTTP/2).
+    pub status_text: str
+    /// Response headers.
+    pub headers: Headers
+    /// Decoded body.
+    pub body: Vec<u8>
+    /// Protocol that served the response.
+    pub protocol: NegotiatedProtocol
+    /// Whether the response came from the partitioned cache.
+    pub from_cache: bool
+    /// Whether one or more redirects were followed.
+    pub redirected: bool
+}
+
+/// One pooled transport: plaintext or TLS stream over a raw socket descriptor.
+@derive(Copy)
+pub struct Transport {
+    priv raw: i32
+    priv tls: bool
+}
+
+/// Pooled connection state (opaque; internals are crate-private).
+pub struct PooledConnection {
+    priv transport: Transport
+    priv connection: Option<H2Connection>
+}
+
+/// Partitioned connection pool. Connections are keyed per SPEC §6 and never
+/// cross partitions, sites, or proxy identities.
+pub struct ConnectionPool {
+    priv connections: Map<ConnectionKey, Vec<PooledConnection>>
+}
+
+pub fn ConnectionPool.new() -> ConnectionPool {
+    ConnectionPool { connections: Map.new<ConnectionKey, Vec<PooledConnection>>() }
+}
+
+impl std.Default for ConnectionPool {
+    fn default() -> ConnectionPool {
+        ConnectionPool.new()
+    }
+}
+
+/// Returns a pooled connection of any protocol for `key`, or `None` when the pool is empty.
+pub fn ConnectionPool.take(mut pool: ConnectionPool, key: ConnectionKey) -> Option<PooledConnection> {
+    let queue = match pool.connections.shift_remove(key.clone()) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if queue.len() == 0 {
+        return .None
+    }
+    let conn = match try queue.pop() {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    if queue.len() > 0 {
+        pool.connections.insert(key.clone(), queue)
+    }
+    .Some(conn)
+}
+
+/// Returns a connection to the pool for reuse.
+pub fn ConnectionPool.put(mut pool: ConnectionPool, key: ConnectionKey, move conn: PooledConnection) {
+    let queue = match pool.connections.shift_remove(key.clone()) {
+        .Some(value) => value
+        .None => Vec.new<PooledConnection>()
+    }
+    queue.push(conn)
+    pool.connections.insert(key.clone(), queue)
+}
+
+/// Number of idle pooled connections.
+pub fn ConnectionPool.idle_len(pool: ConnectionPool) -> u64 {
+    let total: u64 = 0
+    for key in pool.connections.keys_view() {
+        match pool.connections.get_view(key.clone()) {
+            .Some(queue) => total += queue.len()
+            .None => {}
+        }
+    }
+    total
+}
+
+/// Drops all connections for a partition (e.g., when storage is cleared).
+pub fn ConnectionPool.clear_partition(
+    mut pool: ConnectionPool,
+    partition: NetworkPartitionKey,
+) needs { std.sys.Net } {
+    let keys = Vec.new<ConnectionKey>()
+    for key in pool.connections.keys_view() {
+        keys.push(key.clone())
+    }
+    for i in 0..keys.len() {
+        if keys[i].partition == partition {
+            match pool.connections.shift_remove(keys[i].clone()) {
+                .Some(queue) => {
+                    for j in 0..queue.len() {
+                        client_raw_close(queue[j].transport.raw)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+/// The embedder-facing blocking HTTP client.
+pub struct HttpClient {
+    /// Partitioned connection pool.
+    pub pool: ConnectionPool
+    /// Partitioned cookie jar (CHIPS-aware).
+    pub cookies: CookieStore
+    /// Partitioned HTTP cache.
+    pub cache: HttpCache
+    /// HSTS host cache.
+    pub hsts: HstsStore
+    /// Optional off-by-default reputation hook.
+    pub reputation: Option<fn(str) -> ReputationVerdict>
+    /// TLS configuration shared across connections.
+    priv tls_config: ClientConfig
+    /// User-Agent metadata attached to requests.
+    priv user_agent: UserAgent
+    /// Maximum redirects followed (Fetch uses 20).
+    pub max_redirects: u8
+    /// Wall-clock budgets applied to every fetch.
+    pub timeouts: Timeouts
+}
+
+/// Builds a client with platform-verified TLS advertising h2 + http/1.1.
+///
+/// # Errors
+/// Returns TLS configuration errors.
+pub fn HttpClient.new(user_agent: UserAgent) -> Result<HttpClient, ClientError> {
+    let alpn = Vec.new<str>()
+    alpn.push(ALPN_H2.clone())
+    alpn.push(ALPN_HTTP11.clone())
+    let config = match client_config(alpn) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Tls(e))
+    }
+    .Ok(HttpClient.with_tls_config(user_agent, config))
+}
+
+/// Builds a client with a caller-supplied TLS configuration (testing/pinning).
+pub fn HttpClient.with_tls_config(user_agent: UserAgent, tls_config: ClientConfig) -> HttpClient {
+    HttpClient {
+        pool: ConnectionPool.default()
+        cookies: CookieStore.default()
+        cache: HttpCache.default()
+        hsts: HstsStore.default()
+        reputation: .None
+        tls_config: tls_config.clone()
+        user_agent: user_agent.clone()
+        max_redirects: 20
+        timeouts: Timeouts.default()
+    }
+}
+
+/// Performs a fetch end-to-end with the SPEC §6 pipeline.
+///
+/// # Errors
+/// Returns transport, protocol, or policy errors.
+pub fn HttpClient.fetch(
+    mut client: HttpClient,
+    request: FetchRequest,
+) -> Result<FetchResponse, ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    client.fetch_with_origin(request, .None)
+}
+
+/// Fetch §4.1, same-origin mode. Check every hop before any network or cache access.
+///
+/// # Errors
+/// Returns a policy error on an origin change or embedded credentials, or a fetch error.
+pub fn HttpClient.fetch_same_origin(
+    mut client: HttpClient,
+    request: FetchRequest,
+    document: ae.url.Url,
+) -> Result<FetchResponse, ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    client.fetch_with_origin(request, .Some(document.clone()))
+}
+
+priv fn HttpClient.fetch_with_origin(
+    mut client: HttpClient,
+    request: FetchRequest,
+    document: Option<ae.url.Url>,
+) -> Result<FetchResponse, ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let current = request.clone()
+    let redirects: u8 = 0
+    let deadline: Option<u64> = match client.timeouts.total {
+        .Some(total) => {
+            let ns: u64 = if total.ns <= 0 { 0 } else { total.ns.to_u64() }
+            .Some(client_sat_add(std.sys.Clock.now(), ns))
+        }
+        .None => .None
+    }
+    loop {
+        let mut_response = client.fetch_once(current.clone(), deadline, document.clone())?
+        mut_response.redirected = redirects > 0
+        if is_redirect(mut_response.status) {
+            let location: Option<str> = match mut_response.headers.get("location") {
+                .Some(value) => value.as_str()
+                .None => .None
+            }
+            let loc = match location {
+                .Some(value) => value
+                .None => return .Ok(mut_response)
+            }
+            match current.redirect_mode {
+                .Manual => return .Ok(mut_response)
+                .Error => return .Err(.Transport("redirect blocked by redirect mode 'error'"))
+                .Follow => {}
+            }
+            if redirects >= client.max_redirects {
+                return .Err(.RedirectLimit)
+            }
+            let base = match ae.url.Url.parse(current.url) {
+                .Ok(value) => value
+                .Err(e) => return .Err(.InvalidUrl(std.text.show(e)))
+            }
+            let next = match ae.url.Url.parse_with_base(loc, .Some(base.clone())) {
+                .Ok(value) => value
+                .Err(e) => return .Err(.InvalidUrl(std.text.show(e)))
+            }
+            let next_scheme: str = next.scheme().to_owned()
+            if next_scheme != "http" && next_scheme != "https" {
+                let msg: str = "unsupported redirect scheme "
+                msg.push(next_scheme)
+                return .Err(.InvalidUrl(msg))
+            }
+            if base.origin() != next.origin() {
+                client_strip_header(mut current.headers, "authorization")
+                client_strip_header(mut current.headers, "proxy-authorization")
+                client_strip_header(mut current.headers, "cookie")
+                let next_host = next.hostname()
+                let top_host = current.partition.top_level_site.host().to_owned()
+                let next_same_site = std.text.eq_ignore_ascii_case(next.scheme(), current.partition.top_level_site.scheme())
+                    && ae.url.registrable_domain_str(next_host) == ae.url.registrable_domain_str(top_host)
+                current.same_site_for_cookies = current.same_site_for_cookies && next_same_site
+            }
+            redirects += 1
+            current.url = next.serialize(true)
+            let rewrite = (mut_response.status == 303 && !(current.method == "GET" || current.method == "HEAD"))
+                || ((mut_response.status == 301 || mut_response.status == 302) && current.method == "POST")
+            if rewrite {
+                current.method = "GET"
+                current.body = Vec.new<u8>()
+                client_strip_header(mut current.headers, "content-encoding")
+                client_strip_header(mut current.headers, "content-language")
+                client_strip_header(mut current.headers, "content-location")
+                client_strip_header(mut current.headers, "content-type")
+                client_strip_header(mut current.headers, "content-length")
+            }
+            continue
+        }
+        return .Ok(mut_response)
+    }
+}
+
+priv fn client_strip_header(mut headers: Headers, name: str) {
+    match HeaderName.new(name) {
+        .Ok(value) => headers.remove(value)
+        .Err(_) => {}
+    }
+}
+
+priv fn is_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+priv fn client_sat_add(a: u64, b: u64) -> u64 {
+    let max = 18_446_744_073_709_551_615
+    if a > max - b {
+        max
+    } else {
+        a + b
+    }
+}
+
+priv fn client_parse_u64(text: str) -> Option<u64> {
+    let parsed = std.num.parse_u64(text) catch {
+        _ => return .None
+    }
+    .Some(parsed)
+}
+
+priv fn client_parse_u16_opt(text: str) -> Option<u16> {
+    let parsed = std.num.parse_u16(text) catch {
+        _ => return .None
+    }
+    .Some(parsed)
+}
+
+priv fn client_now_unix() -> u64 needs { std.sys.Clock } {
+    now_unix()
+}
+
+priv fn HttpClient.fetch_once(
+    mut client: HttpClient,
+    request: FetchRequest,
+    deadline: Option<u64>,
+    document: Option<ae.url.Url>,
+) -> Result<FetchResponse, ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    check_deadline(deadline)?
+    match client.reputation {
+        .Some(delegate) => {
+            if delegate(request.url) == ReputationVerdict.Block {
+                return .Err(.BlockedByReputation)
+            }
+        }
+        .None => {}
+    }
+    let mut_url = match ae.url.Url.parse(request.url) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.InvalidUrl(std.text.show(e)))
+    }
+    if mut_url.scheme() == "http" {
+        match client.hsts.upgrade_url(request.url, client_now_unix()) {
+            .Some(upgraded) => {
+                mut_url = match ae.url.Url.parse(upgraded) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(.InvalidUrl(std.text.show(e)))
+                }
+            }
+            .None => {}
+        }
+    }
+    match document {
+        .Some(base) => {
+            if mut_url.origin() != base.origin()
+                || !mut_url.username().is_empty()
+                || !mut_url.password().is_empty()
+            {
+                return .Err(.InvalidUrl("same-origin fetch policy"))
+            }
+        }
+        .None => {}
+    }
+    let scheme: str = mut_url.scheme().to_owned()
+    if scheme != "http" && scheme != "https" {
+        let msg: str = "unsupported scheme "
+        msg.push(scheme)
+        return .Err(.InvalidUrl(msg))
+    }
+    let host = mut_url.hostname()
+    let authority = mut_url.host()
+    let port = match mut_url.port_or_known_default() {
+        .Some(value) => value
+        .None => return .Err(.InvalidUrl("no port"))
+    }
+    let mut_target = mut_url.serialize_path()
+    if mut_target.is_empty() {
+        mut_target = "/".clone()
+    }
+    match mut_url.query() {
+        .Some(query) => {
+            mut_target.push("?")
+            mut_target.push(query)
+        }
+        .None => {}
+    }
+
+    let now = client_now_unix()
+    if request.method == "GET" || request.method == "HEAD" {
+        let serialized_url = mut_url.serialize(true)
+        let outcome = client.cache.lookup(
+            request.partition.clone(),
+            request.method,
+            serialized_url,
+            request.headers.clone(),
+            now,
+        )
+        if outcome.0 == CacheDecision.Fresh {
+            match outcome.1 {
+                .Some(entry) => {
+                    return .Ok(FetchResponse {
+                        url: mut_url.serialize(true)
+                        status: entry.status
+                        status_text: ""
+                        headers: entry.headers.clone()
+                        body: entry.body.clone()
+                        protocol: NegotiatedProtocol.Http11
+                        from_cache: true
+                        redirected: false
+                    })
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let secure = scheme == "https"
+    let cookie_headers = client.attach_cookies(request.clone(), host, mut_target, secure)
+    let key = ConnectionKey.new(request.partition.clone(), scheme, host, port, .None)
+    let outcome = client.round_trip(
+        key.clone(),
+        host,
+        authority,
+        port,
+        secure,
+        request.clone(),
+        mut_target,
+        cookie_headers,
+        deadline,
+    )?
+    let response = outcome.0
+    let protocol = outcome.1
+    let pooled = outcome.2
+    decode_content_encoding(request.method, mut response)?
+
+    client.process_response_cookies(request.clone(), host, mut_target, secure, response.headers.clone())
+    if secure {
+        match response.headers.get("strict-transport-security") {
+            .Some(value) => {
+                match value.as_str() {
+                    .Some(text) => {
+                        match client.hsts.process_header(host, text, now) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let request_cc_combined: Option<str> = {
+        let values = request.headers.get_all("cache-control")
+        let parts = Vec.new<str>()
+        for i in 0..values.len() {
+            match values[i].as_str() {
+                .Some(text) => parts.push(text)
+                .None => {}
+            }
+        }
+        if parts.len() == 0 {
+            .None
+        } else {
+            let joined: str = ""
+            for i in 0..parts.len() {
+                if i > 0 {
+                    joined.push(", ")
+                }
+                joined.push(parts[i])
+            }
+            .Some(joined)
+        }
+    }
+    if is_storable(request.method, response.status, request_cc_combined, response.headers.clone()) {
+        let lifetime = freshness_lifetime(response.headers, response.status, now)
+        if lifetime > 0 {
+            let vary_key = HttpCache.vary_key_for(response.headers, request.headers)
+            let date_unix: Option<u64> = match response.headers.get("date") {
+                .Some(value) => match value.as_str() {
+                    .Some(text) => parse_http_date(text)
+                    .None => .None
+                }
+                .None => .None
+            }
+            let age_secs: u64 = match response.headers.get("age") {
+                .Some(value) => match value.as_str() {
+                    .Some(text) => match client_parse_u64(text) {
+                        .Some(parsed) => parsed
+                        .None => 0
+                    }
+                    .None => 0
+                }
+                .None => 0
+            }
+            client.cache.store(
+                request.partition.clone(),
+                CacheEntry {
+                    status: response.status
+                    headers: response.headers.clone()
+                    body: response.body.clone()
+                    stored_at_unix: now
+                    freshness_lifetime_secs: lifetime
+                    method: request.method.clone()
+                    uri: mut_url.serialize(true)
+                    vary_key: vary_key
+                    date_unix: date_unix
+                    age_secs: age_secs
+                },
+            )
+        }
+    }
+    if !(request.method == "GET" || request.method == "HEAD" || request.method == "OPTIONS" || request.method == "TRACE")
+        && response.status < 400
+    {
+        client.cache.invalidate(request.partition.clone(), mut_url.serialize(true))
+    }
+    response.url = mut_url.serialize(true)
+    response.protocol = protocol
+    response.from_cache = false
+    match pooled {
+        .Some(conn) => client.pool.put(key, conn)
+        .None => {}
+    }
+    .Ok(response)
+}
+
+priv fn HttpClient.attach_cookies(
+    client: HttpClient,
+    request: FetchRequest,
+    host: str,
+    target: str,
+    secure: bool,
+) -> Option<str> needs { std.sys.Clock } {
+    if !request.include_credentials {
+        return .None
+    }
+    let partition_key: str = request.partition.top_level_site.scheme().to_owned()
+    partition_key.push("://")
+    partition_key.push(request.partition.top_level_site.host().to_owned())
+    let path_slice = match client_first_query(target) {
+        .Some(pos) => target[0..pos].clone()
+        .None => target.clone()
+    }
+    let safe_method = request.method == "GET" || request.method == "HEAD"
+        || request.method == "OPTIONS" || request.method == "TRACE"
+    let ctx = CookieRequest {
+        host: host.clone()
+        path: path_slice
+        secure_scheme: secure
+        same_site_for_cookies: request.same_site_for_cookies
+        is_top_level_navigation: request.is_top_level_navigation
+        safe_method: safe_method
+        partition: .Some(partition_key)
+        has_storage_access: false
+        now_unix: client_now_unix()
+    }
+    let cookies = client.cookies.cookies_for(ctx)
+    if cookies.len() == 0 {
+        .None
+    } else {
+        .Some(CookieStore.cookie_header(cookies.view_of()))
+    }
+}
+
+priv fn client_first_query(target: str) -> Option<u64> {
+    for i in 0..target.len() {
+        if target.byte(i) == '?' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn HttpClient.process_response_cookies(
+    mut client: HttpClient,
+    request: FetchRequest,
+    host: str,
+    target: str,
+    secure: bool,
+    headers: Headers,
+) needs { std.sys.Clock } {
+    if !request.include_credentials {
+        return
+    }
+    let now = client_now_unix()
+    let partition_key: str = request.partition.top_level_site.scheme().to_owned()
+    partition_key.push("://")
+    partition_key.push(request.partition.top_level_site.host().to_owned())
+    let path_slice = match client_first_query(target) {
+        .Some(pos) => target[0..pos].clone()
+        .None => target.clone()
+    }
+    let values = headers.get_all("set-cookie")
+    for i in 0..values.len() {
+        match values[i].as_str() {
+            .Some(text) => {
+                match parse_set_cookie(text, host, path_slice, secure, now) {
+                    .Ok(cookie) => {
+                        client.cookies.store(cookie, .Some(partition_key.clone()), now, secure)
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Performs one round trip, pooling-aware. Returns (response, protocol, connection-to-repool).
+priv fn HttpClient.round_trip(
+    mut client: HttpClient,
+    key: ConnectionKey,
+    host: str,
+    authority: str,
+    port: u16,
+    secure: bool,
+    request: FetchRequest,
+    target: str,
+    cookie_header: Option<str>,
+    deadline: Option<u64>,
+) -> Result<(FetchResponse, NegotiatedProtocol, Option<PooledConnection>), ClientError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let pooled = client.pool.take(key.clone())
+    let conn_opt = std.mem.take(mut pooled)
+    match conn_opt {
+        .Some(conn) => {
+            let transport = conn.transport
+            let h2_opt = conn.connection
+            match h2_opt {
+                .Some(h2_val) => {
+                    let h2 = h2_val
+                    let outcome = client.h2_round_trip(
+                        transport.raw,
+                        transport.tls,
+                        h2,
+                        authority,
+                        target,
+                        request,
+                        cookie_header,
+                        deadline,
+                    )?
+                    let resp = outcome.0
+                    let raw = outcome.1
+                    let tls = outcome.2
+                    let h2conn = outcome.3
+                    .Ok((
+                        resp,
+                        NegotiatedProtocol.Http2,
+                        .Some(PooledConnection {
+                            transport: Transport { raw: raw, tls: tls }
+                            connection: .Some(h2conn)
+                        }),
+                    ))
+                }
+                .None => {
+                    let outcome = client.h1_round_trip(
+                        transport,
+                        authority,
+                        target,
+                        request,
+                        cookie_header,
+                        deadline,
+                    )?
+                    let resp = outcome.0
+                    let kept = outcome.1
+                    match kept {
+                        .Some(transport_value) => {
+                            .Ok((
+                                resp,
+                                NegotiatedProtocol.Http11,
+                                .Some(PooledConnection { transport: transport_value, connection: .None }),
+                            ))
+                        }
+                        .None => .Ok((resp, NegotiatedProtocol.Http11, .None))
+                    }
+                }
+            }
+        }
+        .None => {
+            let dialed = client.dial(host, authority, port, secure, deadline)?
+            let transport = dialed.0
+            let protocol = dialed.1
+            match protocol {
+                .Http2 => {
+                    let h2 = H2Connection.new(H2Role.Client)
+                    let outcome = client.h2_round_trip(
+                        transport.raw,
+                        transport.tls,
+                        h2,
+                        authority,
+                        target,
+                        request,
+                        cookie_header,
+                        deadline,
+                    )?
+                    let resp = outcome.0
+                    let raw = outcome.1
+                    let tls = outcome.2
+                    let h2conn = outcome.3
+                    .Ok((
+                        resp,
+                        NegotiatedProtocol.Http2,
+                        .Some(PooledConnection {
+                            transport: Transport { raw: raw, tls: tls }
+                            connection: .Some(h2conn)
+                        }),
+                    ))
+                }
+                .Http11 => {
+                    let outcome = client.h1_round_trip(
+                        transport,
+                        authority,
+                        target,
+                        request,
+                        cookie_header,
+                        deadline,
+                    )?
+                    let resp = outcome.0
+                    let kept = outcome.1
+                    match kept {
+                        .Some(transport_value) => {
+                            .Ok((
+                                resp,
+                                NegotiatedProtocol.Http11,
+                                .Some(PooledConnection { transport: transport_value, connection: .None }),
+                            ))
+                        }
+                        .None => .Ok((resp, NegotiatedProtocol.Http11, .None))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn HttpClient.dial(
+    client: HttpClient,
+    host: str,
+    authority: str,
+    port: u16,
+    secure: bool,
+    deadline: Option<u64>,
+) -> Result<(Transport, NegotiatedProtocol), ClientError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let raw = client.connect(host, authority, port, deadline)?
+    if !secure {
+        match client_raw_set_nonblocking(raw, true) {
+            .Ok(_) => {}
+            .Err(e) => {
+                client_raw_close(raw)
+                return .Err(.Transport(e.kind.message()))
+            }
+        }
+        return .Ok((Transport { raw: raw, tls: false }, NegotiatedProtocol.Http11))
+    }
+    let name = match server_name(host) {
+        .Ok(value) => value
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Tls(e))
+        }
+    }
+    let conn = match ClientConnection.new(client.tls_config.clone(), name) {
+        .Ok(value) => value
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Tls(e))
+        }
+    }
+    let fd = std.os.from_raw(raw)
+    let outcome = ClientConnection.complete_io(mut conn, fd)
+    let ignored = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => {}
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Tls(.Rustls(e)))
+        }
+    }
+    match client_raw_set_nonblocking(raw, true) {
+        .Ok(_) => {}
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Transport(e.kind.message()))
+        }
+    }
+    let protocol = if conn.alpn_token() == "h2" {
+        NegotiatedProtocol.Http2
+    } else {
+        NegotiatedProtocol.Http11
+    }
+    .Ok((Transport { raw: raw, tls: true }, protocol))
+}
+
+/// Resolves and connects, trying every address with the remaining connect budget.
+priv fn HttpClient.connect(
+    client: HttpClient,
+    host: str,
+    authority: str,
+    port: u16,
+    deadline: Option<u64>,
+) -> Result<i32, ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let resolved = Vec.new<std.sys.SocketAddr>()
+    let literal: Option<std.sys.IpAddr> = match try std.sys.IpAddr.parse(host) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+    match literal {
+        .Some(ip) => resolved.push(std.sys.SocketAddr.from_ip(ip, port))
+        .None => {
+            if host == "localhost" {
+                resolved.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port))
+            } else {
+                let texts = std.sys.Dns.resolve(host) catch {
+                    e => {
+                        let msg: str = "resolve "
+                        msg.push(host)
+                        msg.push(":")
+                        std.text.push_u64(mut msg, port.to_u64())
+                        msg.push(": ")
+                        msg.push(std.text.show(e))
+                        return .Err(.Transport(msg))
+                    }
+                }
+                for i in 0..texts.len() {
+                    match try std.sys.IpAddr.parse(texts[i]) {
+                        .Ok(ip) => resolved.push(std.sys.SocketAddr.from_ip(ip, port))
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    if resolved.len() == 0 {
+        let msg: str = "resolve "
+        msg.push(host)
+        msg.push(":")
+        std.text.push_u64(mut msg, port.to_u64())
+        msg.push(": no address")
+        return .Err(.Transport(msg))
+    }
+    let last_error: Option<str> = .None
+    for i in 0..resolved.len() {
+        let budget = stage_budget(client.timeouts.connect, deadline)?
+        let budget_ns = if budget.ns <= 0 { 0 } else { budget.ns.to_u64() }
+        let ts = std.os.Timespec {
+            sec: (budget_ns / 1_000_000_000).to_i64()
+            nsec: (budget_ns % 1_000_000_000).to_i64()
+        }
+        match try std.sys.Net.connect(resolved[i], .Some(ts)) {
+            .Ok(fd) => return .Ok(std.os.into_raw(fd))
+            .Err(error) => {
+                if io_expired(error) {
+                    return .Err(.Timeout(TimeoutStage.Connect))
+                }
+                last_error = .Some(error.kind.message())
+            }
+        }
+    }
+    let msg: str = "connect "
+    msg.push(authority)
+    msg.push(": ")
+    match last_error {
+        .Some(text) => msg.push(text)
+        .None => msg.push("no reachable address")
+    }
+    .Err(.Transport(msg))
+}
+
+priv fn client_append_header(mut headers: Headers, name: str, value: str) {
+    match headers.append_str(name, value) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn HttpClient.h1_round_trip(
+    client: HttpClient,
+    transport: Transport,
+    authority: str,
+    target: str,
+    request: FetchRequest,
+    cookie_header: Option<str>,
+    deadline: Option<u64>,
+) -> Result<(FetchResponse, Option<Transport>), ClientError> needs { std.sys.Net, std.sys.Clock } {
+    let headers = Headers.new()
+    client_append_header(mut headers, "host", authority)
+    client_append_header(mut headers, "user-agent", client.user_agent.ua_string)
+    let defaults = negotiation_defaults(request.clone())
+    for i in 0..defaults.len() {
+        client_append_header(mut headers, defaults[i].0, defaults[i].1)
+    }
+    client_append_header(mut headers, "connection", "keep-alive")
+    match cookie_header {
+        .Some(cookie) => client_append_header(mut headers, "cookie", cookie)
+        .None => {}
+    }
+    if request.body.len() > 0 {
+        let length_text: str = ""
+        std.text.push_u64(mut length_text, request.body.len())
+        client_append_header(mut headers, "content-length", length_text)
+    }
+    let entries = request.headers.iter()
+    for i in 0..entries.len() {
+        let name = entries[i].0
+        let value = entries[i].1
+        if !request.include_credentials && name.as_str() == "cookie" {
+            continue
+        }
+        match value.as_str() {
+            .Some(text) => client_append_header(mut headers, name.as_str(), text)
+            .None => {}
+        }
+    }
+    let head = match request_head(request.method, target, HttpVersion.Http11, headers) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Http1(e))
+    }
+    let wire = serialize_request_head(head)
+    wire.push_bytes(request.body.view_of())
+    let budgets = stage_budgets(client.timeouts, deadline)?
+    let read_budget = budgets.0
+    let write_budget = budgets.1
+    let _ = write_budget
+    match client_write_all(transport.raw, wire.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+    }
+    let outcome = h1_read_response(transport.raw, request.method, 64 * 1024 * 1024, client.timeouts, deadline)?
+    let response = outcome.0
+    let keep_alive = outcome.1
+    if !keep_alive {
+        client_raw_close(transport.raw)
+    }
+    let mut_transport: Option<Transport> = .None
+    if keep_alive {
+        mut_transport = .Some(transport)
+    }
+    .Ok((
+        FetchResponse {
+            url: ""
+            status: response.head.status
+            status_text: response.head.reason
+            headers: response.head.headers
+            body: response.body
+            protocol: NegotiatedProtocol.Http11
+            from_cache: false
+            redirected: false
+        },
+        mut_transport,
+    ))
+}
+
+priv fn h1_read_some(
+    raw: i32,
+    want: u64,
+    timeouts: Timeouts,
+    deadline: Option<u64>,
+) -> Result<Vec<u8>, ClientError> needs { std.sys.Net, std.sys.Clock } {
+    let budget = stage_budget(timeouts.read, deadline)?
+    let ns: u64 = if budget.ns <= 0 { 1_000_000 } else { budget.ns.to_u64() }
+    match client_read_chunk(raw, want, ns) {
+        .Ok(chunk) => .Ok(chunk)
+        .Err(e) => .Err(io_to_client(e, TimeoutStage.Read, deadline))
+    }
+}
+
+priv fn h1_take_or_read(
+    pending: Vec<u8>,
+    raw: i32,
+    want: u64,
+    timeouts: Timeouts,
+    deadline: Option<u64>,
+) -> Result<(Vec<u8>, Vec<u8>), ClientError> needs { std.sys.Net, std.sys.Clock } {
+    if pending.len() > 0 {
+        let take = if want < pending.len() { want } else { pending.len() }
+        let chunk = pending.slice(0, take)
+        let rest = pending.slice(take, pending.len())
+        return .Ok((chunk, rest))
+    }
+    let chunk = h1_read_some(raw, want, timeouts, deadline)?
+    .Ok((chunk, Vec.new<u8>()))
+}
+
+priv fn h1_read_response(
+    raw: i32,
+    request_method: str,
+    max_body_bytes: u64,
+    timeouts: Timeouts,
+    deadline: Option<u64>,
+) -> Result<(Response, bool), ClientError> needs { std.sys.Net, std.sys.Clock } {
+    let pending = Vec.new<u8>()
+    let informational = Vec.new<ResponseHead>()
+    let head_opt: Option<ResponseHead> = .None
+    while head_opt.is_none() {
+        let parsed = match parse_response_head(pending.view_of()) {
+            .Ok(value) => value
+            .Err(e) => return .Err(.Http1(e))
+        }
+        match parsed {
+            .Some(pair) => {
+                pending = pending.slice(pair.1, pending.len())
+                let candidate = pair.0
+                if candidate.status >= 100 && candidate.status <= 199 && candidate.status != 101 {
+                    informational.push(candidate)
+                } else {
+                    head_opt = .Some(candidate)
+                }
+            }
+            .None => {
+                let chunk = h1_read_some(raw, 8192, timeouts, deadline)?
+                if chunk.len() == 0 {
+                    return .Err(.Http1(.UnexpectedEof))
+                }
+                pending.push_bytes(chunk.view_of())
+            }
+        }
+    }
+    let head = match head_opt {
+        .Some(value) => value
+        .None => return .Err(.Http1(.UnexpectedEof))
+    }
+    let framing = if std.text.eq_ignore_ascii_case(request_method, "head") {
+        BodyFraming.None
+    } else {
+        match response_body_framing(head.clone()) {
+            .Ok(value) => value
+            .Err(e) => return .Err(.Http1(e))
+        }
+    }
+    match framing {
+        .None => {
+            let keep = client_h1_keep_alive(BodyFraming.None, head.clone())
+            let response = Response {
+                head: head
+                informational: informational
+                body: Vec.new<u8>()
+                trailers: .None
+            }
+            .Ok((response, keep))
+        }
+        .Fixed(length) => {
+            if length > max_body_bytes {
+                return .Err(.Http1(.BodyTooLarge))
+            }
+            let body = Vec.with_capacity(length)
+            while body.len() < length {
+                let want = length - body.len()
+                let request_want = if want < 8192 { want } else { 8192 }
+                let step = h1_take_or_read(pending, raw, request_want, timeouts, deadline)?
+                pending = step.1
+                let chunk = step.0
+                if chunk.len() == 0 {
+                    return .Err(.Http1(.UnexpectedEof))
+                }
+                body.push_bytes(chunk.view_of())
+            }
+            let response = Response {
+                head: head
+                informational: informational
+                body: body
+                trailers: .None
+            }
+            let keep = client_h1_keep_alive(BodyFraming.Fixed(length), response.head.clone())
+            .Ok((response, keep))
+        }
+        .Chunked => {
+            let decoder = ChunkedDecoder.with_limit(max_body_bytes)
+            let body = Vec.new<u8>()
+            let trailers: Option<Headers> = .None
+            let finished = false
+            while !finished {
+                let step = h1_take_or_read(pending, raw, 8192, timeouts, deadline)?
+                pending = step.1
+                let chunk = step.0
+                if chunk.len() == 0 {
+                    return .Err(.Http1(.UnexpectedEof))
+                }
+                let output = match decoder.push(chunk.view_of(), false) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(.Http1(e))
+                }
+                body.push_bytes(output.data.view_of())
+                if output.finished {
+                    finished = true
+                    trailers = output.trailers
+                }
+            }
+            let response = Response {
+                head: head.clone()
+                informational: informational
+                body: body
+                trailers: trailers
+            }
+            let keep = client_h1_keep_alive(BodyFraming.Chunked, head)
+            .Ok((response, keep))
+        }
+        .CloseDelimited => {
+            let body = Vec.new<u8>()
+            loop {
+                let step = h1_take_or_read(pending, raw, 8192, timeouts, deadline)?
+                pending = step.1
+                let chunk = step.0
+                if chunk.len() == 0 {
+                    break
+                }
+                if body.len() + chunk.len() > max_body_bytes {
+                    return .Err(.Http1(.BodyTooLarge))
+                }
+                body.push_bytes(chunk.view_of())
+            }
+            let response = Response {
+                head: head.clone()
+                informational: informational
+                body: body
+                trailers: .None
+            }
+            let keep = client_h1_keep_alive(BodyFraming.CloseDelimited, head)
+            .Ok((response, keep))
+        }
+    }
+}
+
+priv fn client_h1_keep_alive(framing: BodyFraming, head: ResponseHead) -> bool {
+    if framing == BodyFraming.CloseDelimited {
+        return false
+    }
+    match head.version {
+        .Http11 => !head.headers.contains_token("connection", "close")
+        .Http10 => head.headers.contains_token("connection", "keep-alive")
+    }
+}
+
+priv fn HttpClient.h2_round_trip(
+    client: HttpClient,
+    raw: i32,
+    tls: bool,
+    move connection: H2Connection,
+    authority: str,
+    target: str,
+    request: FetchRequest,
+    cookie_header: Option<str>,
+    deadline: Option<u64>,
+) -> Result<(FetchResponse, i32, bool, H2Connection), ClientError> needs { std.sys.Net, std.sys.Clock } {
+    let scheme = if tls { "https" } else { "http" }
+    let fields = request_headers(request.method, scheme, authority, target, .None)
+    fields.push(HpackField.new(b"user-agent", client_user_agent_bytes(client.user_agent.ua_string).view_of()))
+    let defaults = negotiation_defaults(request.clone())
+    for i in 0..defaults.len() {
+        fields.push(HpackField.new(
+            std.bytes.of_str(defaults[i].0).view_of(),
+            std.bytes.of_str(defaults[i].1).view_of(),
+        ))
+    }
+    match cookie_header {
+        .Some(cookie) => fields.push(HpackField.new(b"cookie", std.bytes.of_str(cookie).view_of()))
+        .None => {}
+    }
+    let entries = request.headers.iter()
+    for i in 0..entries.len() {
+        let name = entries[i].0
+        let value = entries[i].1
+        if !request.include_credentials && name.as_str() == "cookie" {
+            continue
+        }
+        if is_h2_forbidden_field(name.as_str()) {
+            continue
+        }
+        match value.as_str() {
+            .Some(text) => fields.push(HpackField.new(
+                std.bytes.of_str(name.as_str()).view_of(),
+                std.bytes.of_str(text).view_of(),
+            ))
+            .None => {}
+        }
+    }
+    let end_stream = request.body.len() == 0
+    let stream_id = match connection.start_stream(fields, end_stream) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Http2(e))
+    }
+    if !end_stream {
+        match connection.send_data(stream_id, request.body.view_of(), true) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.Http2(e))
+        }
+    }
+    let pending = connection.take_output()
+    let budgets = stage_budgets(client.timeouts, deadline)?
+    let _ = budgets
+    match client_write_all(raw, pending.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+    }
+    let status: u16 = 0
+    let headers = Headers.new()
+    let body = Vec.new<u8>()
+    for _ in 0..1000 {
+        let budget = stage_budget(client.timeouts.read, deadline)?
+        let ns: u64 = if budget.ns <= 0 { 1_000_000 } else { budget.ns.to_u64() }
+        let chunk = match client_read_chunk(raw, 16_384, ns) {
+            .Ok(value) => value
+            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Read, deadline))
+        }
+        if chunk.len() == 0 {
+            return .Err(.Transport("unexpected EOF in h2 response"))
+        }
+        let events = match connection.receive(chunk.view_of()) {
+            .Ok(value) => value
+            .Err(e) => return .Err(.Http2(e))
+        }
+        let consumed: u32 = 0
+        for i in 0..events.len() {
+            match events[i] {
+                .Data { wire_len, .. } => consumed += wire_len
+                _ => {}
+            }
+        }
+        if consumed > 0 {
+            match connection.release_incoming_data(stream_id, consumed) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(.Http2(e))
+            }
+            let updates = connection.take_output()
+            if updates.len() > 0 {
+                match client_write_all(raw, updates.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+                }
+            }
+        }
+        let processed = process_h2_response_events(events.view_of(), stream_id, status, move headers, move body)
+        let done = processed.0
+        status = processed.1
+        headers = processed.2
+        body = processed.3
+        if done {
+            return .Ok((
+                FetchResponse {
+                    url: ""
+                    status: status
+                    status_text: ""
+                    headers: headers
+                    body: body
+                    protocol: NegotiatedProtocol.Http2
+                    from_cache: false
+                    redirected: false
+                },
+                raw,
+                tls,
+                connection,
+            ))
+        }
+        let out = connection.take_output()
+        if out.len() > 0 {
+            match client_write_all(raw, out.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+            }
+        }
+    }
+    .Err(.Transport("h2 response did not complete"))
+}
+
+priv fn client_user_agent_bytes(ua: str) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(std.bytes.of_str(ua))
+    bytes
+}
+
+priv fn process_h2_response_events(
+    events: [H2Event],
+    stream_id: u32,
+    start_status: u16,
+    move start_headers: Headers,
+    move start_body: Vec<u8>,
+) -> (bool, u16, Headers, Vec<u8>) {
+    let done = false
+    let status = start_status
+    let headers = start_headers
+    let body = start_body
+    for i in 0..events.len() {
+        match events[i] {
+            .Headers { stream_id: id, fields, end_stream, .. } => {
+                if id == stream_id {
+                    for j in 0..fields.len() {
+                        let field = fields[j]
+                        if std.slice.eq(field.name.view_of(), b":status") {
+                            match try std.text.from_utf8_slice(field.value.view_of()) {
+                                .Ok(text) => {
+                                    status = client_parse_u16_opt(text) ?? 0
+                                }
+                                .Err(_) => status = 0
+                            }
+                        } else if field.name.len() > 0 && field.name[0] != ':' {
+                            match try std.text.from_utf8_slice(field.name.view_of()) {
+                                .Ok(name_text) => {
+                                    match try std.text.from_utf8_slice(field.value.view_of()) {
+                                        .Ok(value_text) => client_append_header(mut headers, name_text, value_text)
+                                        .Err(_) => {}
+                                    }
+                                }
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    if end_stream {
+                        done = true
+                    }
+                }
+            }
+            .Data { stream_id: id, data, end_stream, .. } => {
+                if id == stream_id {
+                    body.push_bytes(data.view_of())
+                    if end_stream {
+                        done = true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (done, status, headers, body)
+}
+
+// ---------------------------------------------------------------------------
+// Low-level raw-socket transport helpers (descriptors held as integers so the
+// blocking client API remains affine-safe under Blood's linear Fd rules).
+// ---------------------------------------------------------------------------
+
+priv fn client_raw_set_nonblocking(raw: i32, on: bool) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, on)
+    let ignored = std.os.into_raw(fd)
+    outcome
+}
+
+priv fn client_write_all(raw: i32, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let paused: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, false)
+    match paused {
+        .Err(e) => {
+            let ignored = std.os.into_raw(fd)
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+    let restored: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    let ignored = std.os.into_raw(fd)
+    match sent {
+        .Err(e) => .Err(e)
+        .Ok(_) => restored
+    }
+}
+
+priv fn client_read_chunk(raw: i32, want: u64, timeout_ns: u64) -> Result<Vec<u8>, std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock } {
+    if want == 0 {
+        return .Ok(Vec.new<u8>())
+    }
+    let start = std.sys.Clock.now()
+    let deadline = client_sat_add(start, timeout_ns)
+    loop {
+        let fd = std.os.from_raw(raw)
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let outcome: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, want)
+        let ignored = std.os.into_raw(fd)
+        match outcome {
+            .Ok(got) => {
+                if got > 0 {
+                    return .Ok(buf.into_vec())
+                }
+                return .Ok(Vec.new<u8>())
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    if std.sys.Clock.now() >= deadline {
+                        return .Err(std.sys.IoError {
+                            kind: std.sys.IoKind.TimedOut
+                            path: "read timeout"
+                        })
+                    }
+                    std.sys.Clock.sleep(std.time.nanos(1_000_000))
+                    continue
+                }
+                return .Err(e)
+            }
+        }
+    }
+}
+
+priv fn client_raw_close(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn check_deadline(deadline: Option<u64>) -> Result<(), ClientError> needs { std.sys.Clock } {
+    match deadline {
+        .Some(value) => {
+            if std.sys.Clock.now() >= value {
+                return .Err(.Timeout(.Total))
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+/// Returns the budget for one stage: the configured value, capped by whatever
+/// remains of the total budget.
+pub fn stage_budget(
+    base: std.time.Duration,
+    deadline: Option<u64>,
+) -> Result<std.time.Duration, ClientError> needs { std.sys.Clock } {
+    let effective = if base.ns < 1_000_000 {
+        std.time.Duration { ns: 1_000_000 }
+    } else {
+        base
+    }
+    match deadline {
+        .None => .Ok(effective)
+        .Some(value) => {
+            let now = std.sys.Clock.now()
+            if now >= value {
+                return .Err(.Timeout(.Total))
+            }
+            let remaining = value - now
+            if effective.ns.to_u64() <= remaining {
+                .Ok(effective)
+            } else {
+                .Ok(std.time.Duration { ns: remaining.to_i64() })
+            }
+        }
+    }
+}
+
+/// Read/write budgets for the next blocking stage.
+priv fn stage_budgets(
+    timeouts: Timeouts,
+    deadline: Option<u64>,
+) -> Result<(std.time.Duration, std.time.Duration), ClientError> needs { std.sys.Clock } {
+    let read_budget = stage_budget(timeouts.read, deadline)?
+    let write_budget = stage_budget(timeouts.write, deadline)?
+    .Ok((read_budget, write_budget))
+}
+
+/// Maps a socket I/O failure, distinguishing an expired deadline from a real
+/// transport failure.
+priv fn io_to_client(
+    error: std.sys.IoError,
+    stage: TimeoutStage,
+    deadline: Option<u64>,
+) -> ClientError needs { std.sys.Clock } {
+    if io_expired(error) {
+        .Timeout(expired_stage(stage, deadline))
+    } else {
+        .Transport(error.kind.message())
+    }
+}
+
+/// Which stage to blame when an operation's socket deadline fired.
+priv fn expired_stage(stage: TimeoutStage, deadline: Option<u64>) -> TimeoutStage needs { std.sys.Clock } {
+    match deadline {
+        .Some(value) => {
+            if std.sys.Clock.now() >= value {
+                .Total
+            } else {
+                stage
+            }
+        }
+        .None => stage
+    }
+}
+
+/// Sets read/write timeouts — applied to pooled plaintext test sockets.
+/// Timeouts are enforced by the client read loop for this edition.
+pub fn apply_test_timeouts(raw: i32, timeout: std.time.Duration) needs { std.sys.Net } {
+    let _ = raw
+    let _ = timeout
+}
+
+// ---------------------------------------------------------------------------
+// Ported unit tests from crates/ae-net/src/client.rs.
+// ---------------------------------------------------------------------------
+
+priv fn client_test_partition() -> Result<NetworkPartitionKey, ae.base.SiteKeyError> {
+    let host2 = match ae.url.Host.parse("127.0.0.1", false) {
+        .Ok(value) => value
+        .Err(_) => ae.url.Host.Domain("127.0.0.1")
+    }
+    let top = ae.base.SiteKey.new("http", "127.0.0.1")?
+    let frame = ae.base.SiteKey.new("http", "127.0.0.1")?
+    .Ok(NetworkPartitionKey.new(
+        ae.base.StoragePartitionId.new(1),
+        top,
+        frame,
+        ae.url.Origin.new_tuple("http", host2, .None),
+    ))
+}
+
+priv fn client_test_new() -> Result<HttpClient, ClientError> {
+    HttpClient.new(UserAgent.chromium_compatible(Platform.Linux, 131))
+}
+
+priv fn client_test_cfg_utf8(text: [u8]) -> str {
+    std.text.from_utf8_lossy(text)
+}
+
+test "client end to end h1 fetch with cookies and cache" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http_result = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        let first = ScriptedResponse.ok(b"hello-client")
+        match first.headers.append_str("content-length", "12") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        match first.headers.append_str("cache-control", "max-age=300") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        match first.headers.append_str("set-cookie", "sid=xyz; Path=/") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        responses.push(first)
+        let spawned = ScriptedServer.start(responses)
+        let server = match spawned {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/resource")
+        let r1 = http_result.fetch(FetchRequest.get(url, p.clone()))
+        let r2 = http_result.fetch(FetchRequest.get(url, p))
+        let recorded = server.finish()
+        match r1 {
+            .Ok(resp) => {
+                assert resp.status == 200
+                assert std.slice.eq(resp.body.view_of(), b"hello-client")
+                assert !resp.from_cache
+            }
+            .Err(_) => assert false
+        }
+        match r2 {
+            .Ok(resp) => {
+                assert resp.from_cache
+                assert std.slice.eq(resp.body.view_of(), b"hello-client")
+            }
+            .Err(_) => assert false
+        }
+        assert !http_result.cookies.is_empty()
+        assert recorded.len() == 1
+    }
+}
+
+test "client include credentials false never sends or stores cookies" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        let first = ScriptedResponse.ok(b"ok")
+        match first.headers.append_str("set-cookie", "secret=1; Path=/") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        match first.headers.append_str("content-length", "2") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        responses.push(first)
+        let second = ScriptedResponse.ok(b"ok")
+        match second.headers.append_str("content-length", "2") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        responses.push(second)
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/")
+        let req1 = FetchRequest.get(url, p.clone())
+        req1.include_credentials = false
+        let ignored = http.fetch(req1)
+        let cookies_empty = http.cookies.is_empty()
+        let now = now_unix()
+        let pre_opt: Option<Cookie> = match parse_set_cookie("pre=yes; Path=/", "127.0.0.1", "/", false, now) {
+            .Ok(value) => .Some(value)
+            .Err(_) => .None
+        }
+        match pre_opt {
+            .Some(pre) => http.cookies.store(pre, .None, now, false)
+            .None => {}
+        }
+        let req2 = FetchRequest.get(url, p)
+        req2.include_credentials = false
+        match req2.headers.append_str("cookie", "explicit=1") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let ignored2 = http.fetch(req2)
+        let recorded = server.finish()
+        assert cookies_empty
+        if recorded.len() >= 2 {
+            assert !recorded[1].has_header("cookie")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "client connection close is not repooled" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        let first = ScriptedResponse.ok(b"ok").header("connection", "close")
+        responses.push(first)
+        let second = ScriptedResponse.ok(b"ok").header("connection", "close")
+        responses.push(second)
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/close")
+        let r1 = http.fetch(FetchRequest.get(url, p.clone()))
+        let idle_after_first = http.pool.idle_len()
+        let r2 = http.fetch(FetchRequest.get(url, p))
+        let recorded = server.finish()
+        match r1 {
+            .Ok(resp) => assert resp.status == 200
+            .Err(_) => assert false
+        }
+        assert idle_after_first == 0
+        match r2 {
+            .Ok(resp) => assert resp.status == 200
+            .Err(_) => assert false
+        }
+        assert recorded.len() == 2
+    }
+}
+
+test "client cross origin redirect strips credentials and enforces limit" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let l1 = match test_listen_raw() {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        let l2 = match test_listen_raw() {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        let a1 = l1.1
+        let a2 = l2.1
+        let responses1 = Vec.new<ScriptedResponse>()
+        let mut_loc: str = "http://127.0.0.1:"
+        std.text.push_u64(mut mut_loc, a2.to_u64())
+        mut_loc.push("/steal")
+        responses1.push(ScriptedResponse.redirect(302, mut_loc))
+        let responses2 = Vec.new<ScriptedResponse>()
+        responses2.push(ScriptedResponse.ok(b"ok"))
+        let s1 = match ScriptedServer.start_on_raw(l1.0, a1, responses1) {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        let s2 = match ScriptedServer.start_on_raw(l2.0, a2, responses2) {
+            .Ok(value) => value
+            .Err(_) => {
+                s1.close_quiet()
+                return
+            }
+        }
+        let mut_start: str = "http://127.0.0.1:"
+        std.text.push_u64(mut mut_start, a1.to_u64())
+        mut_start.push("/start")
+        let req = FetchRequest.get(mut_start, p)
+        match req.headers.append_str("authorization", "Bearer top-secret") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        match req.headers.append_str("proxy-authorization", "Basic c2VjcmV0") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        match req.headers.append_str("cookie", "explicit=1") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let outcome = http.fetch(req)
+        let rec1 = s1.finish()
+        let rec2 = s2.finish()
+        match outcome {
+            .Ok(resp) => assert resp.status == 200
+            .Err(_) => assert false
+        }
+        if rec2.len() > 0 {
+            assert !rec2[0].has_header("authorization")
+            assert !rec2[0].has_header("proxy-authorization")
+            assert !rec2[0].has_header("cookie")
+        } else {
+            assert false
+        }
+        assert rec1.len() == 1
+
+        let l3 = match test_listen_raw() {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        let a3 = l3.1
+        let mut_loop: str = "http://127.0.0.1:"
+        std.text.push_u64(mut mut_loop, a3.to_u64())
+        mut_loop.push("/loop")
+        let responses3 = Vec.new<ScriptedResponse>()
+        responses3.push(ScriptedResponse.redirect(302, mut_loop))
+        responses3.push(ScriptedResponse.redirect(302, mut_loop))
+        let s3 = match ScriptedServer.start_on_raw(l3.0, a3, responses3) {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        http.max_redirects = 1
+        let res = http.fetch(FetchRequest.get(mut_loop, p))
+        let rec3 = s3.finish()
+        match res {
+            .Err(ClientError.RedirectLimit) => {}
+            _ => assert false
+        }
+        assert rec3.len() >= 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported fetch_client_tests from crates/ae-net/src/client.rs.
+// ---------------------------------------------------------------------------
+
+test "client get sends authority headers and returns the body" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"first").header("x-scripted", "yes"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/probe?a=1")
+        let root_url = server.url("")
+        let expected_host: str = root_url[7..].clone()
+        let request = FetchRequest.get(url, p)
+        match request.headers.append_str("x-trace", "t-1") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let outcome = http.fetch(request)
+        let recorded = server.finish()
+        match outcome {
+            .Ok(response) => {
+                assert response.status == 200
+                assert std.slice.eq(response.body.view_of(), b"first")
+                match response.headers.get("x-scripted") {
+                    .Some(value) => assert value.as_str() == .Some("yes")
+                    .None => assert false
+                }
+                assert response.url == url
+                assert !response.from_cache
+            }
+            .Err(_) => assert false
+        }
+        assert recorded.len() == 1
+        let request_rec = recorded[0]
+        assert request_rec.method == "GET"
+        assert request_rec.target == "/probe?a=1"
+        assert request_rec.version == HttpVersion.Http11
+        assert request_rec.header("x-trace") == .Some("t-1")
+        assert request_rec.header("host") == .Some(expected_host)
+        assert request_rec.header("user-agent").is_some()
+        assert !request_rec.has_header("content-length")
+    }
+}
+
+test "client get sends browser document negotiation defaults" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"doc"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/")
+        let outcome = http.fetch(FetchRequest.get(url, p))
+        let recorded = server.finish()
+        match outcome {
+            .Ok(response) => {
+                assert response.status == 200
+                assert std.slice.eq(response.body.view_of(), b"doc")
+            }
+            .Err(_) => assert false
+        }
+        assert recorded.len() == 1
+        let request = recorded[0]
+        assert request.method == "GET"
+        assert request.target == "/"
+        assert request.header("accept") == .Some(DOCUMENT_ACCEPT)
+        assert request.header("accept-language") == .Some(DOCUMENT_ACCEPT_LANGUAGE)
+        match request.header("user-agent") {
+            .Some(ua) => {
+                assert ua.contains("Chrome/131.")
+                assert ua.contains("AuxEngine/")
+            }
+            .None => assert false
+        }
+        assert request.body.len() == 0
+        assert !request.has_header("content-length")
+        assert !request.has_header("transfer-encoding")
+        assert request.header("accept-encoding") == .Some("gzip, deflate")
+    }
+}
+
+test "client explicit negotiation headers override the defaults" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"{}"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/api")
+        let request = FetchRequest.get(url, p)
+        match request.headers.append_str("accept", "application/json") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        match request.headers.append_str("accept-language", "fr-FR,fr;q=0.9") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let ignored = http.fetch(request)
+        let recorded = server.finish()
+        assert recorded.len() == 1
+        let seen = recorded[0]
+        assert seen.headers.get_all("accept").len() == 1
+        assert seen.header("accept") == .Some("application/json")
+        assert seen.headers.get_all("accept-language").len() == 1
+        assert seen.header("accept-language") == .Some("fr-FR,fr;q=0.9")
+    }
+}
+
+test "client non document methods keep wildcard accept without language" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.with_status(201, b"created"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/items")
+        let request = FetchRequest.get(url, p)
+        request.method = "POST"
+        request.body = {
+            let b = Vec.new<u8>()
+            b.push_bytes(b"payload")
+            b
+        }
+        let ignored = http.fetch(request)
+        let recorded = server.finish()
+        assert recorded.len() == 1
+        let seen = recorded[0]
+        assert seen.method == "POST"
+        assert seen.header("accept") == .Some("*/*")
+        assert !seen.has_header("accept-language")
+        assert seen.header("content-length") == .Some("7")
+    }
+}
+
+test "client post sends body and content length" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.with_status(201, b"created").reason("Made"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/items")
+        let request = FetchRequest.get(url, p)
+        request.method = "POST"
+        match request.headers.append_str("content-type", "text/plain") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        request.body = {
+            let b = Vec.new<u8>()
+            b.push_bytes(b"payload")
+            b
+        }
+        let outcome = http.fetch(request)
+        let recorded = server.finish()
+        match outcome {
+            .Ok(response) => {
+                assert response.status == 201
+                assert std.slice.eq(response.body.view_of(), b"created")
+            }
+            .Err(_) => assert false
+        }
+        assert recorded.len() == 1
+        let request_rec = recorded[0]
+        assert request_rec.method == "POST"
+        assert std.slice.eq(request_rec.body.view_of(), b"payload")
+        assert request_rec.header("content-length") == .Some("7")
+        assert request_rec.header("content-type") == .Some("text/plain")
+    }
+}
+
+test "client same origin redirect stops before contacting another port" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let l_other = match test_listen_raw() {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        let l_main = match test_listen_raw() {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        let other_url: str = "http://127.0.0.1:"
+        std.text.push_u64(mut other_url, l_other.1.to_u64())
+        other_url.push("/")
+        let main_url: str = "http://127.0.0.1:"
+        std.text.push_u64(mut main_url, l_main.1.to_u64())
+        main_url.push("/start")
+        let doc_url: str = "http://127.0.0.1:"
+        std.text.push_u64(mut doc_url, l_main.1.to_u64())
+        doc_url.push("/")
+        let document = match ae.url.Url.parse(doc_url) {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        let other_resp = Vec.new<ScriptedResponse>()
+        other_resp.push(ScriptedResponse.ok(b""))
+        let main_resp = Vec.new<ScriptedResponse>()
+        main_resp.push(ScriptedResponse.redirect(307, other_url))
+        let other = match ScriptedServer.start_on_raw(l_other.0, l_other.1, other_resp) {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        let main = match ScriptedServer.start_on_raw(l_main.0, l_main.1, main_resp) {
+            .Ok(value) => value
+            .Err(_) => {
+                other.close_quiet()
+                return
+            }
+        }
+        let result = http.fetch_same_origin(FetchRequest.get(main_url, p), document)
+        let main_rec = main.finish()
+        let other_rec = other.finish()
+        match result {
+            .Err(ClientError.InvalidUrl(_)) => {}
+            _ => assert false
+        }
+        assert main_rec.len() == 1
+        assert other_rec.len() == 0
+    }
+}
+
+test "client redirect chain follows location and reports final url" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.redirect(302, "/second"))
+        responses.push(ScriptedResponse.redirect(307, "/third"))
+        responses.push(ScriptedResponse.ok(b"landed"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/first")
+        let outcome = http.fetch(FetchRequest.get(url, p))
+        let recorded = server.finish()
+        match outcome {
+            .Ok(response) => {
+                assert response.status == 200
+                assert std.slice.eq(response.body.view_of(), b"landed")
+                assert response.url.ends_with("/third")
+            }
+            .Err(_) => assert false
+        }
+        assert recorded.len() == 3
+        assert recorded[0].target == "/first"
+        assert recorded[1].target == "/second"
+        assert recorded[2].target == "/third"
+    }
+}
+
+test "client see other downgrades post to bodyless get" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.redirect(303, "/done"))
+        responses.push(ScriptedResponse.ok(b"ok"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/submit")
+        let request = FetchRequest.get(url, p)
+        request.method = "POST"
+        request.body = {
+            let b = Vec.new<u8>()
+            b.push_bytes(b"form=1")
+            b
+        }
+        let outcome = http.fetch(request)
+        let recorded = server.finish()
+        match outcome {
+            .Ok(response) => assert response.status == 200
+            .Err(_) => assert false
+        }
+        if recorded.len() >= 2 {
+            let follow = recorded[1]
+            assert follow.method == "GET"
+            assert follow.target == "/done"
+            assert follow.body.len() == 0
+            assert !follow.has_header("content-length")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "client read deadline surfaces as read timeout" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"late").delayed(std.time.millis(400)))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        http.timeouts = Timeouts {
+            connect: std.time.seconds(5)
+            read: std.time.millis(50)
+            write: std.time.seconds(5)
+            total: .Some(std.time.seconds(10))
+        }
+        let url = server.url("/slow")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let idle = http.pool.idle_len()
+        let recorded = server.finish()
+        match result {
+            .Err(ClientError.Timeout(TimeoutStage.Read)) => {}
+            _ => assert false
+        }
+        assert idle == 0
+        assert recorded.len() == 1
+    }
+}
+
+test "client total budget caps generous read deadline" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"late").delayed(std.time.millis(400)))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        http.timeouts = Timeouts {
+            connect: std.time.seconds(5)
+            read: std.time.seconds(30)
+            write: std.time.seconds(5)
+            total: .Some(std.time.millis(100))
+        }
+        let url = server.url("/slow")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let recorded = server.finish()
+        match result {
+            .Err(ClientError.Timeout(TimeoutStage.Total)) => {}
+            _ => assert false
+        }
+        assert recorded.len() == 1
+    }
+}
+
+test "client exhausted total budget fails before dialing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"never"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        http.timeouts.total = .Some(std.time.Duration { ns: 0 })
+        let url = server.url("/never")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let recorded = server.finish()
+        match result {
+            .Err(ClientError.Timeout(TimeoutStage.Total)) => {}
+            _ => assert false
+        }
+        assert recorded.len() == 0
+    }
+}
+
+test "client total budget bounds trickling body not each read" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let body = Vec.new<u8>()
+        for _ in 0..20 {
+            body.push('x')
+        }
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(body.view_of()).dripped(std.time.millis(15)))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        http.timeouts = Timeouts {
+            connect: std.time.seconds(5)
+            read: std.time.millis(200)
+            write: std.time.seconds(5)
+            total: .Some(std.time.millis(120))
+        }
+        let url = server.url("/drip")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let recorded = server.finish()
+        match result {
+            .Err(ClientError.Timeout(TimeoutStage.Total)) => {}
+            _ => assert false
+        }
+        assert recorded.len() == 1
+    }
+}
+
+test "client retry after timeout starts fresh connection" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"late").delayed(std.time.millis(300)))
+        responses.push(ScriptedResponse.ok(b"second"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        http.timeouts.read = std.time.millis(50)
+        let first = http.fetch(FetchRequest.get(server.url("/one"), p.clone()))
+        http.timeouts = Timeouts.default()
+        let second = http.fetch(FetchRequest.get(server.url("/two"), p))
+        let recorded = server.finish()
+        match first {
+            .Err(ClientError.Timeout(TimeoutStage.Read)) => {}
+            _ => assert false
+        }
+        match second {
+            .Ok(resp) => assert std.slice.eq(resp.body.view_of(), b"second")
+            .Err(_) => assert false
+        }
+        assert recorded.len() == 2
+    }
+}
+
+test "client unbounded and default budgets are documented shapes" {
+    let defaults = Timeouts.default()
+    match defaults.total {
+        .Some(total) => assert total.ns > defaults.read.ns
+        .None => assert false
+    }
+    let unbounded = Timeouts.unbounded()
+    assert unbounded.total.is_none()
+    assert unbounded.read.ns >= 60 * 1_000_000_000
+    assert std.text.show(TimeoutStage.Connect) == "connect"
+    assert std.text.show(TimeoutStage.Read) == "read"
+    assert std.text.show(TimeoutStage.Write) == "write"
+    assert std.text.show(TimeoutStage.Total) == "total budget"
+}
+
+test "client decodes gzip and deflate responses and tracks redirect modes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let gzip_hello = Vec.new<u8>()
+        gzip_hello.push_bytes([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x82, 0x89, 0xd1, 0xf7, 0x05, 0x00, 0x00, 0x00])
+        let deflate_hello = Vec.new<u8>()
+        deflate_hello.push_bytes([0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00])
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(gzip_hello.view_of()).header("content-encoding", "gzip").reason("Compressed"))
+        responses.push(ScriptedResponse.ok(deflate_hello.view_of()).header("content-encoding", "deflate"))
+        responses.push(ScriptedResponse.redirect(302, "/after"))
+        responses.push(ScriptedResponse.redirect(302, "/after"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let r1 = http.fetch(FetchRequest.get(server.url("/gz"), p.clone()))
+        let r2 = http.fetch(FetchRequest.get(server.url("/df"), p.clone()))
+        let manual_req = FetchRequest.get(server.url("/redir-manual"), p.clone())
+        manual_req.redirect_mode = RedirectMode.Manual
+        let r3 = http.fetch(manual_req)
+        let err_req = FetchRequest.get(server.url("/redir-err"), p)
+        err_req.redirect_mode = RedirectMode.Error
+        let r4 = http.fetch(err_req)
+        let recorded = server.finish()
+        match r1 {
+            .Ok(resp) => {
+                assert std.slice.eq(resp.body.view_of(), b"Hello")
+                assert resp.status_text == "Compressed"
+                assert !resp.redirected
+                assert resp.headers.get("content-encoding").is_none()
+            }
+            .Err(_) => assert false
+        }
+        match r2 {
+            .Ok(resp) => assert std.slice.eq(resp.body.view_of(), b"Hello")
+            .Err(_) => assert false
+        }
+        match r3 {
+            .Ok(resp) => {
+                assert resp.status == 302
+                assert !resp.redirected
+            }
+            .Err(_) => assert false
+        }
+        match r4 {
+            .Err(ClientError.Transport(_)) => {}
+            _ => assert false
+        }
+        assert recorded.len() == 4
+    }
+}

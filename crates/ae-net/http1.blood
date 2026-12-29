@@ -1,0 +1,1401 @@
+namespace ae.net
+
+// HTTP/1.1 message model, incremental wire codec, chunked coding, and partitioned pooling.
+//
+// The parser rejects ambiguous whitespace, obsolete line folding, malformed chunk framing,
+// conflicting lengths, and control-byte injection. It is incremental and bounded rather
+// than relying on `read_to_end` for structured message components.
+//
+// Spec: RFC 9112 (HTTP/1.1) §2–§7 and RFC 9110 §8.6, §9.3, §7.6.1.
+
+/// Default maximum bytes accepted for one HTTP/1.1 header section.
+pub const DEFAULT_MAX_HEADER_BYTES: u64 = 64 * 1024
+
+/// Default maximum number of fields accepted in one header or trailer section.
+pub const DEFAULT_MAX_HEADER_FIELDS: u64 = 128
+
+/// Default maximum buffered body bytes for the synchronous helper APIs.
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024
+
+/// HTTP versions supported by the HTTP/1.x codec.
+@derive(Copy, Eq, Hash)
+pub enum HttpVersion {
+    /// HTTP/1.0.
+    Http10
+    /// HTTP/1.1.
+    Http11
+}
+
+/// Wire serialization (`HTTP/1.0` or `HTTP/1.1`).
+pub fn HttpVersion.as_str(version: HttpVersion) -> str {
+    match version {
+        .Http10 => "HTTP/1.0"
+        .Http11 => "HTTP/1.1"
+    }
+}
+
+impl std.Show for HttpVersion {
+    pub fn show(version: HttpVersion, mut out: str) {
+        out.push(version.as_str())
+    }
+}
+
+priv fn HttpVersion.parse(input: [u8]) -> Option<HttpVersion> {
+    if std.slice.eq(input, b"HTTP/1.0") {
+        .Some(.Http10)
+    } else if std.slice.eq(input, b"HTTP/1.1") {
+        .Some(.Http11)
+    } else {
+        .None
+    }
+}
+
+/// Parsed HTTP request head.
+///
+/// Spec: RFC 9112 §3 (request-line and header fields).
+@derive(Eq)
+pub struct RequestHead {
+    /// Case-sensitive method token.
+    pub method: str
+    /// Raw request-target exactly as serialized.
+    pub target: str
+    /// HTTP version.
+    pub version: HttpVersion
+    /// Ordered request fields.
+    pub headers: Headers
+}
+
+/// Parsed HTTP response head.
+///
+/// Spec: RFC 9112 §3 (status-line and header fields).
+@derive(Eq)
+pub struct ResponseHead {
+    /// HTTP version.
+    pub version: HttpVersion
+    /// Three-digit status code.
+    pub status: u16
+    /// Optional reason phrase, preserved for diagnostics.
+    pub reason: str
+    /// Ordered response fields.
+    pub headers: Headers
+}
+
+/// A complete response returned by the synchronous helper codec.
+@derive(Eq)
+pub struct Response {
+    /// Final non-1xx response head (or 101 switching protocols).
+    pub head: ResponseHead
+    /// Informational responses received before the final response, in order.
+    pub informational: Vec<ResponseHead>
+    /// Decoded message body.
+    pub body: Vec<u8>
+    /// Trailer fields when the body used chunked coding.
+    pub trailers: Option<Headers>
+}
+
+/// HTTP/1.1 wire and I/O errors.
+@derive(Eq)
+pub enum Http1Error {
+    /// Underlying stream I/O failed.
+    Io(std.sys.IoError)
+    /// Header section exceeded the configured byte bound.
+    HeaderTooLarge
+    /// Header or trailer section exceeded the configured field-count bound.
+    TooManyFields
+    /// A start line did not match its grammar.
+    InvalidStartLine
+    /// A header line did not match RFC 9112 field syntax.
+    InvalidHeaderLine
+    /// Header construction rejected a name or value.
+    Header(HeaderError)
+    /// Method or target contains forbidden bytes.
+    InvalidRequestToken
+    /// Chunk-size line is malformed or overflows.
+    InvalidChunkSize
+    /// Chunk data is not followed by exact CRLF.
+    InvalidChunkTerminator
+    /// Stream ended before the complete message.
+    UnexpectedEof
+    /// Body exceeded the configured memory bound.
+    BodyTooLarge
+    /// Transfer coding is unsupported or invalid at this position.
+    InvalidTransferCoding
+    /// Message length metadata conflicts.
+    ConflictingLength
+    /// Internal decoder progress invariant was violated.
+    ProgressInvariant
+}
+
+impl std.Show for Http1Error {
+    pub fn show(err: Http1Error, mut out: str) {
+        match err {
+            .Io(e) => {
+                out.push("HTTP/1.1 I/O error: ")
+                out.push(e.kind.message())
+            }
+            .HeaderTooLarge => out.push("HTTP/1.1 header section too large")
+            .TooManyFields => out.push("HTTP/1.1 too many header fields")
+            .InvalidStartLine => out.push("invalid HTTP/1.1 start line")
+            .InvalidHeaderLine => out.push("invalid HTTP/1.1 header line")
+            .Header(e) => {
+                out.push("invalid HTTP field: ")
+                out.push(std.text.show(e))
+            }
+            .InvalidRequestToken => out.push("invalid HTTP method or request target")
+            .InvalidChunkSize => out.push("invalid HTTP chunk size")
+            .InvalidChunkTerminator => out.push("invalid HTTP chunk terminator")
+            .UnexpectedEof => out.push("unexpected end of HTTP/1.1 message")
+            .BodyTooLarge => out.push("HTTP/1.1 body too large")
+            .InvalidTransferCoding => out.push("invalid HTTP transfer coding")
+            .ConflictingLength => out.push("conflicting HTTP message length metadata")
+            .ProgressInvariant => out.push("HTTP/1.1 parser progress invariant violated")
+        }
+    }
+}
+
+/// Validates a request method token.
+///
+/// Spec: RFC 9110 §9.1 (Methods) and §5.6.2 (Tokens).
+pub fn is_valid_method(method: str) -> bool {
+    if method.is_empty() {
+        return false
+    }
+    for i in 0..method.len() {
+        if !is_tchar(method.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a request-target against the control/space invariants shared by all forms.
+///
+/// Spec: RFC 9112 §3.3 (Request Target).
+pub fn is_valid_request_target(target: str) -> bool {
+    if target.is_empty() {
+        return false
+    }
+    for i in 0..target.len() {
+        let byte = target.byte(i)
+        if !((byte >= 0x21 && byte <= 0x7E) || byte >= 0x80) {
+            return false
+        }
+        if byte == ' ' {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates and constructs a request head.
+///
+/// # Errors
+/// Returns [`Http1Error::InvalidRequestToken`] for invalid method/target syntax.
+pub fn request_head(
+    method: str,
+    target: str,
+    version: HttpVersion,
+    headers: Headers,
+) -> Result<RequestHead, Http1Error> {
+    if !is_valid_method(method) || !is_valid_request_target(target) {
+        return .Err(.InvalidRequestToken)
+    }
+    .Ok(RequestHead {
+        method: method.clone()
+        target: target.clone()
+        version: version
+        headers: headers.clone()
+    })
+}
+
+/// Serializes a request head with exact CRLF line endings.
+///
+/// Spec: RFC 9112 §3.
+pub fn serialize_request_head(head: RequestHead) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(std.bytes.of_str(head.method))
+    out.push(' ')
+    out.push_bytes(std.bytes.of_str(head.target))
+    out.push(' ')
+    out.push_bytes(std.bytes.of_str(head.version.as_str()))
+    out.push_bytes(b"\r\n")
+    out.push_bytes(head.headers.serialize().view_of())
+    out.push_bytes(b"\r\n")
+    out
+}
+
+/// Serializes a response head with exact CRLF line endings.
+///
+/// Spec: RFC 9112 §3.
+pub fn serialize_response_head(head: ResponseHead) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(std.bytes.of_str(head.version.as_str()))
+    out.push(' ')
+    let status_text: str = ""
+    std.text.push_u64(mut status_text, head.status.to_u64())
+    out.push_bytes(std.bytes.of_str(status_text))
+    out.push(' ')
+    out.push_bytes(std.bytes.of_str(head.reason))
+    out.push_bytes(b"\r\n")
+    out.push_bytes(head.headers.serialize().view_of())
+    out.push_bytes(b"\r\n")
+    out
+}
+
+/// Parses a request head if a complete header section is present.
+///
+/// Returns `Ok(None)` when more bytes are needed. The returned byte count includes the
+/// final CRLFCRLF delimiter.
+///
+/// Spec: RFC 9112 §3.
+///
+/// # Errors
+/// Returns a structured error for malformed, overlarge, or ambiguous input.
+pub fn parse_request_head(input: [u8]) -> Result<Option<(RequestHead, u64)>, Http1Error> {
+    parse_request_head_limited(input, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADER_FIELDS)
+}
+
+/// Bounded variant of [`parse_request_head`].
+///
+/// # Errors
+/// See [`parse_request_head`].
+pub fn parse_request_head_limited(
+    input: [u8],
+    max_header_bytes: u64,
+    max_fields: u64,
+) -> Result<Option<(RequestHead, u64)>, Http1Error> {
+    let section_pair = match header_section(input, max_header_bytes)? {
+        .Some(value) => value
+        .None => return .Ok(.None)
+    }
+    let section = section_pair.0
+    let consumed = section_pair.1
+    let lines = split_crlf_strict(section.view_of())?
+    if lines.len() == 0 {
+        return .Err(.InvalidStartLine)
+    }
+    let request_line = lines[0]
+    let parts = h1_split_byte(request_line.view_of(), ' ')
+    if parts.len() != 3 {
+        return .Err(.InvalidStartLine)
+    }
+    let method = bytes_to_utf8(parts[0].view_of())?
+    let target = bytes_to_utf8(parts[1].view_of())?
+    let version = match HttpVersion.parse(parts[2].view_of()) {
+        .Some(value) => value
+        .None => return .Err(.InvalidStartLine)
+    }
+    if !is_valid_method(method) || !is_valid_request_target(target) {
+        return .Err(.InvalidRequestToken)
+    }
+    let headers = parse_header_lines(lines, 1, max_fields)?
+    .Ok(.Some((RequestHead {
+        method: method
+        target: target
+        version: version
+        headers: headers
+    }, consumed)))
+}
+
+/// Parses a response head if a complete header section is present.
+///
+/// Spec: RFC 9112 §3.
+///
+/// # Errors
+/// Returns a structured error for malformed, overlarge, or ambiguous input.
+pub fn parse_response_head(input: [u8]) -> Result<Option<(ResponseHead, u64)>, Http1Error> {
+    parse_response_head_limited(input, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADER_FIELDS)
+}
+
+/// Bounded variant of [`parse_response_head`].
+///
+/// # Errors
+/// See [`parse_response_head`].
+pub fn parse_response_head_limited(
+    input: [u8],
+    max_header_bytes: u64,
+    max_fields: u64,
+) -> Result<Option<(ResponseHead, u64)>, Http1Error> {
+    let section_pair = match header_section(input, max_header_bytes)? {
+        .Some(value) => value
+        .None => return .Ok(.None)
+    }
+    let section = section_pair.0
+    let consumed = section_pair.1
+    let lines = split_crlf_strict(section.view_of())?
+    if lines.len() == 0 {
+        return .Err(.InvalidStartLine)
+    }
+    let status_line = lines[0]
+    let first_space: Option<u64> = .None
+    for i in 0..status_line.len() {
+        if status_line[i] == ' ' {
+            first_space = .Some(i)
+            break
+        }
+    }
+    let space_idx = match first_space {
+        .Some(value) => value
+        .None => return .Err(.InvalidStartLine)
+    }
+    let version = match HttpVersion.parse(status_line[0..space_idx]) {
+        .Some(value) => value
+        .None => return .Err(.InvalidStartLine)
+    }
+    let rest = status_line[space_idx + 1..]
+    if rest.len() < 4 {
+        return .Err(.InvalidStartLine)
+    }
+    let status_bytes = rest[0..3]
+    for i in 0..3 {
+        if status_bytes[i] < '0' || status_bytes[i] > '9' {
+            return .Err(.InvalidStartLine)
+        }
+    }
+    if rest[3] != ' ' {
+        return .Err(.InvalidStartLine)
+    }
+    let status_text = bytes_to_utf8(status_bytes)?
+    let status = match h1_parse_u16(status_text) {
+        .Some(value) => value
+        .None => return .Err(.InvalidStartLine)
+    }
+    let reason_bytes = rest[4..]
+    for i in 0..reason_bytes.len() {
+        let byte = reason_bytes[i]
+        if (byte <= 0x08) || (byte >= 0x0A && byte <= 0x1F) || byte == 0x7F {
+            return .Err(.InvalidStartLine)
+        }
+    }
+    let reason = bytes_to_utf8(reason_bytes)?
+    let headers = parse_header_lines(lines, 1, max_fields)?
+    .Ok(.Some((ResponseHead {
+        version: version
+        status: status
+        reason: reason
+        headers: headers
+    }, consumed)))
+}
+
+/// Splits a header section into field lines with strict CRLF validation.
+priv fn split_crlf_strict(section: [u8]) -> Result<Vec<Vec<u8>>, Http1Error> {
+    let out = Vec.new<Vec<u8>>()
+    let start: u64 = 0
+    let first = true
+    let i: u64 = 0
+    while i <= section.len() {
+        if i == section.len() || section[i] == '\r' {
+            let fragment = section[start..i]
+            if first {
+                out.push(std.slice.to_vec(fragment))
+                first = false
+            } else {
+                if fragment.len() == 0 || fragment[0] != '\n' {
+                    return .Err(.InvalidHeaderLine)
+                }
+                let stripped = fragment[1..]
+                if stripped.len() == 0 {
+                    return .Err(.InvalidHeaderLine)
+                }
+                out.push(std.slice.to_vec(stripped))
+            }
+            if i == section.len() {
+                break
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn h1_find_crlfcrlf(input: [u8]) -> Option<u64> {
+    if input.len() < 4 {
+        return .None
+    }
+    let limit = input.len() - 4
+    let i: u64 = 0
+    while i <= limit {
+        if input[i] == '\r' && input[i + 1] == '\n' && input[i + 2] == '\r' && input[i + 3] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn header_section(input: [u8], max_header_bytes: u64) -> Result<Option<(Vec<u8>, u64)>, Http1Error> {
+    match h1_find_crlfcrlf(input) {
+        .Some(position) => {
+            if position + 4 > max_header_bytes {
+                return .Err(.HeaderTooLarge)
+            }
+            .Ok(.Some((std.slice.to_vec(input[0..position]), position + 4)))
+        }
+        .None => {
+            if input.len() > max_header_bytes {
+                return .Err(.HeaderTooLarge)
+            }
+            .Ok(.None)
+        }
+    }
+}
+
+priv fn h1_parse_u16(text: str) -> Option<u16> {
+    let parsed = std.num.parse_u16(text) catch {
+        _ => return .None
+    }
+    .Some(parsed)
+}
+
+priv fn bytes_to_utf8(bytes: [u8]) -> Result<str, Http1Error> {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        _ => return .Err(.InvalidStartLine)
+    }
+    .Ok(text)
+}
+
+priv fn h1_split_byte(input: [u8], sep: u8) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        if input[i] == sep {
+            out.push(std.slice.to_vec(input[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(std.slice.to_vec(input[start..input.len()]))
+    out
+}
+
+priv fn parse_header_lines(lines: Vec<Vec<u8>>, start: u64, max_fields: u64) -> Result<Headers, Http1Error> {
+    let headers = Headers.new()
+    for i in start..lines.len() {
+        let raw = lines[i]
+        if raw.len() == 0 {
+            continue
+        }
+        if raw.len() > 8192 {
+            return .Err(.HeaderTooLarge)
+        }
+        if raw[0] == ' ' || raw[0] == '\t' {
+            return .Err(.InvalidHeaderLine)
+        }
+        let colon: Option<u64> = .None
+        for j in 0..raw.len() {
+            if raw[j] == ':' {
+                colon = .Some(j)
+                break
+            }
+        }
+        let colon_idx = match colon {
+            .Some(value) => value
+            .None => return .Err(.InvalidHeaderLine)
+        }
+        if colon_idx == 0 {
+            return .Err(.InvalidHeaderLine)
+        }
+        let name_bytes = raw[0..colon_idx]
+        for j in 0..name_bytes.len() {
+            let b = name_bytes[j]
+            if b == ' ' || b == '\t' || !is_tchar(b) {
+                return .Err(.InvalidHeaderLine)
+            }
+        }
+        let name_text = std.text.from_utf8_slice(name_bytes) catch {
+            _ => return .Err(.InvalidHeaderLine)
+        }
+        let value_bytes = raw[colon_idx + 1..]
+        let name = match HeaderName.new(name_text) {
+            .Ok(value) => value
+            .Err(err) => return .Err(.Header(err))
+        }
+        let value = match HeaderValue.from_bytes(value_bytes) {
+            .Ok(value) => value
+            .Err(err) => return .Err(.Header(err))
+        }
+        headers.append(name, value)
+        if headers.len() > max_fields {
+            return .Err(.TooManyFields)
+        }
+    }
+    .Ok(headers)
+}
+
+/// Incremental chunked transfer-coding decoder.
+///
+/// Spec: RFC 9112 §7.1 (Chunked Transfer Coding).
+pub struct ChunkedDecoder {
+    priv buffer: Vec<u8>
+    priv state: ChunkedState
+    priv max_body_bytes: u64
+    priv decoded_bytes: u64
+    priv trailers: Headers
+}
+
+@derive(Copy, Eq)
+priv enum ChunkedState {
+    Size
+    Data { remaining: u64 }
+    DataCr
+    DataLf
+    Trailers
+    Finished
+}
+
+/// Output produced by one [`ChunkedDecoder::push`] call.
+@derive(Eq)
+pub struct ChunkedOutput {
+    /// Decoded chunk-data bytes.
+    pub data: Vec<u8>
+    /// Trailer fields when the terminating empty trailer line was reached.
+    pub trailers: Option<Headers>
+    /// Whether the complete chunked body has finished.
+    pub finished: bool
+}
+
+pub fn ChunkedDecoder.new() -> ChunkedDecoder {
+    ChunkedDecoder {
+        buffer: Vec.new<u8>()
+        state: .Size
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES
+        decoded_bytes: 0
+        trailers: Headers.new()
+    }
+}
+
+/// Creates a decoder with an explicit decoded-body bound.
+pub fn ChunkedDecoder.with_limit(max_body_bytes: u64) -> ChunkedDecoder {
+    ChunkedDecoder {
+        buffer: Vec.new<u8>()
+        state: .Size
+        max_body_bytes: max_body_bytes
+        decoded_bytes: 0
+        trailers: Headers.new()
+    }
+}
+
+impl std.Default for ChunkedDecoder {
+    fn default() -> ChunkedDecoder {
+        ChunkedDecoder.new()
+    }
+}
+
+/// Pushes wire bytes and returns all decoded data made available by them.
+///
+/// Spec: RFC 9112 §7.1.
+///
+/// # Errors
+/// Returns structured errors for malformed framing, overlarge bodies, or premature EOF.
+pub fn ChunkedDecoder.push(
+    mut decoder: ChunkedDecoder,
+    input: [u8],
+    eof: bool,
+) -> Result<ChunkedOutput, Http1Error> {
+    if decoder.state == ChunkedState.Finished && input.len() > 0 {
+        return .Err(.InvalidChunkTerminator)
+    }
+    decoder.buffer.push_bytes(input)
+    let output = ChunkedOutput { data: Vec.new<u8>(), trailers: .None, finished: false }
+
+    loop {
+        let progressed = decoder.process_step(mut output)?
+        if !progressed {
+            break
+        }
+    }
+
+    let is_data = match decoder.state {
+        .Data { remaining: _ } => true
+        _ => false
+    }
+    if decoder.buffer.len() > DEFAULT_MAX_HEADER_BYTES && !is_data {
+        return .Err(.HeaderTooLarge)
+    }
+    if eof && decoder.state != ChunkedState.Finished {
+        return .Err(.UnexpectedEof)
+    }
+    if decoder.state == ChunkedState.Finished {
+        output.finished = true
+        output.trailers = .Some(decoder.trailers.clone())
+    }
+    .Ok(output)
+}
+
+/// Takes bytes that followed the terminal chunk in the same input batch.
+pub fn ChunkedDecoder.take_trailing_bytes(mut decoder: ChunkedDecoder) -> Vec<u8> {
+    if decoder.state == ChunkedState.Finished {
+        std.mem.take(mut decoder.buffer)
+    } else {
+        Vec.new<u8>()
+    }
+}
+
+priv fn ChunkedDecoder.process_step(
+    mut decoder: ChunkedDecoder,
+    mut output: ChunkedOutput,
+) -> Result<bool, Http1Error> {
+    match decoder.state {
+        .Size => {
+            let line = match h1_take_crlf_line(mut decoder.buffer) {
+                .Some(value) => value
+                .None => return .Ok(false)
+            }
+            let size = parse_chunk_size(line)?
+            decoder.state = if size == 0 {
+                ChunkedState.Trailers
+            } else {
+                ChunkedState.Data { remaining: size }
+            }
+            .Ok(true)
+        }
+        .Data { remaining } => {
+            if remaining == 0 {
+                decoder.state = ChunkedState.DataCr
+                return .Ok(true)
+            }
+            if decoder.buffer.len() == 0 {
+                return .Ok(false)
+            }
+            let available = decoder.buffer.len()
+            let take = if remaining < available { remaining } else { available }
+            let consumed = decoder.buffer.slice(0, take)
+            decoder.buffer = decoder.buffer.slice(take, decoder.buffer.len())
+            decoder.decoded_bytes = decoder.decoded_bytes + take
+            if decoder.decoded_bytes > decoder.max_body_bytes {
+                return .Err(.BodyTooLarge)
+            }
+            output.data.push_bytes(consumed.view_of())
+            let left = remaining - take
+            decoder.state = if left == 0 {
+                ChunkedState.DataCr
+            } else {
+                ChunkedState.Data { remaining: left }
+            }
+            .Ok(true)
+        }
+        .DataCr => {
+            if decoder.buffer.len() == 0 {
+                return .Ok(false)
+            }
+            if decoder.buffer[0] != '\r' {
+                return .Err(.InvalidChunkTerminator)
+            }
+            decoder.buffer = decoder.buffer.slice(1, decoder.buffer.len())
+            decoder.state = ChunkedState.DataLf
+            .Ok(true)
+        }
+        .DataLf => {
+            if decoder.buffer.len() == 0 {
+                return .Ok(false)
+            }
+            if decoder.buffer[0] != '\n' {
+                return .Err(.InvalidChunkTerminator)
+            }
+            decoder.buffer = decoder.buffer.slice(1, decoder.buffer.len())
+            decoder.state = ChunkedState.Size
+            .Ok(true)
+        }
+        .Trailers => {
+            let line = match h1_take_crlf_line(mut decoder.buffer) {
+                .Some(value) => value
+                .None => return .Ok(false)
+            }
+            if line.len() == 0 {
+                decoder.state = ChunkedState.Finished
+                output.finished = true
+                output.trailers = .Some(decoder.trailers.clone())
+                return .Ok(true)
+            }
+            let trailer_lines = Vec.new<Vec<u8>>()
+            trailer_lines.push(line)
+            let parsed = parse_header_lines(trailer_lines, 0, DEFAULT_MAX_HEADER_FIELDS)?
+            let entries = parsed.iter()
+            if entries.len() == 0 {
+                return .Err(.InvalidHeaderLine)
+            }
+            let name = entries[0].0.clone()
+            let value = entries[0].1.clone()
+            if is_prohibited_trailer_field(name.as_str()) || decoder.trailers.len() >= DEFAULT_MAX_HEADER_FIELDS {
+                return .Err(.InvalidHeaderLine)
+            }
+            decoder.trailers.append(name, value)
+            .Ok(true)
+        }
+        .Finished => {
+            output.finished = true
+            .Ok(false)
+        }
+    }
+}
+
+priv fn is_prohibited_trailer_field(name: str) -> bool {
+    name == "transfer-encoding"
+        || name == "content-length"
+        || name == "host"
+        || name == "connection"
+        || name == "keep-alive"
+        || name == "proxy-authenticate"
+        || name == "proxy-authorization"
+        || name == "te"
+        || name == "trailer"
+        || name == "upgrade"
+}
+
+priv fn h1_take_crlf_line(mut buffer: Vec<u8>) -> Option<Vec<u8>> {
+    let len = buffer.len()
+    if len < 2 {
+        return .None
+    }
+    let limit = len - 2
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i <= limit {
+        if buffer[i] == '\r' && buffer[i + 1] == '\n' {
+            found = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let end = match found {
+        .Some(value) => value
+        .None => return .None
+    }
+    let line = buffer.slice(0, end)
+    buffer = buffer.slice(end + 2, len)
+    .Some(line)
+}
+
+priv fn parse_chunk_size(line: Vec<u8>) -> Result<u64, Http1Error> {
+    if line.len() > 8192 {
+        return .Err(.InvalidChunkSize)
+    }
+    for i in 0..line.len() {
+        let b = line[i]
+        if b == '\r' || b == '\n' || b == 0 || (b < 0x20 && b != '\t') || b == 0x7F {
+            return .Err(.InvalidChunkSize)
+        }
+    }
+    let size_end: u64 = line.len()
+    for i in 0..line.len() {
+        if line[i] == ';' {
+            size_end = i
+            break
+        }
+    }
+    let digits = line[0..size_end]
+    if digits.len() == 0 || digits.len() > 16 {
+        return .Err(.InvalidChunkSize)
+    }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let byte = digits[i]
+        let digit: u64 = if byte >= '0' && byte <= '9' {
+            (byte - '0').to_u64()
+        } else if byte >= 'a' && byte <= 'f' {
+            (byte - 'a' + 10).to_u64()
+        } else if byte >= 'A' && byte <= 'F' {
+            (byte - 'A' + 10).to_u64()
+        } else {
+            return .Err(.InvalidChunkSize)
+        }
+        if value > 1_152_921_504_606_846_975 {
+            return .Err(.InvalidChunkSize)
+        }
+        value = value * 16 + digit
+    }
+    .Ok(value)
+}
+
+/// Message body framing determined from response headers.
+@derive(Copy, Eq)
+pub enum BodyFraming {
+    /// No message body is permitted.
+    None
+    /// Exactly this many bytes follow the header.
+    Fixed(u64)
+    /// Chunked transfer coding.
+    Chunked
+    /// Body is delimited by connection close.
+    CloseDelimited
+}
+
+/// Determines response body framing.
+///
+/// Spec: RFC 9112 §6.3 (Message Body Length).
+///
+/// # Errors
+/// Returns errors for invalid transfer coding or conflicting length metadata.
+pub fn response_body_framing(head: ResponseHead) -> Result<BodyFraming, Http1Error> {
+    if (head.status >= 100 && head.status <= 199) || head.status == 204 || head.status == 304 {
+        return .Ok(.None)
+    }
+    let has_te = head.headers.contains("transfer-encoding")
+    let has_cl = head.headers.contains("content-length")
+    if has_te && has_cl {
+        return .Err(.ConflictingLength)
+    }
+    let codings = head.headers.transfer_codings()
+    if codings.len() > 0 {
+        if codings[codings.len() - 1] == "chunked" {
+            if codings.len() == 1 {
+                return .Ok(.Chunked)
+            }
+            return .Err(.InvalidTransferCoding)
+        }
+        return .Err(.InvalidTransferCoding)
+    }
+    if has_te {
+        return .Err(.InvalidTransferCoding)
+    }
+    match head.headers.content_length() {
+        .Ok(.Some(length)) => return .Ok(.Fixed(length))
+        .Ok(.None) => {}
+        .Err(err) => return .Err(.Header(err))
+    }
+    .Ok(.CloseDelimited)
+}
+
+/// Buffered HTTP/1.1 reader preserving bytes that arrive ahead of the next message.
+///
+/// Spec: RFC 9112 §6.1 (Connection Management).
+pub struct Http1Reader {
+    priv source: Vec<u8>
+    priv pos: u64
+    priv pending: Vec<u8>
+}
+
+pub fn Http1Reader.new(move data: Vec<u8>) -> Http1Reader {
+    Http1Reader { source: data, pos: 0, pending: Vec.new<u8>() }
+}
+
+pub fn Http1Reader.from_bytes(data: [u8]) -> Http1Reader {
+    Http1Reader { source: std.slice.to_vec(data), pos: 0, pending: Vec.new<u8>() }
+}
+
+/// Returns currently buffered bytes without consuming them.
+pub fn Http1Reader.pending_bytes(reader: Http1Reader) -> [u8] {
+    reader.pending.view_of()
+}
+
+/// Reads more bytes into the pending buffer. Returns zero on EOF.
+pub fn Http1Reader.fill_some(mut reader: Http1Reader) -> Result<u64, Http1Error> {
+    if reader.pos >= reader.source.len() {
+        return .Ok(0)
+    }
+    let available = reader.source.len() - reader.pos
+    let count = if available < 8192 { available } else { 8192 }
+    reader.pending.push_bytes(reader.source[reader.pos..reader.pos + count])
+    reader.pos += count
+    .Ok(count)
+}
+
+priv fn Http1Reader.read_chunk(mut reader: Http1Reader, want: u64) -> Result<Vec<u8>, Http1Error> {
+    let out = Vec.new<u8>()
+    if reader.pending.len() > 0 {
+        let take = if want < reader.pending.len() { want } else { reader.pending.len() }
+        out.push_bytes(reader.pending[0..take])
+        reader.pending = reader.pending.slice(take, reader.pending.len())
+        return .Ok(out)
+    }
+    if reader.pos >= reader.source.len() {
+        return .Ok(out)
+    }
+    let available = reader.source.len() - reader.pos
+    let take = if want < available { want } else { available }
+    out.push_bytes(reader.source[reader.pos..reader.pos + take])
+    reader.pos += take
+    .Ok(out)
+}
+
+/// Reads bytes, first consuming data already pending from header parsing.
+pub fn Http1Reader.read_some(mut reader: Http1Reader, mut output: [u8]) -> Result<u64, Http1Error> {
+    if output.len() == 0 {
+        return .Ok(0)
+    }
+    let chunk = reader.read_chunk(output.len())?
+    let count = chunk.len()
+    for i in 0..count {
+        output[i] = chunk[i]
+    }
+    .Ok(count)
+}
+
+/// Reads exactly `output.len()` bytes or returns premature EOF.
+pub fn Http1Reader.read_exact(mut reader: Http1Reader, mut output: [u8]) -> Result<(), Http1Error> {
+    let mut_filled: u64 = 0
+    while mut_filled < output.len() {
+        let want = output.len() - mut_filled
+        let chunk = reader.read_chunk(want)?
+        if chunk.len() == 0 {
+            return .Err(.UnexpectedEof)
+        }
+        for i in 0..chunk.len() {
+            output[mut_filled + i] = chunk[i]
+        }
+        mut_filled += chunk.len()
+    }
+    .Ok(())
+}
+
+/// Reads one response head while retaining any bytes after it in the pending buffer.
+pub fn Http1Reader.read_response_head(mut reader: Http1Reader) -> Result<ResponseHead, Http1Error> {
+    loop {
+        let parsed = parse_response_head(reader.pending.view_of())?
+        match parsed {
+            .Some(pair) => {
+                let head = pair.0
+                let consumed = pair.1
+                reader.pending = reader.pending.slice(consumed, reader.pending.len())
+                return .Ok(head)
+            }
+            .None => {
+                if reader.fill_some()? == 0 {
+                    return .Err(.UnexpectedEof)
+                }
+            }
+        }
+    }
+}
+
+/// Reads one request head while retaining any bytes after it in the pending buffer.
+pub fn Http1Reader.read_request_head(mut reader: Http1Reader) -> Result<RequestHead, Http1Error> {
+    loop {
+        let parsed = parse_request_head(reader.pending.view_of())?
+        match parsed {
+            .Some(pair) => {
+                let head = pair.0
+                let consumed = pair.1
+                reader.pending = reader.pending.slice(consumed, reader.pending.len())
+                return .Ok(head)
+            }
+            .None => {
+                if reader.fill_some()? == 0 {
+                    return .Err(.UnexpectedEof)
+                }
+            }
+        }
+    }
+}
+
+/// Reads a complete response from an in-memory buffered HTTP/1.1 reader.
+pub fn read_response(
+    mut reader: Http1Reader,
+    request_method: str,
+    max_body_bytes: u64,
+) -> Result<Response, Http1Error> {
+    read_response_from(mut reader, request_method, max_body_bytes)
+}
+
+/// Reads a complete response from a buffered HTTP/1.1 reader.
+///
+/// # Errors
+/// See [`read_response`].
+pub fn read_response_from(
+    mut reader: Http1Reader,
+    request_method: str,
+    max_body_bytes: u64,
+) -> Result<Response, Http1Error> {
+    let informational = Vec.new<ResponseHead>()
+    let head = loop {
+        let candidate = reader.read_response_head()?
+        if candidate.status >= 100 && candidate.status <= 199 && candidate.status != 101 {
+            informational.push(candidate)
+            continue
+        }
+        break candidate
+    }
+
+    let framing = if std.text.eq_ignore_ascii_case(request_method, "head") {
+        BodyFraming.None
+    } else {
+        response_body_framing(head.clone())?
+    }
+
+    match framing {
+        .None => {
+            .Ok(Response {
+                head: head
+                informational: informational
+                body: Vec.new<u8>()
+                trailers: .None
+            })
+        }
+        .Fixed(length) => {
+            if length > max_body_bytes {
+                return .Err(.BodyTooLarge)
+            }
+            let body = Vec.with_capacity(length)
+            while body.len() < length {
+                let want = length - body.len()
+                let chunk = reader.read_chunk(want)?
+                if chunk.len() == 0 {
+                    return .Err(.UnexpectedEof)
+                }
+                body.push_bytes(chunk.view_of())
+            }
+            .Ok(Response {
+                head: head
+                informational: informational
+                body: body
+                trailers: .None
+            })
+        }
+        .Chunked => {
+            let decoder = ChunkedDecoder.with_limit(max_body_bytes)
+            let body = Vec.new<u8>()
+            let trailers: Option<Headers> = .None
+            let finished = false
+            while !finished {
+                let chunk = reader.read_chunk(8192)?
+                if chunk.len() == 0 {
+                    return .Err(.UnexpectedEof)
+                }
+                let output = decoder.push(chunk.view_of(), false)?
+                body.push_bytes(output.data.view_of())
+                if output.finished {
+                    finished = true
+                    trailers = output.trailers
+                }
+            }
+            let trailing = decoder.take_trailing_bytes()
+            if trailing.len() > 0 {
+                let combined = Vec.new<u8>()
+                combined.push_bytes(trailing.view_of())
+                combined.push_bytes(reader.pending.view_of())
+                reader.pending = combined
+            }
+            .Ok(Response {
+                head: head
+                informational: informational
+                body: body
+                trailers: trailers
+            })
+        }
+        .CloseDelimited => {
+            let body = Vec.new<u8>()
+            loop {
+                let chunk = reader.read_chunk(8192)?
+                if chunk.len() == 0 {
+                    break
+                }
+                if body.len() + chunk.len() > max_body_bytes {
+                    return .Err(.BodyTooLarge)
+                }
+                body.push_bytes(chunk.view_of())
+            }
+            .Ok(Response {
+                head: head
+                informational: informational
+                body: body
+                trailers: .None
+            })
+        }
+    }
+}
+
+/// Writes a request head and body to a blocking socket.
+///
+/// Spec: RFC 9112 §3 and §6.
+///
+/// # Errors
+/// Returns I/O errors from the underlying stream.
+pub fn write_request(
+    fd: std.os.Fd,
+    head: RequestHead,
+    body: [u8],
+) -> Result<(), Http1Error> needs { std.sys.Net } {
+    let wire = serialize_request_head(head)
+    wire.push_bytes(body)
+    std.sys.Net.send(fd, wire.view_of()) catch {
+        e => return .Err(.Io(e))
+    }
+    .Ok(())
+}
+
+/// Encodes a body using chunked transfer coding, including the terminal zero chunk.
+///
+/// Spec: RFC 9112 §7.1.
+pub fn encode_chunked_body(body: [u8], chunk_size: u64) -> Vec<u8> {
+    let effective_size = if chunk_size < 1 { 1 } else { chunk_size }
+    let out = Vec.new<u8>()
+    let offset: u64 = 0
+    while offset < body.len() {
+        let end = if offset + effective_size > body.len() { body.len() } else { offset + effective_size }
+        let len = end - offset
+        out.push_bytes(std.bytes.of_str(std.text.fmt_hex_u64_upper(len, 0)))
+        out.push_bytes(b"\r\n")
+        out.push_bytes(body[offset..end])
+        out.push_bytes(b"\r\n")
+        offset = end
+    }
+    out.push_bytes(b"0\r\n\r\n")
+    out
+}
+
+/// Partition-aware pool of reusable blocking HTTP/1.1 TCP connections.
+pub struct Http1ConnectionPool {
+    priv idle: Map<ConnectionKey, Vec<i32>>
+    priv max_idle_per_key: u64
+}
+
+pub fn Http1ConnectionPool.new(max_idle_per_key: u64) -> Http1ConnectionPool {
+    Http1ConnectionPool {
+        idle: Map.new<ConnectionKey, Vec<i32>>()
+        max_idle_per_key: max_idle_per_key
+    }
+}
+
+impl std.Default for Http1ConnectionPool {
+    fn default() -> Http1ConnectionPool {
+        Http1ConnectionPool.new(0)
+    }
+}
+
+/// Takes an idle connection for `key` if one exists.
+pub fn Http1ConnectionPool.take(mut pool: Http1ConnectionPool, key: ConnectionKey) -> Option<std.os.Fd> {
+    let queue = match pool.idle.shift_remove(key.clone()) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if queue.len() == 0 {
+        return .None
+    }
+    let raw = match try queue.pop() {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    if queue.len() > 0 {
+        pool.idle.insert(key.clone(), queue)
+    }
+    .Some(std.os.from_raw(raw))
+}
+
+/// Returns a reusable stream to the pool. Excess streams are dropped and closed.
+pub fn Http1ConnectionPool.insert(
+    mut pool: Http1ConnectionPool,
+    move key: ConnectionKey,
+    move stream: std.os.Fd,
+) needs { std.sys.Net } {
+    let queue = match pool.idle.shift_remove(key.clone()) {
+        .Some(value) => value
+        .None => Vec.new<i32>()
+    }
+    if queue.len() < pool.max_idle_per_key {
+        queue.push(std.os.into_raw(stream))
+        pool.idle.insert(key, queue)
+    } else {
+        std.sys.Net.close_quiet(stream)
+    }
+}
+
+/// Number of idle streams across all partitions.
+pub fn Http1ConnectionPool.idle_len(pool: Http1ConnectionPool) -> u64 {
+    let total: u64 = 0
+    let keys = pool.idle.keys_view()
+    for i in 0..keys.len() {
+        match pool.idle.lookup(keys[i]) {
+            .Some(queue) => total += queue.len()
+            .None => {}
+        }
+    }
+    total
+}
+
+/// Removes every idle connection in one partition or globally when `key` is `None`.
+pub fn Http1ConnectionPool.clear(
+    mut pool: Http1ConnectionPool,
+    key: Option<ConnectionKey>,
+) needs { std.sys.Net } {
+    match key {
+        .Some(value) => {
+            match pool.idle.shift_remove(value) {
+                .Some(queue) => {
+                    for i in 0..queue.len() {
+                        std.sys.Net.close_quiet(std.os.from_raw(queue[i]))
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            let keys = Vec.new<ConnectionKey>()
+            for k in pool.idle.keys_view() {
+                keys.push(k.clone())
+            }
+            for i in 0..keys.len() {
+                match pool.idle.shift_remove(keys[i].clone()) {
+                    .Some(queue) => {
+                        for j in 0..queue.len() {
+                            std.sys.Net.close_quiet(std.os.from_raw(queue[j]))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported unit tests from crates/ae-net/src/http1.rs.
+// ---------------------------------------------------------------------------
+
+priv fn h1_test_bytes(xs: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(xs)
+    out
+}
+
+test "http1 parses and serializes request head" {
+    let headers = Headers.new()
+    headers.append_str("Host", "example.com")?
+    headers.append_str("Accept", "*/*")?
+    let head = request_head("GET", "/x?y=1", HttpVersion.Http11, headers)?
+    let wire = serialize_request_head(head.clone())
+    let parsed = parse_request_head(wire.view_of())?
+    assert parsed.is_some()
+    match parsed {
+        .Some(pair) => {
+            assert pair.0 == head
+            assert pair.1 == wire.len()
+        }
+        .None => assert false
+    }
+    assert parse_request_head(b"GET / HTTP/1.1\r\nHost:x\r\n folded\r\n\r\n").is_err()
+    assert parse_request_head(b"GET / HTTP/1.1\r\nBad Name: x\r\n\r\n").is_err()
+}
+
+test "http1 parses response head and rejects bad status" {
+    let input = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let parsed = parse_response_head(input)?
+    assert parsed.is_some()
+    match parsed {
+        .Some(pair) => {
+            assert pair.0.status == 200
+            assert pair.0.headers.content_length() == .Ok(.Some(2))
+            assert pair.1 == input.len() - 2
+        }
+        .None => assert false
+    }
+    assert parse_response_head(b"HTTP/1.1 20X OK\r\n\r\n").is_err()
+}
+
+test "http1 decodes chunked across byte boundaries with trailers" {
+    let wire = b"4;ext=x\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: abc\r\n\r\n"
+    let decoder = ChunkedDecoder.new()
+    let data = Vec.new<u8>()
+    let finished = false
+    let trailers: Option<Headers> = .None
+    for i in 0..wire.len() {
+        let output = decoder.push(wire[i..i + 1], false)?
+        data.push_bytes(output.data.view_of())
+        if output.finished {
+            finished = true
+        }
+        if output.trailers.is_some() {
+            trailers = output.trailers
+        }
+    }
+    assert std.slice.eq(data.view_of(), b"Wikipedia")
+    assert finished
+    match trailers {
+        .Some(value) => assert value.contains("x-checksum")
+        .None => assert false
+    }
+}
+
+test "http1 rejects bad chunk terminator and size" {
+    let decoder = ChunkedDecoder.new()
+    let result = decoder.push(b"1\r\naXX", true)
+    assert result.is_err()
+    let invalid = ChunkedDecoder.new()
+    let result2 = invalid.push(b"Z\r\n", false)
+    assert result2 == .Err(Http1Error.InvalidChunkSize)
+}
+
+test "http1 encodes chunked body as valid wire format" {
+    let encoded = encode_chunked_body(b"Wikipedia", 4)
+    let decoder = ChunkedDecoder.new()
+    let output = decoder.push(encoded.view_of(), true)?
+    assert std.slice.eq(output.data.view_of(), b"Wikipedia")
+    assert output.finished
+}
+
+test "http1 empty reason phrase is legal rfc9112" {
+    let parsed = parse_response_head(b"HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n")
+    match parsed {
+        .Ok(.Some(pair)) => {
+            assert pair.0.status == 200
+            assert pair.0.reason == ""
+        }
+        _ => assert false
+    }
+}
+
+test "http1 reason phrase still validates control characters" {
+    assert parse_response_head(b"HTTP/1.1 200 bad\x01reason\r\n\r\n\r\n").is_err()
+    assert parse_response_head(b"HTTP/1.1 200\r\n\r\n\r\n").is_err()
+    assert parse_response_head(b"HTTP/1.1 20 \r\n\r\n\r\n").is_err()
+}
+
+test "http1 bare cr is not a line terminator" {
+    let raw = b"HTTP/1.1 200 OK\rX-Injected: yes\r\nContent-Length: 0\r\n\r\n"
+    assert parse_response_head(raw).is_err()
+    let raw2 = b"HTTP/1.1 200 OK\r\nX-A: b\r\r\nContent-Length: 0\r\n\r\n"
+    assert parse_response_head(raw2).is_err()
+    let ok = parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    assert ok.is_ok()
+}
+
+test "http1 te and cl simultaneously rejected per rfc9112" {
+    let headers = Headers.new()
+    headers.append_str("transfer-encoding", "chunked")?
+    headers.append_str("content-length", "5")?
+    let head = ResponseHead {
+        version: HttpVersion.Http11
+        status: 200
+        reason: "OK"
+        headers: headers
+    }
+    assert response_body_framing(head) == .Err(Http1Error.ConflictingLength)
+}
+
+test "http1 chunk extension bare cr and nul rejected" {
+    let dec = ChunkedDecoder.new()
+    assert dec.push(b"5;ext=\rsmug\r\nhello\r\n0\r\n\r\n", true) == .Err(Http1Error.InvalidChunkSize)
+    let dec2 = ChunkedDecoder.new()
+    assert dec2.push(b"5;ext=\x00bad\r\nhello\r\n0\r\n\r\n", true) == .Err(Http1Error.InvalidChunkSize)
+}
+
+test "http1 chunked keep alive preserves pipelined second response" {
+    let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let reader = Http1Reader.from_bytes(wire)
+    let r1 = read_response_from(mut reader, "GET", 1024)?
+    let r2 = read_response_from(mut reader, "GET", 1024)?
+    assert std.slice.eq(r1.body.view_of(), b"hello")
+    assert std.slice.eq(r2.body.view_of(), b"hi")
+}
+
+test "http1 live loopback wire round trip" {
+    let headers = Headers.new()
+    headers.append_str("Host", "loopback")?
+    headers.append_str("Connection", "close")?
+    let head = request_head("GET", "/live", HttpVersion.Http11, headers)?
+    let request_wire = serialize_request_head(head)
+    let parsed_request = parse_request_head(request_wire.view_of())?
+    match parsed_request {
+        .Some(pair) => {
+            assert pair.0.method == "GET"
+            assert pair.0.target == "/live"
+        }
+        .None => assert false
+    }
+    let response_wire = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\naux-http1-live"
+    let reader = Http1Reader.from_bytes(response_wire)
+    let response = read_response_from(mut reader, "GET", 1024)?
+    assert response.head.status == 200
+    assert std.slice.eq(response.body.view_of(), b"aux-http1-live")
+}

@@ -1,0 +1,905 @@
+namespace ae.gc
+
+//! 32 GiB virtual heap sandbox cage and shift-by-3 compressed 32-bit pointers.
+//!
+//! Spec: SPEC.md §4 (32 GB Heap Sandbox Cage), §5 (Tier 2 Core Runtime), §14 (Hybrid Value Encoding).
+//!
+//! Blood has no raw pointers or OS virtual memory syscalls. `HeapCage` keeps the exact
+//! authoritative reservation, chunk-commit, ownership, and page-release bookkeeping of the
+//! Rust cage; object payloads themselves live in `std.hot` boxes managed by [`GcHeap`].
+
+/// Default virtual address reservation size: **32 GiB** (`34_359_738_368` bytes).
+pub const CAGE_SIZE: u64 = 32 * 1024 * 1024 * 1024
+
+/// Mandatory object alignment inside the cage (8 bytes, enabling shift-by-3 compression).
+pub const CAGE_ALIGNMENT: u64 = 8
+
+/// Bit shift applied to [`CompressedPtr`] raw indices to obtain byte offsets inside the cage.
+pub const COMPRESSED_SHIFT: u32 = 3
+
+/// Granularity for lazy commit and page release (32 KiB).
+pub const CAGE_CHUNK_SIZE: u64 = 32 * 1024
+
+/// Reserved null-guard prefix at the start of every cage (64 KiB).
+pub const GUARD_PREFIX_SIZE: u64 = 64 * 1024
+
+/// Maximum supported object alignment inside the cage (4 KiB).
+pub const MAX_OBJECT_ALIGN: u64 = 4096
+
+/// Authoritative ownership state for every reserved cage range.
+@derive(Copy, Eq)
+pub enum CageRegionKind {
+    /// Permanent low-memory null guard.
+    Guard
+    /// Statically reserved copying nursery semi-space pair.
+    Nursery
+    /// A 32 KiB Immix block allocation unit.
+    ImmixBlock
+    /// Live large-object extent.
+    LargeObject
+    /// Reusable free large-object extent retained in the authoritative ownership map.
+    LargeObjectFree
+}
+
+pub fn CageRegionKind.diagnostic_name(kind: CageRegionKind) -> str {
+    match kind {
+        .Guard => "guard"
+        .Nursery => "nursery"
+        .ImmixBlock => "Immix block"
+        .LargeObject => "large object"
+        .LargeObjectFree => "free large-object range"
+    }
+}
+
+/// Reservation record stored in the sorted cage-ownership table.
+@derive(Copy, Eq)
+pub struct CageRegionReservation {
+    pub start: u64
+    pub end: u64
+    pub kind: CageRegionKind
+}
+
+/// Shift-by-3 compressed 32-bit in-cage pointer covering the full 32 GiB heap sandbox.
+///
+/// - `0` encodes null ([`CompressedPtr::NULL`]).
+/// - Non-zero `n` encodes byte offset `(n as u64) << 3`, addressing up to `32 GiB - 8`
+///   with mandatory 8-byte alignment.
+///
+/// Spec: SPEC.md §4 (32 GB Heap Sandbox Cage), §14 (Hybrid Value Encoding).
+@derive(Copy, Eq, Ord, Hash, Default)
+pub struct CompressedPtr {
+    priv raw_value: u32
+}
+
+/// Canonical null compressed pointer (`0`).
+pub const CompressedPtr.NULL: CompressedPtr = CompressedPtr { raw_value: 0 }
+
+/// Encodes an 8-byte aligned non-zero byte offset inside the 32 GiB cage.
+pub fn CompressedPtr.from_offset(offset: u64) -> Result<CompressedPtr, CageError> {
+    if offset == 0 {
+        return .Err(CageError.NullOffset)
+    }
+    if offset >= CAGE_SIZE {
+        return .Err(CageError.OutOfBounds {
+            offset: offset
+            len: CAGE_ALIGNMENT
+            limit: CAGE_SIZE
+        })
+    }
+    if offset % CAGE_ALIGNMENT != 0 {
+        return .Err(CageError.MisalignedOffset {
+            offset: offset
+            align: CAGE_ALIGNMENT
+        })
+    }
+    let shifted = offset >> COMPRESSED_SHIFT.to_u64()
+    if shifted > std.u32.MAX.to_u64() {
+        return .Err(CageError.OutOfBounds {
+            offset: offset
+            len: CAGE_ALIGNMENT
+            limit: CAGE_SIZE
+        })
+    }
+    .Ok(CompressedPtr { raw_value: shifted.to_u32() })
+}
+
+/// Constructs a `CompressedPtr` from its raw 32-bit storage representation.
+pub fn CompressedPtr.from_raw(raw: u32) -> CompressedPtr {
+    CompressedPtr { raw_value: raw }
+}
+
+/// Returns the raw 32-bit encoded representation (`0` for null).
+pub fn CompressedPtr.raw(ptr: CompressedPtr) -> u32 {
+    ptr.raw_value
+}
+
+/// Returns `true` if this compressed pointer is null (`0`).
+pub fn CompressedPtr.is_null(ptr: CompressedPtr) -> bool {
+    ptr.raw_value == 0
+}
+
+/// Decodes the byte offset inside the 32 GiB cage, or `None` if null.
+pub fn CompressedPtr.offset(ptr: CompressedPtr) -> Option<u64> {
+    if ptr.raw_value == 0 {
+        .None
+    } else {
+        .Some(ptr.raw_value.to_u64() << COMPRESSED_SHIFT.to_u64())
+    }
+}
+
+impl std.Show for CompressedPtr {
+    pub fn show(ptr: CompressedPtr, mut out: str) {
+        match ptr.offset() {
+            .Some(off) => {
+                out.push("CompressedPtr(0x")
+                push_hex(mut out, ptr.raw_value.to_u64())
+                out.push(" -> +0x")
+                push_hex(mut out, off)
+                out.push(")")
+            }
+            .None => out.push("CompressedPtr(NULL)")
+        }
+    }
+}
+
+priv fn hex_digit(nibble: u8) -> str {
+    match nibble {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+priv fn push_hex(mut out: str, value: u64) {
+    // Deterministic lowercase hexadecimal without extra formatting services.
+    if value == 0 {
+        out.push("0")
+        return
+    }
+    let buf: Vec<u8> = []
+    let v = value
+    while v > 0 {
+        let nibble = (v & 0xF).to_u8()
+        buf.push(nibble)
+        v = v >> 4
+    }
+    let i = buf.len()
+    while i > 0 {
+        i -= 1
+        out.push(hex_digit(buf[i]))
+    }
+}
+
+/// Committed-chunk bitmap for the cage.
+struct ChunkBitmap {
+    words: Vec<u64> = []
+    count: u64 = 0
+}
+
+fn ChunkBitmap.new() -> ChunkBitmap {
+    ChunkBitmap { words: [], count: 0 }
+}
+
+fn ChunkBitmap.contains(bits: ChunkBitmap, chunk: u32) -> bool {
+    let word = (chunk / 64).to_u64()
+    let bit = chunk % 64
+    match bits.words.get_view(word) {
+        .Some(word_bits) => (word_bits & (1 << bit.to_u64())) != 0
+        .None => false
+    }
+}
+
+fn ChunkBitmap.insert(mut bits: ChunkBitmap, chunk: u32) {
+    let word = (chunk / 64).to_u64()
+    let bit = chunk % 64
+    while bits.words.len() <= word {
+        bits.words.push(0)
+    }
+    let current = bits.words[word]
+    if (current & (1 << bit.to_u64())) == 0 {
+        bits.words[word] = current | (1 << bit.to_u64())
+        bits.count += 1
+    }
+}
+
+fn ChunkBitmap.remove(mut bits: ChunkBitmap, chunk: u32) {
+    let word = (chunk / 64).to_u64()
+    let bit = chunk % 64
+    if word < bits.words.len() {
+        let current = bits.words[word]
+        if (current & (1 << bit.to_u64())) != 0 {
+            bits.words[word] = current & (~(1 << bit.to_u64()))
+            bits.count -= 1
+        }
+    }
+}
+
+fn ChunkBitmap.count(bits: ChunkBitmap) -> u64 {
+    bits.count
+}
+
+/// 32 GiB virtual heap sandbox cage with lazy 32 KiB chunk commitment and page release bookkeeping.
+pub struct HeapCage {
+    priv reserved_len: u64
+    priv committed_chunks: ChunkBitmap
+    priv reservations: Vec<CageRegionReservation>
+    priv pages_released_bytes: u64
+}
+
+/// Reserves a full **32 GiB** virtual heap sandbox cage (`PROT_NONE`, `MAP_NORESERVE`).
+pub fn HeapCage.new() -> Result<HeapCage, CageError> {
+    HeapCage.with_size(CAGE_SIZE)
+}
+
+/// Reserves a virtual heap sandbox cage of `reserved_size` bytes.
+pub fn HeapCage.with_size(reserved_size: u64) -> Result<HeapCage, CageError> {
+    if reserved_size <= GUARD_PREFIX_SIZE
+        || reserved_size > CAGE_SIZE
+        || reserved_size % CAGE_CHUNK_SIZE != 0
+    {
+        return .Err(CageError.InvalidReservationSize {
+            requested: reserved_size
+            chunk_size: CAGE_CHUNK_SIZE
+            max_size: CAGE_SIZE
+        })
+    }
+    let reservations: Vec<CageRegionReservation> = []
+    reservations.push(CageRegionReservation {
+        start: 0
+        end: GUARD_PREFIX_SIZE
+        kind: CageRegionKind.Guard
+    })
+    .Ok(HeapCage {
+        reserved_len: reserved_size
+        committed_chunks: ChunkBitmap.new()
+        reservations: reservations
+        pages_released_bytes: 0
+    })
+}
+
+/// Total reserved virtual address span in bytes (32 GiB by default).
+pub fn HeapCage.reserved_size(cage: HeapCage) -> u64 {
+    cage.reserved_len
+}
+
+/// Total bytes currently committed (`PROT_READ | PROT_WRITE`).
+pub fn HeapCage.committed_bytes(cage: HeapCage) -> u64 {
+    ChunkBitmap.count(cage.committed_chunks) * CAGE_CHUNK_SIZE
+}
+
+/// Number of currently committed 32 KiB chunks.
+pub fn HeapCage.committed_chunk_count(cage: HeapCage) -> u64 {
+    ChunkBitmap.count(cage.committed_chunks)
+}
+
+/// Cumulative physical bytes advised back to the OS via `madvise`.
+pub fn HeapCage.pages_released_bytes(cage: HeapCage) -> u64 {
+    cage.pages_released_bytes
+}
+
+pub fn HeapCage.chunk_is_committed(cage: HeapCage, chunk: u32) -> bool {
+    ChunkBitmap.contains(cage.committed_chunks, chunk)
+}
+
+pub fn HeapCage.commit_chunk(mut cage: HeapCage, chunk: u32) {
+    ChunkBitmap.insert(mut cage.committed_chunks, chunk)
+}
+
+pub fn HeapCage.decommit_chunk(mut cage: HeapCage, chunk: u32) {
+    ChunkBitmap.remove(mut cage.committed_chunks, chunk)
+}
+
+/// Returns `true` if every 32 KiB chunk overlapping `[offset, offset + len)` is committed.
+pub fn HeapCage.is_range_committed(cage: HeapCage, offset: u64, len: u64) -> bool {
+    if offset < GUARD_PREFIX_SIZE {
+        return false
+    }
+    let end = match add_u64(offset, len) {
+        .Some(e) => e
+        .None => return false
+    }
+    if end > cage.reserved_len {
+        return false
+    }
+    if len == 0 {
+        let chunk = offset / CAGE_CHUNK_SIZE
+        if chunk > std.u32.MAX.to_u64() {
+            return false
+        }
+        return HeapCage.chunk_is_committed(cage, chunk.to_u32())
+    }
+    let first_chunk = offset / CAGE_CHUNK_SIZE
+    let last_chunk = (end - 1) / CAGE_CHUNK_SIZE
+    let chunk = first_chunk
+    while chunk <= last_chunk {
+        if chunk > std.u32.MAX.to_u64() {
+            return false
+        }
+        if !HeapCage.chunk_is_committed(cage, chunk.to_u32()) {
+            return false
+        }
+        chunk += 1
+    }
+    true
+}
+
+priv fn HeapCage.reservation_index_at(cage: HeapCage, offset: u64) -> Option<u64> {
+    // Last reservation with start <= offset.
+    let n = cage.reservations.len()
+    if n == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cage.reservations[mid].start <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        .None
+    } else {
+        .Some(lo - 1)
+    }
+}
+
+priv fn HeapCage.find_reservation_start(cage: HeapCage, start: u64) -> Option<u64> {
+    let n = cage.reservations.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cage.reservations[mid].start < start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n && cage.reservations[lo].start == start {
+        .Some(lo)
+    } else {
+        .None
+    }
+}
+
+priv fn HeapCage.insert_reservation(mut cage: HeapCage, record: CageRegionReservation) {
+    let n = cage.reservations.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cage.reservations[mid].start < record.start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n && cage.reservations[lo].start == record.start {
+        cage.reservations[lo] = record
+    } else {
+        cage.reservations.push(record)
+        let k = cage.reservations.len() - 1
+        while k > lo {
+            cage.reservations[k] = cage.reservations[k - 1]
+            k -= 1
+        }
+        cage.reservations[k] = record
+    }
+}
+
+priv fn HeapCage.remove_reservation_at(mut cage: HeapCage, start: u64) -> Option<CageRegionReservation> {
+    match HeapCage.find_reservation_start(cage, start) {
+        .Some(index) => {
+            let removed = cage.reservations[index]
+            let len = cage.reservations.len()
+            let k = index
+            while k + 1 < len {
+                cage.reservations[k] = cage.reservations[k + 1]
+                k += 1
+            }
+            cage.reservations.truncate(len - 1)
+            .Some(removed)
+        }
+        .None => .None
+    }
+}
+
+/// Reserves `[start, start + len)` for exactly one cage-cell_region owner, rejecting all overlap.
+pub fn HeapCage.reserve_region(
+    mut cage: HeapCage,
+    start: u64,
+    len: u64,
+    kind: CageRegionKind,
+) -> Result<(), CageError> {
+    let end = HeapCage.validate_reservation_bounds(cage, start, len)?
+    match HeapCage.overlapping_reservation(cage, start, end) {
+        .Some(existing) => return .Err(CageError.RegionOverlap {
+            start: start
+            end: end
+            existing_start: existing.start
+            existing_end: existing.end
+            owner: CageRegionKind.diagnostic_name(existing.kind)
+        })
+        .None => {}
+    }
+    HeapCage.insert_reservation(mut cage, CageRegionReservation {
+        start: start
+        end: end
+        kind: kind
+    })
+    .Ok(())
+}
+
+/// Removes an exactly matching reservation.
+pub fn HeapCage.release_region_exact(
+    mut cage: HeapCage,
+    start: u64,
+    len: u64,
+    kind: CageRegionKind,
+) -> Result<(), CageError> {
+    let end = HeapCage.validate_reservation_bounds(cage, start, len)?
+    let matches = match HeapCage.find_reservation_start(cage, start) {
+        .Some(index) => {
+            let res = cage.reservations[index]
+            res.end == end && res.kind == kind
+        }
+        .None => false
+    }
+    if !matches {
+        return .Err(CageError.RegionOwnership {
+            start: start
+            len: len
+            operation: "exact reservation release"
+        })
+    }
+    let _removed = HeapCage.remove_reservation_at(mut cage, start)
+    .Ok(())
+}
+
+/// Converts a suffix (or interior suffix-aligned portion) of a free LOS range into a live
+/// large-object reservation, preserving unused prefix/suffix as owned free space.
+pub fn HeapCage.allocate_large_from_free(
+    mut cage: HeapCage,
+    free_start: u64,
+    free_len: u64,
+    object_start: u64,
+    object_len: u64,
+) -> Result<(), CageError> {
+    let free_end = HeapCage.validate_reservation_bounds(cage, free_start, free_len)?
+    let object_end = HeapCage.validate_reservation_bounds(cage, object_start, object_len)?
+    let exact_free = match HeapCage.find_reservation_start(cage, free_start) {
+        .Some(index) => {
+            let res = cage.reservations[index]
+            res.end == free_end && res.kind == CageRegionKind.LargeObjectFree
+        }
+        .None => false
+    }
+    if !exact_free || object_start < free_start || object_end > free_end {
+        return .Err(CageError.RegionOwnership {
+            start: object_start
+            len: object_len
+            operation: "large-object free-range allocation"
+        })
+    }
+    let _removed = HeapCage.remove_reservation_at(mut cage, free_start)
+    if object_start > free_start {
+        HeapCage.insert_reservation(mut cage, CageRegionReservation {
+            start: free_start
+            end: object_start
+            kind: CageRegionKind.LargeObjectFree
+        })
+    }
+    if object_end < free_end {
+        HeapCage.insert_reservation(mut cage, CageRegionReservation {
+            start: object_end
+            end: free_end
+            kind: CageRegionKind.LargeObjectFree
+        })
+    }
+    HeapCage.insert_reservation(mut cage, CageRegionReservation {
+        start: object_start
+        end: object_end
+        kind: CageRegionKind.LargeObject
+    })
+    .Ok(())
+}
+
+/// Converts an exactly matching live large-object extent into explicitly owned free LOS space,
+/// coalescing adjacent free extents.
+pub fn HeapCage.release_large_live(mut cage: HeapCage, start: u64, len: u64) -> Result<(), CageError> {
+    let end = HeapCage.validate_reservation_bounds(cage, start, len)?
+    let exact_live = match HeapCage.find_reservation_start(cage, start) {
+        .Some(index) => {
+            let res = cage.reservations[index]
+            res.end == end && res.kind == CageRegionKind.LargeObject
+        }
+        .None => false
+    }
+    if !exact_live {
+        return .Err(CageError.RegionOwnership {
+            start: start
+            len: len
+            operation: "large-object release"
+        })
+    }
+    let _removed = HeapCage.remove_reservation_at(mut cage, start)
+    HeapCage.insert_large_free_coalesced(mut cage, start, end)
+    .Ok(())
+}
+
+/// Returns the ownership kind covering `offset`, if that byte is reserved.
+pub fn HeapCage.region_kind_at(cage: HeapCage, offset: u64) -> Option<CageRegionKind> {
+    match HeapCage.reservation_index_at(cage, offset) {
+        .Some(index) => {
+            let res = cage.reservations[index]
+            if offset < res.end { .Some(res.kind) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Returns all authoritative reservations in ascending cage-offset order.
+pub fn HeapCage.reservations_list(cage: HeapCage) -> Vec<CageRegionReservation> {
+    let out: Vec<CageRegionReservation> = []
+    for i in 0..cage.reservations.len() {
+        out.push(cage.reservations[i])
+    }
+    out
+}
+
+/// Returns the first reservation overlapping `[start, end)`.
+pub fn HeapCage.overlapping_reservation(
+    cage: HeapCage,
+    start: u64,
+    end: u64,
+) -> Option<CageRegionReservation> {
+    if start >= end {
+        return .None
+    }
+    // Max reservation with start < end.
+    let n = cage.reservations.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cage.reservations[mid].start < end {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0 {
+        let res = cage.reservations[lo - 1]
+        if res.start < end && res.end > start {
+            return .Some(res)
+        }
+    }
+    // First reservation with start >= start.
+    let lo2: u64 = 0
+    let hi2: u64 = n
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2
+        if cage.reservations[mid].start < start {
+            lo2 = mid + 1
+        } else {
+            hi2 = mid
+        }
+    }
+    if lo2 < n {
+        let res = cage.reservations[lo2]
+        if res.start < end {
+            return .Some(res)
+        }
+    }
+    .None
+}
+
+/// Returns true when `[start, start + len)` is contiguously covered by authoritative
+/// reservations.
+pub fn HeapCage.range_is_owned(cage: HeapCage, start: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    let end = match add_u64(start, len) {
+        .Some(e) => e
+        .None => return false
+    }
+    let cursor = start
+    while cursor < end {
+        match HeapCage.reservation_index_at(cage, cursor) {
+            .Some(index) => {
+                let res = cage.reservations[index]
+                if res.end <= cursor {
+                    return false
+                }
+                cursor = res.end
+            }
+            .None => return false
+        }
+    }
+    true
+}
+
+pub fn HeapCage.validate_reservation_bounds(
+    cage: HeapCage,
+    start: u64,
+    len: u64,
+) -> Result<u64, CageError> {
+    let end = match add_u64(start, len) {
+        .Some(e) => e
+        .None => return .Err(CageError.OutOfBounds {
+            offset: start
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    if len == 0 || (start < GUARD_PREFIX_SIZE && start != 0) || end > cage.reserved_len {
+        return .Err(CageError.OutOfBounds {
+            offset: start
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    .Ok(end)
+}
+
+priv fn HeapCage.insert_large_free_coalesced(mut cage: HeapCage, start: u64, end: u64) {
+    let new_start = start
+    let new_end = end
+    // Predecessor adjacent free range.
+    if HeapCage.reservation_index_at(cage, new_start) is .Some(index) {
+        let prev = cage.reservations[index]
+        if prev.kind == CageRegionKind.LargeObjectFree && prev.end == new_start {
+            let _removed = HeapCage.remove_reservation_at(mut cage, prev.start)
+            new_start = prev.start
+        }
+    }
+    // Successor adjacent free range.
+    let next_index: Option<u64> = .None
+    for i in 0..cage.reservations.len() {
+        if cage.reservations[i].start >= new_end {
+            next_index = .Some(i)
+            break
+        }
+    }
+    if next_index is .Some(index) {
+        let next = cage.reservations[index]
+        if next.kind == CageRegionKind.LargeObjectFree && next.start == new_end {
+            let _removed = HeapCage.remove_reservation_at(mut cage, next.start)
+            new_end = next.end
+        }
+    }
+    HeapCage.insert_reservation(mut cage, CageRegionReservation {
+        start: new_start
+        end: new_end
+        kind: CageRegionKind.LargeObjectFree
+    })
+}
+
+/// Commits all 32 KiB chunks overlapping `[offset, offset + len)`.
+pub fn HeapCage.commit_range(mut cage: HeapCage, offset: u64, len: u64) -> Result<(), CageError> {
+    let end = match add_u64(offset, len) {
+        .Some(e) => e
+        .None => return .Err(CageError.OutOfBounds {
+            offset: offset
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    if offset < GUARD_PREFIX_SIZE || end > cage.reserved_len {
+        return .Err(CageError.OutOfBounds {
+            offset: offset
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    if len == 0 {
+        return .Ok(())
+    }
+    if !HeapCage.range_is_owned(cage, offset, len) {
+        return .Err(CageError.RegionOwnership {
+            start: offset
+            len: len
+            operation: "commit"
+        })
+    }
+    let first_chunk = offset / CAGE_CHUNK_SIZE
+    let last_chunk = (end - 1) / CAGE_CHUNK_SIZE
+    let chunk = first_chunk
+    while chunk <= last_chunk {
+        if chunk > std.u32.MAX.to_u64() {
+            return .Err(CageError.OutOfBounds {
+                offset: offset
+                len: len
+                limit: cage.reserved_len
+            })
+        }
+        let chunk_id = chunk.to_u32()
+        if !HeapCage.chunk_is_committed(cage, chunk_id) {
+            let chunk_offset = chunk * CAGE_CHUNK_SIZE
+            let _checked = HeapCage.ptr_at(cage, chunk_offset, CAGE_CHUNK_SIZE)?
+            cage.commit_chunk(chunk_id)
+        }
+        chunk += 1
+    }
+    .Ok(())
+}
+
+/// Decommits `[offset, offset + len)` back to the OS and resets protection.
+pub fn HeapCage.decommit_range(mut cage: HeapCage, offset: u64, len: u64) -> Result<(), CageError> {
+    if offset % CAGE_CHUNK_SIZE != 0 {
+        return .Err(CageError.MisalignedOffset {
+            offset: offset
+            align: CAGE_CHUNK_SIZE
+        })
+    }
+    if len % CAGE_CHUNK_SIZE != 0 {
+        return .Err(CageError.MisalignedOffset {
+            offset: len
+            align: CAGE_CHUNK_SIZE
+        })
+    }
+    let end = match add_u64(offset, len) {
+        .Some(e) => e
+        .None => return .Err(CageError.OutOfBounds {
+            offset: offset
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    if offset < GUARD_PREFIX_SIZE || end > cage.reserved_len {
+        return .Err(CageError.OutOfBounds {
+            offset: offset
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    if len == 0 {
+        return .Ok(())
+    }
+    if !HeapCage.range_is_owned(cage, offset, len) {
+        return .Err(CageError.RegionOwnership {
+            start: offset
+            len: len
+            operation: "decommit"
+        })
+    }
+    let first_chunk = offset / CAGE_CHUNK_SIZE
+    let last_chunk = (end - 1) / CAGE_CHUNK_SIZE
+    let chunk = first_chunk
+    while chunk <= last_chunk {
+        if chunk > std.u32.MAX.to_u64() {
+            return .Err(CageError.OutOfBounds {
+                offset: offset
+                len: len
+                limit: cage.reserved_len
+            })
+        }
+        let chunk_id = chunk.to_u32()
+        if HeapCage.chunk_is_committed(cage, chunk_id) {
+            let chunk_offset = chunk * CAGE_CHUNK_SIZE
+            let _checked = HeapCage.ptr_at(cage, chunk_offset, CAGE_CHUNK_SIZE)?
+            cage.decommit_chunk(chunk_id)
+            cage.pages_released_bytes = std.u64.saturating_add(
+                cage.pages_released_bytes,
+                CAGE_CHUNK_SIZE
+            )
+        }
+        chunk += 1
+    }
+    .Ok(())
+}
+
+/// Validates a [`CompressedPtr`] and returns its byte offset inside the cage.
+///
+/// Rust returned a strict-provenance `NonNull<u8>`; Blood has no raw pointers, so the
+/// validated byte offset is returned instead.
+pub fn HeapCage.resolve_ptr(cage: HeapCage, cptr: CompressedPtr, len: u64) -> Result<u64, CageError> {
+    let offset = match cptr.offset() {
+        .Some(off) => off
+        .None => return .Err(CageError.NullOffset)
+    }
+    if !HeapCage.is_range_committed(cage, offset, len) {
+        let end = add_u64(offset, len)
+        let out_of_bounds = offset < GUARD_PREFIX_SIZE || match end {
+            .Some(e) => e > cage.reserved_len
+            .None => true
+        }
+        if out_of_bounds {
+            return .Err(CageError.OutOfBounds {
+                offset: offset
+                len: len
+                limit: cage.reserved_len
+            })
+        }
+        return .Err(CageError.UncommittedRange { offset: offset, len: len })
+    }
+    let _checked = HeapCage.ptr_at(cage, offset, len)?
+    .Ok(offset)
+}
+
+priv fn HeapCage.ptr_at(cage: HeapCage, offset: u64, len: u64) -> Result<u64, CageError> {
+    let end = match add_u64(offset, len) {
+        .Some(e) => e
+        .None => return .Err(CageError.OutOfBounds {
+            offset: offset
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    if end > cage.reserved_len {
+        return .Err(CageError.OutOfBounds {
+            offset: offset
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    .Ok(offset)
+}
+
+/// Rounds `value` up to the next multiple of power-of-two `align`.
+pub fn align_up(value: u64, align: u64) -> Option<u64> {
+    align_up_u64(value, align)
+}
+
+/// Validates and logically relocates raw object bytes between non-overlapping committed cage slots.
+pub fn HeapCage.relocate_bytes(
+    cage: HeapCage,
+    src_cptr: CompressedPtr,
+    dst_cptr: CompressedPtr,
+    len: u64,
+) -> Result<(), CageError> {
+    if len == 0 {
+        return .Ok(())
+    }
+    let src_off = match CompressedPtr.offset(src_cptr) {
+        .Some(off) => off
+        .None => return .Err(CageError.NullOffset)
+    }
+    let dst_off = match CompressedPtr.offset(dst_cptr) {
+        .Some(off) => off
+        .None => return .Err(CageError.NullOffset)
+    }
+    let src_end = match add_u64(src_off, len) {
+        .Some(v) => v
+        .None => return .Err(CageError.OutOfBounds {
+            offset: src_off
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    let dst_end = match add_u64(dst_off, len) {
+        .Some(v) => v
+        .None => return .Err(CageError.OutOfBounds {
+            offset: dst_off
+            len: len
+            limit: cage.reserved_len
+        })
+    }
+    if src_off < dst_end && dst_off < src_end {
+        return .Err(CageError.OutOfBounds {
+            offset: dst_off
+            len: len
+            limit: src_off
+        })
+    }
+    let _src = HeapCage.resolve_ptr(cage, src_cptr, len)?
+    let _dst = HeapCage.resolve_ptr(cage, dst_cptr, len)?
+    .Ok(())
+}

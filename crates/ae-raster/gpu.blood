@@ -1,0 +1,1338 @@
+namespace ae.raster
+
+// Hybrid GPU rasterizer built on owned `ae-gpu` and `ae-shader`.
+//
+// Tier A batches axis-aligned rectangles into one instanced render draw. Tier B
+// builds sparse horizontal strip jobs, uploads flattened Bezier control geometry,
+// and analytically evaluates nonzero/even-odd coverage in a live GPU compute
+// shader. Command ordering is preserved by flushing batches at tier boundaries.
+//
+// Spec: Aux Engine SPEC §13 (Hybrid Tiered GPU Renderer, Tier A and Tier B).
+
+priv const TIER_A_WGSL: str = r"
+// sRGB electro-optical transfer (encode only). The hybrid framebuffer holds
+// sRGB-encoded premultiplied values so fixed-function blending performs CSS
+// sRGB compositing, exactly like the CPU reference rasterizer.
+fn srgb_encode(c: f32) -> f32 {
+    if (c <= 0.0031308) { return 12.92 * c; }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+struct QuadInstance {
+    rect: vec4<f32>,
+    color0: vec4<f32>,
+    color1: vec4<f32>,
+    gradient: vec4<f32>,
+    clip: vec4<f32>,
+    meta: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) rect: vec4<f32>,
+    @location(1) color0: vec4<f32>,
+    @location(2) color1: vec4<f32>,
+    @location(3) gradient: vec4<f32>,
+    @location(4) clip: vec4<f32>,
+    @location(5) meta: vec4<f32>,
+};
+
+@group(0) @binding(0) var<storage, read> instances: array<QuadInstance>;
+@group(0) @binding(1) var<storage, read> viewport_params: array<vec4<f32>>;
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> VertexOut {
+    let inst = instances[instance_index];
+    let x0 = inst.rect.x - 1.0;
+    let y0 = inst.rect.y - 1.0;
+    let x1 = inst.rect.z + 1.0;
+    let y1 = inst.rect.w + 1.0;
+    let span_x = x1 - x0;
+    let span_y = y1 - y0;
+    // A single conservative triangle covers the whole snapped, padded box:
+    // (x0, y0), (x0 + 2*span_x, y0), (x0, y0 + 2*span_y). The fragment shader
+    // evaluates the exact analytic rectangle/clip coverage, so every pixel with
+    // positive coverage is inside this triangle exactly once. One triangle per
+    // instance also avoids a shared-triangle-edge double blend on backends
+    // without a top-left fill rule.
+    var x = x0;
+    var y = y0;
+    if (vertex_index == 1u) {
+        x = x0 + (span_x * 2.0);
+    }
+    if (vertex_index == 2u) {
+        y = y0 + (span_y * 2.0);
+    }
+    let width = viewport_params[0].x;
+    let height = viewport_params[0].y;
+    let ndc_x = ((x / width) * 2.0) - 1.0;
+    let ndc_y = 1.0 - ((y / height) * 2.0);
+    return VertexOut(
+        vec4<f32>(ndc_x, ndc_y, 0.0, 1.0),
+        inst.rect,
+        inst.color0,
+        inst.color1,
+        inst.gradient,
+        inst.clip,
+        inst.meta,
+    );
+}
+
+fn axis_coverage(edge0: f32, edge1: f32, center: f32) -> f32 {
+    let lo = center - 0.5;
+    let hi = center + 0.5;
+    return clamp(min(edge1, hi) - max(edge0, lo), 0.0, 1.0);
+}
+
+fn rect_coverage_local(rect: vec4<f32>, x: f32, y: f32) -> f32 {
+    return axis_coverage(rect.x, rect.z, x) * axis_coverage(rect.y, rect.w, y);
+}
+
+fn srgb_decode_local(c: f32) -> f32 {
+    let sign = select(-1.0, 1.0, c >= 0.0);
+    let a = abs(c);
+    if (a <= 0.04045) { return c / 12.92; }
+    return sign * pow((a + 0.055) / 1.055, 2.4);
+}
+
+fn gradient_color_local(line: vec4<f32>, c0: vec4<f32>, c1: vec4<f32>, x: f32, y: f32, space: f32, pos0: f32, pos1: f32) -> vec4<f32> {
+    let dx = line.z - line.x;
+    let dy = line.w - line.y;
+    let len_sq = (dx * dx) + (dy * dy);
+    var t = 1.0;
+    if (len_sq != 0.0) {
+        let numerator = ((x - line.x) * dx) + ((y - line.y) * dy);
+        t = clamp(numerator / len_sq, 0.0, 1.0);
+    }
+    var local = 0.0;
+    if (pos1 > pos0) {
+        local = clamp((t - pos0) / (pos1 - pos0), 0.0, 1.0);
+    } else if (t >= pos0) {
+        local = 1.0;
+    }
+    var p0 = c0;
+    var p1 = c1;
+    if (space > 0.5) {
+        p0 = vec4<f32>(srgb_encode(c0.x), srgb_encode(c0.y), srgb_encode(c0.z), c0.w);
+        p1 = vec4<f32>(srgb_encode(c1.x), srgb_encode(c1.y), srgb_encode(c1.z), c1.w);
+    }
+    let premul0 = vec4<f32>(p0.xyz * p0.w, p0.w);
+    let premul1 = vec4<f32>(p1.xyz * p1.w, p1.w);
+    let mixed = mix(premul0, premul1, local);
+    if (mixed.w == 0.0) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
+    var rgb = mixed.xyz / mixed.w;
+    if (space > 0.5) {
+        rgb = vec3<f32>(srgb_decode_local(rgb.x), srgb_decode_local(rgb.y), srgb_decode_local(rgb.z));
+    }
+    return vec4<f32>(rgb, mixed.w);
+}
+
+@fragment
+fn fs_main(input: VertexOut, @builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let x = frag_pos.x;
+    let y = frag_pos.y;
+    // CPU reference semantics first intersect the source rectangle and clip as
+    // geometry, then evaluate the area coverage of that one intersection.
+    // Multiplying independent rectangle coverages is not equivalent for
+    // fractional edges: overlap lengths are subadditive in fractional parts.
+    // The source rectangle was already snapped to the device pixel grid on the
+    // host (Rect::pixel_snap), so only a fractional clip can leave the coverage
+    // below one here.
+    let effective_rect = vec4<f32>(
+        max(input.rect.x, input.clip.x),
+        max(input.rect.y, input.clip.y),
+        min(input.rect.z, input.clip.z),
+        min(input.rect.w, input.clip.w),
+    );
+    var coverage = rect_coverage_local(effective_rect, x, y);
+    var color = input.color0;
+    if (input.meta.x > 0.5) {
+        color = gradient_color_local(
+            input.gradient,
+            input.color0,
+            input.color1,
+            x,
+            y,
+            input.meta.y,
+            input.meta.z,
+            input.meta.w,
+        );
+    }
+    let alpha = color.w * coverage;
+    let encoded = vec3<f32>(srgb_encode(color.x), srgb_encode(color.y), srgb_encode(color.z));
+    return vec4<f32>(encoded * alpha, alpha);
+}
+"
+
+priv const TIER_B_WGSL: str = r"
+// sRGB electro-optical transfer (encode only); see tier A.
+fn srgb_encode(c: f32) -> f32 {
+    if (c <= 0.0031308) { return 12.92 * c; }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+@group(0) @binding(0) var<storage, read> params: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> edges: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> jobs: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> strip_edges: array<u32>;
+@group(0) @binding(4) var<storage, read_write> framebuffer: array<vec4<f32>>;
+
+fn inside_nonzero(x: f32, y: f32, first: u32, count: u32) -> bool {
+    var winding = 0;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let edge = edges[strip_edges[first + i]];
+        let x0 = edge.x;
+        let y0 = edge.y;
+        let x1 = edge.z;
+        let y1 = edge.w;
+        let is_left = ((x1 - x0) * (y - y0)) - ((x - x0) * (y1 - y0));
+        if (y0 <= y) {
+            if (y1 > y && is_left > 0.0) {
+                winding = winding + 1;
+            }
+        } else {
+            if (y1 <= y && is_left < 0.0) {
+                winding = winding - 1;
+            }
+        }
+    }
+    return winding != 0;
+}
+
+fn inside_even_odd(x: f32, y: f32, first: u32, count: u32) -> bool {
+    var inside = false;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let edge = edges[strip_edges[first + i]];
+        let x0 = edge.x;
+        let y0 = edge.y;
+        let x1 = edge.z;
+        let y1 = edge.w;
+        if ((y0 <= y) != (y1 <= y)) {
+            let x_intersection = x0 + (((y - y0) * (x1 - x0)) / (y1 - y0));
+            if (x_intersection > x) {
+                inside = !inside;
+            }
+        }
+    }
+    return inside;
+}
+
+fn axis_coverage(edge0: f32, edge1: f32, center: f32) -> f32 {
+    let lo = center - 0.5;
+    let hi = center + 0.5;
+    return clamp(min(edge1, hi) - max(edge0, lo), 0.0, 1.0);
+}
+
+fn sample_in_clip(clip: vec4<f32>, x: f32, y: f32) -> bool {
+    return x >= clip.x && x < clip.z && y >= clip.y && y < clip.w;
+}
+
+fn source_over_premul(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
+    let inv_src_a = 1.0 - src.w;
+    return vec4<f32>(
+        src.x + (dst.x * inv_src_a),
+        src.y + (dst.y * inv_src_a),
+        src.z + (dst.z * inv_src_a),
+        src.w + (dst.w * inv_src_a),
+    );
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let job = jobs[gid.x];
+    let width = u32(params[0].x);
+    let tile_width = u32(params[0].z);
+    let strip_height = u32(params[0].w);
+    let samples = u32(params[1].x);
+    let even_odd = params[1].y > 0.5;
+    let path_color = params[2];
+    let clip = params[3];
+    let max_x = min(job.x + tile_width, width);
+    let max_y = min(job.y + strip_height, u32(params[0].y));
+
+    for (var py = job.y; py < max_y; py = py + 1u) {
+        for (var px = job.x; px < max_x; px = px + 1u) {
+            var covered = 0u;
+            for (var sy = 0u; sy < samples; sy = sy + 1u) {
+                let sample_y = f32(py) + ((f32(sy) + 0.5) / f32(samples));
+                for (var sx = 0u; sx < samples; sx = sx + 1u) {
+                    let sample_x = f32(px) + ((f32(sx) + 0.5) / f32(samples));
+                    var hit = inside_nonzero(sample_x, sample_y, job.z, job.w);
+                    if (even_odd) {
+                        hit = inside_even_odd(sample_x, sample_y, job.z, job.w);
+                    }
+                    if (hit && sample_in_clip(clip, sample_x, sample_y)) {
+                        covered = covered + 1u;
+                    }
+                }
+            }
+            let coverage = f32(covered) / f32(samples * samples);
+            if (coverage > 0.0) {
+                let index = (py * width) + px;
+                let alpha = path_color.w * coverage;
+                let encoded = vec3<f32>(
+                    srgb_encode(path_color.x),
+                    srgb_encode(path_color.y),
+                    srgb_encode(path_color.z),
+                );
+                let src = vec4<f32>(
+                    encoded.x * alpha,
+                    encoded.y * alpha,
+                    encoded.z * alpha,
+                    alpha,
+                );
+                framebuffer[index] = source_over_premul(src, framebuffer[index]);
+            }
+        }
+    }
+}
+"
+
+/// Hybrid GPU rasterizer. Construction compiles both clean-room shaders on the
+/// live backend driver; no system shader-compiler subprocess is used.
+pub struct HybridRasterizer {
+    device: ae.gpu.Device
+    quad_pipeline: ae.gpu.RenderPipeline
+    path_pipeline: ae.gpu.ComputePipeline
+}
+
+/// Creates the preferred live GPU backend and compiles both pipeline shaders.
+///
+/// Returns GPU backend, shader, or pipeline errors. There is intentionally no
+/// silent CPU fallback in this constructor; use [`crate::CpuRasterizer`] when
+/// deterministic CPU execution is explicitly requested.
+pub fn HybridRasterizer.new() -> Result<HybridRasterizer, RasterError> {
+    let device = match ae.gpu.Device.new_preferred() {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    HybridRasterizer.with_device(move device)
+}
+
+/// Creates a hybrid rasterizer on an existing device.
+pub fn HybridRasterizer.with_device(
+    move device: ae.gpu.Device,
+) -> Result<HybridRasterizer, RasterError> {
+    let quad_library = match device.compile_wgsl(TIER_A_WGSL) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    let quad_pipeline = match device.create_render_pipeline(
+        quad_library,
+        ae.gpu.RenderEntryPoints {
+            vertex: "vs_main"
+            fragment: "fs_main"
+        },
+        ae.gpu.PixelFormat.Rgba32Float,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    let path_library = match device.compile_wgsl(TIER_B_WGSL) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    let path_pipeline = match device.create_compute_pipeline(path_library, "cs_main") {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    .Ok(HybridRasterizer {
+        device: device
+        quad_pipeline: quad_pipeline
+        path_pipeline: path_pipeline
+    })
+}
+
+/// Backend in use.
+pub fn HybridRasterizer.backend(rasterizer: HybridRasterizer) -> ae.gpu.BackendKind {
+    rasterizer.device.backend()
+}
+
+/// Device used by this rasterizer.
+pub fn HybridRasterizer.device(rasterizer: HybridRasterizer) -> view ae.gpu.Device {
+    rasterizer.device
+}
+
+/// Rasterizes a scene through live GPU Tier A/Tier B pipelines.
+pub fn HybridRasterizer.rasterize(
+    rasterizer: HybridRasterizer,
+    scene: DisplayScene,
+) -> Result<Image, RasterError> {
+    scene.validate()?
+    if rasterizer.device.backend() != ae.gpu.BackendKind.Metal {
+        return .Err(RasterError.Gpu(ae.gpu.GpuError.BackendUnavailable(
+            "hybrid raster execution is currently hardware-verified only on Metal; Vulkan execution is implemented behind Linux cfgs but untested",
+        )))
+    }
+    let usage = ae.gpu.TextureUsage.RENDER_TARGET
+        .union(ae.gpu.TextureUsage.COPY_SRC)
+        .union(ae.gpu.TextureUsage.COPY_DST)
+    let target = match rasterizer.device.create_texture(
+        ae.gpu.Extent3d.new(scene.width, scene.height, 1),
+        ae.gpu.PixelFormat.Rgba32Float,
+        usage,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    defer ae.gpu.Texture.release(move target)
+
+    // Initialize once up front so path-only scenes never read undefined texture
+    // memory and path/rect interleaving always composites over the background.
+    write_background_to_texture(rasterizer.device, mut target, scene)?
+    let batch: Vec<QuadInstanceData> = []
+    for command in scene.commands {
+        match command {
+            .SolidRect { rect, color, clip } => {
+                let clipped = effective_clip(clip, scene)
+                if clipped is .Some(clip_rect) && rect.intersection(clip_rect).is_some() {
+                    batch.push(QuadInstanceData.solid(rect, color, clip_rect))
+                }
+            }
+            .LinearGradientRect { rect, gradient, clip } => {
+                gradient.validate()?
+                let clipped = effective_clip(clip, scene)
+                if clipped is .Some(clip_rect) && rect.intersection(clip_rect).is_some() {
+                    batch.push(QuadInstanceData.gradient(rect, gradient, clip_rect))
+                }
+            }
+            .FillPath { path, fill_rule, color, clip } => {
+                if effective_clip(clip, scene).is_some() {
+                    rasterizer.flush_tier_a(scene, mut target, mut batch)?
+                    rasterizer.execute_tier_b(
+                        scene,
+                        mut target,
+                        path,
+                        fill_rule,
+                        color,
+                        clip,
+                    )?
+                }
+            }
+            .GlyphRun { .. } => {
+                // Glyph masks are produced and composited by the CPU Tier A
+                // atlas. Uploading them as GPU textures is a separate pipeline
+                // that this tier does not have; a silent CPU fallback inside a
+                // GPU scene would break the exact CPU/GPU equivalence contract.
+                return .Err(RasterError.Unsupported(
+                    "glyph runs rasterize through the CPU Tier A glyph atlas; the hybrid GPU path has no glyph mask pipeline yet",
+                ))
+            }
+            .Image { .. } => {
+                // Textured quads are a Tier A instanced batch that does not
+                // exist yet; the CPU reference rasterizer owns image blits.
+                return .Err(RasterError.Unsupported(
+                    "image blits rasterize on the CPU reference path; the hybrid GPU path has no texture pipeline yet",
+                ))
+            }
+            .RepeatedImage { .. } => {
+                return .Err(RasterError.Unsupported(
+                    "image blits rasterize on the CPU reference path; the hybrid GPU path has no texture pipeline yet",
+                ))
+            }
+            .BeginLayer => {
+                return .Err(RasterError.Unsupported(
+                    "opacity and filter layers rasterize on the CPU reference path; the hybrid GPU path has no offscreen layer pipeline yet",
+                ))
+            }
+            .EndLayer { .. } => {
+                return .Err(RasterError.Unsupported(
+                    "opacity and filter layers rasterize on the CPU reference path; the hybrid GPU path has no offscreen layer pipeline yet",
+                ))
+            }
+        }
+    }
+    rasterizer.flush_tier_a(scene, mut target, mut batch)?
+
+    let premul_bytes = match rasterizer.device.read_texture(target) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    let rgba = premul_srgb_to_rgba8(premul_bytes)?
+    Image.new(scene.width, scene.height, move rgba)
+}
+
+priv fn HybridRasterizer.flush_tier_a(
+    rasterizer: HybridRasterizer,
+    scene: DisplayScene,
+    mut target: ae.gpu.Texture,
+    mut batch: Vec<QuadInstanceData>,
+) -> Result<(), RasterError> {
+    if batch.is_empty() {
+        return .Ok(())
+    }
+    let instance_bytes: Vec<u8> = Vec.with_capacity(batch.len() * 96)
+    for instance in batch {
+        instance.encode_into(mut instance_bytes)
+    }
+    let instance_buffer = match rasterizer.device.create_buffer_with_data(
+        instance_bytes,
+        ae.gpu.BufferUsage.STORAGE_READ.union(ae.gpu.BufferUsage.VERTEX),
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    defer ae.gpu.Buffer.release(move instance_buffer)
+    let viewport: [f32; 4] = [
+        exact_u32_to_f32(scene.width),
+        exact_u32_to_f32(scene.height),
+        0.0,
+        0.0,
+    ]
+    let viewport_bytes: Vec<u8> = Vec.with_capacity(16)
+    for value in viewport {
+        push_f32(mut viewport_bytes, value)
+    }
+    let viewport_buffer = match rasterizer.device.create_buffer_with_data(
+        viewport_bytes,
+        ae.gpu.BufferUsage.STORAGE_READ,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    defer ae.gpu.Buffer.release(move viewport_buffer)
+    if batch.len() > std.u32.MAX.to_u64() {
+        return .Err(RasterError.Validation(
+            "too many quad instances for one GPU draw",
+        ))
+    }
+    let instance_count = batch.len().to_u32()
+    let bindings: [ae.gpu.BufferBinding; 2] = [
+        ae.gpu.BufferBinding {
+            buffer: instance_buffer
+            offset: 0
+            index: 0
+        },
+        ae.gpu.BufferBinding {
+            buffer: viewport_buffer
+            offset: 0
+            index: 1
+        },
+    ]
+    match rasterizer.device.execute_render_pass(ae.gpu.RenderPassDesc {
+        pipeline: rasterizer.quad_pipeline
+        target: target
+        clear_color: .None
+        vertex_buffers: bindings
+        draw: ae.gpu.DrawCommand {
+            topology: ae.gpu.PrimitiveTopology.TriangleList
+            first_vertex: 0
+            vertex_count: 3
+            instance_count: instance_count
+        }
+    }) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    batch.clear()
+    .Ok(())
+}
+
+priv fn HybridRasterizer.execute_tier_b(
+    rasterizer: HybridRasterizer,
+    scene: DisplayScene,
+    mut target: ae.gpu.Texture,
+    path: Path,
+    fill_rule: FillRule,
+    color: LinearColor,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    let clip_rect = match effective_clip(clip, scene) {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?
+    if segments.is_empty() {
+        return .Ok(())
+    }
+    if rasterizer.device.backend() != ae.gpu.BackendKind.Metal {
+        return .Err(RasterError.Gpu(ae.gpu.GpuError.BackendUnavailable(
+            "Tier B sparse-strip compute execution requires a tested Metal backend in this milestone",
+        )))
+    }
+    let linear = match rasterizer.device.read_texture(target) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    let prepared = prepare_strip_jobs(scene.width, scene.height, segments)?
+    if prepared.job_count == 0 {
+        return .Ok(())
+    }
+
+    let params: Vec<u8> = Vec.with_capacity(64)
+    let geometry_params: [f32; 4] = [
+        exact_u32_to_f32(scene.width),
+        exact_u32_to_f32(scene.height),
+        exact_u32_to_f32(prepared.tile_width),
+        exact_u32_to_f32(prepared.strip_height),
+    ]
+    for value in geometry_params {
+        push_f32(mut params, value)
+    }
+    let even_odd = if fill_rule == FillRule.EvenOdd { 1.0 } else { 0.0 }
+    let sampling_params: [f32; 4] = [
+        exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS),
+        even_odd,
+        0.0,
+        0.0,
+    ]
+    for value in sampling_params {
+        push_f32(mut params, value)
+    }
+    let color_params: [f32; 4] = [color.r, color.g, color.b, color.a]
+    for value in color_params {
+        push_f32(mut params, value)
+    }
+    let clip_params: [f32; 4] = [clip_rect.x0, clip_rect.y0, clip_rect.x1, clip_rect.y1]
+    for value in clip_params {
+        push_f32(mut params, value)
+    }
+
+    let params_buffer = match rasterizer.device.create_buffer_with_data(
+        params,
+        ae.gpu.BufferUsage.STORAGE_READ,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    defer ae.gpu.Buffer.release(move params_buffer)
+    let edges_buffer = match rasterizer.device.create_buffer_with_data(
+        prepared.edge_bytes,
+        ae.gpu.BufferUsage.STORAGE_READ,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    defer ae.gpu.Buffer.release(move edges_buffer)
+    let jobs_buffer = match rasterizer.device.create_buffer_with_data(
+        prepared.job_bytes,
+        ae.gpu.BufferUsage.STORAGE_READ,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    defer ae.gpu.Buffer.release(move jobs_buffer)
+    let strip_buffer = match rasterizer.device.create_buffer_with_data(
+        prepared.strip_edge_bytes,
+        ae.gpu.BufferUsage.STORAGE_READ,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    defer ae.gpu.Buffer.release(move strip_buffer)
+    let framebuffer_buffer = match rasterizer.device.create_buffer_with_data(
+        linear,
+        ae.gpu.BufferUsage.STORAGE_WRITE.union(ae.gpu.BufferUsage.COPY_SRC),
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    defer ae.gpu.Buffer.release(move framebuffer_buffer)
+
+    let bindings: [ae.gpu.BufferBinding; 5] = [
+        ae.gpu.BufferBinding {
+            buffer: params_buffer
+            offset: 0
+            index: 0
+        },
+        ae.gpu.BufferBinding {
+            buffer: edges_buffer
+            offset: 0
+            index: 1
+        },
+        ae.gpu.BufferBinding {
+            buffer: jobs_buffer
+            offset: 0
+            index: 2
+        },
+        ae.gpu.BufferBinding {
+            buffer: strip_buffer
+            offset: 0
+            index: 3
+        },
+        ae.gpu.BufferBinding {
+            buffer: framebuffer_buffer
+            offset: 0
+            index: 4
+        },
+    ]
+    if prepared.job_count > std.u32.MAX.to_u64() {
+        return .Err(RasterError.Validation(
+            "too many sparse-strip GPU jobs",
+        ))
+    }
+    let job_count = prepared.job_count.to_u32()
+    match rasterizer.device.execute_compute(ae.gpu.ComputeDispatch {
+        pipeline: rasterizer.path_pipeline
+        bindings: bindings
+        threads: ae.gpu.Extent3d.new(job_count, 1, 1)
+        threads_per_workgroup: ae.gpu.Extent3d.new(1, 1, 1)
+    }) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+
+    let readback = match rasterizer.device.read_buffer(
+        framebuffer_buffer,
+        0,
+        linear.len(),
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    linear = readback
+    match rasterizer.device.write_texture(mut target, linear) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    .Ok(())
+}
+
+@derive(Eq)
+priv struct QuadInstanceData {
+    values: [f32; 24]
+}
+
+/// Builds the 24-float instance payload for a solid snapped rectangle.
+priv fn QuadInstanceData.solid(
+    rect: Rect,
+    color: LinearColor,
+    clip: Rect,
+) -> QuadInstanceData {
+    let snapped = rect.pixel_snap()
+    let values: [f32; 24] = [0.0; 24]
+    values[0] = snapped.x0
+    values[1] = snapped.y0
+    values[2] = snapped.x1
+    values[3] = snapped.y1
+    values[4] = color.r
+    values[5] = color.g
+    values[6] = color.b
+    values[7] = color.a
+    values[8] = color.r
+    values[9] = color.g
+    values[10] = color.b
+    values[11] = color.a
+    values[12] = 0.0
+    values[13] = 0.0
+    values[14] = 1.0
+    values[15] = 0.0
+    values[16] = clip.x0
+    values[17] = clip.y0
+    values[18] = clip.x1
+    values[19] = clip.y1
+    values[20] = 0.0
+    QuadInstanceData { values: values }
+}
+
+/// Builds the 24-float instance payload for a linear-gradient snapped rectangle.
+priv fn QuadInstanceData.gradient(
+    rect: Rect,
+    gradient: LinearGradient,
+    clip: Rect,
+) -> QuadInstanceData {
+    let snapped = rect.pixel_snap()
+    let values: [f32; 24] = [0.0; 24]
+    values[0] = snapped.x0
+    values[1] = snapped.y0
+    values[2] = snapped.x1
+    values[3] = snapped.y1
+    values[4] = gradient.start_color.r
+    values[5] = gradient.start_color.g
+    values[6] = gradient.start_color.b
+    values[7] = gradient.start_color.a
+    values[8] = gradient.end_color.r
+    values[9] = gradient.end_color.g
+    values[10] = gradient.end_color.b
+    values[11] = gradient.end_color.a
+    values[12] = gradient.x0
+    values[13] = gradient.y0
+    values[14] = gradient.x1
+    values[15] = gradient.y1
+    values[16] = clip.x0
+    values[17] = clip.y0
+    values[18] = clip.x1
+    values[19] = clip.y1
+    values[20] = 1.0
+    values[21] = if gradient.interpolation == ColorSpace.Srgb {
+        1.0
+    } else {
+        0.0
+    }
+    values[22] = gradient.start_pos
+    values[23] = gradient.end_pos
+    QuadInstanceData { values: values }
+}
+
+priv fn QuadInstanceData.encode_into(
+    instance: QuadInstanceData,
+    mut out: Vec<u8>,
+) {
+    for value in instance.values {
+        push_f32(mut out, value)
+    }
+}
+
+priv struct PreparedStripJobs {
+    edge_bytes: Vec<u8>
+    job_bytes: Vec<u8>
+    strip_edge_bytes: Vec<u8>
+    job_count: u64
+    tile_width: u32
+    strip_height: u32
+}
+
+priv fn prepare_strip_jobs(
+    width: u32,
+    height: u32,
+    segments: [LineSegment],
+) -> Result<PreparedStripJobs, RasterError> {
+    let tile_width: u32 = 16
+    let strip_height: u32 = 4
+    let edge_bytes: Vec<u8> = Vec.with_capacity(segments.len() * 16)
+    for segment in segments {
+        push_f32(mut edge_bytes, segment.from.x)
+        push_f32(mut edge_bytes, segment.from.y)
+        push_f32(mut edge_bytes, segment.to.x)
+        push_f32(mut edge_bytes, segment.to.y)
+    }
+
+    let strip_count = std.u32.saturating_add(height, strip_height - 1) / strip_height
+    let tile_count = std.u32.saturating_add(width, tile_width - 1) / tile_width
+    let job_bytes: Vec<u8> = []
+    let strip_edge_bytes: Vec<u8> = []
+    let job_count: u64 = 0
+    for strip in 0..strip_count {
+        let strip_y0 = exact_u32_to_f32(strip) * exact_u32_to_f32(strip_height)
+        let strip_y1 = std.f32.min(
+            strip_y0 + exact_u32_to_f32(strip_height),
+            exact_u32_to_f32(height),
+        )
+        let first_index = strip_edge_bytes.len() / 4
+        let count: u32 = 0
+        for edge_index in 0..segments.len() {
+            let segment = segments[edge_index]
+            let edge_y0 = std.f32.min(segment.from.y, segment.to.y)
+            let edge_y1 = std.f32.max(segment.from.y, segment.to.y)
+            if edge_y1 >= strip_y0 && edge_y0 <= strip_y1 {
+                if edge_index > std.u32.MAX.to_u64() {
+                    return .Err(RasterError.Validation(
+                        "sparse-strip edge index exceeds u32",
+                    ))
+                }
+                push_u32(mut strip_edge_bytes, edge_index.to_u32())
+                count += 1
+            }
+        }
+        if count == 0 {
+            continue
+        }
+        for tile in 0..tile_count {
+            if first_index > std.u32.MAX.to_u64() {
+                return .Err(RasterError.Validation(
+                    "sparse-strip edge-reference index exceeds u32",
+                ))
+            }
+            push_u32(mut job_bytes, tile * tile_width)
+            push_u32(mut job_bytes, strip * strip_height)
+            push_u32(mut job_bytes, first_index.to_u32())
+            push_u32(mut job_bytes, count)
+            job_count += 1
+        }
+    }
+    .Ok(PreparedStripJobs {
+        edge_bytes: edge_bytes
+        job_bytes: job_bytes
+        strip_edge_bytes: strip_edge_bytes
+        job_count: job_count
+        tile_width: tile_width
+        strip_height: strip_height
+    })
+}
+
+priv fn effective_clip(clip: Option<Rect>, scene: DisplayScene) -> Option<Rect> {
+    let bounds = scene.bounds()
+    if bounds.is_empty() {
+        return .None
+    }
+    match clip {
+        .Some(value) => value.intersection(bounds)
+        .None => .Some(bounds)
+    }
+}
+
+priv fn write_background_to_texture(
+    device: ae.gpu.Device,
+    mut target: ae.gpu.Texture,
+    scene: DisplayScene,
+) -> Result<(), RasterError> {
+    let background = PremulLinearColor.from_straight(scene.background)
+    let pixel_count = match checked_mul_u64(
+        scene.width.to_u64(),
+        scene.height.to_u64(),
+    ) {
+        .Some(value) => value
+        .None => return .Err(RasterError.Validation(
+            "scene pixel count overflows usize",
+        ))
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(pixel_count * 16)
+    for _ in 0..pixel_count {
+        push_f32(mut bytes, background.r)
+        push_f32(mut bytes, background.g)
+        push_f32(mut bytes, background.b)
+        push_f32(mut bytes, background.a)
+    }
+    match device.write_texture(mut target, bytes) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(gpu_failure(error))
+    }
+}
+
+priv fn premul_srgb_to_rgba8(encoded: [u8]) -> Result<Vec<u8>, RasterError> {
+    // The hybrid framebuffer holds sRGB-encoded premultiplied values, so
+    // readback only un-premultiplies and quantizes; no transfer applies.
+    if encoded.len() % 16 != 0 {
+        return .Err(RasterError.Validation(
+            "premultiplied sRGB framebuffer byte length is not vec4-aligned",
+        ))
+    }
+    let out: Vec<u8> = Vec.with_capacity((encoded.len() / 16) * 4)
+    for texel_index in 0..(encoded.len() / 16) {
+        let start = texel_index * 16
+        let values: [f32; 4] = [
+            std.f32.from_bits(std.bytes.load_u32_le(encoded, start)),
+            std.f32.from_bits(std.bytes.load_u32_le(encoded, start + 4)),
+            std.f32.from_bits(std.bytes.load_u32_le(encoded, start + 8)),
+            std.f32.from_bits(std.bytes.load_u32_le(encoded, start + 12)),
+        ]
+        let alpha = std.f32.clamp(values[3], 0.0, 1.0)
+        let straight_r = if alpha <= 0.0 { 0.0 } else { values[0] / alpha }
+        let straight_g = if alpha <= 0.0 { 0.0 } else { values[1] / alpha }
+        let straight_b = if alpha <= 0.0 { 0.0 } else { values[2] / alpha }
+        out.push(quantize_u8(std.f32.clamp(straight_r, 0.0, 1.0)))
+        out.push(quantize_u8(std.f32.clamp(straight_g, 0.0, 1.0)))
+        out.push(quantize_u8(std.f32.clamp(straight_b, 0.0, 1.0)))
+        out.push(quantize_u8(alpha))
+    }
+    .Ok(out)
+}
+
+priv fn push_f32(mut out: Vec<u8>, value: f32) {
+    out.push_u32_le(std.f32.to_bits(value))
+}
+
+priv fn push_u32(mut out: Vec<u8>, value: u32) {
+    out.push_u32_le(value)
+}
+
+// ---------------------------------------------------------------------------
+// Ported unit tests
+// ---------------------------------------------------------------------------
+
+priv fn check_wgsl_compiles(source: str) -> Result<(), RasterError> {
+    match ae.shader.parse_wgsl(source) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(RasterError.Validation("$err"))
+    }
+    match ae.shader.compile_wgsl_to_msl(source) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(RasterError.Validation("$err"))
+    }
+    .Ok(())
+}
+
+priv fn abs_diff_u8(left: u8, right: u8) -> u8 {
+    if left > right { left - right } else { right - left }
+}
+
+test "tier_a_and_tier_b_wgsl_compile_cleanly" {
+    check_wgsl_compiles(TIER_A_WGSL)?
+    check_wgsl_compiles(TIER_B_WGSL)?
+}
+
+priv fn assert_cpu_gpu_within_one_lsb(scene: DisplayScene) -> Result<u8, RasterError> {
+    let cpu = CpuRasterizer.new().rasterize(scene)?
+    let gpu = HybridRasterizer.new()?.rasterize(scene)?
+    let max_delta: u8 = 0
+    for index in 0..cpu.pixels.len() {
+        let delta = abs_diff_u8(cpu.pixels[index], gpu.pixels[index])
+        if delta > max_delta {
+            max_delta = delta
+        }
+        assert delta <= 1
+    }
+    .Ok(max_delta)
+}
+
+@target(os: "macos")
+test "live_metal_hybrid_matches_cpu_within_one_lsb" {
+    let red = LinearColor.new(1.0, 0.0, 0.0, 1.0)?
+    let blue = LinearColor.new(0.0, 0.0, 1.0, 1.0)?
+    let green = LinearColor.new(0.0, 0.5, 0.0, 1.0)?
+    let builder = Path.builder()
+    builder.move_to(34.0, 8.0)?
+    builder.line_to(58.0, 32.0)?
+    builder.line_to(34.0, 56.0)?
+    builder.close()
+    let scene = DisplayScene.new(
+        64,
+        64,
+        LinearColor.WHITE,
+        [
+            DisplayCommand.SolidRect {
+                rect: Rect.new(4.0, 4.0, 18.0, 18.0)?
+                color: red
+                clip: .None
+            },
+            DisplayCommand.LinearGradientRect {
+                rect: Rect.new(4.0, 24.0, 28.0, 58.0)?
+                gradient: LinearGradient {
+                    x0: 4.0
+                    y0: 24.0
+                    x1: 28.0
+                    y1: 24.0
+                    start_color: green
+                    end_color: blue
+                    start_pos: 0.0
+                    end_pos: 1.0
+                    interpolation: ColorSpace.LinearSrgb
+                }
+                clip: .None
+            },
+            DisplayCommand.FillPath {
+                path: builder.finish()
+                fill_rule: FillRule.NonZero
+                color: red
+                clip: .None
+            },
+        ],
+    )?
+    let cpu = CpuRasterizer.new().rasterize(scene)?
+    let hybrid = HybridRasterizer.new()?
+    let gpu = hybrid.rasterize(scene)?
+    assert cpu.width == gpu.width
+    assert cpu.height == gpu.height
+    let max_delta: u8 = 0
+    let pixel_total: u64 = 64 * 64
+    let channel_count: u64 = 4
+    for pixel_index in 0..pixel_total {
+        for channel in 0..channel_count {
+            let index = pixel_index * 4 + channel
+            let delta = abs_diff_u8(cpu.pixels[index], gpu.pixels[index])
+            if delta > max_delta {
+                max_delta = delta
+            }
+        }
+    }
+    assert max_delta <= 1
+}
+
+@target(os: "macos")
+test "live_metal_path_only_scene_has_background_and_matches_cpu" {
+    let builder = Path.builder()
+    builder.move_to(2.0, 2.0)?
+    builder.line_to(14.0, 2.0)?
+    builder.line_to(8.0, 14.0)?
+    builder.close()
+    let scene = DisplayScene.new(
+        16,
+        16,
+        LinearColor.WHITE,
+        [DisplayCommand.FillPath {
+            path: builder.finish()
+            fill_rule: FillRule.NonZero
+            color: LinearColor.BLACK
+            clip: .None
+        }],
+    )?
+    let cpu = CpuRasterizer.new().rasterize(scene)?
+    let gpu = HybridRasterizer.new()?.rasterize(scene)?
+    assert cpu.pixel(0, 0) == .Some([255, 255, 255, 255])
+    assert gpu.pixel(0, 0) == .Some([255, 255, 255, 255])
+    let max_delta: u8 = 0
+    for index in 0..cpu.pixels.len() {
+        let delta = abs_diff_u8(cpu.pixels[index], gpu.pixels[index])
+        if delta > max_delta {
+            max_delta = delta
+        }
+    }
+    assert max_delta <= 1
+}
+
+@target(os: "macos")
+test "live_metal_fractional_rect_clip_intersection_matches_cpu" {
+    let color = LinearColor.new(0.8, 0.2, 0.1, 0.75)?
+    let scene = DisplayScene.new(
+        12,
+        9,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.SolidRect {
+            rect: Rect.new(1.31, 0.74, 10.87, 8.19)?
+            color: color
+            clip: .Some(Rect.new(2.62, 1.43, 8.71, 7.66)?)
+        }],
+    )?
+    let max_delta = assert_cpu_gpu_within_one_lsb(scene)?
+    assert max_delta <= 1
+}
+
+@target(os: "macos")
+test "live_metal_interleaved_fractional_clip_alpha_matches_cpu" {
+    let builder = Path.builder()
+    builder.move_to(1.2, 2.3)?
+    builder.line_to(14.8, 1.4)?
+    builder.line_to(11.6, 13.9)?
+    builder.close()
+    let scene = DisplayScene.new(
+        17,
+        15,
+        LinearColor.TRANSPARENT,
+        [
+            DisplayCommand.FillPath {
+                path: builder.finish()
+                fill_rule: FillRule.NonZero
+                color: LinearColor.new(0.9, 0.1, 0.0, 0.4)?
+                clip: .None
+            },
+            DisplayCommand.SolidRect {
+                rect: Rect.new(2.27, 3.41, 15.83, 13.78)?
+                color: LinearColor.new(0.0, 0.25, 0.9, 0.55)?
+                clip: .Some(Rect.new(4.13, 2.66, 12.47, 11.29)?)
+            },
+        ],
+    )?
+    let max_delta = assert_cpu_gpu_within_one_lsb(scene)?
+    assert max_delta <= 1
+}
+
+@target(os: "macos")
+test "live_metal_transparent_overlapping_alpha_matches_cpu" {
+    let red_half = LinearColor.new(1.0, 0.0, 0.0, 0.5)?
+    let blue_half = LinearColor.new(0.0, 0.0, 1.0, 0.5)?
+    let scene = DisplayScene.new(
+        24,
+        24,
+        LinearColor.TRANSPARENT,
+        [
+            DisplayCommand.SolidRect {
+                rect: Rect.new(2.25, 2.25, 17.75, 17.75)?
+                color: red_half
+                clip: .None
+            },
+            DisplayCommand.SolidRect {
+                rect: Rect.new(8.25, 6.25, 21.75, 20.75)?
+                color: blue_half
+                clip: .None
+            },
+        ],
+    )?
+    let max_delta = assert_cpu_gpu_within_one_lsb(scene)?
+    assert max_delta <= 1
+}
+
+@target(os: "macos")
+test "live_metal_interleaved_alpha_path_rect_path_matches_cpu" {
+    let first = Path.builder()
+    first.move_to(2.2, 2.4)?
+    first.line_to(21.8, 4.1)?
+    first.line_to(9.0, 19.8)?
+    // Deliberately not closed: filling must implicitly close this subpath.
+    let second = Path.builder()
+    second.move_to(14.0, 3.0)?
+    second.line_to(23.0, 13.5)?
+    second.line_to(12.5, 22.0)?
+    second.line_to(8.5, 11.0)?
+    second.close()
+    let scene = DisplayScene.new(
+        26,
+        26,
+        LinearColor.TRANSPARENT,
+        [
+            DisplayCommand.FillPath {
+                path: first.finish()
+                fill_rule: FillRule.NonZero
+                color: LinearColor.new(1.0, 0.15, 0.0, 0.45)?
+                clip: .None
+            },
+            DisplayCommand.SolidRect {
+                rect: Rect.new(5.5, 5.5, 19.5, 18.5)?
+                color: LinearColor.new(0.0, 0.2, 1.0, 0.5)?
+                clip: .None
+            },
+            DisplayCommand.FillPath {
+                path: second.finish()
+                fill_rule: FillRule.NonZero
+                color: LinearColor.new(0.0, 0.8, 0.2, 0.35)?
+                clip: .None
+            },
+        ],
+    )?
+    let max_delta = assert_cpu_gpu_within_one_lsb(scene)?
+    assert max_delta <= 1
+}
+
+@target(os: "macos")
+test "live_metal_clipped_even_odd_self_intersecting_path_matches_cpu" {
+    let star = Path.builder()
+    star.move_to(4.0, 13.0)?
+    star.line_to(24.0, 13.0)?
+    star.line_to(8.0, 24.0)?
+    star.line_to(14.0, 3.0)?
+    star.line_to(20.0, 24.0)?
+    // Open self-intersecting contour is implicitly closed for filling.
+    let scene = DisplayScene.new(
+        28,
+        28,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.FillPath {
+            path: star.finish()
+            fill_rule: FillRule.EvenOdd
+            color: LinearColor.new(0.9, 0.3, 0.1, 0.7)?
+            clip: .Some(Rect.new(6.25, 5.5, 22.75, 21.25)?)
+        }],
+    )?
+    let max_delta = assert_cpu_gpu_within_one_lsb(scene)?
+    assert max_delta <= 1
+}
+
+@target(os: "macos")
+test "live_metal_missing_and_extra_geometry_are_observably_compared" {
+    let base = DisplayScene.new(
+        20,
+        20,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.SolidRect {
+            rect: Rect.new(2.0, 2.0, 18.0, 18.0)?
+            color: LinearColor.new(0.2, 0.4, 1.0, 0.4)?
+            clip: .None
+        }],
+    )?
+    let triangle = Path.builder()
+    triangle.move_to(8.0, 5.0)?
+    triangle.line_to(17.0, 15.0)?
+    triangle.line_to(4.0, 15.0)?
+    triangle.close()
+    let commands = base.commands.clone()
+    commands.push(DisplayCommand.FillPath {
+        path: triangle.finish()
+        fill_rule: FillRule.NonZero
+        color: LinearColor.new(1.0, 0.0, 0.0, 0.6)?
+        clip: .None
+    })
+    let with_extra = DisplayScene.new(
+        20,
+        20,
+        LinearColor.TRANSPARENT,
+        move commands,
+    )?
+    let base_cpu = CpuRasterizer.new().rasterize(base)?
+    let extra_cpu = CpuRasterizer.new().rasterize(with_extra)?
+    assert base_cpu.pixel(12, 12) != extra_cpu.pixel(12, 12)
+    assert base_cpu.pixel(1, 1) == extra_cpu.pixel(1, 1)
+    let _ = assert_cpu_gpu_within_one_lsb(base)?
+    let _ = assert_cpu_gpu_within_one_lsb(with_extra)?
+}
+
+@target(os: "macos")
+test "live_metal_empty_offscreen_and_disjoint_clips_render_zero_pixels_matching_cpu" {
+    let red = LinearColor.new(1.0, 0.0, 0.0, 1.0)?
+    let blue = LinearColor.new(0.0, 0.0, 1.0, 1.0)?
+    let empty_clip: Option<Rect> = .Some(Rect.new(0.0, 0.0, 0.0, 0.0)?)
+    let offscreen_clip: Option<Rect> = .Some(Rect.new(100.0, 100.0, 120.0, 120.0)?)
+    let disjoint_clip: Option<Rect> = .Some(Rect.new(10.0, 10.0, 14.0, 14.0)?)
+
+    let tri = Path.builder()
+    tri.move_to(2.0, 2.0)?
+    tri.line_to(14.0, 2.0)?
+    tri.line_to(8.0, 14.0)?
+    tri.close()
+    let tri_path = tri.finish()
+
+    let scenes: Vec<DisplayScene> = []
+    scenes.push(DisplayScene.new(
+        16,
+        16,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.SolidRect {
+            rect: Rect.new(2.0, 2.0, 14.0, 14.0)?
+            color: red
+            clip: empty_clip
+        }],
+    )?)
+    scenes.push(DisplayScene.new(
+        16,
+        16,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.SolidRect {
+            rect: Rect.new(2.0, 2.0, 14.0, 14.0)?
+            color: red
+            clip: offscreen_clip
+        }],
+    )?)
+    scenes.push(DisplayScene.new(
+        16,
+        16,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.SolidRect {
+            rect: Rect.new(2.0, 2.0, 6.0, 6.0)?
+            color: red
+            clip: disjoint_clip
+        }],
+    )?)
+    scenes.push(DisplayScene.new(
+        16,
+        16,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.LinearGradientRect {
+            rect: Rect.new(2.0, 2.0, 14.0, 14.0)?
+            gradient: LinearGradient {
+                x0: 2.0
+                y0: 2.0
+                x1: 14.0
+                y1: 14.0
+                start_color: red
+                end_color: blue
+                start_pos: 0.0
+                end_pos: 1.0
+                interpolation: ColorSpace.LinearSrgb
+            }
+            clip: empty_clip
+        }],
+    )?)
+    scenes.push(DisplayScene.new(
+        16,
+        16,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.FillPath {
+            path: tri_path.clone()
+            fill_rule: FillRule.NonZero
+            color: red
+            clip: empty_clip
+        }],
+    )?)
+    scenes.push(DisplayScene.new(
+        16,
+        16,
+        LinearColor.TRANSPARENT,
+        [DisplayCommand.FillPath {
+            path: tri_path
+            fill_rule: FillRule.NonZero
+            color: red
+            clip: offscreen_clip
+        }],
+    )?)
+
+    let cpu = CpuRasterizer.new()
+    let gpu = HybridRasterizer.new()?
+    for scene in scenes {
+        let cpu_img = cpu.rasterize(scene)?
+        let gpu_img = gpu.rasterize(scene)?
+        assert cpu_img.pixels == gpu_img.pixels
+        for byte in gpu_img.pixels {
+            assert byte == 0
+        }
+    }
+}

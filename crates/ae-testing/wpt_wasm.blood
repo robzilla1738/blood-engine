@@ -1,0 +1,1114 @@
+namespace ae.testing.wpt_wasm
+
+//! Deterministic WPT `/wasm/jsapi` runner over the engine's `WebAssembly`
+//! JavaScript namespace.
+//!
+//! Spec: WebAssembly JS API §2 (`WebAssembly` namespace, `Module`, `Instance`,
+//! `Memory`, `Table`, `Global`, `compile`, `instantiate`, `validate`) executed by
+//! `ae.js.vm.Realm` over the engine's available JS surface.
+//!
+//! Ported from `crates/ae-testing/src/wpt_wasm.rs`.
+//!
+//! A run is one fresh realm per test file. The runner evaluates the
+//! testharness-compatible prelude from `ae.testing.wpt_dom`, then every
+//! `// META: script=` include in source order, then the `.any.js` file itself.
+//! The prelude records subtest rows in `__wpt.results`; the runner reads them
+//! back with `JSON.stringify` and parses them with `ae-specgen`, so a harness
+//! bug cannot silently become a pass.
+//!
+//! Includes are resolved lexically under the corpus root, the same rule the WPT
+//! server uses: a `/`-leading URL is root-relative, anything else is relative to
+//! the test file, and a resolved path that would climb out of the root, a remote
+//! URL, and a missing file are recorded with an explicit status. Nothing is
+//! fetched.
+//!
+//! Status policy, applied uniformly to every row:
+//! * `PASS` — the prelude completed the subtest without an exception.
+//! * `FAIL` — an assertion failed, a promise rejected, or an async test did not
+//!   settle.
+//! * `ERROR` — the harness itself could not run the subtest: an exception
+//!   escaped a script block, an include failed to evaluate, or the results were
+//!   unreadable.
+//! * `UNSUPPORTED` — the row needs a surface the engine lacks. A `FAIL`/`ERROR`
+//!   whose error names a missing global or callable (`ReferenceError: X is not
+//!   defined`, `TypeError: X is not a function`) is reclassified here, so the
+//!   gap is counted instead of being mixed into assertion failures.
+//!
+//! `.html` files are listed with one `UNSUPPORTED` row each: they construct
+//! cross-realm `Window` objects and iframes, and this harness deliberately runs
+//! no browser. Files under a `resources/` directory and the shared WPT helpers
+//! (`wasm-module-builder.js`, `assertions.js`, ...) are support code, not test
+//! rows, and are only evaluated when a test names them in `META: script`.
+//!
+//! Blood arena VM adaptation: `ae-js-vm` does not install the `WebAssembly`
+//! JavaScript globals (nor the full DOM prelude surface), so tests that need
+//! them fail honestly in the realm and are classified as `UNSUPPORTED`/`ERROR`
+//! rows by the same rules as the Rust runner. No status is fabricated.
+//!
+//! The harness is in-process and offline: the realm's wall clock is never read,
+//! frames are never requested, timers are not pumped, and every file gets a
+//! finite bytecode budget so a runaway test becomes a host row rather than a
+//! hang.
+
+/// Harness identity written into every report.
+pub const HARNESS_NAME: str = "aux-engine/wpt-wasm-jsapi-testharness"
+
+/// Per-file bytecode budget for one evaluated script.
+///
+/// A WPT JS-API test is a few thousand bytecodes; the largest generated file in
+/// this corpus is under one million. The budget is deliberately finite and
+/// deterministic: a test that loops on an unsupported path becomes a visible
+/// host-error row instead of a wall-clock hang, and the remaining rows keep
+/// their measured status.
+pub const INSTRUCTION_FUEL: u64 = 5_000_000
+
+/// The engine-owned testharness-compatible prelude, shared with the DOM runner.
+///
+/// It is installed as a property bag on `window`; this runner aliases
+/// `window` to the realm global before evaluating the test file.
+pub const HARNESS_PRELUDE: str = ae.testing.wpt_dom.HARNESS_PRELUDE
+
+/// Shared WPT helper scripts that are support code, not test rows.
+///
+/// They are still loaded from the corpus when a selected test names them in a
+/// `META: script=` directive; this list only keeps a bare directory discovery
+/// from scoring them as tests.
+priv const HELPERS: [str; 7] = [
+    "assertions.js",
+    "bad-imports.js",
+    "helper.js",
+    "instanceTestFactory.js",
+    "polyfill.js",
+    "testharness-additions.js",
+    "wasm-module-builder.js",
+]
+
+/// Selection and output options for one run.
+@derive(Eq)
+pub struct RunOptions {
+    /// Corpus directory or a single test file.
+    pub tests: str
+    /// Root that a `/`-leading `META: script=` URL resolves against.
+    ///
+    /// A WPT checkout root is usually a parent of the selected test directory
+    /// (`.../wpt` for `.../wpt/wasm/jsapi`), so it is supplied separately. `None`
+    /// resolves root-relative includes against `tests`.
+    pub url_root: Option<str>
+    /// Only select files whose corpus-relative path contains this substring.
+    pub filter: Option<str>
+    /// Select at most this many files after filtering, in sorted path order.
+    pub limit: Option<u64>
+}
+
+// One subtest row produced by a test file.
+//
+// Rust defines `pub type SubtestRow = SubtestResult`; Blood has no struct-type
+// alias, so the functions and fields below name the underlying
+// `ae.testing.wpt_dom.SubtestResult` directly.
+
+/// One executed (or deliberately not executed) test file.
+@derive(Eq)
+pub struct FileResult {
+    /// Path relative to the `--tests` root, with `/` separators.
+    pub path: str
+    /// Number of `META: script=` includes read from the corpus and evaluated.
+    pub executed_externals: u64
+    /// Every include named by the file, in source order, with its outcome.
+    pub externals: Vec<ae.testing.wpt_dom.ExternalScript>
+    /// Structural notes: skipped includes, skipped scripts, an empty file.
+    pub notes: Vec<str>
+    /// Subtest rows in registration order, followed by harness rows.
+    pub subtests: Vec<ae.testing.wpt_dom.SubtestResult>
+}
+
+/// Count of rows with `status`.
+pub fn FileResult.count(
+    file: FileResult,
+    status: ae.testing.wpt_dom.SubtestStatus,
+) -> u64 {
+    let count: u64 = 0
+    for row in file.subtests {
+        if row.status == status {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Run-wide totals.
+@derive(Copy, Eq, Default)
+pub struct RunTotals {
+    /// Files selected by the filter and limit.
+    pub files_selected: u64
+    /// Files whose test source was evaluated.
+    pub files_executed: u64
+    /// Files that produced at least one subtest row.
+    pub files_with_subtests: u64
+    /// Total subtest rows.
+    pub subtests: u64
+    /// `PASS` rows.
+    pub pass: u64
+    /// `FAIL` rows.
+    pub fail: u64
+    /// `ERROR` rows.
+    pub error: u64
+    /// `UNSUPPORTED` rows.
+    pub unsupported: u64
+}
+
+/// One unsupported API named by at least one unsupported row.
+@derive(Eq)
+pub struct MissingApi {
+    /// Global or callable name extracted from the diagnostic.
+    pub name: str
+    /// Number of rows naming it.
+    pub occurrences: u64
+    /// Files containing those rows.
+    pub files: Vec<str>
+}
+
+/// A complete run.
+@derive(Eq)
+pub struct RunReport {
+    /// Corpus path as supplied.
+    pub tests: str
+    /// Filter as supplied.
+    pub filter: Option<str>
+    /// Limit as supplied.
+    pub limit: Option<u64>
+    /// Run-wide totals.
+    pub totals: RunTotals
+    /// Per-directory status counts, sorted by directory key.
+    pub directories: Map<str, ae.testing.wpt_dom.DirectoryCounts>
+    /// Missing APIs named by unsupported rows.
+    pub missing_apis: Vec<MissingApi>
+    /// File rows in sorted path order.
+    pub files: Vec<FileResult>
+}
+
+/// A failure that invalidates the whole run (not a test row).
+@derive(Eq)
+pub enum WptWasmError {
+    /// The `--tests` path does not exist or is not readable.
+    Root(str)
+    /// A file or directory could not be read.
+    Io {
+        /// Path involved.
+        path: str
+        /// Underlying message.
+        message: str
+    }
+    /// The harness result JSON could not be parsed.
+    Json(str)
+}
+
+impl std.Show for WptWasmError {
+    pub fn show(err: WptWasmError, mut out: str) {
+        match err {
+            .Root(path) => {
+                out.push("cannot read tests path ")
+                out.push(path)
+            }
+            .Io { path, message } => {
+                out.push(path)
+                out.push(": ")
+                out.push(message)
+            }
+            .Json(message) => {
+                out.push("harness results: ")
+                out.push(message)
+            }
+        }
+    }
+}
+
+/// Blood counterpart of Rust `impl From<JsonError> for WptWasmError`.
+pub fn WptWasmError.from_json(error: ae.specgen.JsonError) -> WptWasmError {
+    WptWasmError.Json(std.text.show(error))
+}
+
+/// One include named by a test, with what became of it.
+priv struct ResolvedInclude {
+    script: ae.testing.wpt_dom.ExternalScript
+    source: Option<str>
+}
+
+/// Discovers and runs every selected test.
+///
+/// # Errors
+/// The root is unreadable or the report cannot be assembled.
+pub fn run(options: RunOptions) -> Result<RunReport, WptWasmError> needs { std.sys.Fs } {
+    let tests_exists = std.sys.Fs.exists(options.tests.clone()) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !tests_exists {
+        return .Err(WptWasmError.Root(options.tests.clone()))
+    }
+    let root = std.path.resolve(options.tests.clone()) catch {
+        std.sys.IoError { .. } => return .Err(WptWasmError.Root(options.tests.clone()))
+    }
+    let url_root = match options.url_root.clone() {
+        .Some(path) => {
+            let path_exists = std.sys.Fs.exists(path.clone()) catch {
+                std.sys.IoError { .. } => false
+            }
+            if !path_exists {
+                return .Err(WptWasmError.Root(path.clone()))
+            }
+            std.path.resolve(path.clone()) catch {
+                std.sys.IoError { .. } => return .Err(WptWasmError.Root(path.clone()))
+            }
+        }
+        .None => root.clone()
+    }
+    let discovered = discover(root.clone())?
+    let selected = Vec.new<str>()
+    for path in discovered {
+        if options.filter is .Some(filter) {
+            if !relative_label(root.clone(), path.clone()).contains(filter) {
+                continue
+            }
+        }
+        selected.push(path.clone())
+    }
+    if options.limit is .Some(limit) {
+        selected.truncate(limit)
+    }
+    let files = Vec.with_capacity<FileResult>(selected.len())
+    for path in selected {
+        files.push(run_file(root.clone(), url_root.clone(), path.clone()))
+    }
+    let totals = totals_of(files, selected)
+    let directories = directory_counts(files)
+    let missing_apis = collect_missing_apis(files)
+    .Ok(RunReport {
+        tests: options.tests.clone()
+        filter: options.filter.clone()
+        limit: options.limit
+        totals: totals
+        directories: directories
+        missing_apis: missing_apis
+        files: files
+    })
+}
+
+priv fn totals_of(files: Vec<FileResult>, selected: Vec<str>) -> RunTotals {
+    let totals = RunTotals {
+        files_selected: selected.len()
+        files_executed: 0
+        files_with_subtests: 0
+        subtests: 0
+        pass: 0
+        fail: 0
+        error: 0
+        unsupported: 0
+    }
+    for file in files {
+        for i in 0..file.notes.len() {
+            if file.notes[i] == "executed" {
+                totals.files_executed += 1
+                break
+            }
+        }
+        if !file.subtests.is_empty() {
+            totals.files_with_subtests += 1
+        }
+        totals.subtests += file.subtests.len()
+        totals.pass += file.count(ae.testing.wpt_dom.SubtestStatus.Pass)
+        totals.fail += file.count(ae.testing.wpt_dom.SubtestStatus.Fail)
+        totals.error += file.count(ae.testing.wpt_dom.SubtestStatus.Error)
+        totals.unsupported += file.count(ae.testing.wpt_dom.SubtestStatus.Unsupported)
+    }
+    totals
+}
+
+/// Recursively lists `.js` and `.html` test files under `root`.
+///
+/// Entries are sorted by file name at every level, so discovery and therefore
+/// report order do not depend on the filesystem.
+priv fn discover(root: str) -> Result<Vec<str>, WptWasmError> needs { std.sys.Fs } {
+    let files = Vec.new<str>()
+    walk(root, mut files)?
+    .Ok(files)
+}
+
+priv fn walk(directory: str, mut files: Vec<str>) -> Result<(), WptWasmError> needs {
+    std.sys.Fs,
+} {
+    let entries = std.sys.Fs.list(directory.clone()) catch {
+        error => {
+            let message = std.text.show(error)
+            return .Err(WptWasmError.Io {
+                path: directory.clone()
+                message: message
+            })
+        }
+    }
+    let children = Vec.with_capacity<str>(entries.len())
+    for entry in entries {
+        children.push(std.path.join(directory.clone(), entry.name.clone()))
+    }
+    children.sort()
+    for path in move children {
+        if walk_is_dir(path.clone()) {
+            if std.path.file_name_view(path) is .Some(name) {
+                if name == "resources" {
+                    continue
+                }
+            }
+            walk(path, mut files)?
+            continue
+        }
+        let name = match std.path.file_name_view(path) {
+            .Some(name) => name.to_owned()
+            .None => ""
+        }
+        if is_helper_script(name) {
+            continue
+        }
+        let extension = match std.path.extension_view(path) {
+            .Some(value) => value.to_owned()
+            .None => ""
+        }
+        if extension == "js" || extension == "html" {
+            files.push(path)
+        }
+    }
+    .Ok(())
+}
+
+priv fn walk_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.path.resolve(path.clone()) catch {
+        std.sys.IoError { .. } => path.clone()
+    }
+    let stat = std.sys.Fs.stat(target) catch {
+        std.sys.IoError { .. } => return false
+    }
+    stat.kind == std.sys.FileKind.Dir
+}
+
+priv fn is_helper_script(name: str) -> bool {
+    for helper in HELPERS {
+        if helper == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_extension(path: str, extension: str) -> bool {
+    match std.path.extension_view(path) {
+        .Some(value) => value == extension
+        .None => false
+    }
+}
+
+priv fn relative_label(root: str, path: str) -> str {
+    let relative = std.path.relative(root.clone(), path.clone())
+    if relative == ".." || relative.starts_with("../") {
+        return path.clone()
+    }
+    relative
+}
+
+priv fn run_file(root: str, url_root: str, path: str) -> FileResult needs { std.sys.Fs } {
+    let label = relative_label(root, path)
+    let result = FileResult {
+        path: label
+        executed_externals: 0
+        externals: Vec.new<ae.testing.wpt_dom.ExternalScript>()
+        notes: Vec.new<str>()
+        subtests: Vec.new<ae.testing.wpt_dom.SubtestResult>()
+    }
+    if has_extension(path, "html") {
+        result.notes.push("html-requires-browser")
+        result.subtests.push(harness_row(
+            "<file>",
+            ae.testing.wpt_dom.SubtestStatus.Unsupported,
+            "requires a browser document realm (cross-realm Window/iframe); this harness runs no browser",
+        ))
+        return result
+    }
+    let source = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { kind: kind, path: error_path } => {
+            let error = std.sys.IoError { kind: kind, path: error_path }
+            result.notes.push("read-error")
+            result.subtests.push(harness_row(
+                "<file>",
+                ae.testing.wpt_dom.SubtestStatus.Error,
+                "cannot read ${path}: $error",
+            ))
+            return result
+        }
+        std.Malformed { at: at } => {
+            let error = std.Malformed { at: at }
+            result.notes.push("read-error")
+            result.subtests.push(harness_row(
+                "<file>",
+                ae.testing.wpt_dom.SubtestStatus.Error,
+                "cannot read ${path}: $error",
+            ))
+            return result
+        }
+    }
+    let directives = meta_scripts(source)
+    let test_directory = match std.path.parent_view(path) {
+        .Some(parent) => parent.to_owned()
+        .None => root.clone()
+    }
+    let includes = Vec.with_capacity<ResolvedInclude>(directives.len())
+    for url in directives {
+        includes.push(resolve_include(
+            root.clone(),
+            test_directory.clone(),
+            url,
+        ))
+    }
+    for include in includes {
+        match include_note(include) {
+            .Some(note) => result.notes.push(note)
+            .None => {}
+        }
+        result.externals.push(include.script.clone())
+    }
+    result.notes.push("executed")
+    let realm = match ae.js.vm.Realm.with_config(ae.gc.GcConfig.default()) {
+        .Ok(realm) => realm
+        .Err(error) => {
+            result.subtests.push(harness_row(
+                "<realm>",
+                ae.testing.wpt_dom.SubtestStatus.Error,
+                "the JavaScript realm could not be created: ${std.text.show(error)}",
+            ))
+            return result
+        }
+    }
+    realm.set_instruction_fuel(INSTRUCTION_FUEL)
+    let harness_rows = Vec.new<ae.testing.wpt_dom.SubtestResult>()
+    match realm.eval("var window = globalThis;") {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.subtests.push(harness_row(
+                "<realm>",
+                ae.testing.wpt_dom.SubtestStatus.Error,
+                "the realm global could not be aliased as window: ${std.text.show(error)}",
+            ))
+            return result
+        }
+    }
+    match realm.eval(HARNESS_PRELUDE.clone()) {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.subtests.push(harness_row(
+                "<harness>",
+                ae.testing.wpt_dom.SubtestStatus.Error,
+                "harness prelude failed: ${std.text.show(error)}",
+            ))
+            return result
+        }
+    }
+    let set_file = "__wpt.file = ${ae.testing.wpt_dom.js_string_literal(result.path.clone())};"
+    match realm.eval(set_file) {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.subtests.push(harness_row(
+                "<harness>",
+                ae.testing.wpt_dom.SubtestStatus.Error,
+                "harness prelude could not be named: ${std.text.show(error)}",
+            ))
+            return result
+        }
+    }
+    let aborted = false
+    for include in includes {
+        let script_source = match include.source.clone() {
+            .Some(value) => value
+            .None => continue
+        }
+        result.executed_externals += 1
+        match realm.eval(script_source) {
+            .Ok(_) => {}
+            .Err(error) => {
+                let literal = ae.testing.wpt_dom.js_string_literal(include.script.url.clone())
+                let label = "<script src=${literal}>"
+                harness_rows.push(harness_row(
+                    label,
+                    ae.testing.wpt_dom.SubtestStatus.Error,
+                    vm_message(error),
+                ))
+                aborted = true
+                break
+            }
+        }
+    }
+    if !aborted {
+        match realm.eval(source) {
+            .Ok(_) => {}
+            .Err(error) => {
+                harness_rows.push(harness_row(
+                    "<script>",
+                    ae.testing.wpt_dom.SubtestStatus.Error,
+                    vm_message(error),
+                ))
+            }
+        }
+    }
+    match realm.eval("__wpt.finish()") {
+        .Ok(_) => {}
+        .Err(_) => {
+            harness_rows.push(harness_row(
+                "<harness>",
+                ae.testing.wpt_dom.SubtestStatus.Error,
+                "the harness could not finish the file",
+            ))
+        }
+    }
+    match realm.eval("JSON.stringify(__wpt.results)") {
+        .Ok(outcome) => match parse_results(outcome.value) {
+            .Ok(rows) => {
+                for row in move rows {
+                    result.subtests.push(row)
+                }
+            }
+            .Err(message) => {
+                harness_rows.push(harness_row(
+                    "<harness>",
+                    ae.testing.wpt_dom.SubtestStatus.Error,
+                    "unreadable harness results: $message",
+                ))
+            }
+        }
+        .Err(error) => {
+            harness_rows.push(harness_row(
+                "<harness>",
+                ae.testing.wpt_dom.SubtestStatus.Error,
+                "unreadable harness results: ${std.text.show(error)}",
+            ))
+        }
+    }
+    for row in move harness_rows {
+        result.subtests.push(row)
+    }
+    if result.subtests.is_empty() {
+        result.notes.push("no-subtests")
+    }
+    result
+}
+
+priv fn vm_message(error: ae.js.vm.VmError) -> str {
+    match error {
+        .Exception { name, message } => "${name}: ${message}"
+        .Syntax(message) => "SyntaxError: $message"
+        .Compile(message) => "CompileError: $message"
+        .Resolution(message) => "ResolutionError: $message"
+        .Host(message) => "HostError: $message"
+    }
+}
+
+priv fn include_note(include: ResolvedInclude) -> Option<str> {
+    if include.script.status == ae.testing.wpt_dom.ExternalStatus.Loaded {
+        return .None
+    }
+    let status = include.script.status
+    .Some("include-skipped: ${include.script.url} (${status.as_str()})")
+}
+
+/// Extracts `// META: script=<url>` directives in source order.
+priv fn meta_scripts(source: str) -> Vec<str> {
+    let scripts = Vec.new<str>()
+    let prefix = "// META: script="
+    let lines = source.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.starts_with(prefix) {
+            continue
+        }
+        let rest: view str = trimmed[prefix.len()..]
+        let words = std.text.split_whitespace(rest)
+        if words.len() == 0 {
+            continue
+        }
+        let url = words[0].trim()
+        if url.len() == 0 {
+            continue
+        }
+        scripts.push(url.clone())
+    }
+    scripts
+}
+
+/// Resolves one include and reads it when it stays under the corpus root.
+priv fn resolve_include(
+    root: str,
+    test_directory: str,
+    url: str,
+) -> ResolvedInclude needs { std.sys.Fs } {
+    let script = ae.testing.wpt_dom.ExternalScript {
+        url: url.clone()
+        ordinal: 0
+        status: ae.testing.wpt_dom.ExternalStatus.Missing
+        path: .None
+    }
+    if url.contains("://") || url.starts_with("//") || url.contains(":") {
+        script.status = ae.testing.wpt_dom.ExternalStatus.Remote
+        return ResolvedInclude { script: script, source: .None }
+    }
+    let clean_end = url.len()
+    for i in 0..url.len() {
+        let byte = url.byte(i)
+        if byte == '?' || byte == '#' {
+            clean_end = i
+            break
+        }
+    }
+    let start = 0
+    while start < clean_end && url.byte(start) == '/' {
+        start += 1
+    }
+    let clean_view: view str = url[start..clean_end]
+    let clean = clean_view.to_owned()
+    let candidate = if url.starts_with("/") {
+        std.path.join(root.clone(), clean)
+    } else {
+        std.path.join(test_directory.clone(), clean)
+    }
+    let resolved = match normalize_within(root.clone(), candidate) {
+        .Some(value) => value
+        .None => {
+            script.status = ae.testing.wpt_dom.ExternalStatus.EscapedRoot
+            return ResolvedInclude { script: script, source: .None }
+        }
+    }
+    script.path = .Some(relative_label(root.clone(), resolved.clone()))
+    let source = std.sys.Fs.read_text(resolved.clone()) catch {
+        std.sys.IoError { kind: kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                script.status = ae.testing.wpt_dom.ExternalStatus.Missing
+            } else {
+                script.status = ae.testing.wpt_dom.ExternalStatus.Unreadable
+            }
+            return ResolvedInclude { script: script, source: .None }
+        }
+        std.Malformed { .. } => {
+            script.status = ae.testing.wpt_dom.ExternalStatus.Unreadable
+            return ResolvedInclude { script: script, source: .None }
+        }
+    }
+    script.status = ae.testing.wpt_dom.ExternalStatus.Loaded
+    ResolvedInclude { script: script, source: .Some(source) }
+}
+
+/// Lexically normalizes `candidate` and refuses paths outside `root`.
+priv fn normalize_within(root: str, candidate: str) -> Option<str> {
+    let root_normal = std.path.normalize(root)
+    let root_parts = posix_parts(root_normal.clone())
+    let candidate_parts = posix_parts(candidate.clone())
+    if candidate_parts.len() < root_parts.len() {
+        return .None
+    }
+    for i in 0..root_parts.len() {
+        if candidate_parts[i] != root_parts[i] {
+            return .None
+        }
+    }
+    let segments = Vec.new<str>()
+    for i in root_parts.len()..candidate_parts.len() {
+        let part = candidate_parts[i].clone()
+        if part == ".." {
+            if segments.len() == 0 {
+                return .None
+            }
+            segments.truncate(segments.len() - 1)
+            continue
+        }
+        segments.push(part)
+    }
+    let normalized = root_normal.clone()
+    for segment in segments {
+        normalized = std.path.join(normalized, segment.clone())
+    }
+    .Some(normalized)
+}
+
+priv fn posix_parts(path: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let raw = std.text.split(path.clone(), "/")
+    for part in raw {
+        if part == "" || part == "." {
+            continue
+        }
+        parts.push(part.clone())
+    }
+    parts
+}
+
+priv fn harness_row(
+    name: str,
+    status: ae.testing.wpt_dom.SubtestStatus,
+    message: str,
+) -> ae.testing.wpt_dom.SubtestResult {
+    ae.testing.wpt_dom.SubtestResult {
+        name: name.clone()
+        status: status
+        message: message.clone()
+        error_name: ""
+    }
+}
+
+/// Diagnostic produced by [`parse_results`] (Rust returned `String`; Blood
+/// failure types must own a struct or enum).
+@derive(Eq)
+pub struct ParseResultsError {
+    /// Human-readable diagnostic.
+    pub message: str
+}
+
+impl std.Show for ParseResultsError {
+    pub fn show(err: ParseResultsError, mut out: str) {
+        out.push(err.message)
+    }
+}
+
+/// Parses `__wpt.results` and applies the missing-surface reclassification.
+priv fn parse_results(
+    json: str,
+) -> Result<Vec<ae.testing.wpt_dom.SubtestResult>, ParseResultsError> {
+    let value = match ae.specgen.parse_json(json) {
+        .Ok(value) => value
+        .Err(error) => return .Err(ParseResultsError {
+            message: "JSON: ${std.text.show(error)}"
+        })
+    }
+    let rows = match value.as_array() {
+        .Some(rows) => rows
+        .None => return .Err(ParseResultsError {
+            message: "harness results must be a JSON array"
+        })
+    }
+    let results = Vec.with_capacity<ae.testing.wpt_dom.SubtestResult>(rows.len())
+    for index in 0..rows.len() {
+        let row = rows[index]
+        let object = match row.as_object() {
+            .Some(object) => object
+            .None => return .Err(ParseResultsError {
+                message: "results[$index] must be an object"
+            })
+        }
+        let name = match object.get_view_str("name") {
+            .Some(field) => match field.as_str() {
+                .Some(text) => text.to_owned()
+                .None => "<unnamed>"
+            }
+            .None => "<unnamed>"
+        }
+        let raw_status = match object.get_view_str("status") {
+            .Some(field) => match field.as_str() {
+                .Some(text) => text.to_owned()
+                .None => "ERROR"
+            }
+            .None => "ERROR"
+        }
+        let message = match object.get_view_str("message") {
+            .Some(field) => match field.as_str() {
+                .Some(text) => text.to_owned()
+                .None => ""
+            }
+            .None => ""
+        }
+        let error_name = match object.get_view_str("error_name") {
+            .Some(field) => match field.as_str() {
+                .Some(text) => text.to_owned()
+                .None => ""
+            }
+            .None => ""
+        }
+        let status = match raw_status {
+            "PASS" => ae.testing.wpt_dom.SubtestStatus.Pass
+            "FAIL" => ae.testing.wpt_dom.SubtestStatus.Fail
+            "ERROR" => ae.testing.wpt_dom.SubtestStatus.Error
+            "UNSUPPORTED" => ae.testing.wpt_dom.SubtestStatus.Unsupported
+            other => return .Err(ParseResultsError {
+                message: "results[$index] has unknown status '$other'"
+            })
+        }
+        if (status == ae.testing.wpt_dom.SubtestStatus.Fail
+            || status == ae.testing.wpt_dom.SubtestStatus.Error)
+            && is_missing_surface(error_name, message)
+        {
+            status = ae.testing.wpt_dom.SubtestStatus.Unsupported
+        }
+        results.push(ae.testing.wpt_dom.SubtestResult {
+            name: name
+            status: status
+            message: message
+            error_name: error_name
+        })
+    }
+    .Ok(results)
+}
+
+priv fn is_missing_surface(error_name: str, message: str) -> bool {
+    if error_name == "NotSupportedError" {
+        return true
+    }
+    // WebAssembly ESM integration (§ WebAssembly/ES Module Integration) loads a
+    // `.wasm` module through the host module loader; this realm's loader does
+    // not implement a wasm source phase, so the `import()` never reaches the
+    // JS-API surface under test.
+    if message.contains("dynamic import has no module loader") {
+        return true
+    }
+    (error_name == "ReferenceError" || error_name == "TypeError")
+        && has_missing_surface_pattern(message)
+}
+
+priv fn has_missing_surface_pattern(message: str) -> bool {
+    message.contains(" is not defined")
+        || message.contains(" is not a function")
+        || message.contains(" is not a constructor")
+        || message.contains("Cannot read properties of null or undefined")
+        || message.contains("Cannot set properties of null or undefined")
+}
+
+priv fn missing_api_name(message: str) -> Option<str> {
+    for suffix in [
+        " is not defined",
+        " is not a constructor",
+        " is not a function",
+    ] {
+        match find_substring(message, suffix) {
+            .Some(index) => {
+                let prefix = message[..index].trim_end()
+                let start = 0
+                let at = prefix.len()
+                while at > 0 {
+                    let byte = prefix.byte(at - 1)
+                    if !is_identifier_char(byte) {
+                        start = at
+                        break
+                    }
+                    at -= 1
+                }
+                let token: view str = prefix[start..]
+                if token.len() == 0 || token == "Value" {
+                    return .None
+                }
+                return .Some(token.to_owned())
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn find_substring(text: str, needle: str) -> Option<u64> {
+    let found = std.text.find(text, needle) catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(found)
+}
+
+priv fn is_identifier_char(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_' || byte == '$' || byte == '.'
+}
+
+priv fn collect_missing_apis(files: Vec<FileResult>) -> Vec<MissingApi> {
+    let by_name = Map.new<str, MissingApi>()
+    let names = Vec.new<str>()
+    for file in files {
+        for row in file.subtests {
+            if row.status != ae.testing.wpt_dom.SubtestStatus.Unsupported {
+                continue
+            }
+            let name = match missing_api_name(row.message) {
+                .Some(value) => value
+                .None => continue
+            }
+            let existing = by_name.lookup(name)
+            let entry = match existing {
+                .Some(api) => api
+                .None => {
+                    names.push(name.clone())
+                    MissingApi {
+                        name: name.clone()
+                        occurrences: 0
+                        files: Vec.new<str>()
+                    }
+                }
+            }
+            entry.occurrences += 1
+            if !entry.files.contains(file.path.clone()) {
+                entry.files.push(file.path.clone())
+            }
+            by_name.insert(name, entry)
+        }
+    }
+    names.sort()
+    let out = Vec.with_capacity<MissingApi>(names.len())
+    for name in move names {
+        let .Some(entry) = by_name.lookup(name.clone()) else { continue }
+        entry.files.sort()
+        out.push(entry)
+    }
+    out
+}
+
+priv fn directory_counts(files: Vec<FileResult>) -> Map<str, ae.testing.wpt_dom.DirectoryCounts> {
+    let by_directory = Map.new<str, ae.testing.wpt_dom.DirectoryCounts>()
+    let names = Vec.new<str>()
+    for file in files {
+        let directory = match try { std.text.rsplit_once(file.path.clone(), "/")? } {
+            .Ok(pair) => pair.before
+            .Err(_) => "."
+        }
+        let counts = match by_directory.lookup(directory) {
+            .Some(existing) => existing
+            .None => {
+                names.push(directory.clone())
+                ae.testing.wpt_dom.DirectoryCounts {
+                    files: 0
+                    subtests: 0
+                    pass: 0
+                    fail: 0
+                    error: 0
+                    unsupported: 0
+                }
+            }
+        }
+        counts.files += 1
+        counts.subtests += file.subtests.len()
+        counts.pass += file.count(ae.testing.wpt_dom.SubtestStatus.Pass)
+        counts.fail += file.count(ae.testing.wpt_dom.SubtestStatus.Fail)
+        counts.error += file.count(ae.testing.wpt_dom.SubtestStatus.Error)
+        counts.unsupported += file.count(ae.testing.wpt_dom.SubtestStatus.Unsupported)
+        by_directory.insert(directory, counts)
+    }
+    names.sort()
+    let out = Map.new<str, ae.testing.wpt_dom.DirectoryCounts>()
+    for name in move names {
+        let .Some(counts) = by_directory.lookup(name.clone()) else { continue }
+        out.insert(name, counts)
+    }
+    out
+}
+
+priv fn json_u64(value: u64) -> ae.specgen.JsonValue {
+    ae.specgen.JsonValue.Number(value.to_f64())
+}
+
+/// Renders the report as deterministic pretty JSON.
+pub fn report_json(report: RunReport) -> str {
+    let root = Map.new<str, ae.specgen.JsonValue>()
+    root.insert("schema", json_u64(1))
+    root.insert("harness", ae.specgen.JsonValue.String(HARNESS_NAME.clone()))
+    root.insert("tests", ae.specgen.JsonValue.String(report.tests.clone()))
+    let filter_value = match report.filter.clone() {
+        .Some(value) => ae.specgen.JsonValue.String(value)
+        .None => ae.specgen.JsonValue.Null
+    }
+    root.insert("filter", filter_value)
+    let limit_value = match report.limit {
+        .Some(value) => json_u64(value)
+        .None => ae.specgen.JsonValue.Null
+    }
+    root.insert("limit", limit_value)
+    let files = Vec.with_capacity<ae.specgen.JsonValue>(report.files.len())
+    for file in report.files {
+        files.push(file_json(file))
+    }
+    root.insert("files", ae.specgen.JsonValue.Array(files))
+
+    let directories_json = Map.new<str, ae.specgen.JsonValue>()
+    let directory_names = report.directories.keys()
+    directory_names.sort()
+    for directory in move directory_names {
+        let counts = match report.directories.lookup(directory) {
+            .Some(counts) => counts
+            .None => continue
+        }
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert("files", json_u64(counts.files))
+        row.insert("subtests", json_u64(counts.subtests))
+        row.insert("pass", json_u64(counts.pass))
+        row.insert("fail", json_u64(counts.fail))
+        row.insert("error", json_u64(counts.error))
+        row.insert("unsupported", json_u64(counts.unsupported))
+        directories_json.insert(directory, ae.specgen.JsonValue.Object(row))
+    }
+    root.insert("directories", ae.specgen.JsonValue.Object(directories_json))
+
+    let missing_apis = Vec.with_capacity<ae.specgen.JsonValue>(report.missing_apis.len())
+    for api in report.missing_apis {
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert("name", ae.specgen.JsonValue.String(api.name.clone()))
+        row.insert("occurrences", json_u64(api.occurrences))
+        let api_files = Vec.with_capacity<ae.specgen.JsonValue>(api.files.len())
+        for file in api.files {
+            api_files.push(ae.specgen.JsonValue.String(file.clone()))
+        }
+        row.insert("files", ae.specgen.JsonValue.Array(api_files))
+        missing_apis.push(ae.specgen.JsonValue.Object(row))
+    }
+    root.insert("missing_apis", ae.specgen.JsonValue.Array(missing_apis))
+    root.insert("totals", totals_json(report.totals))
+    let out = ae.specgen.to_json_string_pretty(ae.specgen.JsonValue.Object(root))
+    out.push("\n")
+    out
+}
+
+priv fn totals_json(totals: RunTotals) -> ae.specgen.JsonValue {
+    let object = Map.new<str, ae.specgen.JsonValue>()
+    object.insert("files_selected", json_u64(totals.files_selected))
+    object.insert("files_executed", json_u64(totals.files_executed))
+    object.insert("files_with_subtests", json_u64(totals.files_with_subtests))
+    object.insert("subtests", json_u64(totals.subtests))
+    object.insert("pass", json_u64(totals.pass))
+    object.insert("fail", json_u64(totals.fail))
+    object.insert("error", json_u64(totals.error))
+    object.insert("unsupported", json_u64(totals.unsupported))
+    ae.specgen.JsonValue.Object(object)
+}
+
+priv fn file_json(file: FileResult) -> ae.specgen.JsonValue {
+    let object = Map.new<str, ae.specgen.JsonValue>()
+    object.insert("path", ae.specgen.JsonValue.String(file.path.clone()))
+    object.insert("executed_externals", json_u64(file.executed_externals))
+    let externals = Vec.with_capacity<ae.specgen.JsonValue>(file.externals.len())
+    for include in file.externals {
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert("url", ae.specgen.JsonValue.String(include.url.clone()))
+        row.insert(
+            "status",
+            ae.specgen.JsonValue.String(include.status.as_str()),
+        )
+        let path_value = match include.path.clone() {
+            .Some(path) => ae.specgen.JsonValue.String(path)
+            .None => ae.specgen.JsonValue.Null
+        }
+        row.insert("path", path_value)
+        externals.push(ae.specgen.JsonValue.Object(row))
+    }
+    object.insert("externals", ae.specgen.JsonValue.Array(externals))
+    let notes = Vec.with_capacity<ae.specgen.JsonValue>(file.notes.len())
+    for note in file.notes {
+        notes.push(ae.specgen.JsonValue.String(note.clone()))
+    }
+    object.insert("notes", ae.specgen.JsonValue.Array(notes))
+    let subtests = Vec.with_capacity<ae.specgen.JsonValue>(file.subtests.len())
+    for row in file.subtests {
+        let per_row = Map.new<str, ae.specgen.JsonValue>()
+        per_row.insert("name", ae.specgen.JsonValue.String(row.name.clone()))
+        per_row.insert(
+            "status",
+            ae.specgen.JsonValue.String(row.status.as_str()),
+        )
+        per_row.insert("message", ae.specgen.JsonValue.String(row.message.clone()))
+        per_row.insert(
+            "error_name",
+            ae.specgen.JsonValue.String(row.error_name.clone()),
+        )
+        subtests.push(ae.specgen.JsonValue.Object(per_row))
+    }
+    object.insert("subtests", ae.specgen.JsonValue.Array(subtests))
+    ae.specgen.JsonValue.Object(object)
+}

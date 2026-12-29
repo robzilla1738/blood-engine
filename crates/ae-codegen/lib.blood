@@ -1,0 +1,707 @@
+namespace ae.codegen
+
+// Codegen core: equality saturation, an ISLE lowering table, and arm64 emission.
+//
+// Integer opcodes are wrapping `u64` math. `fadd`, `fsub`, `fmul`, `fdiv`, and
+// `frem` publish IEEE-754 binary64 results as bit patterns in `x0`, or as a
+// signed integer after `fcvtzs` when the caller asks for that conversion.
+// Division by zero publishes `Infinity` or `NaN` and does not trap. `frem` is
+// ECMAScript remainder: the finite case is `fdiv`, a toward-zero round, `fmul`,
+// and `fsub`. That expansion is exact for some operand pairs only, so
+// [`compile`] proves every `frem` pair first and returns
+// [`CodegenError.InexactRemainder`] instead of a wrong result; the caller
+// deopts and interprets the leaf.
+//
+// Spec: SPEC.md §4 (strict W^X, constant blinding, speculative bounds-check masking)
+// and §14 (`ae-codegen`).
+//
+// [`compile`] does not interpret the IR. [`emulate`] decodes the emitted bytes
+// in safe Blood. [`execute`] runs those bytes through the safe emulator.
+// [`interpret`] is the IR reference used to check both.
+
+/// Marker for the Blood edition of the Rust crate `ae-codegen`.
+pub const CRATE_NAME: str = "ae-codegen"
+
+/// Native instruction set architecture targeted by [`compile_for`].
+@derive(Copy, Eq, Hash)
+pub enum TargetArch {
+    /// `AArch64` with `AAPCS64` integer/bit-pattern register convention.
+    Arm64
+    /// `x86-64` with System V AMD64 calling convention (`rdi, rsi, rdx, rcx, r8, r9` + stack).
+    X86_64
+}
+
+/// Host architecture when supported by this backend.
+///
+/// Blood has no compile-time architecture cfg; the pinned host toolchain
+/// targets macOS arm64 (and the backend's default target is `Arm64`).
+pub const HOST: Option<TargetArch> = .Some(TargetArch.Arm64)
+
+/// Default compilation target (`HOST` when supported, else `Arm64`).
+pub fn TargetArch.default_target() -> TargetArch {
+    match HOST {
+        .Some(arch) => arch
+        .None => TargetArch.Arm64
+    }
+}
+
+/// Whether strict W^X native execution is supported on the running OS + CPU.
+pub fn TargetArch.host_can_publish_wx() -> bool {
+    match std.os.target() {
+        .MacOs => true
+        .Linux => true
+        _ => false
+    }
+}
+
+/// Knobs for [`compile`] and [`compile_for`].
+@derive(Copy, Eq, Default)
+pub struct CompileOptions {
+    /// Mask mixed into immediates that occupy more than one move-wide lane.
+    ///
+    /// Zero is legal when every immediate fits in one `MOVZ`. A wider immediate
+    /// then fails with [`CodegenError.BlindingKeyRequired`].
+    pub blinding_key: u64
+}
+
+/// Machine code for one straight-line integer or binary64 leaf.
+@derive(Eq)
+pub struct CompiledCode {
+    target: TargetArch
+    bytes: Vec<u8>
+    arg_count: u8
+}
+
+/// Target ISA of [`CompiledCode.bytes`].
+pub fn CompiledCode.target(code: CompiledCode) -> TargetArch {
+    code.target
+}
+
+/// Encoded machine instructions.
+pub fn CompiledCode.bytes(code: CompiledCode) -> [u8] {
+    code.bytes.view_of()
+}
+
+/// Number of integer/bit-pattern arguments the leaf reads.
+pub fn CompiledCode.arg_count(code: CompiledCode) -> u8 {
+    code.arg_count
+}
+
+/// Lowers `func` to machine code for the host ISA (`Arm64` on `aarch64`,
+/// `X86_64` on `x86_64`, falling back to `Arm64` for byte emulation elsewhere).
+pub fn compile(func: Function, options: CompileOptions) -> Result<CompiledCode, CodegenError> {
+    compile_for(TargetArch.default_target(), func, options)
+}
+
+/// Lowers `func` to machine code for `target` (`Arm64` or `X86_64`).
+///
+/// Both targets share remainder verification, e-graph equality saturation,
+/// Spectre bounds-check masking, extraction, and wide-constant blinding, then
+/// run target-specific ISLE instruction selection, register allocation, and
+/// binary encoding.
+pub fn compile_for(
+    target: TargetArch,
+    func: Function,
+    options: CompileOptions,
+) -> Result<CompiledCode, CodegenError> {
+    verify_remainders(func)?
+    let built = egraph_build(func)?
+    let graph = built.0
+    let ret = built.1
+    rewrite_saturate(mut graph)?
+    mask_bounds_checks(mut graph)?
+    let scheduled = egraph_schedule(graph, ret)?
+    let blinded = blind_program(move scheduled, options.blinding_key)?
+    let bytes: Vec<u8> = match target {
+        .Arm64 => {
+            let lowered = lower_program(blinded)?
+            let machine = regalloc_allocate(lowered.view_of())?
+            arm64_encode(machine.view_of())?
+        }
+        .X86_64 => x86_64_compile_scheduled(blinded)?
+    }
+    .Ok(CompiledCode {
+        target: target
+        bytes: bytes
+        arg_count: func.arg_count()
+    })
+}
+
+/// Executes `code` by decoding its bytes (`Arm64` or `X86_64`) in safe Blood.
+pub fn emulate(code: CompiledCode, args: [u64]) -> Result<u64, CodegenError> {
+    check_args(code.arg_count, args.len())?
+    match code.target {
+        .Arm64 => arm64_emu_run(code.bytes.view_of(), args)
+        .X86_64 => x86_64_emu_run(code.bytes.view_of(), args)
+    }
+}
+
+/// Publishes `code` with strict W^X and runs it.
+///
+/// Blood runs without unsafe or raw executable pointers; the host-ISA check
+/// and byte validation match the native publication path and the leaf executes
+/// through the safe byte emulator for its target ISA.
+pub fn execute(code: CompiledCode, args: [u64]) -> Result<u64, CodegenError> {
+    check_args(code.arg_count, args.len())?
+    wx_execute(code.target, code.bytes.view_of(), args)
+}
+
+priv fn check_args(expected: u8, actual: u64) -> Result<(), CodegenError> {
+    if actual != expected.to_u64() {
+        return .Err(CodegenError.ArgumentCount {
+            expected: expected
+            actual: actual
+        })
+    }
+    .Ok(())
+}
+
+// Tests ported from `lib.rs`.
+
+priv fn lib_test_options(key: u64) -> CompileOptions {
+    CompileOptions { blinding_key: key }
+}
+
+priv fn lib_test_check_cpu(code: CompiledCode, args: [u64], expected: u64) -> Result<(), CodegenError> {
+    if TargetArch.host_can_publish_wx() {
+        assert execute(code, args)? == expected
+    }
+    .Ok(())
+}
+
+priv fn lib_test_agree(func: Function, args: [u64], key: u64) -> Result<(), CodegenError> {
+    let expected = interpret(func, args)?
+    let arm = compile_for(TargetArch.Arm64, func, lib_test_options(key))?
+    assert emulate(arm, args)? == expected
+    let x86 = compile_for(TargetArch.X86_64, func, lib_test_options(key))?
+    assert emulate(x86, args)? == expected
+    let host = compile(func, lib_test_options(key))?
+    assert emulate(host, args)? == expected
+    lib_test_check_cpu(host, args, expected)
+}
+
+priv fn lib_test_words(bytes: [u8]) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        out.push(std.bytes.load_u32_le(bytes, at))
+        at += 4
+    }
+    out
+}
+
+priv fn lib_test_f64_const(mut func: Function, value: f64) -> Result<Value, CodegenError> {
+    func.iconst(std.u64.cast_signed(std.f64.to_bits(value)))
+}
+
+priv fn lib_test_has_word(bytes: [u8], opcode: u32, mask: u32) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b0 = bytes[at]
+        let b1: u8 = if at + 1 < bytes.len() { bytes[at + 1] } else { 0 }
+        let b2: u8 = if at + 2 < bytes.len() { bytes[at + 2] } else { 0 }
+        let b3: u8 = if at + 3 < bytes.len() { bytes[at + 3] } else { 0 }
+        let raw = b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16) | (b3.to_u32() << 24)
+        if raw & mask == opcode {
+            return true
+        }
+        at += 4
+    }
+    false
+}
+
+priv fn lib_test_has_fp(bytes: [u8], opcode: u32) -> bool {
+    lib_test_has_word(bytes, opcode, 0xFFE0_FC00)
+}
+
+priv fn lib_test_frem_const(left: f64, right: f64) -> Result<Function, CodegenError> {
+    let func = Function.new(0)?
+    let dividend = lib_test_f64_const(mut func, left)?
+    let divisor = lib_test_f64_const(mut func, right)?
+    let remainder = func.binary(Opcode.FRem, dividend, divisor)?
+    func.set_return(remainder)?
+    .Ok(func)
+}
+
+priv fn lib_test_defined_reg(inst: PInst) -> Option<u8> {
+    match inst {
+        .AddReg { dest, .. }
+        | .AddImm { dest, .. }
+        | .SubReg { dest, .. }
+        | .SubImm { dest, .. }
+        | .AndReg { dest, .. }
+        | .OrrReg { dest, .. }
+        | .EorReg { dest, .. }
+        | .Mul { dest, .. }
+        | .Lsl { dest, .. }
+        | .Lsr { dest, .. }
+        | .MovReg { dest, .. }
+        | .Csel { dest, .. }
+        | .LdrSp { dest, .. }
+        | .FmovToX { dest, .. }
+        | .Fcvtzs { dest, .. } => .Some(dest)
+        .MovZ { .. }
+        | .MovK { .. }
+        | .Cmp { .. }
+        | .Csdb
+        | .Ret
+        | .SubSp { .. }
+        | .AddSp { .. }
+        | .StrSp { .. }
+        | .Fadd { .. }
+        | .Fsub { .. }
+        | .Fmul { .. }
+        | .Fdiv { .. }
+        | .Frintz { .. }
+        | .FmovToD { .. } => .None
+    }
+}
+
+priv fn lib_test_publishes_immediate(bytes: [u8], secret: u64) -> Result<bool, CodegenError> {
+    let insts = arm64_decode_all(bytes)?
+    let built: Vec<u64> = Vec.filled(31, 0)
+    let pure: Vec<bool> = Vec.filled(31, false)
+    let index: u64 = 0
+    while index < insts.len() {
+        let inst = insts[index]
+        match inst {
+            .MovZ { dest, imm16, shift_hw } => {
+                if dest < 31 {
+                    let slot = dest.to_u64()
+                    let lanes: u8 = if shift_hw < 3 { shift_hw } else { 3 }
+                    built[slot] = imm16.to_u64() << (lanes.to_u64() * 16)
+                    pure[slot] = true
+                    if built[slot] == secret {
+                        return .Ok(true)
+                    }
+                }
+            }
+            .MovK { dest, imm16, shift_hw } => {
+                if dest < 31 && pure[dest.to_u64()] {
+                    let slot = dest.to_u64()
+                    let lanes: u8 = if shift_hw < 3 { shift_hw } else { 3 }
+                    let shift = lanes.to_u64() * 16
+                    let mask = 0xFFFFu64 << shift
+                    built[slot] = (built[slot] & (std.u64.MAX ^ mask)) | (imm16.to_u64() << shift)
+                    pure[slot] = true
+                    if built[slot] == secret {
+                        return .Ok(true)
+                    }
+                }
+            }
+            other => match lib_test_defined_reg(other) {
+                .Some(dest) => {
+                    if dest < 31 {
+                        pure[dest.to_u64()] = false
+                    }
+                }
+                .None => {}
+            }
+        }
+        index += 1
+    }
+    .Ok(false)
+}
+
+test "lib add encodes the assembler bytes and runs" {
+    let func = Function.new(2)?
+    let arg0 = func.arg(0)?
+    let arg1 = func.arg(1)?
+    let sum = func.binary(Opcode.Add, arg0, arg1)?
+    func.set_return(sum)?
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+    let expected: [u8; 8] = [0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
+    assert code.bytes() == expected
+    lib_test_agree(func, [20, 22], 0)?
+}
+
+test "lib sub encodes a register subtract" {
+    let func = Function.new(2)?
+    let arg0 = func.arg(0)?
+    let arg1 = func.arg(1)?
+    let diff = func.binary(Opcode.Sub, arg0, arg1)?
+    func.set_return(diff)?
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+    let expected: [u8; 8] = [0x00, 0x00, 0x01, 0xCB, 0xC0, 0x03, 0x5F, 0xD6]
+    assert code.bytes() == expected
+    lib_test_agree(func, [50, 8], 0)?
+}
+
+test "lib returning an argument is a move or ret" {
+    let first = Function.new(2)?
+    let first_arg = first.arg(0)?
+    first.set_return(first_arg)?
+    let identity = compile_for(TargetArch.Arm64, first, lib_test_options(0))?
+    let expected_identity: [u8; 4] = [0xC0, 0x03, 0x5F, 0xD6]
+    assert identity.bytes() == expected_identity
+
+    let second = Function.new(2)?
+    let second_arg = second.arg(1)?
+    second.set_return(second_arg)?
+    let moved = compile_for(TargetArch.Arm64, second, lib_test_options(0))?
+    let expected_moved: [u8; 8] = [0xE0, 0x03, 0x01, 0xAA, 0xC0, 0x03, 0x5F, 0xD6]
+    assert moved.bytes() == expected_moved
+    lib_test_agree(first, [7, 9], 0)?
+    lib_test_agree(second, [7, 9], 0)?
+}
+
+test "lib nested adds fold to one immediate" {
+    let func = Function.new(1)?
+    let twenty = func.iconst(20)?
+    let twenty_two = func.iconst(22)?
+    let arg0 = func.arg(0)?
+    let left = func.binary(Opcode.Add, arg0, twenty)?
+    let sum = func.binary(Opcode.Add, left, twenty_two)?
+    func.set_return(sum)?
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+    let expected: [u8; 8] = [0x00, 0xA8, 0x00, 0x91, 0xC0, 0x03, 0x5F, 0xD6]
+    assert code.bytes() == expected
+    lib_test_agree(func, [1], 0)?
+}
+
+test "lib integer ops match the interpreter" {
+    let func = Function.new(2)?
+    let arg0 = func.arg(0)?
+    let arg1 = func.arg(1)?
+    let added = func.binary(Opcode.Add, arg0, arg1)?
+    let three = func.iconst(3)?
+    let shifted = func.binary(Opcode.Shl, added, three)?
+    let back = func.binary(Opcode.Shr, shifted, three)?
+    let product = func.binary(Opcode.Mul, back, arg1)?
+    let masked = func.binary(Opcode.And, product, arg0)?
+    let either = func.binary(Opcode.Or, masked, arg1)?
+    let mixed = func.binary(Opcode.Xor, either, arg0)?
+    func.set_return(mixed)?
+    lib_test_agree(func, [0x11, 0x07], 0)?
+    lib_test_agree(func, [std.u64.MAX, 2], 0)?
+}
+
+test "lib fadd runs the emitted bits" {
+    let func = Function.new(2)?
+    let arg0 = func.arg(0)?
+    let arg1 = func.arg(1)?
+    let sum = func.binary(Opcode.FAdd, arg0, arg1)?
+    func.set_return(sum)?
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+    let words = lib_test_words(code.bytes())
+    let found = false
+    for word in words {
+        if word & 0xFFE0_FC00 == 0x1E60_2800 {
+            found = true
+        }
+    }
+    assert found
+    let args: [u64; 2] = [std.f64.to_bits(1.5), std.f64.to_bits(1.25)]
+    lib_test_agree(func, args, 0)?
+    assert emulate(code, args)? == std.f64.to_bits(2.75)
+}
+
+test "lib fsub and fmul match ieee" {
+    let sub = Function.new(0)?
+    let left = lib_test_f64_const(mut sub, 3.5)?
+    let right = lib_test_f64_const(mut sub, 1.25)?
+    let diff = sub.binary(Opcode.FSub, left, right)?
+    sub.set_return(diff)?
+    lib_test_agree(sub, [], 0)?
+    assert interpret(sub, [])? == std.f64.to_bits(2.25)
+
+    let mul = Function.new(0)?
+    let mul_left = lib_test_f64_const(mut mul, 1.5)?
+    let mul_right = lib_test_f64_const(mut mul, 1.5)?
+    let product = mul.binary(Opcode.FMul, mul_left, mul_right)?
+    mul.set_return(product)?
+    lib_test_agree(mul, [], 0)?
+    assert interpret(mul, [])? == std.f64.to_bits(2.25)
+}
+
+test "lib fdiv emits fdiv and matches ieee" {
+    let func = Function.new(2)?
+    let arg0 = func.arg(0)?
+    let arg1 = func.arg(1)?
+    let quotient = func.binary(Opcode.FDiv, arg0, arg1)?
+    func.set_return(quotient)?
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+    assert lib_test_has_fp(code.bytes(), 0x1E60_1800)
+    let finite: [u64; 2] = [std.f64.to_bits(1.5), std.f64.to_bits(0.5)]
+    assert interpret(func, finite)? == std.f64.to_bits(3.0)
+    lib_test_agree(func, finite, 0)?
+    let positive: [u64; 2] = [std.f64.to_bits(1.0), std.f64.to_bits(0.0)]
+    assert interpret(func, positive)? == std.f64.to_bits(std.f64.INFINITY)
+    lib_test_agree(func, positive, 0)?
+    let negative: [u64; 2] = [std.f64.to_bits(-1.0), std.f64.to_bits(0.0)]
+    assert interpret(func, negative)? == std.f64.to_bits(std.f64.NEG_INFINITY)
+    lib_test_agree(func, negative, 0)?
+    let nan_args: [u64; 2] = [std.f64.to_bits(0.0), std.f64.to_bits(0.0)]
+    assert std.f64.is_nan(std.f64.from_bits(interpret(func, nan_args)?))
+    lib_test_agree(func, nan_args, 0)?
+}
+
+test "lib frem emits fdiv and matches ieee remainder" {
+    let exact: [(f64, f64); 14] = [
+        (5.0, 2.0),
+        (-5.0, 2.0),
+        (-4.0, 2.0),
+        (0.0, 2.0),
+        (-0.0, 2.0),
+        (5.0, std.f64.INFINITY),
+        (-5.0, std.f64.NEG_INFINITY),
+        (0.0, std.f64.INFINITY),
+        (-0.0, std.f64.INFINITY),
+        (1.5, 0.5),
+        (-1.5, 0.5),
+        (5.5, 2.0),
+        (-5.5, -2.0),
+        (8.0, -3.0),
+    ]
+    for pair in exact {
+        let func = lib_test_frem_const(pair.0, pair.1)?
+        let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+        assert lib_test_has_fp(code.bytes(), 0x1E60_1800)
+        assert lib_test_has_word(code.bytes(), 0x1E65_C000, 0xFFFF_FC00)
+        assert lib_test_has_fp(code.bytes(), 0x1E60_0800)
+        assert lib_test_has_fp(code.bytes(), 0x1E60_3800)
+        let expected = std.f64.to_bits(pair.0 % pair.1)
+        assert interpret(func, [])? == expected
+        assert emulate(code, [])? == expected
+        lib_test_agree(func, [], 0)?
+    }
+}
+
+test "lib frem special pairs are exact or deopt" {
+    let special: [(f64, f64); 8] = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 0.0),
+        (std.f64.INFINITY, 2.0),
+        (std.f64.NEG_INFINITY, 2.0),
+        (std.f64.NAN, 2.0),
+        (2.0, std.f64.NAN),
+        (std.f64.INFINITY, std.f64.INFINITY),
+    ]
+    for pair in special {
+        let func = lib_test_frem_const(pair.0, pair.1)?
+        let expected = std.f64.to_bits(pair.0 % pair.1)
+        assert std.f64.is_nan(std.f64.from_bits(interpret(func, [])?))
+        match compile(func, lib_test_options(0)) {
+            .Ok(code) => assert emulate(code, [])? == expected
+            .Err(CodegenError.InexactRemainder { .. }) => {}
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "lib frem repros deopt instead of publishing a wrong result" {
+    let repros: [(f64, f64); 7] = [
+        (1e308, 3.0),
+        (9_223_372_036_854_775_807.0, 255.0),
+        (1e21, 4_294_967_295.0),
+        (1.0, 1e-6),
+        (5.0, 5e-324),
+        (1e16, 3.0),
+        (64.0, std.f64.E),
+    ]
+    for pair in repros {
+        let func = lib_test_frem_const(pair.0, pair.1)?
+        let expected = std.f64.to_bits(pair.0 % pair.1)
+        assert interpret(func, [])? == expected
+        match compile(func, lib_test_options(0)) {
+            .Err(CodegenError.InexactRemainder { dividend, divisor }) => {
+                match dividend {
+                    .Some(dividend) => assert dividend == std.f64.to_bits(pair.0)
+                    .None => assert false
+                }
+                match divisor {
+                    .Some(divisor) => assert divisor == std.f64.to_bits(pair.1)
+                    .None => assert false
+                }
+            }
+            .Ok(_) => assert false
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "lib frem on arguments is a typed deopt" {
+    let func = Function.new(2)?
+    let arg0 = func.arg(0)?
+    let arg1 = func.arg(1)?
+    let remainder = func.binary(Opcode.FRem, arg0, arg1)?
+    func.set_return(remainder)?
+    match compile(func, lib_test_options(0)) {
+        .Err(err) => match err {
+            .InexactRemainder { dividend, divisor } => {
+                assert dividend is .None
+                assert divisor is .None
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "lib float chain converts an exact integer with fcvtzs" {
+    let key: u64 = 0xA5A5_A5A5_A5A5_A5A5
+    let func = Function.new(0)?
+    let left = lib_test_f64_const(mut func, 20.5)?
+    let right = lib_test_f64_const(mut func, 21.5)?
+    let sum = func.binary(Opcode.FAdd, left, right)?
+    let two = lib_test_f64_const(mut func, 2.0)?
+    let product = func.binary(Opcode.FMul, sum, two)?
+    let four = lib_test_f64_const(mut func, 4.0)?
+    let diff = func.binary(Opcode.FSub, product, four)?
+    let integer = func.float_to_int(diff)?
+    func.set_return(integer)?
+    match compile(func, lib_test_options(0)) {
+        .Err(err) => assert err == CodegenError.BlindingKeyRequired
+        .Ok(_) => assert false
+    }
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(key))?
+    assert !lib_test_publishes_immediate(code.bytes(), std.f64.to_bits(20.5))?
+    assert !lib_test_publishes_immediate(code.bytes(), std.f64.to_bits(21.5))?
+    assert lib_test_has_fp(code.bytes(), 0x1E60_2800)
+    assert lib_test_has_fp(code.bytes(), 0x1E60_0800)
+    assert lib_test_has_fp(code.bytes(), 0x1E60_3800)
+    assert lib_test_has_word(code.bytes(), 0x9E78_0000, 0xFFFF_FC00)
+    lib_test_agree(func, [], key)?
+    assert emulate(code, [])? == 80
+}
+
+test "lib integer add encoding is unchanged by float ops" {
+    let func = Function.new(2)?
+    let arg0 = func.arg(0)?
+    let arg1 = func.arg(1)?
+    let sum = func.binary(Opcode.Add, arg0, arg1)?
+    func.set_return(sum)?
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+    let expected: [u8; 8] = [0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
+    assert code.bytes() == expected
+}
+
+test "lib shift count keeps six bits" {
+    let func = Function.new(2)?
+    let arg0 = func.arg(0)?
+    let arg1 = func.arg(1)?
+    let shifted = func.binary(Opcode.Shl, arg0, arg1)?
+    func.set_return(shifted)?
+    lib_test_agree(func, [1, 70], 0)?
+}
+
+test "lib spectre mask is branchless and matches" {
+    let func = Function.new(2)?
+    let arg0 = func.arg(0)?
+    let arg1 = func.arg(1)?
+    let index = func.binary(Opcode.And, arg0, arg0)?
+    let zero = func.iconst(0)?
+    let length = func.binary(Opcode.Or, arg1, zero)?
+    let masked = func.checked_index(index, length)?
+    func.set_return(masked)?
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+    let encoded = lib_test_words(code.bytes())
+    assert encoded.contains(0xD503_229F)
+    let has_branch = false
+    let has_csel = false
+    for word in encoded {
+        if word >> 24 == 0x54 {
+            has_branch = true
+        }
+        if word & 0xFFE0_0C00 == 0x9A80_0000 {
+            has_csel = true
+        }
+    }
+    assert !has_branch
+    assert has_csel
+    lib_test_agree(func, [5, 10], 0)?
+    lib_test_agree(func, [10, 10], 0)?
+    lib_test_agree(func, [12, 10], 0)?
+}
+
+test "lib constant bounds checks still emit csdb" {
+    let func = Function.new(0)?
+    let index = func.iconst(1)?
+    let length = func.iconst(4)?
+    let masked = func.checked_index(index, length)?
+    func.set_return(masked)?
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+    assert lib_test_words(code.bytes()).contains(0xD503_229F)
+    lib_test_agree(func, [], 0)?
+}
+
+priv fn lib_test_has_secret_bytes(bytes: [u8], secret: u64) -> bool {
+    let at: u64 = 0
+    while at + 8 <= bytes.len() {
+        if std.bytes.load_u64_le(bytes, at) == secret {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+test "lib wide constants are blinded" {
+    let secret: u64 = 0x1234_5678_9ABC_DEF0
+    let key: u64 = 0x1111_1111_1111_1111
+    let func = Function.new(1)?
+    let wide = func.iconst(std.u64.cast_signed(secret))?
+    let arg0 = func.arg(0)?
+    let sum = func.binary(Opcode.Add, arg0, wide)?
+    func.set_return(sum)?
+    match compile(func, lib_test_options(0)) {
+        .Err(CodegenError.BlindingKeyRequired) => {}
+        .Err(_) => assert false
+        .Ok(_) => assert false
+    }
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(key))?
+    assert !lib_test_publishes_immediate(code.bytes(), secret)?
+    assert !lib_test_has_secret_bytes(code.bytes(), secret)
+    let other = compile_for(TargetArch.Arm64, func, lib_test_options(0x2222_2222_2222_2222))?
+    assert code.bytes() != other.bytes()
+    lib_test_agree(func, [1], key)?
+    lib_test_agree(func, [1], 0x2222_2222_2222_2222)?
+}
+
+test "lib one lane constant stays a movz" {
+    let func = Function.new(0)?
+    let narrow = func.iconst(0x1234)?
+    func.set_return(narrow)?
+    let code = compile_for(TargetArch.Arm64, func, lib_test_options(0))?
+    let insts = arm64_decode_all(code.bytes())?
+    let found = false
+    for inst in insts {
+        match inst {
+            .MovZ { imm16, shift_hw, .. } => {
+                if imm16 == 0x1234 && shift_hw == 0 {
+                    found = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert found
+    lib_test_agree(func, [], 0)?
+}
+
+test "lib rejects bad shapes" {
+    match Function.new(9) {
+        .Err(err) => match err {
+            .TooManyArguments { .. } => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    let func = Function.new(0)?
+    match compile(func, lib_test_options(0)) {
+        .Err(err) => assert err == CodegenError.MissingReturn
+        .Ok(_) => assert false
+    }
+    let one = Function.new(1)?
+    let arg0 = one.arg(0)?
+    one.set_return(arg0)?
+    let code = compile(one, lib_test_options(0))?
+    match check_args(code.arg_count(), 0) {
+        .Err(err) => match err {
+            .ArgumentCount { .. } => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+}

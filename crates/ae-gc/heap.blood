@@ -1,0 +1,4014 @@
+namespace ae.gc
+
+//! Unified generational/mark-cell_region heap integrating nursery, Immix, SATB, weakness,
+//! snapshots, external pointers, and Dual-Region DOM slot reclamation.
+//!
+//! Spec: SPEC.md §4 (32 GB Heap Sandbox Cage and Trusted Space), §5 (GC barriers,
+//! safepoints, and cage safety), and §9 (Dual-Region Unified GC design).
+
+/// Default nursery semi-space capacity (8 MiB per semi-space, 16 MiB total nursery cell_region).
+pub const DEFAULT_NURSERY_SEMI_SPACE_BYTES: u64 = 8 * 1024 * 1024
+
+/// Default number of minor scavenges a nursery object survives before promotion to Immix.
+pub const DEFAULT_TENURE_AGE: u8 = 2
+
+const MAX_EVACUATED_BLOCKS_PER_SWEEP: u64 = 1
+
+/// Heap sizing and generational configuration.
+@derive(Copy, Eq, Default)
+pub struct GcConfig {
+    /// Reserved virtual cage size in bytes. The production default is exactly 32 GiB.
+    pub reserved_bytes: u64 = CAGE_SIZE
+    /// Capacity of each copying nursery semi-space in bytes.
+    pub nursery_semi_space_bytes: u64 = DEFAULT_NURSERY_SEMI_SPACE_BYTES
+    /// Minor-scavenge survival age at which objects promote to old space.
+    pub tenure_age: u8 = DEFAULT_TENURE_AGE
+}
+
+/// Statistics produced by one copying nursery scavenge.
+@derive(Copy, Eq, Default)
+pub struct MinorGcStats {
+    /// Nursery objects copied into the survivor semi-space.
+    pub survivors_copied: u64
+    /// Nursery objects promoted into Immix old space.
+    pub objects_promoted: u64
+    /// Unreachable nursery objects dropped and reclaimed.
+    pub dead_objects_swept: u64
+    /// Old-space owners present in the rebuilt remembered set.
+    pub remembered_owners: u64
+    /// Duration of the minor stop-the-world scavenge.
+    pub duration_ns: u64
+}
+
+/// Statistics produced by the STW final-remark phase of SATB marking.
+@derive(Copy, Eq, Default)
+pub struct MajorRemarkStats {
+    /// Objects traced on the mutator thread during final remark.
+    pub remark_traced: u64
+    /// Ephemeron values rescued by the iterative fixpoint.
+    pub ephemeron_values_marked: u64
+    /// Weak references cleared.
+    pub weak_refs_cleared: u64
+    /// Ephemeron entries whose keys died.
+    pub ephemeron_entries_cleared: u64
+    /// Finalization registrations whose targets died.
+    pub finalizations_queued: u64
+    /// White objects placed in the pending lazy sweep set.
+    pub dead_objects_pending_sweep: u64
+    /// Measured final-remark STW duration in nanoseconds.
+    pub pause_ns: u64
+}
+
+/// Statistics produced by the non-Lattice/lazy old-space sweep and evacuation phase.
+@derive(Copy, Default)
+pub struct MajorSweepStats {
+    /// Dead cells dropped and removed from Trusted Space.
+    pub cells_swept: u64
+    /// Immix block classification and OS-release summary.
+    pub immix: ImmixSweepStats
+    /// Live objects evacuated out of the selected fragmented block.
+    pub evacuated_objects: u64
+    /// Fragmented Immix blocks evacuated this cycle.
+    pub evacuated_blocks: u64
+    /// Bytes in dead large objects returned to the operating system.
+    pub large_object_bytes_released: u64
+    /// Wall-clock duration of the lazy sweep (not counted as a STW SATB pause).
+    pub duration_ns: u64
+}
+
+/// Point-in-time heap telemetry useful for embedders, `DevTools`, and tests.
+@derive(Copy)
+pub struct GcHeapStats {
+    /// Completed nursery scavenges since heap creation.
+    pub minor_collections: u64
+    /// Completed major sweeps since heap creation.
+    pub major_collections: u64
+    /// Total reserved virtual bytes.
+    pub reserved_bytes: u64
+    /// Currently committed cage bytes.
+    pub committed_bytes: u64
+    /// Physical bytes explicitly returned to the OS since heap creation.
+    pub pages_released_bytes: u64
+    /// Live cells in Trusted Space.
+    pub live_cells: u64
+    /// Used bytes in active nursery From-Space.
+    pub nursery_used_bytes: u64
+    /// Immix blocks currently allocated.
+    pub immix_blocks: u64
+    /// Recyclable Immix blocks with reusable free line holes.
+    pub recyclable_immix_blocks: u64
+    /// Live persistent roots.
+    pub roots: u64
+    /// Live external pointer handles.
+    pub external_handles: u64
+    /// Objects traced by the concurrent background marker over the heap lifetime.
+    pub concurrent_marked: u64
+    /// SATB pre-write barrier captures over the heap lifetime.
+    pub satb_barrier_hits: u64
+    /// Remembered old-space owner objects.
+    pub remembered_owners: u64
+    /// Allocated weak-handle slots in Trusted Space.
+    pub weak_slots: u64
+    /// Free Immix blocks available for reuse.
+    pub free_immix_blocks: u64
+    /// Allocations reused from Immix line holes over the heap lifetime.
+    pub immix_recycled_line_allocations: u64
+    /// Immix blocks evacuated over the heap lifetime.
+    pub immix_evacuated_blocks_total: u64
+    /// Recorded p99 STW pause.
+    pub pause_p99: std.time.Duration
+}
+
+struct NamedRootEntry {
+    ptr: CompressedPtr
+    type_token: str
+    root_id: u32
+    root_generation: u64
+}
+
+struct PendingMajorSweep {
+    dead_ptrs: Vec<CompressedPtr>
+}
+
+@derive(Default)
+struct RemarkScratch {
+    roots: Vec<CompressedPtr> = []
+    queue: std.VecDeque<CompressedPtr> = std.VecDeque.new<CompressedPtr>()
+    repair_queue: std.VecDeque<CompressedPtr> = std.VecDeque.new<CompressedPtr>()
+    children: Vec<CompressedPtr> = []
+    dead: Vec<CompressedPtr> = []
+}
+
+/// Stored heap state; kept in one `std.hot` box so [`GcScope`] can borrow the heap
+/// mutably across a mutation epoch without unsafe aliasing.
+pub struct GcHeapState {
+    pub cage: HeapCage
+    pub trusted: TrustedSpace
+    pub nursery: NurserySpace
+    pub immix: ImmixSpace
+    pub named_roots: Map<str, NamedRootEntry>
+    pub weak: WeakTable
+    pub finalization: FinalizationTable
+    pub ephemerons: EphemeronTable
+    pub external: ExternalTableState
+    pub dom_slot_allocator_box: Option<u64>
+    pub pending_dom_slots: Vec<ae.base.NodeSlot>
+    pub satb: SatbCoordinator
+    pub satb_mutated_owners: Set<CompressedPtr>
+    pub pause_stats: PauseStats
+    pub pending_major_sweep: Option<PendingMajorSweep>
+    pub remark_scratch: RemarkScratch
+    pub nursery_semi_space_bytes: u64
+    pub tenure_age: u8
+    pub minor_collections: u64
+    pub major_collections: u64
+}
+
+/// Unified moving garbage-collected heap inside one 32 GiB compressed-pointer cage.
+pub struct GcHeap {
+    priv state_box: u64
+    priv roots_box: u64
+    priv ops: Vec<TypeOps>
+    priv external_drops: Vec<ExternalDropOp>
+    priv empty_ops: Vec<TypeOps>
+    priv empty_ext: Vec<ExternalDropOp>
+}
+
+/// Compile-time-branded mutator scope for one [`GcHeap`] epoch.
+pub struct GcScope {
+    priv state_box: u64
+    priv roots_box: u64
+    priv base_ops: view Vec<TypeOps>
+    priv base_ext: view Vec<ExternalDropOp>
+    priv new_ops: Vec<TypeOps>
+    priv new_ext_drops: Vec<ExternalDropOp>
+}
+
+priv fn with_state<R>(state_box: u64, f: (mut GcHeapState) -> R from { f }) -> R {
+    let state = std.hot.box_take<GcHeapState>(state_box)
+    let result = f(mut state)
+    std.hot.box_put<GcHeapState>(state_box, move state)
+    result
+}
+
+priv fn with_state_result<R>(state_box: u64, f: (mut GcHeapState) -> R from { f }) -> R {
+    with_state(state_box, f)
+}
+
+// --- Root registry box helpers ---
+
+priv fn roots_collect_live_ptrs(roots_box: u64) -> Vec<CompressedPtr> {
+    let collected = std.hot.try_with_box<RootRegistry, Vec<CompressedPtr>>(
+        roots_box
+    ) { registry =>
+        let out: Vec<CompressedPtr> = []
+        registry.collect_live_ptrs(mut out)
+        out
+    }
+    collected ?? Vec.new<CompressedPtr>()
+}
+
+priv fn roots_apply_forwarding(
+    roots_box: u64,
+    forwarding: Map<CompressedPtr, CompressedPtr>,
+) {
+    match std.hot.try_box_claim<RootRegistry>(roots_box) {
+        .Claimed(registry) => {
+            registry.apply_forwarding(forwarding)
+            std.hot.box_put<RootRegistry>(roots_box, move registry)
+        }
+        .Invalid => {}
+        .Busy => {}
+    }
+}
+
+priv fn roots_register_erased(
+    roots_box: u64,
+    ptr: CompressedPtr,
+    type_token: str,
+) -> Result<(u32, u64), GcError> {
+    let registry = match std.hot.try_box_claim<RootRegistry>(roots_box) {
+        .Claimed(v) => v
+        .Invalid => return .Err(GcError.LockPoisoned)
+        .Busy => return .Err(GcError.LockPoisoned)
+    }
+    let result = registry.register_type_erased(ptr, type_token)
+    std.hot.box_put<RootRegistry>(roots_box, move registry)
+    result
+}
+
+priv fn roots_unregister(roots_box: u64, id: u32, generation: u64) {
+    match std.hot.try_box_claim<RootRegistry>(roots_box) {
+        .Claimed(registry) => {
+            registry.unregister(id, generation)
+            std.hot.box_put<RootRegistry>(roots_box, move registry)
+        }
+        .Invalid => {}
+        .Busy => {}
+    }
+}
+
+priv fn roots_lookup_raw(
+    roots_box: u64,
+    id: u32,
+    generation: u64,
+) -> Option<CompressedPtr> {
+    std.hot.try_with_box<RootRegistry, Option<CompressedPtr>>(
+        roots_box
+    ) { registry => registry.lookup_raw(id, generation) } ?? .None
+}
+
+priv fn roots_live_count(roots_box: u64) -> u64 {
+    std.hot.try_with_box<RootRegistry, u64>(
+        roots_box
+    ) { registry => registry.live_count() } ?? 0
+}
+
+// --- Trace helpers ---
+
+priv fn trace_children_into(
+    mut out: Vec<CompressedPtr>,
+    state: GcHeapState,
+    catalog: OpsCatalog,
+    ptr: CompressedPtr,
+) {
+    out.clear()
+    let record = match state.trusted.get_cell(ptr) {
+        .Some(r) => r
+        .None => return
+    }
+    let tracer = Tracer.new()
+    catalog.trace(record.descriptor_id, record.payload, mut tracer)
+    let edges = tracer.take()
+    for i in 0..edges.len() {
+        out.push(edges[i])
+    }
+}
+
+priv fn trace_children(
+    state: GcHeapState,
+    catalog: OpsCatalog,
+    ptr: CompressedPtr,
+) -> Vec<CompressedPtr> {
+    let out: Vec<CompressedPtr> = []
+    trace_children_into(mut out, state, catalog, ptr)
+    out
+}
+
+priv fn is_concurrent_trace_safe(state: GcHeapState, ptr: CompressedPtr) -> bool {
+    match state.trusted.get_cell(ptr) {
+        .Some(record) => match state.trusted.descriptor(record.descriptor_id) {
+            .Some(desc) => desc.concurrent_trace_safe
+            .None => false
+        }
+        .None => false
+    }
+}
+
+priv fn record_satb_pre_write(mut state: GcHeapState, old: CompressedPtr) {
+    if state.satb.is_active() {
+        state.satb.record_pre_write(old)
+    }
+}
+
+priv fn record_generational_post_write(
+    mut state: GcHeapState,
+    owner: CompressedPtr,
+    new_edge: CompressedPtr,
+) {
+    if state.satb.is_active() {
+        let _inserted = state.satb_mutated_owners.insert(owner)
+    }
+    let owner_is_old = match state.trusted.get_cell(owner) {
+        .Some(record) => match record.cell_region {
+            .Nursery { .. } => false
+            _ => true
+        }
+        .None => false
+    }
+    if owner_is_old && state.nursery.in_from_space(new_edge) {
+        state.nursery.remembered.record_old_to_young(owner)
+    }
+}
+
+priv fn record_allocation_edges(
+    mut state: GcHeapState,
+    owner: CompressedPtr,
+    owner_region: CellRegion,
+    children: Vec<CompressedPtr>,
+) {
+    for i in 0..children.len() {
+        let child = children[i]
+        if state.satb.is_active() {
+            state.satb.record_pre_write(child)
+        }
+        let owner_is_old = match owner_region {
+            .Nursery { .. } => false
+            _ => true
+        }
+        if owner_is_old && state.nursery.in_from_space(child) {
+            state.nursery.remembered.record_old_to_young(owner)
+        }
+    }
+}
+
+priv fn is_immix_region(cell_region: CellRegion) -> bool {
+    match cell_region {
+        .Immix { .. } => true
+        _ => false
+    }
+}
+
+priv fn is_nursery_region(cell_region: CellRegion) -> bool {
+    match cell_region {
+        .Nursery { .. } => true
+        _ => false
+    }
+}
+
+// --- DOM slot allocator helpers ---
+
+priv fn release_unique_slots(
+    mut allocator: ae.base.SlotAllocator,
+    slots: Vec<ae.base.NodeSlot>,
+) {
+    let seen = Set.new<ae.base.NodeSlot>()
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        if seen.insert(slot) {
+            let _released = allocator.release(slot)
+        }
+    }
+}
+
+priv fn claim_dom_shared(
+    box: u64,
+) -> Option<std.sync.Shared<std.sync.Mutex<ae.base.SlotAllocator>>> {
+    match std.hot.try_box_claim<std.sync.Shared<std.sync.Mutex<ae.base.SlotAllocator>>>(box) {
+        .Claimed(shared) => .Some(shared)
+        .Invalid => .None
+        .Busy => .None
+    }
+}
+
+priv fn release_dom_slots_unconditionally(
+    state: GcHeapState,
+    slots: Vec<ae.base.NodeSlot>,
+) {
+    match state.dom_slot_allocator_box {
+        .Some(box) => {
+            match claim_dom_shared(box) {
+                .Some(shared) => {
+                    std.sync.Shared.with_mutex(shared) { mut allocator =>
+                        release_unique_slots(mut allocator, slots)
+                    }
+                    std.hot.box_put<std.sync.Shared<std.sync.Mutex<ae.base.SlotAllocator>>>(
+                        box, move shared
+                    )
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn dom_slot_is_live(state: GcHeapState, slot: ae.base.NodeSlot) -> bool {
+    match state.dom_slot_allocator_box {
+        .Some(box) => {
+            match claim_dom_shared(box) {
+                .Some(shared) => {
+                    let live = std.sync.Shared.with_mutex(shared) { allocator =>
+                        allocator.is_live(slot)
+                    }
+                    std.hot.box_put<std.sync.Shared<std.sync.Mutex<ae.base.SlotAllocator>>>(
+                        box, move shared
+                    )
+                    live
+                }
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn release_dom_slot_if_unowned(state: GcHeapState, slot: ae.base.NodeSlot) {
+    let cells = state.trusted.cells_iter()
+    let owned = false
+    for i in 0..cells.len() {
+        match cells[i].dom_slot {
+            .Some(s) => {
+                if s == slot {
+                    owned = true
+                }
+            }
+            .None => {}
+        }
+    }
+    if owned {
+        return
+    }
+    let list: Vec<ae.base.NodeSlot> = []
+    list.push(slot)
+    release_dom_slots_unconditionally(state, list)
+}
+
+priv fn drain_unowned_pending_slots(mut state: GcHeapState) -> Vec<ae.base.NodeSlot> {
+    let pending = state.pending_dom_slots.clone()
+    state.pending_dom_slots = []
+    let out: Vec<ae.base.NodeSlot> = []
+    let cells = state.trusted.cells_iter()
+    for i in 0..pending.len() {
+        let slot = pending[i]
+        let owned = false
+        for j in 0..cells.len() {
+            match cells[j].dom_slot {
+                .Some(s) => {
+                    if s == slot {
+                        owned = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !owned {
+            out.push(slot)
+        }
+    }
+    out
+}
+
+priv fn flush_orphaned_dom_slots(mut state: GcHeapState) {
+    if state.pending_dom_slots.len() == 0 || state.dom_slot_allocator_box is .None {
+        return
+    }
+    let releasable = drain_unowned_pending_slots(mut state)
+    release_dom_slots_unconditionally(state, releasable)
+}
+
+priv fn try_flush_orphaned_dom_slots(mut state: GcHeapState) {
+    if state.pending_dom_slots.len() == 0 {
+        return
+    }
+    let box = match state.dom_slot_allocator_box {
+        .Some(b) => b
+        .None => return
+    }
+    let releasable = drain_unowned_pending_slots(mut state)
+    if releasable.len() == 0 {
+        return
+    }
+    match claim_dom_shared(box) {
+        .Some(shared) => {
+            let outcome = std.sync.Shared.try_with_mutex(shared) { mut allocator =>
+                release_unique_slots(mut allocator, releasable)
+            }
+            std.hot.box_put<std.sync.Shared<std.sync.Mutex<ae.base.SlotAllocator>>>(
+                box, move shared
+            )
+            match outcome {
+                .Some(_) => {}
+                .None => {
+                    for i in 0..releasable.len() {
+                        state.pending_dom_slots.push(releasable[i])
+                    }
+                }
+            }
+        }
+        .None => {
+            for i in 0..releasable.len() {
+                state.pending_dom_slots.push(releasable[i])
+            }
+        }
+    }
+}
+
+priv fn dom_current_slot(
+    state: GcHeapState,
+    catalog: OpsCatalog,
+    ptr: CompressedPtr,
+) -> Result<Option<ae.base.NodeSlot>, GcError> {
+    let record = match state.trusted.get_cell(ptr) {
+        .Some(r) => r
+        .None => return .Err(GcError.InvalidPointer(ptr))
+    }
+    match state.trusted.descriptor(record.descriptor_id) {
+        .Some(_desc) => catalog.dom_slot(record.descriptor_id, record.payload)
+        .None => .Err(GcError.InvalidPointer(ptr))
+    }
+}
+
+priv fn apply_dom_slot_ownership(
+    mut state: GcHeapState,
+    ptr: CompressedPtr,
+    current: Option<ae.base.NodeSlot>,
+) {
+    let recorded = match state.trusted.get_cell(ptr) {
+        .Some(record) => record.dom_slot
+        .None => return
+    }
+    if current == recorded {
+        return
+    }
+    state.trusted.set_dom_slot(ptr, current)
+    match recorded {
+        .Some(previous) => {
+            let cells = state.trusted.cells_iter()
+            let still_owned = false
+            for i in 0..cells.len() {
+                match cells[i].dom_slot {
+                    .Some(s) => {
+                        if s == previous {
+                            still_owned = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if !still_owned {
+                state.pending_dom_slots.push(previous)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sync_dom_slot_ownership(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    ptr: CompressedPtr,
+) {
+    let recorded = match state.trusted.get_cell(ptr) {
+        .Some(record) => record.dom_slot
+        .None => return
+    }
+    let current = match dom_current_slot(state, catalog, ptr) {
+        .Ok(slot) => slot
+        .Err(_) => return
+    }
+    if current == recorded {
+        return
+    }
+    apply_dom_slot_ownership(mut state, ptr, current)
+}
+
+pub fn GcHeap.new() -> Result<GcHeap, GcError> {
+    let default_cfg: GcConfig = GcConfig {
+        reserved_bytes: CAGE_SIZE
+        nursery_semi_space_bytes: DEFAULT_NURSERY_SEMI_SPACE_BYTES
+        tenure_age: DEFAULT_TENURE_AGE
+    }
+    GcHeap.with_config(default_cfg)
+}
+
+pub fn GcHeap.with_config(config: GcConfig) -> Result<GcHeap, GcError> {
+    if config.tenure_age == 0 {
+        return .Err(GcError.InvalidConfiguration(
+            "tenure age must be at least one minor scavenge"
+        ))
+    }
+    if config.nursery_semi_space_bytes < CAGE_CHUNK_SIZE
+        || config.nursery_semi_space_bytes % CAGE_CHUNK_SIZE != 0
+    {
+        return .Err(GcError.InvalidConfiguration(
+            "nursery semi-space size must be a non-zero multiple of 32 KiB"
+        ))
+    }
+    let nursery_len = match mul_u64(config.nursery_semi_space_bytes, 2) {
+        .Some(v) => v
+        .None => return .Err(GcError.InvalidConfiguration("nursery size overflow"))
+    }
+    let nursery_end = match add_u64(GUARD_PREFIX_SIZE, nursery_len) {
+        .Some(v) => v
+        .None => return .Err(GcError.InvalidConfiguration("nursery end overflow"))
+    }
+    if nursery_end >= config.reserved_bytes {
+        return .Err(GcError.InvalidConfiguration(
+            "nursery leaves no old-space capacity in the cage"
+        ))
+    }
+    let cage = match HeapCage.with_size(config.reserved_bytes) {
+        .Ok(c) => c
+        .Err(err) => return .Err(GcError.Cage(err))
+    }
+    match HeapCage.reserve_region(mut cage, GUARD_PREFIX_SIZE, nursery_len, CageRegionKind.Nursery) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(GcError.Cage(err))
+    }
+    let nursery = NurserySpace.new(GUARD_PREFIX_SIZE, config.nursery_semi_space_bytes, config.tenure_age)
+    let immix = ImmixSpace.new(NurserySpace.region_end(nursery), HeapCage.reserved_size(cage))
+    let trusted = TrustedSpace.new()
+    let satb = SatbCoordinator.new()
+    let state = GcHeapState {
+        cage: cage
+        trusted: trusted
+        nursery: nursery
+        immix: immix
+        named_roots: Map.new<str, NamedRootEntry>()
+        weak: WeakTable.new()
+        finalization: FinalizationTable.new()
+        ephemerons: EphemeronTable.new()
+        external: ExternalTableState.new()
+        dom_slot_allocator_box: .None
+        pending_dom_slots: []
+        satb: satb
+        satb_mutated_owners: Set.new<CompressedPtr>()
+        pause_stats: PauseStats.new()
+        pending_major_sweep: .None
+        remark_scratch: RemarkScratch {}
+        nursery_semi_space_bytes: config.nursery_semi_space_bytes
+        tenure_age: config.tenure_age
+        minor_collections: 0
+        major_collections: 0
+    }
+    let state_box = match std.hot.try_box_new<GcHeapState>(move state) {
+        .Ok(handle) => handle
+        .Err(_state) => return .Err(GcError.OutOfMemory {
+            requested_bytes: std.mem.size_of<GcHeapState>()
+        })
+    }
+    let roots_box = match std.hot.try_box_new<RootRegistry>(RootRegistry.new()) {
+        .Ok(handle) => handle
+        .Err(_registry) => return .Err(GcError.OutOfMemory {
+            requested_bytes: std.mem.size_of<RootRegistry>()
+        })
+    }
+    .Ok(GcHeap {
+        state_box: state_box
+        roots_box: roots_box
+        ops: []
+        external_drops: []
+        empty_ops: []
+        empty_ext: []
+    })
+}
+
+/// Enters a mutation epoch.
+pub fn GcHeap.mutate<R>(
+    mut heap: GcHeap,
+    f: (mut GcScope) -> R from { f },
+) -> R {
+    let scope = GcScope {
+        state_box: heap.state_box
+        roots_box: heap.roots_box
+        base_ops: heap.ops
+        base_ext: heap.external_drops
+        new_ops: []
+        new_ext_drops: []
+    }
+    let result = f(mut scope)
+    for op in move scope.new_ops {
+        heap.ops.push(op)
+    }
+    for op in move scope.new_ext_drops {
+        heap.external_drops.push(op)
+    }
+    with_state(heap.state_box) { mut state =>
+        try_flush_orphaned_dom_slots(mut state)
+        state.satb.resume_worker_if_active()
+    }
+    result
+}
+
+/// Attaches the pinned `SoA` DOM slot allocator.
+pub fn GcHeap.attach_dom_slot_allocator(
+    mut heap: GcHeap,
+    allocator: std.sync.Shared<std.sync.Mutex<ae.base.SlotAllocator>>,
+) {
+    let shared = std.sync.Shared.share(allocator)
+    let box = match std.hot.try_box_new<std.sync.Shared<std.sync.Mutex<ae.base.SlotAllocator>>>(
+        move shared
+    ) {
+        .Ok(handle) => handle
+        .Err(shared_err) => {
+            std.sync.Shared.release_mutex(shared_err)
+            return
+        }
+    }
+    let old = with_state(heap.state_box) { mut state =>
+        let previous = state.dom_slot_allocator_box
+        state.dom_slot_allocator_box = .Some(box)
+        previous
+    }
+    match old {
+        .Some(old_box) => {
+            match std.hot.try_box_into_inner<std.sync.Shared<std.sync.Mutex<ae.base.SlotAllocator>>>(
+                old_box
+            ) {
+                .Some(old_shared) => std.sync.Shared.release_mutex(old_shared)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Inserts an out-of-cage resource into the type-tagged External Pointer Table.
+pub fn GcHeap.insert_external<T: std.Storable>(
+    mut heap: GcHeap,
+    tag: ExternalTypeTag,
+    move value: T,
+) -> Result<ExternalHandle, GcError> {
+    let handle_box = match std.hot.try_box_new<T>(move value) {
+        .Ok(raw) => raw
+        .Err(_value) => return .Err(GcError.OutOfMemory {
+            requested_bytes: std.mem.size_of<T>()
+        })
+    }
+    let drop_op = heap.external_drops.len().to_u32()
+    let result = with_state(heap.state_box) { mut state =>
+        state.external.insert(tag, handle_box, drop_op)
+    }
+    match result {
+        .Ok(handle) => {
+            heap.external_drops.push(ExternalDropOp {
+                drop_fn: { raw => std.hot.box_drop<T>(raw) }
+            })
+            .Ok(handle)
+        }
+        .Err(err) => {
+            std.hot.box_drop<T>(handle_box)
+            .Err(GcError.External(err))
+        }
+    }
+}
+
+/// Resolves an external handle to an owned clone after validation.
+pub fn GcHeap.external<T: std.Storable + std.Clone>(
+    heap: GcHeap,
+    handle: ExternalHandle,
+    tag: ExternalTypeTag,
+) -> Result<T, GcError> {
+    let slot_result = with_state(heap.state_box) { mut state =>
+        state.external.lookup_slot(handle, tag)
+    }
+    match slot_result {
+        .Ok(slot) => {
+            let payload = slot.payload ?? 0
+            match hot_box_clone<T>(payload) {
+                .Some(value) => .Ok(value)
+                .None => .Err(GcError.External(ExternalPointerError.RustTypeMismatch))
+            }
+        }
+        .Err(err) => .Err(GcError.External(err))
+    }
+}
+
+/// Lends an external resource mutably to `f` after validation.
+pub fn GcHeap.external_mut<T: std.Storable, R>(
+    heap: GcHeap,
+    handle: ExternalHandle,
+    tag: ExternalTypeTag,
+    f: (mut T) -> R from { f },
+) -> Result<R, GcError> {
+    let slot_result = with_state(heap.state_box) { mut state =>
+        state.external.lookup_slot(handle, tag)
+    }
+    match slot_result {
+        .Ok(slot) => {
+            let payload = slot.payload ?? 0
+            let value = match std.hot.try_box_claim<T>(payload) {
+                .Claimed(v) => v
+                .Invalid => return .Err(GcError.External(ExternalPointerError.RustTypeMismatch))
+                .Busy => return .Err(GcError.External(ExternalPointerError.InvalidHandle))
+            }
+            let result = f(mut value)
+            std.hot.box_put<T>(payload, move value)
+            .Ok(result)
+        }
+        .Err(err) => .Err(GcError.External(err))
+    }
+}
+
+/// Removes an external resource and invalidates stale handle generations.
+pub fn GcHeap.remove_external<T: std.Storable>(
+    mut heap: GcHeap,
+    handle: ExternalHandle,
+    tag: ExternalTypeTag,
+) -> Result<T, GcError> {
+    let check = with_state(heap.state_box) { mut state =>
+        match state.external.lookup_slot(handle, tag) {
+            .Ok(slot) => Result.Ok(slot.payload ?? 0)
+            .Err(err) => Result.Err(err)
+        }
+    }
+    let payload = match check {
+        .Ok(p) => p
+        .Err(err) => return .Err(GcError.External(err))
+    }
+    if !hot_box_matches<T>(payload) {
+        return .Err(GcError.External(ExternalPointerError.RustTypeMismatch))
+    }
+    let outcome = with_state(heap.state_box) { mut state =>
+        state.external.take_payload(handle, tag)
+    }
+    match outcome {
+        .Ok(info) => match std.hot.try_box_into_inner<T>(info.payload) {
+            .Some(value) => .Ok(value)
+            .None => .Err(GcError.External(ExternalPointerError.RustTypeMismatch))
+        }
+        .Err(err) => .Err(GcError.External(err))
+    }
+}
+
+/// Live cells whose registered type is `T`.
+pub fn GcHeap.cells_of<T: Trace + std.Storable>(heap: GcHeap) -> Vec<CompressedPtr> {
+    with_state(heap.state_box) { mut state =>
+        let out: Vec<CompressedPtr> = []
+        let records = state.trusted.cells_iter()
+        for i in 0..records.len() {
+            let ptr = records[i].ptr
+            if state.trusted.verify_live<T>(ptr) is .Ok(_) {
+                out.push(ptr)
+            }
+        }
+        out
+    }
+}
+
+/// Reads a live cell by compressed address through a scoped callback.
+pub fn GcHeap.read_cell<T: Trace + std.Storable, R>(
+    heap: GcHeap,
+    ptr: CompressedPtr,
+    f: T -> R from { f },
+) -> Result<R, GcError> {
+    let payload_result = with_state(heap.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }
+    let payload = match payload_result {
+        .Ok(p) => p
+        .Err(err) => return .Err(err)
+    }
+    let value = match std.hot.try_box_claim<T>(payload) {
+        .Claimed(v) => v
+        .Invalid => return .Err(GcError.InvalidPointer(ptr))
+        .Busy => return .Err(GcError.InvalidPointer(ptr))
+    }
+    let result = f(value)
+    std.hot.box_put<T>(payload, move value)
+    .Ok(result)
+}
+
+/// Mutates a live cell inside the SATB and generational barrier transaction.
+pub fn GcHeap.write_cell<T: Trace + std.Storable, R>(
+    heap: GcHeap,
+    ptr: CompressedPtr,
+    f: (mut T) -> R from { f },
+) -> Result<R, GcError> {
+    let payload = with_state(heap.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }?
+    let value = match std.hot.try_box_claim<T>(payload) {
+        .Claimed(v) => v
+        .Invalid => return .Err(GcError.InvalidPointer(ptr))
+        .Busy => return .Err(GcError.InvalidPointer(ptr))
+    }
+    let old_tracer = Tracer.new()
+    Trace.trace(value, mut old_tracer)
+    let old_edges = old_tracer.take()
+    let result = f(mut value)
+    let new_tracer = Tracer.new()
+    Trace.trace(value, mut new_tracer)
+    let new_edges = new_tracer.take()
+    let dom_slot = Trace.dom_node_slot(value)
+    std.hot.box_put<T>(payload, move value)
+    with_state(heap.state_box) { mut state =>
+        for i in 0..old_edges.len() {
+            record_satb_pre_write(mut state, old_edges[i])
+        }
+        apply_dom_slot_ownership(mut state, ptr, dom_slot)
+        for i in 0..new_edges.len() {
+            record_generational_post_write(mut state, ptr, new_edges[i])
+        }
+    }
+    .Ok(result)
+}
+
+/// Drains finalization records for one registry.
+pub fn GcHeap.drain_finalization_registry(
+    mut heap: GcHeap,
+    registry: FinalizationRegistryId,
+) -> Vec<FinalizationRecord> {
+    with_state(heap.state_box) { mut state =>
+        state.finalization.drain_registry(registry)
+    }
+}
+
+/// Registers a strong named root suitable for snapshotting.
+pub fn GcHeap.register_named_root<T: Trace + std.Storable>(
+    mut heap: GcHeap,
+    name: str,
+    root: Root<T>,
+) -> Result<(), GcError> {
+    if !Root.belongs_to(root, heap.roots_box) {
+        return .Err(GcError.ForeignRoot)
+    }
+    let ptr = match Root.compressed(root) {
+        .Some(p) => p
+        .None => return .Err(GcError.InvalidRoot)
+    }
+    let verified = with_state(heap.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }
+    match verified {
+        .Ok(_) => {}
+        .Err(err) => return .Err(err)
+    }
+    let token = Trace.type_name<T>()
+    let pair = roots_register_erased(heap.roots_box, ptr, token)?
+    let (root_id, root_generation) = pair
+    let old = with_state(heap.state_box) { mut state =>
+        let previous = state.named_roots.lookup(name)
+        state.named_roots.insert(name.clone(), NamedRootEntry {
+            ptr: ptr
+            type_token: Trace.type_name<T>()
+            root_id: root_id
+            root_generation: root_generation
+        })
+        record_satb_pre_write(mut state, ptr)
+        previous
+    }
+    match old {
+        .Some(old_entry) => {
+            roots_unregister(heap.roots_box, old_entry.root_id, old_entry.root_generation)
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+/// Removes a named strong root. Returns `true` when the name existed.
+pub fn GcHeap.unregister_named_root(mut heap: GcHeap, name: str) -> bool {
+    let old = with_state(heap.state_box) { mut state =>
+        state.named_roots.remove(name)
+    }
+    match old {
+        .Some(entry) => {
+            roots_unregister(heap.roots_box, entry.root_id, entry.root_generation)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Drains queued finalization notifications for the host event loop.
+pub fn GcHeap.drain_finalization_records(mut heap: GcHeap) -> Vec<FinalizationRecord> {
+    with_state(heap.state_box) { mut state =>
+        state.finalization.drain_pending()
+    }
+}
+
+/// Number of pending finalization notifications.
+pub fn GcHeap.pending_finalization_count(heap: GcHeap) -> u64 {
+    with_state(heap.state_box) { mut state =>
+        state.finalization.pending_len()
+    }
+}
+
+/// Returns a copy of the shared pause-statistics recorder.
+pub fn GcHeap.pause_stats(heap: GcHeap) -> PauseStats {
+    with_state(heap.state_box) { mut state =>
+        state.pause_stats.clone()
+    }
+}
+
+/// Returns `true` when active nursery occupancy crossed the minor collection trigger.
+pub fn GcHeap.should_collect_minor(heap: GcHeap) -> bool {
+    with_state(heap.state_box) { mut state =>
+        state.nursery.should_scavenge()
+    }
+}
+
+/// Returns `true` when a major SATB cycle is active.
+pub fn GcHeap.is_marking_active(heap: GcHeap) -> bool {
+    with_state(heap.state_box) { mut state =>
+        state.satb.is_active()
+    }
+}
+
+/// Returns `true` when a final remark has completed but lazy sweep is pending.
+pub fn GcHeap.is_major_sweep_pending(heap: GcHeap) -> bool {
+    with_state(heap.state_box) { mut state =>
+        state.pending_major_sweep is .Some(_)
+    }
+}
+
+/// Point-in-time heap telemetry.
+pub fn GcHeap.stats(heap: GcHeap) -> GcHeapStats {
+    let pause_p99 = GcHeap.pause_stats(heap).p99()
+    let roots = roots_live_count(heap.roots_box)
+    with_state(heap.state_box) { mut state =>
+        GcHeapStats {
+            minor_collections: state.minor_collections
+            major_collections: state.major_collections
+            reserved_bytes: state.cage.reserved_size()
+            committed_bytes: state.cage.committed_bytes()
+            pages_released_bytes: state.cage.pages_released_bytes()
+            live_cells: state.trusted.live_cell_count()
+            nursery_used_bytes: state.nursery.used_in_from_space()
+            immix_blocks: state.immix.block_count()
+            recyclable_immix_blocks: state.immix.recyclable_block_count()
+            remembered_owners: state.nursery.remembered.owner_count()
+            weak_slots: state.weak.allocated_slots()
+            free_immix_blocks: state.immix.free_block_count()
+            immix_recycled_line_allocations: state.immix.recycled_line_allocations()
+            immix_evacuated_blocks_total: state.immix.evacuated_blocks_total()
+            roots: roots
+            external_handles: state.external.live_count()
+            concurrent_marked: state.satb.marked_concurrently_count()
+            satb_barrier_hits: state.satb.satb_barrier_hits()
+            pause_p99: pause_p99
+        }
+    }
+}
+
+pub fn GcHeap.close(move heap: GcHeap) {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_opt = std.hot.try_box_into_inner<GcHeapState>(heap.state_box)
+    match state_opt {
+        .Some(state) => {
+            state.satb.pause_worker()
+            let ptrs = state.trusted.cells_iter()
+            for i in 0..ptrs.len() {
+                sync_dom_slot_ownership(mut state, catalog, ptrs[i].ptr)
+            }
+            flush_orphaned_dom_slots(mut state)
+            let records = state.trusted.cells_iter()
+            let owned_slots: Vec<ae.base.NodeSlot> = []
+            for i in 0..records.len() {
+                match records[i].dom_slot {
+                    .Some(slot) => owned_slots.push(slot)
+                    .None => {}
+                }
+            }
+            for i in 0..records.len() {
+                let record = records[i]
+                let _removed = state.trusted.remove_cell(record.ptr)
+                state.trusted.clear_pending_death(record.ptr)
+                let _ = state.trusted.descriptor(record.descriptor_id)
+                catalog.drop(record.descriptor_id, record.payload)
+            }
+            release_dom_slots_unconditionally(state, owned_slots)
+            match state.dom_slot_allocator_box {
+                .Some(box) => {
+                    match std.hot.try_box_into_inner<std.sync.Shared<std.sync.Mutex<ae.base.SlotAllocator>>>(
+                        box
+                    ) {
+                        .Some(shared) => std.sync.Shared.release_mutex(shared)
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            let external_payloads = ExternalTableState.take_all_payloads(mut state.external)
+            for i in 0..external_payloads.len() {
+                let outcome = external_payloads[i]
+                catalog.external_drop(outcome.drop_op, outcome.payload)
+            }
+        }
+        .None => {}
+    }
+}
+
+// --- GcScope operations ---
+
+priv fn scope_catalog(scope: GcScope) -> OpsCatalog {
+    OpsCatalog.new(scope.base_ops, scope.new_ops, scope.base_ext, scope.new_ext_drops)
+}
+
+pub fn GcScope.should_collect_minor(scope: GcScope) -> bool {
+    with_state(scope.state_box) { mut state =>
+        state.nursery.should_scavenge()
+    }
+}
+
+/// Reads a live typed object through a scoped callback.
+pub fn GcScope.get<T: Trace + std.Storable, R>(
+    scope: GcScope,
+    handle: Gc<T>,
+    f: T -> R from { f },
+) -> Result<R, GcError> {
+    let ptr = Gc.compressed(handle)
+    let payload = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }?
+    let value = match std.hot.try_box_claim<T>(payload) {
+        .Claimed(v) => v
+        .Invalid => return .Err(GcError.InvalidPointer(ptr))
+        .Busy => return .Err(GcError.InvalidPointer(ptr))
+    }
+    let result = f(value)
+    std.hot.box_put<T>(payload, move value)
+    .Ok(result)
+}
+
+pub fn GcScope.alloc_dom_node<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    slot: ae.base.NodeSlot,
+    move payload: T,
+) -> Result<Gc<DomNodeCell<T>>, GcError> {
+    let cell = DomNodeCell.new<T>(slot, move payload)
+    GcScope.alloc<DomNodeCell<T>>(mut scope, move cell)
+}
+
+priv fn allocate_placement(
+    mut state: GcHeapState,
+    size: u64,
+    align: u64,
+    sparse_block_offset: Option<u64>,
+) -> Result<(CompressedPtr, CellRegion), GcError> {
+    match sparse_block_offset {
+        .Some(block_offset) => {
+            if size > IMMIX_MEDIUM_THRESHOLD {
+                return .Err(GcError.ObjectTooLarge { size: size })
+            }
+            let alloc = state.immix.alloc_at_sparse_offset(mut state.cage, block_offset, size, align)?
+            .Ok((alloc.ptr, CellRegion.Immix {
+                block_id: alloc.block_id
+                start_line: alloc.start_line
+                line_count: alloc.line_count
+            }))
+        }
+        .None => {
+            if size <= state.nursery.max_object_size() {
+                let attempt = state.nursery.try_alloc(mut state.cage, size, align)?
+                match attempt {
+                    .Some(ptr) => return .Ok((ptr, CellRegion.Nursery { age: 0 }))
+                    .None => {}
+                }
+                if size <= IMMIX_MEDIUM_THRESHOLD {
+                    let alloc = state.immix.alloc_small(mut state.cage, size, align, .None)?
+                    return .Ok((alloc.ptr, CellRegion.Immix {
+                        block_id: alloc.block_id
+                        start_line: alloc.start_line
+                        line_count: alloc.line_count
+                    }))
+                }
+                let triple = state.immix.alloc_large(mut state.cage, size, align)?
+                let (ptr, start_offset, committed_len) = triple
+                .Ok((ptr, CellRegion.LargeObject {
+                    start_offset: start_offset
+                    committed_len: committed_len
+                }))
+            } else if size <= IMMIX_MEDIUM_THRESHOLD {
+                let alloc = state.immix.alloc_small(mut state.cage, size, align, .None)?
+                .Ok((alloc.ptr, CellRegion.Immix {
+                    block_id: alloc.block_id
+                    start_line: alloc.start_line
+                    line_count: alloc.line_count
+                }))
+            } else {
+                let triple = state.immix.alloc_large(mut state.cage, size, align)?
+                let (ptr, start_offset, committed_len) = triple
+                .Ok((ptr, CellRegion.LargeObject {
+                    start_offset: start_offset
+                    committed_len: committed_len
+                }))
+            }
+        }
+    }
+}
+
+priv fn scope_alloc_value<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    move value: T,
+    sync_safe: bool,
+    sparse_block_offset: Option<u64>,
+) -> Result<Gc<T>, GcError> {
+    let size = std.mem.size_of<T>()
+    let align = std.mem.align_of<T>()
+    if align > MAX_OBJECT_ALIGN {
+        return .Err(GcError.UnsupportedAlignment { align: align, max_align: MAX_OBJECT_ALIGN })
+    }
+    let token = Trace.type_name<T>()
+    let reg = with_state(scope.state_box) { mut state =>
+        state.trusted.register_descriptor_meta(token, size, align, sync_safe)
+    }
+    let descriptor_id = match reg {
+        .Ok(pair) => {
+            let (id, created) = pair
+            if created {
+                scope.new_ops.push(type_ops_for<T>())
+            }
+            id
+        }
+        .Err(err) => return .Err(err)
+    }
+    let dom_slot = Trace.dom_node_slot(value)
+    let old_tracer = Tracer.new()
+    Trace.trace(value, mut old_tracer)
+    let children = old_tracer.take()
+    let payload = match std.hot.try_box_new<T>(move value) {
+        .Ok(handle) => handle
+        .Err(_value) => return .Err(GcError.OutOfMemory { requested_bytes: size })
+    }
+    let result = with_state(scope.state_box) { mut state =>
+        let active_epoch: Option<u32> = if state.satb.is_active() {
+            .Some(state.satb.current_epoch())
+        } else {
+            .None
+        }
+        let placed = allocate_placement(mut state, size, align, sparse_block_offset)
+        let ptr = match placed {
+            .Ok(pair) => {
+                let (p, cell_region) = pair
+                match state.trusted.insert_cell(
+                    p, descriptor_id, cell_region, dom_slot, active_epoch, payload
+                ) {
+                    .Ok(_slot) => {
+                        record_allocation_edges(mut state, p, cell_region, children)
+                        state.trusted.publish_cell(p)
+                        Result.Ok(p)
+                    }
+                    .Err(err) => Result.Err(err)
+                }
+            }
+            .Err(err) => Result.Err(err)
+        }
+        ptr
+    }
+    match result {
+        .Ok(ptr) => Result.Ok(Gc.from_compressed_verified<T>(ptr))
+        .Err(err) => {
+            std.hot.box_drop<T>(payload)
+            Result.Err(err)
+        }
+    }
+}
+
+pub fn GcScope.alloc<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    move value: T,
+) -> Result<Gc<T>, GcError> {
+    scope_alloc_value<T>(mut scope, move value, true, .None)
+}
+
+pub fn GcScope.alloc_with<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    construct: (GcBarrierToken) -> T from { construct },
+) -> Result<Gc<T>, GcError> {
+    let token = GcBarrierToken.new()
+    let value = construct(token)
+    scope_alloc_value<T>(mut scope, move value, true, .None)
+}
+
+pub fn GcScope.alloc_local_with<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    construct: (GcBarrierToken) -> T from { construct },
+) -> Result<Gc<T>, GcError> {
+    let token = GcBarrierToken.new()
+    let value = construct(token)
+    scope_alloc_value<T>(mut scope, move value, false, .None)
+}
+
+pub fn GcScope.alloc_local<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    move value: T,
+) -> Result<Gc<T>, GcError> {
+    scope_alloc_value<T>(mut scope, move value, false, .None)
+}
+
+pub fn GcScope.alloc_at_sparse_offset<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    block_cage_offset: u64,
+    move value: T,
+) -> Result<Gc<T>, GcError> {
+    scope_alloc_value<T>(mut scope, move value, true, .Some(block_cage_offset))
+}
+
+pub fn GcScope.mutate_cell<T: Trace + std.Storable, R>(
+    scope: GcScope,
+    handle: Gc<T>,
+    f: (mut T, GcBarrierToken) -> R from { f },
+) -> Result<R, GcError> {
+    let ptr = Gc.compressed(handle)
+    let payload = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }?
+    let value = match std.hot.try_box_claim<T>(payload) {
+        .Claimed(v) => v
+        .Invalid => return .Err(GcError.InvalidPointer(ptr))
+        .Busy => return .Err(GcError.InvalidPointer(ptr))
+    }
+    let old_tracer = Tracer.new()
+    Trace.trace(value, mut old_tracer)
+    let old_edges = old_tracer.take()
+    let token = GcBarrierToken.new()
+    let result = f(mut value, token)
+    let new_tracer = Tracer.new()
+    Trace.trace(value, mut new_tracer)
+    let new_edges = new_tracer.take()
+    let current_slot = Trace.dom_node_slot(value)
+    std.hot.box_put<T>(payload, move value)
+    with_state(scope.state_box) { mut state =>
+        for i in 0..old_edges.len() {
+            record_satb_pre_write(mut state, old_edges[i])
+        }
+        apply_dom_slot_ownership(mut state, ptr, current_slot)
+        for i in 0..new_edges.len() {
+            record_generational_post_write(mut state, ptr, new_edges[i])
+        }
+    }
+    .Ok(result)
+}
+
+pub fn GcScope.mutate_cell_field<T: Trace + std.Storable, V, R>(
+    scope: GcScope,
+    handle: Gc<T>,
+    edge: (T) -> view GcField<V>,
+    f: (mut T, GcBarrierToken) -> R from { f },
+) -> Result<R, GcError> {
+    let ptr = Gc.compressed(handle)
+    let payload = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }?
+    let value = match std.hot.try_box_claim<T>(payload) {
+        .Claimed(v) => v
+        .Invalid => return .Err(GcError.InvalidPointer(ptr))
+        .Busy => return .Err(GcError.InvalidPointer(ptr))
+    }
+    let old_ptr = edge(value).raw()
+    let token = GcBarrierToken.new()
+    let result = f(mut value, token)
+    let new_ptr = edge(value).raw()
+    let current_slot = Trace.dom_node_slot(value)
+    std.hot.box_put<T>(payload, move value)
+    with_state(scope.state_box) { mut state =>
+        record_satb_pre_write(mut state, old_ptr)
+        apply_dom_slot_ownership(mut state, ptr, current_slot)
+        record_generational_post_write(mut state, ptr, new_ptr)
+    }
+    .Ok(result)
+}
+
+pub fn GcScope.mutate_cell_payload<T: Trace + std.Storable, R>(
+    scope: GcScope,
+    handle: Gc<T>,
+    f: (mut T) -> R from { f },
+) -> Result<R, GcError> {
+    let ptr = Gc.compressed(handle)
+    let payload = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }?
+    let value = match std.hot.try_box_claim<T>(payload) {
+        .Claimed(v) => v
+        .Invalid => return .Err(GcError.InvalidPointer(ptr))
+        .Busy => return .Err(GcError.InvalidPointer(ptr))
+    }
+    let result = f(mut value)
+    std.hot.box_put<T>(payload, move value)
+    .Ok(result)
+}
+
+pub fn GcScope.resolve_field<V: Trace + std.Storable>(
+    scope: GcScope,
+    field: GcField<V>,
+) -> Result<Option<Gc<V>>, GcError> {
+    let ptr = GcField.raw(field)
+    if CompressedPtr.is_null(ptr) {
+        return .Ok(.None)
+    }
+    with_state(scope.state_box) { mut state =>
+        match state.trusted.verify_live<V>(ptr) {
+            .Ok(_) => .Ok(.Some(Gc.from_compressed_verified<V>(ptr)))
+            .Err(err) => .Err(err)
+        }
+    }
+}
+
+pub fn GcScope.read_field<O: Trace + std.Storable, V: Trace + std.Storable>(
+    scope: GcScope,
+    owner: Gc<O>,
+    selector: (O) -> view GcField<V>,
+) -> Result<Option<Gc<V>>, GcError> {
+    let owner_ptr = Gc.compressed(owner)
+    let payload = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<O>(owner_ptr)
+    }?
+    let value = match std.hot.try_box_claim<O>(payload) {
+        .Claimed(v) => v
+        .Invalid => return .Err(GcError.InvalidPointer(owner_ptr))
+        .Busy => return .Err(GcError.InvalidPointer(owner_ptr))
+    }
+    let ptr = GcField.raw(selector(value))
+    std.hot.box_put<O>(payload, move value)
+    if CompressedPtr.is_null(ptr) {
+        return .Ok(.None)
+    }
+    with_state(scope.state_box) { mut state =>
+        match state.trusted.verify_live<V>(ptr) {
+            .Ok(_) => .Ok(.Some(Gc.from_compressed_verified<V>(ptr)))
+            .Err(err) => .Err(err)
+        }
+    }
+}
+
+pub fn GcScope.write_field<O: Trace + std.Storable, V: Trace + std.Storable>(
+    scope: GcScope,
+    owner: Gc<O>,
+    selector: (O) -> view GcField<V>,
+    new_val: Option<Gc<V>>,
+) -> Result<(), GcError> {
+    let owner_ptr = Gc.compressed(owner)
+    let new_ptr = match new_val {
+        .Some(h) => Gc.compressed(h)
+        .None => CompressedPtr.NULL
+    }
+    let payload = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<O>(owner_ptr)
+    }?
+    let value = match std.hot.try_box_claim<O>(payload) {
+        .Claimed(v) => v
+        .Invalid => return .Err(GcError.InvalidPointer(owner_ptr))
+        .Busy => return .Err(GcError.InvalidPointer(owner_ptr))
+    }
+    let old_ptr = GcField.raw(selector(value))
+    let overwritten = selector(value).swap_with_barrier(new_ptr)
+    let _ = overwritten
+    std.hot.box_put<O>(payload, move value)
+    with_state(scope.state_box) { mut state =>
+        record_satb_pre_write(mut state, old_ptr)
+        record_generational_post_write(mut state, owner_ptr, new_ptr)
+    }
+    .Ok(())
+}
+
+pub fn GcScope.root<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    handle: Gc<T>,
+) -> Result<Root<T>, GcError> {
+    let ptr = Gc.compressed(handle)
+    let verified = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }
+    match verified {
+        .Ok(_) => {}
+        .Err(err) => return .Err(err)
+    }
+    let token = Trace.type_name<T>()
+    let pair = roots_register_erased(scope.roots_box, ptr, token)?
+    let (id, generation) = pair
+    with_state(scope.state_box) { mut state =>
+        record_satb_pre_write(mut state, ptr)
+    }
+    .Ok(Root.new<T>(id, generation, scope.roots_box))
+}
+
+pub fn GcScope.handle_from_root<T: Trace + std.Storable>(
+    scope: GcScope,
+    root: Root<T>,
+) -> Result<Gc<T>, GcError> {
+    if !Root.belongs_to(root, scope.roots_box) {
+        return .Err(GcError.ForeignRoot)
+    }
+    let ptr = match Root.compressed(root) {
+        .Some(p) => p
+        .None => return .Err(GcError.InvalidRoot)
+    }
+    let verified = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }
+    match verified {
+        .Ok(_) => {}
+        .Err(err) => return .Err(err)
+    }
+    .Ok(Gc.from_compressed_verified<T>(ptr))
+}
+
+pub fn GcScope.handle_from_named_root<T: Trace + std.Storable>(
+    scope: GcScope,
+    name: str,
+) -> Result<Gc<T>, GcError> {
+    let entry = with_state(scope.state_box) { mut state =>
+        state.named_roots.lookup(name)
+    }
+    let named = match entry {
+        .Some(e) => e
+        .None => return .Err(GcError.InvalidRoot)
+    }
+    let current = match roots_lookup_raw(scope.roots_box, named.root_id, named.root_generation) {
+        .Some(ptr) => ptr
+        .None => return .Err(GcError.InvalidRoot)
+    }
+    if current != named.ptr {
+        return .Err(GcError.InvalidRoot)
+    }
+    let verified = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(named.ptr)
+    }
+    match verified {
+        .Ok(_) => {}
+        .Err(err) => return .Err(err)
+    }
+    .Ok(Gc.from_compressed_verified<T>(named.ptr))
+}
+
+pub fn GcScope.weak<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    handle: Gc<T>,
+) -> Result<WeakRef<T>, GcError> {
+    let ptr = Gc.compressed(handle)
+    with_state(scope.state_box) { mut state =>
+        state.weak.create<T>(ptr)
+    }
+}
+
+pub fn GcScope.release_weak<T>(mut scope: GcScope, weak: WeakRef<T>) {
+    let table_id = WeakRef.table_id(weak)
+    let id = WeakRef.id(weak)
+    let generation = WeakRef.generation(weak)
+    let lease_id = WeakRef.lease_id(weak)
+    with_state(scope.state_box) { mut state =>
+        state.weak.release_handle(table_id, id, generation, lease_id)
+    }
+}
+
+pub fn GcScope.upgrade_weak<T: Trace + std.Storable>(
+    mut scope: GcScope,
+    weak: WeakRef<T>,
+) -> Result<Option<Gc<T>>, GcError> {
+    let ptr_opt = with_state(scope.state_box) { mut state =>
+        state.weak.deref<T>(weak)
+    }
+    let ptr = match ptr_opt {
+        .Some(p) => p
+        .None => return .Ok(.None)
+    }
+    let verified = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }
+    match verified {
+        .Ok(_) => {}
+        .Err(err) => match err {
+            .InvalidPointer(_) => return .Ok(.None)
+            _ => return .Err(err)
+        }
+    }
+    with_state(scope.state_box) { mut state =>
+        if state.satb.is_active() {
+            state.satb.record_weak_resurrection(ptr)
+        }
+    }
+    .Ok(.Some(Gc.from_compressed_verified<T>(ptr)))
+}
+
+pub fn GcScope.create_ephemeron_map(mut scope: GcScope) -> EphemeronMapId {
+    with_state(scope.state_box) { mut state =>
+        state.ephemerons.create_map()
+    }
+}
+
+pub fn GcScope.ephemeron_set(
+    mut scope: GcScope,
+    map: EphemeronMapId,
+    key: Gc<()>,
+    value: Gc<()>,
+) {
+    let old = with_state(scope.state_box) { mut state =>
+        state.ephemerons.set(map, Gc.compressed(key), Gc.compressed(value))
+    }
+    match old {
+        .Some(old_val) => with_state(scope.state_box) { mut state =>
+            record_satb_pre_write(mut state, old_val)
+        }
+        .None => {}
+    }
+}
+
+pub fn GcScope.cast<T: Trace + std.Storable>(
+    scope: GcScope,
+    handle: Gc<()>,
+) -> Result<Gc<T>, GcError> {
+    let ptr = Gc.compressed(handle)
+    let verified = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }
+    match verified {
+        .Ok(_) => .Ok(Gc.from_compressed_verified<T>(ptr))
+        .Err(err) => .Err(err)
+    }
+}
+
+pub fn GcScope.ephemeron_get(
+    mut scope: GcScope,
+    map: EphemeronMapId,
+    key: Gc<()>,
+) -> Option<Gc<()>> {
+    let ptr_opt = with_state(scope.state_box) { mut state =>
+        let found = state.ephemerons.get(map, Gc.compressed(key))
+        match found {
+            .Some(ptr) => match state.trusted.verify_any_live(ptr) {
+                .Ok(()) => Option.Some(ptr)
+                .Err(_) => Option.None
+            }
+            .None => Option.None
+        }
+    }
+    let ptr = match ptr_opt {
+        .Some(p) => p
+        .None => return .None
+    }
+    with_state(scope.state_box) { mut state =>
+        if state.satb.is_active() {
+            state.satb.record_weak_resurrection(ptr)
+        }
+    }
+    .Some(Gc.from_compressed_verified<()>(ptr))
+}
+
+pub fn GcScope.ephemeron_delete(
+    mut scope: GcScope,
+    map: EphemeronMapId,
+    key: Gc<()>,
+) -> bool {
+    let old = with_state(scope.state_box) { mut state =>
+        state.ephemerons.delete(map, Gc.compressed(key))
+    }
+    match old {
+        .Some(old_val) => {
+            with_state(scope.state_box) { mut state =>
+                record_satb_pre_write(mut state, old_val)
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn GcScope.create_finalization_registry(mut scope: GcScope) -> FinalizationRegistryId {
+    with_state(scope.state_box) { mut state =>
+        state.finalization.create_registry()
+    }
+}
+
+pub fn GcScope.finalization_register(
+    mut scope: GcScope,
+    registry: FinalizationRegistryId,
+    target: Gc<()>,
+    held_value: u64,
+    held_gc: Option<Gc<()>>,
+    unregister_token: Option<u64>,
+) {
+    let target_ptr = Gc.compressed(target)
+    with_state(scope.state_box) { mut state =>
+        match held_gc {
+            .Some(h) => {
+                let ptr = Gc.compressed(h)
+                record_satb_pre_write(mut state, ptr)
+                state.finalization.register(
+                    registry,
+                    target_ptr,
+                    held_value,
+                    Option.Some(ptr),
+                    unregister_token
+                )
+            }
+            .None => {
+                state.finalization.register(
+                    registry,
+                    target_ptr,
+                    held_value,
+                    Option.None,
+                    unregister_token
+                )
+            }
+        }
+    }
+}
+
+pub fn GcScope.finalization_unregister(
+    mut scope: GcScope,
+    registry: FinalizationRegistryId,
+    unregister_token: u64,
+) -> u64 {
+    with_state(scope.state_box) { mut state =>
+        state.finalization.unregister(registry, unregister_token)
+    }
+}
+
+pub fn GcScope.insert_external<T: std.Storable>(
+    mut scope: GcScope,
+    tag: ExternalTypeTag,
+    move value: T,
+) -> Result<ExternalHandle, GcError> {
+    let handle_box = match std.hot.try_box_new<T>(move value) {
+        .Ok(raw) => raw
+        .Err(_value) => return .Err(GcError.OutOfMemory {
+            requested_bytes: std.mem.size_of<T>()
+        })
+    }
+    let drop_op = scope.base_ext.len() + scope.new_ext_drops.len()
+    if drop_op > std.u32.MAX.to_u64() {
+        std.hot.box_drop<T>(handle_box)
+        return .Err(GcError.External(ExternalPointerError.TableExhausted))
+    }
+    let result = with_state(scope.state_box) { mut state =>
+        state.external.insert(tag, handle_box, drop_op.to_u32())
+    }
+    match result {
+        .Ok(handle) => {
+            scope.new_ext_drops.push(ExternalDropOp {
+                drop_fn: { raw => std.hot.box_drop<T>(raw) }
+            })
+            .Ok(handle)
+        }
+        .Err(err) => {
+            std.hot.box_drop<T>(handle_box)
+            .Err(GcError.External(err))
+        }
+    }
+}
+
+pub fn GcScope.external<T: std.Storable + std.Clone>(
+    scope: GcScope,
+    handle: ExternalHandle,
+    tag: ExternalTypeTag,
+) -> Result<T, GcError> {
+    let slot_result = with_state(scope.state_box) { mut state =>
+        state.external.lookup_slot(handle, tag)
+    }
+    match slot_result {
+        .Ok(slot) => {
+            let payload = slot.payload ?? 0
+            match hot_box_clone<T>(payload) {
+                .Some(value) => .Ok(value)
+                .None => .Err(GcError.External(ExternalPointerError.RustTypeMismatch))
+            }
+        }
+        .Err(err) => .Err(GcError.External(err))
+    }
+}
+
+pub fn GcScope.external_mut<T: std.Storable, R>(
+    scope: GcScope,
+    handle: ExternalHandle,
+    tag: ExternalTypeTag,
+    f: (mut T) -> R from { f },
+) -> Result<R, GcError> {
+    let slot_result = with_state(scope.state_box) { mut state =>
+        state.external.lookup_slot(handle, tag)
+    }
+    match slot_result {
+        .Ok(slot) => {
+            let payload = slot.payload ?? 0
+            let value = match std.hot.try_box_claim<T>(payload) {
+                .Claimed(v) => v
+                .Invalid => return .Err(GcError.External(ExternalPointerError.RustTypeMismatch))
+                .Busy => return .Err(GcError.External(ExternalPointerError.InvalidHandle))
+            }
+            let result = f(mut value)
+            std.hot.box_put<T>(payload, move value)
+            .Ok(result)
+        }
+        .Err(err) => .Err(GcError.External(err))
+    }
+}
+
+pub fn GcScope.remove_external<T: std.Storable>(
+    mut scope: GcScope,
+    handle: ExternalHandle,
+    tag: ExternalTypeTag,
+) -> Result<T, GcError> {
+    let check = with_state(scope.state_box) { mut state =>
+        match state.external.lookup_slot(handle, tag) {
+            .Ok(slot) => Result.Ok(slot.payload ?? 0)
+            .Err(err) => Result.Err(err)
+        }
+    }
+    let payload = match check {
+        .Ok(p) => p
+        .Err(err) => return .Err(GcError.External(err))
+    }
+    if !hot_box_matches<T>(payload) {
+        return .Err(GcError.External(ExternalPointerError.RustTypeMismatch))
+    }
+    let outcome = with_state(scope.state_box) { mut state =>
+        state.external.take_payload(handle, tag)
+    }
+    match outcome {
+        .Ok(info) => match std.hot.try_box_into_inner<T>(info.payload) {
+            .Some(value) => .Ok(value)
+            .None => .Err(GcError.External(ExternalPointerError.RustTypeMismatch))
+        }
+        .Err(err) => .Err(GcError.External(err))
+    }
+}
+
+pub fn GcScope.handle_from_live<T: Trace + std.Storable>(
+    scope: GcScope,
+    ptr: CompressedPtr,
+) -> Result<Gc<T>, GcError> {
+    let verified = with_state(scope.state_box) { mut state =>
+        state.trusted.verify_live<T>(ptr)
+    }
+    match verified {
+        .Ok(_) => .Ok(Gc.from_compressed_verified<T>(ptr))
+        .Err(err) => .Err(err)
+    }
+}
+
+// --- Generational minor collection ---
+
+struct MinorDiscovery {
+    visited_young: Set<CompressedPtr>
+    live_young: Map<CompressedPtr, u8>
+}
+
+priv fn MinorDiscovery.new() -> MinorDiscovery {
+    MinorDiscovery {
+        visited_young: Set.new<CompressedPtr>()
+        live_young: Map.new<CompressedPtr, u8>()
+    }
+}
+
+priv fn MinorDiscovery.scan_young(
+    mut d: MinorDiscovery,
+    state: GcHeapState,
+    catalog: OpsCatalog,
+    seed: CompressedPtr,
+) {
+    let stack: Vec<CompressedPtr> = []
+    stack.push(seed)
+    while stack.len() > 0 {
+        let ptr = stack.pop() ?? CompressedPtr.NULL
+        if CompressedPtr.is_null(ptr) || !d.visited_young.insert(ptr) {
+            continue
+        }
+        let record = match state.trusted.get_cell(ptr) {
+            .Some(r) => r
+            .None => continue
+        }
+        if !state.nursery.in_from_space(ptr) {
+            continue
+        }
+        match record.cell_region {
+            .Nursery { age } => {
+                let _previous = d.live_young.insert(ptr, age)
+            }
+            _ => {}
+        }
+        let children = trace_children(state, catalog, ptr)
+        for i in 0..children.len() {
+            let child = children[i]
+            if state.nursery.in_from_space(child) && !d.visited_young.contains(child) {
+                stack.push(child)
+            }
+        }
+    }
+}
+
+priv fn MinorDiscovery.scan_root(
+    mut d: MinorDiscovery,
+    state: GcHeapState,
+    catalog: OpsCatalog,
+    ptr: CompressedPtr,
+) {
+    if state.nursery.in_from_space(ptr) {
+        d.scan_young(state, catalog, ptr)
+    }
+}
+
+priv fn MinorDiscovery.scan_remembered_owner(
+    mut d: MinorDiscovery,
+    state: GcHeapState,
+    catalog: OpsCatalog,
+    owner: CompressedPtr,
+) {
+    if state.nursery.in_from_space(owner) {
+        d.scan_young(state, catalog, owner)
+        return
+    }
+    let children = trace_children(state, catalog, owner)
+    for i in 0..children.len() {
+        let child = children[i]
+        if state.nursery.in_from_space(child) {
+            d.scan_young(state, catalog, child)
+        }
+    }
+}
+
+priv fn discover_minor_live_with_stack(
+    state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+    stack_roots: Vec<CompressedPtr>,
+) -> MinorDiscovery {
+    let discovery = MinorDiscovery.new()
+    let seeds: Vec<CompressedPtr> = []
+    let root_ptrs = roots_collect_live_ptrs(roots_box)
+    for i in 0..root_ptrs.len() {
+        seeds.push(root_ptrs[i])
+    }
+    state.finalization.collect_held_roots(mut seeds)
+    for i in 0..stack_roots.len() {
+        seeds.push(stack_roots[i])
+    }
+    for i in 0..seeds.len() {
+        discovery.scan_root(state, catalog, seeds[i])
+    }
+    let records = state.trusted.cells_iter()
+    for i in 0..records.len() {
+        let record = records[i]
+        if is_nursery_region(record.cell_region) {
+            continue
+        }
+        discovery.scan_remembered_owner(state, catalog, record.ptr)
+    }
+    loop {
+        let added: Vec<CompressedPtr> = []
+        let entries = state.ephemerons.entries_iter()
+        for i in 0..entries.len() {
+            let (key, value) = entries[i]
+            let key_live = if state.nursery.in_from_space(key) {
+                discovery.live_young.contains(key)
+            } else {
+                state.trusted.get_cell(key) is .Some(_)
+            }
+            if key_live
+                && state.nursery.in_from_space(value)
+                && !discovery.visited_young.contains(value)
+            {
+                added.push(value)
+            }
+        }
+        if added.len() == 0 {
+            break
+        }
+        for i in 0..added.len() {
+            discovery.scan_young(state, catalog, added[i])
+        }
+    }
+    discovery
+}
+
+@derive(Copy)
+struct EvacuationDestination {
+    ptr: CompressedPtr
+    cell_region: CellRegion
+}
+
+@derive(Copy)
+struct YoungEvacuationPlan {
+    old_ptr: CompressedPtr
+    record: CellRecord
+    next_age: u8
+    promote: bool
+    destination: Option<EvacuationDestination>
+}
+
+struct MinorEvacuationOutcome {
+    forwarding: Map<CompressedPtr, CompressedPtr>
+    promoted: Vec<CompressedPtr>
+    survivors: u64
+    promoted_count: u64
+}
+
+priv fn preflight_minor_destination(
+    mut state: GcHeapState,
+    mut plan: YoungEvacuationPlan,
+) -> Result<YoungEvacuationPlan, GcError> {
+    if plan.promote {
+        let alloc = state.immix.alloc_small(
+            mut state.cage,
+            plan.record.size,
+            plan.record.align,
+            .None
+        )?
+        plan.destination = .Some(EvacuationDestination {
+            ptr: alloc.ptr
+            cell_region: CellRegion.Immix {
+                block_id: alloc.block_id
+                start_line: alloc.start_line
+                line_count: alloc.line_count
+            }
+        })
+        return .Ok(plan)
+    }
+    let allocated = state.nursery.try_alloc_survivor(
+        mut state.cage,
+        plan.record.size,
+        plan.record.align
+    )?
+    match allocated {
+        .Some(ptr) => {
+            plan.destination = .Some(EvacuationDestination {
+                ptr: ptr
+                cell_region: CellRegion.Nursery { age: plan.next_age }
+            })
+            .Ok(plan)
+        }
+        .None => .Err(GcError.OutOfMemory { requested_bytes: plan.record.size })
+    }
+}
+
+priv fn prepare_minor_evacuation_plans(
+    mut state: GcHeapState,
+    live_young: Map<CompressedPtr, u8>,
+) -> Result<Vec<YoungEvacuationPlan>, GcError> {
+    let keys = live_young.keys_view()
+    let ptrs: Vec<CompressedPtr> = []
+    for i in 0..keys.len() {
+        ptrs.push(keys[i])
+    }
+    ptrs.sort()
+    let plans: Vec<YoungEvacuationPlan> = []
+    let survivor_upper_bound: u64 = 0
+    let i: u64 = 0
+    while i < ptrs.len() {
+        let ptr = ptrs[i]
+        i += 1
+        let age = live_young.lookup(ptr) ?? 0
+        let record = match state.trusted.get_cell(ptr) {
+            .Some(r) => r
+            .None => continue
+        }
+        let eff_align = max_u64(record.align, CAGE_ALIGNMENT)
+        let eff_size = max_u64(record.size, CAGE_ALIGNMENT)
+        survivor_upper_bound = std.u64.saturating_add(
+            std.u64.saturating_add(survivor_upper_bound, eff_size),
+            eff_align.saturating_sub(1)
+        )
+        let next_age = age.saturating_add(1)
+        plans.push(YoungEvacuationPlan {
+            old_ptr: ptr
+            record: record
+            next_age: next_age
+            promote: next_age >= state.nursery.tenure_age
+            destination: .None
+        })
+    }
+    if survivor_upper_bound > state.nursery.semi_space_capacity() {
+        let j: u64 = 0
+        while j < plans.len() {
+            let p = plans[j]
+            p.promote = true
+            plans[j] = p
+            j += 1
+        }
+    }
+    let checkpoint = state.immix.checkpoint()
+    let k: u64 = 0
+    while k < plans.len() {
+        let plan = plans[k]
+        match preflight_minor_destination(mut state, mut plan) {
+            .Ok(updated) => {
+                plans[k] = updated
+            }
+            .Err(err) => {
+                state.nursery.reset_to_space_after_aborted_scavenge()
+                match state.immix.rollback_to_checkpoint(mut state.cage, checkpoint) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        return .Err(GcError.InvalidConfiguration(
+                            "minor evacuation allocation rollback failed; heap metadata is inconsistent"
+                        ))
+                    }
+                }
+                return .Err(err)
+            }
+        }
+        k += 1
+    }
+    .Ok(plans)
+}
+
+priv fn rollback_relocations(
+    mut state: GcHeapState,
+    completed: Vec<(CompressedPtr, CompressedPtr, CellRegion)>,
+) -> Result<(), GcError> {
+    let i: u64 = 0
+    while i < completed.len() {
+        let idx = completed.len() - 1 - i
+        let (old_ptr, new_ptr, cell_region) = completed[idx]
+        match state.trusted.relocate_cell(new_ptr, old_ptr, cell_region) {
+            .Ok(_) => {}
+            .Err(_) => {
+                return .Err(GcError.InvalidConfiguration(
+                    "minor evacuation rollback failed after relocation error"
+                ))
+            }
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn execute_minor_evacuation(
+    mut state: GcHeapState,
+    plans: Vec<YoungEvacuationPlan>,
+) -> Result<MinorEvacuationOutcome, GcError> {
+    let forwarding = Map.new<CompressedPtr, CompressedPtr>()
+    let promoted: Vec<CompressedPtr> = []
+    let survivors: u64 = 0
+    let promoted_count: u64 = 0
+    let completed: Vec<(CompressedPtr, CompressedPtr, CellRegion)> = []
+    let i: u64 = 0
+    while i < plans.len() {
+        let plan = plans[i]
+        i += 1
+        let dest = match plan.destination {
+            .Some(d) => d
+            .None => continue
+        }
+        match state.trusted.validate_non_overlapping(dest.ptr, plan.record.size) {
+            .Ok(_) => {}
+            .Err(err) => {
+                rollback_relocations(mut state, completed)?
+                return .Err(err)
+            }
+        }
+        match state.cage.relocate_bytes(plan.old_ptr, dest.ptr, plan.record.size) {
+            .Ok(()) => {}
+            .Err(err) => {
+                rollback_relocations(mut state, completed)?
+                return .Err(GcError.Cage(err))
+            }
+        }
+        match state.trusted.relocate_cell(plan.old_ptr, dest.ptr, dest.cell_region) {
+            .Ok(_) => {}
+            .Err(err) => {
+                rollback_relocations(mut state, completed)?
+                return .Err(err)
+            }
+        }
+        completed.push((plan.old_ptr, dest.ptr, dest.cell_region))
+        forwarding.insert(plan.old_ptr, dest.ptr)
+        if is_immix_region(dest.cell_region) {
+            promoted.push(dest.ptr)
+            promoted_count += 1
+        } else {
+            survivors += 1
+        }
+    }
+    .Ok(MinorEvacuationOutcome {
+        forwarding: forwarding
+        promoted: promoted
+        survivors: survivors
+        promoted_count: promoted_count
+    })
+}
+
+priv fn update_all_object_pointers(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    forwarding: Map<CompressedPtr, CompressedPtr>,
+    skip: Set<CompressedPtr>,
+) {
+    if forwarding.len() == 0 {
+        return
+    }
+    let records = state.trusted.cells_iter()
+    for i in 0..records.len() {
+        let record = records[i]
+        if skip.contains(record.ptr) {
+            continue
+        }
+        let updater = PointerUpdater.new(forwarding)
+        catalog.update(record.descriptor_id, record.payload, updater)
+    }
+}
+
+priv fn apply_forwarding_everywhere(
+    mut state: GcHeapState,
+    forwarding: Map<CompressedPtr, CompressedPtr>,
+    roots_box: u64,
+) -> Result<(), GcError> {
+    if forwarding.len() == 0 {
+        return .Ok(())
+    }
+    roots_apply_forwarding(roots_box, forwarding)
+    let keys = state.named_roots.keys_view()
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        names.push(keys[i].clone())
+    }
+    for i in 0..names.len() {
+        let name = names[i]
+        match state.named_roots.lookup(name) {
+            .Some(entry) => {
+                let next_ptr = forwarding.lookup(entry.ptr) ?? entry.ptr
+                state.named_roots.insert(name.clone(), NamedRootEntry {
+                    ptr: next_ptr
+                    type_token: entry.type_token.clone()
+                    root_id: entry.root_id
+                    root_generation: entry.root_generation
+                })
+            }
+            .None => {}
+        }
+    }
+    state.weak.apply_forwarding(forwarding)
+    state.finalization.apply_forwarding(forwarding)
+    state.ephemerons.apply_forwarding(forwarding)
+    state.satb.apply_forwarding(forwarding)
+    if state.satb_mutated_owners.len() > 0 {
+        let forwarded = Set.new<CompressedPtr>()
+        let view = state.satb_mutated_owners.items_view()
+        for i in 0..view.len() {
+            let owner = view[i]
+            let next_owner = forwarding.lookup(owner) ?? owner
+            let _inserted = forwarded.insert(next_owner)
+        }
+        state.satb_mutated_owners = forwarded
+    }
+    state.nursery.remembered.apply_forwarding(forwarding)
+    .Ok(())
+}
+
+priv fn rebuild_remembered_set(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    promoted_objects: Vec<CompressedPtr>,
+) -> u64 {
+    let candidates = Set.new<CompressedPtr>()
+    let existing = state.nursery.remembered.owners()
+    for i in 0..existing.len() {
+        let _inserted = candidates.insert(existing[i])
+    }
+    for i in 0..promoted_objects.len() {
+        let _inserted = candidates.insert(promoted_objects[i])
+    }
+    let owners = Set.new<CompressedPtr>()
+    let view = candidates.items_view()
+    for i in 0..view.len() {
+        let owner = view[i]
+        if state.trusted.get_cell(owner) is .None {
+            continue
+        }
+        let children = trace_children(state, catalog, owner)
+        let has_young = false
+        for j in 0..children.len() {
+            if state.nursery.in_from_space(children[j]) {
+                has_young = true
+            }
+        }
+        if has_young {
+            let _inserted = owners.insert(owner)
+        }
+    }
+    let count = owners.len()
+    state.nursery.remembered.replace_owners(owners)
+    count
+}
+
+priv fn process_weakness_after_collection(mut state: GcHeapState) {
+    let _ = state.weak.clear_unmarked(state.trusted, .None)
+    let _ = state.ephemerons.sweep_dead_keys(state.trusted, .None)
+    let _ = state.finalization.process_dead_targets(state.trusted, .None)
+}
+
+priv fn sweep_dead_cell(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    ptr: CompressedPtr,
+) -> Result<bool, GcError> {
+    let record = match state.trusted.get_cell(ptr) {
+        .Some(r) => r
+        .None => return .Ok(false)
+    }
+    match state.trusted.descriptor(record.descriptor_id) {
+        .Some(_) => {}
+        .None => return .Err(GcError.InvalidPointer(ptr))
+    }
+    sync_dom_slot_ownership(mut state, catalog, ptr)
+    let slot: Option<ae.base.NodeSlot> = match state.trusted.get_cell(ptr) {
+        .Some(cell) => cell.dom_slot
+        .None => .None
+    }
+    state.nursery.remembered.remove(ptr)
+    let _removed_flag = state.satb_mutated_owners.remove(ptr)
+    let _removed = state.trusted.remove_cell(ptr)
+    state.trusted.clear_pending_death(ptr)
+    catalog.drop(record.descriptor_id, record.payload)
+    match slot {
+        .Some(s) => release_dom_slot_if_unowned(state, s)
+        .None => {}
+    }
+    flush_orphaned_dom_slots(mut state)
+    match record.cell_region {
+        .LargeObject { start_offset, committed_len } => {
+            state.immix.release_large(mut state.cage, start_offset, committed_len)?
+        }
+        _ => {}
+    }
+    .Ok(true)
+}
+
+priv fn drain_satb_nursery_before_minor(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+) {
+    let epoch = state.satb.current_epoch()
+    let work = state.satb.take_matching_work_nursery(state.nursery)
+    let (matching_gray, matching_satb) = work
+    let young_gray = std.VecDeque.new<CompressedPtr>()
+    for i in 0..matching_gray.len() {
+        young_gray.push_back(matching_gray[i])
+    }
+    for i in 0..matching_satb.len() {
+        let ptr = matching_satb[i]
+        if state.trusted.try_mark_gray(ptr, epoch) {
+            young_gray.push_back(ptr)
+        }
+    }
+    let records = state.trusted.cells_iter()
+    for i in 0..records.len() {
+        let record = records[i]
+        if state.nursery.in_from_space(record.ptr)
+            && state.trusted.color_of(record.ptr, epoch) == MarkColor.Gray
+        {
+            young_gray.push_back(record.ptr)
+        }
+    }
+    let old_sync_gray: Vec<CompressedPtr> = []
+    let old_local_gray: Vec<CompressedPtr> = []
+    let children: Vec<CompressedPtr> = []
+    let mutated_young: Vec<CompressedPtr> = []
+    let mutated_view = state.satb_mutated_owners.items_view()
+    for i in 0..mutated_view.len() {
+        let ptr = mutated_view[i]
+        if state.nursery.in_from_space(ptr) {
+            mutated_young.push(ptr)
+        }
+    }
+    for i in 0..mutated_young.len() {
+        let owner = mutated_young[i]
+        trace_children_into(mut children, state, catalog, owner)
+        for j in 0..children.len() {
+            let child = children[j]
+            if state.trusted.try_mark_gray(child, epoch) {
+                if state.nursery.in_from_space(child) {
+                    young_gray.push_back(child)
+                } else if is_concurrent_trace_safe(state, child) {
+                    old_sync_gray.push(child)
+                } else {
+                    old_local_gray.push(child)
+                }
+            }
+        }
+    }
+    while young_gray.len() > 0 {
+        let ptr = young_gray.pop_front() ?? CompressedPtr.NULL
+        if state.trusted.color_of(ptr, epoch) != MarkColor.Gray {
+            continue
+        }
+        trace_children_into(mut children, state, catalog, ptr)
+        for j in 0..children.len() {
+            let child = children[j]
+            if state.trusted.try_mark_gray(child, epoch) {
+                if state.nursery.in_from_space(child) {
+                    young_gray.push_back(child)
+                } else if is_concurrent_trace_safe(state, child) {
+                    old_sync_gray.push(child)
+                } else {
+                    old_local_gray.push(child)
+                }
+            }
+        }
+        state.trusted.mark_black(ptr, epoch)
+    }
+    state.satb.push_gray_batch(old_sync_gray, old_local_gray)
+}
+
+priv fn minor_body(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+    mut stack_roots: Vec<CompressedPtr>,
+) -> Result<MinorGcStats, GcError> {
+    if state.satb.is_active() {
+        drain_satb_nursery_before_minor(mut state, catalog)
+    }
+    let discovery = discover_minor_live_with_stack(state, catalog, roots_box, stack_roots)
+    let plans = prepare_minor_evacuation_plans(mut state, discovery.live_young)?
+    let live_young = discovery.live_young
+    let live_young_ptrs = Set.new<CompressedPtr>()
+    let live_keys = live_young.keys_view()
+    for i in 0..live_keys.len() {
+        let _inserted = live_young_ptrs.insert(live_keys[i])
+    }
+    let evacuation = match execute_minor_evacuation(mut state, plans) {
+        .Ok(ev) => ev
+        .Err(err) => {
+            state.nursery.reset_to_space_after_aborted_scavenge()
+            return .Err(err)
+        }
+    }
+    let forwarding = evacuation.forwarding
+    let promoted = evacuation.promoted
+    if forwarding.len() > 0 {
+        for i in 0..stack_roots.len() {
+            let slot = stack_roots[i]
+            stack_roots[i] = forwarding.lookup(slot) ?? slot
+        }
+    }
+    let dead_young: Vec<CompressedPtr> = []
+    let records = state.trusted.cells_iter()
+    for i in 0..records.len() {
+        let record = records[i]
+        if state.nursery.in_from_space(record.ptr) && !live_young_ptrs.contains(record.ptr) {
+            dead_young.push(record.ptr)
+        }
+    }
+    let dead_set = Set.new<CompressedPtr>()
+    for i in 0..dead_young.len() {
+        let _inserted = dead_set.insert(dead_young[i])
+    }
+    update_all_object_pointers(mut state, catalog, forwarding, dead_set)
+    apply_forwarding_everywhere(mut state, forwarding, roots_box)?
+    let swept: u64 = 0
+    for i in 0..dead_young.len() {
+        if sweep_dead_cell(mut state, catalog, dead_young[i])? {
+            swept += 1
+        }
+    }
+    state.nursery.finish_scavenge(mut state.cage, true)?
+    let remembered_count = rebuild_remembered_set(mut state, catalog, promoted)
+    process_weakness_after_collection(mut state)
+    .Ok(MinorGcStats {
+        survivors_copied: evacuation.survivors
+        objects_promoted: evacuation.promoted_count
+        dead_objects_swept: swept
+        remembered_owners: remembered_count
+        duration_ns: 0
+    })
+}
+
+priv fn collect_minor_main(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+    mut stack_roots: Vec<CompressedPtr>,
+) -> Result<MinorGcStats, GcError> {
+    flush_orphaned_dom_slots(mut state)
+    if state.pending_major_sweep is .Some(_) {
+        let _ = sweep_major_impl(mut state, catalog, roots_box)?
+    }
+    state.satb.pause_worker()
+    let start = std.perf.now_ns()
+    let outcome = minor_body(mut state, catalog, roots_box, mut stack_roots)
+    let now = std.perf.now_ns()
+    let elapsed = now.saturating_sub(start)
+    state.satb.resume_worker_if_active()
+    match outcome {
+        .Ok(result) => {
+            state.pause_stats.record(std.time.nanos(elapsed))
+            state.minor_collections = std.u64.saturating_add(state.minor_collections, 1)
+            Result.Ok(MinorGcStats {
+                survivors_copied: result.survivors_copied
+                objects_promoted: result.objects_promoted
+                dead_objects_swept: result.dead_objects_swept
+                remembered_owners: result.remembered_owners
+                duration_ns: elapsed
+            })
+        }
+        .Err(err) => Result.Err(err)
+    }
+}
+
+pub fn GcHeap.collect_minor(mut heap: GcHeap) -> Result<MinorGcStats, GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    let stack_roots: Vec<CompressedPtr> = []
+    with_state(state_box) { mut state =>
+        collect_minor_main(mut state, catalog, roots_box, mut stack_roots)
+    }
+}
+
+pub fn GcHeap.collect_minor_with_stack_roots(
+    mut heap: GcHeap,
+    mut stack_roots: Vec<CompressedPtr>,
+) -> Result<MinorGcStats, GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    with_state(state_box) { mut state =>
+        collect_minor_main(mut state, catalog, roots_box, mut stack_roots)
+    }
+}
+
+pub fn GcScope.collect_minor_with_stack_roots(
+    scope: GcScope,
+    mut stack_roots: Vec<CompressedPtr>,
+) -> Result<MinorGcStats, GcError> {
+    let catalog = scope_catalog(scope)
+    let state_box = scope.state_box
+    let roots_box = scope.roots_box
+    with_state(state_box) { mut state =>
+        collect_minor_main(mut state, catalog, roots_box, mut stack_roots)
+    }
+}
+
+// --- Major collection / SATB remark and sweep ---
+
+priv fn begin_major_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+) -> Result<u32, GcError> {
+    if state.satb.is_active() {
+        return .Err(GcError.InvalidConfiguration("major SATB cycle already active"))
+    }
+    if state.pending_major_sweep is .Some(_) {
+        let _ = sweep_major_impl(mut state, catalog, roots_box)?
+    }
+    let start = std.perf.now_ns()
+    state.satb.pause_worker()
+    let epoch = state.satb.next_epoch()
+    if epoch == 1 {
+        state.trusted.mark_slab.clear_all()
+    }
+    state.satb_mutated_owners.clear()
+    let roots: Vec<CompressedPtr> = []
+    let root_ptrs = roots_collect_live_ptrs(roots_box)
+    for i in 0..root_ptrs.len() {
+        roots.push(root_ptrs[i])
+    }
+    state.finalization.collect_held_roots(mut roots)
+    let initial_gray: Vec<CompressedPtr> = []
+    for i in 0..roots.len() {
+        let ptr = roots[i]
+        if state.trusted.try_mark_gray(ptr, epoch) {
+            initial_gray.push(ptr)
+        }
+    }
+    state.satb.start_cycle(epoch, initial_gray)
+    let now = std.perf.now_ns()
+    state.pause_stats.record(std.time.nanos(now.saturating_sub(start)))
+    .Ok(epoch)
+}
+
+pub fn GcHeap.begin_major_collection(mut heap: GcHeap) -> Result<u32, GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    with_state(state_box) { mut state =>
+        begin_major_impl(mut state, catalog, roots_box)
+    }
+}
+
+priv fn drain_concurrent_marking(mut state: GcHeapState, catalog: OpsCatalog) {
+    while state.satb.is_active() {
+        if state.satb.pause_requested {
+            break
+        }
+        let epoch = state.satb.current_epoch()
+        let local_gray: Vec<CompressedPtr> = []
+        for _ in 0..64 {
+            match state.satb.gray_queue.pop_front() {
+                .Some(ptr) => local_gray.push(ptr)
+                .None => break
+            }
+        }
+        if local_gray.len() == 0 {
+            let satb_drained = state.satb.satb_buffer.clone()
+            state.satb.satb_buffer = []
+            for i in 0..satb_drained.len() {
+                let ptr = satb_drained[i]
+                match state.trusted.directory.get(ptr) {
+                    .Some(info) => {
+                        if state.trusted.mark_slab.try_mark_gray(info.mark_slot, epoch) {
+                            local_gray.push(ptr)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if local_gray.len() == 0 {
+            break
+        }
+        let newly_gray: Vec<CompressedPtr> = []
+        let mutator_gray: Vec<CompressedPtr> = []
+        let scanned_count: u64 = 0
+        for i in 0..local_gray.len() {
+            let ptr = local_gray[i]
+            if state.satb.pause_requested {
+                newly_gray.push(ptr)
+                continue
+            }
+            let info = match state.trusted.directory.get(ptr) {
+                .Some(ci) => ci
+                .None => continue
+            }
+            if !info.trace_sync {
+                mutator_gray.push(ptr)
+                continue
+            }
+            let children = trace_children(state, catalog, ptr)
+            for j in 0..children.len() {
+                let child = children[j]
+                match state.trusted.directory.get(child) {
+                    .Some(child_info) => {
+                        if state.trusted.mark_slab.try_mark_gray(child_info.mark_slot, epoch) {
+                            newly_gray.push(child)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            state.trusted.mark_slab.mark_black(info.mark_slot, epoch)
+            scanned_count += 1
+        }
+        if scanned_count > 0 {
+            state.satb.record_marked_concurrently(scanned_count)
+        }
+        for i in 0..newly_gray.len() {
+            state.satb.gray_queue.push_back(newly_gray[i])
+        }
+        for i in 0..mutator_gray.len() {
+            state.satb.mutator_gray_queue.push_back(mutator_gray[i])
+        }
+    }
+}
+
+pub fn GcHeap.wait_for_concurrent_marking(mut heap: GcHeap) {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    with_state(state_box) { mut state =>
+        drain_concurrent_marking(mut state, catalog)
+        state.satb.wait_until_idle()
+    }
+}
+
+priv fn process_main_thread_marking_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+) -> Result<u64, GcError> {
+    if !state.satb.is_active() {
+        return .Ok(0)
+    }
+    let epoch = state.satb.current_epoch()
+    let pending = state.satb.take_mutator_gray()
+    let queue = std.VecDeque.new<CompressedPtr>()
+    for i in 0..pending.len() {
+        queue.push_back(pending[i])
+    }
+    let traced: u64 = 0
+    while queue.len() > 0 {
+        let ptr = queue.pop_front() ?? CompressedPtr.NULL
+        if state.trusted.color_of(ptr, epoch) != MarkColor.Gray {
+            continue
+        }
+        let children = trace_children(state, catalog, ptr)
+        for i in 0..children.len() {
+            let child = children[i]
+            if state.trusted.try_mark_gray(child, epoch) {
+                queue.push_back(child)
+            }
+        }
+        state.trusted.mark_black(ptr, epoch)
+        traced += 1
+    }
+    .Ok(traced)
+}
+
+pub fn GcHeap.process_main_thread_marking(mut heap: GcHeap) -> Result<u64, GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    with_state(state_box) { mut state =>
+        process_main_thread_marking_impl(mut state, catalog)
+    }
+}
+
+priv fn drain_mark_queue(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    mut queue: std.VecDeque<CompressedPtr>,
+    epoch: u32,
+    mut children: Vec<CompressedPtr>,
+) -> u64 {
+    let traced: u64 = 0
+    while queue.len() > 0 {
+        let ptr = queue.pop_front() ?? CompressedPtr.NULL
+        if state.trusted.color_of(ptr, epoch) != MarkColor.Gray {
+            continue
+        }
+        trace_children_into(mut children, state, catalog, ptr)
+        for i in 0..children.len() {
+            let child = children[i]
+            if state.trusted.try_mark_gray(child, epoch) {
+                queue.push_back(child)
+            }
+        }
+        state.trusted.mark_black(ptr, epoch)
+        traced += 1
+    }
+    traced
+}
+
+priv fn finish_major_remark_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+) -> Result<MajorRemarkStats, GcError> {
+    if !state.satb.is_active() {
+        return .Err(GcError.InvalidConfiguration("no active major SATB cycle to finish"))
+    }
+    let epoch = state.satb.current_epoch()
+    let pause_start = std.perf.now_ns()
+    let scratch = std.mem.take(mut state.remark_scratch)
+    let drained = state.satb.drain_remaining_for_remark()
+    let (remaining, satb_entries) = drained
+    for i in 0..remaining.len() {
+        scratch.queue.push_back(remaining[i])
+    }
+    for i in 0..satb_entries.len() {
+        let ptr = satb_entries[i]
+        if state.trusted.try_mark_gray(ptr, epoch) {
+            scratch.queue.push_back(ptr)
+        }
+    }
+    let root_ptrs = roots_collect_live_ptrs(roots_box)
+    for i in 0..root_ptrs.len() {
+        scratch.roots.push(root_ptrs[i])
+    }
+    let named_keys = state.named_roots.keys_view()
+    for i in 0..named_keys.len() {
+        match state.named_roots.lookup(named_keys[i]) {
+            .Some(entry) => scratch.roots.push(entry.ptr)
+            .None => {}
+        }
+    }
+    state.finalization.collect_held_roots(mut scratch.roots)
+    let queued_roots = scratch.roots
+    scratch.roots = []
+    for i in 0..queued_roots.len() {
+        let ptr = queued_roots[i]
+        if state.trusted.try_mark_gray(ptr, epoch) {
+            scratch.queue.push_back(ptr)
+        }
+    }
+    let queue = scratch.queue
+    scratch.queue = std.VecDeque.new<CompressedPtr>()
+    let children: Vec<CompressedPtr> = []
+    let remark_traced = drain_mark_queue(mut state, catalog, mut queue, epoch, mut children)
+    queue = std.VecDeque.new<CompressedPtr>()
+    children = []
+    let owners_view = state.satb_mutated_owners.items_view()
+    let owners: Vec<CompressedPtr> = []
+    for i in 0..owners_view.len() {
+        owners.push(owners_view[i])
+    }
+    state.satb_mutated_owners = Set.new<CompressedPtr>()
+    for i in 0..owners.len() {
+        let owner = owners[i]
+        if state.trusted.get_cell(owner) is .None {
+            continue
+        }
+        trace_children_into(mut children, state, catalog, owner)
+        for j in 0..children.len() {
+            let child = children[j]
+            if state.trusted.try_mark_gray(child, epoch) {
+                scratch.repair_queue.push_back(child)
+            }
+        }
+    }
+    let repair_queue = scratch.repair_queue
+    scratch.repair_queue = std.VecDeque.new<CompressedPtr>()
+    remark_traced += drain_mark_queue(mut state, catalog, mut repair_queue, epoch, mut children)
+    children = []
+
+    let ephemeron_values_marked: u64 = 0
+    loop {
+        let newly = state.ephemerons.collect_newly_reachable_values(state.trusted, epoch)
+        if newly.len() == 0 {
+            break
+        }
+        let fixpoint_queue = std.VecDeque.new<CompressedPtr>()
+        for i in 0..newly.len() {
+            let value = newly[i]
+            if state.trusted.try_mark_gray(value, epoch) {
+                fixpoint_queue.push_back(value)
+                ephemeron_values_marked += 1
+            }
+        }
+        if fixpoint_queue.len() == 0 {
+            break
+        }
+        let _ = drain_mark_queue(mut state, catalog, mut fixpoint_queue, epoch, mut children)
+    }
+
+    scratch.dead.clear()
+    let dead_len = state.trusted.collect_white_into(epoch, mut scratch.dead)
+    let weak_refs_cleared = state.weak.clear_unmarked(state.trusted, .Some(epoch))
+    let ephemeron_entries_cleared = state.ephemerons.sweep_dead_keys(state.trusted, .Some(epoch))
+    let finalizations_queued = state.finalization.process_dead_targets(state.trusted, .Some(epoch))
+    let now = std.perf.now_ns()
+    let pause_ns = now.saturating_sub(pause_start)
+    let stats = MajorRemarkStats {
+        remark_traced: remark_traced
+        ephemeron_values_marked: ephemeron_values_marked
+        weak_refs_cleared: weak_refs_cleared
+        ephemeron_entries_cleared: ephemeron_entries_cleared
+        finalizations_queued: finalizations_queued
+        dead_objects_pending_sweep: dead_len
+        pause_ns: pause_ns
+    }
+    let dead_ptrs = scratch.dead
+    scratch.dead = []
+    scratch.roots = []
+    scratch.queue = queue
+    scratch.repair_queue = std.VecDeque.new<CompressedPtr>()
+    scratch.children = children
+    state.remark_scratch = scratch
+    state.pending_major_sweep = .Some(PendingMajorSweep { dead_ptrs: dead_ptrs })
+    state.satb.finish_cycle()
+    state.pause_stats.record(std.time.nanos(pause_ns))
+    .Ok(stats)
+}
+
+pub fn GcHeap.finish_major_remark(mut heap: GcHeap) -> Result<MajorRemarkStats, GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    with_state(state_box) { mut state =>
+        finish_major_remark_impl(mut state, catalog, roots_box)
+    }
+}
+
+priv fn sort_cell_records_by_ptr(mut records: Vec<CellRecord>) {
+    let i: u64 = 1
+    while i < records.len() {
+        let key = records[i]
+        let j = i
+        while j > 0 {
+            if records[j - 1].ptr > key.ptr {
+                records[j] = records[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        records[j] = key
+        i += 1
+    }
+}
+
+priv fn evacuate_immix_block(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+    block_id: u32,
+) -> Result<u64, GcError> {
+    let records: Vec<CellRecord> = []
+    let live = state.trusted.cells_iter()
+    for i in 0..live.len() {
+        let record = live[i]
+        match record.cell_region {
+            .Immix { block_id: id, .. } => {
+                if id == block_id {
+                    records.push(record)
+                }
+            }
+            _ => {}
+        }
+    }
+    sort_cell_records_by_ptr(mut records)
+    if records.len() == 0 {
+        state.immix.release_evacuated_block(mut state.cage, block_id)?
+        return .Ok(0)
+    }
+    let checkpoint = state.immix.checkpoint()
+    let plans: Vec<(CellRecord, ImmixAlloc)> = []
+    for i in 0..records.len() {
+        let record = records[i]
+        match state.immix.alloc_small(
+            mut state.cage, record.size, record.align, .Some(block_id)
+        ) {
+            .Ok(alloc) => plans.push((record, alloc))
+            .Err(err) => {
+                match state.immix.rollback_to_checkpoint(mut state.cage, checkpoint) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        return .Err(GcError.InvalidConfiguration(
+                            "immix evacuation allocation rollback failed"
+                        ))
+                    }
+                }
+                return .Err(err)
+            }
+        }
+    }
+    let forwarding = Map.new<CompressedPtr, CompressedPtr>()
+    let completed: Vec<(CompressedPtr, CompressedPtr, CellRegion)> = []
+    for i in 0..plans.len() {
+        let (record, alloc) = plans[i]
+        let cell_region = CellRegion.Immix {
+            block_id: alloc.block_id
+            start_line: alloc.start_line
+            line_count: alloc.line_count
+        }
+        match state.trusted.validate_non_overlapping(alloc.ptr, record.size) {
+            .Ok(_) => {}
+            .Err(err) => {
+                rollback_relocations(mut state, completed)?
+                return .Err(err)
+            }
+        }
+        match state.cage.relocate_bytes(record.ptr, alloc.ptr, record.size) {
+            .Ok(()) => {}
+            .Err(err) => {
+                rollback_relocations(mut state, completed)?
+                return .Err(GcError.Cage(err))
+            }
+        }
+        match state.trusted.relocate_cell(record.ptr, alloc.ptr, cell_region) {
+            .Ok(_) => {}
+            .Err(err) => {
+                rollback_relocations(mut state, completed)?
+                return .Err(err)
+            }
+        }
+        completed.push((record.ptr, alloc.ptr, record.cell_region))
+        forwarding.insert(record.ptr, alloc.ptr)
+    }
+    let count = forwarding.len()
+    let skip = Set.new<CompressedPtr>()
+    update_all_object_pointers(mut state, catalog, forwarding, skip)
+    apply_forwarding_everywhere(mut state, forwarding, roots_box)?
+    state.immix.release_evacuated_block(mut state.cage, block_id)?
+    .Ok(count)
+}
+
+priv fn sweep_major_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+) -> Result<MajorSweepStats, GcError> {
+    flush_orphaned_dom_slots(mut state)
+    let pending_dead: Vec<CompressedPtr> = match state.pending_major_sweep {
+        .Some(p) => p.dead_ptrs.clone()
+        .None => {
+            return .Ok(MajorSweepStats {
+                cells_swept: 0
+                immix: ImmixSweepStats {
+                    blocks_released_to_os: 0
+                    blocks_recycled: 0
+                    evacuation_candidates: 0
+                    full_blocks: 0
+                }
+                evacuated_objects: 0
+                evacuated_blocks: 0
+                large_object_bytes_released: 0
+                duration_ns: 0
+            })
+        }
+    }
+    state.pending_major_sweep = .None
+    let start = std.perf.now_ns()
+    let stats = MajorSweepStats {
+        cells_swept: 0
+        immix: ImmixSweepStats {
+            blocks_released_to_os: 0
+            blocks_recycled: 0
+            evacuation_candidates: 0
+            full_blocks: 0
+        }
+        evacuated_objects: 0
+        evacuated_blocks: 0
+        large_object_bytes_released: 0
+        duration_ns: 0
+    }
+    for i in 0..pending_dead.len() {
+        let ptr = pending_dead[i]
+        let before = state.cage.committed_bytes()
+        let swept = sweep_dead_cell(mut state, catalog, ptr)?
+        if swept {
+            stats.cells_swept += 1
+            let after = state.cage.committed_bytes()
+            if after < before {
+                stats.large_object_bytes_released += before - after
+            }
+        }
+    }
+    state.immix.begin_sweep()
+    let live_records = state.trusted.cells_iter()
+    for i in 0..live_records.len() {
+        let record = live_records[i]
+        match record.cell_region {
+            .Immix { block_id, start_line, line_count } => {
+                state.immix.mark_surviving_object(block_id, start_line, line_count)
+            }
+            _ => {}
+        }
+    }
+    let sweep_result = state.immix.finish_sweep(mut state.cage)?
+    let (immix_stats, evacuation_candidates) = sweep_result
+    stats.immix = immix_stats
+    let candidate_index: u64 = 0
+    while candidate_index < evacuation_candidates.len()
+        && candidate_index < MAX_EVACUATED_BLOCKS_PER_SWEEP
+    {
+        let block_id = evacuation_candidates[candidate_index]
+        candidate_index += 1
+        let evacuated = evacuate_immix_block(mut state, catalog, roots_box, block_id)?
+        stats.evacuated_objects += evacuated
+        if evacuated > 0 {
+            stats.evacuated_blocks += 1
+        }
+    }
+    let now = std.perf.now_ns()
+    stats.duration_ns = now.saturating_sub(start)
+    state.major_collections = std.u64.saturating_add(state.major_collections, 1)
+    state.remark_scratch.dead = pending_dead
+    .Ok(stats)
+}
+
+pub fn GcHeap.sweep_major(mut heap: GcHeap) -> Result<MajorSweepStats, GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    with_state(state_box) { mut state =>
+        sweep_major_impl(mut state, catalog, roots_box)
+    }
+}
+
+priv fn collect_major_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+) -> Result<(MajorRemarkStats, MajorSweepStats), GcError> {
+    let _epoch = begin_major_impl(mut state, catalog, roots_box)?
+    drain_concurrent_marking(mut state, catalog)
+    let _ = process_main_thread_marking_impl(mut state, catalog)?
+    let remark = finish_major_remark_impl(mut state, catalog, roots_box)?
+    let sweep = sweep_major_impl(mut state, catalog, roots_box)?
+    .Ok((remark, sweep))
+}
+
+pub fn GcHeap.collect_major(
+    mut heap: GcHeap,
+) -> Result<(MajorRemarkStats, MajorSweepStats), GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    with_state(state_box) { mut state =>
+        collect_major_impl(mut state, catalog, roots_box)
+    }
+}
+
+// --- Snapshot creation ---
+
+
+priv fn sort_snapshot_roots(mut roots: Vec<SnapshotRootEntry>) {
+    let i: u64 = 1
+    while i < roots.len() {
+        let key = roots[i].clone()
+        let j = i
+        while j > 0 {
+            if roots[j - 1].name > key.name {
+                roots[j] = roots[j - 1].clone()
+                j -= 1
+            } else {
+                break
+            }
+        }
+        roots[j] = key
+        i += 1
+    }
+}
+
+priv fn create_snapshot_inner(
+    state: GcHeapState,
+    registry: SnapshotTypeRegistry,
+) -> Result<HeapSnapshot, SnapshotError> {
+    let records: Vec<CellRecord> = []
+    let all = state.trusted.cells_iter()
+    for i in 0..all.len() {
+        let record = all[i]
+        if !state.trusted.is_pending_death(record.ptr) {
+            records.push(record)
+        }
+    }
+    sort_cell_records_by_ptr(mut records)
+
+    let types: Vec<SnapshotTypeEntry> = []
+    let desc_to_snapshot = Map.new<TypeDescriptorId, u32>()
+    let cells: Vec<SnapshotCell> = []
+    for i in 0..records.len() {
+        let record = records[i]
+        let descriptor = match state.trusted.descriptor(record.descriptor_id) {
+            .Some(d) => d
+            .None => return .Err(SnapshotError.HeapError("missing type descriptor"))
+        }
+        let type_name = match registry.name_for_handle(record.payload) {
+            .Some(name) => name
+            .None => return .Err(SnapshotError.UnknownType(descriptor.type_name.clone()))
+        }
+        let snapshot_type_id: u32 = match desc_to_snapshot.lookup(record.descriptor_id) {
+            .Some(existing) => existing
+            .None => {
+                if types.len() > std.u32.MAX.to_u64() {
+                    return .Err(SnapshotError.HeapError("snapshot type table exhausted"))
+                }
+                let next_id = types.len().to_u32()
+                types.push(SnapshotTypeEntry {
+                    id: next_id
+                    name: type_name.clone()
+                    size: descriptor.size
+                    align: descriptor.align
+                })
+                desc_to_snapshot.insert(record.descriptor_id, next_id)
+                next_id
+            }
+        }
+        let cell_region = match record.cell_region {
+            .Nursery { age } => SnapshotRegion.Nursery { age: age }
+            .Immix { start_line, line_count, .. } => SnapshotRegion.Immix {
+                start_line: start_line
+                line_count: line_count
+            }
+            .LargeObject { committed_len, .. } => SnapshotRegion.LargeObject {
+                committed_len: committed_len
+            }
+        }
+        let bytes = registry.encode_cell(record.payload)?
+        cells.push(SnapshotCell {
+            ptr: record.ptr
+            type_id: snapshot_type_id
+            cell_region: cell_region
+            dom_slot: record.dom_slot
+            bytes: bytes
+        })
+    }
+
+    let roots = snapshot_named_roots(state, desc_to_snapshot)?
+    let exported_pair = state.ephemerons.export_snapshot()
+    let (ephemeron_next_id, exported) = exported_pair
+    let ephemerons: Vec<SnapshotEphemeron> = []
+    for i in 0..exported.len() {
+        let (map_id, key, value) = exported[i]
+        ephemerons.push(SnapshotEphemeron {
+            map_id: map_id
+            key: key
+            value: value
+        })
+    }
+    let snapshot = HeapSnapshot {
+        version: 3
+        cage_size: state.cage.reserved_size()
+        nursery_semi_space_bytes: state.nursery_semi_space_bytes
+        tenure_age: state.tenure_age.to_u32()
+        types: types
+        cells: cells
+        roots: roots
+        ephemeron_next_id: ephemeron_next_id
+        ephemerons: ephemerons
+        sha256: [0; 32]
+    }
+    let digest = snapshot.compute_digest()
+    snapshot.sha256 = digest
+    .Ok(snapshot)
+}
+
+priv fn snapshot_named_roots(
+    state: GcHeapState,
+    desc_to_snapshot: Map<TypeDescriptorId, u32>,
+) -> Result<Vec<SnapshotRootEntry>, SnapshotError> {
+    let roots: Vec<SnapshotRootEntry> = []
+    let keys = state.named_roots.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        let root = match state.named_roots.lookup(name) {
+            .Some(entry) => entry
+            .None => continue
+        }
+        let record = match state.trusted.get_cell(root.ptr) {
+            .Some(r) => r
+            .None => return .Err(SnapshotError.HeapError(
+                "named root points at missing cell"
+            ))
+        }
+        let descriptor_matches = match state.trusted.descriptor(record.descriptor_id) {
+            .Some(desc) => desc.type_name == root.type_token
+            .None => false
+        }
+        if !descriptor_matches {
+            return .Err(SnapshotError.HeapError(
+                "named root type identity does not match cell descriptor"
+            ))
+        }
+        let type_id = match desc_to_snapshot.lookup(record.descriptor_id) {
+            .Some(id) => id
+            .None => return .Err(SnapshotError.HeapError(
+                "named root type missing from snapshot type table"
+            ))
+        }
+        roots.push(SnapshotRootEntry {
+            name: name
+            ptr: root.ptr
+            type_id: type_id
+        })
+    }
+    sort_snapshot_roots(mut roots)
+    .Ok(roots)
+}
+
+pub fn GcHeap.create_snapshot(
+    heap: GcHeap,
+    registry: SnapshotTypeRegistry,
+) -> Result<HeapSnapshot, SnapshotError> {
+    with_state(heap.state_box) { mut state =>
+        if state.pending_major_sweep is .Some(_) {
+            return .Err(SnapshotError.HeapError(
+                "cannot create snapshot while a major sweep is pending; call sweep_major() first"
+            ))
+        }
+        state.satb.pause_worker()
+        let result = create_snapshot_inner(state, registry)
+        state.satb.resume_worker_if_active()
+        result
+    }
+}
+
+// --- Snapshot restore ---
+
+struct RestoredTypeInfo {
+    descriptor_id: TypeDescriptorId
+    type_token: str
+    init_fn: fn([u8]) -> Result<u64, SnapshotError>
+}
+
+priv fn restore_snapshot_cell_region(
+    mut state: GcHeapState,
+    cell: SnapshotCell,
+    object_size: u64,
+) -> Result<CellRegion, SnapshotError> {
+    match cell.cell_region {
+        .Nursery { age } => {
+            match state.nursery.restore_slot(mut state.cage, cell.ptr, object_size) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(SnapshotError.HeapError(std.text.show(err)))
+            }
+            .Ok(CellRegion.Nursery { age: age })
+        }
+        .Immix { start_line, line_count } => {
+            let offset = match CompressedPtr.offset(cell.ptr) {
+                .Some(o) => o
+                .None => return .Err(SnapshotError.Truncated)
+            }
+            let restored = match state.immix.restore_block_slot(
+                mut state.cage, offset, object_size
+            ) {
+                .Ok(t) => t
+                .Err(err) => return .Err(SnapshotError.HeapError(std.text.show(err)))
+            }
+            let (block_id, actual_start, actual_count) = restored
+            if actual_start != start_line || actual_count != line_count {
+                return .Err(SnapshotError.HeapError(
+                    "snapshot Immix line metadata does not match object layout"
+                ))
+            }
+            .Ok(CellRegion.Immix {
+                block_id: block_id
+                start_line: start_line
+                line_count: line_count
+            })
+        }
+        .LargeObject { committed_len } => {
+            let offset = match CompressedPtr.offset(cell.ptr) {
+                .Some(o) => o
+                .None => return .Err(SnapshotError.Truncated)
+            }
+            match state.immix.restore_large_slot(mut state.cage, offset, committed_len) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(SnapshotError.HeapError(std.text.show(err)))
+            }
+            .Ok(CellRegion.LargeObject {
+                start_offset: offset
+                committed_len: committed_len
+            })
+        }
+    }
+}
+
+priv fn restore_snapshot_cell(
+    mut state: GcHeapState,
+    cell: SnapshotCell,
+    descriptor_id: TypeDescriptorId,
+    payload: u64,
+) -> Result<(), SnapshotError> {
+    let object_size = match state.trusted.descriptor(descriptor_id) {
+        .Some(desc) => desc.size
+        .None => return .Err(SnapshotError.HeapError(
+            "restored type descriptor missing"
+        ))
+    }
+    let cell_region = restore_snapshot_cell_region(mut state, cell.clone(), object_size)?
+    match state.trusted.validate_non_overlapping(cell.ptr, object_size) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(SnapshotError.HeapError(std.text.show(err)))
+    }
+    match state.trusted.insert_cell(
+        cell.ptr, descriptor_id, cell_region, cell.dom_slot, .None, payload
+    ) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(SnapshotError.HeapError(std.text.show(err)))
+    }
+    state.trusted.publish_cell(cell.ptr)
+    .Ok(())
+}
+
+priv fn restore_inner_state(
+    mut state: GcHeapState,
+    roots_box: u64,
+    snapshot: HeapSnapshot,
+    registry: SnapshotTypeRegistry,
+    base_ops: view Vec<TypeOps>,
+    base_ext: view Vec<ExternalDropOp>,
+    empty_ops: view Vec<TypeOps>,
+    empty_ext: view Vec<ExternalDropOp>,
+) -> Result<(RestoredRoots, Vec<TypeOps>), SnapshotError> {
+    let restored_types: Vec<RestoredTypeInfo> = []
+    let added_ops: Vec<TypeOps> = []
+    let type_index = Map.new<u32, u64>()
+    for i in 0..snapshot.types.len() {
+        let entry = snapshot.types[i].clone()
+        let resolved = registry.resolve_and_register(entry.clone(), mut state.trusted)
+        match resolved {
+            .Ok(rt) => {
+                if type_index.contains(entry.id) {
+                    return .Err(SnapshotError.HeapError(
+                        "duplicate snapshot type descriptor id"
+                    ))
+                }
+                let index = restored_types.len()
+                restored_types.push(RestoredTypeInfo {
+                    descriptor_id: rt.descriptor_id
+                    type_token: rt.type_token
+                    init_fn: rt.init_fn
+                })
+                type_index.insert(entry.id, index)
+                added_ops.push(rt.ops)
+            }
+            .Err(err) => return .Err(err)
+        }
+    }
+
+    let cage_limit = snapshot.cage_size
+    let ranges: Vec<(u64, u64, CompressedPtr)> = []
+    for i in 0..snapshot.cells.len() {
+        let cell = snapshot.cells[i].clone()
+        if !type_index.contains(cell.type_id) {
+            return .Err(SnapshotError.HeapError(
+                "cell references unknown snapshot type"
+            ))
+        }
+        let descriptor_opt: Option<SnapshotTypeEntry> = .None
+        for j in 0..snapshot.types.len() {
+            if snapshot.types[j].id == cell.type_id {
+                descriptor_opt = .Some(snapshot.types[j].clone())
+                break
+            }
+        }
+        let descriptor = match descriptor_opt {
+            .Some(d) => d
+            .None => return .Err(SnapshotError.Truncated)
+        }
+        let object_size = descriptor.size
+        let start = match CompressedPtr.offset(cell.ptr) {
+            .Some(s) => s
+            .None => return .Err(SnapshotError.HeapError(
+                "null cell pointer in snapshot"
+            ))
+        }
+        if start % descriptor.align != 0 {
+            return .Err(SnapshotError.HeapError(
+                "snapshot cell pointer violates type alignment"
+            ))
+        }
+        let byte_len = match cell.cell_region {
+            .LargeObject { committed_len } => {
+                if committed_len < object_size {
+                    return .Err(SnapshotError.HeapError(
+                        "large object committed length is smaller than its type"
+                    ))
+                }
+                committed_len
+            }
+            .Nursery { .. } => object_size
+            .Immix { .. } => object_size
+        }
+        let end = match add_u64(start, byte_len) {
+            .Some(e) => e
+            .None => return .Err(SnapshotError.Truncated)
+        }
+        if start < GUARD_PREFIX_SIZE || end > cage_limit {
+            return .Err(SnapshotError.HeapError(
+                "snapshot cell range escapes the reserved cage"
+            ))
+        }
+        ranges.push((start, end, cell.ptr))
+    }
+    let r_i: u64 = 1
+    while r_i < ranges.len() {
+        let key = ranges[r_i]
+        let j = r_i
+        while j > 0 {
+            if ranges[j - 1].0 > key.0 {
+                ranges[j] = ranges[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        ranges[j] = key
+        r_i += 1
+    }
+    for i in 1..ranges.len() {
+        let (_previous_start, previous_end, previous_ptr) = ranges[i - 1]
+        let (start, _end, ptr) = ranges[i]
+        if start < previous_end {
+            let message = "snapshot cell "
+            message.push(std.text.show(ptr))
+            message.push(" overlaps cell ")
+            message.push(std.text.show(previous_ptr))
+            return .Err(SnapshotError.HeapError(message))
+        }
+    }
+
+    let seen = Set.new<CompressedPtr>()
+    let nursery_cells: Vec<u64> = []
+    let immix_cells: Vec<u64> = []
+    let large_cells: Vec<u64> = []
+    for i in 0..snapshot.cells.len() {
+        let cell = snapshot.cells[i].clone()
+        if CompressedPtr.is_null(cell.ptr) || !seen.insert(cell.ptr) {
+            return .Err(SnapshotError.HeapError(
+                "duplicate or null cell pointer in snapshot"
+            ))
+        }
+        match cell.cell_region {
+            .Nursery { .. } => nursery_cells.push(i),
+            .Immix { .. } => immix_cells.push(i),
+            .LargeObject { .. } => large_cells.push(i)
+        }
+    }
+    sort_indices_by_ptr_asc(mut nursery_cells, snapshot.cells.view_of())
+    sort_indices_by_ptr_asc(mut immix_cells, snapshot.cells.view_of())
+    sort_indices_by_ptr_desc(mut large_cells, snapshot.cells.view_of())
+
+    let nursery_ptrs: Vec<CompressedPtr> = []
+    for i in 0..nursery_cells.len() {
+        let idx = nursery_cells[i]
+        nursery_ptrs.push(snapshot.cells[idx].ptr)
+    }
+    validate_restore_nursery_ptrs(mut state, nursery_ptrs)?
+
+    let all_indices: Vec<u64> = []
+    for i in 0..nursery_cells.len() { all_indices.push(nursery_cells[i]) }
+    for i in 0..immix_cells.len() { all_indices.push(immix_cells[i]) }
+    for i in 0..large_cells.len() { all_indices.push(large_cells[i]) }
+    for i in 0..all_indices.len() {
+        let cell = snapshot.cells[all_indices[i]].clone()
+        let idx = match type_index.lookup(cell.type_id) {
+            .Some(index) => index
+            .None => return .Err(SnapshotError.HeapError(
+                "cell references unknown snapshot type"
+            ))
+        }
+        let descriptor_id = restored_types[idx].descriptor_id
+        let init_fn = restored_types[idx].init_fn
+        let init_result = init_fn(cell.bytes.clone())
+        let payload = match init_result {
+            .Ok(p) => p
+            .Err(err) => return .Err(err.clone())
+        }
+        restore_snapshot_cell(mut state, cell, descriptor_id, payload)?
+    }
+
+    let catalog = OpsCatalog.new(base_ops, added_ops, base_ext, empty_ext)
+    let records = state.trusted.cells_iter()
+    for i in 0..records.len() {
+        let record = records[i]
+        let children = trace_children(state, catalog, record.ptr)
+        for j in 0..children.len() {
+            if state.trusted.get_cell(children[j]) is .None {
+                let msg = "snapshot strong edge "
+                msg.push(std.text.show(record.ptr))
+                msg.push(" -> ")
+                msg.push(std.text.show(children[j]))
+                msg.push(" is not closed over live cells")
+                return .Err(SnapshotError.HeapError(msg))
+            }
+        }
+    }
+
+    let ephemeron_entries: Vec<(u64, CompressedPtr, CompressedPtr)> = []
+    for i in 0..snapshot.ephemerons.len() {
+        let entry = snapshot.ephemerons[i]
+        if state.trusted.get_cell(entry.key) is .None
+            || state.trusted.get_cell(entry.value) is .None
+        {
+            return .Err(SnapshotError.HeapError(
+                "ephemeron entry points outside the restored cells"
+            ))
+        }
+        ephemeron_entries.push((entry.map_id, entry.key, entry.value))
+    }
+    state.ephemerons.import_snapshot(snapshot.ephemeron_next_id, ephemeron_entries)
+
+    let old_owners: Vec<CompressedPtr> = []
+    let restore_records = state.trusted.cells_iter()
+    for i in 0..restore_records.len() {
+        if !is_nursery_region(restore_records[i].cell_region) {
+            old_owners.push(restore_records[i].ptr)
+        }
+    }
+    let _remembered = rebuild_remembered_set(mut state, catalog, old_owners)
+
+    let restored = RestoredRoots.new()
+    for i in 0..snapshot.roots.len() {
+        let root = snapshot.roots[i].clone()
+        let type_idx = match type_index.lookup(root.type_id) {
+            .Some(idx) => idx
+            .None => return .Err(SnapshotError.HeapError(
+                "root references unknown snapshot type"
+            ))
+        }
+        let descriptor_id = restored_types[type_idx].descriptor_id
+        let type_token = restored_types[type_idx].type_token.clone()
+        let record = match state.trusted.get_cell(root.ptr) {
+            .Some(r) => r
+            .None => return .Err(SnapshotError.HeapError(
+                "root references missing snapshot cell"
+            ))
+        }
+        if record.descriptor_id != descriptor_id {
+            return .Err(SnapshotError.HeapError(
+                "root type does not match snapshot cell type"
+            ))
+        }
+        let pair = match roots_register_erased(roots_box, root.ptr, type_token.clone()) {
+            .Ok(p) => p
+            .Err(err) => return .Err(SnapshotError.HeapError(std.text.show(err)))
+        }
+        let (root_id, root_generation) = pair
+        if state.named_roots.contains(root.name) {
+            return .Err(SnapshotError.HeapError("duplicate snapshot root name"))
+        }
+        state.named_roots.insert(root.name.clone(), NamedRootEntry {
+            ptr: root.ptr
+            type_token: type_token.clone()
+            root_id: root_id
+            root_generation: root_generation
+        })
+        match restored.insert_unique(root.name.clone(), root.ptr, type_token) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok((restored, added_ops))
+}
+
+priv fn restore_snapshot_inner(
+    snapshot: HeapSnapshot,
+    registry: SnapshotTypeRegistry,
+) -> Result<(GcHeap, RestoredRoots), SnapshotError> {
+    if snapshot.tenure_age > 255 {
+        return .Err(SnapshotError.HeapError("invalid snapshot tenure age"))
+    }
+    let config = GcConfig {
+        reserved_bytes: snapshot.cage_size
+        nursery_semi_space_bytes: snapshot.nursery_semi_space_bytes
+        tenure_age: snapshot.tenure_age.to_u8()
+    }
+    let heap = match GcHeap.with_config(config) {
+        .Ok(h) => h
+        .Err(err) => return .Err(SnapshotError.HeapError(std.text.show(err)))
+    }
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    let state = std.hot.box_take<GcHeapState>(state_box)
+    let outcome = restore_inner_state(
+        mut state,
+        roots_box,
+        snapshot,
+        registry,
+        heap.ops,
+        heap.external_drops,
+        heap.empty_ops,
+        heap.empty_ext
+    )
+    std.hot.box_put<GcHeapState>(state_box, move state)
+    match outcome {
+        .Ok(result) => {
+            let (restored, added_ops) = result
+            let updated_heap = heap
+            for op in move added_ops {
+                updated_heap.ops.push(op)
+            }
+            .Ok((updated_heap, restored))
+        }
+        .Err(err) => .Err(err)
+    }
+}
+
+priv fn validate_restore_nursery_ptrs(
+    mut state: GcHeapState,
+    nursery_ptrs: Vec<CompressedPtr>,
+) -> Result<(), SnapshotError> {
+    if nursery_ptrs.len() == 0 {
+        return .Ok(())
+    }
+    let first_ptr = nursery_ptrs[0]
+    let first_in_initial = state.nursery.in_initial_from_space(first_ptr)
+    if !first_in_initial {
+        state.nursery.swap_empty_spaces_for_restore()
+    }
+    for i in 0..nursery_ptrs.len() {
+        let ptr = nursery_ptrs[i]
+        let in_initial = state.nursery.in_initial_from_space(ptr)
+        if in_initial != first_in_initial {
+            return .Err(SnapshotError.HeapError(
+                "snapshot nursery cells span both semi-spaces"
+            ))
+        }
+    }
+    .Ok(())
+}
+
+priv fn sort_indices_by_ptr_asc(
+    mut indices: Vec<u64>,
+    cells: [SnapshotCell],
+) {
+    let i: u64 = 1
+    while i < indices.len() {
+        let key = indices[i]
+        let key_ptr = cells[key].ptr
+        let j = i
+        while j > 0 {
+            let prev_ptr = cells[indices[j - 1]].ptr
+            if prev_ptr > key_ptr {
+                indices[j] = indices[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        indices[j] = key
+        i += 1
+    }
+}
+
+priv fn sort_indices_by_ptr_desc(
+    mut indices: Vec<u64>,
+    cells: [SnapshotCell],
+) {
+    let i: u64 = 1
+    while i < indices.len() {
+        let key = indices[i]
+        let key_ptr = cells[key].ptr
+        let j = i
+        while j > 0 {
+            let prev_ptr = cells[indices[j - 1]].ptr
+            if prev_ptr < key_ptr {
+                indices[j] = indices[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        indices[j] = key
+        i += 1
+    }
+}
+
+/// Restores an offset-preserving snapshot into a fresh heap.
+pub fn restore_snapshot(
+    snapshot: HeapSnapshot,
+    registry: SnapshotTypeRegistry,
+) -> Result<(GcHeap, RestoredRoots), SnapshotError> {
+    restore_snapshot_inner(snapshot, registry)
+}
+
+// --- Invariant audit ---
+
+priv fn audit_cell_region(
+    state: GcHeapState,
+    record: CellRecord,
+    offset: u64,
+    mut violations: Vec<InvariantViolation>,
+) {
+    match record.cell_region {
+        .Nursery { .. } => {
+            if !state.nursery.in_from_space(record.ptr) {
+                violations.push(InvariantViolation.new(
+                    "nursery cell is outside active From-Space"
+                ))
+            }
+        }
+        .Immix { block_id, start_line, line_count } => {
+            let block = match state.immix.block(block_id) {
+                .Some(b) => b
+                .None => {
+                    let msg = "Immix cell references missing block "
+                    msg.push(std.text.show(block_id))
+                    violations.push(InvariantViolation.new(msg))
+                    return
+                }
+            }
+            let rel = offset.saturating_sub(block.cage_offset)
+            if offset < block.cage_offset
+                || rel / IMMIX_LINE_SIZE != start_line.to_u64()
+                || line_count == 0
+            {
+                violations.push(InvariantViolation.new(
+                    "Immix cell line metadata does not match block offset"
+                ))
+            }
+            let line = start_line.to_u64()
+            let end = start_line.to_u64() + line_count.to_u64()
+            while line < end {
+                if !BlockMeta.is_line_set(block.line_occupied, line) {
+                    let msg = "Immix cell occupies unmarked line "
+                    msg.push(std.text.show(line))
+                    violations.push(InvariantViolation.new(msg))
+                }
+                line += 1
+            }
+        }
+        .LargeObject { start_offset, committed_len } => {
+            if start_offset != offset || committed_len < record.size {
+                violations.push(InvariantViolation.new(
+                    "large object cell_region metadata mismatch"
+                ))
+            }
+        }
+    }
+}
+
+priv fn audit_cell_invariants(
+    state: GcHeapState,
+    catalog: OpsCatalog,
+    record: CellRecord,
+    mut violations: Vec<InvariantViolation>,
+) {
+    let offset = match CompressedPtr.offset(record.ptr) {
+        .Some(off) => off
+        .None => {
+            let msg = "cell "
+            msg.push(std.text.show(record.ptr))
+            msg.push(" is null")
+            violations.push(InvariantViolation.new(msg))
+            return
+        }
+    }
+    let align = clamp_u64(record.align, CAGE_ALIGNMENT, MAX_OBJECT_ALIGN)
+    if offset % align != 0 {
+        let msg = "cell "
+        msg.push(std.text.show(record.ptr))
+        msg.push(" offset violates alignment")
+        violations.push(InvariantViolation.new(msg))
+    }
+    if !state.cage.is_range_committed(offset, max_u64(record.size, 1)) {
+        let msg = "cell "
+        msg.push(std.text.show(record.ptr))
+        msg.push(" range is not committed")
+        violations.push(InvariantViolation.new(msg))
+    }
+    if state.nursery.contains(record.ptr) && !state.nursery.in_from_space(record.ptr) {
+        let msg = "live cell "
+        msg.push(std.text.show(record.ptr))
+        msg.push(" lies in inactive nursery semi-space")
+        violations.push(InvariantViolation.new(msg))
+    }
+    audit_cell_region(state, record, offset, mut violations)
+    match record.dom_slot {
+        .Some(slot) => {
+            if state.dom_slot_allocator_box is .Some(_) && !dom_slot_is_live(state, slot) {
+                violations.push(InvariantViolation.new(
+                    "live DOM cell owns a dead NodeSlot"
+                ))
+            }
+        }
+        .None => {}
+    }
+    let children = trace_children(state, catalog, record.ptr)
+    for i in 0..children.len() {
+        if state.trusted.get_cell(children[i]) is .None {
+            let msg = "cell "
+            msg.push(std.text.show(record.ptr))
+            msg.push(" has dangling strong edge to ")
+            msg.push(std.text.show(children[i]))
+            violations.push(InvariantViolation.new(msg))
+        }
+    }
+}
+
+priv fn audit_region_ownership_and_cell_overlap(
+    state: GcHeapState,
+    mut violations: Vec<InvariantViolation>,
+) {
+    let reservations = state.cage.reservations_list()
+    let previous_end: u64 = 0
+    for i in 0..reservations.len() {
+        let res = reservations[i]
+        if res.start >= res.end {
+            violations.push(InvariantViolation.new(
+                "cage ownership reservation has an empty or inverted extent"
+            ))
+        }
+        if res.start < previous_end {
+            violations.push(InvariantViolation.new(
+                "cage ownership reservation overlaps a prior reservation"
+            ))
+        }
+        previous_end = max_u64(previous_end, res.end)
+    }
+    let extents: Vec<(u64, u64, CompressedPtr)> = []
+    let records = state.trusted.cells_iter()
+    for i in 0..records.len() {
+        let record = records[i]
+        let start = match CompressedPtr.offset(record.ptr) {
+            .Some(s) => s
+            .None => continue
+        }
+        let end = match add_u64(start, max_u64(record.size, CAGE_ALIGNMENT)) {
+            .Some(e) => e
+            .None => {
+                let msg = "cell "
+                msg.push(std.text.show(record.ptr))
+                msg.push(" extent overflows u64")
+                violations.push(InvariantViolation.new(msg))
+                continue
+            }
+        }
+        let owner = state.cage.region_kind_at(start)
+        let owner_valid = match record.cell_region {
+            .Nursery { .. } => owner == .Some(CageRegionKind.Nursery),
+            .Immix { .. } => owner == .Some(CageRegionKind.ImmixBlock),
+            .LargeObject { start_offset, committed_len } => {
+                owner == .Some(CageRegionKind.LargeObject)
+                    && start_offset == start
+                    && end <= start_offset + committed_len
+            }
+        }
+        if !owner_valid {
+            let msg = "cell "
+            msg.push(std.text.show(record.ptr))
+            msg.push(" is not covered by the authoritative owner for its cell_region")
+            violations.push(InvariantViolation.new(msg))
+        }
+        extents.push((start, end, record.ptr))
+    }
+    let sort_i: u64 = 1
+    while sort_i < extents.len() {
+        let key = extents[sort_i]
+        let j = sort_i
+        while j > 0 {
+            if extents[j - 1].0 > key.0 {
+                extents[j] = extents[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        extents[j] = key
+        sort_i += 1
+    }
+    for i in 1..extents.len() {
+        let (_prev_start, previous_end_extent, previous_ptr) = extents[i - 1]
+        let (start, end, ptr) = extents[i]
+        if start < previous_end_extent {
+            let msg = "live cell "
+            msg.push(std.text.show(ptr))
+            msg.push(" overlaps live cell ")
+            msg.push(std.text.show(previous_ptr))
+            let _ = end
+            violations.push(InvariantViolation.new(msg))
+        }
+    }
+}
+
+priv fn audit_immix_block_metadata(
+    state: GcHeapState,
+    mut violations: Vec<InvariantViolation>,
+) {
+    let blocks = state.immix.blocks_iter()
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        if block.cage_offset % IMMIX_BLOCK_SIZE != 0 {
+            let msg = "Immix block "
+            msg.push(std.text.show(block.block_id))
+            msg.push(" has misaligned cage offset")
+            violations.push(InvariantViolation.new(msg))
+        }
+        if block.marked_line_count != BlockMeta.count_set_lines(block.line_marks) {
+            let msg = "Immix block "
+            msg.push(std.text.show(block.block_id))
+            msg.push(" marked-line counter disagrees with bitmap")
+            violations.push(InvariantViolation.new(msg))
+        }
+    }
+}
+
+priv fn audit_root_weak_and_ephemeron_references(
+    state: GcHeapState,
+    roots_box: u64,
+    mut violations: Vec<InvariantViolation>,
+) {
+    let roots = roots_collect_live_ptrs(roots_box)
+    for i in 0..roots.len() {
+        if state.trusted.get_cell(roots[i]) is .None {
+            let msg = "persistent root points to dead cell "
+            msg.push(std.text.show(roots[i]))
+            violations.push(InvariantViolation.new(msg))
+        }
+    }
+    let targets = state.weak.live_targets()
+    for i in 0..targets.len() {
+        if state.trusted.get_cell(targets[i]) is .None {
+            let msg = "weak reference target "
+            msg.push(std.text.show(targets[i]))
+            msg.push(" was not cleared after sweep")
+            violations.push(InvariantViolation.new(msg))
+        }
+    }
+    let ephemerons = state.ephemerons.entries_iter()
+    for i in 0..ephemerons.len() {
+        let (key, value) = ephemerons[i]
+        if state.trusted.get_cell(key) is .None {
+            let msg = "ephemeron key "
+            msg.push(std.text.show(key))
+            msg.push(" is dead")
+            violations.push(InvariantViolation.new(msg))
+        }
+        if state.trusted.get_cell(value) is .None {
+            let msg = "ephemeron value "
+            msg.push(std.text.show(value))
+            msg.push(" is dead while key remains live")
+            violations.push(InvariantViolation.new(msg))
+        }
+    }
+}
+
+/// Audits core heap invariants and returns every violation found.
+pub fn GcHeap.audit_invariants(heap: GcHeap) -> Result<(), Vec<InvariantViolation>> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    with_state(state_box) { mut state =>
+        let violations: Vec<InvariantViolation> = []
+        let records = state.trusted.cells_iter()
+        for i in 0..records.len() {
+            audit_cell_invariants(state, catalog, records[i], mut violations)
+        }
+        if state.satb.trace_panic_count() != 0 {
+            violations.push(InvariantViolation.new(
+                "SATB worker observed a panicking Trace implementation"
+            ))
+        }
+        audit_region_ownership_and_cell_overlap(state, mut violations)
+        audit_immix_block_metadata(state, mut violations)
+        audit_root_weak_and_ephemeron_references(state, roots_box, mut violations)
+        if violations.len() == 0 {
+            .Ok(())
+        } else {
+            .Err(violations)
+        }
+    }
+}

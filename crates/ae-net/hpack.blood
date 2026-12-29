@@ -1,0 +1,643 @@
+namespace ae.net
+
+// HPACK encoder and decoder with static/dynamic tables and Huffman support.
+//
+// The implementation is clean-room and safe. It enforces integer overflow
+// limits, input length checks, dynamic-table size accounting, and RFC-mandated
+// eviction behavior. Sensitive values can be forced onto the never-indexed wire
+// representation so intermediaries must preserve that confidentiality intent.
+//
+// Spec: RFC 7541 §2–§6 and Appendix A/B.
+
+/// Default maximum dynamic table size in octets.
+///
+/// Spec: RFC 7541 §4.2 (`SETTINGS_HEADER_TABLE_SIZE` default is defined by RFC 9113).
+pub const DEFAULT_HEADER_TABLE_SIZE: u64 = 4096
+
+/// Per-entry overhead required by RFC 7541 dynamic table size accounting.
+///
+/// Spec: RFC 7541 §4.1 (Calculating Table Size).
+pub const ENTRY_OVERHEAD: u64 = 32
+
+/// One decoded or to-be-encoded header field.
+///
+/// HPACK strings are byte strings. HTTP/2 semantic validation (lowercase names,
+/// pseudo-header ordering, connection-header bans) is enforced by the HTTP/2 layer.
+@derive(Eq, Hash)
+pub struct HpackField {
+    /// Lowercase HTTP/2 field name bytes.
+    pub name: Vec<u8>
+    /// Field value bytes.
+    pub value: Vec<u8>
+    /// Whether the field must be encoded with the never-indexed representation.
+    pub sensitive: bool
+}
+
+/// Creates a non-sensitive field.
+pub fn HpackField.new(name: [u8], value: [u8]) -> HpackField {
+    let n = Vec.new<u8>()
+    n.push_bytes(name)
+    let v = Vec.new<u8>()
+    v.push_bytes(value)
+    HpackField { name: n, value: v, sensitive: false }
+}
+
+/// Creates a sensitive field that must never be indexed.
+pub fn HpackField.sensitive(name: [u8], value: [u8]) -> HpackField {
+    let n = Vec.new<u8>()
+    n.push_bytes(name)
+    let v = Vec.new<u8>()
+    v.push_bytes(value)
+    HpackField { name: n, value: v, sensitive: true }
+}
+
+/// HPACK decoding/encoding errors.
+@derive(Copy, Eq)
+pub enum HpackError {
+    /// Input ended before the current representation was complete.
+    Truncated
+    /// HPACK integer continuation was malformed or overflowed `u64`.
+    IntegerOverflow
+    /// An index was zero or outside the static+dynamic table.
+    InvalidIndex
+    /// A dynamic table size update exceeded the peer's maximum or appeared too late.
+    InvalidTableSizeUpdate
+    /// Huffman input was malformed.
+    InvalidHuffman
+    /// A decoded length could not fit in memory on this platform.
+    LengthOverflow
+}
+
+impl std.Show for HpackError {
+    pub fn show(err: HpackError, mut out: str) {
+        match err {
+            .Truncated => out.push("truncated HPACK block")
+            .IntegerOverflow => out.push("malformed or overflowing HPACK integer")
+            .InvalidIndex => out.push("invalid HPACK table index")
+            .InvalidTableSizeUpdate => out.push("invalid HPACK table size update")
+            .InvalidHuffman => out.push("invalid HPACK Huffman string")
+            .LengthOverflow => out.push("HPACK length does not fit in memory")
+        }
+    }
+}
+
+priv struct DynamicTable {
+    entries: Vec<(Vec<u8>, Vec<u8>)>
+    size: u64
+    max_size: u64
+}
+
+priv fn hpack_dt_new(max_size: u64) -> DynamicTable {
+    DynamicTable { entries: Vec.new<(Vec<u8>, Vec<u8>)>(), size: 0, max_size: max_size }
+}
+
+priv fn DynamicTable.set_max_size(mut table: DynamicTable, max_size: u64) {
+    table.max_size = max_size
+    table.evict_to_limit()
+}
+
+priv fn DynamicTable.insert(mut table: DynamicTable, move name: Vec<u8>, move value: Vec<u8>) {
+    let name_len = name.len()
+    let value_len = value.len()
+    let entry_size_opt: Option<u64> = match hpack_checked_add(name_len, value_len) {
+        .Some(v) => hpack_checked_add(v, ENTRY_OVERHEAD)
+        .None => .None
+    }
+    let entry_size: u64 = match entry_size_opt {
+        .Some(v) => v
+        .None => {
+            table.entries.clear()
+            table.size = 0
+            return
+        }
+    }
+    if entry_size > table.max_size {
+        table.entries.clear()
+        table.size = 0
+        return
+    }
+    table.size = table.size + entry_size
+    match try table.entries.insert(0, (name, value)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    table.evict_to_limit()
+}
+
+priv fn DynamicTable.evict_to_limit(mut table: DynamicTable) {
+    while table.size > table.max_size {
+        match try table.entries.pop() {
+            .Ok(entry) => {
+                let entry_size = entry.0.len() + entry.1.len() + ENTRY_OVERHEAD
+                if table.size >= entry_size {
+                    table.size -= entry_size
+                } else {
+                    table.size = 0
+                }
+            }
+            .Err(_) => {
+                table.size = 0
+                break
+            }
+        }
+    }
+}
+
+priv fn DynamicTable.get(table: DynamicTable, dynamic_index_zero_based: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    if dynamic_index_zero_based < table.entries.len() {
+        .Some(table.entries[dynamic_index_zero_based].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn DynamicTable.find_exact(table: DynamicTable, name: [u8], value: [u8]) -> Option<u64> {
+    for i in 0..table.entries.len() {
+        if std.slice.eq(table.entries[i].0.view_of(), name)
+            && std.slice.eq(table.entries[i].1.view_of(), value)
+        {
+            return .Some(i + HPACK_STATIC_LEN + 1)
+        }
+    }
+    .None
+}
+
+priv fn DynamicTable.find_name(table: DynamicTable, name: [u8]) -> Option<u64> {
+    for i in 0..table.entries.len() {
+        if std.slice.eq(table.entries[i].0.view_of(), name) {
+            return .Some(i + HPACK_STATIC_LEN + 1)
+        }
+    }
+    .None
+}
+
+priv fn hpack_checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > 18_446_744_073_709_551_615 - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn hpack_checked_sub(a: u64, b: u64) -> Option<u64> {
+    if b > a {
+        return .None
+    }
+    .Some(a - b)
+}
+
+priv fn hpack_bytes_eq_str(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hpack_static_entry(index: u64) -> Option<(str, str)> {
+    if index == 0 || index > HPACK_STATIC_LEN {
+        return .None
+    }
+    let zero_based = index - 1
+    .Some((HPACK_STATIC_NAMES[zero_based], HPACK_STATIC_VALUES[zero_based]))
+}
+
+priv fn hpack_find_static_exact(name: [u8], value: [u8]) -> Option<u64> {
+    for i in 0..HPACK_STATIC_LEN {
+        if hpack_bytes_eq_str(name, HPACK_STATIC_NAMES[i])
+            && hpack_bytes_eq_str(value, HPACK_STATIC_VALUES[i])
+        {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+priv fn hpack_find_static_name(name: [u8]) -> Option<u64> {
+    for i in 0..HPACK_STATIC_LEN {
+        if hpack_bytes_eq_str(name, HPACK_STATIC_NAMES[i]) {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+/// Stateful HPACK decoder.
+///
+/// One decoder must be used per direction of one HTTP/2 connection. Header blocks
+/// must be complete and contiguous after CONTINUATION reassembly.
+///
+/// Spec: RFC 7541 §3 (Compression Context) and §6 (Representation Formats).
+pub struct HpackDecoder {
+    priv table: DynamicTable
+    priv max_allowed_table_size: u64
+    priv saw_regular_field_in_block: bool
+}
+
+pub fn HpackDecoder.new(max_allowed_table_size: u64) -> HpackDecoder {
+    HpackDecoder {
+        table: hpack_dt_new(max_allowed_table_size)
+        max_allowed_table_size: max_allowed_table_size
+        saw_regular_field_in_block: false
+    }
+}
+
+impl std.Default for HpackDecoder {
+    fn default() -> HpackDecoder {
+        HpackDecoder.new(DEFAULT_HEADER_TABLE_SIZE)
+    }
+}
+
+/// Updates the maximum encoder table size the local peer will accept.
+pub fn HpackDecoder.set_max_allowed_table_size(mut decoder: HpackDecoder, max_size: u64) {
+    decoder.max_allowed_table_size = max_size
+    if decoder.table.max_size > max_size {
+        decoder.table.set_max_size(max_size)
+    }
+}
+
+/// Returns the current dynamic table occupancy in bytes.
+pub fn HpackDecoder.dynamic_table_size(decoder: HpackDecoder) -> u64 {
+    decoder.table.size
+}
+
+/// Decodes one complete header block.
+///
+/// Spec: RFC 7541 §6 (Binary Representations).
+///
+/// # Errors
+/// Returns structured errors for truncation, invalid indexes, malformed integers,
+/// invalid Huffman strings, or illegal table-size updates.
+pub fn HpackDecoder.decode(mut decoder: HpackDecoder, block: [u8]) -> Result<Vec<HpackField>, HpackError> {
+    let output = Vec.new<HpackField>()
+    let position: u64 = 0
+    decoder.saw_regular_field_in_block = false
+
+    while position < block.len() {
+        let first = block[position]
+        if first & 0x80 != 0 {
+            let index = read_integer(block, mut position, 7)?
+            let (name, value) = decoder.lookup(index)?
+            output.push(HpackField { name: name, value: value, sensitive: false })
+            decoder.saw_regular_field_in_block = true
+        } else if first & 0xC0 == 0x40 {
+            let name_index = read_integer(block, mut position, 6)?
+            let name: Vec<u8> = []
+            let value: Vec<u8> = []
+            let pair = hpack_read_indexed_name_and_value(decoder, block, mut position, name_index)?
+            decoder.table.insert(pair.0.clone(), pair.1.clone())
+            output.push(HpackField { name: pair.0, value: pair.1, sensitive: false })
+            decoder.saw_regular_field_in_block = true
+        } else if first & 0xE0 == 0x20 {
+            if decoder.saw_regular_field_in_block {
+                return .Err(.InvalidTableSizeUpdate)
+            }
+            let size = read_integer(block, mut position, 5)?
+            if size > decoder.max_allowed_table_size {
+                return .Err(.InvalidTableSizeUpdate)
+            }
+            decoder.table.set_max_size(size)
+        } else {
+            let never_indexed = first & 0xF0 == 0x10
+            if first & 0xF0 != 0x00 && !never_indexed {
+                return .Err(.Truncated)
+            }
+            let name_index = read_integer(block, mut position, 4)?
+            let pair = hpack_read_indexed_name_and_value(decoder, block, mut position, name_index)?
+            output.push(HpackField {
+                name: pair.0
+                value: pair.1
+                sensitive: never_indexed
+            })
+            decoder.saw_regular_field_in_block = true
+        }
+    }
+
+    .Ok(output)
+}
+
+priv fn HpackDecoder.lookup(decoder: HpackDecoder, index: u64) -> Result<(Vec<u8>, Vec<u8>), HpackError> {
+    match hpack_static_entry(index) {
+        .Some((name, value)) => {
+            let n = Vec.new<u8>()
+            n.push_bytes(std.bytes.of_str(name))
+            let v = Vec.new<u8>()
+            v.push_bytes(std.bytes.of_str(value))
+            return .Ok((n, v))
+        }
+        .None => {}
+    }
+    if index <= HPACK_STATIC_LEN {
+        return .Err(.InvalidIndex)
+    }
+    let dynamic_zero_based = match hpack_checked_sub(index, HPACK_STATIC_LEN + 1) {
+        .Some(v) => v
+        .None => return .Err(.InvalidIndex)
+    }
+    match decoder.table.get(dynamic_zero_based) {
+        .Some(entry) => .Ok(entry)
+        .None => .Err(.InvalidIndex)
+    }
+}
+
+priv fn hpack_read_indexed_name_and_value(
+    decoder: HpackDecoder,
+    block: [u8],
+    mut position: u64,
+    name_index: u64,
+) -> Result<(Vec<u8>, Vec<u8>), HpackError> {
+    let name: Vec<u8> = []
+    if name_index == 0 {
+        name = read_string(block, mut position)?
+    } else {
+        name = decoder.lookup(name_index)?.0
+    }
+    let value = read_string(block, mut position)?
+    .Ok((name, value))
+}
+
+/// Stateful HPACK encoder.
+///
+/// The encoder indexes ordinary repeated fields but automatically uses never-indexed
+/// literals for `authorization`, `proxy-authorization`, and fields explicitly marked
+/// sensitive, limiting compression-oracle exposure as recommended by RFC 7541 §7.1.3.
+pub struct HpackEncoder {
+    priv table: DynamicTable
+    priv use_huffman: bool
+}
+
+pub fn HpackEncoder.new(max_table_size: u64) -> HpackEncoder {
+    HpackEncoder { table: hpack_dt_new(max_table_size), use_huffman: true }
+}
+
+impl std.Default for HpackEncoder {
+    fn default() -> HpackEncoder {
+        HpackEncoder.new(DEFAULT_HEADER_TABLE_SIZE)
+    }
+}
+
+/// Enables or disables Huffman coding. Huffman is used only when it is shorter.
+pub fn HpackEncoder.set_huffman(mut encoder: HpackEncoder, enabled: bool) {
+    encoder.use_huffman = enabled
+}
+
+/// Applies a dynamic table size update and emits the required representation.
+///
+/// Spec: RFC 7541 §6.3 (Dynamic Table Size Update).
+pub fn HpackEncoder.set_table_size(mut encoder: HpackEncoder, max_size: u64) -> Vec<u8> {
+    encoder.table.set_max_size(max_size)
+    let out = Vec.new<u8>()
+    write_integer(mut out, 5, 0x20, max_size)
+    out
+}
+
+/// Returns current dynamic table occupancy in bytes.
+pub fn HpackEncoder.dynamic_table_size(encoder: HpackEncoder) -> u64 {
+    encoder.table.size
+}
+
+/// Encodes one complete ordered header list.
+///
+/// Spec: RFC 7541 §6.
+pub fn HpackEncoder.encode(mut encoder: HpackEncoder, fields: [HpackField]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..fields.len() {
+        encoder.encode_field(fields[i], mut out)
+    }
+    out
+}
+
+priv fn HpackEncoder.encode_field(mut encoder: HpackEncoder, field: HpackField, mut out: Vec<u8>) {
+    let exact: Option<u64> = match hpack_find_static_exact(field.name.view_of(), field.value.view_of()) {
+        .Some(index) => .Some(index)
+        .None => encoder.table.find_exact(field.name.view_of(), field.value.view_of())
+    }
+    match exact {
+        .Some(index) => {
+            write_integer(mut out, 7, 0x80, index)
+            return
+        }
+        .None => {}
+    }
+
+    let name_index: Option<u64> = match hpack_find_static_name(field.name.view_of()) {
+        .Some(index) => .Some(index)
+        .None => encoder.table.find_name(field.name.view_of())
+    }
+    let security_sensitive = field.sensitive
+        || hpack_bytes_eq_str(field.name.view_of(), "authorization")
+        || hpack_bytes_eq_str(field.name.view_of(), "proxy-authorization")
+
+    if security_sensitive {
+        let index_value = match name_index {
+            .Some(index) => index
+            .None => 0
+        }
+        write_integer(mut out, 4, 0x10, index_value)
+        match name_index {
+            .Some(_) => {}
+            .None => write_string(mut out, field.name.view_of(), encoder.use_huffman)
+        }
+        write_string(mut out, field.value.view_of(), encoder.use_huffman)
+        return
+    }
+
+    let index_value = match name_index {
+        .Some(index) => index
+        .None => 0
+    }
+    write_integer(mut out, 6, 0x40, index_value)
+    match name_index {
+        .Some(_) => {}
+        .None => write_string(mut out, field.name.view_of(), encoder.use_huffman)
+    }
+    write_string(mut out, field.value.view_of(), encoder.use_huffman)
+    encoder.table.insert(field.name.clone(), field.value.clone())
+}
+
+priv fn read_integer(input: [u8], mut position: u64, prefix_bits: u8) -> Result<u64, HpackError> {
+    if prefix_bits < 1 || prefix_bits > 8 {
+        return .Err(.IntegerOverflow)
+    }
+    if position >= input.len() {
+        return .Err(.Truncated)
+    }
+    let first = input[position]
+    position += 1
+    let mask: u64 = if prefix_bits == 8 {
+        0xFF
+    } else {
+        (1u64 << prefix_bits) - 1
+    }
+    let prefix_max = mask
+    let value: u64 = (first.to_u64()) & prefix_max
+    if value < prefix_max {
+        return .Ok(value)
+    }
+
+    let shift: u32 = 0
+    loop {
+        if position >= input.len() {
+            return .Err(.Truncated)
+        }
+        let byte = input[position]
+        position += 1
+        let payload = (byte & 0x7F).to_u64()
+        if shift >= 63 {
+            return .Err(.IntegerOverflow)
+        }
+        if shift > 0 && (payload >> (64 - shift)) != 0 {
+            return .Err(.IntegerOverflow)
+        }
+        let increment = payload << shift
+        value = match hpack_checked_add(value, increment) {
+            .Some(v) => v
+            .None => return .Err(.IntegerOverflow)
+        }
+        if byte & 0x80 == 0 {
+            return .Ok(value)
+        }
+        shift += 7
+        if shift > 56 {
+            return .Err(.IntegerOverflow)
+        }
+    }
+}
+
+priv fn write_integer(mut out: Vec<u8>, prefix_bits: u8, high_bits: u8, value: u64) {
+    let prefix_max: u64 = if prefix_bits == 8 {
+        0xFF
+    } else {
+        (1u64 << prefix_bits) - 1
+    }
+    if value < prefix_max {
+        out.push(high_bits | value.to_u8())
+        return
+    }
+    out.push(high_bits | prefix_max.to_u8())
+    let remaining = value - prefix_max
+    while remaining >= 128 {
+        let low = (remaining % 128).to_u8()
+        out.push(low | 0x80)
+        remaining /= 128
+    }
+    out.push(remaining.to_u8())
+}
+
+priv fn read_string(input: [u8], mut position: u64) -> Result<Vec<u8>, HpackError> {
+    if position >= input.len() {
+        return .Err(.Truncated)
+    }
+    let first = input[position]
+    let huffman = first & 0x80 != 0
+    let len = read_integer(input, mut position, 7)?
+    let end = match hpack_checked_add(position, len) {
+        .Some(v) => v
+        .None => return .Err(.LengthOverflow)
+    }
+    if end > input.len() {
+        return .Err(.Truncated)
+    }
+    let bytes = input[position..end]
+    position = end
+    if huffman {
+        return match huffman_decode(bytes) {
+            .Ok(out) => .Ok(out)
+            .Err(_) => .Err(.InvalidHuffman)
+        }
+    }
+    .Ok(std.slice.to_vec(bytes))
+}
+
+priv fn write_string(mut out: Vec<u8>, value: [u8], use_huffman: bool) {
+    if use_huffman {
+        let huffman = huffman_encode(value)
+        if huffman.len() < value.len() {
+            write_integer(mut out, 7, 0x80, huffman.len())
+            out.push_bytes(huffman.view_of())
+            return
+        }
+    }
+    write_integer(mut out, 7, 0x00, value.len())
+    out.push_bytes(value)
+}
+
+priv fn hpack_test_hex(hex: str) -> Vec<u8> {
+    let clean: str = ""
+    for cp: u32 in hex.chars() {
+        if cp != ' ' && cp != '\t' && cp != '\n' && cp != '\r' {
+            std.text.push_scalar(mut clean, cp)
+        }
+    }
+    std.enc.hex_decode_vec(clean) catch {
+        _ => Vec.new<u8>()
+    }
+}
+
+test "hpack decodes rfc first request without huffman" {
+    let input = hpack_test_hex("82 86 84 41 0f 77 77 77 2e 65 78 61 6d 70 6c 65 2e 63 6f 6d")
+    let decoder = HpackDecoder.default()
+    let fields = decoder.decode(input.view_of())?
+    assert fields.len() == 4
+    assert std.slice.eq(fields[0].name.view_of(), b":method")
+    assert std.slice.eq(fields[0].value.view_of(), b"GET")
+    assert std.slice.eq(fields[3].name.view_of(), b":authority")
+    assert std.slice.eq(fields[3].value.view_of(), b"www.example.com")
+    assert decoder.dynamic_table_size() == 57
+}
+
+test "hpack decodes rfc first request with huffman" {
+    let input = hpack_test_hex("82 86 84 41 8c f1 e3 c2 e5 f2 3a 6b a0 ab 90 f4 ff")
+    let decoder = HpackDecoder.default()
+    let fields = decoder.decode(input.view_of())?
+    assert std.slice.eq(fields[3].value.view_of(), b"www.example.com")
+}
+
+test "hpack encoder decoder round trip with dynamic references" {
+    let fields = Vec.new<HpackField>()
+    fields.push(HpackField.new(b":method", b"GET"))
+    fields.push(HpackField.new(b":scheme", b"https"))
+    fields.push(HpackField.new(b":path", b"/"))
+    fields.push(HpackField.new(b":authority", b"www.example.com"))
+    fields.push(HpackField.new(b"cache-control", b"no-cache"))
+    let encoder = HpackEncoder.default()
+    let decoder = HpackDecoder.default()
+    let first = encoder.encode(fields.view_of())
+    assert decoder.decode(first.view_of())? == fields
+    let second = encoder.encode(fields.view_of())
+    assert decoder.decode(second.view_of())? == fields
+    assert second.len() < first.len()
+}
+
+test "hpack sensitive fields use never indexed representation" {
+    let fields = Vec.new<HpackField>()
+    fields.push(HpackField.sensitive(b"authorization", b"secret"))
+    let encoder = HpackEncoder.default()
+    let wire = encoder.encode(fields.view_of())
+    assert (wire[0] & 0xF0) == 0x10
+    let decoder = HpackDecoder.default()
+    let round_tripped = decoder.decode(wire.view_of())?
+    assert round_tripped == fields
+    assert decoder.dynamic_table_size() == 0
+}
+
+test "hpack rejects invalid index and truncated string" {
+    let decoder = HpackDecoder.default()
+    assert decoder.decode([0x80]) == .Err(HpackError.InvalidIndex)
+    assert decoder.decode([0xFF, 0x00]) == .Err(HpackError.InvalidIndex)
+    assert decoder.decode([0x40, 0x05, 'a']) == .Err(HpackError.Truncated)
+}
+
+test "hpack integer round trips large values" {
+    let values: [u64; 11] = [0, 1, 10, 30, 31, 32, 127, 128, 300, 16_384, 1_000_000]
+    for i in 0..11 {
+        let encoded = Vec.new<u8>()
+        write_integer(mut encoded, 5, 0x20, values[i])
+        let position: u64 = 0
+        assert read_integer(encoded.view_of(), mut position, 5)? == values[i]
+        assert position == encoded.len()
+    }
+}

@@ -1,0 +1,2009 @@
+namespace ae.wasm
+
+//! Numeric interpreter state, public handles, and store/instance surfaces.
+//!
+//! Spec: WebAssembly 3.0 §4 (Execution) and §4.6.5 (Memory Instructions).
+//!
+//! This file owns the shared handle types and the hot-boxed runtime state. The
+//! VM instruction step functions, instantiation, and pure helpers live in
+//! sibling files and operate on these public/priv fields in the flat
+//! `ae.wasm` namespace.
+
+/// Documented host guard on simultaneous non-tail WebAssembly activations.
+///
+/// WebAssembly leaves implementation resource limits outside the core semantic
+/// machine. ae-wasm stores frames in host memory rather than on the Rust call
+/// stack; this fixed depth makes unbounded guest recursion fail deterministically
+/// as exhaustion before host memory pressure. Tail calls replace their frame and
+/// therefore do not consume this budget.
+pub const MAX_WASM_ACTIVATIONS: u64 = 16384
+
+/// Upper bound on one wait step in nanoseconds (24 hours). Kept for parity
+/// with the Rust condition-variable polling step; the Blood polling loop uses
+/// elapsed monotonic nanoseconds directly.
+pub const MAX_WAIT_STEP: u64 = 86_400_000_000_000
+
+/// Runtime value. Floats are IEEE-754 bit patterns, not canonicalized.
+///
+/// A funcref is not a numeric operand.
+@derive(Copy, Eq)
+pub enum Value {
+    /// i32 bit pattern.
+    I32(u32)
+    /// i64 bit pattern.
+    I64(u64)
+    /// f32 bit pattern.
+    F32(u32)
+    /// f64 bit pattern.
+    F64(u64)
+    /// v128 bits in little-endian byte order.
+    V128([u8; 16])
+    /// Null is `None`. `Some` is a function instance address in this store.
+    FuncRef(Option<u32>)
+    /// Null is `None`. `Some` is an index in this instance's exception store.
+    ExnRef(Option<u32>)
+    /// Null is `None`. `Some` is an index in this store's continuation arena.
+    ContRef(Option<u32>)
+    /// Opaque host identity. The embedder owns the referent and its lifetime.
+    /// The guest can carry the identity or test for null, but cannot create one.
+    ExternRef(Option<u64>)
+    /// Null in an internal or bottom reference hierarchy. The heap preserves
+    /// whether this null originated as `any`, `none`, `nofunc`, and so forth.
+    NullRef(AbstractHeap)
+    /// Non-null unboxed 31-bit integer reference, the low bits in the `i31`
+    /// hierarchy. Null `i31` values are `NullRef` like other internal nulls.
+    I31Ref(u32)
+    /// Non-null struct reference: index into the store-wide object arena.
+    StructRef(u32)
+    /// Non-null array reference: index into the store-wide array arena.
+    ArrayRef(u32)
+}
+
+/// Host function invoked for one imported function. It cannot re-enter the instance.
+///
+/// Blood cannot store capturing closures in a hot box, so a host callback is a
+/// stateless function pointer. Callers create one with [`HostFunc.new`].
+pub struct HostFunc {
+    priv call: fn([Value]) -> Result<Vec<Value>, Trap>
+}
+
+/// Wrap a stateless host callback.
+pub fn HostFunc.new(call: fn([Value]) -> Result<Vec<Value>, Trap>) -> HostFunc {
+    HostFunc { call: call }
+}
+
+/// Invoke a host callback.
+pub fn HostFunc.call(hf: HostFunc, args: [Value]) -> Result<Vec<Value>, Trap> {
+    let f = hf.call
+    let out = f(args.to_vec())
+    out.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Hot-box claim helpers
+//
+// Shared hot boxes may be claimed concurrently by agents in different tasks.
+// `std.hot.with_box_mut` traps on contention, so the shared-memory, global,
+// table, and store handles retry `try_box_claim` on `Busy` instead. `Invalid`
+// re-enters through `box_take`, which fails fast on a corrupt or wrong-type
+// handle rather than silently substituting a value.
+// ---------------------------------------------------------------------------
+
+priv fn exec_linear_read<R>(raw: u64, f: (LinearMemory) -> R from { f }) -> R {
+    loop {
+        match std.hot.try_box_claim<LinearMemory>(raw) {
+            .Claimed(value) => {
+                let out = f(value)
+                std.hot.box_put<LinearMemory>(raw, move value)
+                break out
+            }
+            .Busy => {}
+            .Invalid => {
+                let value = std.hot.box_take<LinearMemory>(raw)
+                let out = f(value)
+                std.hot.box_put<LinearMemory>(raw, move value)
+                break out
+            }
+        }
+    }
+}
+
+priv fn exec_linear_mut<R>(raw: u64, f: (mut LinearMemory) -> R from { f }) -> R {
+    loop {
+        match std.hot.try_box_claim<LinearMemory>(raw) {
+            .Claimed(value) => {
+                let out = f(mut value)
+                std.hot.box_put<LinearMemory>(raw, move value)
+                break out
+            }
+            .Busy => {}
+            .Invalid => {
+                let value = std.hot.box_take<LinearMemory>(raw)
+                let out = f(mut value)
+                std.hot.box_put<LinearMemory>(raw, move value)
+                break out
+            }
+        }
+    }
+}
+
+priv fn exec_global_read<R>(raw: u64, f: (Value) -> R from { f }) -> R {
+    loop {
+        match std.hot.try_box_claim<Value>(raw) {
+            .Claimed(value) => {
+                let out = f(value)
+                std.hot.box_put<Value>(raw, move value)
+                break out
+            }
+            .Busy => {}
+            .Invalid => {
+                let value = std.hot.box_take<Value>(raw)
+                let out = f(value)
+                std.hot.box_put<Value>(raw, move value)
+                break out
+            }
+        }
+    }
+}
+
+priv fn exec_global_mut<R>(raw: u64, f: (mut Value) -> R from { f }) -> R {
+    loop {
+        match std.hot.try_box_claim<Value>(raw) {
+            .Claimed(claimed) => {
+                let value = claimed
+                let out = f(mut value)
+                std.hot.box_put<Value>(raw, move value)
+                break out
+            }
+            .Busy => {}
+            .Invalid => {
+                let claimed = std.hot.box_take<Value>(raw)
+                let value = claimed
+                let out = f(mut value)
+                std.hot.box_put<Value>(raw, move value)
+                break out
+            }
+        }
+    }
+}
+
+priv fn exec_table_read<R>(raw: u64, f: (TableInstance) -> R from { f }) -> R {
+    loop {
+        match std.hot.try_box_claim<TableInstance>(raw) {
+            .Claimed(value) => {
+                let out = f(value)
+                std.hot.box_put<TableInstance>(raw, move value)
+                break out
+            }
+            .Busy => {}
+            .Invalid => {
+                let value = std.hot.box_take<TableInstance>(raw)
+                let out = f(value)
+                std.hot.box_put<TableInstance>(raw, move value)
+                break out
+            }
+        }
+    }
+}
+
+priv fn exec_table_mut<R>(raw: u64, f: (mut TableInstance) -> R from { f }) -> R {
+    loop {
+        match std.hot.try_box_claim<TableInstance>(raw) {
+            .Claimed(value) => {
+                let out = f(mut value)
+                std.hot.box_put<TableInstance>(raw, move value)
+                break out
+            }
+            .Busy => {}
+            .Invalid => {
+                let value = std.hot.box_take<TableInstance>(raw)
+                let out = f(mut value)
+                std.hot.box_put<TableInstance>(raw, move value)
+                break out
+            }
+        }
+    }
+}
+
+priv fn exec_store_read<R>(store: Store, f: (StoreInner) -> R from { f }) -> R {
+    loop {
+        match std.hot.try_box_claim<StoreInner>(store.core) {
+            .Claimed(value) => {
+                let out = f(value)
+                std.hot.box_put<StoreInner>(store.core, move value)
+                break out
+            }
+            .Busy => {}
+            .Invalid => {
+                let value = std.hot.box_take<StoreInner>(store.core)
+                let out = f(value)
+                std.hot.box_put<StoreInner>(store.core, move value)
+                break out
+            }
+        }
+    }
+}
+
+priv fn exec_store_mut<R>(store: Store, f: (mut StoreInner) -> R from { f }) -> R {
+    loop {
+        match std.hot.try_box_claim<StoreInner>(store.core) {
+            .Claimed(value) => {
+                let out = f(mut value)
+                std.hot.box_put<StoreInner>(store.core, move value)
+                break out
+            }
+            .Busy => {}
+            .Invalid => {
+                let value = std.hot.box_take<StoreInner>(store.core)
+                let out = f(mut value)
+                std.hot.box_put<StoreInner>(store.core, move value)
+                break out
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linear memory core
+// ---------------------------------------------------------------------------
+
+/// Plain-data payload of one linear memory hot box.
+///
+/// Byte storage, page count, limits, shared-memory type facts, and the waiter
+/// queue live together so `memory.grow` changes both page count and bytes
+/// indivisibly. Every `SharedMemory` wrapper points at the same box handle.
+pub struct LinearMemory {
+    pub bytes: Vec<u8>
+    pub pages: u64
+    pub maximum: Option<u64>
+    pub memory64: bool
+    pub shared: bool
+    pub pagesize: u32
+    pub waiters: WaiterQueue
+}
+
+/// Construct one memory core.
+pub fn LinearMemory.new(
+    move bytes: Vec<u8>,
+    pages: u64,
+    maximum: Option<u64>,
+    memory64: bool,
+    shared: bool,
+    pagesize: u32,
+) -> LinearMemory {
+    LinearMemory {
+        bytes: bytes
+        pages: pages
+        maximum: maximum
+        memory64: memory64
+        shared: shared
+        pagesize: pagesize
+        waiters: WaiterQueue.new()
+    }
+}
+
+pub fn LinearMemory.pagesize(mem: LinearMemory) -> u32 {
+    mem.pagesize
+}
+
+pub fn LinearMemory.byte_len(mem: LinearMemory) -> u64 {
+    mem.bytes.len()
+}
+
+pub fn LinearMemory.pages(mem: LinearMemory) -> u64 {
+    mem.pages
+}
+
+pub fn LinearMemory.maximum(mem: LinearMemory) -> Option<u64> {
+    let maximum = mem.maximum
+    maximum
+}
+
+pub fn LinearMemory.is_memory64(mem: LinearMemory) -> bool {
+    mem.memory64
+}
+
+pub fn LinearMemory.is_shared(mem: LinearMemory) -> bool {
+    mem.shared
+}
+
+/// Read `size` bytes into a fixed buffer. Loads are at most 16 bytes.
+pub fn LinearMemory.load_bytes(mem: LinearMemory, start: u64, size: u64) -> Option<[u8; 16]> {
+    let len = mem.bytes.len()
+    if size > 16 || start > len || size > len - start {
+        return .None
+    }
+    let out = [0u8; 16]
+    let i: u64 = 0
+    while i < size {
+        out[i] = mem.bytes[start + i]
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn LinearMemory.store_bytes(mut mem: LinearMemory, start: u64, bytes: [u8]) -> bool {
+    let len = mem.bytes.len()
+    let count = bytes.len()
+    if start > len || count > len - start {
+        return false
+    }
+    let i: u64 = 0
+    while i < count {
+        mem.bytes[start + i] = bytes[i]
+        i += 1
+    }
+    true
+}
+
+pub fn LinearMemory.fill_bytes(mut mem: LinearMemory, start: u64, byte: u8, count: u64) -> bool {
+    let len = mem.bytes.len()
+    if start > len || count > len - start {
+        return false
+    }
+    let i: u64 = 0
+    while i < count {
+        mem.bytes[start + i] = byte
+        i += 1
+    }
+    true
+}
+
+pub fn LinearMemory.copy_within_bytes(mut mem: LinearMemory, dest: u64, src: u64, count: u64) -> bool {
+    let len = mem.bytes.len()
+    if dest > len || count > len - dest || src > len || count > len - src {
+        return false
+    }
+    if dest > src {
+        let remaining = count
+        while remaining > 0 {
+            remaining -= 1
+            let byte = mem.bytes[src + remaining]
+            mem.bytes[dest + remaining] = byte
+        }
+    } else {
+        let i: u64 = 0
+        while i < count {
+            let byte = mem.bytes[src + i]
+            mem.bytes[dest + i] = byte
+            i += 1
+        }
+    }
+    true
+}
+
+pub fn LinearMemory.write_from_slice(mut mem: LinearMemory, start: u64, src: [u8]) -> bool {
+    let len = mem.bytes.len()
+    let count = src.len()
+    if start > len || count > len - start {
+        return false
+    }
+    let i: u64 = 0
+    while i < count {
+        mem.bytes[start + i] = src[i]
+        i += 1
+    }
+    true
+}
+
+pub fn LinearMemory.read_into(mem: LinearMemory, start: u64, count: u64) -> Option<Vec<u8>> {
+    let len = mem.bytes.len()
+    if start > len || count > len - start {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(mem.bytes[start + i])
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Grow by `delta` pages, returning the previous page count. A failed
+/// growth writes nothing.
+pub fn LinearMemory.grow_pages(mut mem: LinearMemory, delta: u64) -> Option<u64> {
+    let old = mem.pages
+    if old > std.u64.MAX - delta {
+        return .None
+    }
+    let new = old + delta
+    match mem.maximum {
+        .Some(max) => {
+            if new > max {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    let bound = max_pages(mem.memory64, mem.pagesize)
+    if new > bound {
+        return .None
+    }
+    if mem.pagesize == 0 {
+        return .None
+    }
+    let page = mem.pagesize.to_u64()
+    if delta > std.u64.MAX / page {
+        return .None
+    }
+    let added = delta * page
+    let current = mem.bytes.len()
+    if added > std.u64.MAX - current {
+        return .None
+    }
+    let new_len = current + added
+    mem.bytes.resize_u8(new_len, 0)
+    mem.pages = new
+    .Some(old)
+}
+
+/// Read `size` bytes little-endian and zero-extend to `u64`, atomically.
+pub fn LinearMemory.atomic_load(mem: LinearMemory, start: u64, size: u64) -> Option<u64> {
+    let len = mem.bytes.len()
+    if size == 0 || size > 8 || start > len || size > len - start {
+        return .None
+    }
+    let bits: u64 = 0
+    let i: u64 = 0
+    while i < size {
+        bits = bits | (mem.bytes[start + i].to_u64() << (i * 8))
+        i += 1
+    }
+    .Some(bits)
+}
+
+/// Write the low `size` bytes of `bits` little-endian, atomically.
+pub fn LinearMemory.atomic_store(mut mem: LinearMemory, start: u64, size: u64, bits: u64) -> bool {
+    let len = mem.bytes.len()
+    if size == 0 || size > 8 || start > len || size > len - start {
+        return false
+    }
+    let i: u64 = 0
+    while i < size {
+        mem.bytes[start + i] = ((bits >> (i * 8)) & 0xFF).to_u8()
+        i += 1
+    }
+    true
+}
+
+/// Read-modify-write under one box claim: compute the new value from the
+/// masked old value, write it, and return the old value.
+pub fn LinearMemory.atomic_rmw(
+    mut mem: LinearMemory,
+    start: u64,
+    size: u64,
+    operand: u64,
+    kind: RmwKind,
+) -> Option<u64> {
+    let len = mem.bytes.len()
+    if size == 0 || size > 8 || start > len || size > len - start {
+        return .None
+    }
+    let mask = bits_mask(size)
+    let loaded = mem.atomic_load(start, size)
+    let old = match loaded {
+        .Some(value) => value & mask
+        .None => return .None
+    }
+    let operand = operand & mask
+    let new = match kind {
+        .Add => old.wrapping_add(operand)
+        .Sub => old.wrapping_sub(operand)
+        .And => old & operand
+        .Or => old | operand
+        .Xor => old ^ operand
+        .Xchg => operand
+    } & mask
+    let i: u64 = 0
+    while i < size {
+        mem.bytes[start + i] = ((new >> (i * 8)) & 0xFF).to_u8()
+        i += 1
+    }
+    .Some(old)
+}
+
+/// Compare-exchange under one box claim: store `replacement` when the
+/// masked memory value equals `expected`; always return the masked old value.
+pub fn LinearMemory.atomic_cmpxchg(
+    mut mem: LinearMemory,
+    start: u64,
+    size: u64,
+    expected: u64,
+    replacement: u64,
+) -> Option<u64> {
+    let len = mem.bytes.len()
+    if size == 0 || size > 8 || start > len || size > len - start {
+        return .None
+    }
+    let mask = bits_mask(size)
+    let loaded = mem.atomic_load(start, size)
+    let old = match loaded {
+        .Some(value) => value & mask
+        .None => return .None
+    }
+    if old == (expected & mask) {
+        let new = replacement & mask
+        let i: u64 = 0
+        while i < size {
+            mem.bytes[start + i] = ((new >> (i * 8)) & 0xFF).to_u8()
+            i += 1
+        }
+    }
+    .Some(old)
+}
+
+/// `memory.atomic.notify`: mark up to `count` waiters at `start` in FIFO
+/// order and return how many were marked. A count of zero wakes nobody.
+pub fn LinearMemory.atomic_notify(mut mem: LinearMemory, start: u64, count: u32) -> u32 {
+    mem.waiters.notify(start, count)
+}
+
+/// Shared storage for one linked linear memory.
+///
+/// The memory bytes, current page count, and maximum live in one store object.
+/// Every instance importing that memory borrows the same cell only for the
+/// duration of one memory operation.
+@derive(Copy, Eq)
+pub struct SharedMemory {
+    priv raw: u64
+}
+
+pub fn SharedMemory.new(move memory: LinearMemory) -> SharedMemory {
+    SharedMemory { raw: std.hot.box_new_shared<LinearMemory>(move memory) }
+}
+
+/// Memories are the same object when their box handles coincide.
+pub fn SharedMemory.same(mem: SharedMemory, other: SharedMemory) -> bool {
+    mem.raw == other.raw
+}
+
+/// Opaque thread-safe handle to this memory's shared core. Agents in
+/// other threads wrap the handle in their own memory objects; every
+/// wrapper observes one shared byte storage.
+pub fn SharedMemory.core_handle(mem: SharedMemory) -> MemoryCoreHandle {
+    MemoryCoreHandle { raw: mem.raw }
+}
+
+/// Wrap a shared core handle in a memory object for this agent. The
+/// memory type facts travel inside the core, so linking validation
+/// observes the same type as in the originating agent.
+pub fn SharedMemory.from_core_handle(handle: MemoryCoreHandle) -> SharedMemory {
+    SharedMemory { raw: handle.raw }
+}
+
+/// Thread-safe shared core of one linear memory, for linking one memory
+/// into instances running in separate agents. Copying the handle shares the
+/// underlying hot box; the two handles coincide in raw identity.
+@derive(Copy, Eq)
+pub struct MemoryCoreHandle {
+    priv raw: u64
+}
+
+/// Waiters queued on `address`. Test instrumentation for the FIFO queue
+/// assertions; the threads proposal exposes no host-visible waiter count.
+pub fn MemoryCoreHandle.waiter_count(handle: MemoryCoreHandle, address: u64) -> u64 {
+    exec_linear_read(handle.raw) { core => core.waiters.len_at(address) }
+}
+
+// ---------------------------------------------------------------------------
+// Shared global
+// ---------------------------------------------------------------------------
+
+/// Shared storage for one linked WebAssembly global.
+///
+/// The value inside the cell is still type-checked by the importing module's
+/// validator and runtime. Sharing the cell gives every linked instance the
+/// same store object, as required for mutable globals.
+@derive(Copy, Eq)
+pub struct SharedGlobal {
+    priv raw: u64
+}
+
+pub fn SharedGlobal.new(value: Value) -> SharedGlobal {
+    let initial = value
+    SharedGlobal { raw: std.hot.box_new_shared<Value>(move initial) }
+}
+
+pub fn SharedGlobal.get(global: SharedGlobal) -> Value {
+    exec_global_read(global.raw) { value =>
+        let out = value
+        out
+    }
+}
+
+pub fn SharedGlobal.set(global: SharedGlobal, value: Value) {
+    exec_global_mut(global.raw) { mut slot =>
+        slot = value
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum TableSlots {
+    Func(Vec<Option<u32>>)
+    Extern(Vec<Option<u64>>)
+    /// Internal-hierarchy or exception reference values. Nulls carry their
+    /// hierarchy bottom tag, so slots are fully typed values.
+    Refs(Vec<Value>)
+}
+
+pub fn TableSlots.len(slots: TableSlots) -> u64 {
+    match slots {
+        .Func(values) => values.len()
+        .Extern(values) => values.len()
+        .Refs(values) => values.len()
+    }
+}
+
+pub fn TableSlots.kind(slots: TableSlots) -> ElemKind {
+    match slots {
+        .Func(_) => ElemKind.Func
+        .Extern(_) => ElemKind.Extern
+        .Refs(_) => ElemKind.Refs
+    }
+}
+
+pub struct TableInstance {
+    pub slots: TableSlots
+    pub maximum: Option<u64>
+    pub nullable: bool
+    /// Memory64-style 64-bit index type: operands and sizes are `i64`.
+    pub table64: bool
+}
+
+pub fn TableInstance.len(table: TableInstance) -> u64 {
+    table.slots.len()
+}
+
+pub fn TableInstance.kind(table: TableInstance) -> ElemKind {
+    table.slots.kind()
+}
+
+/// Shared storage for one linked table.
+///
+/// Function entries are store-wide function instance addresses, so a table can
+/// be shared by instances defined by different modules without losing the
+/// function instance that each entry denotes.
+@derive(Copy, Eq)
+pub struct SharedTable {
+    priv raw: u64
+    priv store: u64
+}
+
+pub fn SharedTable.new(move table: TableInstance, store: u64) -> SharedTable {
+    SharedTable {
+        raw: std.hot.box_new_shared<TableInstance>(move table)
+        store: store
+    }
+}
+
+pub fn SharedTable.same(table: SharedTable, other: SharedTable) -> bool {
+    table.raw == other.raw
+}
+
+pub fn SharedTable.store_id(table: SharedTable) -> u64 {
+    table.store
+}
+
+/// Current number of slots.
+pub fn SharedTable.length(table: SharedTable) -> u32 {
+    let length: u64 = exec_table_read(table.raw) { current => current.len() }
+    if length > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        length.to_u32()
+    }
+}
+
+/// Whether the table stores funcrefs.
+pub fn SharedTable.is_funcref(table: SharedTable) -> bool {
+    exec_table_read(table.raw) { current =>
+        match current.slots {
+            .Func(_) => true
+            .Extern(_) => false
+            .Refs(_) => false
+        }
+    }
+}
+
+/// Reads one funcref slot. The outer `None` means "not a funcref table or
+/// index out of bounds"; the inner `None` is a null slot.
+pub fn SharedTable.funcref_get(table: SharedTable, index: u32) -> Option<Option<u32>> {
+    exec_table_read<Option<Option<u32>>>(table.raw) { current =>
+        match current.slots {
+            .Func(slots) => {
+                let at = index.to_u64()
+                if at >= slots.len() {
+                    return .None
+                }
+                .Some(slots[at])
+            }
+            .Extern(_) => .None
+            .Refs(_) => .None
+        }
+    }
+}
+
+/// Writes one funcref slot, returning `false` when the index or kind does
+/// not fit.
+pub fn SharedTable.funcref_set(table: SharedTable, index: u32, value: Option<u32>) -> bool {
+    exec_table_mut<bool>(table.raw) { mut current =>
+        if !current.nullable && value is .None {
+            return false
+        }
+        match move current.slots {
+            .Func(slots) => {
+                let at = index.to_u64()
+                let changed = false
+                if at < slots.len() {
+                    slots[at] = value
+                    changed = true
+                }
+                current.slots = .Func(slots)
+                changed
+            }
+            .Extern(slots) => {
+                current.slots = .Extern(slots)
+                false
+            }
+            .Refs(slots) => {
+                current.slots = .Refs(slots)
+                false
+            }
+        }
+    }
+}
+
+/// Grows a funcref table by `delta` slots filled with `init`, returning the
+/// previous length in slots.
+///
+/// Spec: WebAssembly 3.0 §4.4.6 (`table.grow`).
+pub fn SharedTable.grow_funcref(table: SharedTable, delta: u32, init: Option<u32>) -> Option<u32> {
+    exec_table_mut<Option<u32>>(table.raw) { mut current =>
+        if !current.nullable && init is .None {
+            return .None
+        }
+        let old = current.len()
+        let maximum: Option<u64> = if current.table64 {
+            current.maximum
+        } else {
+            match current.maximum {
+                .Some(max) => {
+                    let cap = std.u32.MAX.to_u64()
+                    if max > cap {
+                        .Some(cap)
+                    } else {
+                        .Some(max)
+                    }
+                }
+                .None => .Some(std.u32.MAX.to_u64())
+            }
+        }
+        let add = delta.to_u64()
+        if old > std.u64.MAX - add {
+            return .None
+        }
+        let new = old + add
+        match maximum {
+            .Some(max) => {
+                if new > max {
+                    return .None
+                }
+            }
+            .None => {}
+        }
+        match move current.slots {
+            .Func(slots) => {
+                let i: u64 = 0
+                while i < add {
+                    slots.push(init)
+                    i += 1
+                }
+                let result: Option<u32> = if old > std.u32.MAX.to_u64() {
+                    .None
+                } else {
+                    .Some(old.to_u32())
+                }
+                current.slots = .Func(slots)
+                result
+            }
+            .Extern(slots) => {
+                current.slots = .Extern(slots)
+                .None
+            }
+            .Refs(slots) => {
+                current.slots = .Refs(slots)
+                .None
+            }
+        }
+    }
+}
+
+/// One instantiation import, in module order.
+pub enum ImportValue {
+    /// Host function. It cannot re-enter the store while the store is active.
+    Func(HostFunc)
+    /// Function instance exported by another instance in the same store.
+    SharedFunc(u32)
+    /// Page-aligned memory image and optional maximum, in pages.
+    ///
+    /// The declared memory type selects the index width: a memory64 import
+    /// keeps 64-bit page counts and limits. `maximum` uses the same page unit
+    /// and may therefore exceed the 32-bit page bound.
+    Memory {
+        /// Initial bytes. The length must be a whole number of pages.
+        bytes: Vec<u8>
+        /// Maximum size in pages.
+        maximum: Option<u64>
+    }
+    /// Shared linear memory exported by another instance.
+    SharedMemory(SharedMemory)
+    /// Initial global value. This creates a distinct global rather than sharing one.
+    Global(Value)
+    /// Shared global storage exported by another instance.
+    SharedGlobal(SharedGlobal)
+    /// One funcref table. `None` is null. `Some` is a function index in this module.
+    Table {
+        /// Current slots. The length is the table's current size.
+        slots: Vec<Option<u32>>
+        /// Host maximum. Instantiation keeps this when it is within the declared limit.
+        maximum: Option<u32>
+    }
+    /// One externref table. `None` is null. `Some` is a host identity.
+    ExternTable {
+        /// Current slots. The length is the table's current size.
+        slots: Vec<Option<u64>>
+        /// Host maximum. Instantiation keeps this when it is within the declared limit.
+        maximum: Option<u32>
+    }
+    /// Shared table exported by another instance in the same store.
+    SharedTable(SharedTable)
+    /// Host provides a fresh imported tag. The module declares its type.
+    Tag
+    /// Shared tag identity exported by another instance.
+    SharedTag(u32)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime frames, flows, continuations, and arenas
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Frame {
+    pub base: u64
+    pub branch: u32
+    pub results: u32
+    pub end: u64
+    pub restart: Option<u64>
+    /// `try_table` catch range in the function body, or none.
+    pub catches: Option<(u32, u32)>
+}
+
+pub struct Activation {
+    pub env: u64
+    pub func: u64
+    pub locals: Vec<Value>
+    pub stack: Vec<Value>
+    pub ctrls: Vec<Frame>
+    pub pc: u64
+    pub loop_hits: Map<u64, u32>
+}
+
+pub enum Flow {
+    Next
+    Done(Vec<Value>)
+    Call(u32, Vec<Value>)
+    /// Tail call. The current activation is popped before `link`.
+    ReturnCall(u32, Vec<Value>)
+    /// `resume`-family: transfer control to a continuation.
+    Resume {
+        cont: Value
+        args: Vec<Value>
+        handler_start: u32
+        handler_len: u32
+    }
+    /// `resume_throw`: resume with an exception injected at the entry point.
+    ResumeThrow {
+        cont: Value
+        tag: u32
+        args: Vec<Value>
+        handler_start: u32
+        handler_len: u32
+        resolved: bool
+    }
+    /// `suspend`: unwind to the nearest resume boundary handling this tag.
+    Suspend {
+        tag: u32
+        args: Vec<Value>
+    }
+    /// `switch`: tail-transfer to a continuation, abandoning the current one.
+    Switch {
+        cont: Value
+        tag: u32
+        args: Vec<Value>
+    }
+}
+
+/// One exception allocated by `catch_ref`. `catch` and `catch_all` do not allocate.
+pub struct Exception {
+    pub tag: u32
+    pub payload: Vec<Value>
+}
+
+/// One continuation object in the store arena. Continuations are affine:
+/// once resumed, their frames move onto the live activation stack and the
+/// object is empty until a later suspension captures frames into a fresh
+/// object. Resuming an empty continuation traps.
+pub struct Continuation {
+    /// Captured activations of a suspended continuation, innermost last.
+    /// Empty for a fresh continuation that has never started.
+    pub frames: Vec<Activation>
+    /// Fresh continuations: the function instance address plus arguments
+    /// bound by `cont.bind`, applied before the resumption arguments.
+    pub fresh: Option<(u32, Vec<Value>)>
+    /// Arguments bound by `cont.bind` for a suspended continuation. These
+    /// are pushed below the resumption arguments at the suspension point.
+    pub bound: Vec<Value>
+    /// Resume boundaries captured inside this continuation, as frame offsets
+    /// relative to the first captured frame, with their handler tables.
+    pub boundaries: Vec<(u64, Vec<ResumeHandler>)>
+}
+
+/// Allocated array object. Packed `i8`/`i16` elements hold their low bits
+/// in `I32` values, mirroring struct field storage.
+pub struct ArrayObj {
+    /// Canonical structural key of the object's array type.
+    pub type_key: str
+    pub elements: Vec<Value>
+}
+
+/// Allocated struct object. Field storage mirrors validation: packed
+/// `i8`/`i16` fields hold their low bits in an `I32` value.
+pub struct StructObj {
+    /// Canonical structural key of the object's type. Keys are global across
+    /// the store, so cross-module type tests compare them directly.
+    pub type_key: str
+    pub fields: Vec<Value>
+}
+
+pub struct FuncInst {
+    pub ty: FuncType
+    /// Canonical key of the function type in the module that declared it.
+    /// Indirect-call and import matching compare these structural keys, so
+    /// isomorphic types match within and across modules.
+    pub canon_key: str
+    pub kind: FuncInstKind
+}
+
+pub enum FuncInstKind {
+    /// Index into the importing instance's `hosts` vector.
+    Host(u64)
+    Wasm {
+        env: u64
+        index: u64
+    }
+}
+
+/// Runtime objects indexed by one module instance.
+pub struct InstanceEnv {
+    pub module: Module
+    pub memories: Vec<SharedMemory>
+    pub globals: Vec<SharedGlobal>
+    /// Module-local function index to store function instance address.
+    pub funcs: Vec<u32>
+    pub tables: Vec<SharedTable>
+    /// Evaluated reference storage of each element segment, indexed by the
+    /// segment's module index. Emptied by `elem.drop` and after active or
+    /// declarative segments finish instantiation.
+    pub elements: Vec<Vec<Value>>
+    /// Linked identity of each module-local tag index.
+    pub tag_identities: Vec<u32>
+    /// Shared `ae-codegen` compiled functions, loop OSR plans, and telemetry.
+    pub jit: InstanceJit
+}
+
+/// An internal reference externalized through `extern.convert_any`. Copies
+/// compare by object identity — arena indices — which is exactly the
+/// reference equality the spec requires of round-tripped conversions.
+@derive(Copy, Eq, Hash)
+pub enum InternedObject {
+    Struct(u32)
+    Array(u32)
+    I31(u32)
+}
+
+/// Extern identities issued to internalized objects start here and count
+/// upward. Host identities are small embedder-chosen values by contract, so
+/// the ranges never collide in practice; the reverse map is authoritative,
+/// meaning any extern value in this range denotes the interned object.
+pub const EXTERN_BASE: u64 = 0x4000_0000_0000_0000
+
+pub struct StoreInner {
+    pub funcs: Vec<FuncInst>
+    pub instances: Vec<InstanceEnv>
+    pub exceptions: Vec<Exception>
+    /// Continuation objects, indexed by `Value::ContRef`.
+    pub conts: Vec<Continuation>
+    /// Garbage-collected struct objects, indexed by `Value::StructRef`.
+    /// Objects are never collected: collection is unobservable because
+    /// references compare by arena identity rather than by reuse.
+    pub structs: Vec<StructObj>
+    /// Garbage-collected array objects, indexed by `Value::ArrayRef`.
+    pub arrays: Vec<ArrayObj>
+    /// Transitive supertype closure for canonical type keys: each key maps
+    /// to the keys of every type it is a declared subtype of, including
+    /// itself. Entries are structural and therefore valid across modules.
+    pub type_ancestors: Map<str, Vec<str>>
+    /// Internal objects externalized by `extern.convert_any`, in the order
+    /// their extern identities were issued. Identity `EXTERN_BASE + index`
+    /// refers to entry `index`.
+    pub extern_objects: Vec<InternedObject>
+    /// Reverse interning map so repeated conversions of the same object
+    /// yield the same extern identity.
+    pub extern_intern: Map<InternedObject, u64>
+    /// Exception payload in flight while unwinding across activation frames.
+    /// Set when a function boundary is hit with no local handler, consumed by
+    /// the caller frame if it catches, cleared when the stack is exhausted.
+    pub pending_exception: Option<(u32, Vec<Value>, Option<u32>)>
+    /// Active native/emulated/interpreted execution policy for compiled leaves.
+    pub jit_mode: WasmJitMode
+}
+
+pub fn StoreInner.new() -> StoreInner {
+    StoreInner {
+        funcs: []
+        instances: []
+        exceptions: []
+        conts: []
+        structs: []
+        arrays: []
+        type_ancestors: Map.new<str, Vec<str>>()
+        extern_objects: []
+        extern_intern: Map.new<InternedObject, u64>()
+        pending_exception: .None
+        jit_mode: WasmJitMode.Native
+    }
+}
+
+pub fn StoreInner.default() -> StoreInner {
+    StoreInner.new()
+}
+
+// ---------------------------------------------------------------------------
+// Store and instance handles
+// ---------------------------------------------------------------------------
+
+/// One WebAssembly store shared by linked instances.
+///
+/// Use one store for every instance that may exchange references. Independent
+/// uses may create independent stores through [`Instance::instantiate`].
+@derive(Copy, Eq)
+pub struct Store {
+    priv core: u64
+    priv identity: u64
+}
+
+/// Create an empty store.
+pub fn Store.new() -> Store {
+    let core = std.hot.box_new_shared<StoreInner>(StoreInner.new())
+    let identity = std.sync.next_unique_id()
+    Store { core: core, identity: identity }
+}
+
+pub fn Store.default() -> Store {
+    Store.new()
+}
+
+/// Create host-owned linear memory in this store.
+///
+/// This is intended for host-defined modules whose memory must be shared
+/// by several WebAssembly instances. `bytes.len()` must be page-aligned
+/// and within `maximum`, when one is supplied.
+///
+/// # Errors
+/// The image is not page-aligned, exceeds its maximum, or uses an invalid
+/// memory maximum.
+pub fn Store.new_memory(
+    store: Store,
+    move bytes: Vec<u8>,
+    maximum: Option<u32>,
+) -> Result<SharedMemory, Error> {
+    let page: u64 = 65_536
+    if bytes.len() % page != 0 {
+        return .Err(Error.invalid("memory maximum"))
+    }
+    let pages = bytes.len() / page
+    match maximum {
+        .Some(max) => {
+            let max64 = max.to_u64()
+            if pages > max64 || max64 > MAX_I32_PAGES {
+                return .Err(Error.invalid("memory maximum"))
+            }
+        }
+        .None => {}
+    }
+    let maximum64: Option<u64> = match maximum {
+        .Some(max) => Option.Some(max.to_u64())
+        .None => .None
+    }
+    let memory = LinearMemory.new(move bytes, pages, maximum64, false, false, 65_536)
+    .Ok(SharedMemory.new(move memory))
+}
+
+/// Create host-owned 64-bit linear memory in this store.
+///
+/// The memory uses the memory64 index type: 64-bit addresses and page
+/// counts. `bytes.len()` must be a whole number of 64 KiB pages and
+/// `maximum` is a page count in the 64-bit page space.
+///
+/// # Errors
+/// The image is not page-aligned or the page count or maximum exceeds
+/// the memory64 page bound.
+pub fn Store.new_memory64(
+    store: Store,
+    move bytes: Vec<u8>,
+    maximum: Option<u64>,
+) -> Result<SharedMemory, Error> {
+    let pagesize = MEMORY64_PAGE_SIZE
+    let page = pagesize.to_u64()
+    if bytes.len() % page != 0 {
+        return .Err(Error.invalid("memory maximum"))
+    }
+    let pages = bytes.len() / page
+    let bound = max_pages(true, pagesize)
+    match maximum {
+        .Some(max) => {
+            if pages > max || max > bound {
+                return .Err(Error.invalid("memory maximum"))
+            }
+        }
+        .None => {}
+    }
+    if pages > bound {
+        return .Err(Error.invalid("memory maximum"))
+    }
+    let memory = LinearMemory.new(move bytes, pages, maximum, true, false, pagesize)
+    .Ok(SharedMemory.new(move memory))
+}
+
+/// Create an empty nullable funcref table owned by this store.
+///
+/// # Errors
+/// The length exceeds the maximum or cannot fit in memory.
+pub fn Store.new_funcref_table(
+    store: Store,
+    len: u32,
+    maximum: Option<u32>,
+) -> Result<SharedTable, Error> {
+    match maximum {
+        .Some(max) => {
+            if len > max {
+                return .Err(Error.invalid("table maximum"))
+            }
+        }
+        .None => {}
+    }
+    let len_index = to_index(len)?
+    let slots = null_slots(ElemKind.Func, len_index)?
+    let maximum64: Option<u64> = match maximum {
+        .Some(max) => Option.Some(max.to_u64())
+        .None => .None
+    }
+    let table = TableInstance {
+        slots: slots
+        maximum: maximum64
+        nullable: true
+        table64: false
+    }
+    .Ok(SharedTable.new(move table, store.identity))
+}
+
+/// Allocate a host funcref table with a 64-bit index type: operands and
+/// `table.size`/`table.grow` results are `i64` in importing modules.
+///
+/// # Errors
+/// The length exceeds the maximum or cannot fit in memory.
+pub fn Store.new_funcref_table64(
+    store: Store,
+    len: u64,
+    maximum: Option<u64>,
+) -> Result<SharedTable, Error> {
+    match maximum {
+        .Some(max) => {
+            if len > max {
+                return .Err(Error.invalid("table maximum"))
+            }
+        }
+        .None => {}
+    }
+    if len > std.u32.MAX.to_u64() {
+        return .Err(Error.resource("table"))
+    }
+    let slots = null_slots(ElemKind.Func, len)?
+    let table = TableInstance {
+        slots: slots
+        maximum: maximum
+        nullable: true
+        table64: true
+    }
+    .Ok(SharedTable.new(move table, store.identity))
+}
+
+pub fn Store.identity(store: Store) -> u64 {
+    store.identity
+}
+
+/// Instantiated module in one store.
+pub struct Instance {
+    priv store: Store
+    priv env: u64
+    priv hosts: Vec<HostFunc>
+}
+
+/// Fresh linked tag identity.
+pub fn fresh_tag_identity() -> u32 {
+    std.sync.next_unique_id().to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Host accessors for the WebAssembly JS API
+// ---------------------------------------------------------------------------
+
+/// Current size in pages.
+pub fn SharedMemory.size_pages(mem: SharedMemory) -> u64 {
+    exec_linear_read(mem.raw) { core => core.pages }
+}
+
+/// Current size in bytes.
+pub fn SharedMemory.byte_len(mem: SharedMemory) -> u64 {
+    exec_linear_read(mem.raw) { core => core.bytes.len() }
+}
+
+pub fn SharedMemory.pages(mem: SharedMemory) -> u64 {
+    exec_linear_read(mem.raw) { core => core.pages }
+}
+
+pub fn SharedMemory.maximum(mem: SharedMemory) -> Option<u64> {
+    exec_linear_read<Option<u64>>(mem.raw) { core => core.maximum }
+}
+
+pub fn SharedMemory.is_memory64(mem: SharedMemory) -> bool {
+    exec_linear_read(mem.raw) { core => core.memory64 }
+}
+
+pub fn SharedMemory.is_shared(mem: SharedMemory) -> bool {
+    exec_linear_read(mem.raw) { core => core.shared }
+}
+
+pub fn SharedMemory.pagesize(mem: SharedMemory) -> u32 {
+    exec_linear_read(mem.raw) { core => core.pagesize }
+}
+
+pub fn SharedMemory.load_bytes(mem: SharedMemory, start: u64, size: u64) -> Option<[u8; 16]> {
+    exec_linear_read<Option<[u8; 16]>>(mem.raw) { core => core.load_bytes(start, size) }
+}
+
+pub fn SharedMemory.store_bytes(mem: SharedMemory, start: u64, bytes: [u8]) -> bool {
+    exec_linear_mut(mem.raw) { mut core => core.store_bytes(start, bytes) }
+}
+
+pub fn SharedMemory.fill_bytes(mem: SharedMemory, start: u64, byte: u8, count: u64) -> bool {
+    exec_linear_mut(mem.raw) { mut core => core.fill_bytes(start, byte, count) }
+}
+
+pub fn SharedMemory.copy_within_bytes(mem: SharedMemory, dest: u64, src: u64, count: u64) -> bool {
+    exec_linear_mut(mem.raw) { mut core => core.copy_within_bytes(dest, src, count) }
+}
+
+pub fn SharedMemory.write_from_slice(mem: SharedMemory, start: u64, src: [u8]) -> bool {
+    exec_linear_mut(mem.raw) { mut core => core.write_from_slice(start, src) }
+}
+
+pub fn SharedMemory.read_into(mem: SharedMemory, start: u64, count: u64) -> Option<Vec<u8>> {
+    exec_linear_read<Option<Vec<u8>>>(mem.raw) { core => core.read_into(start, count) }
+}
+
+pub fn SharedMemory.grow_pages(mem: SharedMemory, delta: u64) -> Option<u64> {
+    exec_linear_mut<Option<u64>>(mem.raw) { mut core => core.grow_pages(delta) }
+}
+
+pub fn SharedMemory.atomic_load(mem: SharedMemory, start: u64, size: u64) -> Option<u64> {
+    exec_linear_read<Option<u64>>(mem.raw) { core => core.atomic_load(start, size) }
+}
+
+pub fn SharedMemory.atomic_store(mem: SharedMemory, start: u64, size: u64, bits: u64) -> bool {
+    exec_linear_mut(mem.raw) { mut core => core.atomic_store(start, size, bits) }
+}
+
+pub fn SharedMemory.atomic_rmw(
+    mem: SharedMemory,
+    start: u64,
+    size: u64,
+    operand: u64,
+    kind: RmwKind,
+) -> Option<u64> {
+    exec_linear_mut<Option<u64>>(mem.raw) { mut core =>
+        core.atomic_rmw(start, size, operand, kind)
+    }
+}
+
+pub fn SharedMemory.atomic_cmpxchg(
+    mem: SharedMemory,
+    start: u64,
+    size: u64,
+    expected: u64,
+    replacement: u64,
+) -> Option<u64> {
+    exec_linear_mut<Option<u64>>(mem.raw) { mut core =>
+        core.atomic_cmpxchg(start, size, expected, replacement)
+    }
+}
+
+/// `memory.atomic.wait32/64` core semantics: enqueue behind earlier
+/// waiters and poll the wake/timeout state until notified or expired.
+/// Returns 1 when the memory value differs from `expected`, 0 when woken,
+/// 2 on timeout; `None` when the address is out of bounds. A `None`
+/// timeout waits until notified.
+pub fn SharedMemory.atomic_wait(
+    mem: SharedMemory,
+    start: u64,
+    size: u64,
+    expected: u64,
+    timeout_nanos: Option<u64>,
+) -> Option<u32> {
+    let setup: (bool, Option<WaiterId>) = exec_linear_mut(mem.raw) { mut core =>
+        let loaded = core.atomic_load(start, size)
+        let current = match loaded {
+            .Some(value) => value
+            .None => return (false, .None)
+        }
+        if current != expected {
+            return (true, .None)
+        }
+        let id = core.waiters.enqueue(start)
+        (true, .Some(id))
+    }
+    if !setup.0 {
+        return .None
+    }
+    let waiter = match setup.1 {
+        .Some(id) => id
+        .None => return .Some(1)
+    }
+    let started = std.sync.wait_clock_ns()
+    loop {
+        let now = std.sync.wait_clock_ns()
+        let expired = match timeout_nanos {
+            .Some(limit) => {
+                if now >= started {
+                    now - started >= limit
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+        let outcome: u32 = exec_linear_mut(mem.raw) { mut core =>
+            if core.waiters.is_woken(waiter) {
+                let _removed = core.waiters.remove(waiter)
+                return 0
+            }
+            if expired {
+                let _removed = core.waiters.remove(waiter)
+                return 2
+            }
+            3
+        }
+        if outcome == 0 {
+            return .Some(0)
+        }
+        if outcome == 2 {
+            return .Some(2)
+        }
+    }
+}
+
+/// `memory.atomic.notify`: mark up to `count` waiters at `start` in FIFO
+/// order and return how many were marked. A count of zero wakes nobody.
+pub fn SharedMemory.atomic_notify(mem: SharedMemory, start: u64, count: u32) -> u32 {
+    exec_linear_mut(mem.raw) { mut core => core.atomic_notify(start, count) }
+}
+
+/// Copies the whole memory image.
+pub fn SharedMemory.snapshot(mem: SharedMemory) -> Vec<u8> {
+    exec_linear_read<Vec<u8>>(mem.raw) { core => core.bytes.clone() }
+}
+
+/// Replaces the memory image from byte zero. Returns `false` when the
+/// source does not fit the current memory.
+pub fn SharedMemory.write_all(mem: SharedMemory, bytes: [u8]) -> bool {
+    exec_linear_mut(mem.raw) { mut core => core.write_from_slice(0, bytes) }
+}
+
+/// Grows by `delta` pages, returning the previous size in pages.
+///
+/// Spec: WebAssembly 3.0 §4.2.8 (`memory.grow`).
+pub fn SharedMemory.grow(mem: SharedMemory, delta: u32) -> Option<u64> {
+    SharedMemory.grow_pages(mem, delta.to_u64())
+}
+
+/// Current value.
+pub fn SharedGlobal.value(global: SharedGlobal) -> Value {
+    SharedGlobal.get(global)
+}
+
+/// Writes the value without a mutability check.
+pub fn SharedGlobal.set_value(global: SharedGlobal, value: Value) {
+    SharedGlobal.set(global, value)
+}
+
+/// Reads a snapshot of an externref table.
+/// Creates a shared global outside any module, for `WebAssembly.Global`.
+pub fn Store.new_global(store: Store, value: Value) -> SharedGlobal {
+    SharedGlobal.new(value)
+}
+
+/// Store containing this instance.
+pub fn Instance.store(instance: Instance) -> Store {
+    instance.store
+}
+
+/// Call an exported function.
+///
+/// # Errors
+/// The export is missing, the arguments do not match, or the call traps.
+pub fn Instance.invoke(mut instance: Instance, name: str, args: [Value]) -> Result<Vec<Value>, Error> {
+    instance.invoke_with_mode(name, args, WasmJitMode.Native)
+}
+
+/// Snapshot of shared `ae-codegen` compilation, W^X publication, native
+/// execution, emulation, guard-exit, OSR, and proof telemetry for this instance.
+///
+/// # Errors
+/// Returns an error if the instance slot is missing from the store.
+pub fn Instance.jit_report(instance: Instance) -> Result<WasmJitReport, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<WasmJitReport, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let report = inner.instances[env].jit.report
+        Result.Ok(report)
+    }
+}
+
+/// Call an exported function using safe byte-stream emulation of compiled
+/// `Arm64` or `X86_64` machine code (`ae_codegen::emulate`), falling back
+/// to the interpreter on guard exits or uncompiled operations.
+///
+/// # Errors
+/// The export is missing, the arguments do not match, or the call traps.
+pub fn Instance.invoke_emulated(
+    mut instance: Instance,
+    name: str,
+    args: [Value],
+    target: ae.codegen.TargetArch,
+) -> Result<Vec<Value>, Error> {
+    instance.invoke_with_mode(name, args, WasmJitMode.Emulated(target))
+}
+
+/// Call an exported function exclusively on the Wasm bytecode interpreter,
+/// bypassing compiled native and emulated leaves.
+///
+/// # Errors
+/// The export is missing, the arguments do not match, or the call traps.
+pub fn Instance.invoke_interpreted(
+    mut instance: Instance,
+    name: str,
+    args: [Value],
+) -> Result<Vec<Value>, Error> {
+    instance.invoke_with_mode(name, args, WasmJitMode.Interpreted)
+}
+
+priv fn Instance.invoke_with_mode(
+    mut instance: Instance,
+    name: str,
+    args: [Value],
+    mode: WasmJitMode,
+) -> Result<Vec<Value>, Error> {
+    let store = instance.store
+    let env = instance.env
+    let hosts = instance.hosts.view_of()
+    exec_store_mut<Result<Vec<Value>, Error>>(store) { mut inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Func)?
+        let sig = inner.instances[env].module.func_type(index)?
+        let func_index = to_index(index)?
+        if func_index >= inner.instances[env].funcs.len() {
+            return Result.Err(Error.broken("function"))
+        }
+        let func = inner.instances[env].funcs[func_index]
+        if args.len() != sig.params.len() {
+            return Result.Err(Error.invalid("argument count"))
+        }
+        let args_fit = true
+        let i: u64 = 0
+        while i < args.len() {
+            if !fits(inner.instances[env].module.types, args[i], sig.params[i]) {
+                args_fit = false
+                break
+            }
+            i += 1
+        }
+        if !args_fit {
+            return Result.Err(Error.invalid("argument type"))
+        }
+        let prev = inner.jit_mode
+        inner.jit_mode = mode
+        let result = inner.call(hosts, func, args.to_vec())
+        inner.jit_mode = prev
+        result
+    }
+}
+
+/// Bytes of an exported memory, copied atomically from the shared store.
+///
+/// Use [`Self::shared_memory`] when linking; the copy returned here is a
+/// snapshot and writes to it cannot affect the instance.
+///
+/// # Errors
+/// No memory is exported under `name`.
+pub fn Instance.memory(instance: Instance, name: str) -> Result<Vec<u8>, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<Vec<u8>, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Memory)?
+        let at = to_index(index)?
+        if at >= inner.instances[env].memories.len() {
+            return Result.Err(Error.invalid("memory export"))
+        }
+        let memory = inner.instances[env].memories[at]
+        Result.Ok(memory.snapshot())
+    }
+}
+
+/// Shared storage of an exported memory for linking into another instance.
+///
+/// # Errors
+/// No memory is exported under `name`.
+pub fn Instance.shared_memory(instance: Instance, name: str) -> Result<SharedMemory, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<SharedMemory, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Memory)?
+        let at = to_index(index)?
+        if at >= inner.instances[env].memories.len() {
+            return Result.Err(Error.invalid("memory export"))
+        }
+        Result.Ok(inner.instances[env].memories[at])
+    }
+}
+
+/// Snapshot of an exported funcref table.
+///
+/// `None` is null. `Some` is a store-wide function instance address.
+///
+/// # Errors
+/// No funcref table is exported under `name`.
+pub fn Instance.table(instance: Instance, name: str) -> Result<Vec<Option<u32>>, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<Vec<Option<u32>>, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Table)?
+        let at = to_index(index)?
+        if at >= inner.instances[env].tables.len() {
+            return Result.Err(Error.invalid("table export"))
+        }
+        let table = inner.instances[env].tables[at]
+        let out: Result<Vec<Option<u32>>, Error> = exec_table_read(table.raw) { current =>
+            match current.slots {
+                .Func(slots) => {
+                    let result: Result<Vec<Option<u32>>, Error> = .Ok(slots.clone())
+                    result
+                }
+                _ => Result.Err(Error.invalid("table export"))
+            }
+        }
+        out
+    }
+}
+
+/// Shared storage of an exported table for linking into another instance.
+///
+/// # Errors
+/// No table is exported under `name`.
+pub fn Instance.shared_table(instance: Instance, name: str) -> Result<SharedTable, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<SharedTable, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Table)?
+        let at = to_index(index)?
+        if at >= inner.instances[env].tables.len() {
+            return Result.Err(Error.invalid("table export"))
+        }
+        Result.Ok(inner.instances[env].tables[at])
+    }
+}
+
+/// Snapshot of an exported externref table. `None` is null. `Some` is a host identity.
+///
+/// # Errors
+/// No externref table is exported under `name`.
+pub fn Instance.extern_table(instance: Instance, name: str) -> Result<Vec<Option<u64>>, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<Vec<Option<u64>>, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Table)?
+        let at = to_index(index)?
+        if at >= inner.instances[env].tables.len() {
+            return Result.Err(Error.invalid("table export"))
+        }
+        let table = inner.instances[env].tables[at]
+        let out: Result<Vec<Option<u64>>, Error> = exec_table_read(table.raw) { current =>
+            match current.slots {
+                .Extern(slots) => {
+                    let result: Result<Vec<Option<u64>>, Error> = .Ok(slots.clone())
+                    result
+                }
+                _ => Result.Err(Error.invalid("table export"))
+            }
+        }
+        out
+    }
+}
+
+/// Store function instance address of an exported function.
+///
+/// # Errors
+/// No function is exported under `name`.
+pub fn Instance.shared_func(instance: Instance, name: str) -> Result<u32, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<u32, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Func)?
+        let at = to_index(index)?
+        if at >= inner.instances[env].funcs.len() {
+            return Result.Err(Error.invalid("function export"))
+        }
+        Result.Ok(inner.instances[env].funcs[at])
+    }
+}
+
+/// Tag and payload of one allocated exception.
+///
+/// The index is the store's allocation order. The returned tag is translated
+/// to this instance's module-local tag index when that tag is visible here;
+/// otherwise it is the linked identity.
+///
+/// # Errors
+/// `index` does not name an allocated exception.
+pub fn Instance.exception(instance: Instance, index: u32) -> Result<(u32, Vec<Value>), Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<(u32, Vec<Value>), Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let at = to_index(index)?
+        if at >= inner.exceptions.len() {
+            return Result.Err(Error.invalid("exception"))
+        }
+        let exception = inner.exceptions[at]
+        let tag_identity = exception.tag
+        let payload = exception.payload.clone()
+        let mut_tag = tag_identity
+        let i: u64 = 0
+        while i < inner.instances[env].tag_identities.len() {
+            if inner.instances[env].tag_identities[i] == tag_identity {
+                if i <= std.u32.MAX.to_u64() {
+                    mut_tag = i.to_u32()
+                }
+                break
+            }
+            i += 1
+        }
+        Result.Ok((mut_tag, payload))
+    }
+}
+
+/// Linked identity of an allocated exception's tag.
+///
+/// This identity is stable when the exception crosses module boundaries.
+///
+/// # Errors
+/// No exception object exists at `index`.
+pub fn Instance.exception_identity(instance: Instance, index: u32) -> Result<u32, Error> {
+    let store = instance.store
+    exec_store_read<Result<u32, Error>>(store) { inner =>
+        let at = to_index(index)?
+        if at >= inner.exceptions.len() {
+            return Result.Err(Error.invalid("exception"))
+        }
+        Result.Ok(inner.exceptions[at].tag)
+    }
+}
+
+/// Index of an exported tag.
+///
+/// Two tags with the same type have different indices. The index is the
+/// tag's position in the tag section.
+///
+/// # Errors
+/// No tag is exported under `name`.
+pub fn Instance.tag(instance: Instance, name: str) -> Result<u32, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<u32, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Tag)?
+        if index.to_u64() >= inner.instances[env].module.tags.len() {
+            return Result.Err(Error.broken("tag"))
+        }
+        Result.Ok(index)
+    }
+}
+
+/// Linked identity of an exported tag for linking into another instance.
+///
+/// Unlike [`Self::tag`], which exposes the module-local index for
+/// diagnostics, this identity is shared across instances and is the value
+/// compared when exceptions cross module boundaries.
+///
+/// # Errors
+/// No tag is exported under `name`.
+pub fn Instance.shared_tag(instance: Instance, name: str) -> Result<u32, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<u32, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Tag)?
+        let at = to_index(index)?
+        if at >= inner.instances[env].tag_identities.len() {
+            return Result.Err(Error.invalid("tag export"))
+        }
+        Result.Ok(inner.instances[env].tag_identities[at])
+    }
+}
+
+/// Current value of an exported global.
+///
+/// # Errors
+/// No global is exported under `name`.
+pub fn Instance.global(instance: Instance, name: str) -> Result<Value, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<Value, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Global)?
+        let at = to_index(index)?
+        if at >= inner.instances[env].globals.len() {
+            return Result.Err(Error.invalid("global export"))
+        }
+        let global = inner.instances[env].globals[at]
+        Result.Ok(global.value())
+    }
+}
+
+/// Shared storage of an exported global for linking into another instance.
+///
+/// # Errors
+/// No global is exported under `name`.
+pub fn Instance.shared_global(instance: Instance, name: str) -> Result<SharedGlobal, Error> {
+    let store = instance.store
+    let env = instance.env
+    exec_store_read<Result<SharedGlobal, Error>>(store) { inner =>
+        if env >= inner.instances.len() {
+            return Result.Err(Error.broken("instance"))
+        }
+        let index = export_index(inner.instances[env].module, name, ExportKind.Global)?
+        let at = to_index(index)?
+        if at >= inner.instances[env].globals.len() {
+            return Result.Err(Error.invalid("global export"))
+        }
+        Result.Ok(inner.instances[env].globals[at])
+    }
+}
+
+/// Calls a store-wide function address. Table entries and `SharedFunc`
+/// imports carry this identity.
+///
+/// # Errors
+/// The address is not a function of this store, the arguments do not match
+/// its type, or the call traps.
+pub fn Instance.invoke_addr(
+    instance: Instance,
+    address: u32,
+    args: [Value],
+) -> Result<Vec<Value>, Error> {
+    let store = instance.store
+    let hosts = instance.hosts.view_of()
+    exec_store_mut<Result<Vec<Value>, Error>>(store) { mut inner =>
+        inner.call(hosts, address, args.to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module export helpers
+// ---------------------------------------------------------------------------
+
+/// Type of an exported function as `(params, results)`.
+pub fn Module.exported_func_type(module: Module, name: str) -> Option<(Vec<ValType>, Vec<ValType>)> {
+    let i: u64 = 0
+    let n = module.exports.len()
+    while i < n {
+        let export = module.exports[i]
+        if export.name == name && export.kind == ExportKind.Func {
+            match module.func_type(export.index) {
+                .Ok(func_ty) => {
+                    let params = func_ty.params.clone()
+                    let results = func_ty.results.clone()
+                    return .Some((params, results))
+                }
+                .Err(_) => return .None
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Mutability and value type of an exported global.
+pub fn Module.exported_global_type(module: Module, name: str) -> Option<GlobalType> {
+    let i: u64 = 0
+    let n = module.exports.len()
+    while i < n {
+        let export = module.exports[i]
+        if export.name == name && export.kind == ExportKind.Global {
+            let at = match to_index(export.index) {
+                .Ok(value) => value
+                .Err(_) => return .None
+            }
+            if at >= module.globals.len() {
+                return .None
+            }
+            return .Some(module.globals[at].ty)
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers shared with instantiation and the VM
+// ---------------------------------------------------------------------------
+
+pub fn export_index(module: Module, name: str, kind: ExportKind) -> Result<u32, Error> {
+    let i: u64 = 0
+    let n = module.exports.len()
+    while i < n {
+        let export = module.exports[i]
+        if export.name == name && export.kind == kind {
+            return Result.Ok(export.index)
+        }
+        i += 1
+    }
+    Result.Err(Error.invalid("export"))
+}
+
+pub fn allocate_func(mut inner: StoreInner, func: FuncInst) -> Result<u32, Error> {
+    let len = inner.funcs.len()
+    if len > std.u32.MAX.to_u64() {
+        return Result.Err(Error.resource("functions"))
+    }
+    inner.funcs.push(func.clone())
+    Result.Ok(len.to_u32())
+}
+
+pub fn translate_func_slots(
+    module: Module,
+    funcs: [u32],
+    slots: [Option<u32>],
+) -> Result<Vec<Option<u32>>, Error> {
+    let out: Vec<Option<u32>> = Vec.with_capacity(slots.len())
+    let i: u64 = 0
+    while i < slots.len() {
+        let slot = slots[i]
+        match slot {
+            .Some(local) => {
+                let local_at = to_index(local)?
+                if local_at >= module.funcs.len() {
+                    return Result.Err(Error.link("table import"))
+                }
+                if local_at >= funcs.len() {
+                    return Result.Err(Error.link("table import"))
+                }
+                out.push(.Some(funcs[local_at]))
+            }
+            .None => out.push(.None)
+        }
+        i += 1
+    }
+    Result.Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Numeric bit helpers shared with atomic execution
+// ---------------------------------------------------------------------------
+
+pub fn bits_mask(size: u64) -> u64 {
+    match size {
+        1 => 0xFF
+        2 => 0xFFFF
+        4 => 0xFFFF_FFFF
+        _ => std.u64.MAX
+    }
+}
+
+pub fn read_bits(bytes: [u8], size: u64) -> u64 {
+    match size {
+        1 => {
+            if bytes.len() >= 1 {
+                bytes[0].to_u64()
+            } else {
+                0
+            }
+        }
+        2 => {
+            if bytes.len() >= 2 {
+                bytes[0].to_u64() | (bytes[1].to_u64() << 8)
+            } else {
+                0
+            }
+        }
+        4 => {
+            if bytes.len() >= 4 {
+                bytes[0].to_u64()
+                    | (bytes[1].to_u64() << 8)
+                    | (bytes[2].to_u64() << 16)
+                    | (bytes[3].to_u64() << 24)
+            } else {
+                0
+            }
+        }
+        _ => {
+            if bytes.len() >= 8 {
+                bytes[0].to_u64()
+                    | (bytes[1].to_u64() << 8)
+                    | (bytes[2].to_u64() << 16)
+                    | (bytes[3].to_u64() << 24)
+                    | (bytes[4].to_u64() << 32)
+                    | (bytes[5].to_u64() << 40)
+                    | (bytes[6].to_u64() << 48)
+                    | (bytes[7].to_u64() << 56)
+            } else {
+                0
+            }
+        }
+    }
+}

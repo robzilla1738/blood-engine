@@ -1,0 +1,458 @@
+namespace ae.net
+
+// Deterministic in-process HTTP/1.1 server for `ae-net` client tests.
+//
+// Test-only (`#[cfg(test)]`): the response script is fixed before the first
+// connection, the socket is bound to `127.0.0.1:0`, and each accepted
+// connection is served exactly one scripted response followed by
+// `Connection: close`. Tests therefore assert on recorded request bytes and
+// response order without depending on external processes, real DNS, or
+// scheduler timing (only [`ScriptedResponse::delayed`] intentionally spends
+// wall-clock time, to exercise client deadlines).
+//
+// Spec: RFC 9112 §9 (connection management) and RFC 9110 §15 (status codes).
+
+/// Largest request body the scripted server will buffer.
+const MAX_REQUEST_BODY: u64 = 1024 * 1024
+
+/// Bounds a single connection's read so a failing test can still join the
+/// server thread instead of hanging on a half-written request.
+const CONNECTION_READ_TIMEOUT_MS: u64 = 5000
+
+/// One scripted response, written for the next request the server accepts.
+pub struct ScriptedResponse {
+    /// Status code written on the status line.
+    pub status: u16
+    /// Optional reason phrase; `None` uses the canonical phrase for `status`.
+    pub reason: Option<str>
+    /// Response fields; the server appends `Content-Length` and
+    /// `Connection: close`.
+    pub headers: Headers
+    /// Response body bytes.
+    pub body: Vec<u8>
+    /// Delay before the response is written (deadline tests only).
+    pub delay: std.time.Duration
+    /// When set, the body is written one byte at a time with this pause between
+    /// bytes, so a test can prove the client's absolute deadline bounds a
+    /// trickling body rather than each individual read.
+    pub drip: Option<std.time.Duration>
+}
+
+/// A `200 OK` response carrying `body`.
+pub fn ScriptedResponse.ok(body: [u8]) -> ScriptedResponse {
+    ScriptedResponse.with_status(200, body)
+}
+
+/// A response with an explicit status carrying `body`.
+pub fn ScriptedResponse.with_status(status: u16, body: [u8]) -> ScriptedResponse {
+    let body_vec = Vec.new<u8>()
+    body_vec.push_bytes(body)
+    ScriptedResponse {
+        status: status
+        reason: .None
+        headers: Headers.new()
+        body: body_vec
+        delay: std.time.Duration { ns: 0 }
+        drip: .None
+    }
+}
+
+/// A redirect to `location` (Fetch §4.4 HTTP-redirect fetch).
+pub fn ScriptedResponse.redirect(status: u16, location: str) -> ScriptedResponse {
+    let resp = ScriptedResponse.with_status(status, b"")
+    match resp.headers.append_str("location", location) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    resp
+}
+
+/// Adds one response field.
+pub fn ScriptedResponse.header(move resp: ScriptedResponse, name: str, value: str) -> ScriptedResponse {
+    match resp.headers.append_str(name, value) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    resp
+}
+
+/// Overrides the reason phrase.
+pub fn ScriptedResponse.reason(move resp: ScriptedResponse, reason: str) -> ScriptedResponse {
+    resp.reason = .Some(reason.clone())
+    resp
+}
+
+/// Delays the response so a client deadline can expire.
+pub fn ScriptedResponse.delayed(move resp: ScriptedResponse, delay: std.time.Duration) -> ScriptedResponse {
+    resp.delay = delay
+    resp
+}
+
+/// Writes the body one byte at a time, pausing `pause` between bytes.
+pub fn ScriptedResponse.dripped(move resp: ScriptedResponse, pause: std.time.Duration) -> ScriptedResponse {
+    resp.drip = .Some(pause)
+    resp
+}
+
+/// A request exactly as it arrived on the wire.
+pub struct RecordedRequest {
+    /// Case-sensitive method token.
+    pub method: str
+    /// Raw request-target.
+    pub target: str
+    /// Protocol version from the request line.
+    pub version: HttpVersion
+    /// Ordered request fields.
+    pub headers: Headers
+    /// Request body decoded per `Content-Length` (empty when absent).
+    pub body: Vec<u8>
+}
+
+/// First value for `name`, if present.
+pub fn RecordedRequest.header(req: RecordedRequest, name: str) -> Option<str> {
+    match req.headers.get(name) {
+        .Some(value) => value.as_str()
+        .None => .None
+    }
+}
+
+/// Whether `name` appeared at least once.
+pub fn RecordedRequest.has_header(req: RecordedRequest, name: str) -> bool {
+    req.headers.contains(name)
+}
+
+/// A running scripted server bound to a loopback port.
+pub struct ScriptedServer {
+    priv port: u16
+    priv handle: std.sys.Thread<Vec<RecordedRequest>>
+}
+
+priv struct ScriptedServerArg {
+    listener_raw: i32
+    responses: Vec<ScriptedResponse>
+}
+
+/// Binds a loopback port and serves `responses` in order, one per connection.
+///
+/// # Errors
+/// Returns bind errors, or the listener setup failure.
+pub fn ScriptedServer.start(responses: Vec<ScriptedResponse>) -> Result<ScriptedServer, std.sys.IoError>
+    needs { std.sys.Net, std.sys.Threads, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 128
+        v6_only: .None
+    }
+    let listener = match try std.sys.Net.listen(addr, opts) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Net.close_quiet(listener)
+            return .Err(e)
+        }
+    }
+    let raw = std.os.into_raw(listener)
+    ScriptedServer.start_on_raw(raw, port, responses)
+}
+
+/// Binds a loopback listener early so tests can name its address before scripts
+/// are written (cross-origin redirect chains).
+pub fn test_listen_raw() -> Result<(i32, u16), std.sys.IoError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 128
+        v6_only: .None
+    }
+    let listener = match try std.sys.Net.listen(addr, opts) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Net.close_quiet(listener)
+            return .Err(e)
+        }
+    }
+    let raw = std.os.into_raw(listener)
+    .Ok((raw, port))
+}
+
+/// Serves `responses` on an already-bound raw listener.
+pub fn ScriptedServer.start_on_raw(
+    listener_raw: i32,
+    port: u16,
+    responses: Vec<ScriptedResponse>,
+) -> Result<ScriptedServer, std.sys.IoError> needs { std.sys.Net, std.sys.Threads, std.sys.Clock } {
+    let arg = ScriptedServerArg { listener_raw: listener_raw, responses: responses.clone() }
+    let spawned = std.sys.Thread.spawn(arg, { move a => srv_run(a) })
+    match spawned {
+        .Ok(handle) => .Ok(ScriptedServer { port: port, handle: handle })
+        .Err(_) => {
+            std.sys.Net.close_quiet(std.os.from_raw(listener_raw))
+            .Err(std.sys.IoError {
+                kind: std.sys.IoKind.Other { code: 0 }
+                path: "thread spawn failed"
+            })
+        }
+    }
+}
+
+/// Absolute URL for `path` on this server.
+pub fn ScriptedServer.url(server: ScriptedServer, path: str) -> str {
+    let out: str = "http://127.0.0.1:"
+    std.text.push_u64(mut out, server.port.to_u64())
+    out.push(path)
+    out
+}
+
+/// Joins the server thread and returns all recorded requests.
+pub fn ScriptedServer.finish(move server: ScriptedServer) -> Vec<RecordedRequest> {
+    std.sys.Thread.join(move server.handle)
+}
+
+/// Joins the server thread and discards recorded requests.
+pub fn ScriptedServer.close_quiet(move server: ScriptedServer) {
+    let _ = std.sys.Thread.join(move server.handle)
+}
+
+priv fn srv_recv_upto(raw: i32, mut buf: std.bytes.Bytes, max: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, max)
+    let ignored = std.os.into_raw(fd)
+    outcome
+}
+
+priv fn srv_send(raw: i32, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+    let ignored = std.os.into_raw(fd)
+    outcome
+}
+
+priv fn srv_set_nonblocking(raw: i32, on: bool) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, on)
+    let ignored = std.os.into_raw(fd)
+    outcome
+}
+
+priv fn srv_close(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn srv_run(arg: ScriptedServerArg) -> Vec<RecordedRequest> needs { std.sys.Net, std.sys.Clock } {
+    let recorded = Vec.new<RecordedRequest>()
+    let listener = arg.listener_raw
+    let responses = arg.responses.clone()
+    if srv_set_nonblocking(listener, true) is .Err(_) {
+        srv_close(listener)
+        return recorded
+    }
+    let served: u64 = 0
+    let last_activity = std.sys.Clock.now()
+    while served < responses.len() {
+        let fd = std.os.from_raw(listener)
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(fd)
+        let ignored = std.os.into_raw(fd)
+        match accepted {
+            .Ok(conn) => {
+                let raw_conn = std.os.into_raw(move conn)
+                let req = srv_serve(raw_conn, responses[served].clone(), mut recorded)
+                if req {
+                    served += 1
+                } else {
+                    served += 1
+                }
+                last_activity = std.sys.Clock.now()
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    if std.sys.Clock.now() > last_activity + 200_000_000 {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.nanos(1_000_000))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    srv_close(listener)
+    recorded
+}
+
+priv fn srv_recv_vec(raw: i32, want: u64) -> Result<Vec<u8>, std.sys.IoError> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, want)
+    let ignored = std.os.into_raw(fd)
+    match outcome {
+        .Ok(got) => {
+            if got == 0 {
+                .Ok(Vec.new<u8>())
+            } else {
+                .Ok(buf.into_vec())
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn srv_serve(raw_conn: i32, move response: ScriptedResponse, mut recorded: Vec<RecordedRequest>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let _ = srv_set_nonblocking(raw_conn, false)
+    let buffer = Vec.new<u8>()
+    let head: Option<RequestHead> = .None
+    let consumed: u64 = 0
+    let start = std.sys.Clock.now()
+    while head.is_none() {
+        let chunk = match srv_recv_vec(raw_conn, 8192) {
+            .Ok(value) => value
+            .Err(_) => Vec.new<u8>()
+        }
+        if chunk.len() == 0 {
+            if std.sys.Clock.now() > start + CONNECTION_READ_TIMEOUT_MS * 1_000_000 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.nanos(1_000_000))
+            continue
+        }
+        buffer.push_bytes(chunk.view_of())
+        match parse_request_head(buffer.view_of()) {
+            .Ok(.Some(pair)) => {
+                consumed = pair.1
+                head = .Some(pair.0)
+            }
+            .Ok(.None) => {}
+            .Err(_) => {
+                srv_close(raw_conn)
+                return false
+            }
+        }
+    }
+    let request_head = match head {
+        .Some(value) => value
+        .None => {
+            srv_close(raw_conn)
+            return false
+        }
+    }
+    let declared: u64 = match request_head.headers.content_length() {
+        .Ok(.Some(value)) => value
+        _ => 0
+    }
+    if declared > MAX_REQUEST_BODY {
+        srv_close(raw_conn)
+        return false
+    }
+    let body = Vec.new<u8>()
+    if consumed < buffer.len() {
+        body.push_bytes(buffer[consumed..])
+    }
+    while body.len() < declared {
+        let want = declared - body.len()
+        let chunk = match srv_recv_vec(raw_conn, want) {
+            .Ok(value) => value
+            .Err(_) => Vec.new<u8>()
+        }
+        if chunk.len() == 0 {
+            break
+        }
+        body.push_bytes(chunk.view_of())
+    }
+    let final_body: Vec<u8> = if body.len() > declared {
+        body.slice(0, declared)
+    } else {
+        body
+    }
+    recorded.push(RecordedRequest {
+        method: request_head.method
+        target: request_head.target
+        version: request_head.version
+        headers: request_head.headers
+        body: final_body
+    })
+    if response.delay.ns > 0 {
+        std.sys.Clock.sleep(response.delay)
+    }
+    let headers = response.headers
+    match headers.set_str("content-length", srv_len_text(response.body.len())) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    match headers.set_str("connection", "close") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let reason = match response.reason {
+        .Some(value) => value.clone()
+        .None => canonical_reason(response.status)
+    }
+    let wire = serialize_response_head(ResponseHead {
+        version: HttpVersion.Http11
+        status: response.status
+        reason: reason
+        headers: headers
+    })
+    match response.drip {
+        .None => {
+            wire.push_bytes(response.body.view_of())
+            let _ = srv_send(raw_conn, wire.view_of())
+        }
+        .Some(pause) => {
+            let _ = srv_send(raw_conn, wire.view_of())
+            for i in 0..response.body.len() {
+                if pause.ns > 0 {
+                    std.sys.Clock.sleep(pause)
+                }
+                let _ = srv_send(raw_conn, response.body[i..i + 1])
+            }
+        }
+    }
+    srv_close(raw_conn)
+    true
+}
+
+/// Canonical reason phrase for the statuses this server scripts.
+pub fn canonical_reason(status: u16) -> str {
+    if status == 200 {
+        "OK"
+    } else if status == 201 {
+        "Created"
+    } else if status == 204 {
+        "No Content"
+    } else if status == 301 {
+        "Moved Permanently"
+    } else if status == 302 {
+        "Found"
+    } else if status == 303 {
+        "See Other"
+    } else if status == 304 {
+        "Not Modified"
+    } else if status == 307 {
+        "Temporary Redirect"
+    } else if status == 308 {
+        "Permanent Redirect"
+    } else if status == 400 {
+        "Bad Request"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 500 {
+        "Internal Server Error"
+    } else {
+        "Scripted"
+    }
+}
+
+priv fn srv_len_text(len: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, len)
+    out
+}

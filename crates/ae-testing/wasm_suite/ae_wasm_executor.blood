@@ -1,0 +1,1082 @@
+namespace ae.testing.wasm_suite
+
+// `ae-wasm`-backed executor adapter for upstream `.wast` scripts.
+//
+// Ported from `crates/ae-testing/src/wasm_suite/ae_wasm_executor.rs`.
+//
+// The adapter owns module definitions, instances, registration, the standard
+// `spectest` host module, and conversion between harness values and `ae-wasm`
+// values. It never predicts or fabricates outcomes: unsupported text/binary
+// features are reported as `WasmExecutionErrorKind.Unsupported` with a
+// capability-bearing diagnostic.
+//
+// Blood adaptation: `ae-wasm` handles are affine/Send-free values rather than
+// `Rc<RefCell<InstanceEntry>>`; `AeWasmExecutor` owns its `Store`, instance
+// table, and maps directly and trait methods take `mut r#self`. Agent-thread
+// directives (`thread`/`wait`) are unavailable without shared parent-instance
+// state across OS threads and report honest `Unsupported` through the trait
+// defaults.
+
+priv struct InstanceEntry {
+    instance: ae.wasm.Instance
+    module: ae.wasm.Module
+    exports: Vec<ae.wasm.Export>
+}
+
+/// Production WebAssembly executor backed by `ae-wasm`.
+pub struct AeWasmExecutor {
+    priv store: ae.wasm.Store
+    priv spectest_memory: Option<ae.wasm.SharedMemory>
+    priv spectest_table: Option<ae.wasm.SharedTable>
+    priv spectest_table64: Option<ae.wasm.SharedTable>
+    priv instances: Vec<InstanceEntry>
+    priv named_instances: Map<str, u64>
+    priv module_definitions: Map<str, ae.wasm.Module>
+    priv latest_module: Option<str>
+    priv latest_instance: Option<u64>
+    priv registry: Map<str, u64>
+    priv synthetic_keys: u64
+}
+
+impl std.Show for AeWasmExecutor {
+    pub fn show(r#self: AeWasmExecutor, mut out: str) {
+        let _ = r#self
+        out.push("AeWasmExecutor")
+    }
+}
+
+impl std.Default for AeWasmExecutor {
+    pub fn default() -> AeWasmExecutor {
+        AeWasmExecutor.new()
+    }
+}
+
+/// Creates an empty executor with no registered instances.
+pub fn AeWasmExecutor.new() -> AeWasmExecutor {
+    AeWasmExecutor {
+        store: ae.wasm.Store.new()
+        spectest_memory: .None
+        spectest_table: .None
+        spectest_table64: .None
+        instances: Vec.new<InstanceEntry>()
+        named_instances: Map.new<str, u64>()
+        module_definitions: Map.new<str, ae.wasm.Module>()
+        latest_module: .None
+        latest_instance: .None
+        registry: Map.new<str, u64>()
+        synthetic_keys: 0
+    }
+}
+
+priv fn AeWasmExecutor.compile_wast(
+    r#self: AeWasmExecutor,
+    module: WastModule,
+) -> Result<Vec<u8>, WasmExecutionError> {
+    let _ = r#self
+    let compiled = ae.testing.wasm_suite.wat.compile_wast_module(module)
+    match compiled {
+        .Ok(bytes) => .Ok(bytes)
+        .Err(err) => {
+            let kind = match err.kind {
+                .Malformed => WasmExecutionErrorKind.Malformed
+                .Invalid => WasmExecutionErrorKind.Invalid
+                .Unsupported => WasmExecutionErrorKind.Unsupported
+            }
+            let unsupported = match err.kind {
+                .Unsupported => true
+                _ => false
+            }
+            let message: str = if unsupported {
+                let capability: str = match err.capability {
+                    .Some(value) => value
+                    .None => "unknown"
+                }
+                let text: str = "unimplemented WebAssembly capability $capability: "
+                text.push(err.message)
+                text
+            } else {
+                err.message.clone()
+            }
+            .Err(WasmExecutionError {
+                kind: kind
+                message: message
+            })
+        }
+    }
+}
+
+priv fn AeWasmExecutor.parse_binary(
+    r#self: AeWasmExecutor,
+    bytes: [u8],
+) -> Result<ae.wasm.Module, WasmExecutionError> {
+    let _ = r#self
+    match ae.wasm.Module.parse(bytes) {
+        .Ok(module) => .Ok(module)
+        .Err(err) => .Err(engine_error(err, Phase.Module))
+    }
+}
+
+priv fn AeWasmExecutor.instantiate_stored(
+    mut r#self: AeWasmExecutor,
+    module: ae.wasm.Module,
+) -> Result<InstanceEntry, WasmExecutionError> {
+    let imports = r#self.build_imports(module)?
+    let exports = module.export_entries()
+    let store = r#self.store
+    let created = ae.wasm.Instance.instantiate_in_store(module, move imports, store)
+    let instance = match created {
+        .Ok(value) => value
+        .Err(err) => return .Err(engine_error(err, Phase.Instantiation))
+    }
+    .Ok(InstanceEntry {
+        instance: instance
+        module: module.clone()
+        exports: exports
+    })
+}
+
+priv fn AeWasmExecutor.build_imports(
+    mut r#self: AeWasmExecutor,
+    module: ae.wasm.Module,
+) -> Result<Vec<ae.wasm.ImportValue>, WasmExecutionError> {
+    let descriptors = module.import_entries()
+    let imports = Vec.with_capacity<ae.wasm.ImportValue>(descriptors.len())
+    let i: u64 = 0
+    while i < descriptors.len() {
+        let import = descriptors[i].clone()
+        if import.module == "spectest" {
+            spectest_import_compatible(module, import.clone())?
+            let outcome = r#self.spectest_import(import.name.clone(), import.kind)
+            let value = match outcome {
+                .Some(result) => match result {
+                    .Ok(value) => value
+                    .Err(err) => return .Err(err)
+                }
+                .None => {
+                    return .Err(WasmExecutionError {
+                        kind: WasmExecutionErrorKind.Unlinkable
+                        message: "incompatible import type"
+                    })
+                }
+            }
+            imports.push(value)
+            i += 1
+            continue
+        }
+        // Agent threads resolve imports of shared parent modules to fresh
+        // wrappers around the same memory cores. That path is unavailable in
+        // this affine adapter; registered local instances remain supported.
+        let index_opt = r#self.registry.get_cloned(import.module.clone())
+        let instance_index = match index_opt {
+            .Some(index) => index
+            .None => {
+                return .Err(WasmExecutionError {
+                    kind: WasmExecutionErrorKind.Unlinkable
+                    message: "unknown import"
+                })
+            }
+        }
+        if instance_index >= r#self.instances.len() {
+            return .Err(WasmExecutionError.harness(
+                "registry instance index missing",
+            ))
+        }
+        let value = registered_import(
+            r#self.instances[instance_index],
+            module,
+            import,
+        )?
+        imports.push(value)
+        i += 1
+    }
+    .Ok(imports)
+}
+
+priv fn AeWasmExecutor.adopt_instance(
+    mut r#self: AeWasmExecutor,
+    move entry: InstanceEntry,
+    name: Option<str>,
+) -> Result<(), WasmExecutionError> {
+    let index = r#self.instances.len()
+    r#self.instances.push(move entry)
+    r#self.latest_instance = .Some(index)
+    match name {
+        .Some(value) => {
+            r#self.named_instances.insert(value.clone(), index)
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn AeWasmExecutor.resolve_instance(
+    r#self: AeWasmExecutor,
+    module: Option<str>,
+) -> Result<u64, WasmExecutionError> {
+    let index_opt: Option<u64> = match module {
+        .Some(name) => r#self.named_instances.get_cloned(name.clone())
+        .None => r#self.latest_instance
+    }
+    let index = match index_opt {
+        .Some(value) => value
+        .None => {
+            return .Err(WasmExecutionError.harness("no such module instance"))
+        }
+    }
+    if index >= r#self.instances.len() {
+        return .Err(WasmExecutionError.harness("no such module instance"))
+    }
+    .Ok(index)
+}
+
+priv fn AeWasmExecutor.instantiate_by_name(
+    mut r#self: AeWasmExecutor,
+    instance_name: Option<str>,
+    module_name: Option<str>,
+) -> Result<(), WasmExecutionError> {
+    let key_opt: Option<str> = match module_name {
+        .Some(name) => .Some(name.clone())
+        .None => r#self.latest_module.clone()
+    }
+    let key = match key_opt {
+        .Some(value) => value
+        .None => {
+            return .Err(WasmExecutionError.harness(
+                "no module definition to instantiate",
+            ))
+        }
+    }
+    let module_opt = r#self.module_definitions.get_cloned(key.clone())
+    let module = match module_opt {
+        .Some(value) => value
+        .None => {
+            return .Err(WasmExecutionError.harness(
+                "unknown module definition",
+            ))
+        }
+    }
+    let entry = r#self.instantiate_stored(module)?
+    let adopted_name: Option<str> = match instance_name {
+        .Some(name) => .Some(name.clone())
+        .None => module_name.clone()
+    }
+    r#self.adopt_instance(move entry, adopted_name)
+}
+
+impl WasmExecutor for AeWasmExecutor {
+    pub fn define_module(
+        mut r#self: AeWasmExecutor,
+        module: WastModule,
+    ) -> Result<(), WasmExecutionError> {
+        let bytes = r#self.compile_wast(module)?
+        let parsed = r#self.parse_binary(bytes)?
+        let key: str = match module.name.clone() {
+            .Some(name) => name
+            .None => {
+                r#self.synthetic_keys += 1
+                let generated: str = "$$anonymous-module-"
+                std.text.push_u64(mut generated, r#self.synthetic_keys)
+                generated
+            }
+        }
+        r#self.latest_module = .Some(key.clone())
+        r#self.module_definitions.insert(key, parsed.clone())
+        if module.definition_only {
+            return .Ok(())
+        }
+        let entry = r#self.instantiate_stored(parsed)?
+        r#self.adopt_instance(move entry, module.name.clone())
+    }
+
+    pub fn instantiate_module(
+        mut r#self: AeWasmExecutor,
+        instance_name: Option<str>,
+        module_name: Option<str>,
+    ) -> Result<(), WasmExecutionError> {
+        r#self.instantiate_by_name(instance_name, module_name)
+    }
+
+    pub fn register_module(
+        mut r#self: AeWasmExecutor,
+        import_name: str,
+        module: Option<str>,
+    ) -> Result<(), WasmExecutionError> {
+        let index_opt: Option<u64> = match module {
+            .Some(name) => r#self.named_instances.get_cloned(name.clone())
+            .None => r#self.latest_instance
+        }
+        match index_opt {
+            .Some(index) => {
+                r#self.registry.insert(import_name.clone(), index)
+                return .Ok(())
+            }
+            .None => {}
+        }
+        .Err(WasmExecutionError.harness(
+            "no module instance to register",
+        ))
+    }
+
+    pub fn invoke(
+        mut r#self: AeWasmExecutor,
+        module: Option<str>,
+        export: str,
+        args: [WasmConst],
+    ) -> Result<Vec<WasmValue>, WasmExecutionError> {
+        let index = r#self.resolve_instance(module)?
+        let values = Vec.with_capacity<ae.wasm.Value>(args.len())
+        let i: u64 = 0
+        while i < args.len() {
+            values.push(const_to_value(args[i])?)
+            i += 1
+        }
+        let invoked = r#self.instances[index].instance.invoke(export, values)
+        let raw_values = match invoked {
+            .Ok(value) => value
+            .Err(err) => return .Err(engine_error(err, Phase.Action))
+        }
+        let out = Vec.with_capacity<WasmValue>(raw_values.len())
+        let j: u64 = 0
+        while j < raw_values.len() {
+            out.push(wasm_value(raw_values[j]))
+            j += 1
+        }
+        .Ok(out)
+    }
+
+    pub fn get_global(
+        mut r#self: AeWasmExecutor,
+        module: Option<str>,
+        export: str,
+    ) -> Result<Vec<WasmValue>, WasmExecutionError> {
+        let index = r#self.resolve_instance(module)?
+        let result = r#self.instances[index].instance.global(export)
+        let value = match result {
+            .Ok(value) => value
+            .Err(err) => return .Err(engine_error(err, Phase.Action))
+        }
+        let out: Vec<WasmValue> = [wasm_value(value)]
+        .Ok(out)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Module
+    Instantiation
+    Action
+}
+
+priv fn engine_error(
+    err: ae.wasm.Error,
+    phase: Phase,
+) -> WasmExecutionError {
+    match err {
+        .Malformed { offset: _, detail } => WasmExecutionError {
+            kind: WasmExecutionErrorKind.Malformed
+            message: malformed_message(detail)
+        }
+        .Invalid { detail } => WasmExecutionError {
+            kind: WasmExecutionErrorKind.Invalid
+            message: invalid_message(detail)
+        }
+        .InvalidIndexed { detail, index } => {
+            let message = invalid_message(detail)
+            message.push(" ")
+            std.text.push_u64(mut message, index.to_u64())
+            WasmExecutionError {
+                kind: WasmExecutionErrorKind.Invalid
+                message: message
+            }
+        }
+        .InvalidOwned { detail } => WasmExecutionError {
+            kind: WasmExecutionErrorKind.Invalid
+            message: detail.clone()
+        }
+        .Unsupported { detail } => {
+            let message: str = "unimplemented WebAssembly capability in ae-wasm: "
+            message.push(detail)
+            WasmExecutionError {
+                kind: WasmExecutionErrorKind.Unsupported
+                message: message
+            }
+        }
+        .Link { detail } => WasmExecutionError {
+            kind: WasmExecutionErrorKind.Unlinkable
+            message: link_message(detail)
+        }
+        .Resource { detail } => WasmExecutionError {
+            kind: WasmExecutionErrorKind.Exhaustion
+            message: resource_message(detail)
+        }
+        .Trap(trap) => {
+            let message = std.text.show(trap)
+            let action = match phase {
+                .Action => true
+                _ => false
+            }
+            let is_uncaught = trap == ae.wasm.Trap.UncaughtException
+            let kind = if is_uncaught && action {
+                WasmExecutionErrorKind.Exception
+            } else {
+                WasmExecutionErrorKind.Trap
+            }
+            WasmExecutionError {
+                kind: kind
+                message: message
+            }
+        }
+        .Gc(detail) => WasmExecutionError {
+            kind: WasmExecutionErrorKind.Harness
+            message: detail.clone()
+        }
+        .Broken { detail } => WasmExecutionError {
+            kind: WasmExecutionErrorKind.Harness
+            message: detail.clone()
+        }
+    }
+}
+
+priv fn malformed_message(detail: str) -> str {
+    match detail {
+        "magic" => "magic header not detected"
+        "version" => "unknown binary version"
+        "section id" => "malformed section id"
+        "section size" => "section size mismatch"
+        "section order" => "unexpected content after last section"
+        "integer representation too long" => "integer representation too long"
+        "integer too large" => "integer too large"
+        "unexpected end" => "unexpected end"
+        "length out of bounds" => "length out of bounds"
+        "function body count" => "function and code section have inconsistent lengths"
+        "data count" => "data count and data section have inconsistent lengths"
+        "UTF-8" | "utf8" | "name utf8" | "name is not utf-8" => {
+            "malformed UTF-8 encoding"
+        }
+        "malformed memop flags" => "malformed memop flags"
+        "import kind" => "malformed import kind"
+        "export kind" => "malformed export kind"
+        "tag attribute" => "malformed tag attribute"
+        other => other.clone()
+    }
+}
+
+priv fn invalid_message(detail: str) -> str {
+    match detail {
+        "type index" | "function type" => "unknown type"
+        "function index" | "unknown function" => "unknown function"
+        "table index" | "missing table" => "unknown table"
+        "memory index" | "missing memory" | "data memory" => "unknown memory"
+        "global index" | "unknown global" => "unknown global"
+        "local index" | "unknown local" => "unknown local"
+        "label index" | "unknown label" => "unknown label"
+        "tag index" => "unknown tag"
+        "elem index" => "unknown elem segment"
+        "data index" => "unknown data segment"
+        "memory maximum" | "memory size" => "memory size"
+        "memory minimum" => "size minimum must not be greater than maximum"
+        "offset out of range" => "offset out of range"
+        "table maximum" | "table size" => "table size"
+        "table minimum" => "size minimum must not be greater than maximum"
+        "alignment" => "alignment must not be larger than natural"
+        "atomic alignment" => "atomic alignment must be natural"
+        "lane index" => "invalid lane index"
+        "memory offset" => "offset out of range"
+        "duplicate export" => "duplicate export name"
+        "argument count" | "argument type" | "export" => "undefined export"
+        "start" => "start function"
+        other => other.clone()
+    }
+}
+
+priv fn link_message(detail: str) -> str {
+    match detail {
+        "import count" | "import kind" | "unknown import" => "unknown import"
+        "global type"
+        | "memory type"
+        | "table type"
+        | "tag type"
+        | "memory import"
+        | "table import"
+        | "function type" => "incompatible import type"
+        other => other.clone()
+    }
+}
+
+priv fn resource_message(detail: str) -> str {
+    match detail {
+        "call depth" | "stack" => "call stack exhausted"
+        other => other.clone()
+    }
+}
+
+priv fn unlinkable_unknown() -> WasmExecutionError {
+    WasmExecutionError {
+        kind: WasmExecutionErrorKind.Unlinkable
+        message: "unknown import"
+    }
+}
+
+priv fn unlinkable_incompatible() -> WasmExecutionError {
+    WasmExecutionError {
+        kind: WasmExecutionErrorKind.Unlinkable
+        message: "incompatible import type"
+    }
+}
+
+priv fn spectest_import_compatible(
+    importing_module: ae.wasm.Module,
+    import: ae.wasm.Import,
+) -> Result<(), WasmExecutionError> {
+    let name = import.name.clone()
+    let expected_kind: ae.wasm.ImportKind = if name == "print"
+        || name == "print_i32"
+        || name == "print_i64"
+        || name == "print_f32"
+        || name == "print_f64"
+        || name == "print_i32_f32"
+        || name == "print_f64_f64"
+    {
+        ae.wasm.ImportKind.Func
+    } else if name == "global_i32"
+        || name == "global_i64"
+        || name == "global_f32"
+        || name == "global_f64"
+    {
+        ae.wasm.ImportKind.Global
+    } else if name == "memory" {
+        ae.wasm.ImportKind.Memory
+    } else if name == "table" || name == "table64" {
+        ae.wasm.ImportKind.Table
+    } else {
+        return .Err(unlinkable_unknown())
+    }
+    if import.kind != expected_kind {
+        return .Err(unlinkable_incompatible())
+    }
+    let matches: bool = if import.kind == ae.wasm.ImportKind.Func {
+        let signature_opt = importing_module.imported_func_type(import.clone())
+        let signature = match signature_opt {
+            .Some(value) => value
+            .None => return .Err(unlinkable_incompatible())
+        }
+        let params = signature.0
+        let results = signature.1
+        let expected_params: Vec<ae.wasm.ValType> = if name == "print" {
+            []
+        } else if name == "print_i32" {
+            [ae.wasm.ValType.I32]
+        } else if name == "print_i64" {
+            [ae.wasm.ValType.I64]
+        } else if name == "print_f32" {
+            [ae.wasm.ValType.F32]
+        } else if name == "print_f64" {
+            [ae.wasm.ValType.F64]
+        } else if name == "print_i32_f32" {
+            [ae.wasm.ValType.I32, ae.wasm.ValType.F32]
+        } else if name == "print_f64_f64" {
+            [ae.wasm.ValType.F64, ae.wasm.ValType.F64]
+        } else {
+            return .Err(unlinkable_unknown())
+        }
+        let expected_results: Vec<ae.wasm.ValType> = []
+        params == expected_params && results == expected_results
+    } else if import.kind == ae.wasm.ImportKind.Global {
+        let actual_opt = importing_module.imported_global_type(import.clone())
+        let actual = match actual_opt {
+            .Some(value) => value
+            .None => return .Err(unlinkable_incompatible())
+        }
+        let expected: ae.wasm.ValType = if name == "global_i32" {
+            ae.wasm.ValType.I32
+        } else if name == "global_i64" {
+            ae.wasm.ValType.I64
+        } else if name == "global_f32" {
+            ae.wasm.ValType.F32
+        } else if name == "global_f64" {
+            ae.wasm.ValType.F64
+        } else {
+            return .Err(unlinkable_unknown())
+        }
+        !actual.mutable && actual.ty == expected
+    } else if import.kind == ae.wasm.ImportKind.Memory {
+        let required_opt = importing_module.imported_memory_limits(import.clone())
+        let required = match required_opt {
+            .Some(value) => value
+            .None => return .Err(unlinkable_incompatible())
+        }
+        let spectest_limits: (u64, Option<u64>) = (1, .Some(2))
+        limits_match(required, spectest_limits)
+    } else if import.kind == ae.wasm.ImportKind.Table {
+        let table_opt = importing_module.imported_table_type(import.clone())
+        let table = match table_opt {
+            .Some(value) => value
+            .None => return .Err(unlinkable_incompatible())
+        }
+        let minimum = table.0
+        let maximum = table.1
+        let element = table.2
+        let table64 = table.3
+        let width_matches = if name == "table" {
+            !table64
+        } else if name == "table64" {
+            table64
+        } else {
+            false
+        }
+        let spectest_limits: (u64, Option<u64>) = (10, .Some(20))
+        let expected_element = ae.wasm.ValType.Ref(ae.wasm.RefType {
+            nullable: true
+            heap: ae.wasm.HeapType.Abstract(ae.wasm.AbstractHeap.Func)
+        })
+        width_matches
+            && limits_match((minimum, maximum), spectest_limits)
+            && element == expected_element
+    } else {
+        false
+    }
+    if matches { .Ok(()) } else { .Err(unlinkable_incompatible()) }
+}
+
+priv fn limits_match(
+    required: (u64, Option<u64>),
+    actual: (u64, Option<u64>),
+) -> bool {
+    if actual.0 < required.0 {
+        return false
+    }
+    match required.1 {
+        .None => true
+        .Some(required_max) => match actual.1 {
+            .Some(actual_max) => actual_max <= required_max
+            .None => false
+        }
+    }
+}
+
+priv fn ae_wasm_executor_spectest_print(
+    args: [ae.wasm.Value],
+) -> Result<Vec<ae.wasm.Value>, ae.wasm.Trap> {
+    let _ = args
+    .Ok(Vec.new<ae.wasm.Value>())
+}
+
+priv fn AeWasmExecutor.spectest_import(
+    mut r#self: AeWasmExecutor,
+    name: str,
+    kind: ae.wasm.ImportKind,
+) -> Option<Result<ae.wasm.ImportValue, WasmExecutionError>> {
+    if kind == ae.wasm.ImportKind.Func {
+        let is_print = name == "print"
+            || name == "print_i32"
+            || name == "print_i64"
+            || name == "print_f32"
+            || name == "print_f64"
+            || name == "print_i32_f32"
+            || name == "print_f64_f64"
+        if is_print {
+            let host = ae.wasm.HostFunc.new(ae_wasm_executor_spectest_print)
+            return .Some(.Ok(ae.wasm.ImportValue.Func(host)))
+        }
+        return .None
+    }
+    if kind == ae.wasm.ImportKind.Global {
+        if name == "global_i32" {
+            return .Some(.Ok(ae.wasm.ImportValue.Global(
+                ae.wasm.Value.I32(666),
+            )))
+        }
+        if name == "global_i64" {
+            return .Some(.Ok(ae.wasm.ImportValue.Global(
+                ae.wasm.Value.I64(666),
+            )))
+        }
+        if name == "global_f32" {
+            let literal: f32 = 666.6
+            let bits = std.f32.to_bits(literal)
+            return .Some(.Ok(ae.wasm.ImportValue.Global(
+                ae.wasm.Value.F32(bits),
+            )))
+        }
+        if name == "global_f64" {
+            let literal: f64 = 666.6
+            let bits = std.f64.to_bits(literal)
+            return .Some(.Ok(ae.wasm.ImportValue.Global(
+                ae.wasm.Value.F64(bits),
+            )))
+        }
+        return .None
+    }
+    if kind == ae.wasm.ImportKind.Memory && name == "memory" {
+        let present = match r#self.spectest_memory {
+            .Some(_) => true
+            .None => false
+        }
+        if !present {
+            let image: Vec<u8> = Vec.filled<u8>(65_536, 0)
+            let created = r#self.store.new_memory(image, .Some(2))
+            match created {
+                .Ok(memory) => {
+                    r#self.spectest_memory = .Some(memory)
+                }
+                .Err(err) => {
+                    return .Some(.Err(engine_error(err, Phase.Instantiation)))
+                }
+            }
+        }
+        return match r#self.spectest_memory {
+            .Some(memory) => .Some(.Ok(ae.wasm.ImportValue.SharedMemory(memory)))
+            .None => .None
+        }
+    }
+    if kind == ae.wasm.ImportKind.Table {
+        if name == "table" {
+            let present = match r#self.spectest_table {
+                .Some(_) => true
+                .None => false
+            }
+            if !present {
+                let created = r#self.store.new_funcref_table(10, .Some(20))
+                match created {
+                    .Ok(table) => {
+                        r#self.spectest_table = .Some(table)
+                    }
+                    .Err(err) => {
+                        return .Some(.Err(engine_error(err, Phase.Instantiation)))
+                    }
+                }
+            }
+            return match r#self.spectest_table {
+                .Some(table) => .Some(.Ok(ae.wasm.ImportValue.SharedTable(table)))
+                .None => .None
+            }
+        }
+        if name == "table64" {
+            let present = match r#self.spectest_table64 {
+                .Some(_) => true
+                .None => false
+            }
+            if !present {
+                let created = r#self.store.new_funcref_table64(10, .Some(20))
+                match created {
+                    .Ok(table) => {
+                        r#self.spectest_table64 = .Some(table)
+                    }
+                    .Err(err) => {
+                        return .Some(.Err(engine_error(err, Phase.Instantiation)))
+                    }
+                }
+            }
+            return match r#self.spectest_table64 {
+                .Some(table) => .Some(.Ok(ae.wasm.ImportValue.SharedTable(table)))
+                .None => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn registered_import(
+    entry: InstanceEntry,
+    importing_module: ae.wasm.Module,
+    import: ae.wasm.Import,
+) -> Result<ae.wasm.ImportValue, WasmExecutionError> {
+    let name = import.name.clone()
+    let names_match = false
+    let i: u64 = 0
+    while i < entry.exports.len() {
+        if entry.exports[i].name == name {
+            names_match = true
+            break
+        }
+        i += 1
+    }
+    if !names_match {
+        return .Err(unlinkable_unknown())
+    }
+    let export = entry.exports[i].clone()
+    let expected_kind = ae.wasm.export_kind_for_import(import.kind)
+    if export.kind != expected_kind {
+        return .Err(unlinkable_incompatible())
+    }
+    let type_matches = registered_import_type_matches(
+        entry.module,
+        importing_module,
+        import.clone(),
+        export.index,
+    )
+    if !type_matches {
+        return .Err(unlinkable_incompatible())
+    }
+    if import.kind == ae.wasm.ImportKind.Global {
+        let result = entry.instance.shared_global(name)
+        let value = match result {
+            .Ok(value) => value
+            .Err(err) => return .Err(engine_error(err, Phase.Action))
+        }
+        return .Ok(ae.wasm.ImportValue.SharedGlobal(value))
+    }
+    if import.kind == ae.wasm.ImportKind.Memory {
+        let result = entry.instance.shared_memory(name)
+        let value = match result {
+            .Ok(value) => value
+            .Err(err) => return .Err(engine_error(err, Phase.Action))
+        }
+        return .Ok(ae.wasm.ImportValue.SharedMemory(value))
+    }
+    if import.kind == ae.wasm.ImportKind.Table {
+        let result = entry.instance.shared_table(name)
+        let value = match result {
+            .Ok(value) => value
+            .Err(err) => return .Err(engine_error(err, Phase.Action))
+        }
+        return .Ok(ae.wasm.ImportValue.SharedTable(value))
+    }
+    if import.kind == ae.wasm.ImportKind.Func {
+        let result = entry.instance.shared_func(name)
+        let value = match result {
+            .Ok(value) => value
+            .Err(err) => return .Err(engine_error(err, Phase.Action))
+        }
+        return .Ok(ae.wasm.ImportValue.SharedFunc(value))
+    }
+    let result = entry.instance.shared_tag(name)
+    let value = match result {
+        .Ok(value) => value
+        .Err(err) => return .Err(engine_error(err, Phase.Action))
+    }
+    .Ok(ae.wasm.ImportValue.SharedTag(value))
+}
+
+priv fn registered_import_type_matches(
+    export_module: ae.wasm.Module,
+    importing_module: ae.wasm.Module,
+    import: ae.wasm.Import,
+    export_index: u32,
+) -> bool {
+    if import.kind == ae.wasm.ImportKind.Func {
+        let required = match importing_module.funcs.get_view(import.index.to_u64()) {
+            .Some(value) => value
+            .None => return false
+        }
+        let actual = match export_module.funcs.get_view(export_index.to_u64()) {
+            .Some(value) => value
+            .None => return false
+        }
+        let required_index = required.type_index
+        let actual_index = actual.type_index
+        if ae.wasm.type_func(importing_module.types, required_index).is_none()
+            || ae.wasm.type_func(export_module.types, actual_index).is_none()
+        {
+            return false
+        }
+        return ae.wasm.func_type_matches_nominal(
+            importing_module,
+            required_index,
+            export_module,
+            actual_index,
+        )
+    }
+    if import.kind == ae.wasm.ImportKind.Memory {
+        let required_memory = match importing_module.memories.get_view(import.index.to_u64()) {
+            .Some(value) => value
+            .None => return false
+        }
+        let actual_memory = match export_module.memories.get_view(export_index.to_u64()) {
+            .Some(value) => value
+            .None => return false
+        }
+        let required = required_memory.ty
+        let actual = actual_memory.ty
+        let maximum_fits = match required.maximum {
+            .None => true
+            .Some(max) => match actual.maximum {
+                .Some(actual_max) => actual_max <= max
+                .None => false
+            }
+        }
+        let actual_max_at_least_min = match actual.maximum {
+            .None => true
+            .Some(max) => max >= required.minimum
+        }
+        return maximum_fits && actual_max_at_least_min
+    }
+    if import.kind == ae.wasm.ImportKind.Table {
+        let required = match importing_module.tables.get_cloned(import.index.to_u64()) {
+            .Some(value) => value
+            .None => return false
+        }
+        let actual = match export_module.tables.get_cloned(export_index.to_u64()) {
+            .Some(value) => value
+            .None => return false
+        }
+        return ae.wasm.table_matches(
+            importing_module,
+            required,
+            export_module,
+            actual,
+        )
+    }
+    if import.kind == ae.wasm.ImportKind.Global {
+        let required = match importing_module.globals.get_cloned(import.index.to_u64()) {
+            .Some(value) => value
+            .None => return false
+        }
+        let actual = match export_module.globals.get_cloned(export_index.to_u64()) {
+            .Some(value) => value
+            .None => return false
+        }
+        return ae.wasm.global_matches(
+            importing_module,
+            required,
+            export_module,
+            actual,
+        )
+    }
+    let required_index = match importing_module.tags.get_cloned(import.index.to_u64()) {
+        .Some(value) => value
+        .None => return false
+    }
+    let actual_index = match export_module.tags.get_cloned(export_index.to_u64()) {
+        .Some(value) => value
+        .None => return false
+    }
+    let required_at = required_index.to_u64()
+    let actual_at = actual_index.to_u64()
+    if required_at >= importing_module.types.len() || actual_at >= export_module.types.len() {
+        return false
+    }
+    importing_module.types[required_at].canon_key
+        == export_module.types[actual_at].canon_key
+}
+
+priv fn const_to_value(
+    value: WasmConst,
+) -> Result<ae.wasm.Value, WasmExecutionError> {
+    match value {
+        .I32(bits) => .Ok(ae.wasm.Value.I32(bits.to_u32()))
+        .I64(bits) => .Ok(ae.wasm.Value.I64(bits.to_u64()))
+        .F32Bits(bits) => .Ok(ae.wasm.Value.F32(bits))
+        .F64Bits(bits) => .Ok(ae.wasm.Value.F64(bits))
+        .RefExtern(identity) => {
+            .Ok(ae.wasm.Value.ExternRef(.Some(identity.to_u64())))
+        }
+        .RefHost(identity) => {
+            .Ok(ae.wasm.Value.ExternRef(.Some(identity.to_u64())))
+        }
+        .RefNull(heap) => match heap {
+            .None => .Ok(ae.wasm.Value.ExternRef(.None))
+            .Some(heap_name) => {
+                if heap_name == "extern" {
+                    .Ok(ae.wasm.Value.ExternRef(.None))
+                } else if heap_name == "func" {
+                    .Ok(ae.wasm.Value.FuncRef(.None))
+                } else if heap_name == "exn" {
+                    .Ok(ae.wasm.Value.ExnRef(.None))
+                } else if heap_name == "any" {
+                    .Ok(ae.wasm.Value.NullRef(ae.wasm.AbstractHeap.Any))
+                } else if heap_name == "eq" {
+                    .Ok(ae.wasm.Value.NullRef(ae.wasm.AbstractHeap.Eq))
+                } else if heap_name == "i31" {
+                    .Ok(ae.wasm.Value.NullRef(ae.wasm.AbstractHeap.I31))
+                } else if heap_name == "struct" {
+                    .Ok(ae.wasm.Value.NullRef(ae.wasm.AbstractHeap.Struct))
+                } else if heap_name == "array" {
+                    .Ok(ae.wasm.Value.NullRef(ae.wasm.AbstractHeap.Array))
+                } else if heap_name == "none" {
+                    .Ok(ae.wasm.Value.NullRef(ae.wasm.AbstractHeap.None))
+                } else if heap_name == "nofunc" {
+                    .Ok(ae.wasm.Value.NullRef(ae.wasm.AbstractHeap.NoFunc))
+                } else if heap_name == "noextern" {
+                    .Ok(ae.wasm.Value.NullRef(ae.wasm.AbstractHeap.NoExtern))
+                } else if heap_name == "noexn" {
+                    .Ok(ae.wasm.Value.NullRef(ae.wasm.AbstractHeap.NoExn))
+                } else {
+                    let message: str = "unimplemented WebAssembly capability null reference type $heap_name"
+                    .Err(WasmExecutionError {
+                        kind: WasmExecutionErrorKind.Unsupported
+                        message: message
+                    })
+                }
+            }
+        }
+        .V128(bytes) => .Ok(ae.wasm.Value.V128(bytes))
+        .RefI31(bits) => .Ok(ae.wasm.Value.I31Ref(bits))
+        .V128Lanes(_) => .Err(WasmExecutionError {
+            kind: WasmExecutionErrorKind.Unsupported
+            message: "lane-pattern SIMD constants are assertion expectations, not concrete inputs"
+        })
+        .RefNonNull(heap) => {
+            if heap == "extern" {
+                .Ok(ae.wasm.Value.ExternRef(.Some(0)))
+            } else {
+                let message: str = "unimplemented WebAssembly capability host-created constant "
+                message.push(wasm_suite_const_debug(value))
+                .Err(WasmExecutionError {
+                    kind: WasmExecutionErrorKind.Unsupported
+                    message: message
+                })
+            }
+        }
+        .RefFunc
+        | .Either(_)
+        | .F32CanonicalNan
+        | .F32ArithmeticNan
+        | .F64CanonicalNan
+        | .F64ArithmeticNan => {
+            let message: str = "unimplemented WebAssembly capability host-created constant "
+            message.push(wasm_suite_const_debug(value))
+            .Err(WasmExecutionError {
+                kind: WasmExecutionErrorKind.Unsupported
+                message: message
+            })
+        }
+    }
+}
+
+priv fn wasm_value(value: ae.wasm.Value) -> WasmValue {
+    match value {
+        .I32(bits) => WasmValue.I32(bits.cast_signed())
+        .I64(bits) => WasmValue.I64(bits.cast_signed())
+        .F32(bits) => WasmValue.F32Bits(bits)
+        .F64(bits) => WasmValue.F64Bits(bits)
+        .FuncRef(Some(_)) => WasmValue.RefFunc
+        .FuncRef(None) => WasmValue.RefNull("func")
+        .ExnRef(Some(index)) => WasmValue.RefHost(index)
+        .ExnRef(None) => WasmValue.RefNull("exn")
+        .ExternRef(Some(identity)) => {
+            let id: u32 = if identity > std.u32.MAX.to_u64() {
+                std.u32.MAX
+            } else {
+                identity.to_u32()
+            }
+            WasmValue.RefExtern(id)
+        }
+        .ExternRef(None) => WasmValue.RefNull("extern")
+        .I31Ref(bits) => WasmValue.RefI31(bits)
+        .StructRef(index) => WasmValue.RefStruct(index)
+        .ArrayRef(index) => WasmValue.RefArray(index)
+        .NullRef(heap) => {
+            let name: str = match heap {
+                .Any => "any"
+                .Eq => "eq"
+                .I31 => "i31"
+                .Struct => "struct"
+                .Array => "array"
+                .Extern => "extern"
+                .Func => "func"
+                .None => "none"
+                .NoExtern => "noextern"
+                .NoFunc => "nofunc"
+                .NoExn => "noexn"
+                .Exn => "exn"
+                .Cont => "cont"
+                .NoCont => "nocont"
+            }
+            WasmValue.RefNull(name)
+        }
+        .ContRef(Some(_)) => WasmValue.RefNull("cont")
+        .ContRef(None) => WasmValue.RefNull("nocont")
+        .V128(bytes) => WasmValue.V128(bytes)
+    }
+}

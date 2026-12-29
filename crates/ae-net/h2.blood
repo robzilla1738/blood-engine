@@ -1,0 +1,1840 @@
+namespace ae.net
+
+// Clean-room HTTP/2 frame codec, HPACK integration, stream validation, flow control,
+// RFC 9218 priority signaling, and RFC 8441 Extended CONNECT support.
+//
+// This is a synchronous, embedder-runtime-agnostic state machine: feed encrypted or
+// plaintext transport bytes with [`H2Connection::receive`] and write
+// [`H2Connection::take_output`] to the transport. No upstream HTTP/2 implementation is used.
+//
+// Spec: RFC 9113 (HTTP/2), RFC 7541 (HPACK), RFC 9218 (Extensible Priorities),
+// and RFC 8441 (Bootstrapping WebSockets with HTTP/2).
+
+/// Client connection preface.
+///
+/// Spec: RFC 9113 §3.4.
+pub const CLIENT_PREFACE: [u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+pub const FRAME_DATA: u8 = 0x0
+pub const FRAME_HEADERS: u8 = 0x1
+pub const FRAME_PRIORITY: u8 = 0x2
+pub const FRAME_RST_STREAM: u8 = 0x3
+pub const FRAME_SETTINGS: u8 = 0x4
+pub const FRAME_PUSH_PROMISE: u8 = 0x5
+pub const FRAME_PING: u8 = 0x6
+pub const FRAME_GOAWAY: u8 = 0x7
+pub const FRAME_WINDOW_UPDATE: u8 = 0x8
+pub const FRAME_CONTINUATION: u8 = 0x9
+pub const FRAME_PRIORITY_UPDATE: u8 = 0x10
+pub const DEFAULT_INITIAL_WINDOW_SIZE: i32 = 65_535
+pub const MAX_FRAME_SIZE_DEFAULT: u32 = 16_384
+
+@derive(Copy, Eq)
+pub enum H2Error {
+    Truncated
+    FrameTooLarge
+    InvalidFrameTypeForStreamZero
+    InvalidFrameForNonzeroStream
+    InvalidPadding
+    InvalidPriority
+    InvalidSettings
+    InvalidWindowIncrement
+    InvalidStreamId
+    InvalidHeaderBlock
+    MissingPseudoHeader
+    DuplicatePseudoHeader
+    PseudoHeaderAfterRegular
+    InvalidPseudoHeader
+    ConnectionHeaderForbidden
+    UppercaseHeaderName
+    UnknownStream
+    StreamClosed
+    FlowControlViolation
+    ContinuationExpected
+    UnexpectedContinuation
+    InvalidPriorityUpdate
+    MissingSettingsPreface
+    InvalidTeHeader
+    InvalidStatusValue
+    InvalidStreamParity
+}
+
+impl std.Show for H2Error {
+    pub fn show(err: H2Error, mut out: str) {
+        out.push("HTTP/2 protocol error: ")
+        match err {
+            .Truncated => out.push("Truncated")
+            .FrameTooLarge => out.push("FrameTooLarge")
+            .InvalidFrameTypeForStreamZero => out.push("InvalidFrameTypeForStreamZero")
+            .InvalidFrameForNonzeroStream => out.push("InvalidFrameForNonzeroStream")
+            .InvalidPadding => out.push("InvalidPadding")
+            .InvalidPriority => out.push("InvalidPriority")
+            .InvalidSettings => out.push("InvalidSettings")
+            .InvalidWindowIncrement => out.push("InvalidWindowIncrement")
+            .InvalidStreamId => out.push("InvalidStreamId")
+            .InvalidHeaderBlock => out.push("InvalidHeaderBlock")
+            .MissingPseudoHeader => out.push("MissingPseudoHeader")
+            .DuplicatePseudoHeader => out.push("DuplicatePseudoHeader")
+            .PseudoHeaderAfterRegular => out.push("PseudoHeaderAfterRegular")
+            .InvalidPseudoHeader => out.push("InvalidPseudoHeader")
+            .ConnectionHeaderForbidden => out.push("ConnectionHeaderForbidden")
+            .UppercaseHeaderName => out.push("UppercaseHeaderName")
+            .UnknownStream => out.push("UnknownStream")
+            .StreamClosed => out.push("StreamClosed")
+            .FlowControlViolation => out.push("FlowControlViolation")
+            .ContinuationExpected => out.push("ContinuationExpected")
+            .UnexpectedContinuation => out.push("UnexpectedContinuation")
+            .InvalidPriorityUpdate => out.push("InvalidPriorityUpdate")
+            .MissingSettingsPreface => out.push("MissingSettingsPreface")
+            .InvalidTeHeader => out.push("InvalidTeHeader")
+            .InvalidStatusValue => out.push("InvalidStatusValue")
+            .InvalidStreamParity => out.push("InvalidStreamParity")
+        }
+    }
+}
+
+/// Raw RFC 9113 frame with validated 24-bit length and 31-bit stream identifier.
+/// Spec: RFC 9113 §4.1.
+@derive(Eq)
+pub struct H2Frame {
+    pub frame_type: u8
+    pub flags: u8
+    pub stream_id: u32
+    pub payload: Vec<u8>
+}
+
+pub fn H2Frame.new(
+    frame_type: u8,
+    flags: u8,
+    stream_id: u32,
+    move payload: Vec<u8>,
+) -> Result<H2Frame, H2Error> {
+    if stream_id & 0x8000_0000 != 0 || payload.len() > 0x00FF_FFFF {
+        return .Err(.InvalidStreamId)
+    }
+    .Ok(H2Frame {
+        frame_type: frame_type
+        flags: flags
+        stream_id: stream_id
+        payload: payload
+    })
+}
+
+pub fn H2Frame.serialize(frame: H2Frame) -> Vec<u8> {
+    let out = Vec.with_capacity(frame.payload.len() + 9)
+    let len = frame.payload.len().to_u32()
+    out.push(((len >> 16) & 0xFF).to_u8())
+    out.push(((len >> 8) & 0xFF).to_u8())
+    out.push((len & 0xFF).to_u8())
+    out.push(frame.frame_type)
+    out.push(frame.flags)
+    let id = frame.stream_id & 0x7FFF_FFFF
+    out.push(((id >> 24) & 0xFF).to_u8())
+    out.push(((id >> 16) & 0xFF).to_u8())
+    out.push(((id >> 8) & 0xFF).to_u8())
+    out.push((id & 0xFF).to_u8())
+    out.push_bytes(frame.payload.view_of())
+    out
+}
+
+/// Validates frame-size and stream-id invariants from RFC 9113 §4.2 and §6.
+pub fn H2Frame.validate(frame: H2Frame, max_frame_size: u64) -> Result<(), H2Error> {
+    if frame.payload.len() > max_frame_size {
+        return .Err(.FrameTooLarge)
+    }
+    let ft = frame.frame_type
+    let len = frame.payload.len()
+    if (ft == FRAME_DATA || ft == FRAME_HEADERS || ft == FRAME_PRIORITY || ft == FRAME_RST_STREAM || ft == FRAME_CONTINUATION)
+        && frame.stream_id == 0
+    {
+        return .Err(.InvalidFrameTypeForStreamZero)
+    }
+    if (ft == FRAME_SETTINGS || ft == FRAME_PING || ft == FRAME_GOAWAY || ft == FRAME_PRIORITY_UPDATE)
+        && frame.stream_id != 0
+    {
+        return .Err(.InvalidFrameForNonzeroStream)
+    }
+    if ft == FRAME_PRIORITY && len != 5 {
+        return .Err(.InvalidPriority)
+    }
+    if ft == FRAME_RST_STREAM && len != 4 {
+        return .Err(.Truncated)
+    }
+    if ft == FRAME_PING && len != 8 {
+        return .Err(.Truncated)
+    }
+    if ft == FRAME_WINDOW_UPDATE && len != 4 {
+        return .Err(.Truncated)
+    }
+    if ft == FRAME_SETTINGS && len % 6 != 0 {
+        return .Err(.InvalidSettings)
+    }
+    if ft == FRAME_GOAWAY && len < 8 {
+        return .Err(.Truncated)
+    }
+    if ft == FRAME_PRIORITY_UPDATE && len < 4 {
+        return .Err(.InvalidPriorityUpdate)
+    }
+    .Ok(())
+}
+
+/// Incremental frame decoder.
+pub struct H2FrameDecoder {
+    priv buffer: Vec<u8>
+    priv max_frame_size: u64
+}
+
+pub fn H2FrameDecoder.new(max_frame_size: u64) -> H2FrameDecoder {
+    H2FrameDecoder { buffer: Vec.new<u8>(), max_frame_size: max_frame_size }
+}
+
+/// # Errors
+/// Returns frame syntax errors or length-limit violations.
+pub fn H2FrameDecoder.push(mut decoder: H2FrameDecoder, input: [u8]) -> Result<Vec<H2Frame>, H2Error> {
+    decoder.buffer.push_bytes(input)
+    let frames = Vec.new<H2Frame>()
+    loop {
+        if decoder.buffer.len() < 9 {
+            break
+        }
+        let len: u64 = (decoder.buffer[0].to_u64() << 16)
+            | (decoder.buffer[1].to_u64() << 8)
+            | decoder.buffer[2].to_u64()
+        if len > decoder.max_frame_size {
+            return .Err(.FrameTooLarge)
+        }
+        let total = len + 9
+        if decoder.buffer.len() < total {
+            break
+        }
+        let frame_type = decoder.buffer[3]
+        let flags = decoder.buffer[4]
+        let stream_raw: u32 = (decoder.buffer[5].to_u32() << 24)
+            | (decoder.buffer[6].to_u32() << 16)
+            | (decoder.buffer[7].to_u32() << 8)
+            | decoder.buffer[8].to_u32()
+        let payload = decoder.buffer.slice(9, total)
+        decoder.buffer = decoder.buffer.slice(total, decoder.buffer.len())
+        let frame = H2Frame.new(frame_type, flags, stream_raw & 0x7FFF_FFFF, payload)?
+        frame.validate(decoder.max_frame_size)?
+        frames.push(frame)
+    }
+    if decoder.buffer.len() > decoder.max_frame_size + 9 {
+        return .Err(.FrameTooLarge)
+    }
+    .Ok(frames)
+}
+
+@derive(Copy, Eq)
+pub enum H2Role {
+    Client
+    Server
+}
+
+@derive(Copy, Eq)
+pub enum StreamState {
+    Idle
+    Open
+    HalfClosedRemote
+    HalfClosedLocal
+    Closed
+}
+
+@derive(Copy)
+priv struct StreamInfo {
+    state: StreamState
+    local_window: i32
+    remote_window: i32
+    received_final_headers: bool
+}
+
+priv fn StreamInfo.new(initial: i32) -> StreamInfo {
+    StreamInfo {
+        state: StreamState.Idle
+        local_window: initial
+        remote_window: initial
+        received_final_headers: false
+    }
+}
+
+@derive(Eq)
+pub enum H2Event {
+    SettingsReceived
+    SettingsAck
+    Headers {
+        stream_id: u32
+        fields: Vec<HpackField>
+        end_stream: bool
+        trailers: bool
+    }
+    Data {
+        stream_id: u32
+        data: Vec<u8>
+        end_stream: bool
+        wire_len: u32
+    }
+    Ping([u8; 8], bool)
+    GoAway {
+        last_stream_id: u32
+        error_code: u32
+        debug: Vec<u8>
+    }
+    StreamReset {
+        stream_id: u32
+        error_code: u32
+    }
+    PriorityUpdate {
+        stream_id: u32
+        priority: ExtensiblePriority
+    }
+    WindowUpdate {
+        stream_id: u32
+        increment: u32
+    }
+}
+
+/// RFC 9218 extensible priority (`urgency`, `incremental`) encoded as structured item.
+/// Spec: RFC 9218 §4 (Priority Field Value) and §5 (PRIORITY_UPDATE Frame).
+@derive(Copy, Eq)
+pub struct ExtensiblePriority {
+    pub urgency: u8
+    pub incremental: bool
+}
+
+impl std.Default for ExtensiblePriority {
+    fn default() -> ExtensiblePriority {
+        ExtensiblePriority { urgency: 3, incremental: false }
+    }
+}
+
+pub fn ExtensiblePriority.new(urgency: u8, incremental: bool) -> Option<ExtensiblePriority> {
+    if urgency > 7 {
+        return .None
+    }
+    .Some(ExtensiblePriority { urgency: urgency, incremental: incremental })
+}
+
+/// Serializes as an RFC 8941 sf-dictionary: `u=3` plus the bare boolean key
+/// `i` when incremental (a true boolean serializes without `=?1`).
+/// Spec: RFC 9218 §4, RFC 8941 §4.1.3/§3.1.2.
+pub fn ExtensiblePriority.serialize(priority: ExtensiblePriority) -> str {
+    let out: str = "u="
+    std.text.push_u64(mut out, priority.urgency.to_u64())
+    if priority.incremental {
+        out.push(", i")
+    }
+    out
+}
+
+/// Parses an RFC 8941 sf-dictionary priority value. Boolean `i` accepts the
+/// bare-key true form (`i`), explicit `i=?1`, or `i=?0`. Unknown keys are
+/// ignored per RFC 9218 §4 extensibility rules; a malformed `u` is ignored.
+pub fn ExtensiblePriority.parse(input: str) -> Option<ExtensiblePriority> {
+    let urgency: u8 = 3
+    let incremental = false
+    let items = input.split(",")
+    for i in 0..items.len() {
+        let item = items[i].trim()
+        if item.is_empty() {
+            continue
+        }
+        let eq: Option<u64> = .None
+        for j in 0..item.len() {
+            if item.byte(j) == '=' {
+                eq = .Some(j)
+                break
+            }
+        }
+        let key: str = ""
+        let value: Option<str> = .None
+        match eq {
+            .Some(pos) => {
+                key = item[0..pos].trim().clone()
+                value = .Some(item[pos + 1..].trim().clone())
+            }
+            .None => {
+                key = item.clone()
+                value = .None
+            }
+        }
+        if key == "u" {
+            match value {
+                .Some(raw) => {
+                    match h2_parse_u8(raw) {
+                        .Some(parsed) => {
+                            if parsed <= 7 {
+                                urgency = parsed
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        } else if key == "i" {
+            match value {
+                .None => incremental = true
+                .Some(v) => {
+                    if v == "?1" {
+                        incremental = true
+                    } else if v == "?0" {
+                        incremental = false
+                    }
+                }
+            }
+        }
+    }
+    .Some(ExtensiblePriority { urgency: urgency, incremental: incremental })
+}
+
+priv fn h2_parse_u8(text: str) -> Option<u8> {
+    let parsed = std.num.parse_u8(text) catch {
+        _ => return .None
+    }
+    .Some(parsed)
+}
+
+priv struct PartialHeaders {
+    stream_id: u32
+    end_stream: bool
+    trailers: bool
+    fragments: Vec<u8>
+}
+
+/// HTTP/2 connection state machine. Safe for plaintext loopback tests and for use above TLS.
+pub struct H2Connection {
+    priv role: H2Role
+    priv decoder: H2FrameDecoder
+    priv hpack_decoder: HpackDecoder
+    priv hpack_encoder: HpackEncoder
+    priv streams: Map<u32, StreamInfo>
+    priv partial: Option<PartialHeaders>
+    priv output: Vec<u8>
+    priv next_stream_id: u32
+    priv peer_settings_received: bool
+    priv preface_consumed: u64
+    priv pending_table_update: Vec<u8>
+    priv connection_local_window: i32
+    priv connection_remote_window: i32
+    priv max_remote_frame_size: u64
+}
+
+pub fn H2Connection.new(role: H2Role) -> H2Connection {
+    let output = Vec.new<u8>()
+    if role == H2Role.Client {
+        output.push_bytes(CLIENT_PREFACE)
+    }
+    let connection = H2Connection {
+        role: role
+        decoder: H2FrameDecoder.new(MAX_FRAME_SIZE_DEFAULT.to_u64())
+        hpack_decoder: HpackDecoder.default()
+        hpack_encoder: HpackEncoder.default()
+        streams: Map.new<u32, StreamInfo>()
+        partial: .None
+        output: output
+        next_stream_id: if role == H2Role.Client { 1 } else { 2 }
+        peer_settings_received: false
+        preface_consumed: 0
+        pending_table_update: Vec.new<u8>()
+        connection_local_window: DEFAULT_INITIAL_WINDOW_SIZE
+        connection_remote_window: DEFAULT_INITIAL_WINDOW_SIZE
+        max_remote_frame_size: MAX_FRAME_SIZE_DEFAULT.to_u64()
+    }
+    let settings = Vec.new<(u16, u32)>()
+    settings.push((0x1, 4096))
+    settings.push((0x3, 128))
+    settings.push((0x4, 65_535))
+    settings.push((0x6, MAX_FRAME_SIZE_DEFAULT))
+    connection.send_settings(settings.view_of())
+    connection
+}
+
+pub fn H2Connection.take_output(mut conn: H2Connection) -> Vec<u8> {
+    std.mem.take(mut conn.output)
+}
+
+pub fn H2Connection.send_settings(mut conn: H2Connection, settings: [(u16, u32)]) {
+    let payload = Vec.with_capacity(settings.len() * 6)
+    for i in 0..settings.len() {
+        let id = settings[i].0
+        let value = settings[i].1
+        payload.push((id >> 8).to_u8())
+        payload.push((id & 0xFF).to_u8())
+        payload.push(((value >> 24) & 0xFF).to_u8())
+        payload.push(((value >> 16) & 0xFF).to_u8())
+        payload.push(((value >> 8) & 0xFF).to_u8())
+        payload.push((value & 0xFF).to_u8())
+    }
+    conn.queue_frame(FRAME_SETTINGS, 0, 0, payload)
+}
+
+priv fn H2Connection.send_header_kind(conn: H2Connection) -> HeaderKind {
+    if conn.role == H2Role.Client {
+        HeaderKind.Request
+    } else {
+        HeaderKind.Response
+    }
+}
+
+priv fn H2Connection.receive_header_kind(conn: H2Connection) -> HeaderKind {
+    if conn.role == H2Role.Client {
+        HeaderKind.Response
+    } else {
+        HeaderKind.Request
+    }
+}
+
+/// Starts a request or response stream by HPACK-encoding validated headers.
+pub fn H2Connection.send_headers(
+    mut conn: H2Connection,
+    stream_id: u32,
+    fields: Vec<HpackField>,
+    end_stream: bool,
+    trailers: bool,
+) -> Result<(), H2Error> {
+    validate_h2_headers(fields.view_of(), trailers, conn.send_header_kind())?
+    let block = std.mem.take(mut conn.pending_table_update)
+    block.push_bytes(conn.hpack_encoder.encode(fields.view_of()).view_of())
+    let max_chunk = if conn.max_remote_frame_size < 1 { 1 } else { conn.max_remote_frame_size }
+    let end_stream_flag: u8 = if end_stream { 1 } else { 0 }
+    let chunk_count = if block.len() == 0 {
+        1
+    } else {
+        (block.len() + max_chunk - 1) / max_chunk
+    }
+    let mut_index: u64 = 0
+    let offset: u64 = 0
+    while offset < block.len() {
+        let end = if offset + max_chunk > block.len() { block.len() } else { offset + max_chunk }
+        let last = mut_index + 1 == chunk_count
+        let end_headers: u8 = if last { 0x4 } else { 0 }
+        let chunk = block.slice(offset, end)
+        if mut_index == 0 {
+            conn.queue_frame(FRAME_HEADERS, end_stream_flag | end_headers, stream_id, chunk)
+        } else {
+            conn.queue_frame(FRAME_CONTINUATION, end_headers, stream_id, chunk)
+        }
+        offset = end
+        mut_index += 1
+    }
+    let stream = match conn.streams.lookup(stream_id) {
+        .Some(value) => value
+        .None => StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE)
+    }
+    match stream.state {
+        .Idle => {
+            if end_stream {
+                stream.state = StreamState.HalfClosedLocal
+            } else {
+                stream.state = StreamState.Open
+            }
+        }
+        .Open => {
+            if end_stream {
+                stream.state = StreamState.HalfClosedLocal
+            } else {
+                stream.state = StreamState.Open
+            }
+        }
+        .HalfClosedRemote => {
+            if end_stream {
+                stream.state = StreamState.Closed
+            }
+        }
+        _ => {}
+    }
+    conn.streams.insert(stream_id, stream)
+    .Ok(())
+}
+
+/// Allocates and starts a client/server-initiated stream.
+///
+/// # Errors
+/// Returns stream allocation or header validation errors.
+pub fn H2Connection.start_stream(
+    mut conn: H2Connection,
+    fields: Vec<HpackField>,
+    end_stream: bool,
+) -> Result<u32, H2Error> {
+    let id = conn.next_stream_id
+    if conn.next_stream_id > 0x7FFF_FFFD {
+        return .Err(.InvalidStreamId)
+    }
+    conn.next_stream_id += 2
+    conn.send_headers(id, fields, end_stream, false)?
+    .Ok(id)
+}
+
+/// Sends DATA respecting stream and connection flow-control windows.
+///
+/// # Errors
+/// Returns flow-control or stream-state errors.
+pub fn H2Connection.send_data(
+    mut conn: H2Connection,
+    stream_id: u32,
+    data: [u8],
+    end_stream: bool,
+) -> Result<(), H2Error> {
+    let stream = match conn.streams.lookup(stream_id) {
+        .Some(value) => value
+        .None => return .Err(.UnknownStream)
+    }
+    if stream.state == StreamState.Closed || stream.state == StreamState.HalfClosedLocal {
+        return .Err(.StreamClosed)
+    }
+    if data.len() > 2_147_483_647 {
+        return .Err(.FlowControlViolation)
+    }
+    let len = data.len().to_i32()
+    if len > stream.remote_window || len > conn.connection_remote_window {
+        return .Err(.FlowControlViolation)
+    }
+    stream.remote_window -= len
+    conn.connection_remote_window -= len
+    if end_stream {
+        if stream.state == StreamState.HalfClosedRemote {
+            stream.state = StreamState.Closed
+        } else {
+            stream.state = StreamState.HalfClosedLocal
+        }
+    }
+    conn.streams.insert(stream_id, stream)
+    let max_chunk = if conn.max_remote_frame_size < 1 { 1 } else { conn.max_remote_frame_size }
+    if data.len() == 0 {
+        conn.queue_frame(FRAME_DATA, if end_stream { 1 } else { 0 }, stream_id, Vec.new<u8>())
+        return .Ok(())
+    }
+    let offset: u64 = 0
+    while offset < data.len() {
+        let end = if offset + max_chunk > data.len() { data.len() } else { offset + max_chunk }
+        let last = end == data.len()
+        let flags: u8 = if end_stream && last { 1 } else { 0 }
+        let chunk = Vec.new<u8>()
+        chunk.push_bytes(data[offset..end])
+        conn.queue_frame(FRAME_DATA, flags, stream_id, chunk)
+        offset = end
+    }
+    .Ok(())
+}
+
+pub fn H2Connection.send_priority_update(
+    mut conn: H2Connection,
+    stream_id: u32,
+    priority: ExtensiblePriority,
+) {
+    let payload = Vec.new<u8>()
+    payload.push(((stream_id >> 24) & 0xFF).to_u8())
+    payload.push(((stream_id >> 16) & 0xFF).to_u8())
+    payload.push(((stream_id >> 8) & 0xFF).to_u8())
+    payload.push((stream_id & 0xFF).to_u8())
+    payload.push_bytes(std.bytes.of_str(priority.serialize()))
+    conn.queue_frame(FRAME_PRIORITY_UPDATE, 0, 0, payload)
+}
+
+priv fn H2Connection.queue_frame(
+    mut conn: H2Connection,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u32,
+    move payload: Vec<u8>,
+) {
+    match H2Frame.new(frame_type, flags, stream_id, payload) {
+        .Ok(frame) => conn.output.push_bytes(frame.serialize().view_of())
+        .Err(_) => {}
+    }
+}
+
+/// Feeds transport bytes and returns semantic events.
+///
+/// # Errors
+/// Returns connection-level protocol, HPACK, frame, flow-control, or state errors.
+pub fn H2Connection.receive(mut conn: H2Connection, input: [u8]) -> Result<Vec<H2Event>, H2Error> {
+    let start: u64 = 0
+    if conn.role == H2Role.Server && conn.preface_consumed < CLIENT_PREFACE.len() {
+        let consumed_now: u64 = 0
+        while consumed_now < input.len() && conn.preface_consumed < CLIENT_PREFACE.len() {
+            let expected = CLIENT_PREFACE[conn.preface_consumed]
+            if input[consumed_now] != expected {
+                return .Err(.InvalidHeaderBlock)
+            }
+            conn.preface_consumed += 1
+            consumed_now += 1
+        }
+        start = consumed_now
+    }
+    if start >= input.len() {
+        return .Ok(Vec.new<H2Event>())
+    }
+    let frames = conn.decoder.push(input[start..])?
+    let events = Vec.new<H2Event>()
+    for i in 0..frames.len() {
+        conn.process_frame(frames[i].clone(), mut events)?
+    }
+    .Ok(events)
+}
+
+priv fn H2Connection.process_frame(
+    mut conn: H2Connection,
+    frame: H2Frame,
+    mut events: Vec<H2Event>,
+) -> Result<(), H2Error> {
+    if !conn.peer_settings_received && frame.frame_type != FRAME_SETTINGS {
+        return .Err(.MissingSettingsPreface)
+    }
+    if conn.partial.is_some() && frame.frame_type != FRAME_CONTINUATION {
+        return .Err(.ContinuationExpected)
+    }
+    match frame.frame_type {
+        FRAME_SETTINGS => conn.process_settings(frame, mut events)
+        FRAME_PING => conn.process_ping(frame, mut events)
+        FRAME_HEADERS => conn.process_headers(frame, mut events)
+        FRAME_CONTINUATION => conn.process_continuation(frame, mut events)
+        FRAME_DATA => conn.process_data(frame, mut events)
+        FRAME_RST_STREAM => {
+            let stream = match conn.streams.lookup(frame.stream_id) {
+                .Some(value) => value
+                .None => StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE)
+            }
+            stream.state = StreamState.Closed
+            conn.streams.insert(frame.stream_id, stream)
+            let error_code = h2_read_u32(frame.payload.view_of(), 0)?
+            events.push(H2Event.StreamReset { stream_id: frame.stream_id, error_code: error_code })
+            .Ok(())
+        }
+        FRAME_GOAWAY => {
+            let last_stream_id = h2_read_u32(frame.payload.view_of(), 0)? & 0x7FFF_FFFF
+            let error_code = h2_read_u32(frame.payload.view_of(), 4)?
+            let debug = if frame.payload.len() > 8 {
+                frame.payload.slice(8, frame.payload.len())
+            } else {
+                Vec.new<u8>()
+            }
+            events.push(H2Event.GoAway {
+                last_stream_id: last_stream_id
+                error_code: error_code
+                debug: debug
+            })
+            .Ok(())
+        }
+        FRAME_WINDOW_UPDATE => conn.process_window_update(frame, mut events)
+        FRAME_PRIORITY_UPDATE => conn.process_priority_update(frame, mut events)
+        FRAME_PRIORITY | FRAME_PUSH_PROMISE => .Ok(())
+        _ => .Ok(())
+    }
+}
+
+priv fn H2Connection.process_settings(
+    mut conn: H2Connection,
+    frame: H2Frame,
+    mut events: Vec<H2Event>,
+) -> Result<(), H2Error> {
+    if frame.flags & 1 != 0 {
+        if frame.payload.len() != 0 {
+            return .Err(.InvalidSettings)
+        }
+        events.push(H2Event.SettingsAck)
+        return .Ok(())
+    }
+    let offset: u64 = 0
+    while offset + 6 <= frame.payload.len() {
+        let id = (frame.payload[offset].to_u16() << 8) | frame.payload[offset + 1].to_u16()
+        let value: u32 = (frame.payload[offset + 2].to_u32() << 24)
+            | (frame.payload[offset + 3].to_u32() << 16)
+            | (frame.payload[offset + 4].to_u32() << 8)
+            | frame.payload[offset + 5].to_u32()
+        if id == 0x1 {
+            if value.to_u64() != 4096 {
+                conn.pending_table_update = conn.hpack_encoder.set_table_size(value.to_u64())
+            }
+        } else if id == 0x4 {
+            if value > 2_147_483_647 {
+                return .Err(.InvalidSettings)
+            }
+        } else if id == 0x6 {
+            if value < 16_384 || value > 16_777_215 {
+                return .Err(.InvalidSettings)
+            }
+            conn.max_remote_frame_size = value.to_u64()
+        }
+        offset += 6
+    }
+    conn.peer_settings_received = true
+    conn.queue_frame(FRAME_SETTINGS, 1, 0, Vec.new<u8>())
+    events.push(H2Event.SettingsReceived)
+    .Ok(())
+}
+
+priv fn H2Connection.process_ping(
+    mut conn: H2Connection,
+    frame: H2Frame,
+    mut events: Vec<H2Event>,
+) -> Result<(), H2Error> {
+    if frame.payload.len() < 8 {
+        return .Err(.Truncated)
+    }
+    let opaque: [u8; 8] = [
+        frame.payload[0],
+        frame.payload[1],
+        frame.payload[2],
+        frame.payload[3],
+        frame.payload[4],
+        frame.payload[5],
+        frame.payload[6],
+        frame.payload[7],
+    ]
+    let is_ack = frame.flags & 1 != 0
+    if !is_ack {
+        let payload = Vec.new<u8>()
+        payload.push_bytes(opaque)
+        conn.queue_frame(FRAME_PING, 1, 0, payload)
+    }
+    events.push(H2Event.Ping(opaque, is_ack))
+    .Ok(())
+}
+
+priv fn H2Connection.process_headers(
+    mut conn: H2Connection,
+    frame: H2Frame,
+    mut events: Vec<H2Event>,
+) -> Result<(), H2Error> {
+    let end_stream = frame.flags & 1 != 0
+    let end_headers = frame.flags & 4 != 0
+    let padded = frame.flags & 8 != 0
+    let priority = frame.flags & 0x20 != 0
+    let mut_payload = frame.payload.view_of()
+    if padded {
+        if mut_payload.len() == 0 {
+            return .Err(.InvalidPadding)
+        }
+        let pad = mut_payload[0].to_u64()
+        if pad >= mut_payload.len() {
+            return .Err(.InvalidPadding)
+        }
+        mut_payload = mut_payload[1..mut_payload.len() - pad]
+    }
+    if priority {
+        if mut_payload.len() < 5 {
+            return .Err(.InvalidPriority)
+        }
+        mut_payload = mut_payload[5..]
+    }
+    let trailers = match conn.streams.lookup(frame.stream_id) {
+        .Some(value) => value.received_final_headers
+        .None => false
+    }
+    if end_headers {
+        conn.finish_header_block(frame.stream_id, mut_payload, end_stream, trailers, mut events)
+    } else {
+        conn.partial = .Some(PartialHeaders {
+            stream_id: frame.stream_id
+            end_stream: end_stream
+            trailers: trailers
+            fragments: std.slice.to_vec(mut_payload)
+        })
+        .Ok(())
+    }
+}
+
+priv fn H2Connection.process_continuation(
+    mut conn: H2Connection,
+    frame: H2Frame,
+    mut events: Vec<H2Event>,
+) -> Result<(), H2Error> {
+    let partial_in = match std.mem.take(mut conn.partial) {
+        .Some(value) => value
+        .None => return .Err(.UnexpectedContinuation)
+    }
+    if frame.stream_id != partial_in.stream_id {
+        return .Err(.UnexpectedContinuation)
+    }
+    partial_in.fragments.push_bytes(frame.payload.view_of())
+    if frame.flags & 4 != 0 {
+        conn.finish_header_block(
+            partial_in.stream_id,
+            partial_in.fragments.view_of(),
+            partial_in.end_stream,
+            partial_in.trailers,
+            mut events,
+        )
+    } else {
+        conn.partial = .Some(partial_in)
+        .Ok(())
+    }
+}
+
+priv fn H2Connection.finish_header_block(
+    mut conn: H2Connection,
+    stream_id: u32,
+    block: [u8],
+    end_stream: bool,
+    trailers: bool,
+    mut events: Vec<H2Event>,
+) -> Result<(), H2Error> {
+    match conn.streams.lookup(stream_id) {
+        .Some(existing) => {
+            if existing.state == StreamState.Closed || existing.state == StreamState.HalfClosedRemote {
+                return .Err(.StreamClosed)
+            }
+        }
+        .None => {}
+    }
+    if trailers && !end_stream {
+        return .Err(.InvalidHeaderBlock)
+    }
+    let fields = match conn.hpack_decoder.decode(block) {
+        .Ok(value) => value
+        .Err(_) => return .Err(.InvalidHeaderBlock)
+    }
+    validate_h2_headers(fields.view_of(), trailers, conn.receive_header_kind())?
+    if !conn.streams.contains(stream_id) {
+        let peer_initiated_parity_ok = if conn.role == H2Role.Server {
+            stream_id % 2 == 1
+        } else {
+            stream_id % 2 == 0
+        }
+        if !peer_initiated_parity_ok {
+            return .Err(.InvalidStreamParity)
+        }
+    }
+    let mut_is_informational = false
+    if !trailers && conn.receive_header_kind() == HeaderKind.Response {
+        match h2_field_value(fields.view_of(), b":status") {
+            .Some(status) => {
+                if status.len() > 0 && status[0] == '1' {
+                    mut_is_informational = true
+                }
+            }
+            .None => {}
+        }
+    }
+    let stream = match conn.streams.lookup(stream_id) {
+        .Some(value) => value
+        .None => StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE)
+    }
+    if !trailers && !mut_is_informational {
+        stream.received_final_headers = true
+    }
+    let state = stream.state
+    match state {
+        .Idle => {
+            if end_stream {
+                stream.state = StreamState.HalfClosedRemote
+            } else {
+                stream.state = StreamState.Open
+            }
+        }
+        .Open => {
+            if end_stream {
+                stream.state = StreamState.HalfClosedRemote
+            } else {
+                stream.state = StreamState.Open
+            }
+        }
+        .HalfClosedLocal => {
+            if end_stream {
+                stream.state = StreamState.Closed
+            } else {
+                stream.state = StreamState.HalfClosedLocal
+            }
+        }
+        _ => {}
+    }
+    conn.streams.insert(stream_id, stream)
+    events.push(H2Event.Headers {
+        stream_id: stream_id
+        fields: fields
+        end_stream: end_stream
+        trailers: trailers
+    })
+    .Ok(())
+}
+
+priv fn H2Connection.process_data(
+    mut conn: H2Connection,
+    frame: H2Frame,
+    mut events: Vec<H2Event>,
+) -> Result<(), H2Error> {
+    if frame.payload.len() > 2_147_483_647 {
+        return .Err(.FlowControlViolation)
+    }
+    let accounted_len = frame.payload.len().to_i32()
+    let mut_payload = frame.payload.view_of()
+    if frame.flags & 8 != 0 {
+        if mut_payload.len() == 0 {
+            return .Err(.InvalidPadding)
+        }
+        let pad = mut_payload[0].to_u64()
+        if pad >= mut_payload.len() {
+            return .Err(.InvalidPadding)
+        }
+        mut_payload = mut_payload[1..mut_payload.len() - pad]
+    }
+    if accounted_len > conn.connection_local_window {
+        return .Err(.FlowControlViolation)
+    }
+    conn.connection_local_window -= accounted_len
+    let stream = match conn.streams.lookup(frame.stream_id) {
+        .Some(value) => value
+        .None => return .Err(.UnknownStream)
+    }
+    if stream.state == StreamState.Closed || stream.state == StreamState.HalfClosedRemote {
+        return .Err(.StreamClosed)
+    }
+    if accounted_len > stream.local_window {
+        return .Err(.FlowControlViolation)
+    }
+    stream.local_window -= accounted_len
+    let end_stream = frame.flags & 1 != 0
+    if end_stream {
+        if stream.state == StreamState.HalfClosedLocal {
+            stream.state = StreamState.Closed
+        } else {
+            stream.state = StreamState.HalfClosedRemote
+        }
+    }
+    conn.streams.insert(frame.stream_id, stream)
+    events.push(H2Event.Data {
+        stream_id: frame.stream_id
+        data: std.slice.to_vec(mut_payload)
+        end_stream: end_stream
+        wire_len: frame.payload.len().to_u32()
+    })
+    .Ok(())
+}
+
+/// Releases receive-window credit after the application has consumed
+/// `byte_count` bytes of stream data, emitting WINDOW_UPDATE frames.
+///
+/// # Errors
+/// Returns errors for unknown streams or out-of-range counts.
+pub fn H2Connection.release_incoming_data(
+    mut conn: H2Connection,
+    stream_id: u32,
+    byte_count: u32,
+) -> Result<(), H2Error> {
+    if byte_count == 0 || byte_count > 0x7FFF_FFFF {
+        return .Err(.InvalidWindowIncrement)
+    }
+    let increment = byte_count.to_i32()
+    conn.connection_local_window = h2_sat_add_i32(conn.connection_local_window, increment)
+    let existing = conn.streams.lookup(stream_id)
+    match existing {
+        .Some(info) => {
+            let stream = info
+            stream.local_window = h2_sat_add_i32(stream.local_window, increment)
+            conn.streams.insert(stream_id, stream)
+        }
+        .None => {}
+    }
+    let payload = Vec.new<u8>()
+    payload.push(((byte_count >> 24) & 0xFF).to_u8())
+    payload.push(((byte_count >> 16) & 0xFF).to_u8())
+    payload.push(((byte_count >> 8) & 0xFF).to_u8())
+    payload.push((byte_count & 0xFF).to_u8())
+    conn.queue_frame(FRAME_WINDOW_UPDATE, 0, 0, payload.clone())
+    conn.queue_frame(FRAME_WINDOW_UPDATE, 0, stream_id, payload)
+    .Ok(())
+}
+
+priv fn h2_sat_add_i32(a: i32, b: i32) -> i32 {
+    let sum: i64 = a.to_i64() + b.to_i64()
+    if sum > 2_147_483_647 {
+        return 2_147_483_647
+    }
+    if sum < -2_147_483_648 {
+        return -2_147_483_648
+    }
+    sum.to_i32()
+}
+
+priv fn H2Connection.process_window_update(
+    mut conn: H2Connection,
+    frame: H2Frame,
+    mut events: Vec<H2Event>,
+) -> Result<(), H2Error> {
+    let increment = h2_read_u32(frame.payload.view_of(), 0)? & 0x7FFF_FFFF
+    if increment == 0 {
+        return .Err(.InvalidWindowIncrement)
+    }
+    let inc_i32 = increment.to_i32()
+    if frame.stream_id == 0 {
+        let next: i64 = conn.connection_remote_window.to_i64() + inc_i32.to_i64()
+        if next > 2_147_483_647 {
+            return .Err(.FlowControlViolation)
+        }
+        conn.connection_remote_window = next.to_i32()
+    } else {
+        let existing = conn.streams.lookup(frame.stream_id)
+        match existing {
+            .Some(info) => {
+                let stream = info
+                let next: i64 = stream.remote_window.to_i64() + inc_i32.to_i64()
+                if next > 2_147_483_647 {
+                    return .Err(.FlowControlViolation)
+                }
+                stream.remote_window = next.to_i32()
+                conn.streams.insert(frame.stream_id, stream)
+            }
+            .None => {}
+        }
+    }
+    events.push(H2Event.WindowUpdate { stream_id: frame.stream_id, increment: increment })
+    .Ok(())
+}
+
+priv fn H2Connection.process_priority_update(
+    mut conn: H2Connection,
+    frame: H2Frame,
+    mut events: Vec<H2Event>,
+) -> Result<(), H2Error> {
+    let prioritized = h2_read_u32(frame.payload.view_of(), 0)? & 0x7FFF_FFFF
+    let rest = if frame.payload.len() > 4 { frame.payload[4..] } else { frame.payload[0..0] }
+    let text = std.text.from_utf8_slice(rest) catch {
+        _ => return .Err(.InvalidPriorityUpdate)
+    }
+    let priority = match ExtensiblePriority.parse(text) {
+        .Some(value) => value
+        .None => return .Err(.InvalidPriorityUpdate)
+    }
+    events.push(H2Event.PriorityUpdate { stream_id: prioritized, priority: priority })
+    .Ok(())
+}
+
+priv fn h2_read_u32(input: [u8], offset: u64) -> Result<u32, H2Error> {
+    if offset + 4 > input.len() {
+        return .Err(.Truncated)
+    }
+    let value: u32 = (input[offset].to_u32() << 24)
+        | (input[offset + 1].to_u32() << 16)
+        | (input[offset + 2].to_u32() << 8)
+        | input[offset + 3].to_u32()
+    .Ok(value)
+}
+
+/// Whether a header block is a request or a response — pseudo-header rules
+/// differ fundamentally between the two (RFC 9113 §8.3.1 vs §8.3.2).
+@derive(Copy, Eq)
+pub enum HeaderKind {
+    Request
+    Response
+}
+
+priv fn h2_field_value(fields: [HpackField], name: [u8]) -> Option<Vec<u8>> {
+    for i in 0..fields.len() {
+        if std.slice.eq(fields[i].name.view_of(), name) {
+            return .Some(fields[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// RFC 9113 §8.2.1 field value character validation: forbids NUL, CR, LF,
+/// other C0 controls except HTAB, DEL, and leading/trailing SP or HTAB.
+priv fn is_valid_h2_field_value(value: [u8]) -> bool {
+    if value.len() == 0 {
+        return true
+    }
+    if value[0] == ' ' || value[0] == '\t' {
+        return false
+    }
+    if value[value.len() - 1] == ' ' || value[value.len() - 1] == '\t' {
+        return false
+    }
+    for i in 0..value.len() {
+        let b = value[i]
+        if !(b == 0x09 || (b >= 0x20 && b <= 0x7E) || b >= 0x80) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn h2_bytes_eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+
+priv fn h2_bytes_eq_str(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_h2_headers(fields: [HpackField], trailers: bool, kind: HeaderKind) -> Result<(), H2Error> {
+    let regular = false
+    let seen = Vec.new<Vec<u8>>()
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if field.name.len() == 0 {
+            return .Err(.InvalidHeaderBlock)
+        }
+        for j in 0..field.name.len() {
+            let b = field.name[j]
+            if b >= 'A' && b <= 'Z' {
+                return .Err(.UppercaseHeaderName)
+            }
+        }
+        if !is_valid_h2_field_value(field.value.view_of()) {
+            return .Err(.InvalidHeaderBlock)
+        }
+        if h2_bytes_eq_str(field.name.view_of(), "connection")
+            || h2_bytes_eq_str(field.name.view_of(), "keep-alive")
+            || h2_bytes_eq_str(field.name.view_of(), "proxy-connection")
+            || h2_bytes_eq_str(field.name.view_of(), "transfer-encoding")
+            || h2_bytes_eq_str(field.name.view_of(), "upgrade")
+        {
+            return .Err(.ConnectionHeaderForbidden)
+        }
+        if h2_bytes_eq_str(field.name.view_of(), "te")
+            && !h2_bytes_eq_ignore_ascii_case(field.value.view_of(), b"trailers")
+        {
+            return .Err(.InvalidTeHeader)
+        }
+        if field.name[0] == ':' {
+            if trailers || regular {
+                return .Err(.PseudoHeaderAfterRegular)
+            }
+            for j in 0..seen.len() {
+                if std.slice.eq(seen[j].view_of(), field.name.view_of()) {
+                    return .Err(.DuplicatePseudoHeader)
+                }
+            }
+            seen.push(field.name.clone())
+            if !(h2_bytes_eq_str(field.name.view_of(), ":method")
+                || h2_bytes_eq_str(field.name.view_of(), ":scheme")
+                || h2_bytes_eq_str(field.name.view_of(), ":authority")
+                || h2_bytes_eq_str(field.name.view_of(), ":path")
+                || h2_bytes_eq_str(field.name.view_of(), ":status")
+                || h2_bytes_eq_str(field.name.view_of(), ":protocol"))
+            {
+                return .Err(.InvalidPseudoHeader)
+            }
+        } else {
+            for j in 0..field.name.len() {
+                if !is_tchar(field.name[j]) {
+                    return .Err(.InvalidHeaderBlock)
+                }
+            }
+            regular = true
+        }
+    }
+    if trailers {
+        return .Ok(())
+    }
+    match kind {
+        .Request => {
+            if h2_field_value(fields, b":status").is_some() {
+                return .Err(.InvalidPseudoHeader)
+            }
+            let method = match h2_field_value(fields, b":method") {
+                .Some(value) => value
+                .None => return .Err(.InvalidPseudoHeader)
+            }
+            let has_scheme = h2_field_value(fields, b":scheme").is_some()
+            let has_path = h2_field_value(fields, b":path").is_some()
+            let has_protocol = h2_field_value(fields, b":protocol").is_some()
+            if std.slice.eq(method.view_of(), b"CONNECT") && !has_protocol {
+                if has_scheme || has_path {
+                    return .Err(.InvalidPseudoHeader)
+                }
+                if h2_field_value(fields, b":authority").is_none() {
+                    return .Err(.InvalidPseudoHeader)
+                }
+            } else {
+                if !has_scheme || !has_path {
+                    return .Err(.InvalidPseudoHeader)
+                }
+            }
+        }
+        .Response => {
+            if h2_field_value(fields, b":method").is_some()
+                || h2_field_value(fields, b":scheme").is_some()
+                || h2_field_value(fields, b":authority").is_some()
+                || h2_field_value(fields, b":path").is_some()
+                || h2_field_value(fields, b":protocol").is_some()
+            {
+                return .Err(.InvalidPseudoHeader)
+            }
+            let status = match h2_field_value(fields, b":status") {
+                .Some(value) => value
+                .None => return .Err(.InvalidPseudoHeader)
+            }
+            if status.len() != 3 {
+                return .Err(.InvalidStatusValue)
+            }
+            for j in 0..status.len() {
+                if status[j] < '0' || status[j] > '9' {
+                    return .Err(.InvalidStatusValue)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn h2_make_field(name: str, value: str) -> HpackField {
+    let n = std.bytes.of_str(name)
+    let v = std.bytes.of_str(value)
+    HpackField.new(n.view_of(), v.view_of())
+}
+
+/// Builds RFC 9113 request pseudo-headers plus regular headers. `:protocol` enables
+/// RFC 8441 Extended CONNECT when the client and server SETTINGS_ENABLE_CONNECT_PROTOCOL permit it.
+pub fn request_headers(
+    method: str,
+    scheme: str,
+    authority: str,
+    path: str,
+    protocol: Option<str>,
+) -> Vec<HpackField> {
+    let out = Vec.new<HpackField>()
+    out.push(h2_make_field(":method", method))
+    out.push(h2_make_field(":scheme", scheme))
+    out.push(h2_make_field(":authority", authority))
+    out.push(h2_make_field(":path", path))
+    match protocol {
+        .Some(value) => out.push(h2_make_field(":protocol", value))
+        .None => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Ported unit tests from crates/ae-net/src/h2.rs.
+// ---------------------------------------------------------------------------
+
+priv fn h2_test_bytes(xs: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(xs)
+    out
+}
+
+priv fn server_after_preface() -> Result<H2Connection, H2Error> {
+    let conn = H2Connection.new(H2Role.Server)
+    let wire = Vec.new<u8>()
+    wire.push_bytes(CLIENT_PREFACE)
+    let settings = H2Frame {
+        frame_type: FRAME_SETTINGS
+        flags: 0
+        stream_id: 0
+        payload: Vec.new<u8>()
+    }
+    wire.push_bytes(settings.serialize().view_of())
+    let ignored = conn.receive(wire.view_of())?
+    .Ok(conn)
+}
+
+priv fn headers_frame(stream_id: u32, fields: [HpackField]) -> H2Frame {
+    let enc = HpackEncoder.new(4096)
+    H2Frame {
+        frame_type: FRAME_HEADERS
+        flags: 0x4
+        stream_id: stream_id
+        payload: enc.encode(fields)
+    }
+}
+
+priv fn h2_find_data(events: [H2Event]) -> Option<Vec<u8>> {
+    for i in 0..events.len() {
+        match events[i] {
+            .Data { data, .. } => return .Some(data.clone())
+            _ => {}
+        }
+    }
+    .None
+}
+
+test "h2 frame round trip and validation" {
+    let frame = H2Frame.new(FRAME_PING, 0, 0, h2_test_bytes(b"12345678"))?
+    let wire = frame.serialize()
+    let decoder = H2FrameDecoder.new(16_384)
+    let frames = decoder.push(wire.view_of())?
+    assert frames.len() == 1
+    assert frames[0] == frame
+    let empty_headers = H2Frame.new(FRAME_HEADERS, 0, 0, Vec.new<u8>())?
+    assert empty_headers.validate(16_384).is_err()
+}
+
+test "h2 priority parsing and serializing" {
+    match ExtensiblePriority.new(0, true) {
+        .Some(p) => assert p.serialize() == "u=0, i"
+        .None => assert false
+    }
+    match ExtensiblePriority.new(3, false) {
+        .Some(p) => assert p.serialize() == "u=3"
+        .None => assert false
+    }
+    assert ExtensiblePriority.parse("u=1, i") == ExtensiblePriority.new(1, true)
+    assert ExtensiblePriority.parse("u=1, i=?1") == ExtensiblePriority.new(1, true)
+    assert ExtensiblePriority.parse("u=2, i=?0") == ExtensiblePriority.new(2, false)
+    assert ExtensiblePriority.parse("u=5, x-future=1") == ExtensiblePriority.new(5, false)
+    assert ExtensiblePriority.parse("u=8") == ExtensiblePriority.new(3, false)
+    assert ExtensiblePriority.parse("u=abc") == ExtensiblePriority.new(3, false)
+    assert ExtensiblePriority.parse("u=8, i") == ExtensiblePriority.new(3, true)
+    assert ExtensiblePriority.parse("u=1, i=2") == ExtensiblePriority.new(1, false)
+    assert ExtensiblePriority.new(8, false) == .None
+}
+
+test "h2 live loopback h2 get round trip" {
+    let server = H2Connection.new(H2Role.Server)
+    let client = H2Connection.new(H2Role.Client)
+    let client_initial = client.take_output()
+    let ignored = server.receive(client_initial.view_of())?
+    let server_out = server.take_output()
+    let client_events = client.receive(server_out.view_of())?
+    assert client_events.len() > 0
+    let client_ack = client.take_output()
+    let ignored2 = server.receive(client_ack.view_of())?
+    let id = client.start_stream(request_headers("GET", "http", "loopback", "/live", .None), false)?
+    let request_wire = client.take_output()
+    let server_events = server.receive(request_wire.view_of())?
+    let mut_stream: Option<u32> = .None
+    for i in 0..server_events.len() {
+        match server_events[i] {
+            .Headers { stream_id, fields, .. } => {
+                for j in 0..fields.len() {
+                    if std.slice.eq(fields[j].name.view_of(), b":method")
+                        && std.slice.eq(fields[j].value.view_of(), b"GET")
+                    {
+                        mut_stream = .Some(stream_id)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let stream_id = match mut_stream {
+        .Some(value) => value
+        .None => {
+            assert false
+            id
+        }
+    }
+    let body = h2_test_bytes(b"aux-h2-live")
+    let resp_fields = Vec.new<HpackField>()
+    resp_fields.push(HpackField.new(b":status", b"200"))
+    resp_fields.push(HpackField.new(b"content-length", b"12"))
+    server.send_headers(stream_id, resp_fields, false, false)?
+    server.send_data(stream_id, body.view_of(), true)?
+    let response_wire = server.take_output()
+    let response_events = client.receive(response_wire.view_of())?
+    let mut_ok = false
+    let received_body = Vec.new<u8>()
+    for i in 0..response_events.len() {
+        match response_events[i] {
+            .Headers { stream_id: sid, fields, .. } => {
+                if sid == id {
+                    for j in 0..fields.len() {
+                        if std.slice.eq(fields[j].name.view_of(), b":status")
+                            && std.slice.eq(fields[j].value.view_of(), b"200")
+                        {
+                            mut_ok = true
+                        }
+                    }
+                }
+            }
+            .Data { stream_id: sid, data, .. } => {
+                if sid == id {
+                    received_body.push_bytes(data.view_of())
+                }
+            }
+            _ => {}
+        }
+    }
+    assert mut_ok
+    assert received_body == body
+}
+
+test "h2 priority update frame uses stream zero rfc9218" {
+    let conn = H2Connection.new(H2Role.Client)
+    let priority = match ExtensiblePriority.new(1, true) {
+        .Some(value) => value
+        .None => return
+    }
+    conn.send_priority_update(3, priority)
+    let wire = conn.take_output()
+    let frame_bytes = wire.slice(CLIENT_PREFACE.len(), wire.len())
+    let decoder = H2FrameDecoder.new(16_384)
+    let frames = decoder.push(frame_bytes.view_of())?
+    let mut_found: Option<H2Frame> = .None
+    for i in 0..frames.len() {
+        if frames[i].frame_type == FRAME_PRIORITY_UPDATE {
+            mut_found = .Some(frames[i].clone())
+        }
+    }
+    let frame = match mut_found {
+        .Some(value) => value
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert frame.stream_id == 0
+    assert (h2_read_u32(frame.payload.view_of(), 0)? & 0x7FFF_FFFF) == 3
+    assert frame.validate(16_384).is_ok()
+    let bad = H2Frame.new(FRAME_PRIORITY_UPDATE, 0, 3, h2_test_bytes([0, 0, 0, 3]))?
+    assert bad.validate(16_384).is_err()
+}
+
+test "h2 fragmented headers set end headers only on final fragment" {
+    let conn = H2Connection.new(H2Role.Client)
+    conn.max_remote_frame_size = 16
+    let fields = request_headers("GET", "https", "example.com", "/", .None)
+    let pad = Vec.new<u8>()
+    for _ in 0..64 {
+        pad.push('a')
+    }
+    fields.push(HpackField.new(b"x-pad", pad.view_of()))
+    conn.send_headers(1, fields, false, false)?
+    let wire = conn.take_output()
+    let decoder = H2FrameDecoder.new(16_384)
+    let frames = decoder.push(wire.slice(CLIENT_PREFACE.len(), wire.len()).view_of())?
+    let header_frames = Vec.new<H2Frame>()
+    for i in 0..frames.len() {
+        if frames[i].frame_type == FRAME_HEADERS || frames[i].frame_type == FRAME_CONTINUATION {
+            header_frames.push(frames[i].clone())
+        }
+    }
+    assert header_frames.len() > 1
+    assert header_frames[0].frame_type == FRAME_HEADERS
+    assert (header_frames[0].flags & 0x4) == 0
+    for i in 1..header_frames.len() - 1 {
+        assert header_frames[i].frame_type == FRAME_CONTINUATION
+        assert (header_frames[i].flags & 0x4) == 0
+    }
+    let last = header_frames[header_frames.len() - 1]
+    assert last.frame_type == FRAME_CONTINUATION
+    assert (last.flags & 0x4) != 0
+}
+
+test "h2 pseudo headers enforce role rules" {
+    let incomplete = Vec.new<HpackField>()
+    incomplete.push(HpackField.new(b":method", b"GET"))
+    incomplete.push(HpackField.new(b":path", b"/"))
+    let server = H2Connection.new(H2Role.Server)
+    let wire = h2_test_bytes(CLIENT_PREFACE)
+    let enc = HpackEncoder.new(4096)
+    let block = enc.encode(incomplete.view_of())
+    let frame = H2Frame {
+        frame_type: FRAME_HEADERS
+        flags: 0x4
+        stream_id: 1
+        payload: block
+    }
+    wire.push_bytes(frame.serialize().view_of())
+    assert server.receive(wire.view_of()).is_err()
+
+    let client2 = H2Connection.new(H2Role.Client)
+    let enc2 = HpackEncoder.new(4096)
+    let bad_response = Vec.new<HpackField>()
+    bad_response.push(HpackField.new(b"content-length", b"0"))
+    let frame2 = H2Frame {
+        frame_type: FRAME_HEADERS
+        flags: 0x4
+        stream_id: 1
+        payload: enc2.encode(bad_response.view_of())
+    }
+    assert client2.receive(frame2.serialize().view_of()).is_err()
+
+    let connect_bad = Vec.new<HpackField>()
+    connect_bad.push(HpackField.new(b":method", b"CONNECT"))
+    connect_bad.push(HpackField.new(b":scheme", b"https"))
+    connect_bad.push(HpackField.new(b":authority", b"example.com:443"))
+    connect_bad.push(HpackField.new(b":path", b"/"))
+    let client3 = H2Connection.new(H2Role.Client)
+    assert client3.send_headers(1, connect_bad, false, false).is_err()
+
+    let connect_ok = Vec.new<HpackField>()
+    connect_ok.push(HpackField.new(b":method", b"CONNECT"))
+    connect_ok.push(HpackField.new(b":authority", b"example.com:443"))
+    let client4 = H2Connection.new(H2Role.Client)
+    assert client4.send_headers(1, connect_ok, false, false).is_ok()
+}
+
+test "h2 flow control counts padding and preserves backpressure" {
+    let conn = H2Connection.new(H2Role.Server)
+    let wire = h2_test_bytes(CLIENT_PREFACE)
+    let settings_frame = H2Frame {
+        frame_type: FRAME_SETTINGS
+        flags: 0
+        stream_id: 0
+        payload: Vec.new<u8>()
+    }
+    wire.push_bytes(settings_frame.serialize().view_of())
+    let fields = request_headers("GET", "https", "example.com", "/", .None)
+    let enc = HpackEncoder.new(4096)
+    let headers = H2Frame {
+        frame_type: FRAME_HEADERS
+        flags: 0x4
+        stream_id: 1
+        payload: enc.encode(fields.view_of())
+    }
+    wire.push_bytes(headers.serialize().view_of())
+    let ignored = conn.receive(wire.view_of())?
+
+    let before_conn = conn.connection_local_window
+    let payload = Vec.new<u8>()
+    payload.push(10)
+    payload.push('a')
+    payload.push('b')
+    for _ in 0..10 {
+        payload.push(0)
+    }
+    let data_frame = H2Frame {
+        frame_type: FRAME_DATA
+        flags: 0x8
+        stream_id: 1
+        payload: payload
+    }
+    let events = conn.receive(data_frame.serialize().view_of())?
+    assert before_conn - conn.connection_local_window == 13
+    let data = match h2_find_data(events.view_of()) {
+        .Some(value) => value
+        .None => Vec.new<u8>()
+    }
+    assert std.slice.eq(data.view_of(), b"ab")
+    assert conn.connection_local_window == before_conn - 13
+    conn.release_incoming_data(1, 13)?
+    assert conn.connection_local_window == before_conn
+}
+
+test "h2 first frame must be settings" {
+    let server = H2Connection.new(H2Role.Server)
+    let wire = h2_test_bytes(CLIENT_PREFACE)
+    let fields = request_headers("GET", "https", "example.com", "/", .None)
+    wire.push_bytes(headers_frame(1, fields.view_of()).serialize().view_of())
+    let result = server.receive(wire.view_of())
+    match result {
+        .Err(e) => assert e == H2Error.MissingSettingsPreface
+        .Ok(_) => assert false
+    }
+    let client = H2Connection.new(H2Role.Client)
+    let ignored = client.take_output()
+    let ping = H2Frame {
+        frame_type: FRAME_PING
+        flags: 0
+        stream_id: 0
+        payload: h2_test_bytes([0, 0, 0, 0, 0, 0, 0, 0])
+    }
+    let result2 = client.receive(ping.serialize().view_of())
+    match result2 {
+        .Err(e) => assert e == H2Error.MissingSettingsPreface
+        .Ok(_) => assert false
+    }
+}
+
+test "h2 te values other than trailers are rejected" {
+    let server = server_after_preface()?
+    let fields = request_headers("GET", "https", "example.com", "/", .None)
+    fields.push(HpackField.new(b"te", b"chunked"))
+    let result = server.receive(headers_frame(1, fields.view_of()).serialize().view_of())
+    match result {
+        .Err(e) => assert e == H2Error.InvalidTeHeader
+        .Ok(_) => assert false
+    }
+    let server2 = server_after_preface()?
+    let fields2 = request_headers("GET", "https", "example.com", "/", .None)
+    fields2.push(HpackField.new(b"te", b"trailers"))
+    assert server2.receive(headers_frame(1, fields2.view_of()).serialize().view_of()).is_ok()
+}
+
+test "h2 non numeric status is rejected" {
+    let bads = Vec.new<Vec<u8>>()
+    bads.push(h2_test_bytes(b"20x"))
+    bads.push(h2_test_bytes(b"20"))
+    bads.push(h2_test_bytes(b"2000"))
+    bads.push(h2_test_bytes(b"abc"))
+    for i in 0..bads.len() {
+        let client = H2Connection.new(H2Role.Client)
+        let ignored = client.take_output()
+        let settings = H2Frame {
+            frame_type: FRAME_SETTINGS
+            flags: 0
+            stream_id: 0
+            payload: Vec.new<u8>()
+        }
+        let ignored2 = client.receive(settings.serialize().view_of())?
+        let fields = Vec.new<HpackField>()
+        fields.push(HpackField.new(b":status", bads[i].view_of()))
+        client.streams.insert(1, StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE))
+        let result = client.receive(headers_frame(1, fields.view_of()).serialize().view_of())
+        match result {
+            .Err(e) => assert e == H2Error.InvalidStatusValue
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "h2 new stream parity is enforced" {
+    let server = server_after_preface()?
+    let fields = request_headers("GET", "https", "example.com", "/", .None)
+    let result = server.receive(headers_frame(2, fields.view_of()).serialize().view_of())
+    match result {
+        .Err(e) => assert e == H2Error.InvalidStreamParity
+        .Ok(_) => assert false
+    }
+    let server2 = server_after_preface()?
+    assert server2.receive(headers_frame(1, fields.view_of()).serialize().view_of()).is_ok()
+}
+
+test "h2 send data chunks to peer max frame size" {
+    let client = H2Connection.new(H2Role.Client)
+    let ignored = client.take_output()
+    let payload = Vec.new<u8>()
+    payload.push_bytes([0x00, 0x06])
+    payload.push_bytes([0x00, 0x00, 0x40, 0x00])
+    let settings = H2Frame {
+        frame_type: FRAME_SETTINGS
+        flags: 0
+        stream_id: 0
+        payload: payload
+    }
+    let ignored2 = client.receive(settings.serialize().view_of())?
+    client.streams.insert(1, StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE))
+    let data = Vec.new<u8>()
+    for _ in 0..40_000 {
+        data.push('x')
+    }
+    client.send_data(1, data.view_of(), true)?
+    let bytes = client.take_output()
+    let decoder = H2FrameDecoder.new(16_384)
+    let all_frames = decoder.push(bytes.view_of())?
+    let frames = Vec.new<H2Frame>()
+    for i in 0..all_frames.len() {
+        if all_frames[i].frame_type == FRAME_DATA {
+            frames.push(all_frames[i].clone())
+        }
+    }
+    assert frames.len() == 3
+    assert frames[0].payload.len() == 16_384
+    assert frames[0].flags == 0
+    assert frames[2].payload.len() == 7232
+    assert frames[2].flags == 1
+}
+
+test "h2 data on half closed remote stream is rejected" {
+    let server = server_after_preface()?
+    let fields = request_headers("GET", "https", "example.com", "/", .None)
+    let frame = headers_frame(1, fields.view_of())
+    frame.flags |= 0x1
+    let ignored = server.receive(frame.serialize().view_of())?
+    let data = H2Frame {
+        frame_type: FRAME_DATA
+        flags: 0
+        stream_id: 1
+        payload: h2_test_bytes(b"late")
+    }
+    let result = server.receive(data.serialize().view_of())
+    match result {
+        .Err(e) => assert e == H2Error.StreamClosed
+        .Ok(_) => assert false
+    }
+}
+
+test "h2 rejects crlf nul invalid names and leading trailing ws in headers" {
+    let bad_cases = Vec.new<(Vec<u8>, Vec<u8>)>()
+    bad_cases.push((h2_test_bytes(b"x-evil"), h2_test_bytes(b"ok
+Set-Cookie: smuggled=1")))
+    bad_cases.push((h2_test_bytes(b"x-nul"), h2_test_bytes(b"abc def")))
+    bad_cases.push((h2_test_bytes(b"x-lead"), h2_test_bytes(b" leading")))
+    bad_cases.push((h2_test_bytes(b"x-trail"), h2_test_bytes(b"trailing ")))
+    bad_cases.push((h2_test_bytes(b"bad name
+"), h2_test_bytes(b"v")))
+    bad_cases.push((h2_test_bytes(b"bad space"), h2_test_bytes(b"v")))
+    bad_cases.push((h2_test_bytes(b"X-Upper"), h2_test_bytes(b"v")))
+    for i in 0..bad_cases.len() {
+        let server = server_after_preface()?
+        let fields = request_headers("GET", "https", "example.com", "/", .None)
+        fields.push(HpackField.new(bad_cases[i].0.view_of(), bad_cases[i].1.view_of()))
+        let res = server.receive(headers_frame(1, fields.view_of()).serialize().view_of())
+        assert res.is_err()
+    }
+}
+
+test "h2 rst stream closes stream and rejects subsequent data and headers" {
+    let server = server_after_preface()?
+    let fields = request_headers("POST", "https", "example.com", "/upload", .None)
+    let ignored = server.receive(headers_frame(1, fields.view_of()).serialize().view_of())?
+    let rst = H2Frame.new(FRAME_RST_STREAM, 0, 1, h2_test_bytes([0, 0, 0, 0]))?
+    let ignored2 = server.receive(rst.serialize().view_of())?
+    let data = H2Frame.new(FRAME_DATA, 0x1, 1, h2_test_bytes(b"after-rst"))?
+    match server.receive(data.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.StreamClosed
+        .Ok(_) => assert false
+    }
+    match server.receive(headers_frame(1, fields.view_of()).serialize().view_of()) {
+        .Err(e) => assert e == H2Error.StreamClosed
+        .Ok(_) => assert false
+    }
+}
+
+test "h2 valid response trailers accepted and second headers after end stream rejected" {
+    let client = H2Connection.new(H2Role.Client)
+    let ignored = client.take_output()
+    let sid = client.start_stream(request_headers("GET", "https", "example.com", "/grpc", .None), true)?
+    let ignored2 = client.take_output()
+    let enc = HpackEncoder.new(4096)
+    let wire = H2Frame.new(FRAME_SETTINGS, 0, 0, Vec.new<u8>())?.serialize()
+    let resp_hdrs = Vec.new<HpackField>()
+    resp_hdrs.push(HpackField.new(b":status", b"200"))
+    wire.push_bytes(H2Frame.new(FRAME_HEADERS, 0x4, sid, enc.encode(resp_hdrs.view_of()))?.serialize().view_of())
+    wire.push_bytes(H2Frame.new(FRAME_DATA, 0x0, sid, h2_test_bytes(b"payload"))?.serialize().view_of())
+    let trailers = Vec.new<HpackField>()
+    trailers.push(HpackField.new(b"grpc-status", b"0"))
+    wire.push_bytes(H2Frame.new(FRAME_HEADERS, 0x5, sid, enc.encode(trailers.view_of()))?.serialize().view_of())
+    let events = client.receive(wire.view_of())?
+    let mut_found = false
+    for i in 0..events.len() {
+        match events[i] {
+            .Headers { stream_id, end_stream, trailers: tr, .. } => {
+                if stream_id == sid && end_stream && tr {
+                    mut_found = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert mut_found
+
+    let server = server_after_preface()?
+    let req = request_headers("GET", "https", "example.com", "/", .None)
+    let f1 = headers_frame(1, req.view_of())
+    f1.flags |= 0x1
+    let ignored3 = server.receive(f1.serialize().view_of())?
+    match server.receive(f1.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.StreamClosed
+        .Ok(_) => assert false
+    }
+}
+
+test "h2 continuation size bound is frame malformation not a block cap" {
+    let server = server_after_preface()?
+    let payload = Vec.new<u8>()
+    for _ in 0..16_384 {
+        payload.push(0x82)
+    }
+    let start = H2Frame.new(FRAME_HEADERS, 0x0, 1, payload.clone())?
+    let ignored = server.receive(start.serialize().view_of())?
+    for _ in 0..16 {
+        let cont = H2Frame.new(FRAME_CONTINUATION, 0x0, 1, payload.clone())?
+        let ignored2 = server.receive(cont.serialize().view_of())?
+    }
+    let over: [u8; 9] = [0x00, 0x40, 0x01, FRAME_CONTINUATION, 0x00, 0, 0, 0, 1]
+    match server.receive(over) {
+        .Err(e) => assert e == H2Error.FrameTooLarge
+        .Ok(_) => assert false
+    }
+}

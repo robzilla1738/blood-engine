@@ -1,0 +1,923 @@
+namespace ae.regex
+
+// Prioritized NFA for patterns without backreferences.
+//
+// Spec: ECMA-262 §22.2.2 (pattern matching is leftmost-first, with greedy
+// quantifiers tried before their shorter alternatives). A failure memo keyed
+// by `(state, code-unit index)` makes the search linear in the input for a
+// fixed pattern: without backreferences, whether a state can match from an
+// index does not depend on the capture history. Success is not memoized, so
+// the first successful path keeps ECMAScript priority. An epsilon re-entry
+// at the same `(state, index)` is skipped while that state is still on the
+// stack; it is not recorded as a permanent failure.
+//
+// Quantifiers wider than `UNROLL_LIMIT` copies are declined (`None`) so the
+// caller can run the explicit-stack backtracker instead of expanding the
+// automaton into an input-independent blow-up.
+
+/// Copies of a quantifier body the NFA is willing to unroll. Wider bodies
+/// decline to the backtracker, which counts repetitions without cloning states.
+priv const UNROLL_LIMIT: u32 = 16
+
+priv enum Pred {
+    Char(u32)
+    Dot
+    Class(Class)
+}
+
+priv enum State {
+    Accept
+    Jump(u32)
+    Split(Vec<u32>)
+    Consume {
+        pred: Pred
+        next: u32
+        /// Effective inline `i`/`m`/`s` bits at this state — regexp modifiers
+        /// scope those flags per-instruction.
+        mods: u8
+    }
+    Save {
+        slot: u16
+        next: u32
+    }
+    /// Clears the capture slots of a quantifier body before an iteration.
+    /// Spec: ECMA-262 §22.2.2.3 RepeatMatcher step 4.
+    ClearCaps {
+        /// First capture index, 1-based.
+        low: u16
+        /// Last capture index, inclusive.
+        high: u16
+        next: u32
+    }
+    Anchor {
+        kind: Anchor
+        next: u32
+        mods: u8
+    }
+    Look {
+        ahead: bool
+        positive: bool
+        sub: u32
+        next: u32
+    }
+}
+
+@derive(Copy)
+priv enum Out {
+    Next(u32)
+    Split(u32, u64)
+}
+
+priv struct Frag {
+    start: u32
+    outs: Vec<Out>
+}
+
+priv struct NfaCompiler {
+    states: Vec<State>
+    flags: Flags
+    /// Effective inline `i`/`m`/`s` bits at the emission point — adjusted
+    /// by `(?ims:…)` modifier groups.
+    mods: u8
+    backward: bool
+    swap_caps: bool
+}
+
+/// Compiled linear automaton.
+priv struct Nfa {
+    states: Vec<State>
+    start: u32
+    flags: Flags
+    slots: u64
+}
+
+priv struct NfaFrame {
+    state: u32
+    ip: u64
+    edge: u32
+    saves: Vec<Option<u64>>
+    entered: bool
+}
+
+priv fn Nfa.compile(node: Node, flags: Flags, groups: u16) -> Option<Nfa> {
+    let compiler = NfaCompiler {
+        states: [],
+        flags,
+        mods: initial_mods(flags),
+        backward: false,
+        swap_caps: false,
+    }
+    let body_opt = compiler.node(node)
+    let body = match body_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let save0 = compiler.add(State.Save { slot: 0, next: std.u32.MAX })
+    let save1 = compiler.add(State.Save { slot: 1, next: std.u32.MAX })
+    let accept = compiler.add(State.Accept)
+    compiler.set_next(save0, body.start)
+    compiler.patch(body.outs, save1)
+    compiler.set_next(save1, accept)
+    let slots = std.u64.saturating_mul(std.u64.saturating_add(groups.to_u64(), 1), 2)
+    .Some(Nfa {
+        states: compiler.states,
+        start: save0,
+        flags,
+        slots,
+    })
+}
+
+priv fn Nfa.exec(p: Nfa, input: [u16], from: u64, sticky: bool) -> Result<Option<Match>, RegexError> {
+    if from > input.len() {
+        return .Ok(.None)
+    }
+    let failed = Set.new<(u32, u64)>()
+    let index = from
+    loop {
+        let saves: Vec<Option<u64>> = Vec.filled(p.slots, .None)
+        let run_result = p.run(input, p.start, index, saves, false, mut failed)?
+        if run_result is .Some(done) {
+            return .Ok(.Some(nfa_saves_to_match(input, done, index)))
+        }
+        if sticky || index == input.len() {
+            return .Ok(.None)
+        }
+        index = advance_index(input, index, unicode_mode(p.flags))
+    }
+}
+
+priv fn stack_pop(mut stack: Vec<NfaFrame>) -> Option<NfaFrame> {
+    try {
+        Option.Some(stack.pop()?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+}
+
+priv fn bump_edge(mut stack: Vec<NfaFrame>) {
+    if stack.len() > 0 {
+        let last = stack.len() - 1
+        stack[last].edge = std.u32.saturating_add(stack[last].edge, 1)
+    }
+}
+
+priv fn mark_failed(
+    mut stack: Vec<NfaFrame>,
+    mut active: Set<(u32, u64)>,
+    mut failed: Set<(u32, u64)>,
+) {
+    match stack_pop(mut stack) {
+        .Some(frame) => {
+            let _ = active.remove((frame.state, frame.ip))
+            let _ = failed.insert((frame.state, frame.ip))
+        }
+        .None => {}
+    }
+}
+
+priv fn Nfa.run(
+    p: Nfa,
+    input: [u16],
+    start: u32,
+    ip: u64,
+    move saves: Vec<Option<u64>>,
+    backward: bool,
+    mut failed: Set<(u32, u64)>,
+) -> Result<Option<Vec<Option<u64>>>, RegexError> {
+    let stack: Vec<NfaFrame> = [NfaFrame {
+        state: start,
+        ip,
+        edge: 0,
+        saves,
+        entered: false,
+    }]
+    let active = Set.new<(u32, u64)>()
+    let steps: u64 = 0
+    let limit = nfa_step_limit(p.states.len(), input.len())
+    loop {
+        steps = std.u64.saturating_add(steps, 1)
+        if steps > limit {
+            return .Err(RegexError {
+                message: "linear automaton exceeded its step bound",
+                offset: .None,
+            })
+        }
+        if stack.len() == 0 {
+            return .Ok(.None)
+        }
+        let last = stack.len() - 1
+        let state_id = stack[last].state
+        let at = stack[last].ip
+        let edge = stack[last].edge
+        let entered = stack[last].entered
+        let saves_now = stack[last].saves.clone()
+        if !entered {
+            let key = (state_id, at)
+            if failed.contains(key) || !active.insert(key) {
+                let _ = stack_pop(mut stack)
+                continue
+            }
+            stack[last].entered = true
+        }
+        let state_opt: Option<State> = if state_id.to_u64() < p.states.len() {
+            Option.Some(p.states[state_id.to_u64()].clone())
+        } else {
+            Option.None
+        }
+        let state = match state_opt {
+            .Some(value) => value,
+            .None => {
+                mark_failed(mut stack, mut active, mut failed)
+                continue
+            }
+        }
+        match state {
+            .Accept => return .Ok(.Some(saves_now))
+            .Jump(next) => {
+                if edge == 0 {
+                    bump_edge(mut stack)
+                    stack.push(NfaFrame {
+                        state: next,
+                        ip: at,
+                        edge: 0,
+                        saves: saves_now,
+                        entered: false,
+                    })
+                } else {
+                    mark_failed(mut stack, mut active, mut failed)
+                }
+            }
+            .Split(edges) => {
+                let edge_index = edge.to_u64()
+                if edge_index >= edges.len() {
+                    mark_failed(mut stack, mut active, mut failed)
+                    continue
+                }
+                let next = edges[edge_index]
+                bump_edge(mut stack)
+                stack.push(NfaFrame {
+                    state: next,
+                    ip: at,
+                    edge: 0,
+                    saves: saves_now,
+                    entered: false,
+                })
+            }
+            .Consume { pred, next, mods } => {
+                if edge == 0 {
+                    bump_edge(mut stack)
+                    let advanced = advance(
+                        input,
+                        at,
+                        pred,
+                        flags_with_mods(p.flags, mods),
+                        backward,
+                    )
+                    if advanced is .Some(new_ip) {
+                        stack.push(NfaFrame {
+                            state: next,
+                            ip: new_ip,
+                            edge: 0,
+                            saves: saves_now,
+                            entered: false,
+                        })
+                    }
+                } else {
+                    mark_failed(mut stack, mut active, mut failed)
+                }
+            }
+            .ClearCaps { low, high, next } => {
+                if edge == 0 {
+                    bump_edge(mut stack)
+                    let saves = saves_now
+                    let slot = low.to_u64() * 2
+                    let end = (high.to_u64() + 1) * 2
+                    let sc = slot
+                    while sc < end {
+                        if sc < saves.len() {
+                            saves[sc] = .None
+                        }
+                        sc += 1
+                    }
+                    stack.push(NfaFrame {
+                        state: next,
+                        ip: at,
+                        edge: 0,
+                        saves,
+                        entered: false,
+                    })
+                } else {
+                    mark_failed(mut stack, mut active, mut failed)
+                }
+            }
+            .Save { slot, next } => {
+                if edge == 0 {
+                    bump_edge(mut stack)
+                    let saves = saves_now
+                    if slot.to_u64() < saves.len() {
+                        saves[slot] = .Some(at)
+                    }
+                    stack.push(NfaFrame {
+                        state: next,
+                        ip: at,
+                        edge: 0,
+                        saves,
+                        entered: false,
+                    })
+                } else {
+                    mark_failed(mut stack, mut active, mut failed)
+                }
+            }
+            .Anchor { kind, next, mods } => {
+                if edge == 0 {
+                    bump_edge(mut stack)
+                    if anchor_matches(kind, input, at, flags_with_mods(p.flags, mods)) {
+                        stack.push(NfaFrame {
+                            state: next,
+                            ip: at,
+                            edge: 0,
+                            saves: saves_now,
+                            entered: false,
+                        })
+                    }
+                } else {
+                    mark_failed(mut stack, mut active, mut failed)
+                }
+            }
+            .Look { ahead, positive, sub, next } => {
+                if edge == 0 {
+                    bump_edge(mut stack)
+                    let found = p.run(
+                        input,
+                        sub,
+                        at,
+                        saves_now.clone(),
+                        !ahead,
+                        mut failed,
+                    )?
+                    let ok = found.is_some() == positive
+                    if ok {
+                        let saves = if positive {
+                            match found {
+                                .Some(value) => value,
+                                .None => saves_now,
+                            }
+                        } else {
+                            saves_now
+                        }
+                        stack.push(NfaFrame {
+                            state: next,
+                            ip: at,
+                            edge: 0,
+                            saves,
+                            entered: false,
+                        })
+                    }
+                } else {
+                    mark_failed(mut stack, mut active, mut failed)
+                }
+            }
+        }
+    }
+}
+
+priv fn advance(input: [u16], ip: u64, pred: Pred, flags: Flags, backward: bool) -> Option<u64> {
+    if backward {
+        let prev = prev_atom(input, ip, atom_unicode(pred, flags))?
+        if !pred_ok(pred, prev.0, flags) {
+            return .None
+        }
+        return if ip >= prev.1 {
+            .Some(ip - prev.1)
+        } else {
+            .None
+        }
+    }
+    let next = read_atom(input, ip, atom_unicode(pred, flags))?
+    if !pred_ok(pred, next.0, flags) {
+        return .None
+    }
+    .Some(std.u64.saturating_add(ip, next.1))
+}
+
+priv fn atom_unicode(pred: Pred, flags: Flags) -> bool {
+    match pred {
+        .Char(cp) => unicode_mode(flags) || cp > 0xFFFF
+        .Dot => unicode_mode(flags)
+        .Class(_) => unicode_mode(flags)
+    }
+}
+
+priv fn pred_ok(pred: Pred, cp: u32, flags: Flags) -> bool {
+    match pred {
+        .Char(expected) => fold_eq(cp, expected, flags)
+        .Dot => flags.dot_all || !is_line_terminator(cp)
+        .Class(class) => class_matches(class, cp, flags)
+    }
+}
+
+priv fn u16_units_vec(input: [u16], start: u64, end: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let at = start
+    while at < end {
+        out.push(input[at])
+        at += 1
+    }
+    out
+}
+
+priv fn nfa_saves_to_match(input: [u16], saves: Vec<Option<u64>>, at: u64) -> Match {
+    let start = at
+    if saves.len() > 0 {
+        if saves[0] is .Some(value) {
+            start = value
+        }
+    }
+    let end = start
+    if saves.len() > 1 {
+        if saves[1] is .Some(value) {
+            end = value
+        }
+    }
+    let groups: Vec<Option<Vec<u16>>> = []
+    let group_spans: Vec<Option<(u64, u64)>> = []
+    let index: u64 = 0
+    while index + 1 < saves.len() {
+        let left = saves[index]
+        let right = saves[index + 1]
+        let span = capture_span(input, left, right)
+        if span is .Some(pair) {
+            groups.push(.Some(u16_units_vec(input, pair.0, pair.1)))
+            group_spans.push(.Some(pair))
+        } else {
+            groups.push(.None)
+            group_spans.push(.None)
+        }
+        index += 2
+    }
+    Match { start, end, groups, group_spans }
+}
+
+priv fn capture_span(
+    input: [u16],
+    left: Option<u64>,
+    right: Option<u64>,
+) -> Option<(u64, u64)> {
+    if left is .Some(l) && right is .Some(r) {
+        if l <= r && r <= input.len() {
+            return .Some((l, r))
+        }
+    }
+    .None
+}
+
+priv fn nfa_step_limit(states: u64, input_len: u64) -> u64 {
+    let count = if states > 1 { states } else { 1 }
+    let span = std.u64.saturating_add(input_len, 1)
+    let scale = std.u64.saturating_mul(std.u64.saturating_mul(count, span), span)
+    std.u64.saturating_add(std.u64.saturating_mul(scale, 8), 10_000)
+}
+
+priv fn NfaCompiler.add(mut c: NfaCompiler, state: State) -> u32 {
+    let id = if c.states.len() > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        c.states.len().to_u32()
+    }
+    c.states.push(state.clone())
+    id
+}
+
+priv fn NfaCompiler.set_next(mut c: NfaCompiler, state: u32, next: u32) {
+    let idx = state.to_u64()
+    if idx >= c.states.len() {
+        return
+    }
+    let current = c.states[idx].clone()
+    let updated: Option<State> = match current {
+        .Jump(_) => Option.Some(State.Jump(next))
+        .Consume { pred, mods, .. } => Option.Some(State.Consume { pred, next, mods })
+        .Save { slot, .. } => Option.Some(State.Save { slot, next })
+        .ClearCaps { low, high, .. } => Option.Some(State.ClearCaps { low, high, next })
+        .Anchor { kind, mods, .. } => Option.Some(State.Anchor { kind, next, mods })
+        .Look { ahead, positive, sub, .. } => Option.Some(State.Look { ahead, positive, sub, next })
+        .Accept => Option.None
+        .Split(_) => Option.None
+    }
+    if updated is .Some(value) {
+        c.states[idx] = value
+    }
+}
+
+priv fn NfaCompiler.set_split(mut c: NfaCompiler, state: u32, index: u64, next: u32) {
+    let idx = state.to_u64()
+    if idx >= c.states.len() {
+        return
+    }
+    let current = c.states[idx].clone()
+    match current {
+        .Split(edges) => {
+            if index < edges.len() {
+                edges[index] = next
+                c.states[idx] = State.Split(edges)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn NfaCompiler.patch(mut c: NfaCompiler, outs: Vec<Out>, target: u32) {
+    for out in outs {
+        match out {
+            .Next(state) => c.set_next(state, target)
+            .Split(state, index) => c.set_split(state, index, target)
+        }
+    }
+}
+
+priv fn NfaCompiler.node(mut c: NfaCompiler, node: Node) -> Option<Frag> {
+    let owned_kind = node.kind.clone()
+    match owned_kind {
+        .Empty => .Some(c.empty())
+        .Char(cp) => .Some(c.chars(cp))
+        .Dot => .Some(c.consume(Pred.Dot))
+        .Class(class) => .Some(c.consume(Pred.Class(class)))
+        .Anchor(kind) => {
+            let state = c.add(State.Anchor { kind, next: std.u32.MAX, mods: c.mods })
+            .Some(Frag { start: state, outs: [Out.Next(state)] })
+        }
+        .Modifier { set, clear, body } => {
+            let saved = c.mods
+            c.mods = (c.mods | set) & ~clear
+            let out = c.node(body.view())
+            c.mods = saved
+            out
+        }
+        .BackRef(_) => .None
+        .NamedBackRef(_) => .None
+        .Concat(parts) => {
+            if parts.len() == 0 {
+                return .Some(c.empty())
+            }
+            let first_opt = c.node(parts[0].clone())
+            let frag = match first_opt {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            let i: u64 = 1
+            while i < parts.len() {
+                let next_opt = c.node(parts[i].clone())
+                let next = match next_opt {
+                    .Some(value) => value,
+                    .None => return .None,
+                }
+                c.patch(frag.outs, next.start)
+                frag.outs = next.outs
+                i += 1
+            }
+            .Some(frag)
+        }
+        .Alt(parts) => {
+            if parts.len() == 0 {
+                return .Some(c.empty())
+            }
+            let compiled: Vec<Frag> = []
+            for part in parts {
+                let next_opt = c.node(part)
+                let frag = match next_opt {
+                    .Some(value) => value,
+                    .None => return .None,
+                }
+                compiled.push(frag)
+            }
+            let split_edges = Vec.filled(compiled.len(), std.u32.MAX)
+            let split = c.add(State.Split(split_edges))
+            let ci: u64 = 0
+            while ci < compiled.len() {
+                c.set_split(split, ci, compiled[ci].start)
+                ci += 1
+            }
+            let outs: Vec<Out> = []
+            for part in compiled {
+                for out in part.outs {
+                    outs.push(out)
+                }
+            }
+            .Some(Frag { start: split, outs })
+        }
+        .Capture { index, body, .. } => {
+            let start_slot = std.u16.saturating_mul(index, 2)
+            let end_slot = std.u16.saturating_add(start_slot, 1)
+            let first_slot = if c.swap_caps { end_slot } else { start_slot }
+            let second_slot = if c.swap_caps { start_slot } else { end_slot }
+            let open = c.add(State.Save { slot: first_slot, next: std.u32.MAX })
+            let body_opt = c.node(body.view())
+            let body_frag = match body_opt {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            let close = c.add(State.Save { slot: second_slot, next: std.u32.MAX })
+            c.set_next(open, body_frag.start)
+            c.patch(body_frag.outs, close)
+            .Some(Frag { start: open, outs: [Out.Next(close)] })
+        }
+        .Repeat { body, min, max, lazy, min_saturates } => {
+            c.repeat(body.view(), min, max, lazy, min_saturates)
+        }
+        .Look { ahead, positive, body } => c.look(ahead, positive, body.view()),
+    }
+}
+
+priv fn NfaCompiler.repeat(
+    mut c: NfaCompiler,
+    body: Node,
+    min: u64,
+    max: Option<u64>,
+    lazy: bool,
+    min_saturates: bool,
+) -> Option<Frag> {
+    if min_saturates {
+        return .None
+    }
+    if min > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let min32 = min.to_u32()
+    // An optional iteration whose body can match empty is discarded by
+    // ECMA-262 §22.2.2.3 RepeatMatcher step 2.a, and the captures that
+    // iteration wrote are discarded with it (step 11 restores the
+    // pre-iteration state). Detecting "this iteration consumed nothing"
+    // needs the position the iteration started at, which the unrolled
+    // automaton does not track, so decline: the backtracker keeps that
+    // state in its repetition counters and applies the rule exactly.
+    let needs_counting = match max {
+        .Some(bound) => bound > min,
+        .None => true,
+    }
+    if needs_counting && nullable(body) {
+        return .None
+    }
+    match max {
+        .Some(bound) => {
+            if bound > std.u32.MAX.to_u64() {
+                return .None
+            }
+            let max32 = bound.to_u32()
+            if min32 > UNROLL_LIMIT || max32 > UNROLL_LIMIT || max32 < min32 {
+                return .None
+            }
+            let frag_opt = c.copies(body, min32)
+            let frag = match frag_opt {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            let count = min32
+            while count < max32 {
+                let optional_opt = c.optional(body, lazy)
+                let optional = match optional_opt {
+                    .Some(value) => value,
+                    .None => return .None,
+                }
+                c.patch(frag.outs, optional.start)
+                frag.outs = optional.outs
+                count += 1
+            }
+            .Some(frag)
+        }
+        .None => {
+            if min32 > UNROLL_LIMIT {
+                return .None
+            }
+            let frag_opt = c.copies(body, min32)
+            let frag = match frag_opt {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            let star_opt = c.star(body, lazy)
+            let star = match star_opt {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            c.patch(frag.outs, star.start)
+            frag.outs = star.outs
+            .Some(frag)
+        }
+    }
+}
+
+/// One quantifier iteration: clear the body's captures, then match it.
+/// Spec: ECMA-262 §22.2.2.3 RepeatMatcher step 4.
+priv fn NfaCompiler.iteration(mut c: NfaCompiler, body: Node) -> Option<Frag> {
+    let frag_opt = c.node(body)
+    let frag = match frag_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let range = capture_range(body)
+    if range is .Some(pair) {
+        let clear = c.add(State.ClearCaps {
+            low: pair.0,
+            high: pair.1,
+            next: frag.start,
+        })
+        frag.start = clear
+    }
+    .Some(frag)
+}
+
+priv fn NfaCompiler.copies(mut c: NfaCompiler, body: Node, count: u32) -> Option<Frag> {
+    if count == 0 {
+        return .Some(c.empty())
+    }
+    let frag_opt = c.iteration(body)
+    let frag = match frag_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let i: u32 = 1
+    while i < count {
+        let next_opt = c.iteration(body)
+        let next = match next_opt {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        c.patch(frag.outs, next.start)
+        frag.outs = next.outs
+        i += 1
+    }
+    .Some(frag)
+}
+
+priv fn NfaCompiler.star(mut c: NfaCompiler, body: Node, lazy: bool) -> Option<Frag> {
+    let body_opt = c.iteration(body)
+    let body = match body_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let split = c.add(State.Split([std.u32.MAX, std.u32.MAX]))
+    if lazy {
+        c.set_split(split, 1, body.start)
+    } else {
+        c.set_split(split, 0, body.start)
+    }
+    c.patch(body.outs, split)
+    let exit = if lazy { 0 } else { 1 }
+    .Some(Frag { start: split, outs: [Out.Split(split, exit)] })
+}
+
+priv fn NfaCompiler.optional(mut c: NfaCompiler, body: Node, lazy: bool) -> Option<Frag> {
+    let body_opt = c.iteration(body)
+    let body = match body_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let split = c.add(State.Split([std.u32.MAX, std.u32.MAX]))
+    if lazy {
+        c.set_split(split, 1, body.start)
+    } else {
+        c.set_split(split, 0, body.start)
+    }
+    let outs: Vec<Out> = []
+    for out in body.outs {
+        outs.push(out)
+    }
+    let exit = if lazy { 0 } else { 1 }
+    outs.push(Out.Split(split, exit))
+    .Some(Frag { start: split, outs })
+}
+
+priv fn NfaCompiler.look(
+    mut c: NfaCompiler,
+    ahead: bool,
+    positive: bool,
+    body: Node,
+) -> Option<Frag> {
+    let saved_backward = c.backward
+    let saved_swap = c.swap_caps
+    // A nested assertion runs in its own direction. Lookahead capture order
+    // stays forward even when the surrounding lookbehind was reversed.
+    c.backward = !ahead
+    c.swap_caps = !ahead
+    let sub_opt = if ahead {
+        c.node(body)
+    } else {
+        let reversed = nfa_reverse_node(body)
+        c.node(reversed)
+    }
+    let sub = match sub_opt {
+        .Some(value) => value,
+        .None => {
+            c.backward = saved_backward
+            c.swap_caps = saved_swap
+            return .None
+        }
+    }
+    let accept = c.add(State.Accept)
+    c.patch(sub.outs, accept)
+    c.backward = saved_backward
+    c.swap_caps = saved_swap
+    let state = c.add(State.Look {
+        ahead,
+        positive,
+        sub: sub.start,
+        next: std.u32.MAX,
+    })
+    .Some(Frag { start: state, outs: [Out.Next(state)] })
+}
+
+priv fn NfaCompiler.empty(mut c: NfaCompiler) -> Frag {
+    let state = c.add(State.Jump(std.u32.MAX))
+    Frag { start: state, outs: [Out.Next(state)] }
+}
+
+priv fn NfaCompiler.consume(mut c: NfaCompiler, move pred: Pred) -> Frag {
+    let state = c.add(State.Consume {
+        pred,
+        mods: c.mods,
+        next: std.u32.MAX,
+    })
+    Frag { start: state, outs: [Out.Next(state)] }
+}
+
+priv fn NfaCompiler.chars(mut c: NfaCompiler, cp: u32) -> Frag {
+    let units = nfa_expand_units(cp, unicode_mode(c.flags), c.backward)
+    let frag_opt: Option<Frag> = .None
+    for unit in units {
+        let next = c.consume(Pred.Char(unit))
+        match frag_opt {
+            .Some(prev) => {
+                c.patch(prev.outs, next.start)
+                frag_opt = .Some(Frag { start: prev.start, outs: next.outs })
+            }
+            .None => {
+                frag_opt = .Some(next)
+            }
+        }
+    }
+    match frag_opt {
+        .Some(value) => value,
+        .None => c.empty(),
+    }
+}
+
+priv fn nfa_expand_units(cp: u32, unicode: bool, backward: bool) -> Vec<u32> {
+    if unicode || cp <= 0xFFFF {
+        return [cp]
+    }
+    let value = cp - 0x10000
+    let high = 0xD800 + (value >> 10)
+    let low = 0xDC00 + (value & 0x3FF)
+    if backward {
+        [low, high]
+    } else {
+        [high, low]
+    }
+}
+
+priv fn nfa_reverse_node(node: Node) -> Node {
+    let kind = match node.kind.clone() {
+        .Concat(parts) => {
+            let reversed: Vec<Node> = []
+            let i = parts.len()
+            while i > 0 {
+                i -= 1
+                reversed.push(nfa_reverse_node(parts[i].clone()))
+            }
+            Kind.Concat(reversed)
+        }
+        .Alt(parts) => {
+            let mapped: Vec<Node> = []
+            for part in parts {
+                mapped.push(nfa_reverse_node(part.clone()))
+            }
+            Kind.Alt(mapped)
+        }
+        .Repeat { body, min, max, lazy, min_saturates } => Kind.Repeat {
+            body: Box.new(nfa_reverse_node(body.get())),
+            min,
+            max,
+            lazy,
+            min_saturates,
+        }
+        .Capture { index, name, body } => Kind.Capture {
+            index,
+            name,
+            body: Box.new(nfa_reverse_node(body.get())),
+        },
+        .Look { ahead, positive, body } => Kind.Look {
+            ahead,
+            positive,
+            body,
+        },
+        other => other,
+    }
+    Node { id: node.id, kind }
+}
+
+priv fn nfa_compile(node: Node, flags: Flags, groups: u16) -> Option<Nfa> {
+    Nfa.compile(node, flags, groups)
+}
+
+priv fn nfa_exec(nfa: Nfa, text: [u16], from: u64, sticky: bool) -> Result<Option<Match>, RegexError> {
+    nfa.exec(text, from, sticky)
+}

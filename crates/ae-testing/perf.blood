@@ -1,0 +1,1655 @@
+namespace ae.testing.perf
+
+//! Noise-aware performance regression gate using median + MAD bands.
+//!
+//! Spec: Aux Engine SPEC §23 (Noise-Aware Regression Blocking) and §24 (perf gates).
+//!
+//! Two layers live here:
+//!
+//! * [`evaluate_perf_gate`] turns baseline samples into a median+MAD noise band
+//!   and blocks a regression that escapes it. It is metric-agnostic and is the
+//!   single comparison authority for throughput.
+//! * [`run_workload`] executes the local, deterministic Speedometer-like
+//!   workload over the shell event loop, JavaScript, and DOM, and
+//!   [`compare_ratchet`] re-runs the gate against a recorded baseline. The
+//!   baseline is the report itself, so `--baseline-out` and `--baseline` read
+//!   and write the same document shape (SPEC §24: ratchet-only CI).
+//!
+//! The workload is deterministic in its *work*: every scenario returns the
+//! number of platform operations it performed, and a mismatch against the
+//! declared count is a harness error, never a fast result. Only the timings
+//! vary between runs; those are what the median+MAD band and the p99 tail gate
+//! exist to judge.
+//!
+//! Report/baseline shape (stable for `REPORT_SCHEMA = "aux-engine-perf/1"`):
+//!
+//! ```text
+//! { "schema", "workload", "iterations", "warmup",
+//!   "scenarios": [ { "name", "operations_per_iteration", "iterations",
+//!                    "ops_per_sec", "p50_ns", "p99_ns", "latency_ns": [...] } ],
+//!   "totals":    { "operations", "ops_per_sec", "p50_ns", "p99_ns", "iterations" } }
+//! ```
+//!
+//! `latency_ns` carries the raw per-iteration samples so a recorded baseline
+//! can reproduce its own noise band. The ratchet document adds `clean`,
+//! `regressions` (`scenario/metric/baseline/current/half_width`), and
+//! `violations` (`kind/scenario/detail`).
+//!
+//! Blood adaptation notes (dependency gaps):
+//! - `ae.js.vm` does not retain an installed `DomHost` or install script-visible
+//!   `document`/`Event` globals (see `crates/ae-runtime/PORT_STATUS.md`). The
+//!   harness still drives the real `EventLoop`, `WindowProxy`, and embedded
+//!   document. Before scenarios run it installs a deterministic in-VM DOM model
+//!   only when the realm has no `document`, so scenario JavaScript runs for
+//!   real, reports its own operation count, and exercises the same logic; the
+//!   timings measure the Blood VM plus that model rather than the native DOM
+//!   bridge. A realm that already provides `document` keeps it unchanged.
+//! - The Blood 0.0.26 VM leaves function-local `var` initializers on the global
+//!   object while reads resolve the empty local slot. Scenario sources stay
+//!   verbatim in [`PerfScenario::source`]; the harness hands the VM an
+//!   equivalent `let` spelling (`perf_vm_compatible_js`) so the same loop and
+//!   branch logic executes and returns its operation count.
+
+/// Direction in which a benchmark improves.
+@derive(Copy, Eq)
+pub enum PerfDirection {
+    /// Lower values are better (time, memory, energy).
+    LowerIsBetter
+    /// Higher values are better (throughput, score).
+    HigherIsBetter
+}
+
+/// Configuration for the noise band.
+@derive(Copy, Eq)
+pub struct NoiseBandConfig {
+    /// Multiplier applied to the normal-consistent scaled MAD (`1.4826 * MAD`).
+    pub mad_multiplier: f64
+    /// Minimum relative half-width as a fraction of baseline median.
+    pub relative_floor: f64
+    /// Minimum absolute half-width in benchmark units.
+    pub absolute_floor: f64
+}
+
+impl std.Default for NoiseBandConfig {
+    pub fn default() -> NoiseBandConfig {
+        NoiseBandConfig {
+            mad_multiplier: 3.0
+            relative_floor: 0.005
+            absolute_floor: 0.0
+        }
+    }
+}
+
+/// Measured baseline noise band.
+@derive(Copy, Eq)
+pub struct NoiseBand {
+    /// Baseline median.
+    pub median: f64
+    /// Median absolute deviation.
+    pub mad: f64
+    /// Normal-consistent scaled MAD (`1.4826 * MAD`).
+    pub scaled_mad: f64
+    /// Final regression half-width after configured floors.
+    pub half_width: f64
+}
+
+/// Regression gate outcome.
+@derive(Copy, Eq)
+pub struct PerfGateReport {
+    /// Baseline noise band.
+    pub baseline: NoiseBand
+    /// Current-run median.
+    pub current_median: f64
+    /// Signed regression magnitude in the regression direction.
+    pub regression_delta: f64
+    /// Whether the regression exceeds the noise band.
+    pub regression_blocked: bool
+}
+
+/// Perf gate input error.
+@derive(Eq)
+pub enum PerfError {
+    /// Empty sample set.
+    EmptySamples
+    /// NaN or infinite sample/config value.
+    NonFinite
+    /// A run has no measured iterations.
+    NoIterations
+    /// A workload has no scenarios.
+    NoScenarios
+    /// Two scenarios share a name.
+    DuplicateScenario(str)
+    /// A scenario declares zero operations per iteration.
+    ZeroOperations(str)
+    /// A scenario performed a different number of operations than it declared.
+    OperationMismatch {
+        /// Scenario name.
+        scenario: str
+        /// Declared operations per iteration.
+        expected: u64
+        /// Operations the scenario reported.
+        actual: u64
+    }
+    /// The shell, realm, or DOM bridge failed while running a scenario.
+    Harness(str)
+    /// A JSON document is not a valid perf report/baseline.
+    Malformed(str)
+}
+
+impl std.Show for PerfError {
+    pub fn show(error: PerfError, mut out: str) {
+        match error {
+            .EmptySamples => out.push("performance samples may not be empty")
+            .NonFinite => out.push("performance values must be finite")
+            .NoIterations => out.push("a perf run needs at least one iteration")
+            .NoScenarios => out.push("a perf workload needs at least one scenario")
+            .DuplicateScenario(name) => out.push("duplicate perf scenario '$name'")
+            .ZeroOperations(name) => out.push(
+                "perf scenario '$name' declares zero operations per iteration",
+            )
+            .OperationMismatch { scenario, expected, actual } => out.push(
+                "perf scenario '$scenario' performed $actual operations, expected $expected",
+            )
+            .Harness(message) => out.push("perf harness: $message")
+            .Malformed(message) => out.push("invalid perf document: $message")
+        }
+    }
+}
+
+/// Computes the median of finite samples.
+///
+/// # Errors
+/// Returns [`PerfError`] for empty or non-finite input.
+pub fn median(samples: [f64]) -> Result<f64, PerfError> {
+    validate_samples(samples)?
+    let sorted = Vec.new<f64>()
+    for index in 0..samples.len() {
+        sorted.push(samples[index])
+    }
+    sorted.sort_by { a, b => perf_f64_total_cmp(a, b) }
+    let mid = sorted.len() / 2
+    if sorted.len() % 2 == 1 {
+        return match sample_at(sorted, mid) {
+            .Some(value) => .Ok(value)
+            .None => .Err(PerfError.EmptySamples)
+        }
+    }
+    let left = match sample_at(sorted, mid - 1) {
+        .Some(value) => value
+        .None => return .Err(PerfError.EmptySamples)
+    }
+    let right = match sample_at(sorted, mid) {
+        .Some(value) => value
+        .None => return .Err(PerfError.EmptySamples)
+    }
+    .Ok(perf_f64_midpoint(left, right))
+}
+
+/// Computes a median+MAD noise band.
+///
+/// # Errors
+/// Returns [`PerfError`] for invalid samples or non-finite/negative configuration.
+pub fn compute_noise_band(
+    baseline_samples: [f64],
+    config: NoiseBandConfig,
+) -> Result<NoiseBand, PerfError> {
+    if !std.f64.is_finite(config.mad_multiplier)
+        || !std.f64.is_finite(config.relative_floor)
+        || !std.f64.is_finite(config.absolute_floor)
+        || config.mad_multiplier < 0.0
+        || config.relative_floor < 0.0
+        || config.absolute_floor < 0.0
+    {
+        return .Err(PerfError.NonFinite)
+    }
+    let baseline_median = median(baseline_samples)?
+    let deviations = Vec.with_capacity<f64>(baseline_samples.len())
+    for index in 0..baseline_samples.len() {
+        deviations.push(std.f64.abs(baseline_samples[index] - baseline_median))
+    }
+    let mad = median(deviations)?
+    let scaled_mad = mad * 1.4826
+    let scaled_term = scaled_mad * config.mad_multiplier
+    let relative_term = std.f64.abs(baseline_median) * config.relative_floor
+    let half_width = std.f64.max(
+        std.f64.max(scaled_term, relative_term),
+        config.absolute_floor,
+    )
+    .Ok(NoiseBand {
+        median: baseline_median
+        mad: mad
+        scaled_mad: scaled_mad
+        half_width: half_width
+    })
+}
+
+/// Evaluates current samples against baseline median+MAD noise.
+///
+/// # Errors
+/// Returns [`PerfError`] for empty/non-finite samples or invalid config.
+pub fn evaluate_perf_gate(
+    baseline_samples: [f64],
+    current_samples: [f64],
+    direction: PerfDirection,
+    config: NoiseBandConfig,
+) -> Result<PerfGateReport, PerfError> {
+    let baseline = compute_noise_band(baseline_samples, config)?
+    let current_median = median(current_samples)?
+    let regression_delta = match direction {
+        .LowerIsBetter => current_median - baseline.median
+        .HigherIsBetter => baseline.median - current_median
+    }
+    .Ok(PerfGateReport {
+        baseline: baseline
+        current_median: current_median
+        regression_delta: regression_delta
+        regression_blocked: regression_delta > baseline.half_width
+    })
+}
+
+priv fn validate_samples(samples: [f64]) -> Result<(), PerfError> {
+    if samples.len() == 0 {
+        return .Err(PerfError.EmptySamples)
+    }
+    for index in 0..samples.len() {
+        if !std.f64.is_finite(samples[index]) {
+            return .Err(PerfError.NonFinite)
+        }
+    }
+    .Ok(())
+}
+
+priv fn sample_at(samples: Vec<f64>, index: u64) -> Option<f64> {
+    samples.get_cloned(index)
+}
+
+/// Linear-interpolated percentile (the `R-7` method, as used by `NumPy`'s default).
+///
+/// `quantile` is a fraction in `(0.0, 1.0)`: `0.50` is the median and `0.99` the
+/// tail. A single-sample set returns that sample for every quantile.
+///
+/// # Errors
+/// Returns [`PerfError`] for an empty/non-finite sample set or a quantile outside
+/// `(0.0, 1.0]`.
+pub fn percentile(samples: [f64], quantile: f64) -> Result<f64, PerfError> {
+    if !std.f64.is_finite(quantile) || quantile <= 0.0 || quantile > 1.0 {
+        return .Err(PerfError.NonFinite)
+    }
+    validate_samples(samples)?
+    let sorted = Vec.new<f64>()
+    for index in 0..samples.len() {
+        sorted.push(samples[index])
+    }
+    sorted.sort_by { a, b => perf_f64_total_cmp(a, b) }
+    let last = sorted.len() - 1
+    let rank = quantile * index_as_f64(last)
+    let lower = floor_as_usize(rank)
+    let upper = if lower + 1 < last { lower + 1 } else { last }
+    let low = match sample_at(sorted, lower) {
+        .Some(value) => value
+        .None => return .Err(PerfError.EmptySamples)
+    }
+    let high = match sample_at(sorted, upper) {
+        .Some(value) => value
+        .None => return .Err(PerfError.EmptySamples)
+    }
+    let weight = rank - index_as_f64(lower)
+    .Ok(low + (high - low) * weight)
+}
+
+/// Stable schema identifier of a perf report/baseline document.
+pub const REPORT_SCHEMA: str = "aux-engine-perf/1"
+/// Stable schema identifier of a perf ratchet document.
+pub const RATCHET_SCHEMA: str = "aux-engine-perf-ratchet/1"
+
+/// One deterministic benchmark scenario.
+///
+/// `source` is a JavaScript function expression with no arguments; one measured
+/// iteration calls it and expects it to return the number of platform
+/// operations it performed. The function must build its own fixture so the work
+/// is identical on every call.
+@derive(Eq)
+pub struct PerfScenario {
+    /// Stable scenario name used by the report and the ratchet.
+    pub name: str
+    /// JavaScript function expression with no arguments.
+    pub source: str
+    /// Operations the scenario must report per iteration.
+    pub operations_per_iteration: u64
+}
+
+/// A named set of scenarios.
+@derive(Eq)
+pub struct PerfWorkload {
+    /// Workload name recorded in the report.
+    pub name: str
+    /// Scenarios in execution order.
+    pub scenarios: Vec<PerfScenario>
+}
+
+/// Iteration counts for one run.
+@derive(Copy, Eq)
+pub struct PerfRunOptions {
+    /// Measured iterations. Must be positive.
+    pub iterations: u64
+    /// Unmeasured warm-up iterations (compilation, caches, first DOM build).
+    pub warmup: u64
+}
+
+impl std.Default for PerfRunOptions {
+    pub fn default() -> PerfRunOptions {
+        PerfRunOptions {
+            iterations: 7
+            warmup: 2
+        }
+    }
+}
+
+/// Measured result for one scenario.
+@derive(Eq)
+pub struct PerfScenarioReport {
+    /// Scenario name.
+    pub name: str
+    /// Declared operations per iteration.
+    pub operations_per_iteration: u64
+    /// Measured iterations; equals `latency_ns.len()`.
+    pub iterations: u64
+    /// Median per-iteration throughput in operations per second.
+    pub ops_per_sec: f64
+    /// Median per-iteration latency in nanoseconds.
+    pub p50_ns: f64
+    /// 99th-percentile per-iteration latency in nanoseconds.
+    pub p99_ns: f64
+    /// Raw per-iteration latencies, retained so a baseline reproduces its band.
+    pub latency_ns: Vec<f64>
+}
+
+/// Run-wide totals.
+@derive(Copy, Eq)
+pub struct PerfTotals {
+    /// Declared operations multiplied by measured iterations.
+    pub operations: u64
+    /// Run throughput in operations per second.
+    pub ops_per_sec: f64
+    /// Median per-iteration latency in nanoseconds.
+    pub p50_ns: f64
+    /// 99th-percentile per-iteration latency in nanoseconds.
+    pub p99_ns: f64
+    /// Measured iterations.
+    pub iterations: u64
+}
+
+/// One complete perf run; also the baseline document shape.
+@derive(Eq)
+pub struct PerfReport {
+    /// Workload name.
+    pub workload: str
+    /// Measured iterations.
+    pub iterations: u64
+    /// Unmeasured warm-up iterations.
+    pub warmup: u64
+    /// Per-scenario results in execution order.
+    pub scenarios: Vec<PerfScenarioReport>
+    /// Run-wide totals.
+    pub totals: PerfTotals
+}
+
+/// Which reported statistic regressed.
+@derive(Copy, Eq)
+pub enum PerfMetric {
+    /// Throughput in operations per second (higher is better).
+    OpsPerSec
+    /// 99th-percentile latency in nanoseconds (lower is better).
+    P99Ns
+}
+
+/// Stable machine-readable metric name.
+pub fn PerfMetric.as_str(metric: PerfMetric) -> str {
+    match metric {
+        .OpsPerSec => "ops_per_sec"
+        .P99Ns => "p99_ns"
+    }
+}
+
+/// A blocked regression for one metric of one scenario.
+@derive(Eq)
+pub struct PerfRegression {
+    /// Scenario whose metric regressed.
+    pub scenario: str
+    /// Regressed metric.
+    pub metric: PerfMetric
+    /// Baseline statistic.
+    pub baseline: f64
+    /// Current statistic.
+    pub current: f64
+    /// Allowed half-width (the noise band, or the configured tail floor).
+    pub half_width: f64
+}
+
+/// A structural difference that must be resolved before the ratchet can pass.
+@derive(Eq)
+pub struct PerfViolation {
+    /// Machine-stable violation kind.
+    pub kind: str
+    /// Scenario concerned, or an empty string for a workload-level violation.
+    pub scenario: str
+    /// Deterministic human-readable detail.
+    pub detail: str
+}
+
+/// Deterministic comparison of a run against a baseline report.
+@derive(Eq)
+pub struct PerfRatchetOutcome {
+    /// Workload name shared by both documents.
+    pub workload: str
+    /// Blocking metric regressions.
+    pub regressions: Vec<PerfRegression>
+    /// Blocking structural differences.
+    pub violations: Vec<PerfViolation>
+}
+
+/// `true` when nothing blocks the merge.
+pub fn PerfRatchetOutcome.is_clean(outcome: PerfRatchetOutcome) -> bool {
+    outcome.regressions.len() == 0 && outcome.violations.len() == 0
+}
+
+/// Noise and tail-tolerance settings for [`compare_ratchet`].
+@derive(Copy, Eq)
+pub struct PerfRatchetConfig {
+    /// Median+MAD band for throughput (higher-is-better).
+    pub throughput: NoiseBandConfig
+    /// Relative half-width applied to the baseline p99 latency.
+    pub tail_relative_floor: f64
+    /// Absolute half-width applied to the baseline p99 latency, in nanoseconds.
+    pub tail_absolute_floor: f64
+}
+
+impl std.Default for PerfRatchetConfig {
+    pub fn default() -> PerfRatchetConfig {
+        PerfRatchetConfig {
+            throughput: NoiseBandConfig.default()
+            // A tail statistic is noisier than a median, so its default floor is
+            // wider than the throughput band's relative floor.
+            tail_relative_floor: 0.05
+            tail_absolute_floor: 0.0
+        }
+    }
+}
+
+priv const TABLE_ROWS: u64 = 48
+priv const TABLE_CELLS: u64 = 6
+priv const QUERY_ITEMS: u64 = 40
+priv const QUERY_ROUNDS: u64 = 100
+priv const EVENT_TARGETS: u64 = 40
+priv const EVENT_CLICKS: u64 = 100
+
+/// The workload's document: one empty container every scenario rebuilds.
+priv const WORKLOAD_DOCUMENT: str = "<!DOCTYPE html><html><head><title>Aux Engine perf harness</title></head><body><div id=\"perf-root\"></div></body></html>"
+
+/// Deterministic in-VM DOM surface installed only when the Blood arena VM has
+/// no `document` global. It models only the element tree, events, and queries
+/// the local workload exercises so its JavaScript still runs and counts its own
+/// operations. See the module adaptation notes.
+priv const VM_DOM_SHIM: str = r#"(function () {
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function') { return; }
+  function Element(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.nodeName = this.tagName;
+    this.attributes = {};
+    this.children = [];
+    this._parent = null;
+    this._text = '';
+    this._listeners = {};
+  }
+  Object.defineProperty(Element.prototype, 'id', {
+    get: function () { return this.attributes.id || ''; },
+    set: function (value) { this.attributes.id = String(value); }
+  });
+  Object.defineProperty(Element.prototype, 'className', {
+    get: function () { return this.attributes['class'] || ''; },
+    set: function (value) { this.attributes['class'] = String(value); }
+  });
+  Object.defineProperty(Element.prototype, 'textContent', {
+    get: function () { return this._text; },
+    set: function (value) {
+      this._text = String(value);
+      for (var i = 0; i < this.children.length; i += 1) {
+        this.children[i]._parent = null;
+      }
+      this.children.length = 0;
+    }
+  });
+  Element.prototype.setAttribute = function (name, value) {
+    this.attributes[String(name)] = String(value);
+  };
+  Element.prototype.getAttribute = function (name) {
+    var key = String(name);
+    if (this.attributes[key] === undefined) { return null; }
+    return this.attributes[key];
+  };
+  Element.prototype.hasAttribute = function (name) {
+    return this.attributes[String(name)] !== undefined;
+  };
+  Element.prototype.removeAttribute = function (name) {
+    delete this.attributes[String(name)];
+  };
+  Element.prototype.appendChild = function (child) {
+    if (child._parent) {
+      var prior = child._parent.children;
+      for (var i = 0; i < prior.length; i += 1) {
+        if (prior[i] === child) {
+          prior.splice(i, 1);
+          break;
+        }
+      }
+    }
+    child._parent = this;
+    this.children.push(child);
+    return child;
+  };
+  Element.prototype.addEventListener = function (type, listener) {
+    var key = String(type);
+    if (!this._listeners[key]) { this._listeners[key] = []; }
+    this._listeners[key].push(listener);
+  };
+  Element.prototype.removeEventListener = function (type, listener) {
+    var key = String(type);
+    var list = this._listeners[key];
+    if (!list) { return; }
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i] === listener) {
+        list.splice(i, 1);
+        return;
+      }
+    }
+  };
+  Element.prototype.dispatchEvent = function (event) {
+    event.target = this;
+    var cur = this;
+    while (cur) {
+      var list = cur._listeners[event.type];
+      if (list) {
+        var snapshot = list.slice();
+        for (var i = 0; i < snapshot.length; i += 1) {
+          event.currentTarget = cur;
+          snapshot[i].call(cur, event);
+        }
+      }
+      if (!event.bubbles) { break; }
+      cur = cur._parent;
+    }
+    return true;
+  };
+  function Event(type, init) {
+    this.type = String(type);
+    this.bubbles = !!(init && init.bubbles);
+    this.target = null;
+    this.currentTarget = null;
+    this.defaultPrevented = false;
+  }
+  Event.prototype.preventDefault = function () { this.defaultPrevented = true; };
+  Event.prototype.stopPropagation = function () {};
+  var documentRoot = new Element('html');
+  var head = new Element('head');
+  var title = new Element('title');
+  title.textContent = 'Aux Engine perf harness';
+  head.appendChild(title);
+  documentRoot.appendChild(head);
+  var body = new Element('body');
+  documentRoot.appendChild(body);
+  var perfRoot = new Element('div');
+  perfRoot.setAttribute('id', 'perf-root');
+  body.appendChild(perfRoot);
+  function walk(elem, visit) {
+    visit(elem);
+    for (var i = 0; i < elem.children.length; i += 1) {
+      walk(elem.children[i], visit);
+    }
+  }
+  function hasClass(element, name) {
+    var classes = String(element.getAttribute('class') || '').split(' ');
+    for (var i = 0; i < classes.length; i += 1) {
+      if (classes[i] === name) { return true; }
+    }
+    return false;
+  }
+  function matchesSimple(element, token) {
+    if (token === '*') { return true; }
+    var i = 0;
+    while (i < token.length && token.charAt(i) !== '.' && token.charAt(i) !== '#') {
+      i += 1;
+    }
+    var tag = token.substring(0, i);
+    if (tag && element.tagName.toLowerCase() !== tag.toLowerCase()) { return false; }
+    while (i < token.length) {
+      var marker = token.charAt(i);
+      i += 1;
+      var start = i;
+      while (i < token.length && token.charAt(i) !== '.' && token.charAt(i) !== '#') {
+        i += 1;
+      }
+      var name = token.substring(start, i);
+      if (marker === '#') {
+        if (element.getAttribute('id') !== name) { return false; }
+      } else if (marker === '.') {
+        if (!hasClass(element, name)) { return false; }
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+  function matchesSelector(element, selector) {
+    var parts = String(selector).split(',');
+    for (var i = 0; i < parts.length; i += 1) {
+      var token = parts[i].trim();
+      if (token.length > 0 && matchesSimple(element, token)) { return true; }
+    }
+    return false;
+  }
+  function collectMatches(elem, selector, out) {
+    if (matchesSelector(elem, selector)) { out.push(elem); }
+    for (var i = 0; i < elem.children.length; i += 1) {
+      collectMatches(elem.children[i], selector, out);
+    }
+  }
+  Element.prototype.querySelectorAll = function (selector) {
+    var out = [];
+    for (var i = 0; i < this.children.length; i += 1) {
+      collectMatches(this.children[i], selector, out);
+    }
+    return out;
+  };
+  Element.prototype.querySelector = function (selector) {
+    var all = this.querySelectorAll(selector);
+    if (all.length > 0) { return all[0]; }
+    return null;
+  };
+  var documentImpl = {
+    documentElement: documentRoot,
+    head: head,
+    body: body,
+    createElement: function (tag) { return new Element(tag); },
+    getElementById: function (id) {
+      var wanted = String(id);
+      var found = null;
+      walk(documentRoot, function (elem) {
+        if (found === null && elem.getAttribute('id') === wanted) { found = elem; }
+      });
+      return found;
+    },
+    getElementsByClassName: function (names) {
+      var wanted = String(names).split(' ');
+      var out = [];
+      walk(documentRoot, function (elem) {
+        var ok = true;
+        for (var i = 0; i < wanted.length; i += 1) {
+          if (wanted[i].length > 0 && !hasClass(elem, wanted[i])) { ok = false; }
+        }
+        if (ok) { out.push(elem); }
+      });
+      return out;
+    },
+    querySelectorAll: function (selector) {
+      var out = [];
+      walk(documentRoot, function (elem) {
+        if (matchesSelector(elem, selector)) { out.push(elem); }
+      });
+      return out;
+    },
+    querySelector: function (selector) {
+      var all = documentImpl.querySelectorAll(selector);
+      if (all.length > 0) { return all[0]; }
+      return null;
+    },
+    addEventListener: function (type, listener) {
+      documentRoot.addEventListener(type, listener);
+    },
+    removeEventListener: function (type, listener) {
+      documentRoot.removeEventListener(type, listener);
+    }
+  };
+  globalThis.document = documentImpl;
+  globalThis.Event = Event;
+})();"#
+
+/// The local Speedometer-like workload: table creation, table mutation,
+/// selector queries, and event dispatch over the real DOM bridge.
+///
+/// Sizes are fixed constants so the declared operation counts are exact and a
+/// behavior change shows up as an operation mismatch instead of a faster score.
+pub fn local_workload() -> PerfWorkload {
+    let scenarios = Vec.new<PerfScenario>()
+    // Each scenario source is a zero-argument function expression rebuilt in
+    // full on every call; sizes come from the fixed constants above.
+    let create_body = table_build_source(TABLE_ROWS, TABLE_CELLS)
+    create_body.push("\n  return ops;")
+    scenarios.push(PerfScenario {
+        name: "dom-create"
+        source: function_source(create_body)
+        operations_per_iteration: table_build_operations(TABLE_ROWS, TABLE_CELLS)
+    })
+    let update_body = table_build_source(TABLE_ROWS, TABLE_CELLS)
+    update_body.push("\n  var rows = host.querySelectorAll(\"tr\");\n  ops += 1;\n  var updated = 0;\n  for (var i = 0; i < rows.length; i += 1) {\n    var row = rows[i];\n    var cells = row.children;\n    ops += 2;\n    for (var j = 0; j < cells.length; j += 1) {\n      var cell = cells[j];\n      cell.textContent = \"u\" + i + \":\" + j;\n      cell.setAttribute(\"data-updated\", \"1\");\n      ops += 3;\n      updated += 1;\n    }\n    row.setAttribute(\"data-active\", \"1\");\n    ops += 1;\n  }\n  if (updated !== ${TABLE_ROWS} * ${TABLE_CELLS}) { throw new Error(\"update mismatch\"); }\n  return ops;")
+    scenarios.push(PerfScenario {
+        name: "dom-update"
+        source: function_source(update_body)
+        operations_per_iteration: table_build_operations(TABLE_ROWS, TABLE_CELLS)
+            + 1
+            + TABLE_ROWS * (3 + TABLE_CELLS * 3)
+    })
+    let query_body = "var host = document.getElementById(\"perf-root\");\n  host.textContent = \"\";\n  var list = document.createElement(\"ul\");\n  var ops = 2;\n  for (var i = 0; i < ${QUERY_ITEMS}; i += 1) {\n    var item = document.createElement(\"li\");\n    item.setAttribute(\"class\", i % 2 === 0 ? \"item even\" : \"item odd\");\n    item.setAttribute(\"data-index\", String(i));\n    item.textContent = \"item \" + i;\n    list.appendChild(item);\n    ops += 5;\n  }\n  host.appendChild(list);\n  ops += 1;\n  for (var round = 0; round < ${QUERY_ROUNDS}; round += 1) {\n    var all = document.querySelectorAll(\".item\");\n    var odd = document.getElementsByClassName(\"odd\");\n    var root = document.getElementById(\"perf-root\");\n    ops += 3;\n    if (all.length !== ${QUERY_ITEMS} || odd.length !== ${QUERY_ITEMS} / 2 || root === null) {\n      throw new Error(\"query mismatch\");\n    }\n  }\n  return ops;"
+    scenarios.push(PerfScenario {
+        name: "dom-query"
+        source: function_source(query_body)
+        operations_per_iteration: 3 + QUERY_ITEMS * 5 + QUERY_ROUNDS * 3
+    })
+    let events_body = "var host = document.getElementById(\"perf-root\");\n  host.textContent = \"\";\n  var list = document.createElement(\"ul\");\n  var clicks = 0;\n  function onClick() { clicks += 1; }\n  host.addEventListener(\"click\", onClick);\n  var ops = 3;\n  for (var i = 0; i < ${EVENT_TARGETS}; i += 1) {\n    var button = document.createElement(\"li\");\n    button.setAttribute(\"data-index\", String(i));\n    list.appendChild(button);\n    ops += 3;\n  }\n  host.appendChild(list);\n  ops += 1;\n  for (var c = 0; c < ${EVENT_CLICKS}; c += 1) {\n    var target = list.children[c % ${EVENT_TARGETS}];\n    var event = new Event(\"click\", { bubbles: true });\n    target.dispatchEvent(event);\n    ops += 4;\n  }\n  host.removeEventListener(\"click\", onClick);\n  ops += 1;\n  if (clicks !== ${EVENT_CLICKS}) { throw new Error(\"click mismatch\"); }\n  return ops;"
+    scenarios.push(PerfScenario {
+        name: "dom-events"
+        source: function_source(events_body)
+        operations_per_iteration: 3 + EVENT_TARGETS * 3 + 1 + EVENT_CLICKS * 4 + 1
+    })
+    PerfWorkload {
+        name: "speedometer-local"
+        scenarios: scenarios
+    }
+}
+
+priv fn function_source(body: str) -> str {
+    let out = "function () {\n  \"use strict\";\n  "
+    out.push(body)
+    out.push("\n}")
+    out
+}
+
+priv fn table_build_source(rows: u64, cells: u64) -> str {
+    "var host = document.getElementById(\"perf-root\");\n  host.textContent = \"\";\n  var ops = 2;\n  var tbody = document.createElement(\"tbody\");\n  for (var r = 0; r < $rows; r += 1) {\n    var tr = document.createElement(\"tr\");\n    tr.setAttribute(\"data-row\", String(r));\n    ops += 2;\n    for (var c = 0; c < $cells; c += 1) {\n      var td = document.createElement(\"td\");\n      td.setAttribute(\"data-col\", String(c));\n      td.textContent = \"r\" + r + \"c\" + c;\n      tr.appendChild(td);\n      ops += 4;\n    }\n    tbody.appendChild(tr);\n    ops += 1;\n  }\n  host.appendChild(tbody);\n  ops += 1;"
+}
+
+priv fn table_build_operations(rows: u64, cells: u64) -> u64 {
+    3 + rows * (3 + cells * 4)
+}
+
+/// Rewrites the JavaScript `var` keyword to `let` outside strings and
+/// comments.
+///
+/// Blood 0.0.26's arena VM initializes a function-local `var` declaration on
+/// the global object while reads resolve the still-undefined local binding.
+/// Scenarios keep their canonical source (`local_workload` returns it
+/// verbatim); the harness applies this equivalent spelling only when handing
+/// code to the VM, so the work and operation counts execute unchanged.
+priv fn perf_vm_compatible_js(source: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let len = source.len()
+    while at < len {
+        let byte = source.byte(at)
+        if byte == '"' || byte == '\'' || byte == '`' {
+            let quote = byte
+            let start = at
+            at += 1
+            while at < len {
+                let current = source.byte(at)
+                if current == '\\' {
+                    at += 1
+                    if at < len {
+                        at += 1
+                    }
+                    continue
+                }
+                at += 1
+                if current == quote {
+                    break
+                }
+            }
+            out.push(source[start..at])
+            continue
+        }
+        if byte == '/' && at + 1 < len && source.byte(at + 1) == '/' {
+            let start = at
+            while at < len && source.byte(at) != '\n' {
+                at += 1
+            }
+            out.push(source[start..at])
+            continue
+        }
+        if byte == '/' && at + 1 < len && source.byte(at + 1) == '*' {
+            let start = at
+            at += 2
+            while at + 1 < len
+                && !(source.byte(at) == '*' && source.byte(at + 1) == '/')
+            {
+                at += 1
+            }
+            if at + 1 < len {
+                at += 2
+            } else {
+                at = len
+            }
+            out.push(source[start..at])
+            continue
+        }
+        if byte >= 128 {
+            let start = at
+            at += 1
+            while at < len && (source.byte(at) & 0xC0) == 0x80 {
+                at += 1
+            }
+            out.push(source[start..at])
+            continue
+        }
+        if std.text.is_ascii_alpha(byte) || byte == '_' || byte == '$' {
+            let start = at
+            at += 1
+            while at < len {
+                let current = source.byte(at)
+                if std.text.is_ascii_alnum(current) || current == '_' || current == '$' {
+                    at += 1
+                } else {
+                    break
+                }
+            }
+            let word = source[start..at]
+            if word == "var" {
+                out.push("let")
+            } else {
+                out.push(word)
+            }
+            continue
+        }
+        out.push(source[at..at + 1])
+        at += 1
+    }
+    out
+}
+
+/// Runs `workload` over one shell event loop, one JavaScript realm, and one DOM
+/// document, returning a report whose latency arrays are the measured samples.
+///
+/// Every scenario must return its declared operation count, including during
+/// warm-up. A mismatch aborts the run with [`PerfError::OperationMismatch`]: a
+/// workload that silently performs less work must not produce a better score.
+///
+/// # Errors
+/// Returns [`PerfError`] for an invalid workload, a realm/DOM failure, a scenario
+/// exception, or an operation-count mismatch.
+pub fn run_workload(
+    workload: PerfWorkload,
+    options: PerfRunOptions,
+) -> Result<PerfReport, PerfError> {
+    validate_workload(workload, options)?
+    let shell = match ae.runtime.EventLoop.with_config(ae.gc.GcConfig.default()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(PerfError.Harness(std.text.show(error)))
+    }
+    let setup = shell.with_window { mut window =>
+        match window.install_dom() {
+            .Ok(_) => window.set_document_html(WORKLOAD_DOCUMENT)
+            .Err(error) => Result.Err(error)
+        }
+    }
+    match setup {
+        .Ok(_) => {}
+        .Err(error) => return .Err(PerfError.Harness(std.text.show(error)))
+    }
+    let shim_source = perf_vm_compatible_js(VM_DOM_SHIM)
+    match perf_eval(mut shell, shim_source) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(PerfError.Harness(std.text.show(error)))
+    }
+    install_scenarios(mut shell, workload)?
+    for _ in 0..options.warmup {
+        for index in 0..workload.scenarios.len() {
+            let scenario = workload.scenarios[index].clone()
+            let measured = run_scenario(mut shell, index, scenario)?
+            if measured.0 != scenario.operations_per_iteration {
+                return .Err(operation_mismatch(scenario, measured.0))
+            }
+        }
+    }
+    let latencies: Vec<Vec<f64>> = []
+    for _ in 0..workload.scenarios.len() {
+        latencies.push(Vec.with_capacity<f64>(options.iterations))
+    }
+    let iteration_totals = Vec.with_capacity<f64>(options.iterations)
+    for _ in 0..options.iterations {
+        let total_ns: f64 = 0.0
+        for index in 0..workload.scenarios.len() {
+            let scenario = workload.scenarios[index].clone()
+            let measured = run_scenario(mut shell, index, scenario)?
+            let reported = measured.0
+            let latency_ns = measured.1
+            if reported != scenario.operations_per_iteration {
+                return .Err(operation_mismatch(scenario, reported))
+            }
+            latencies[index].push(latency_ns)
+            total_ns += latency_ns
+        }
+        iteration_totals.push(total_ns)
+    }
+    let scenario_reports = Vec.new<PerfScenarioReport>()
+    for index in 0..workload.scenarios.len() {
+        let scenario = workload.scenarios[index].clone()
+        let samples = std.mem.take(mut latencies[index])
+        scenario_reports.push(summarize_scenario(
+            scenario.name,
+            scenario.operations_per_iteration,
+            move samples,
+        )?)
+    }
+    let totals = summarize_totals(scenario_reports, iteration_totals)?
+    .Ok(PerfReport {
+        workload: workload.name.clone()
+        iterations: options.iterations
+        warmup: options.warmup
+        scenarios: scenario_reports
+        totals: totals
+    })
+}
+
+priv fn validate_workload(workload: PerfWorkload, options: PerfRunOptions) -> Result<(), PerfError> {
+    if options.iterations == 0 {
+        return .Err(PerfError.NoIterations)
+    }
+    if workload.scenarios.len() == 0 {
+        return .Err(PerfError.NoScenarios)
+    }
+    let names = Set.new<str>()
+    for index in 0..workload.scenarios.len() {
+        let scenario = workload.scenarios[index]
+        if !names.insert(scenario.name.clone()) {
+            return .Err(PerfError.DuplicateScenario(scenario.name.clone()))
+        }
+        if scenario.operations_per_iteration == 0 {
+            return .Err(PerfError.ZeroOperations(scenario.name.clone()))
+        }
+    }
+    .Ok(())
+}
+
+priv fn operation_mismatch(scenario: PerfScenario, actual: u64) -> PerfError {
+    PerfError.OperationMismatch {
+        scenario: scenario.name.clone()
+        expected: scenario.operations_per_iteration
+        actual: actual
+    }
+}
+
+priv fn perf_eval(
+    mut shell: ae.runtime.EventLoop,
+    source: str,
+) -> Result<ae.js.vm.EvalOutcome, ae.js.vm.VmError> {
+    shell.with_window { mut window => window.eval(source) }
+}
+
+priv fn install_scenarios(
+    mut shell: ae.runtime.EventLoop,
+    workload: PerfWorkload,
+) -> Result<(), PerfError> {
+    let source = "globalThis.__perf_scenarios = [\n"
+    for index in 0..workload.scenarios.len() {
+        source.push(perf_vm_compatible_js(workload.scenarios[index].source))
+        source.push(",\n")
+    }
+    source.push("];")
+    match perf_eval(mut shell, source) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(PerfError.Harness(
+            "scenario install failed: ${std.text.show(error)}",
+        ))
+    }
+}
+
+/// Runs one scenario iteration and returns its reported operation count and
+/// wall-clock latency.
+priv fn run_scenario(
+    mut shell: ae.runtime.EventLoop,
+    index: u64,
+    scenario: PerfScenario,
+) -> Result<(u64, f64), PerfError> {
+    let script = "globalThis.__perf_scenarios[${index}]()"
+    let microtasks: Vec<str> = []
+    shell.queue_task(
+        ae.runtime.TaskSource.UserInteraction,
+        ae.runtime.Task { script: script, microtasks: microtasks },
+    )
+    let started = std.perf.now_ns()
+    let turn = shell.run_one()
+    let finished = std.perf.now_ns()
+    let elapsed_ns = if finished > started { finished - started } else { 0 }
+    let latency_ns = if elapsed_ns == 0 { 1.0 } else { elapsed_ns.to_f64() }
+    match turn {
+        .Completed(outcome) => {
+            let trimmed = outcome.value.trim()
+            let reported = match perf_parse_u64(trimmed) {
+                .Some(value) => value
+                .None => return .Err(PerfError.Harness(
+                    "scenario '${scenario.name}' returned a non-integer completion '${outcome.value}'",
+                ))
+            }
+            .Ok((reported, latency_ns))
+        }
+        .Threw(message) => .Err(PerfError.Harness(
+            "scenario '${scenario.name}' threw: $message",
+        ))
+        .Checkpoint => .Err(PerfError.Harness(
+            "scenario '${scenario.name}' did not run",
+        ))
+        .StorageEvent(_) => .Err(PerfError.Harness(
+            "scenario '${scenario.name}' observed an unrelated storage event",
+        ))
+    }
+}
+
+priv fn perf_parse_u64(text: str) -> Option<u64> {
+    let value = std.num.parse_u64(text) catch {
+        _ => return .None
+    }
+    .Some(value)
+}
+
+priv fn summarize_scenario(
+    name: str,
+    operations_per_iteration: u64,
+    move latency_ns: Vec<f64>,
+) -> Result<PerfScenarioReport, PerfError> {
+    if latency_ns.len() == 0 {
+        return .Err(PerfError.EmptySamples)
+    }
+    let operations = operations_as_f64(operations_per_iteration)
+    let throughput = Vec.with_capacity<f64>(latency_ns.len())
+    for index in 0..latency_ns.len() {
+        let safe_latency = std.f64.max(latency_ns[index], 1.0)
+        throughput.push(operations * 1.0e9 / safe_latency)
+    }
+    let iterations = latency_ns.len()
+    let ops_per_sec = median(throughput)?
+    let p50_ns = percentile(latency_ns, 0.50)?
+    let p99_ns = percentile(latency_ns, 0.99)?
+    .Ok(PerfScenarioReport {
+        name: name.clone()
+        operations_per_iteration: operations_per_iteration
+        iterations: iterations
+        ops_per_sec: ops_per_sec
+        p50_ns: p50_ns
+        p99_ns: p99_ns
+        latency_ns: latency_ns
+    })
+}
+
+priv fn summarize_totals(
+    scenarios: [PerfScenarioReport],
+    iteration_totals: [f64],
+) -> Result<PerfTotals, PerfError> {
+    let per_iteration: u64 = 0
+    for index in 0..scenarios.len() {
+        per_iteration = per_iteration.checked_add(scenarios[index].operations_per_iteration) catch {
+            _ => return .Err(PerfError.NonFinite)
+        }
+    }
+    let iterations = iteration_totals.len()
+    let operations = per_iteration.checked_mul(iterations) catch {
+        _ => return .Err(PerfError.NonFinite)
+    }
+    let total_ns: f64 = 0.0
+    for index in 0..iteration_totals.len() {
+        total_ns += iteration_totals[index]
+    }
+    let ops_per_sec = operations_as_f64(operations) * 1.0e9 / std.f64.max(total_ns, 1.0)
+    let p50_ns = percentile(iteration_totals, 0.50)?
+    let p99_ns = percentile(iteration_totals, 0.99)?
+    .Ok(PerfTotals {
+        operations: operations
+        ops_per_sec: ops_per_sec
+        p50_ns: p50_ns
+        p99_ns: p99_ns
+        iterations: iterations
+    })
+}
+
+priv fn throughput_samples(scenario: PerfScenarioReport) -> Vec<f64> {
+    let operations = operations_as_f64(scenario.operations_per_iteration)
+    let out = Vec.with_capacity<f64>(scenario.latency_ns.len())
+    for index in 0..scenario.latency_ns.len() {
+        let safe_latency = std.f64.max(scenario.latency_ns[index], 1.0)
+        out.push(operations * 1.0e9 / safe_latency)
+    }
+    out
+}
+
+/// Compares `current` against a recorded `baseline` report.
+///
+/// Throughput is gated with the median+MAD noise band
+/// ([`evaluate_perf_gate`], higher-is-better). The p99 latency is gated with the
+/// configured relative/absolute tail floor, because a tail statistic recorded in
+/// one run has no within-statistic sample set to band with MAD.
+///
+/// # Errors
+/// Returns [`PerfError`] when either report is structurally unusable or the
+/// tail floors are non-finite/negative.
+pub fn compare_ratchet(
+    baseline: PerfReport,
+    current: PerfReport,
+    config: PerfRatchetConfig,
+) -> Result<PerfRatchetOutcome, PerfError> {
+    validate_report(baseline)?
+    validate_report(current)?
+    if !std.f64.is_finite(config.tail_relative_floor)
+        || !std.f64.is_finite(config.tail_absolute_floor)
+        || config.tail_relative_floor < 0.0
+        || config.tail_absolute_floor < 0.0
+    {
+        return .Err(PerfError.NonFinite)
+    }
+    let regressions = Vec.new<PerfRegression>()
+    let violations = Vec.new<PerfViolation>()
+    let outcome = PerfRatchetOutcome {
+        workload: baseline.workload.clone()
+        regressions: regressions
+        violations: violations
+    }
+    if baseline.workload != current.workload {
+        outcome.violations.push(PerfViolation {
+            kind: "workload"
+            scenario: ""
+            detail: "baseline workload '${baseline.workload}' does not match current workload '${current.workload}'"
+        })
+        return .Ok(outcome)
+    }
+    let baseline_by_name = Map.new<str, u64>()
+    for index in 0..baseline.scenarios.len() {
+        baseline_by_name.insert(baseline.scenarios[index].name.clone(), index)
+    }
+    let current_by_name = Map.new<str, u64>()
+    for index in 0..current.scenarios.len() {
+        current_by_name.insert(current.scenarios[index].name.clone(), index)
+    }
+    let baseline_names = baseline_by_name.keys()
+    baseline_names.sort()
+    let current_names = current_by_name.keys()
+    current_names.sort()
+    for name_index in 0..baseline_names.len() {
+        let name = baseline_names[name_index].clone()
+        if !current_by_name.contains_str(name) {
+            outcome.violations.push(PerfViolation {
+                kind: "scenario-missing"
+                scenario: name.clone()
+                detail: "scenario '$name' is missing from the current run"
+            })
+        }
+    }
+    for name_index in 0..current_names.len() {
+        let name = current_names[name_index].clone()
+        if !baseline_by_name.contains_str(name) {
+            outcome.violations.push(PerfViolation {
+                kind: "scenario-added"
+                scenario: name.clone()
+                detail: "scenario '$name' is not in the baseline; re-record it"
+            })
+        }
+    }
+    for name_index in 0..baseline_names.len() {
+        let name = baseline_names[name_index].clone()
+        let baseline_index = match baseline_by_name.get_cloned_str(name) {
+            .Some(value) => value
+            .None => continue
+        }
+        let current_index = match current_by_name.get_cloned_str(name) {
+            .Some(value) => value
+            .None => continue
+        }
+        let baseline_scenario = baseline.scenarios[baseline_index].clone()
+        let current_scenario = current.scenarios[current_index].clone()
+        if baseline_scenario.operations_per_iteration != current_scenario.operations_per_iteration {
+            outcome.violations.push(PerfViolation {
+                kind: "operations"
+                scenario: name.clone()
+                detail: "scenario '$name' declares ${current_scenario.operations_per_iteration} operations per iteration, baseline declares ${baseline_scenario.operations_per_iteration}"
+            })
+            continue
+        }
+        let baseline_samples = throughput_samples(baseline_scenario)
+        let current_samples = throughput_samples(current_scenario)
+        let gate = evaluate_perf_gate(
+            baseline_samples,
+            current_samples,
+            PerfDirection.HigherIsBetter,
+            config.throughput,
+        )?
+        if gate.regression_blocked {
+            outcome.regressions.push(PerfRegression {
+                scenario: name.clone()
+                metric: PerfMetric.OpsPerSec
+                baseline: gate.baseline.median
+                current: gate.current_median
+                half_width: gate.baseline.half_width
+            })
+        }
+        let half_width = std.f64.max(
+            std.f64.abs(baseline_scenario.p99_ns) * config.tail_relative_floor,
+            config.tail_absolute_floor,
+        )
+        if current_scenario.p99_ns - baseline_scenario.p99_ns > half_width {
+            outcome.regressions.push(PerfRegression {
+                scenario: name.clone()
+                metric: PerfMetric.P99Ns
+                baseline: baseline_scenario.p99_ns
+                current: current_scenario.p99_ns
+                half_width: half_width
+            })
+        }
+    }
+    .Ok(outcome)
+}
+
+/// Validates the structural invariants of a report or baseline document.
+///
+/// # Errors
+/// Returns [`PerfError::Malformed`] for impossible counts or sample lengths and
+/// [`PerfError::NonFinite`] for non-finite statistics.
+pub fn validate_report(report: PerfReport) -> Result<(), PerfError> {
+    if report.iterations == 0 {
+        return .Err(PerfError.NoIterations)
+    }
+    if report.scenarios.len() == 0 {
+        return .Err(PerfError.NoScenarios)
+    }
+    let names = Set.new<str>()
+    for index in 0..report.scenarios.len() {
+        let scenario = report.scenarios[index].clone()
+        if !names.insert(scenario.name.clone()) {
+            return .Err(PerfError.Malformed("duplicate scenario '${scenario.name}'"))
+        }
+        if scenario.iterations != report.iterations
+            || scenario.latency_ns.len() != report.iterations
+        {
+            return .Err(PerfError.Malformed(
+                "scenario '${scenario.name}' has ${scenario.latency_ns.len()} samples for ${report.iterations} iterations",
+            ))
+        }
+        if scenario.operations_per_iteration == 0 {
+            return .Err(PerfError.ZeroOperations(scenario.name.clone()))
+        }
+        validate_samples(scenario.latency_ns)?
+        if !std.f64.is_finite(scenario.ops_per_sec)
+            || !std.f64.is_finite(scenario.p50_ns)
+            || !std.f64.is_finite(scenario.p99_ns)
+            || scenario.ops_per_sec < 0.0
+            || scenario.p50_ns < 0.0
+            || scenario.p99_ns < 0.0
+        {
+            return .Err(PerfError.NonFinite)
+        }
+    }
+    let per_iteration_opt: Option<u64> = .Some(0)
+    for index in 0..report.scenarios.len() {
+        if per_iteration_opt is .Some(total) {
+            per_iteration_opt = perf_checked_add(
+                total,
+                report.scenarios[index].operations_per_iteration,
+            )
+        }
+    }
+    let expected_operations: Option<u64> = match per_iteration_opt {
+        .Some(total) => perf_checked_mul(total, report.iterations)
+        .None => .None
+    }
+    let totals_match = match expected_operations {
+        .Some(expected) => report.totals.operations == expected
+        .None => false
+    }
+    if report.totals.iterations != report.iterations
+        || !totals_match
+        || !std.f64.is_finite(report.totals.ops_per_sec)
+        || !std.f64.is_finite(report.totals.p50_ns)
+        || !std.f64.is_finite(report.totals.p99_ns)
+        || report.totals.ops_per_sec < 0.0
+        || report.totals.p50_ns < 0.0
+        || report.totals.p99_ns < 0.0
+    {
+        return .Err(PerfError.Malformed("invalid run totals"))
+    }
+    .Ok(())
+}
+
+/// Serialises a report (which is also the baseline document) as deterministic JSON.
+pub fn report_json(report: PerfReport) -> str {
+    let root = Map.new<str, ae.specgen.JsonValue>()
+    root.insert(
+        "schema",
+        ae.specgen.JsonValue.String(REPORT_SCHEMA.clone()),
+    )
+    root.insert(
+        "workload",
+        ae.specgen.JsonValue.String(report.workload.clone()),
+    )
+    root.insert("iterations", json_usize(report.iterations))
+    root.insert("warmup", json_usize(report.warmup))
+    let scenario_values = Vec.new<ae.specgen.JsonValue>()
+    for index in 0..report.scenarios.len() {
+        scenario_values.push(scenario_json(report.scenarios[index]))
+    }
+    root.insert("scenarios", ae.specgen.JsonValue.Array(scenario_values))
+    let totals = Map.new<str, ae.specgen.JsonValue>()
+    totals.insert("operations", json_u64(report.totals.operations))
+    totals.insert(
+        "ops_per_sec",
+        ae.specgen.JsonValue.Number(report.totals.ops_per_sec),
+    )
+    totals.insert("p50_ns", ae.specgen.JsonValue.Number(report.totals.p50_ns))
+    totals.insert("p99_ns", ae.specgen.JsonValue.Number(report.totals.p99_ns))
+    totals.insert("iterations", json_usize(report.totals.iterations))
+    root.insert("totals", ae.specgen.JsonValue.Object(totals))
+    let out = ae.specgen.to_json_string_pretty(ae.specgen.JsonValue.Object(root))
+    out.push("\n")
+    out
+}
+
+/// Parses a report or baseline document produced by [`report_json`].
+///
+/// # Errors
+/// Returns [`PerfError::Malformed`] for JSON/schema/shape problems and
+/// [`PerfError::NonFinite`] for non-finite statistics.
+pub fn parse_report(json: str) -> Result<PerfReport, PerfError> {
+    let root = match ae.specgen.parse_json(json) {
+        .Ok(value) => value
+        .Err(error) => return .Err(PerfError.Malformed("JSON: ${std.text.show(error)}"))
+    }
+    let object = json_object(move root, "report")?
+    let schema = required_str(object, "schema", "report")?
+    if schema != REPORT_SCHEMA {
+        return .Err(PerfError.Malformed(
+            "unexpected schema '$schema', expected '$REPORT_SCHEMA'",
+        ))
+    }
+    let workload = required_str(object, "workload", "report")?
+    let iterations = required_usize(object, "iterations", "report")?
+    let warmup = required_usize(object, "warmup", "report")?
+    let scenario_values = required_array(object, "scenarios", "report")?
+    let scenarios = Vec.with_capacity<PerfScenarioReport>(scenario_values.len())
+    for index in 0..scenario_values.len() {
+        let row_value = scenario_values[index].clone()
+        let row = json_object(move row_value, "scenarios[$index]")?
+        let name = required_str(row, "name", "scenario")?
+        let operations_per_iteration = required_u64(
+            row,
+            "operations_per_iteration",
+            "scenario",
+        )?
+        let scenario_iterations = required_usize(row, "iterations", "scenario")?
+        let ops_per_sec = required_f64(row, "ops_per_sec", "scenario")?
+        let p50_ns = required_f64(row, "p50_ns", "scenario")?
+        let p99_ns = required_f64(row, "p99_ns", "scenario")?
+        let latencies = required_array(row, "latency_ns", "scenario")?
+        let latency_ns = Vec.with_capacity<f64>(latencies.len())
+        for latency_index in 0..latencies.len() {
+            let value = latencies[latency_index].clone()
+            match value.as_f64() {
+                .Some(number) => latency_ns.push(number)
+                .None => return .Err(PerfError.Malformed(
+                    "scenario '$name' latency_ns must be numbers",
+                ))
+            }
+        }
+        scenarios.push(PerfScenarioReport {
+            name: name
+            operations_per_iteration: operations_per_iteration
+            iterations: scenario_iterations
+            ops_per_sec: ops_per_sec
+            p50_ns: p50_ns
+            p99_ns: p99_ns
+            latency_ns: latency_ns
+        })
+    }
+    let totals_value = match object.get_cloned_str("totals") {
+        .Some(value) => value
+        .None => return .Err(PerfError.Malformed("report is missing 'totals'"))
+    }
+    let totals_object = json_object(move totals_value, "totals")?
+    let totals = PerfTotals {
+        operations: required_u64(totals_object, "operations", "totals")?
+        ops_per_sec: required_f64(totals_object, "ops_per_sec", "totals")?
+        p50_ns: required_f64(totals_object, "p50_ns", "totals")?
+        p99_ns: required_f64(totals_object, "p99_ns", "totals")?
+        iterations: required_usize(totals_object, "iterations", "totals")?
+    }
+    let report = PerfReport {
+        workload: workload
+        iterations: iterations
+        warmup: warmup
+        scenarios: scenarios
+        totals: totals
+    }
+    validate_report(report)?
+    .Ok(report)
+}
+
+/// Serialises a ratchet outcome as deterministic JSON.
+pub fn ratchet_json(outcome: PerfRatchetOutcome) -> str {
+    let root = Map.new<str, ae.specgen.JsonValue>()
+    root.insert(
+        "schema",
+        ae.specgen.JsonValue.String(RATCHET_SCHEMA.clone()),
+    )
+    root.insert(
+        "workload",
+        ae.specgen.JsonValue.String(outcome.workload.clone()),
+    )
+    root.insert("clean", ae.specgen.JsonValue.Bool(outcome.is_clean()))
+    let regressions = Vec.new<ae.specgen.JsonValue>()
+    for index in 0..outcome.regressions.len() {
+        let regression = outcome.regressions[index].clone()
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert(
+            "scenario",
+            ae.specgen.JsonValue.String(regression.scenario.clone()),
+        )
+        row.insert(
+            "metric",
+            ae.specgen.JsonValue.String(regression.metric.as_str()),
+        )
+        row.insert("baseline", ae.specgen.JsonValue.Number(regression.baseline))
+        row.insert("current", ae.specgen.JsonValue.Number(regression.current))
+        row.insert(
+            "half_width",
+            ae.specgen.JsonValue.Number(regression.half_width),
+        )
+        regressions.push(ae.specgen.JsonValue.Object(row))
+    }
+    root.insert("regressions", ae.specgen.JsonValue.Array(regressions))
+    let violations = Vec.new<ae.specgen.JsonValue>()
+    for index in 0..outcome.violations.len() {
+        let violation = outcome.violations[index].clone()
+        let row = Map.new<str, ae.specgen.JsonValue>()
+        row.insert("kind", ae.specgen.JsonValue.String(violation.kind.clone()))
+        row.insert(
+            "scenario",
+            ae.specgen.JsonValue.String(violation.scenario.clone()),
+        )
+        row.insert("detail", ae.specgen.JsonValue.String(violation.detail.clone()))
+        violations.push(ae.specgen.JsonValue.Object(row))
+    }
+    root.insert("violations", ae.specgen.JsonValue.Array(violations))
+    let out = ae.specgen.to_json_string_pretty(ae.specgen.JsonValue.Object(root))
+    out.push("\n")
+    out
+}
+
+priv fn scenario_json(scenario: PerfScenarioReport) -> ae.specgen.JsonValue {
+    let row = Map.new<str, ae.specgen.JsonValue>()
+    row.insert(
+        "name",
+        ae.specgen.JsonValue.String(scenario.name.clone()),
+    )
+    row.insert(
+        "operations_per_iteration",
+        json_u64(scenario.operations_per_iteration),
+    )
+    row.insert("iterations", json_usize(scenario.iterations))
+    row.insert(
+        "ops_per_sec",
+        ae.specgen.JsonValue.Number(scenario.ops_per_sec),
+    )
+    row.insert("p50_ns", ae.specgen.JsonValue.Number(scenario.p50_ns))
+    row.insert("p99_ns", ae.specgen.JsonValue.Number(scenario.p99_ns))
+    let latencies = Vec.with_capacity<ae.specgen.JsonValue>(scenario.latency_ns.len())
+    for index in 0..scenario.latency_ns.len() {
+        latencies.push(ae.specgen.JsonValue.Number(scenario.latency_ns[index]))
+    }
+    row.insert("latency_ns", ae.specgen.JsonValue.Array(latencies))
+    ae.specgen.JsonValue.Object(row)
+}
+
+priv fn json_object(
+    move value: ae.specgen.JsonValue,
+    what: str,
+) -> Result<Map<str, ae.specgen.JsonValue>, PerfError> {
+    match value {
+        .Object(map) => .Ok(map)
+        _ => .Err(PerfError.Malformed("$what must be a JSON object"))
+    }
+}
+
+priv fn required_str(
+    object: Map<str, ae.specgen.JsonValue>,
+    key: str,
+    what: str,
+) -> Result<str, PerfError> {
+    let value = match object.get_cloned_str(key) {
+        .Some(found) => found
+        .None => return .Err(PerfError.Malformed(
+            "$what is missing string '$key'",
+        ))
+    }
+    match value {
+        .String(text) => .Ok(text)
+        _ => .Err(PerfError.Malformed("$what is missing string '$key'"))
+    }
+}
+
+priv fn required_array(
+    object: Map<str, ae.specgen.JsonValue>,
+    key: str,
+    what: str,
+) -> Result<Vec<ae.specgen.JsonValue>, PerfError> {
+    let value = match object.get_cloned_str(key) {
+        .Some(found) => found
+        .None => return .Err(PerfError.Malformed(
+            "$what is missing array '$key'",
+        ))
+    }
+    match value {
+        .Array(items) => .Ok(items)
+        _ => .Err(PerfError.Malformed("$what is missing array '$key'"))
+    }
+}
+
+priv fn required_f64(
+    object: Map<str, ae.specgen.JsonValue>,
+    key: str,
+    what: str,
+) -> Result<f64, PerfError> {
+    let value = match object.get_cloned_str(key) {
+        .Some(found) => found
+        .None => return .Err(PerfError.Malformed(
+            "$what is missing number '$key'",
+        ))
+    }
+    match value {
+        .Number(number) => .Ok(number)
+        _ => .Err(PerfError.Malformed("$what is missing number '$key'"))
+    }
+}
+
+priv fn required_u64(
+    object: Map<str, ae.specgen.JsonValue>,
+    key: str,
+    what: str,
+) -> Result<u64, PerfError> {
+    let value = match object.get_cloned_str(key) {
+        .Some(found) => found
+        .None => return .Err(PerfError.Malformed(
+            "$what is missing integer '$key'",
+        ))
+    }
+    match value.as_u64() {
+        .Some(number) => .Ok(number)
+        .None => .Err(PerfError.Malformed("$what is missing integer '$key'"))
+    }
+}
+
+priv fn required_usize(
+    object: Map<str, ae.specgen.JsonValue>,
+    key: str,
+    what: str,
+) -> Result<u64, PerfError> {
+    required_u64(object, key, what)
+}
+
+priv fn operations_as_f64(operations: u64) -> f64 {
+    operations.to_f64()
+}
+
+priv fn index_as_f64(index: u64) -> f64 {
+    index.to_f64()
+}
+
+priv fn floor_as_usize(value: f64) -> u64 {
+    std.f64.floor(value).to_u64()
+}
+
+priv fn json_u64(value: u64) -> ae.specgen.JsonValue {
+    ae.specgen.JsonValue.Number(value.to_f64())
+}
+
+priv fn json_usize(value: u64) -> ae.specgen.JsonValue {
+    ae.specgen.JsonValue.Number(value.to_f64())
+}
+
+priv fn perf_f64_total_cmp(left: f64, right: f64) -> std.Ordering {
+    let lb = std.f64.to_bits(left)
+    let rb = std.f64.to_bits(right)
+    let sign: u64 = 9223372036854775808
+    if (lb >> 63) == 1 {
+        lb = lb ^ 18446744073709551615
+    } else {
+        lb = lb | sign
+    }
+    if (rb >> 63) == 1 {
+        rb = rb ^ 18446744073709551615
+    } else {
+        rb = rb | sign
+    }
+    if lb < rb {
+        .Less
+    } else if lb > rb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn perf_f64_midpoint(left: f64, right: f64) -> f64 {
+    if (left >= 0.0 && right >= 0.0) || (left <= 0.0 && right <= 0.0) {
+        if left < right {
+            return left + (right - left) / 2.0
+        }
+        return right + (left - right) / 2.0
+    }
+    left * 0.5 + right * 0.5
+}
+
+priv fn perf_checked_add(a: u64, b: u64) -> Option<u64> {
+    let value = a.checked_add(b) catch {
+        _ => return .None
+    }
+    .Some(value)
+}
+
+priv fn perf_checked_mul(a: u64, b: u64) -> Option<u64> {
+    let value = a.checked_mul(b) catch {
+        _ => return .None
+    }
+    .Some(value)
+}

@@ -1,0 +1,3401 @@
+namespace ae.shell
+
+//! Native macOS window: a tabbed browsing session with engine-rendered chrome.
+//!
+//! Spec: Aux Engine SPEC §21 (`ae-shell`: minimal headed reference browser) and
+//! SPEC §1 (a headed browser requires a real native window surface).
+//!
+//! Blood adaptation: 0.0.26 has no `Rc<RefCell<Session>>` shared between a
+//! pump event handler and an idle callback, and the session owns a linear
+//! kernel session. The window pump therefore runs as a single per-slice loop
+//! over the session: `window_pump_slice` dequeues one `NSEvent` through the
+//! `ae.appkit.AppKitFfi` bridge (the same selector/message shapes ae-appkit
+//! documents), classifies it with `ae.appkit.classify_raw_event`, forwards
+//! unhandled events with `sendEvent:`, polls resize, and returns; the loop then
+//! runs the idle tick. No closures over the linear session are created.
+
+priv const WINDOW_DEFAULT_WIDTH: u32 = 1024
+priv const WINDOW_DEFAULT_HEIGHT: u32 = 768
+priv const PUMP_SLICE_NS: u64 = 16_000_000
+
+/// Events per idle marker wake: how many times the reserved wake key is
+/// posted and delivered for an idle slice.
+priv const JOURNEY_LANDMARKS: [str; 6] = [
+    "Workspace Search"
+    "Aux Interactive Shell"
+    "Notes Editor"
+    "Save Workspace"
+    "Partner Token"
+    "Apply Widget"
+]
+
+priv const RING_BAND_PX: f32 = 4.0
+priv const FOCUS_RING_RGB: [u8; 3] = [26, 115, 232]
+priv const RING_TOLERANCE: u8 = 12
+priv const RING_SCAN_CAP: u64 = 400_000
+priv const POST_WAIT_SLICES: u8 = 3
+priv const STALL_SLICES: u32 = 400
+priv const LIVE_TIMEOUT_MS: u64 = 120_000
+priv const CALIBRATION_POINT: (f64, f64) = (600.0, 300.0)
+priv const CALIBRATION_LIMIT: f64 = 8.0
+
+priv struct WindowTab {
+    browser: InteractiveBrowser
+    url: str
+    base_dir: Option<str>
+}
+
+priv struct WindowCounters {
+    refused_chars: u64
+    navigations: u64
+    navigation_failures: Vec<str>
+}
+
+priv struct WindowClickProbe {
+    page_point: (f64, f64)
+    hit_tag: Option<str>
+    hit_id: Option<str>
+    frame_id: ae.base.FrameId
+    bounds: Option<A11yBounds>
+    focus_id: Option<str>
+}
+
+priv struct WindowFocusProbe {
+    element: Option<str>
+    frame_id: ae.base.FrameId
+}
+
+priv struct WindowProbe {
+    frames_us: Vec<u64>
+    page: Option<ae.raster.Image>
+    last_content_point: Option<(f64, f64)>
+    last_click: Option<WindowClickProbe>
+    last_focus: Option<WindowFocusProbe>
+}
+
+priv fn window_probe_new() -> WindowProbe {
+    WindowProbe {
+        frames_us: Vec.new<u64>()
+        page: .None
+        last_content_point: .None
+        last_click: .None
+        last_focus: .None
+    }
+}
+
+priv struct WindowSession {
+    tabs: Vec<WindowTab>
+    active: u64
+    launcher: ProcessLauncher
+    width: u32
+    page_height: u32
+    address: str
+    editing: bool
+    status: str
+    counters: WindowCounters
+    content_height: f64
+    animated: bool
+    probing: bool
+    probe: WindowProbe
+    frames_presented: u64
+    last_seen_size: (f64, f64)
+}
+
+priv fn window_counters_default() -> WindowCounters {
+    WindowCounters {
+        refused_chars: 0
+        navigations: 0
+        navigation_failures: Vec.new<str>()
+    }
+}
+
+priv fn window_document_title(document: ae.dom.Document) -> Option<str> {
+    let stack = Vec.new<ae.base.NodeSlot>()
+    stack.push(document.root())
+    loop {
+        let slot = match try stack.pop() {
+            .Ok(value) => value
+            .Err(_) => break
+        }
+        let node_type = document.node_type(slot) catch {
+            _ => return .None
+        }
+        if node_type == 1 {
+            let name = document.element_local_name(slot) catch {
+                _ => return .None
+            }
+            if name == "title" {
+                return match document.text_content(slot) {
+                    .Ok(value) => .Some(value)
+                    .Err(_) => .None
+                }
+            }
+        }
+        let child = document.first_child(slot) catch {
+            _ => return .None
+        }
+        let current = child
+        loop {
+            match current {
+                .Some(node) => {
+                    stack.push(node)
+                    current = document.next_sibling(node) catch {
+                        _ => return .None
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+    .None
+}
+
+priv fn window_tab_title(tab: WindowTab) -> str {
+    let from_document: Option<str> = match tab.browser.with_root_document(window_document_title) {
+        .Ok(.Some(title)) => {
+            if !title.is_empty() {
+                .Some(title)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    match from_document {
+        .Some(title) => return title
+        .None => {}
+    }
+    let url = tab.url.clone()
+    let end: u64 = url.len()
+    while end > 0 && url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed = url[0..end].clone()
+    let segment = match try trimmed.rfind("/") {
+        .Ok(index) => trimmed[index + 1..].clone()
+        .Err(_) => trimmed.clone()
+    }
+    if segment.is_empty() || segment == "about:blank" {
+        "New Tab"
+    } else {
+        segment
+    }
+}
+
+priv fn window_tab_script_errors(tab: WindowTab) -> u64 {
+    tab.browser.script_errors().len()
+}
+
+priv fn window_session_chrome_state(session: WindowSession) -> ChromeState {
+    let tabs = Vec.new<ChromeTab>()
+    for index in 0..session.tabs.len() {
+        let title = window_tab_title(session.tabs[index])
+        let has_error = window_tab_script_errors(session.tabs[index]) > 0
+        tabs.push(ChromeTab {
+            title: truncate(title, 40)
+            has_error: has_error
+        })
+    }
+    let active_tab = session.tabs[session.active]
+    let back__ = active_tab.browser.history()
+    let can_back = back__.can_go_back()
+    let can_forward = back__.can_go_forward()
+    ChromeState {
+        width: session.width.to_f64()
+        tabs: tabs
+        active: session.active
+        address: session.address.clone()
+        editing: session.editing
+        status: session.status.clone()
+        can_go_back: can_back
+        can_go_forward: can_forward
+    }
+}
+
+priv fn window_base_dir_for_url(url: str) -> Option<str> {
+    let parsed = match move ae.url.Url.parse(url) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    if parsed.protocol() != "file:" {
+        return .None
+    }
+    let pathname = parsed.pathname()
+    let start: u64 = 0
+    while start < pathname.len() && pathname.byte(start) == '/' {
+        start += 1
+    }
+    let decoded = ae.url.percent_decode_str(pathname[start..])
+    let path = "/$decoded"
+    match try std.path.parent(path) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+}
+
+priv fn window_page_image(
+    mut session: WindowSession,
+) -> Result<ae.shell.headless.LiveFrame, str> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+} {
+    let index = session.active
+    let options = ae.shell.headless.RenderOptions.new(session.width.to_f64())
+    options.viewport_height = session.page_height.to_f64()
+    options.canvas_covers_viewport = true
+    // A headed window is a user-facing surface: real faces, not the
+    // deterministic builtins that conformance renders compare.
+    options.system_fonts = true
+    options.document_dir = session.tabs[index].base_dir.clone()
+    let outcome = with_root_document_mut(
+        mut session.tabs[index].browser,
+        { mut document =>
+            match ae.shell.headless.render_live_document_view(mut document, options) {
+                .Ok(value) => .Ok(value)
+                .Err(error) => .Err(InteractionError.Render(std.text.show(error)))
+            }
+        },
+    )
+    match outcome {
+        .Ok(frame) => .Ok(frame)
+        .Err(error) => .Err(std.text.show(error))
+    }
+}
+
+priv fn window_chrome_image(
+    session: WindowSession,
+) -> Result<ae.raster.Image, str> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+} {
+    let html = chrome_html(window_session_chrome_state(session))
+    let options = ae.shell.headless.RenderOptions.new(session.width.to_f64())
+    options.viewport_height = CHROME_HEIGHT
+    options.canvas_covers_viewport = true
+    options.system_fonts = true
+    let page = match ae.shell.headless.render_html(html, options) {
+        .Ok(value) => value
+        .Err(error) => {
+            return .Err("chrome render failed: ${std.text.show(error)}")
+        }
+    }
+    let image = match ae.codec.decode_png(page.png) {
+        .Ok(value) => value
+        .Err(error) => {
+            return .Err("chrome decode failed: ${std.text.show(error)}")
+        }
+    }
+    let pixels = Vec.new<u8>()
+    pixels.push_bytes(image.rgba())
+    let width = image.width()
+    let height = image.height()
+    match ae.raster.Image.new(width, height, move pixels) {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(std.text.show(error))
+    }
+}
+
+priv fn window_present(
+    mut session: WindowSession,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let started = std.time.Timer.start()
+    let page = window_page_image(mut session)?
+    session.content_height = page.content_height
+    session.animated = page.has_active_animations
+    let chrome = window_chrome_image(session)?
+    let frame = composite(page.image, chrome, session.width)?
+    paint_scrollbar(mut frame, session.page_height.to_f64(), page)
+    match ae.appkit.Window.present_rgba(
+        window,
+        frame.pixels.view_of(),
+        frame.width,
+        frame.height,
+    ) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    session.frames_presented = std.u64.saturating_add(session.frames_presented, 1)
+    session.last_seen_size = (
+        session.width.to_f64(),
+        (session.page_height + CHROME_HEIGHT_PX).to_f64(),
+    )
+    if session.probing {
+        let elapsed = elapsed_us(started)
+        session.probe.frames_us.push(elapsed)
+        session.probe.page = .Some(page.image.clone())
+    }
+    .Ok(())
+}
+
+priv fn window_record_focus(mut session: WindowSession) {
+    if !session.probing {
+        return
+    }
+    let index = session.active
+    let element: Option<str> = match session.tabs[index].browser.focused_dom_id() {
+        .Ok(value) => value
+        .Err(_) => .None
+    }
+    let frame_id = session.tabs[index].browser.focused_target().frame_id
+    session.probe.last_focus = .Some(WindowFocusProbe {
+        element: element
+        frame_id: frame_id
+    })
+}
+
+priv fn window_measure_ring_pixels(mut session: WindowSession) -> u64 needs {
+    std.sys.Clock
+} {
+    if !session.probing {
+        return 0
+    }
+    let image = match session.probe.page {
+        .Some(value) => value.clone()
+        .None => return 0
+    }
+    let index = session.active
+    let bounds = match session.tabs[index].browser.focused_element_bounds() {
+        .Ok(.Some(pair)) => pair.1
+        _ => return 0
+    }
+    window_count_ring_pixels(image, bounds)
+}
+
+priv fn window_session_set_active(mut session: WindowSession, index: u64) {
+    if index < session.tabs.len() {
+        session.active = index
+        session.address = session.tabs[index].url.clone()
+        session.editing = false
+        session.status.clear()
+    }
+}
+
+priv fn window_new_browser(
+    launcher: ProcessLauncher,
+    url: str,
+    html: str,
+    base_dir: Option<str>,
+    width: u32,
+    page_height: u32,
+) -> Result<InteractiveBrowser, str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+} {
+    let browser = match InteractiveBrowser.open_with_base(
+        ae.embed.HostSurface.MacOS { layer_id: 0 },
+        launcher,
+        url,
+        html,
+        base_dir,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    // `HostSurface.MacOS` has no intrinsic size, so the session's viewport is
+    // set explicitly to match the page area the chrome leaves.
+    match browser.resize_root_frame(width, page_height) {
+        .Ok(_) => {}
+        .Err(error) => {
+            let _ = browser.shutdown()
+            return .Err(std.text.show(error))
+        }
+    }
+    .Ok(browser)
+}
+
+priv fn window_open_blank_tab(
+    mut session: WindowSession,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let browser = window_new_browser(
+        session.launcher.clone(),
+        "about:blank",
+        "<!doctype html><html><body></body></html>",
+        .None,
+        session.width,
+        session.page_height,
+    )?
+    let new_index = session.tabs.len()
+    session.tabs.push(WindowTab {
+        browser: browser
+        url: "about:blank"
+        base_dir: .None
+    })
+    session.active = new_index
+    session.address.clear()
+    session.editing = true
+    session.status.clear()
+    window_present(mut session, window)
+}
+
+priv fn window_close_tab(
+    mut session: WindowSession,
+    index: u64,
+) needs { std.sys.Net, std.sys.Process } {
+    if session.tabs.len() <= 1 || index >= session.tabs.len() {
+        return
+    }
+    let removed = match try std.Vec.remove(mut session.tabs, index) {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    let WindowTab { browser: tab_browser, .. } = move removed
+    match tab_browser.shutdown() {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let max_index = std.u64.saturating_sub(session.tabs.len(), 1)
+    session.active = std.num.min(session.active, max_index)
+    session.address = session.tabs[session.active].url.clone()
+    session.editing = false
+}
+
+priv fn window_navigate_active(
+    mut session: WindowSession,
+    url: str,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+} {
+    window_navigate_active_to(mut session, ClickNavigation.Load(url.clone()))
+}
+
+priv fn window_navigate_active_to(
+    mut session: WindowSession,
+    navigation: ClickNavigation,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+} {
+    let index = session.active
+    match session.tabs[index].browser.navigate(navigation) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    session.tabs[index].url = session.tabs[index].browser.current_url()
+    let url = session.tabs[index].url.clone()
+    session.tabs[index].base_dir = window_base_dir_for_url(url)
+    session.counters.navigations = std.u64.saturating_add(session.counters.navigations, 1)
+    session.address = session.tabs[index].url.clone()
+    .Ok(())
+}
+
+priv fn window_commit_address(
+    mut session: WindowSession,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let action = address_action(session.address.clone())
+    match action {
+        .Navigate(url) => {
+            match window_navigate_active(mut session, url) {
+                .Ok(_) => {
+                    session.editing = false
+                    session.status.clear()
+                }
+                .Err(error) => {
+                    session.status = truncate(error.clone(), 90)
+                    session.counters.navigation_failures.push(error)
+                }
+            }
+        }
+        .Refuse(reason) => session.status = reason
+    }
+    window_present(mut session, window)
+}
+
+priv fn window_go_back(
+    mut session: WindowSession,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let index = session.active
+    match session.tabs[index].browser.go_back() {
+        .Ok(_) => {
+            session.tabs[index].url = session.tabs[index].browser.current_url()
+            session.address = session.tabs[index].url.clone()
+            session.status.clear()
+        }
+        .Err(error) => {
+            session.status = truncate("back: ${std.text.show(error)}", 90)
+        }
+    }
+    window_present(mut session, window)
+}
+
+priv fn window_go_forward(
+    mut session: WindowSession,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let index = session.active
+    match session.tabs[index].browser.go_forward() {
+        .Ok(_) => {
+            session.tabs[index].url = session.tabs[index].browser.current_url()
+            session.address = session.tabs[index].url.clone()
+            session.status.clear()
+        }
+        .Err(error) => {
+            session.status = truncate("forward: ${std.text.show(error)}", 90)
+        }
+    }
+    window_present(mut session, window)
+}
+
+priv fn window_reload(
+    mut session: WindowSession,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let index = session.active
+    let url = session.tabs[index].url.clone()
+    if url.starts_with("about:") {
+        return window_present(mut session, window)
+    }
+    match window_navigate_active(mut session, url) {
+        .Ok(_) => {}
+        .Err(error) => {
+            session.status = truncate("reload: $error", 90)
+        }
+    }
+    window_present(mut session, window)
+}
+
+priv fn window_chrome_click(
+    mut session: WindowSession,
+    x: f64,
+    y: f64,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let hit = hit_test(
+        session.width.to_f64(),
+        x,
+        y,
+        session.tabs.len(),
+        session.active,
+    )
+    match hit {
+        .Some(.Tab(index)) => {
+            window_session_set_active(mut session, index)
+            window_present(mut session, window)
+        }
+        .Some(.CloseTab(index)) => {
+            window_close_tab(mut session, index)
+            window_present(mut session, window)
+        }
+        .Some(.NewTab) => window_open_blank_tab(mut session, window),
+        .Some(.Back) => {
+            let index = session.active
+            let can_back = session.tabs[index].browser.history().can_go_back()
+            if can_back {
+                window_go_back(mut session, window)
+            } else {
+                session.status = "no back entry"
+                window_present(mut session, window)
+            }
+        }
+        .Some(.Forward) => {
+            let index = session.active
+            let can_forward = session.tabs[index].browser.history().can_go_forward()
+            if can_forward {
+                window_go_forward(mut session, window)
+            } else {
+                session.status = "no forward entry"
+                window_present(mut session, window)
+            }
+        }
+        .Some(.Reload) => window_reload(mut session, window),
+        .Some(.Address) => {
+            session.editing = true
+            session.status.clear()
+            window_present(mut session, window)
+        }
+        .None => .Ok(())
+    }
+}
+
+priv fn window_page_click(
+    mut session: WindowSession,
+    x: f32,
+    y: f32,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    if session.editing {
+        session.editing = false
+        session.address = session.tabs[session.active].url.clone()
+    }
+    if x.to_f64() >= session.width.to_f64() - SCROLLBAR_WIDTH {
+        // A click in the scrollbar columns jumps to the proportional
+        // position; the page underneath does not see it.
+        let content = session.content_height
+        match scrollbar_offset_for_click(
+            session.page_height.to_f64(),
+            content,
+            y.to_f64(),
+        ) {
+            .Some(offset) => {
+                let offset_i32 = std.f64.round(offset).to_i32()
+                let index = session.active
+                match session.tabs[index].browser.scroll_to(0, offset_i32) {
+                    .Ok(_) => {}
+                    .Err(error) => return .Err(std.text.show(error))
+                }
+            }
+            .None => {}
+        }
+        return window_present(mut session, window)
+    }
+    let index = session.active
+    let outcome = match session.tabs[index].browser.click_at(x, y) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    if session.probing {
+        let focus_id: Option<str> = match session.tabs[index].browser.focused_dom_id() {
+            .Ok(value) => value
+            .Err(_) => .None
+        }
+        session.probe.last_click = .Some(WindowClickProbe {
+            page_point: (x.to_f64(), y.to_f64())
+            hit_tag: outcome.hit.tag_name.clone()
+            hit_id: outcome.hit.element_id.clone()
+            frame_id: outcome.hit.frame_id
+            bounds: outcome.hit.bounds_in_root
+            focus_id: focus_id
+        })
+    }
+    let navigation_opt = outcome.navigation.clone()
+    match navigation_opt {
+        .Some(navigation) => {
+            match window_navigate_active_to(mut session, navigation) {
+                .Ok(_) => session.status.clear()
+                .Err(error) => {
+                    session.status = truncate(error.clone(), 90)
+                    session.counters.navigation_failures.push(error)
+                }
+            }
+        }
+        .None => {}
+    }
+    window_record_focus(mut session)
+    window_present(mut session, window)
+}
+
+priv fn window_remove_last_char(text: str) -> str {
+    if text.is_empty() {
+        return text.clone()
+    }
+    let at = std.text.char_start_before(text.clone(), text.len())
+    text[0..at].clone()
+}
+
+priv fn window_key_down(
+    mut session: WindowSession,
+    text: str,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    if session.editing {
+        for ch: u32 in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                return window_commit_address(mut session, window)
+            }
+            if ch == '\u{1b}' {
+                session.editing = false
+                session.address = session.tabs[session.active].url.clone()
+                return window_present(mut session, window)
+            }
+            if ch == '\u{7f}' || ch == '\u{8}' {
+                session.address = window_remove_last_char(session.address.clone())
+            } else if printable_control(ch) {
+                session.counters.refused_chars = std.u64.saturating_add(
+                    session.counters.refused_chars,
+                    1,
+                )
+            } else {
+                std.text.push_scalar(mut session.address, ch)
+            }
+        }
+        return window_present(mut session, window)
+    }
+    let consume = false
+    let index = session.active
+    for ch: u32 in text.chars() {
+        if ch == '\u{7f}' || ch == '\u{8}' {
+            consume = true
+            match session.tabs[index].browser.backspace_in_focused() {
+                .Ok(_) => {}
+                .Err(error) => {
+                    session.status = truncate(std.text.show(error), 90)
+                }
+            }
+        } else if ch == '\t' {
+            consume = true
+            match session.tabs[index].browser.focus_next() {
+                .Ok(_) => {}
+                .Err(error) => {
+                    session.status = truncate(std.text.show(error), 90)
+                }
+            }
+        } else if ch == '\r' || ch == '\n' {
+            consume = true
+            window_submit_enter(mut session)
+        }
+    }
+    let printable = printable_key_text(text)
+    if !printable.is_empty() {
+        match session.tabs[index].browser.type_into_focused(printable) {
+            .Ok(_) => {}
+            .Err(error) => {
+                session.status = truncate(std.text.show(error), 90)
+            }
+        }
+    }
+    if consume || !printable.is_empty() {
+        window_record_focus(mut session)
+        return window_present(mut session, window)
+    }
+    .Ok(())
+}
+
+priv fn window_submit_enter(mut session: WindowSession) needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+} {
+    let index = session.active
+    let navigation: Option<ClickNavigation> = match session.tabs[index].browser.submit_focused_form() {
+        .Ok(value) => value
+        .Err(_) => .None
+    }
+    match navigation {
+        .Some(found) => {
+            match window_navigate_active_to(mut session, found) {
+                .Ok(_) => {}
+                .Err(error) => {
+                    session.status = truncate(error.clone(), 90)
+                    session.counters.navigation_failures.push(error)
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn window_resize(
+    mut session: WindowSession,
+    width: u32,
+    height: u32,
+    window: ae.appkit.Window,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    session.width = width
+    session.page_height = std.num.max(
+        std.u32.saturating_sub(height, CHROME_HEIGHT_PX),
+        1,
+    )
+    let index = session.active
+    match session.tabs[index].browser.resize_root_frame(
+        session.width,
+        session.page_height,
+    ) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    window_present(mut session, window)
+}
+
+priv fn window_blend_pixel(
+    mut frame: ae.raster.Image,
+    x: u32,
+    y: u32,
+    color: [u8; 4],
+) {
+    if x >= frame.width || y >= frame.height {
+        return
+    }
+    let index = (y.to_u64() * frame.width.to_u64() + x.to_u64()) * 4
+    if index + 3 >= frame.pixels.len() {
+        return
+    }
+    let destination = [
+        frame.pixels[index]
+        frame.pixels[index + 1]
+        frame.pixels[index + 2]
+        frame.pixels[index + 3]
+    ]
+    let source_alpha = color[3].to_f64() / 255.0
+    let destination_alpha = destination[3].to_f64() / 255.0
+    let out_alpha = source_alpha + destination_alpha * (1.0 - source_alpha)
+    if out_alpha <= 0.0 {
+        frame.pixels[index] = 0
+        frame.pixels[index + 1] = 0
+        frame.pixels[index + 2] = 0
+        frame.pixels[index + 3] = 0
+        return
+    }
+    let channel: u64 = 0
+    while channel < 3 {
+        let source = color[channel].to_f64() / 255.0
+        let below = destination[channel].to_f64() / 255.0
+        let value = (source * source_alpha
+            + below * destination_alpha * (1.0 - source_alpha))
+            / out_alpha
+        let encoded = (std.f64.clamp(value, 0.0, 1.0) * 255.0).round().to_u8()
+        frame.pixels[index + channel] = encoded
+        channel += 1
+    }
+    let alpha = (std.f64.clamp(out_alpha, 0.0, 1.0) * 255.0).round().to_u8()
+    frame.pixels[index + 3] = alpha
+}
+
+priv fn paint_scrollbar(
+    mut frame: ae.raster.Image,
+    viewport_height: f64,
+    page: ae.shell.headless.LiveFrame,
+) {
+    let thumb = match scrollbar_thumb(
+        viewport_height,
+        page.content_height,
+        page.scroll.1.to_f64(),
+    ) {
+        .Some(value) => value
+        .None => return
+    }
+    let (thumb_top, thumb_height) = thumb
+    if frame.width == 0 {
+        return
+    }
+    let left = std.u32.saturating_sub(frame.width, SCROLLBAR_WIDTH_PX)
+    let chrome_rows = CHROME_HEIGHT_PX
+    let top = chrome_rows + thumb_top.to_u32()
+    let height = std.num.max(thumb_height.to_u32(), 1)
+    // Track: a light translucent strip down the page area.
+    let y: u32 = chrome_rows
+    while y < frame.height {
+        let x: u32 = left
+        while x < frame.width {
+            window_blend_pixel(mut frame, x, y, [232, 232, 232, 120])
+            x += 1
+        }
+        y += 1
+    }
+    // Thumb: a darker grip over the track.
+    y = top
+    let bottom = std.num.min(std.u32.saturating_add(top, height), frame.height)
+    while y < bottom {
+        let x: u32 = left
+        while x < frame.width {
+            window_blend_pixel(mut frame, x, y, [104, 104, 104, 220])
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Composites `page` below `chrome` into one `width`-wide frame.
+///
+/// # Errors
+/// A source image is not the expected width or the chrome does not cover its
+/// band.
+priv fn composite(
+    page: ae.raster.Image,
+    chrome: ae.raster.Image,
+    width: u32,
+) -> Result<ae.raster.Image, str> {
+    let chrome_height = CHROME_HEIGHT_PX
+    if page.width != width || chrome.width != width {
+        return .Err(
+            "frame width mismatch: page ${page.width}, chrome ${chrome.width}, window ${width}",
+        )
+    }
+    if chrome.height < chrome_height {
+        return .Err("chrome is ${chrome.height} rows, expected ${chrome_height}")
+    }
+    let total_height = std.u32.saturating_add(chrome_height, page.height)
+    let pixels_len = width.to_u64() * total_height.to_u64() * 4
+    let pixels = Vec.filled<u8>(pixels_len, 0)
+    let row_bytes = width.to_u64() * 4
+    let chrome_rows = chrome_height.to_u64()
+    let max_chrome_rows = std.num.min(chrome.height.to_u64(), chrome_rows)
+    let row: u64 = 0
+    while row < max_chrome_rows {
+        let start = row * row_bytes
+        std.Vec.copy_from_slice(
+            mut pixels,
+            start,
+            chrome.pixels.view_of(),
+            start,
+            row_bytes,
+        )
+        row += 1
+    }
+    let page_rows = page.height.to_u64()
+    row = 0
+    while row < page_rows {
+        let source = row * row_bytes
+        let destination = (chrome_rows + row) * row_bytes
+        if destination + row_bytes > pixels.len() {
+            break
+        }
+        std.Vec.copy_from_slice(
+            mut pixels,
+            destination,
+            page.pixels.view_of(),
+            source,
+            row_bytes,
+        )
+        row += 1
+    }
+    match ae.raster.Image.new(width, total_height, move pixels) {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(std.text.show(error))
+    }
+}
+
+priv fn window_pts_to_u32(value: f64) -> u32 {
+    if !std.f64.is_finite(value) {
+        return 1
+    }
+    let clamped = std.f64.clamp(std.f64.round(value), 1.0, 16_384.0)
+    std.num.max(clamped.to_u32(), 1)
+}
+
+priv fn window_count_ring_pixels(image: ae.raster.Image, bounds: A11yBounds) -> u64 {
+    if !std.f32.is_finite(bounds.x)
+        || !std.f32.is_finite(bounds.y)
+        || !std.f32.is_finite(bounds.width)
+        || !std.f32.is_finite(bounds.height)
+    {
+        return 0
+    }
+    let left = std.f64.round((bounds.x - RING_BAND_PX).to_f64())
+    let top = std.f64.round((bounds.y - RING_BAND_PX).to_f64())
+    let right = std.f64.round((bounds.x + bounds.width + RING_BAND_PX).to_f64())
+    let bottom = std.f64.round((bounds.y + bounds.height + RING_BAND_PX).to_f64())
+    let max_x = std.f64.max(image.width.to_f64() - 1.0, 0.0)
+    let max_y = std.f64.max(image.height.to_f64() - 1.0, 0.0)
+    let x0 = std.f64.clamp(left, 0.0, max_x)
+    let y0 = std.f64.clamp(top, 0.0, max_y)
+    let x1 = std.f64.clamp(right, 0.0, max_x)
+    let y1 = std.f64.clamp(bottom, 0.0, max_y)
+    let count: u64 = 0
+    let y = y0
+    while y <= y1 && count < RING_SCAN_CAP {
+        let x = x0
+        while x <= x1 && count < RING_SCAN_CAP {
+            let inside = bounds.x.to_f64() <= x
+                && x < (bounds.x + bounds.width).to_f64()
+                && bounds.y.to_f64() <= y
+                && y < (bounds.y + bounds.height).to_f64()
+            if !inside && window_pixel_is_ring(image, x, y) {
+                count = std.u64.saturating_add(count, 1)
+            }
+            x += 1.0
+        }
+        y += 1.0
+    }
+    count
+}
+
+priv fn window_coord(value: f64) -> u32 {
+    if value <= 0.0 {
+        return 0
+    }
+    value.to_u32()
+}
+
+priv fn window_pixel_is_ring(image: ae.raster.Image, x: f64, y: f64) -> bool {
+    let pixel = match image.pixel(window_coord(x), window_coord(y)) {
+        .Some(value) => value
+        .None => return false
+    }
+    let d0 = if pixel[0] > FOCUS_RING_RGB[0] {
+        pixel[0] - FOCUS_RING_RGB[0]
+    } else {
+        FOCUS_RING_RGB[0] - pixel[0]
+    }
+    let d1 = if pixel[1] > FOCUS_RING_RGB[1] {
+        pixel[1] - FOCUS_RING_RGB[1]
+    } else {
+        FOCUS_RING_RGB[1] - pixel[1]
+    }
+    let d2 = if pixel[2] > FOCUS_RING_RGB[2] {
+        pixel[2] - FOCUS_RING_RGB[2]
+    } else {
+        FOCUS_RING_RGB[2] - pixel[2]
+    }
+    d0 <= RING_TOLERANCE && d1 <= RING_TOLERANCE && d2 <= RING_TOLERANCE
+}
+
+priv fn window_duration_ms(ms: u64) -> std.time.Duration {
+    let clamped = if ms > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        ms.to_i64()
+    }
+    std.time.millis(clamped)
+}
+
+priv fn window_receipt(
+    session: WindowSession,
+    content_height: u32,
+    title: str,
+    backing_scale: f64,
+    frames_presented: u64,
+    close_reason: str,
+    events_handled: u64,
+    clicks: u64,
+    keys: u64,
+    resizes: u64,
+) -> str {
+    let failures = if session.counters.navigation_failures.is_empty() {
+        ""
+    } else {
+        let last = session.counters.navigation_failures.len() - 1
+        truncate(session.counters.navigation_failures[last].clone(), 120)
+    }
+    let scripts: u64 = 0
+    let script_errors: u64 = 0
+    for index in 0..session.tabs.len() {
+        scripts = std.u64.saturating_add(
+            scripts,
+            session.tabs[index].browser.scripts_executed(),
+        )
+        script_errors = std.u64.saturating_add(
+            script_errors,
+            window_tab_script_errors(session.tabs[index]),
+        )
+    }
+    let lines = Vec.new<str>()
+    lines.push("window=created ${WINDOW_DEFAULT_WIDTH}x${content_height} title=${title} chrome=${CHROME_HEIGHT}")
+    lines.push("tabs=${session.tabs.len()}")
+    lines.push("frames_presented=${frames_presented}")
+    lines.push("close_reason=${close_reason}")
+    lines.push("events_handled=${events_handled}")
+    lines.push("clicks=${clicks}")
+    lines.push("keys=${keys}")
+    lines.push("resizes=${resizes}")
+    lines.push("typed_refused=${session.counters.refused_chars}")
+    lines.push("navigations=${session.counters.navigations}")
+    lines.push("navigation_failure=${failures}")
+    lines.push("scripts_executed=${scripts}")
+    lines.push("script_errors=${script_errors}")
+    lines.push("backing_scale=${backing_scale}")
+    std.text.join(lines, "\n")
+}
+
+priv fn window_handle_event(
+    mut session: WindowSession,
+    event: ae.appkit.WindowEvent,
+    window: ae.appkit.Window,
+    mut pending_scroll: Option<(f32, f32, f32, f32)>,
+) -> Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    match event {
+        .MouseDown { point } => {
+            if session.probing {
+                session.probe.last_content_point = .Some((point.x, point.y))
+            }
+            let content_height = (session.page_height + CHROME_HEIGHT_PX).to_f64()
+            let css = ae.appkit.content_point_to_css(point, content_height)
+            let (x, y) = css
+            if y < CHROME_HEIGHT {
+                window_chrome_click(mut session, x, y, window)
+            } else {
+                window_page_click(
+                    mut session,
+                    x.to_f32(),
+                    (y - CHROME_HEIGHT).to_f32(),
+                    window,
+                )
+            }
+        }
+        .ScrollWheel { point, dx, dy } => {
+            let content_height = (session.page_height + CHROME_HEIGHT_PX).to_f64()
+            let css = ae.appkit.content_point_to_css(point, content_height)
+            let (x, y) = css
+            if y < CHROME_HEIGHT {
+                return .Ok(())
+            }
+            let x_f = x.to_f32()
+            let y_f = (y - CHROME_HEIGHT).to_f32()
+            let delta_x = (-dx).to_f32()
+            let delta_y = (-dy).to_f32()
+            let current: (f32, f32, f32, f32) = match pending_scroll {
+                .Some(value) => value
+                .None => (x_f, y_f, 0.0, 0.0)
+            }
+            let (_, _, acc_x, acc_y) = current
+            pending_scroll = .Some((x_f, y_f, acc_x + delta_x, acc_y + delta_y))
+            .Ok(())
+        }
+        .KeyDown { text } => window_key_down(mut session, text.clone(), window),
+        .Resized { content_pts } => {
+            let width = window_pts_to_u32(content_pts.0)
+            let height = window_pts_to_u32(content_pts.1)
+            window_resize(mut session, width, height, window)
+        }
+        .MouseUp { .. } => .Ok(())
+    }
+}
+
+priv fn window_idle_tick(
+    mut session: WindowSession,
+    window: ae.appkit.Window,
+    started: std.time.Timer,
+    mut pending_scroll: Option<(f32, f32, f32, f32)>,
+) -> Result<(), str> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let elapsed_ms = started.elapsed_ns() / 1_000_000
+    let now_ms = std.num.min(elapsed_ms.to_i64(), std.i64.MAX)
+    let index = session.active
+    let ticked = match session.tabs[index].browser.tick(now_ms) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+    let scrolled = false
+    match pending_scroll {
+        .Some(values) => {
+            pending_scroll = .None
+            let (x, y, dx, dy) = values
+            if dx != 0.0 || dy != 0.0 {
+                scrolled = session.tabs[index].browser.scroll_at(x, y, dx, dy).is_ok()
+            }
+        }
+        .None => {}
+    }
+    if ticked || scrolled || session.animated {
+        window_present(mut session, window)?;
+    }
+    .Ok(())
+}
+
+priv fn window_tabs_shutdown_quiet(move tabs: Vec<WindowTab>) needs {
+    std.sys.Net,
+    std.sys.Process,
+} {
+    for entry in move tabs {
+        let WindowTab { browser: tab_browser, url: _url, base_dir: _base_dir } = move entry
+        match tab_browser.shutdown() {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn window_session_shutdown_quiet(move session: WindowSession) needs {
+    std.sys.Net,
+    std.sys.Process,
+} {
+    let WindowSession {
+        tabs: session_tabs,
+        active: _active,
+        launcher: _launcher,
+        width: _width,
+        page_height: _page_height,
+        address: _address,
+        editing: _editing,
+        status: _status,
+        counters: _counters,
+        content_height: _content_height,
+        animated: _animated,
+        probing: _probing,
+        probe: _probe,
+        frames_presented: _frames_presented,
+        last_seen_size: _last_seen_size,
+    } = move session
+    window_tabs_shutdown_quiet(move session_tabs)
+}
+
+priv fn window_pump_fail(
+    move session: WindowSession,
+    move window: ae.appkit.Window,
+    error: str,
+) -> Result<str, str> needs {
+    std.sys.Net,
+    std.sys.Process,
+    ae.appkit.AppKitFfi,
+} {
+    ae.appkit.Window.release(move window)
+    window_session_shutdown_quiet(move session)
+    .Err(error.clone())
+}
+
+/// Opens one tab per path, each with its own site-isolated browser session.
+priv fn window_open_initial_tabs(
+    paths: Vec<str>,
+    launcher: ProcessLauncher,
+    page_height: u32,
+) -> Result<Vec<WindowTab>, str> needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Dns,
+} {
+    let tabs = Vec.new<WindowTab>()
+    for path in paths.view_of() {
+        let html = match read_file_text(path.clone()) {
+            .Ok(value) => value
+            .Err(error) => {
+                window_tabs_shutdown_quiet(move tabs)
+                return .Err(error)
+            }
+        }
+        let url = "file://${path}"
+        let base_dir: Option<str> = match try std.path.parent(path.clone()) {
+            .Ok(value) => .Some(value)
+            .Err(_) => .None
+        }
+        let browser = match window_new_browser(
+            launcher.clone(),
+            url.clone(),
+            html,
+            base_dir.clone(),
+            WINDOW_DEFAULT_WIDTH,
+            page_height,
+        ) {
+            .Ok(value) => value
+            .Err(error) => {
+                window_tabs_shutdown_quiet(move tabs)
+                return .Err(error)
+            }
+        }
+        tabs.push(WindowTab {
+            browser: browser
+            url: url
+            base_dir: base_dir
+        })
+    }
+    .Ok(tabs)
+}
+
+priv fn window_selector(name: std.ffi.CStr) -> Result<u64, str> needs {
+    ae.appkit.AppKitFfi
+} {
+    let selector = ae.appkit.AppKitFfi.objc_selector(name)
+    if selector == 0 {
+        return .Err("AppKit selector not found")
+    }
+    .Ok(selector)
+}
+
+priv fn window_class(name: std.ffi.CStr) -> Result<u64, str> needs {
+    ae.appkit.AppKitFfi
+} {
+    let class = ae.appkit.AppKitFfi.objc_class(name)
+    if class == 0 {
+        return .Err("AppKit class not found")
+    }
+    .Ok(class)
+}
+
+priv fn window_current_ns_window(app: u64) -> Result<u64, str> needs {
+    ae.appkit.AppKitFfi
+} {
+    let key = ae.appkit.AppKitFfi.send_id0(app, window_selector(c"keyWindow")?)
+    if key != 0 {
+        return .Ok(key)
+    }
+    let main_window = ae.appkit.AppKitFfi.send_id0(app, window_selector(c"mainWindow")?)
+    .Ok(main_window)
+}
+
+priv fn window_content_pts(ns_window: u64) -> Result<(f64, f64), str> needs {
+    ae.appkit.AppKitFfi
+} {
+    let view = ae.appkit.AppKitFfi.send_id0(
+        ns_window,
+        window_selector(c"contentView")?,
+    )
+    if view == 0 {
+        return .Err("NSWindow contentView is null")
+    }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let width: f64 = 0.0
+    let height: f64 = 0.0
+    let frame_sel = window_selector(c"frame")?
+    ae.appkit.AppKitFfi.send_rect0(view, frame_sel, mut x, mut y, mut width, mut height)
+    .Ok((width, height))
+}
+
+priv fn window_event_characters_text(event: u64) -> Result<str, str> needs {
+    ae.appkit.AppKitFfi
+} {
+    let chars_sel = window_selector(c"characters")?
+    let characters = ae.appkit.AppKitFfi.send_id0(event, chars_sel)
+    if characters == 0 {
+        return .Ok("")
+    }
+    let length = ae.appkit.AppKitFfi.send_usize0(
+        characters,
+        window_selector(c"length")?,
+    )
+    let index_sel = window_selector(c"characterAtIndex:")?
+    let units = Vec.new<u16>()
+    let index: u64 = 0
+    while index < length {
+        units.push(ae.appkit.AppKitFfi.send_u16_1_usize(characters, index_sel, index))
+        index += 1
+    }
+    .Ok(std.utf16.utf16_to_utf8_lossy(units.view_of()))
+}
+
+priv fn window_dequeue_event(app: u64, timeout_ns: u64) -> Result<u64, str> needs {
+    ae.appkit.AppKitFfi
+} {
+    let date_class = window_class(c"NSDate")?
+    let date_sel = window_selector(c"dateWithTimeIntervalSinceNow:")?
+    let slice_secs = timeout_ns.to_f64() / 1_000_000_000.0
+    let until = ae.appkit.AppKitFfi.send_id1_f64(date_class, date_sel, slice_secs)
+    if until == 0 {
+        return .Err("NSDate dateWithTimeIntervalSinceNow returned null")
+    }
+    let next_sel = window_selector(c"nextEventMatchingMask:untilDate:inMode:dequeue:")?
+    let event = ae.appkit.AppKitFfi.send_id_next_event(
+        app,
+        next_sel,
+        std.u64.MAX,
+        until,
+        ae.appkit.AppKitFfi.ns_default_run_loop_mode(),
+        1,
+    )
+    .Ok(event)
+}
+
+priv fn window_extract_raw_event(event: u64, event_type: u64) -> Result<ae.appkit.RawEvent, str> needs {
+    ae.appkit.AppKitFfi
+} {
+    let raw = ae.appkit.RawEvent.new(event_type)
+    if event_type == ae.appkit.EVENT_TYPE_LEFT_MOUSE_DOWN
+        || event_type == ae.appkit.EVENT_TYPE_LEFT_MOUSE_UP
+        || event_type == ae.appkit.EVENT_TYPE_RIGHT_MOUSE_DOWN
+        || event_type == ae.appkit.EVENT_TYPE_RIGHT_MOUSE_UP
+        || event_type == ae.appkit.EVENT_TYPE_SCROLL_WHEEL
+    {
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        let point_sel = window_selector(c"locationInWindow")?
+        ae.appkit.AppKitFfi.send_point0(event, point_sel, mut x, mut y)
+        raw.point = ae.appkit.ContentPoint { x: x, y: y }
+    } else if event_type == ae.appkit.EVENT_TYPE_KEY_DOWN {
+        raw.text = window_event_characters_text(event)?
+    }
+    if event_type == ae.appkit.EVENT_TYPE_SCROLL_WHEEL {
+        raw.delta_x = ae.appkit.AppKitFfi.send_f64_0(
+            event,
+            window_selector(c"scrollingDeltaX")?,
+        )
+        raw.delta_y = ae.appkit.AppKitFfi.send_f64_0(
+            event,
+            window_selector(c"scrollingDeltaY")?,
+        )
+    }
+    .Ok(raw)
+}
+
+priv fn window_pump_slice(
+    mut session: WindowSession,
+    window: ae.appkit.Window,
+    mut counts: ae.appkit.EventCounts,
+    mut pending_scroll: Option<(f32, f32, f32, f32)>,
+    deadline_ns: Option<u64>,
+) -> Result<(ae.appkit.EventCounts, bool, bool), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let now = std.perf.now_ns()
+    let slice_ns = match deadline_ns {
+        .Some(end) => {
+            if now >= end {
+                return .Ok((counts, true, false))
+            }
+            let remaining = end - now
+            if remaining < PUMP_SLICE_NS { remaining } else { PUMP_SLICE_NS }
+        }
+        .None => PUMP_SLICE_NS
+    }
+    let app = ae.appkit.AppKitFfi.ns_app_global()
+    if app == 0 {
+        return .Err("AppKit NSApp is unavailable")
+    }
+    let ns_window = window_current_ns_window(app)?
+    if ns_window == 0 {
+        return .Ok((counts, false, true))
+    }
+    let visible = ae.appkit.AppKitFfi.send_bool0(
+        ns_window,
+        window_selector(c"isVisible")?,
+    )
+    if visible == 0 {
+        return .Ok((counts, false, true))
+    }
+    let content = window_content_pts(ns_window)?
+    let event = window_dequeue_event(app, slice_ns)?
+    let mut_delivered = false
+    if event != 0 {
+        let event_type = ae.appkit.AppKitFfi.send_usize0(
+            event,
+            window_selector(c"type")?,
+        )
+        let raw = window_extract_raw_event(event, event_type)?
+        match ae.appkit.classify_raw_event(raw) {
+            .Some(classified) => {
+                let inside = match classified.clone() {
+                    .MouseDown { point } => ae.appkit.content_point_inside(point, content)
+                    .MouseUp { point } => ae.appkit.content_point_inside(point, content)
+                    .ScrollWheel { point, dx: _, dy: _ } => {
+                        ae.appkit.content_point_inside(point, content)
+                    }
+                    .KeyDown { text: _ } => true
+                    .Resized { content_pts: _ } => true
+                }
+                if inside {
+                    counts.record(classified.clone())
+                    match window_handle_event(
+                        mut session,
+                        classified,
+                        window,
+                        mut pending_scroll,
+                    ) {
+                        .Ok(_) => {}
+                        .Err(error) => return .Err(error)
+                    }
+                    mut_delivered = true
+                }
+            }
+            .None => {}
+        }
+        if !mut_delivered {
+            let send_sel = window_selector(c"sendEvent:")?
+            ae.appkit.AppKitFfi.send_void1_id(app, send_sel, event)
+        }
+    }
+    ae.appkit.AppKitFfi.send_void0(ns_window, window_selector(c"displayIfNeeded")?)
+    let current_content = window_content_pts(ns_window)?
+    if current_content != session.last_seen_size {
+        let resized = ae.appkit.WindowEvent.Resized { content_pts: current_content }
+        counts.record(resized.clone())
+        match window_handle_event(mut session, resized, window, mut pending_scroll) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        if session.last_seen_size != current_content {
+            session.last_seen_size = current_content
+        }
+    }
+    .Ok((counts, false, false))
+}
+
+priv fn window_pump_window(
+    move tabs: Vec<WindowTab>,
+    launcher: ProcessLauncher,
+    page_height: u32,
+    content_height: u32,
+    timeout_ms: Option<u64>,
+) -> Result<str, str> needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let initial_address = tabs[0].url.clone()
+    let session = WindowSession {
+        tabs: tabs
+        active: 0
+        launcher: launcher.clone()
+        width: WINDOW_DEFAULT_WIDTH
+        page_height: page_height
+        address: initial_address
+        editing: false
+        status: ""
+        counters: window_counters_default()
+        content_height: 0.0
+        animated: false
+        probing: false
+        probe: window_probe_new()
+        frames_presented: 0
+        last_seen_size: (0.0, 0.0)
+    }
+    let title = window_tab_title(session.tabs[0])
+    let window = match ae.appkit.Window.open(
+        WINDOW_DEFAULT_WIDTH,
+        content_height,
+        title.clone(),
+    ) {
+        .Ok(value) => value
+        .Err(error) => {
+            window_session_shutdown_quiet(move session)
+            return .Err(std.text.show(error))
+        }
+    }
+    match window_present(mut session, window) {
+        .Ok(_) => {}
+        .Err(error) => return window_pump_fail(move session, move window, error)
+    }
+    let backing_scale = match ae.appkit.Window.backing_scale_factor(window) {
+        .Ok(value) => value
+        .Err(error) => {
+            let message = std.text.show(error)
+            return window_pump_fail(move session, move window, message)
+        }
+    }
+
+    let pending_scroll: Option<(f32, f32, f32, f32)> = .None
+    let counts = ae.appkit.EventCounts.default()
+    let started = std.time.Timer.start()
+    let deadline_ns: Option<u64> = match timeout_ms {
+        .Some(ms) => {
+            let now = std.perf.now_ns()
+            let ns = if ms > 600_000 { std.u64.MAX } else { ms * 1_000_000 }
+            .Some(std.u64.saturating_add(now, ns))
+        }
+        .None => .None
+    }
+    let close_reason: str = "user-closed"
+    let input_error: Option<str> = .None
+    loop {
+        let outcome = window_pump_slice(
+            mut session,
+            window,
+            mut counts,
+            mut pending_scroll,
+            deadline_ns,
+        )
+        match outcome {
+            .Err(error) => {
+                input_error = .Some(error)
+                break
+            }
+            .Ok(values) => {
+                let (next_counts, timed_out, closed) = values
+                counts = next_counts
+                if timed_out {
+                    close_reason = "timeout"
+                    break
+                }
+                if closed {
+                    close_reason = "user-closed"
+                    break
+                }
+                match window_idle_tick(mut session, window, started, mut pending_scroll) {
+                    .Ok(_) => {}
+                    .Err(error) => {
+                        input_error = .Some(error)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let result_text = match input_error {
+        .Some(problem) => .Err("window input failed: $problem")
+        .None => {
+            let text = window_receipt(
+                session,
+                content_height,
+                title.clone(),
+                backing_scale,
+                session.frames_presented,
+                close_reason,
+                counts.events_handled,
+                counts.clicks,
+                counts.keys,
+                counts.resizes,
+            )
+            .Ok(text)
+        }
+    }
+    ae.appkit.Window.release(move window)
+    window_session_shutdown_quiet(move session)
+    result_text
+}
+
+/// Runs the tabbed window until the user closes it or `timeout_ms` elapses.
+///
+/// # Errors
+/// A missing renderer binary, unreadable document, window creation failure, or
+/// the first render/present failing.
+pub fn window_ui_run(
+    paths: Vec<str>,
+    timeout_ms: Option<u64>,
+) -> Result<str, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    if paths.is_empty() {
+        return .Err("window needs at least one .html file")
+    }
+    let launcher = match locate_renderer_binary() {
+        .Ok(bin) => ProcessLauncher.SandboxedRenderer(bin)
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let content_height = WINDOW_DEFAULT_HEIGHT
+    let page_height = std.num.max(
+        std.u32.saturating_sub(content_height, CHROME_HEIGHT_PX),
+        1,
+    )
+    let tabs = window_open_initial_tabs(
+        paths,
+        launcher.clone(),
+        page_height,
+    )?
+    window_pump_window(move tabs, launcher, page_height, content_height, timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Ported unit tests from crates/ae-shell/src/window_ui.rs.
+// ---------------------------------------------------------------------------
+
+priv fn window_test_image(
+    width: u32,
+    height: u32,
+    color: [u8; 4],
+) -> Result<ae.raster.Image, str> {
+    let pixels = Vec.new<u8>()
+    let count = width * height
+    let index: u32 = 0
+    while index < count {
+        pixels.push_byte(color[0])
+        pixels.push_byte(color[1])
+        pixels.push_byte(color[2])
+        pixels.push_byte(color[3])
+        index += 1
+    }
+    match ae.raster.Image.new(width, height, move pixels) {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(std.text.show(error))
+    }
+}
+
+test "window composite places chrome above the page" {
+    let page = test_unwrap(move window_test_image(4, 6, [10, 20, 30, 255]))?
+    let chrome = test_unwrap(move window_test_image(4, CHROME_HEIGHT_PX, [200, 0, 0, 255]))?
+    let frame = test_unwrap(move composite(page, chrome, 4))?
+    assert frame.width == 4
+    assert frame.height == CHROME_HEIGHT_PX + 6
+    assert frame.pixel(0, 0) == .Some([200, 0, 0, 255])
+    assert frame.pixel(0, CHROME_HEIGHT_PX - 1) == .Some([200, 0, 0, 255])
+    assert frame.pixel(0, CHROME_HEIGHT_PX) == .Some([10, 20, 30, 255])
+    assert frame.pixel(0, CHROME_HEIGHT_PX + 5) == .Some([10, 20, 30, 255])
+}
+
+test "window composite rejects mismatched widths" {
+    let page = test_unwrap(move window_test_image(4, 6, [0, 0, 0, 255]))?
+    let chrome = test_unwrap(move window_test_image(5, CHROME_HEIGHT_PX, [0, 0, 0, 255]))?
+    assert composite(page, chrome, 4).is_err()
+}
+
+test "window scrollbar paints only when the document overflows" {
+    let page = test_unwrap(move window_test_image(40, 100, [255, 255, 255, 255]))?
+    let chrome = test_unwrap(move window_test_image(40, CHROME_HEIGHT_PX, [220, 220, 220, 255]))?
+    let frame = test_unwrap(move composite(page, chrome, 40))?
+    let scrolled = ae.shell.headless.LiveFrame {
+        image: test_unwrap(move window_test_image(40, 100, [255, 255, 255, 255]))?
+        content_height: 400.0
+        scroll: (0, 50)
+        has_active_animations: false
+    }
+    paint_scrollbar(mut frame, 100.0, scrolled)
+    // The rightmost column is the darker thumb/track, the rest stays white.
+    let thumb = frame.pixel(39, CHROME_HEIGHT_PX + 20) ?? [255, 255, 255, 255]
+    assert thumb[0] < 250
+    let body = frame.pixel(10, CHROME_HEIGHT_PX + 60) ?? [255, 255, 255, 255]
+    assert body == [255, 255, 255, 255]
+
+    // A fitting document leaves every page pixel untouched.
+    let fitted_page = test_unwrap(move window_test_image(40, 100, [255, 255, 255, 255]))?
+    let fitted_chrome = test_unwrap(move window_test_image(40, CHROME_HEIGHT_PX, [220, 220, 220, 255]))?
+    let fitted = test_unwrap(move composite(fitted_page, fitted_chrome, 40))?
+    let fitting = ae.shell.headless.LiveFrame {
+        image: test_unwrap(move window_test_image(40, 100, [255, 255, 255, 255]))?
+        content_height: 80.0
+        scroll: (0, 0)
+        has_active_animations: false
+    }
+    paint_scrollbar(mut fitted, 100.0, fitting)
+    assert fitted.pixel(39, CHROME_HEIGHT_PX + 20) == .Some([255, 255, 255, 255])
+}
+
+test "window document title reads the title element" {
+    let document = ae.dom.Document.new()?
+    document.set_document_html(
+        "<!doctype html><html><head><title> Hello </title></head><body></body></html>",
+    )?
+    assert window_document_title(document) == .Some(" Hello ")
+    document.set_document_html(
+        "<!doctype html><html><body>no title</body></html>",
+    )?
+    assert window_document_title(document) == .None
+}
+
+// ---------------------------------------------------------------------------
+// Live-window replay driver (`replay --surface macos --window`).
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv enum StageRun {
+    RootReady
+    AttachChild
+    Selection
+    Accessibility
+    Isolation
+    Recovery
+    Bfcache
+}
+
+priv struct LiveClickPlan {
+    css: (f64, f64)
+    expected_id: str
+    child: bool
+}
+
+@derive(Eq)
+priv enum TypeTarget {
+    SearchValue(str)
+    ChildValue(str)
+    NotesText(str)
+}
+
+priv struct LiveTabPlan {
+    expected_id: str
+    child: bool
+    then_type: Option<(str, TypeTarget)>
+}
+
+priv enum Posted {
+    Calibrate
+    Click {
+        index: u32
+        plan: LiveClickPlan
+        content_point: (f64, f64)
+    }
+    Tab {
+        index: u32
+        plan: LiveTabPlan
+    }
+    Text {
+        target: TypeTarget
+    }
+}
+
+priv enum Stage {
+    Click {
+        step: str
+        plan: LiveClickPlan
+    }
+    Tab {
+        step: str
+        plan: LiveTabPlan
+    }
+    Type {
+        step: str
+        text: str
+        target: TypeTarget
+    }
+    Calibrate {
+        step: str
+    }
+    Run {
+        step: str
+        run: StageRun
+    }
+}
+
+priv fn window_journey_plan() -> Vec<Stage> {
+    let plan = Vec.new<Stage>()
+    plan.push(Stage.Run {
+        step: "navigate_root_initial"
+        run: StageRun.RootReady
+    })
+    plan.push(Stage.Calibrate { step: "navigate_root_initial" })
+    plan.push(Stage.Run {
+        step: "attach_cross_site_oopif"
+        run: StageRun.AttachChild
+    })
+    plan.push(Stage.Click {
+        step: "hit_test_focus_and_type"
+        plan: LiveClickPlan {
+            css: (30.0, 26.0)
+            expected_id: "search"
+            child: false
+        }
+    })
+    plan.push(Stage.Type {
+        step: "hit_test_focus_and_type"
+        text: "-engine"
+        target: TypeTarget.SearchValue("aux-engine")
+    })
+    plan.push(Stage.Click {
+        step: "hit_test_focus_and_type"
+        plan: LiveClickPlan {
+            css: (450.0, 40.0)
+            expected_id: "widget-input"
+            child: true
+        }
+    })
+    plan.push(Stage.Type {
+        step: "hit_test_focus_and_type"
+        text: "-42"
+        target: TypeTarget.ChildValue("init-42")
+    })
+    plan.push(Stage.Tab {
+        step: "hit_test_focus_and_type"
+        plan: LiveTabPlan {
+            expected_id: "widget-btn"
+            child: true
+            then_type: .None
+        }
+    })
+    plan.push(Stage.Tab {
+        step: "hit_test_focus_and_type"
+        plan: LiveTabPlan {
+            expected_id: "search"
+            child: false
+            then_type: .None
+        }
+    })
+    plan.push(Stage.Tab {
+        step: "hit_test_focus_and_type"
+        plan: LiveTabPlan {
+            expected_id: "editor"
+            child: false
+            then_type: .Some(("ready", TypeTarget.NotesText("Draft: ready")))
+        }
+    })
+    plan.push(Stage.Tab {
+        step: "hit_test_focus_and_type"
+        plan: LiveTabPlan {
+            expected_id: "save-btn"
+            child: false
+            then_type: .None
+        }
+    })
+    plan.push(Stage.Tab {
+        step: "hit_test_focus_and_type"
+        plan: LiveTabPlan {
+            expected_id: "widget-input"
+            child: true
+            then_type: .None
+        }
+    })
+    plan.push(Stage.Run {
+        step: "select_copy_and_highlight"
+        run: StageRun.Selection
+    })
+    plan.push(Stage.Run {
+        step: "stitched_accessibility_bounds"
+        run: StageRun.Accessibility
+    })
+    plan.push(Stage.Run {
+        step: "verify_state_and_partition_isolation"
+        run: StageRun.Isolation
+    })
+    plan.push(Stage.Run {
+        step: "crash_and_restart_oopif_renderer"
+        run: StageRun.Recovery
+    })
+    plan.push(Stage.Run {
+        step: "history_bfcache_back_and_forward"
+        run: StageRun.Bfcache
+    })
+    plan
+}
+
+priv struct LiveDriver {
+    window: ae.appkit.Window
+    session: WindowSession
+    content_height: u32
+    page_height: u32
+    refresh_hz: u32
+    window_number: i64
+    location_offset: (f64, f64)
+    plan: Vec<Stage>
+    position: u64
+    posted: Option<Posted>
+    wait: u8
+    stalls: u32
+    finished: bool
+    current_step: Option<str>
+    step_notes: Vec<str>
+    step_failures: Vec<str>
+    steps: Vec<StepVerdict>
+    clicks: Vec<ClickRecord>
+    focuses: Vec<FocusRecord>
+    a11y: Vec<A11yRecord>
+    click_index: u32
+    focus_index: u32
+    click_points: Map<str, (f64, f64)>
+    isolation: IsolationVerdict
+    bfcache: BfcacheVerdict
+    startup_us: u64
+    close_reason: str
+    rss_start: Option<RssSample>
+    rss_end: Option<RssSample>
+    child_frame: Option<ae.base.FrameId>
+    root_pid: Option<ae.base.ProcessId>
+    events_handled: u64
+    delivered_markers: u64
+}
+
+priv fn window_live_frames_len(driver: LiveDriver) -> u64 {
+    if !driver.session.probing {
+        return 0
+    }
+    driver.session.probe.frames_us.len()
+}
+
+priv fn window_live_frames(driver: LiveDriver) -> Vec<u64> {
+    if !driver.session.probing {
+        return Vec.new<u64>()
+    }
+    driver.session.probe.frames_us.clone()
+}
+
+priv fn window_live_probe_content_point(driver: LiveDriver) -> Option<(f64, f64)> {
+    if !driver.session.probing {
+        return .None
+    }
+    driver.session.probe.last_content_point
+}
+
+priv fn window_live_take_click(mut driver: LiveDriver) -> Option<WindowClickProbe> {
+    if !driver.session.probing {
+        return .None
+    }
+    let taken = driver.session.probe.last_click.clone()
+    driver.session.probe.last_click = .None
+    taken
+}
+
+priv fn window_live_take_focus(mut driver: LiveDriver) -> Option<WindowFocusProbe> {
+    if !driver.session.probing {
+        return .None
+    }
+    let taken = driver.session.probe.last_focus.clone()
+    driver.session.probe.last_focus = .None
+    taken
+}
+
+priv fn window_live_key_code_for(ch: u32) -> u16 {
+    if ch == '\t' {
+        48
+    } else if ch == '\r' || ch == '\n' {
+        36
+    } else if ch == '-' {
+        27
+    } else {
+        0
+    }
+}
+
+priv fn window_live_post_click(
+    mut driver: LiveDriver,
+    css: (f64, f64),
+) -> Result<(f64, f64), str> needs { ae.appkit.AppKitFfi } {
+    let content = (
+        css.0 + driver.location_offset.0,
+        driver.content_height.to_f64() - (CHROME_HEIGHT + css.1) + driver.location_offset.1,
+    )
+    let point = ae.appkit.ContentPoint { x: content.0, y: content.1 }
+    match ae.appkit.Window.post_mouse_event(
+        driver.window,
+        ae.appkit.EVENT_TYPE_LEFT_MOUSE_DOWN,
+        point,
+        1,
+    ) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    match ae.appkit.Window.post_mouse_event(
+        driver.window,
+        ae.appkit.EVENT_TYPE_LEFT_MOUSE_UP,
+        point,
+        1,
+    ) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    .Ok(content)
+}
+
+priv fn window_live_post_text(
+    mut driver: LiveDriver,
+    text: str,
+) -> Result<(), str> needs { ae.appkit.AppKitFfi } {
+    for ch: u32 in text.chars() {
+        let piece: str = ""
+        std.text.push_scalar(mut piece, ch)
+        match ae.appkit.Window.post_key_down(
+            driver.window,
+            piece,
+            window_live_key_code_for(ch),
+        ) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(std.text.show(error))
+        }
+    }
+    .Ok(())
+}
+
+priv fn window_live_begin_step(mut driver: LiveDriver, step: str) {
+    let same = match driver.current_step {
+        .Some(current) => current == step
+        .None => false
+    }
+    if same {
+        return
+    }
+    window_live_flush_step(mut driver)
+    driver.current_step = .Some(step.clone())
+}
+
+priv fn window_live_flush_step(mut driver: LiveDriver) {
+    let step = match driver.current_step {
+        .Some(value) => value.clone()
+        .None => return
+    }
+    driver.current_step = .None
+    let notes = driver.step_notes.clone()
+    let failures = driver.step_failures.clone()
+    driver.step_notes.clear()
+    driver.step_failures.clear()
+    if failures.is_empty() {
+        driver.steps.push(StepVerdict.pass(step, std.text.join(notes, "; ")))
+    } else {
+        driver.steps.push(StepVerdict.fail(step, std.text.join(failures, "; ")))
+    }
+}
+
+priv fn window_live_assert(mut driver: LiveDriver, condition: bool, note: str) {
+    if condition {
+        driver.step_notes.push(note.clone())
+    } else {
+        driver.step_failures.push(note.clone())
+    }
+}
+
+priv fn window_live_finish(mut driver: LiveDriver) needs { ae.appkit.AppKitFfi } {
+    window_live_flush_step(mut driver)
+    driver.rss_end = match ae.appkit.process_resident_memory() {
+        .Some(memory) => .Some(RssSample {
+            resident_bytes: memory.resident_bytes
+            peak_resident_bytes: memory.peak_resident_bytes
+        })
+        .None => .None
+    }
+    driver.finished = true
+    match ae.appkit.Window.close(driver.window) {
+        .Ok(_) => {}
+        .Err(error) => driver.step_failures.push(std.text.show(error))
+    }
+}
+
+priv fn window_live_tick(mut driver: LiveDriver) needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    if driver.finished {
+        return
+    }
+    if driver.wait > 0 {
+        driver.wait -= 1
+        return
+    }
+    let posted = driver.posted.clone()
+    if posted.is_some() {
+        driver.posted = .None
+        match posted {
+            .Some(value) => window_live_verify(mut driver, value)
+            .None => {}
+        }
+        driver.stalls = 0
+        return
+    }
+    if driver.position >= driver.plan.len() {
+        window_live_finish(mut driver)
+        return
+    }
+    driver.stalls = std.u32.saturating_add(driver.stalls, 1)
+    if driver.stalls > STALL_SLICES {
+        let step_opt = driver.current_step.clone()
+        match step_opt {
+            .Some(step) => {
+                driver.step_failures.push("no progress for ${STALL_SLICES} pump slices")
+                window_live_flush_step(mut driver)
+                driver.current_step = .Some(step)
+            }
+            .None => {}
+        }
+        window_live_finish(mut driver)
+        return
+    }
+    let stage = driver.plan[driver.position].clone()
+    driver.position = std.u64.saturating_add(driver.position, 1)
+    match stage {
+        .Click { step, plan } => {
+            window_live_begin_step(mut driver, step)
+            let css = plan.css
+            match window_live_post_click(mut driver, css) {
+                .Ok(content_point) => {
+                    let index = std.u32.saturating_add(driver.click_index, 1)
+                    driver.click_index = index
+                    driver.posted = .Some(Posted.Click {
+                        index: index
+                        plan: plan
+                        content_point: content_point
+                    })
+                    driver.wait = POST_WAIT_SLICES
+                }
+                .Err(error) => driver.step_failures.push(error)
+            }
+        }
+        .Tab { step, plan } => {
+            window_live_begin_step(mut driver, step)
+            match window_live_post_text(mut driver, "\t") {
+                .Ok(_) => {
+                    let index = std.u32.saturating_add(driver.focus_index, 1)
+                    driver.focus_index = index
+                    driver.posted = .Some(Posted.Tab { index: index, plan: plan })
+                    driver.wait = POST_WAIT_SLICES
+                }
+                .Err(error) => driver.step_failures.push(error)
+            }
+        }
+        .Type { step, text, target } => {
+            window_live_begin_step(mut driver, step)
+            match window_live_post_text(mut driver, text.clone()) {
+                .Ok(_) => {
+                    driver.posted = .Some(Posted.Text { target: target })
+                    let chars: u8 = 0
+                    for _ch: u32 in text.chars() {
+                        chars += 1
+                    }
+                    driver.wait = POST_WAIT_SLICES + chars
+                }
+                .Err(error) => driver.step_failures.push(error)
+            }
+        }
+        .Calibrate { step } => {
+            window_live_begin_step(mut driver, step)
+            match window_live_post_click(mut driver, CALIBRATION_POINT) {
+                .Ok(_) => {
+                    driver.posted = .Some(Posted.Calibrate)
+                    driver.wait = POST_WAIT_SLICES
+                }
+                .Err(error) => driver.step_failures.push(error)
+            }
+        }
+        .Run { step, run } => {
+            window_live_begin_step(mut driver, step)
+            match window_live_run_stage(mut driver, run) {
+                .Ok(note) => driver.step_notes.push(note)
+                .Err(error) => driver.step_failures.push(error)
+            }
+        }
+    }
+}
+
+priv fn window_live_verify(mut driver: LiveDriver, posted: Posted) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    match posted {
+        .Calibrate => window_live_verify_calibration(mut driver)
+        .Click { index, plan, content_point } => {
+            window_live_verify_click(mut driver, index, plan, content_point)
+        }
+        .Tab { index, plan } => window_live_verify_tab(mut driver, index, plan),
+        .Text { target } => window_live_verify_text(mut driver, target),
+    }
+}
+
+priv fn window_live_verify_calibration(mut driver: LiveDriver) {
+    let observed = match window_live_probe_content_point(driver) {
+        .Some(value) => value
+        .None => {
+            driver.step_failures.push(
+                "calibration click never reached the handler",
+            )
+            return
+        }
+    }
+    let offset = (
+        CALIBRATION_POINT.0 - observed.0,
+        CALIBRATION_POINT.1 - observed.1,
+    )
+    let within = std.f64.is_finite(offset.0)
+        && std.f64.is_finite(offset.1)
+        && std.f64.abs(offset.0) <= CALIBRATION_LIMIT
+        && std.f64.abs(offset.1) <= CALIBRATION_LIMIT
+    let note = "posted=(${fmt_f64_fixed(CALIBRATION_POINT.0, 1)},${fmt_f64_fixed(CALIBRATION_POINT.1, 1)}) read_back=(${fmt_f64_fixed(observed.0, 1)},${fmt_f64_fixed(observed.1, 1)}) offset=(${fmt_f64_fixed(offset.0, 1)},${fmt_f64_fixed(offset.1, 1)})"
+    window_live_assert(mut driver, within, note)
+    driver.location_offset = if within { offset } else { (0.0, 0.0) }
+}
+
+priv fn window_live_verify_click(
+    mut driver: LiveDriver,
+    index: u32,
+    plan: LiveClickPlan,
+    content_point: (f64, f64),
+) needs { std.sys.Clock } {
+    let record = match window_live_take_click(mut driver) {
+        .Some(value) => value
+        .None => {
+            driver.step_failures.push("click $index reached no page hit test")
+            return
+        }
+    }
+    let is_child = driver.child_frame == .Some(record.frame_id)
+    let hit_id_matches = match record.hit_id {
+        .Some(id) => id == plan.expected_id
+        .None => false
+    }
+    let hit_ok = hit_id_matches && is_child == plan.child
+    let bounds_ok = match record.bounds {
+        .Some(bounds) => bounds.contains(
+            record.page_point.0.to_f32(),
+            record.page_point.1.to_f32(),
+        )
+        .None => false
+    }
+    let focus_ok = match record.focus_id {
+        .Some(id) => id == plan.expected_id
+        .None => false
+    }
+    driver.click_points.insert(plan.expected_id.clone(), record.page_point)
+    let hit_tag = match record.hit_tag.clone() {
+        .Some(value) => value
+        .None => "-"
+    }
+    let hit_id = match record.hit_id.clone() {
+        .Some(value) => value
+        .None => "-"
+    }
+    let note = "hit ${hit_tag}#${hit_id} child=${is_child}"
+    driver.clicks.push(ClickRecord {
+        index: index
+        expected_id: plan.expected_id.clone()
+        expected_child_frame: plan.child
+        content_point: content_point
+        page_point: record.page_point
+        hit_tag: record.hit_tag.clone()
+        hit_id: record.hit_id.clone()
+        in_child_frame: is_child
+        hit_bounds: record.bounds
+        passed: hit_ok && bounds_ok && focus_ok
+    })
+    window_live_assert(mut driver, hit_ok, "click $index $note")
+    window_live_assert(
+        mut driver,
+        bounds_ok,
+        "click $index point lies inside its own hit bounds",
+    )
+    let focused_name = match record.focus_id.clone() {
+        .Some(value) => value
+        .None => "nothing"
+    }
+    window_live_assert(
+        mut driver,
+        focus_ok,
+        "click $index focused $focused_name",
+    )
+    // A pointer focus does not match `:focus-visible`, so no ring paints.
+    let element = record.focus_id.clone()
+    window_live_record_focus(
+        mut driver,
+        index,
+        FocusCause.Click,
+        plan.expected_id.clone(),
+        element,
+        is_child,
+    )
+}
+
+priv fn window_live_verify_tab(
+    mut driver: LiveDriver,
+    index: u32,
+    plan: LiveTabPlan,
+) needs {
+    std.sys.Clock,
+    ae.appkit.AppKitFfi,
+} {
+    let observed = match window_live_take_focus(mut driver) {
+        .Some(value) => value
+        .None => {
+            driver.step_failures.push("tab $index produced no focus stop")
+            return
+        }
+    }
+    let is_child = driver.child_frame == .Some(observed.frame_id)
+    let element_matches = match observed.element {
+        .Some(value) => value == plan.expected_id
+        .None => false
+    }
+    let element_ok = element_matches && is_child == plan.child
+    let shown = match observed.element.clone() {
+        .Some(value) => value
+        .None => "nothing"
+    }
+    window_live_assert(
+        mut driver,
+        element_ok,
+        "tab $index focused $shown child=${is_child}",
+    )
+    window_live_record_focus(
+        mut driver,
+        index,
+        FocusCause.Tab,
+        plan.expected_id.clone(),
+        observed.element.clone(),
+        is_child,
+    )
+    match plan.then_type.clone() {
+        .Some(pair) => {
+            let (text, target) = pair
+            match window_live_post_text(mut driver, text.clone()) {
+                .Ok(_) => {
+                    driver.posted = .Some(Posted.Text { target: target })
+                    let chars: u8 = 0
+                    for _ch: u32 in text.chars() {
+                        chars += 1
+                    }
+                    driver.wait = POST_WAIT_SLICES + chars
+                }
+                .Err(error) => driver.step_failures.push(error)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn window_live_record_focus(
+    mut driver: LiveDriver,
+    index: u32,
+    cause: FocusCause,
+    expected: str,
+    element: Option<str>,
+    in_child: bool,
+) needs { std.sys.Clock } {
+    let ring_pixels = window_measure_ring_pixels(mut driver.session)
+    let ring_painted = ring_pixels > 0
+    let ring_ok = cause.expects_ring() == ring_painted
+    let passed = element.is_some() && ring_ok
+    let note = "focus $index ring_painted=${ring_painted} pixels=${ring_pixels}"
+    driver.focuses.push(FocusRecord {
+        index: index
+        cause: cause
+        expected_id: expected.clone()
+        element: element.clone()
+        in_child_frame: in_child
+        ring_pixels: ring_pixels
+        ring_painted: ring_painted
+        passed: passed
+    })
+    window_live_assert(mut driver, passed, note)
+}
+
+priv fn window_live_verify_text(mut driver: LiveDriver, target: TypeTarget) {
+    let owned_target = target.clone()
+    let (expression, label, expected) = match move owned_target {
+        .SearchValue(value) => ("document.getElementById('search').value", "search value", value)
+        .ChildValue(value) => ("document.getElementById('widget-input').value", "child value", value)
+        .NotesText(value) => ("document.getElementById('editor').textContent", "notes text", value)
+    }
+    let use_child = label == "child value"
+    let active = driver.session.active
+    let root = driver.session.tabs[active].browser.root_frame()
+    let frame = if use_child {
+        match driver.child_frame {
+            .Some(value) => value
+            .None => root
+        }
+    } else {
+        root
+    }
+    let actual = driver.session.tabs[active].browser.evaluate_in_frame(frame, expression)
+    match actual {
+        .Ok(value) => {
+            window_live_assert(
+                mut driver,
+                value == expected,
+                "${label}=${debug_quoted(value)}",
+            )
+        }
+        .Err(error) => driver.step_failures.push("${label}: ${std.text.show(error)}"),
+    }
+}
+
+priv fn window_in_child_only(
+    point: Option<(f64, f64)>,
+    rect: ae.kernel.FrameBox,
+    in_child: bool,
+) -> bool {
+    let p = match point {
+        .Some(value) => value
+        .None => return false
+    }
+    if in_child {
+        return false
+    }
+    rect.contains(p.0.to_f32(), p.1.to_f32())
+}
+
+priv fn window_live_collect_a11y(
+    mut session: WindowSession,
+    child: ae.base.FrameId,
+    rect: ae.kernel.FrameBox,
+    click_points: Map<str, (f64, f64)>,
+) -> Result<(Vec<A11yRecord>, Vec<str>), str> needs {
+    std.sys.Clock
+} {
+    let active = session.active
+    let stitched = match session.tabs[active].browser.stitched_accessibility_tree() {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let records = Vec.new<A11yRecord>()
+    let index: u64 = 0
+    while index < 6 {
+        let name = JOURNEY_LANDMARKS[index].clone()
+        let found_node = false
+        let matched_frame = child
+        let matched_role = ae.a11y.Role.Generic
+        let matched_bounds = A11yBounds.ZERO
+        for node in stitched.view_of() {
+            if node.name == name && node.role != ae.a11y.Role.Document {
+                found_node = true
+                matched_frame = node.frame_id
+                matched_role = node.role
+                matched_bounds = node.bounds_in_root
+                break
+            }
+        }
+        if !found_node {
+            return .Err("missing accessible landmark ${debug_quoted(name)}")
+        }
+        let in_child = matched_frame == child
+        let stitched_bounds = matched_bounds
+        let slot_target = match session.tabs[active].browser.slot_a11y_target(
+            matched_frame,
+            name.clone(),
+        ) {
+            .Ok(value) => value
+            .Err(error) => return .Err(std.text.show(error))
+        }
+        let slot_slot: Option<ae.base.NodeSlot> = match slot_target {
+            .Some(pair) => .Some(pair.0)
+            .None => .None
+        }
+        let slot_bounds: Option<A11yBounds> = match slot_target {
+            .Some(pair) => .Some(pair.1)
+            .None => .None
+        }
+        let delta = bounds_delta(.Some(stitched_bounds), slot_bounds)
+        let probe = (stitched_bounds.x + 2.0, stitched_bounds.y + 2.0)
+        let hit = match session.tabs[active].browser.hit_test_point(probe.0, probe.1) {
+            .Ok(value) => value
+            .Err(error) => return .Err(std.text.show(error))
+        }
+        let hit_element_matches = match slot_slot {
+            .Some(slot) => hit.element == .Some(slot)
+            .None => hit.element == .None
+        }
+        let hit_agrees = hit.frame_id == matched_frame
+            && hit.element.is_some()
+            && hit_element_matches
+        let hit_point = click_points.get_cloned(name.clone())
+        let point_inside = match hit_point {
+            .None => true
+            .Some(point) => {
+                stitched_bounds.contains(point.0.to_f32(), point.1.to_f32())
+                    || window_in_child_only(hit_point, rect, in_child)
+            }
+        }
+        let nonzero = stitched_bounds.area() > 0.0
+        let agree = delta <= 0.5
+        let passed = nonzero && agree && hit_agrees && point_inside
+        let delta_record = if std.f32.is_finite(delta) { delta } else { -1.0 }
+        records.push(A11yRecord {
+            name: name.clone()
+            role: role_debug_name(matched_role)
+            in_child_frame: in_child
+            stitched_bounds: stitched_bounds
+            slot_bounds: slot_bounds
+            slot_delta_px: delta_record
+            hit_point: hit_point
+            hit_agrees: hit_agrees && point_inside
+            passed: passed
+        })
+        index += 1
+    }
+    let failed = Vec.new<str>()
+    for record in records.view_of() {
+        if !record.passed {
+            failed.push(record.name.clone())
+        }
+    }
+    .Ok((records, failed))
+}
+
+priv fn window_live_step_root_ready(
+    mut driver: LiveDriver,
+) -> Result<str, str> {
+    let active = driver.session.active
+    let url = driver.session.tabs[active].browser.current_url()
+    let presented = window_live_frames_len(driver)
+    let ok = url == ROOT_PAGE_URL && presented >= 1
+    window_live_assert(
+        mut driver,
+        ok,
+        "url=$url frames_before_replay=$presented",
+    )
+    if !ok {
+        return .Err("root document not on screen (url=$url)")
+    }
+    let root = driver.session.tabs[active].browser.root_frame()
+    driver.root_pid = match driver.session.tabs[active].browser.frame_process(root) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+    .Ok("url=$url root_frame=1")
+}
+
+priv fn window_live_step_attach_child(
+    mut driver: LiveDriver,
+) -> Result<str, str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let active = driver.session.active
+    let root = driver.session.tabs[active].browser.root_frame()
+    let root_pid = match driver.session.tabs[active].browser.frame_process(root) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let rect = match ae.kernel.FrameBox.new(420.0, 20.0, 320.0, 140.0) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let attached = driver.session.tabs[active].browser.attach_child_frame(
+        root,
+        CHILD_OOPIF_URL,
+        CHILD_OOPIF_HTML,
+        rect,
+    )
+    let (child, render) = match attached {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    driver.child_frame = .Some(child.frame_id)
+    driver.root_pid = .Some(root_pid)
+    let distinct = child.process_id != root_pid
+    window_present(mut driver.session, driver.window)?;
+    let painted = render.non_background_pixels
+    window_live_assert(
+        mut driver,
+        painted > 0 && distinct,
+        "child_url=${CHILD_OOPIF_URL} painted_pixels=${painted} distinct_pid=${distinct}",
+    )
+    if painted == 0 {
+        return .Err("cross-site child painted zero non-background pixels")
+    }
+    .Ok("child_painted=${painted} distinct_pid=${distinct}")
+}
+
+priv fn window_live_step_selection(
+    mut driver: LiveDriver,
+) -> Result<str, str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let active = driver.session.active
+    let root = driver.session.tabs[active].browser.root_frame()
+    let selection = match driver.session.tabs[active].browser.select_and_copy_text(
+        root,
+        "headline",
+        4,
+        15,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let highlighted = selection.highlighted_fragments > 0
+    let scrolled = match driver.session.tabs[active].browser.scroll_at(
+        20.0,
+        20.0,
+        0.0,
+        16.0,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let _ = driver.session.tabs[active].browser.scroll_at(20.0, 20.0, 0.0, -16.0)
+    window_present(mut driver.session, driver.window)?;
+    let copied = selection.copied_text.clone()
+    let right_frame = scrolled == root
+    window_live_assert(
+        mut driver,
+        right_frame,
+        "scroll frame=${scrolled.raw()}",
+    )
+    window_live_assert(
+        mut driver,
+        highlighted,
+        "highlight fragments=${selection.highlighted_fragments}",
+    )
+    window_live_assert(
+        mut driver,
+        copied == "Interactive",
+        "copied=${debug_quoted(copied.clone())} selected=${debug_quoted(selection.selected_text)}",
+    )
+    if !(highlighted && right_frame && copied == "Interactive") {
+        return .Err("selection round trip failed (copied=${debug_quoted(copied)})")
+    }
+    .Ok("copied=${debug_quoted(copied)}")
+}
+
+priv fn window_live_step_accessibility(
+    mut driver: LiveDriver,
+) -> Result<str, str> needs {
+    std.sys.Clock
+} {
+    let child = match driver.child_frame {
+        .Some(value) => value
+        .None => return .Err("child frame missing")
+    }
+    let rect = match ae.kernel.FrameBox.new(420.0, 20.0, 320.0, 140.0) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let click_points = driver.click_points.clone()
+    let collected = window_live_collect_a11y(
+        mut driver.session,
+        child,
+        rect,
+        click_points,
+    )?
+    let (records, failed) = collected
+    let count = records.len()
+    driver.a11y = records
+    window_live_assert(
+        mut driver,
+        failed.is_empty(),
+        "landmarks=${count} failed=${std.text.join(failed, ",")}",
+    )
+    if !failed.is_empty() {
+        return .Err(
+            "accessibility bounds disagreed for ${std.text.join(failed, ",")}",
+        )
+    }
+    .Ok("landmarks=${count}")
+}
+
+priv fn window_live_step_isolation(
+    mut driver: LiveDriver,
+) -> Result<str, str> {
+    let child = match driver.child_frame {
+        .Some(value) => value
+        .None => return .Err("child frame missing")
+    }
+    let active = driver.session.active
+    let root = driver.session.tabs[active].browser.root_frame()
+    let run = match driver.session.tabs[active].browser.verify_realm_isolation(
+        root,
+        child,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let receipt = match driver.session.tabs[active].browser.verify_partition_isolation(
+        CHILD_OOPIF_URL,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let state = run
+        && receipt.root_site_cookies == 1
+        && receipt.cross_site_visible_root_cookies == 0
+        && receipt.cross_jar_write_rejected
+        && receipt.cache_double_keyed
+    driver.isolation.strict_state_isolation = state
+    window_live_assert(
+        mut driver,
+        run,
+        "root and child realms do not share window globals",
+    )
+    window_live_assert(
+        mut driver,
+        receipt.cross_jar_write_rejected && receipt.cache_double_keyed,
+        "cookies visible=${receipt.cross_site_visible_root_cookies} jar_write_rejected=${receipt.cross_jar_write_rejected} cache_double_keyed=${receipt.cache_double_keyed}",
+    )
+    if !state {
+        return .Err("state isolation did not hold")
+    }
+    .Ok("state_isolated=${state}")
+}
+
+priv fn window_live_step_recovery(
+    mut driver: LiveDriver,
+) -> Result<str, str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let child = match driver.child_frame {
+        .Some(value) => value
+        .None => return .Err("child frame missing")
+    }
+    let active = driver.session.active
+    let root = driver.session.tabs[active].browser.root_frame()
+    let recovered = driver.session.tabs[active].browser.crash_and_restart_child_frame(
+        child,
+        CHILD_OOPIF_RECOVERED_HTML,
+    )
+    let (receipt, render) = match recovered {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let secret = match driver.session.tabs[active].browser.evaluate_in_frame(
+        root,
+        "globalThis.__rootSecret",
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    driver.child_frame = .Some(child)
+    window_present(mut driver.session, driver.window)?;
+    let root_pid = match driver.root_pid {
+        .Some(value) => value
+        .None => ae.base.ProcessId.new(0)
+    }
+    let clean = receipt.replacement_pid != receipt.crashed_pid
+        && receipt.replacement_pid != root_pid
+        && receipt.crashed_ping_failed
+        && receipt.survivors_responsive
+        && !receipt.delegate_crash_reports.is_empty()
+        && render.non_background_pixels > 0
+        && secret == "alpha-only"
+    driver.isolation.clean_crash_recovery = clean
+    window_live_assert(
+        mut driver,
+        clean,
+        "crashed=${receipt.crashed_pid.raw()} replacement=${receipt.replacement_pid.raw()} root=${root_pid.raw()} ping_failed=${receipt.crashed_ping_failed} survivors_ok=${receipt.survivors_responsive} reports=${receipt.delegate_crash_reports.len()} repainted=${render.non_background_pixels} secret=${debug_quoted(secret)}",
+    )
+    if !clean {
+        return .Err("crash recovery did not hold")
+    }
+    .Ok("crashed=${receipt.crashed_pid.raw()} replacement=${receipt.replacement_pid.raw()}")
+}
+
+priv fn window_live_step_bfcache(
+    mut driver: LiveDriver,
+) -> Result<str, str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let root_pid = match driver.root_pid {
+        .Some(value) => value
+        .None => ae.base.ProcessId.new(0)
+    }
+    let active = driver.session.active
+    let second = driver.session.tabs[active].browser.navigate_root(
+        SECOND_SITE_URL,
+        SECOND_SITE_HTML,
+    )
+    let (second_pid, second_render) = match second {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let back = driver.session.tabs[active].browser.go_back()
+    let (restored_back, back_pid, back_render) = match back {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let back_url = driver.session.tabs[active].browser.current_url()
+    let restored_html = match driver.session.tabs[active].browser.checkpoint_root_document() {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let edits_preserved = restored_html.contains("aux-engine")
+        && restored_html.contains("Draft: ready")
+    let persisted = driver.session.tabs[active].browser.saw_bfcache_restore()
+    let forward = driver.session.tabs[active].browser.go_forward()
+    let (restored_forward, forward_pid, forward_render) = match forward {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let forward_url = driver.session.tabs[active].browser.current_url()
+    window_present(mut driver.session, driver.window)?;
+    let child_pid: Option<ae.base.ProcessId> = match driver.child_frame {
+        .Some(frame) => match driver.session.tabs[active].browser.frame_process(frame) {
+            .Ok(value) => .Some(value)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+    let process = second_pid != root_pid && child_pid != .Some(second_pid)
+    let passed = process
+        && second_render.non_background_pixels > 0
+        && restored_back
+        && edits_preserved
+        && persisted
+        && back_pid == root_pid
+        && back_url == ROOT_PAGE_URL
+        && back_render.non_background_pixels > 0
+        && restored_forward
+        && forward_pid == second_pid
+        && forward_url == SECOND_SITE_URL
+        && forward_render.non_background_pixels > 0
+    driver.bfcache = BfcacheVerdict {
+        restored_back: restored_back
+        persisted: persisted
+        restored_forward: restored_forward
+        passed: passed
+    }
+    driver.isolation.strict_process_isolation = process
+    window_live_assert(
+        mut driver,
+        process,
+        "second_site_pid=${second_pid.raw()} root_pid=${root_pid.raw()}",
+    )
+    window_live_assert(
+        mut driver,
+        restored_back && edits_preserved && persisted,
+        "back restored=${restored_back} edits=${edits_preserved} persisted=${persisted}",
+    )
+    window_live_assert(
+        mut driver,
+        restored_forward && forward_url == SECOND_SITE_URL,
+        "forward restored=${restored_forward} url=${forward_url}",
+    )
+    if !passed {
+        return .Err("BFCache round trip did not hold")
+    }
+    .Ok("restored_back=${restored_back} persisted=${persisted} restored_forward=${restored_forward}")
+}
+
+priv fn window_live_run_stage(
+    mut driver: LiveDriver,
+    run: StageRun,
+) -> Result<str, str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    match run {
+        .RootReady => window_live_step_root_ready(mut driver)
+        .AttachChild => window_live_step_attach_child(mut driver)
+        .Selection => window_live_step_selection(mut driver)
+        .Accessibility => window_live_step_accessibility(mut driver)
+        .Isolation => window_live_step_isolation(mut driver)
+        .Recovery => window_live_step_recovery(mut driver)
+        .Bfcache => window_live_step_bfcache(mut driver)
+    }
+}
+
+priv fn window_live_report(driver: LiveDriver) -> LiveReplayReport {
+    let failed = Vec.new<str>()
+    for step in driver.steps.view_of() {
+        if !step.passed {
+            failed.push(step.step.clone())
+        }
+    }
+    let frames = window_live_frames(driver)
+    LiveReplayReport {
+        surface: "macos:layer-0"
+        launcher: "sandboxed-renderer"
+        window_number: driver.window_number
+        content_pts: (WINDOW_DEFAULT_WIDTH, driver.content_height)
+        page_px: (WINDOW_DEFAULT_WIDTH, driver.page_height)
+        location_offset: driver.location_offset
+        steps: driver.steps.clone()
+        clicks: driver.clicks.clone()
+        focuses: driver.focuses.clone()
+        a11y: driver.a11y.clone()
+        isolation: driver.isolation
+        bfcache: driver.bfcache.clone()
+        rss_start: driver.rss_start
+        rss_end: driver.rss_end
+        startup_us: driver.startup_us
+        frames: FrameStats.new(frames, driver.refresh_hz)
+        close_reason: driver.close_reason.clone()
+        events_handled: driver.events_handled
+        failed_steps: failed
+    }
+}
+
+priv fn window_live_driver_shutdown_quiet(move driver: LiveDriver) needs {
+    std.sys.Net,
+    std.sys.Process,
+    ae.appkit.AppKitFfi,
+} {
+    let LiveDriver {
+        window: driver_window,
+        session: driver_session,
+        content_height: _content_height,
+        page_height: _page_height,
+        refresh_hz: _refresh_hz,
+        window_number: _window_number,
+        location_offset: _location_offset,
+        plan: _plan,
+        position: _position,
+        posted: _posted,
+        wait: _wait,
+        stalls: _stalls,
+        finished: _finished,
+        current_step: _current_step,
+        step_notes: _step_notes,
+        step_failures: _step_failures,
+        steps: _steps,
+        clicks: _clicks,
+        focuses: _focuses,
+        a11y: _a11y,
+        click_index: _click_index,
+        focus_index: _focus_index,
+        click_points: _click_points,
+        isolation: _isolation,
+        bfcache: _bfcache,
+        startup_us: _startup_us,
+        close_reason: _close_reason,
+        rss_start: _rss_start,
+        rss_end: _rss_end,
+        child_frame: _child_frame,
+        root_pid: _root_pid,
+        events_handled: _events_handled,
+        delivered_markers: _delivered_markers,
+    } = move driver
+    ae.appkit.Window.release(move driver_window)
+    window_session_shutdown_quiet(move driver_session)
+}
+
+/// Runs the canonical journey on a live window and returns its receipt.
+///
+/// # Errors
+/// A missing renderer binary, window creation failure, first present failure,
+/// or a typed framework failure from the pump. A journey whose steps do not
+/// hold is *not* an error here: the receipt names them and
+/// [`LiveReplayReport.passed`] reports it, so the caller can print every
+/// measurement before failing.
+pub fn window_ui_run_live_replay(
+    launcher: ProcessLauncher,
+    emit_json: bool,
+) -> Result<str, str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    ae.appkit.AppKitFfi,
+} {
+    let started = std.time.Timer.start()
+    let content_height = WINDOW_DEFAULT_HEIGHT
+    let page_height = std.num.max(
+        std.u32.saturating_sub(content_height, CHROME_HEIGHT_PX),
+        1,
+    )
+    let browser = match InteractiveBrowser.open(
+        ae.embed.HostSurface.MacOS { layer_id: 0 },
+        launcher.clone(),
+        ROOT_PAGE_URL,
+        ROOT_PAGE_HTML,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let browser = browser
+    match browser.resize_root_frame(WINDOW_DEFAULT_WIDTH, page_height) {
+        .Ok(_) => {}
+        .Err(error) => {
+            let _ = browser.shutdown()
+            return .Err(std.text.show(error))
+        }
+    }
+    let session = WindowSession {
+        tabs: [
+            WindowTab {
+                browser: browser
+                url: ROOT_PAGE_URL
+                base_dir: .None
+            },
+        ]
+        active: 0
+        launcher: launcher.clone()
+        width: WINDOW_DEFAULT_WIDTH
+        page_height: page_height
+        address: ROOT_PAGE_URL
+        editing: false
+        status: ""
+        counters: window_counters_default()
+        content_height: 0.0
+        animated: false
+        probing: true
+        probe: window_probe_new()
+        frames_presented: 0
+        last_seen_size: (0.0, 0.0)
+    }
+    let window = match ae.appkit.Window.open(
+        WINDOW_DEFAULT_WIDTH,
+        content_height,
+        "ae-shell live replay",
+    ) {
+        .Ok(value) => value
+        .Err(error) => {
+            window_session_shutdown_quiet(move session)
+            return .Err(std.text.show(error))
+        }
+    }
+    match window_present(mut session, window) {
+        .Ok(_) => {}
+        .Err(error) => {
+            ae.appkit.Window.release(move window)
+            window_session_shutdown_quiet(move session)
+            return .Err(error)
+        }
+    }
+    let startup_us = elapsed_us(started)
+    let refresh_hz = ae.appkit.Window.display_refresh_hz(window)
+    let window_number = match ae.appkit.Window.window_number(window) {
+        .Ok(value) => value
+        .Err(error) => {
+            let message = std.text.show(error)
+            ae.appkit.Window.release(move window)
+            window_session_shutdown_quiet(move session)
+            return .Err(message)
+        }
+    }
+    let rss_start: Option<RssSample> = match ae.appkit.process_resident_memory() {
+        .Some(memory) => .Some(RssSample {
+            resident_bytes: memory.resident_bytes
+            peak_resident_bytes: memory.peak_resident_bytes
+        })
+        .None => .None
+    }
+    let driver = LiveDriver {
+        window: window
+        session: session
+        content_height: content_height
+        page_height: page_height
+        refresh_hz: refresh_hz
+        window_number: window_number
+        location_offset: (0.0, 0.0)
+        plan: window_journey_plan()
+        position: 0
+        posted: .None
+        wait: 0
+        stalls: 0
+        finished: false
+        current_step: .None
+        step_notes: Vec.new<str>()
+        step_failures: Vec.new<str>()
+        steps: Vec.new<StepVerdict>()
+        clicks: Vec.new<ClickRecord>()
+        focuses: Vec.new<FocusRecord>()
+        a11y: Vec.new<A11yRecord>()
+        click_index: 0
+        focus_index: 0
+        click_points: Map.new<str, (f64, f64)>()
+        isolation: IsolationVerdict {
+            strict_process_isolation: false
+            strict_state_isolation: false
+            clean_crash_recovery: false
+        }
+        bfcache: BfcacheVerdict {
+            restored_back: false
+            persisted: false
+            restored_forward: false
+            passed: false
+        }
+        startup_us: startup_us
+        close_reason: "running"
+        rss_start: rss_start
+        rss_end: .None
+        child_frame: .None
+        root_pid: .None
+        events_handled: 0
+        delivered_markers: 0
+    }
+    let pending_events: Option<(f32, f32, f32, f32)> = .None
+    let counts = ae.appkit.EventCounts.default()
+    let deadline_ns = std.u64.saturating_add(
+        std.perf.now_ns(),
+        LIVE_TIMEOUT_MS * 1_000_000,
+    )
+    let loop_error: Option<str> = .None
+    loop {
+        if driver.finished {
+            driver.close_reason = "user-closed"
+            break
+        }
+        let outcome = window_pump_slice(
+            mut driver.session,
+            driver.window,
+            mut counts,
+            mut pending_events,
+            .Some(deadline_ns),
+        )
+        match outcome {
+            .Err(error) => {
+                loop_error = .Some(error)
+                break
+            }
+            .Ok(values) => {
+                let (next_counts, timed_out, closed) = values
+                counts = next_counts
+                if timed_out {
+                    driver.close_reason = "timeout"
+                    break
+                }
+                if closed {
+                    driver.close_reason = "user-closed"
+                    break
+                }
+                window_live_tick(mut driver)
+            }
+        }
+    }
+    driver.events_handled = counts.events_handled
+    match loop_error {
+        .Some(error) => {
+            window_live_driver_shutdown_quiet(move driver)
+            .Err("window input failed: $error")
+        }
+        .None => {
+            if !driver.finished {
+                driver.step_failures.push(
+                    "pump ended (${driver.steps.len()} steps done) before the plan finished",
+                )
+                window_live_flush_step(mut driver)
+            }
+            let finished = window_live_finish_report(move driver, emit_json)
+            let (passed, text) = finished
+            if passed {
+                .Ok(text)
+            } else {
+                .Err(text)
+            }
+        }
+    }
+}
+
+priv fn window_live_finish_report(
+    move driver: LiveDriver,
+    emit_json: bool,
+) -> (bool, str) needs {
+    std.sys.Net,
+    std.sys.Process,
+    ae.appkit.AppKitFfi,
+} {
+    let report = window_live_report(driver)
+    let passed = report.passed()
+    let text = if emit_json {
+        report.to_json()
+    } else {
+        report.to_lines()
+    }
+    window_live_driver_shutdown_quiet(move driver)
+    (passed, text)
+}

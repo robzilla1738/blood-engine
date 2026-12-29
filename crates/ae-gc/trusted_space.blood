@@ -1,0 +1,956 @@
+namespace ae.gc
+
+//! Out-of-cage Trusted Space metadata arena.
+//!
+//! Spec: SPEC.md §4 (Trusted Space), §9 (Unified GC Metadata).
+//!
+//! The Blood port keeps the authoritative per-cell metadata, type descriptor table,
+//! epoch-stamped mark slab, and shape table out of the cage. Function-pointer dispatch
+//! tables live beside the heap (see `heap.blood`) because Blood's `std.Storable` storage
+//! cannot carry bare function pointers. Type identity is the stable `Trace::type_name()`
+//! string, which replaces Rust's `TypeId`/`type_name` intrinsics.
+
+const MARK_SEGMENT_LEN: u64 = 4096
+const MARK_SEGMENT_COUNT: u64 = 2048
+const MARK_MAX_SLOTS: u64 = MARK_SEGMENT_LEN * MARK_SEGMENT_COUNT
+const DIR_SHARDS: u64 = 64
+
+/// Unique identifier for a registered type in Trusted Space.
+@derive(Copy, Eq, Hash, Ord)
+pub struct TypeId {
+    priv raw_value: u64
+}
+
+pub fn TypeId.new(raw: u64) -> TypeId {
+    TypeId { raw_value: raw }
+}
+
+pub fn TypeId.raw(id: TypeId) -> u64 {
+    id.raw_value
+}
+
+/// Unique identifier for a registered type in Trusted Space.
+@derive(Copy, Eq, Hash, Ord)
+pub struct TypeDescriptorId {
+    pub value: u32
+}
+
+pub fn TypeDescriptorId.new(value: u32) -> TypeDescriptorId {
+    TypeDescriptorId { value: value }
+}
+
+pub fn TypeDescriptorId.raw(id: TypeDescriptorId) -> u32 {
+    id.value
+}
+
+/// Unique identifier for an out-of-cage hidden-class / shape descriptor slot.
+@derive(Copy, Eq, Hash, Ord)
+pub struct ShapeId {
+    pub value: u32
+}
+
+pub fn ShapeId.new(value: u32) -> ShapeId {
+    ShapeId { value: value }
+}
+
+pub fn ShapeId.raw(id: ShapeId) -> u32 {
+    id.value
+}
+
+/// Hidden-class / shape metadata slot stored in Trusted Space.
+pub struct ShapeDescriptor {
+    /// Unique shape identifier.
+    pub id: ShapeId
+    /// Optional parent shape in the transition tree.
+    pub parent: Option<ShapeId>
+    /// Number of named properties described by this shape.
+    pub property_count: u16
+    /// Number of inline object slots.
+    pub inline_slot_count: u16
+    /// Shape flags (frozen, sealed, dictionary mode, DOMJIT fast-path).
+    pub flags: u32
+    /// Human-readable diagnostic label.
+    pub label: str
+}
+
+/// Tri-color SATB marking state for a GC cell (stored out-of-cage in Trusted Space).
+@derive(Copy, Eq)
+pub enum MarkColor {
+    /// Unvisited in the current cycle.
+    White
+    /// Reachable and queued for outgoing reference scanning.
+    Gray
+    /// Reachable and fully scanned (or allocated Black during an active SATB cycle).
+    Black
+}
+
+priv fn mark_color_value(color: MarkColor) -> u8 {
+    match color {
+        .White => 0
+        .Gray => 1
+        .Black => 2
+    }
+}
+
+priv fn mark_color_from_packed(packed: u64) -> MarkColor {
+    match (packed & 0xFF).to_u8() {
+        1 => MarkColor.Gray
+        2 => MarkColor.Black
+        _ => MarkColor.White
+    }
+}
+
+priv fn pack_mark(epoch: u32, color: MarkColor) -> u64 {
+    (epoch.to_u64() << 8) | mark_color_value(color).to_u64()
+}
+
+/// Region within the 32 GiB cage where a live GC cell currently resides.
+@derive(Copy, Eq)
+pub enum CellRegion {
+    /// Bump-allocated young generation nursery cell with tenuring survival age.
+    Nursery {
+        /// Number of minor scavenges survived so far.
+        age: u8
+    }
+    /// Old-space Immix mark-cell_region block cell.
+    Immix {
+        /// Immix block index within Old Space.
+        block_id: u32
+        /// Starting 128-byte line index within the 32 KiB block (`0..256`).
+        start_line: u16
+        /// Number of 128-byte lines spanned by this cell.
+        line_count: u16
+    }
+    /// Dedicated chunk-aligned large object allocation (> Immix medium threshold).
+    LargeObject {
+        /// Byte offset inside the 32 GiB cage (chunk-aligned).
+        start_offset: u64
+        /// Committed byte length (multiple of `CAGE_CHUNK_SIZE`).
+        committed_len: u64
+    }
+}
+
+/// Out-of-cage type descriptor storing size, alignment, and identity metadata.
+pub struct TypeDescriptor {
+    /// Descriptor table index.
+    pub id: TypeDescriptorId
+    /// Nominal type identity token.
+    pub type_id: TypeId
+    /// Diagnostic type name returned by `Trace::type_name()`.
+    pub type_name: str
+    /// Byte size (`size_of::<T>()`).
+    pub size: u64
+    /// Byte alignment (`align_of::<T>()`).
+    pub align: u64
+    /// `true` when registered as concurrent-marker-safe.
+    pub concurrent_trace_safe: bool
+}
+
+impl std.Show for TypeDescriptor {
+    pub fn show(desc: TypeDescriptor, mut out: str) {
+        out.push("TypeDescriptor { id: ")
+        std.text.push_u64(mut out, desc.id.value.to_u64())
+        out.push(", type_name: \"")
+        out.push(desc.type_name)
+        out.push("\", size: ")
+        std.text.push_u64(mut out, desc.size)
+        out.push(", align: ")
+        std.text.push_u64(mut out, desc.align)
+        out.push(", concurrent_trace_safe: ")
+        out.push(if desc.concurrent_trace_safe { "true" } else { "false" })
+        out.push(" }")
+    }
+}
+
+/// Authoritative out-of-cage metadata record for a single live GC cell.
+@derive(Copy)
+pub struct CellRecord {
+    pub ptr: CompressedPtr
+    pub descriptor_id: TypeDescriptorId
+    pub mark_slot: u32
+    pub size: u64
+    pub align: u64
+    pub cell_region: CellRegion
+    pub dom_slot: Option<ae.base.NodeSlot>
+    /// Set when Final Remark declares the cell irrevocably dead.
+    pub pending_death: bool
+    /// Position of this cell's entry in the dense `live_list`.
+    pub live_index: u32
+    /// `std.hot` box handle owning the payload value.
+    pub payload: u64
+}
+
+/// Dense live-cell entry for the Final Remark white scan.
+@derive(Copy)
+pub struct LiveEntry {
+    pub ptr: CompressedPtr
+    pub mark_slot: u32
+}
+
+/// Epoch-stamped tri-color mark slab living in Trusted Space.
+///
+/// Each mark word packs `(epoch: u32, color: u8)`. Advancing `current_epoch` resets every cell
+/// to `MarkColor::White` in O(1) time without scanning the heap during STW Initial Mark.
+pub struct MarkSlab {
+    priv slots: Vec<u64>
+}
+
+pub fn MarkSlab.new() -> MarkSlab {
+    MarkSlab { slots: [] }
+}
+
+pub fn MarkSlab.ensure_slot(mut slab: MarkSlab, mark_slot: u32) -> Result<(), GcError> {
+    if mark_slot.to_u64() >= MARK_MAX_SLOTS {
+        return .Err(GcError.OutOfMemory { requested_bytes: 8 })
+    }
+    while slab.slots.len() <= mark_slot.to_u64() {
+        slab.slots.push(0)
+    }
+    .Ok(())
+}
+
+pub fn MarkSlab.color_of(slab: MarkSlab, mark_slot: u32, current_epoch: u32) -> MarkColor {
+    let idx = mark_slot.to_u64()
+    if idx >= slab.slots.len() {
+        return MarkColor.White
+    }
+    let packed = slab.slots[idx]
+    let epoch = packed >> 8
+    if epoch == current_epoch.to_u64() {
+        mark_color_from_packed(packed)
+    } else {
+        MarkColor.White
+    }
+}
+
+/// Atomically transitions a White cell to Gray for `current_epoch`.
+pub fn MarkSlab.try_mark_gray(
+    mut slab: MarkSlab,
+    mark_slot: u32,
+    current_epoch: u32,
+) -> bool {
+    let idx = mark_slot.to_u64()
+    if idx >= slab.slots.len() {
+        return false
+    }
+    let current = slab.slots[idx]
+    let epoch = current >> 8
+    let color = if epoch == current_epoch.to_u64() {
+        mark_color_from_packed(current)
+    } else {
+        MarkColor.White
+    }
+    if color != MarkColor.White {
+        return false
+    }
+    slab.slots[idx] = pack_mark(current_epoch, MarkColor.Gray)
+    true
+}
+
+pub fn MarkSlab.mark_black(mut slab: MarkSlab, mark_slot: u32, current_epoch: u32) {
+    let idx = mark_slot.to_u64()
+    if idx < slab.slots.len() {
+        slab.slots[idx] = pack_mark(current_epoch, MarkColor.Black)
+    }
+}
+
+pub fn MarkSlab.clear_slot(mut slab: MarkSlab, mark_slot: u32) {
+    let idx = mark_slot.to_u64()
+    if idx < slab.slots.len() {
+        slab.slots[idx] = 0
+    }
+}
+
+pub fn MarkSlab.clear_all(mut slab: MarkSlab) {
+    for i in 0..slab.slots.len() {
+        slab.slots[i] = 0
+    }
+}
+
+/// Compact cell entry read by the concurrent SATB marker.
+@derive(Copy)
+pub struct ConcurrentCellInfo {
+    pub mark_slot: u32
+    pub trace_sync: bool
+}
+
+impl std.Show for ConcurrentCellInfo {
+    pub fn show(info: ConcurrentCellInfo, mut out: str) {
+        out.push("ConcurrentCellInfo { mark_slot: ")
+        std.text.push_u64(mut out, info.mark_slot.to_u64())
+        out.push(", is_sync: ")
+        out.push(if info.trace_sync { "true" } else { "false" })
+        out.push(" }")
+    }
+}
+
+/// Sharded concurrent cell lookup directory.
+pub struct ConcurrentCellDirectory {
+    priv entries: Map<CompressedPtr, ConcurrentCellInfo>
+}
+
+pub fn ConcurrentCellDirectory.new() -> ConcurrentCellDirectory {
+    ConcurrentCellDirectory { entries: Map.new<CompressedPtr, ConcurrentCellInfo>() }
+}
+
+pub fn ConcurrentCellDirectory.insert(
+    mut dir: ConcurrentCellDirectory,
+    ptr: CompressedPtr,
+    info: ConcurrentCellInfo,
+) {
+    dir.entries.insert(ptr, info)
+}
+
+pub fn ConcurrentCellDirectory.remove(mut dir: ConcurrentCellDirectory, ptr: CompressedPtr) {
+    let _ = dir.entries.remove(ptr)
+}
+
+pub fn ConcurrentCellDirectory.get(
+    dir: ConcurrentCellDirectory,
+    ptr: CompressedPtr,
+) -> Option<ConcurrentCellInfo> {
+    dir.entries.lookup(ptr)
+}
+
+pub fn ConcurrentCellDirectory.len(dir: ConcurrentCellDirectory) -> u64 {
+    dir.entries.len() * 0
+}
+
+/// Out-of-cage Trusted Space metadata arena owned by [`GcHeap`].
+pub struct TrustedSpace {
+    descriptors: Vec<TypeDescriptor> = []
+    descriptor_by_name: Map<str, TypeDescriptorId> = Map.new<str, TypeDescriptorId>()
+    cells: Map<CompressedPtr, CellRecord> = Map.new<CompressedPtr, CellRecord>()
+    live_list: Vec<LiveEntry> = []
+    /// Disjoint half-open byte extents sorted by start offset.
+    live_extents: Vec<(u64, u64)> = []
+    next_mark_slot: u32 = 0
+    free_mark_slots: Vec<u32> = []
+    mark_slab: MarkSlab = MarkSlab.new()
+    directory: ConcurrentCellDirectory = ConcurrentCellDirectory.new()
+    shapes: Vec<ShapeDescriptor> = []
+}
+
+pub fn TrustedSpace.new() -> TrustedSpace {
+    TrustedSpace {
+        descriptors: []
+        descriptor_by_name: Map.new<str, TypeDescriptorId>()
+        cells: Map.new<CompressedPtr, CellRecord>()
+        live_list: []
+        live_extents: []
+        next_mark_slot: 0
+        free_mark_slots: []
+        mark_slab: MarkSlab.new()
+        directory: ConcurrentCellDirectory.new()
+        shapes: []
+    }
+}
+
+/// Registers or upgrades descriptor metadata for a concrete type, returning `(id, created)`.
+pub fn TrustedSpace.register_descriptor_meta(
+    mut trusted: TrustedSpace,
+    type_name_in: str,
+    size: u64,
+    align: u64,
+    sync_safe: bool,
+) -> Result<(TypeDescriptorId, bool), GcError> {
+    match trusted.descriptor_by_name.lookup(type_name_in) {
+        .Some(existing) => {
+            let idx = existing.value.to_u64()
+            if sync_safe && idx < trusted.descriptors.len() {
+                let desc_sync = trusted.descriptors[idx].concurrent_trace_safe
+                if !desc_sync {
+                    let desc_id = trusted.descriptors[idx].id
+                    let desc_type_id = trusted.descriptors[idx].type_id
+                    let desc_name = trusted.descriptors[idx].type_name.clone()
+                    let desc_size = trusted.descriptors[idx].size
+                    let desc_align = trusted.descriptors[idx].align
+                    trusted.descriptors[idx] = TypeDescriptor {
+                        id: desc_id
+                        type_id: desc_type_id
+                        type_name: desc_name
+                        size: desc_size
+                        align: desc_align
+                        concurrent_trace_safe: true
+                    }
+                }
+            }
+            return .Ok((existing, false))
+        }
+        .None => {}
+    }
+    let len = trusted.descriptors.len()
+    if len > std.u32.MAX.to_u64() {
+        return .Err(GcError.InvalidConfiguration(
+            "trusted-space type descriptor table exhausted"
+        ))
+    }
+    let id = TypeDescriptorId { value: len.to_u32() }
+    let type_id = TypeId.new(len)
+    let owned_name = type_name_in.clone()
+    trusted.descriptors.push(TypeDescriptor {
+        id: id
+        type_id: type_id
+        type_name: owned_name.clone()
+        size: size
+        align: align
+        concurrent_trace_safe: sync_safe
+    })
+    trusted.descriptor_by_name.insert(owned_name, id)
+    .Ok((id, true))
+}
+
+/// Registers or retrieves the [`TypeDescriptorId`] for a concurrent-safe type.
+///
+/// Function pointer dispatch lives beside the heap; this metadata registration preserves the
+/// public descriptor-table contract.
+pub fn TrustedSpace.register_sync_type<T: Trace + std.Storable>(
+    mut trusted: TrustedSpace,
+) -> Result<TypeDescriptorId, GcError> {
+    let pair = trusted.register_descriptor_meta(
+        Trace.type_name<T>(),
+        std.mem.size_of<T>(),
+        std.mem.align_of<T>(),
+        true
+    )?
+    let (id, _created) = pair
+    .Ok(id)
+}
+
+/// Registers or retrieves the [`TypeDescriptorId`] for a thread-local (`!Sync`) type.
+pub fn TrustedSpace.register_local_type<T: Trace + std.Storable>(
+    mut trusted: TrustedSpace,
+) -> Result<TypeDescriptorId, GcError> {
+    let pair = trusted.register_descriptor_meta(
+        Trace.type_name<T>(),
+        std.mem.size_of<T>(),
+        std.mem.align_of<T>(),
+        false
+    )?
+    let (id, _created) = pair
+    .Ok(id)
+}
+
+/// Looks up a registered [`TypeDescriptor`] by ID.
+pub fn TrustedSpace.descriptor(
+    trusted: TrustedSpace,
+    id: TypeDescriptorId,
+) -> Option<TypeDescriptor> {
+    let idx = id.value.to_u64()
+    if idx >= trusted.descriptors.len() {
+        return .None
+    }
+    .Some(trusted.descriptors[idx].clone())
+}
+
+/// Returns all registered type descriptors.
+pub fn TrustedSpace.descriptors(trusted: TrustedSpace) -> Vec<TypeDescriptor> {
+    let out: Vec<TypeDescriptor> = []
+    for i in 0..trusted.descriptors.len() {
+        out.push(trusted.descriptors[i].clone())
+    }
+    out
+}
+
+/// Allocates an out-of-cage [`ShapeDescriptor`] slot (hidden class metadata).
+pub fn TrustedSpace.register_shape(
+    mut trusted: TrustedSpace,
+    parent: Option<ShapeId>,
+    property_count: u16,
+    inline_slot_count: u16,
+    flags: u32,
+    label: str,
+) -> Result<ShapeId, GcError> {
+    let len = trusted.shapes.len()
+    if len > std.u32.MAX.to_u64() {
+        return .Err(GcError.OutOfMemory {
+            requested_bytes: std.mem.size_of<ShapeDescriptor>()
+        })
+    }
+    let id = ShapeId { value: len.to_u32() }
+    trusted.shapes.push(ShapeDescriptor {
+        id: id
+        parent: parent
+        property_count: property_count
+        inline_slot_count: inline_slot_count
+        flags: flags
+        label: label.clone()
+    })
+    .Ok(id)
+}
+
+/// Reads an out-of-cage [`ShapeDescriptor`] by ID.
+pub fn TrustedSpace.shape(trusted: TrustedSpace, id: ShapeId) -> Option<ShapeDescriptor> {
+    let idx = id.value.to_u64()
+    if idx >= trusted.shapes.len() {
+        return .None
+    }
+    .Some(trusted.shapes[idx].clone())
+}
+
+/// Number of currently live cells tracked in Trusted Space.
+pub fn TrustedSpace.live_cell_count(trusted: TrustedSpace) -> u64 {
+    trusted.cells.len()
+}
+
+pub fn TrustedSpace.alloc_mark_slot(mut trusted: TrustedSpace) -> Result<u32, GcError> {
+    let slot: u32 = if trusted.free_mark_slots.len() > 0 {
+        trusted.free_mark_slots.pop() ?? 0
+    } else {
+        let current = trusted.next_mark_slot
+        match add_u32(current, 1) {
+            .Some(next) => {
+                trusted.next_mark_slot = next
+                current
+            }
+            .None => return .Err(GcError.OutOfMemory { requested_bytes: 8 })
+        }
+    }
+    trusted.mark_slab.ensure_slot(slot)?
+    trusted.mark_slab.clear_slot(slot)
+    .Ok(slot)
+}
+
+priv fn extent_insert(mut extents: Vec<(u64, u64)>, start: u64, end: u64) {
+    let n = extents.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if extents[mid].0 < start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    extents.push((start, end))
+    let k = extents.len() - 1
+    while k > lo {
+        extents[k] = extents[k - 1]
+        k -= 1
+    }
+    extents[k] = (start, end)
+}
+
+priv fn extent_remove(mut extents: Vec<(u64, u64)>, start: u64) {
+    let n = extents.len()
+    for i in 0..n {
+        if extents[i].0 == start {
+            let k = i
+            while k + 1 < n {
+                extents[k] = extents[k + 1]
+                k += 1
+            }
+            extents.truncate(n - 1)
+            return
+        }
+    }
+}
+
+priv fn extent_prev_end(extents: Vec<(u64, u64)>, end: u64) -> Option<u64> {
+    let n = extents.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if extents[mid].0 < end {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        .None
+    } else {
+        .Some(extents[lo - 1].1)
+    }
+}
+
+/// Validates that `[ptr, ptr + size.max(CAGE_ALIGNMENT))` does not overlap live metadata.
+pub fn TrustedSpace.validate_non_overlapping(
+    trusted: TrustedSpace,
+    ptr: CompressedPtr,
+    size: u64,
+) -> Result<(u64, u64), GcError> {
+    match trusted.cells.lookup(ptr) {
+        .Some(record) => {
+            if record.pending_death {
+                return .Err(GcError.InvalidPointer(ptr))
+            }
+            return .Err(GcError.DuplicateCell(ptr))
+        }
+        .None => {}
+    }
+    let start = match CompressedPtr.offset(ptr) {
+        .Some(off) => off
+        .None => return .Err(GcError.InvalidPointer(ptr))
+    }
+    let eff_size = max_u64(size, CAGE_ALIGNMENT)
+    let end = match add_u64(start, eff_size) {
+        .Some(e) => e
+        .None => return .Err(GcError.ObjectTooLarge { size: size })
+    }
+    match extent_prev_end(trusted.live_extents, end) {
+        .Some(prev_end) => {
+            if prev_end > start {
+                return .Err(GcError.InvalidConfiguration(
+                    "allocated cell range overlaps an existing live cell"
+                ))
+            }
+        }
+        .None => {}
+    }
+    .Ok((start, end))
+}
+
+pub fn TrustedSpace.insert_cell(
+    mut trusted: TrustedSpace,
+    ptr: CompressedPtr,
+    descriptor_id: TypeDescriptorId,
+    cell_region: CellRegion,
+    dom_slot: Option<ae.base.NodeSlot>,
+    allocate_black_epoch: Option<u32>,
+    payload: u64,
+) -> Result<u32, GcError> {
+    let desc_idx = descriptor_id.value.to_u64()
+    if desc_idx >= trusted.descriptors.len() {
+        return .Err(GcError.InvalidPointer(ptr))
+    }
+    let desc = trusted.descriptors[desc_idx].clone()
+    let size = desc.size
+    let align = desc.align
+    let bounds = trusted.validate_non_overlapping(ptr, size)?
+    let (start, end) = bounds
+    let mark_slot = trusted.alloc_mark_slot()?
+    match allocate_black_epoch {
+        .Some(epoch) => trusted.mark_slab.mark_black(mark_slot, epoch)
+        .None => {}
+    }
+    let live_index: u32 = if trusted.live_list.len() > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        trusted.live_list.len().to_u32()
+    }
+    let record = CellRecord {
+        ptr: ptr
+        descriptor_id: descriptor_id
+        mark_slot: mark_slot
+        size: size
+        align: align
+        cell_region: cell_region
+        dom_slot: dom_slot
+        pending_death: false
+        live_index: live_index
+        payload: payload
+    }
+    trusted.live_list.push(LiveEntry { ptr: ptr, mark_slot: mark_slot })
+    trusted.cells.insert(ptr, record)
+    extent_insert(mut trusted.live_extents, start, end)
+    .Ok(mark_slot)
+}
+
+/// Publishes a fully initialized/registered cell to the concurrent marker directory.
+pub fn TrustedSpace.publish_cell(mut trusted: TrustedSpace, ptr: CompressedPtr) {
+    match trusted.cells.lookup(ptr) {
+        .Some(record) => {
+            match trusted.descriptor(record.descriptor_id) {
+                .Some(desc) => trusted.directory.insert(ptr, ConcurrentCellInfo {
+                    mark_slot: record.mark_slot
+                    trace_sync: desc.concurrent_trace_safe
+                })
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn TrustedSpace.remove_cell(
+    mut trusted: TrustedSpace,
+    ptr: CompressedPtr,
+) -> Option<CellRecord> {
+    let record = match trusted.cells.remove(ptr) {
+        .Some(r) => r
+        .None => return .None
+    }
+    let idx = record.live_index.to_u64()
+    if idx < trusted.live_list.len() && trusted.live_list[idx].ptr == ptr {
+        let _removed = trusted.live_list.swap_remove(idx) ?? LiveEntry { ptr: CompressedPtr.NULL, mark_slot: 0 }
+        if idx < trusted.live_list.len() {
+            let moved = trusted.live_list[idx]
+            match trusted.cells.lookup(moved.ptr) {
+                .Some(moved_record) => {
+                    let updated = CellRecord {
+                        ptr: moved_record.ptr
+                        descriptor_id: moved_record.descriptor_id
+                        mark_slot: moved_record.mark_slot
+                        size: moved_record.size
+                        align: moved_record.align
+                        cell_region: moved_record.cell_region
+                        dom_slot: moved_record.dom_slot
+                        pending_death: moved_record.pending_death
+                        live_index: idx.to_u32()
+                        payload: moved_record.payload
+                    }
+                    trusted.cells.insert(moved.ptr, updated)
+                }
+                .None => {}
+            }
+        }
+    } else {
+        let kept: Vec<LiveEntry> = []
+        for i in 0..trusted.live_list.len() {
+            if trusted.live_list[i].ptr != ptr {
+                kept.push(trusted.live_list[i])
+            }
+        }
+        trusted.live_list = kept
+    }
+    match CompressedPtr.offset(ptr) {
+        .Some(start) => extent_remove(mut trusted.live_extents, start)
+        .None => {}
+    }
+    trusted.directory.remove(ptr)
+    trusted.mark_slab.clear_slot(record.mark_slot)
+    trusted.free_mark_slots.push(record.mark_slot)
+    .Some(record)
+}
+
+pub fn TrustedSpace.relocate_cell(
+    mut trusted: TrustedSpace,
+    old_ptr: CompressedPtr,
+    new_ptr: CompressedPtr,
+    new_region: CellRegion,
+) -> Result<CellRecord, GcError> {
+    let existing = match trusted.cells.lookup(old_ptr) {
+        .Some(r) => r
+        .None => return .Err(GcError.InvalidPointer(old_ptr))
+    }
+    let new_span: Option<(u64, u64)> = if old_ptr == new_ptr {
+        .None
+    } else {
+        .Some(trusted.validate_non_overlapping(new_ptr, existing.size)?)
+    }
+    let record = match trusted.cells.remove(old_ptr) {
+        .Some(r) => r
+        .None => return .Err(GcError.InvalidPointer(old_ptr))
+    }
+    match new_span {
+        .Some(span) => {
+            let (new_start, new_end) = span
+            match CompressedPtr.offset(old_ptr) {
+                .Some(old_start) => extent_remove(mut trusted.live_extents, old_start)
+                .None => {}
+            }
+            extent_insert(mut trusted.live_extents, new_start, new_end)
+        }
+        .None => {}
+    }
+    trusted.directory.remove(old_ptr)
+    record.ptr = new_ptr
+    record.cell_region = new_region
+    let live_index = record.live_index.to_u64()
+    if live_index < trusted.live_list.len() && trusted.live_list[live_index].ptr == old_ptr {
+        trusted.live_list[live_index] = LiveEntry {
+            ptr: new_ptr
+            mark_slot: record.mark_slot
+        }
+    }
+    let trace_sync = match trusted.descriptor(record.descriptor_id) {
+        .Some(desc) => desc.concurrent_trace_safe
+        .None => false
+    }
+    trusted.cells.insert(new_ptr, record)
+    trusted.directory.insert(new_ptr, ConcurrentCellInfo {
+        mark_slot: record.mark_slot
+        trace_sync: trace_sync
+    })
+    .Ok(record)
+}
+
+pub fn TrustedSpace.get_cell(
+    trusted: TrustedSpace,
+    ptr: CompressedPtr,
+) -> Option<CellRecord> {
+    trusted.cells.lookup(ptr)
+}
+
+/// Updates the collector-owned DOM slot after a barrier transaction replaces the cell.
+pub fn TrustedSpace.set_dom_slot(
+    mut trusted: TrustedSpace,
+    ptr: CompressedPtr,
+    slot: Option<ae.base.NodeSlot>,
+) {
+    match trusted.cells.lookup(ptr) {
+        .Some(record) => {
+            let updated = CellRecord {
+                ptr: record.ptr
+                descriptor_id: record.descriptor_id
+                mark_slot: record.mark_slot
+                size: record.size
+                align: record.align
+                cell_region: record.cell_region
+                dom_slot: slot
+                pending_death: record.pending_death
+                live_index: record.live_index
+                payload: record.payload
+            }
+            trusted.cells.insert(ptr, updated)
+        }
+        .None => {}
+    }
+}
+
+pub fn TrustedSpace.cells_iter(trusted: TrustedSpace) -> Vec<CellRecord> {
+    let out: Vec<CellRecord> = []
+    let values = trusted.cells.values()
+    for i in 0..values.len() {
+        out.push(values[i])
+    }
+    out
+}
+
+pub fn TrustedSpace.color_of(
+    trusted: TrustedSpace,
+    ptr: CompressedPtr,
+    current_epoch: u32,
+) -> MarkColor {
+    match trusted.cells.lookup(ptr) {
+        .Some(record) => trusted.mark_slab.color_of(record.mark_slot, current_epoch)
+        .None => MarkColor.White
+    }
+}
+
+pub fn TrustedSpace.try_mark_gray(
+    mut trusted: TrustedSpace,
+    ptr: CompressedPtr,
+    current_epoch: u32,
+) -> bool {
+    match trusted.cells.lookup(ptr) {
+        .Some(record) => trusted.mark_slab.try_mark_gray(record.mark_slot, current_epoch)
+        .None => false
+    }
+}
+
+pub fn TrustedSpace.mark_black(
+    mut trusted: TrustedSpace,
+    ptr: CompressedPtr,
+    current_epoch: u32,
+) {
+    match trusted.cells.lookup(ptr) {
+        .Some(record) => trusted.mark_slab.mark_black(record.mark_slot, current_epoch)
+        .None => {}
+    }
+}
+
+/// Single-pass Final Remark white collection over the dense live list.
+pub fn TrustedSpace.collect_white_into(
+    mut trusted: TrustedSpace,
+    epoch: u32,
+    mut dead: Vec<CompressedPtr>,
+) -> u64 {
+    for i in 0..trusted.live_list.len() {
+        let entry = trusted.live_list[i]
+        let color = trusted.mark_slab.color_of(entry.mark_slot, epoch)
+        if color == MarkColor.White {
+            match trusted.cells.lookup(entry.ptr) {
+                .Some(record) => {
+                    let updated = CellRecord {
+                        ptr: record.ptr
+                        descriptor_id: record.descriptor_id
+                        mark_slot: record.mark_slot
+                        size: record.size
+                        align: record.align
+                        cell_region: record.cell_region
+                        dom_slot: record.dom_slot
+                        pending_death: true
+                        live_index: record.live_index
+                        payload: record.payload
+                    }
+                    trusted.cells.insert(entry.ptr, updated)
+                    dead.push(entry.ptr)
+                }
+                .None => {}
+            }
+        }
+    }
+    dead.len()
+}
+
+pub fn TrustedSpace.clear_pending_death(mut trusted: TrustedSpace, ptr: CompressedPtr) {
+    match trusted.cells.lookup(ptr) {
+        .Some(record) => {
+            let updated = CellRecord {
+                ptr: record.ptr
+                descriptor_id: record.descriptor_id
+                mark_slot: record.mark_slot
+                size: record.size
+                align: record.align
+                cell_region: record.cell_region
+                dom_slot: record.dom_slot
+                pending_death: false
+                live_index: record.live_index
+                payload: record.payload
+            }
+            trusted.cells.insert(ptr, updated)
+        }
+        .None => {}
+    }
+}
+
+pub fn TrustedSpace.is_pending_death(trusted: TrustedSpace, ptr: CompressedPtr) -> bool {
+    match trusted.cells.lookup(ptr) {
+        .Some(record) => record.pending_death
+        .None => false
+    }
+}
+
+/// Validates that `ptr` is a live cell of concrete type `T` and returns its payload handle.
+pub fn TrustedSpace.verify_live<T: Trace + std.Storable>(
+    trusted: TrustedSpace,
+    ptr: CompressedPtr,
+) -> Result<u64, GcError> {
+    let record = match trusted.cells.lookup(ptr) {
+        .Some(r) => r
+        .None => return .Err(GcError.InvalidPointer(ptr))
+    }
+    if record.pending_death {
+        return .Err(GcError.InvalidPointer(ptr))
+    }
+    let desc = match trusted.descriptor(record.descriptor_id) {
+        .Some(d) => d
+        .None => return .Err(GcError.InvalidPointer(ptr))
+    }
+    if desc.type_name != Trace.type_name<T>() {
+        return .Err(GcError.TypeMismatch {
+            ptr: ptr
+            expected: Trace.type_name<T>()
+            actual: desc.type_name
+        })
+    }
+    if record.size != std.mem.size_of<T>() || record.align != std.mem.align_of<T>() {
+        return .Err(GcError.TypeMismatch {
+            ptr: ptr
+            expected: Trace.type_name<T>()
+            actual: desc.type_name
+        })
+    }
+    .Ok(record.payload)
+}
+
+/// Validates that `ptr` is any live cell (for type-erased handles).
+pub fn TrustedSpace.verify_any_live(
+    trusted: TrustedSpace,
+    ptr: CompressedPtr,
+) -> Result<(), GcError> {
+    match trusted.cells.lookup(ptr) {
+        .Some(record) => {
+            if !record.pending_death {
+                .Ok(())
+            } else {
+                .Err(GcError.InvalidPointer(ptr))
+            }
+        }
+        .None => .Err(GcError.InvalidPointer(ptr))
+    }
+}

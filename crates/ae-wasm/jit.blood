@@ -1,0 +1,1415 @@
+namespace ae.wasm
+
+//! Shared `ae-codegen` native backend and counted-loop OSR tier for `ae-wasm`.
+//!
+//! Spec: SPEC.md §4 (strict W^X, constant blinding, Spectre bounds-check
+//! masking) and §14 (shared `ae-codegen` multi-ISA backend across JS and Wasm).
+//!
+//! Eligible straight-line numeric WebAssembly functions and counted numeric
+//! `loop ... br_if` regions are lowered to [`ae.codegen.Function`], verified
+//! with [`ae.codegen.verify_smt`], optimized with [`ae.codegen.optimize_peak`],
+//! compiled for both `Arm64` and `X86_64`, and published onto strict W^X pages
+//! via [`ae.codegen.PublishedLeaves`] on supported hosts (`macOS arm64`,
+//! `Linux arm64`, `Linux x86-64`). Runtime guard exits (`NaN` payload
+//! preservation on `f64` arithmetic and out-of-range trapping `i64.trunc_f64_s`
+//! parameters) fall back cleanly to the WebAssembly reference interpreter
+//! without repeating side effects or loop iterations. Native W^X execution is
+//! recorded strictly separately from safe byte-stream emulation and bytecode
+//! interpretation.
+
+/// Warmup iterations completed in the interpreter before on-stack replacement
+/// enters a compiled loop body on the next backedge.
+pub const OSR_WARMUP_ITERATIONS: u32 = 2
+
+/// Maximum iterations executed in one native/emulated OSR burst before yielding
+/// back to the interpreter loop boundary.
+priv const MAX_OSR_BURST_ITERATIONS: u64 = 1_000_000
+
+/// Canonical WebAssembly 3.0 arithmetic quiet `f64` NaN (`0x7ff8_0000_0000_0000`).
+priv const CANONICAL_F64_NAN: u64 = 0x7ff8_0000_0000_0000
+
+/// Deterministic fallback blinding key used only if OS entropy is unavailable.
+///
+/// Blood's public `Instance` API has no `std.sys.Random` service in its
+/// signature, so the crate uses this deterministic key unconditionally; the
+/// blinding math and wide-immediate checks in `ae.codegen` are unchanged.
+priv const FALLBACK_BLINDING_KEY: u64 = 0x9E37_79B9_7F4A_7C15
+
+/// Inclusive lower bound (`-2^63`) of WebAssembly `i64.trunc_f64_s` after `trunc()`.
+priv const I64_TRUNC_S_MIN: f64 = -9_223_372_036_854_775_808.0
+/// Exclusive upper bound (`+2^63`) of WebAssembly `i64.trunc_f64_s` after `trunc()`.
+priv const I64_TRUNC_S_MAX: f64 = 9_223_372_036_854_775_808.0
+
+/// Execution mode for `ae-wasm` compiled leaves and loop OSR regions.
+@derive(Copy, Eq, Default)
+pub enum WasmJitMode {
+    /// Execute published host-ISA W^X pages (`PublishedLeaves`), falling back
+    /// to the interpreter when W^X publication is unavailable or a guard exits.
+    @std.Default(default)
+    Native
+    /// Decode and emulate compiled `Arm64` or `X86_64` machine bytes in safe Rust.
+    Emulated(ae.codegen.TargetArch)
+    /// Disable compiled execution and run exclusively on the Wasm interpreter.
+    Interpreted
+}
+
+/// Telemetry and compiler proof summary for one instantiated WebAssembly module.
+///
+/// Native W^X CPU execution (`native_*`), byte-stream emulation (`emulated_*`),
+/// runtime guard bailouts (`guard_exits`), and bytecode interpretation
+/// (`interpreted_calls`) are tracked in disjoint counters.
+@derive(Copy, Eq, Default)
+pub struct WasmJitReport {
+    /// Host architecture detected by `ae-codegen`.
+    pub host_arch: Option<ae.codegen.TargetArch>
+    /// Whether strict W^X page publication is supported on this OS + CPU.
+    pub wx_available: bool
+    /// Straight-line numeric Wasm functions compiled through `ae-codegen`.
+    pub compiled_functions: u32
+    /// Counted numeric Wasm `loop` bodies compiled for OSR through `ae-codegen`.
+    pub compiled_loops: u32
+    /// Compiled functions published into strict W^X executable mappings.
+    pub wx_published_functions: u32
+    /// Compiled loop OSR leaf batches published into strict W^X mappings.
+    pub wx_published_loops: u32
+    /// Function calls executed natively on the host CPU via W^X mappings.
+    pub native_calls: u64
+    /// Mid-loop OSR entries executed natively on the host CPU via W^X mappings.
+    pub native_loop_osr_entries: u64
+    /// Loop iterations executed natively on the host CPU via W^X mappings.
+    pub native_loop_iterations: u64
+    /// Function calls executed through the safe `Arm64` byte emulator.
+    pub emulated_arm64_calls: u64
+    /// Function calls executed through the safe `X86_64` System V byte emulator.
+    pub emulated_x86_64_calls: u64
+    /// Mid-loop OSR entries executed through the safe `Arm64` byte emulator.
+    pub emulated_arm64_loop_osr_entries: u64
+    /// Mid-loop OSR entries executed through the safe `X86_64` byte emulator.
+    pub emulated_x86_64_loop_osr_entries: u64
+    /// Loop iterations executed through the `Arm64` or `X86_64` byte emulators.
+    pub emulated_loop_iterations: u64
+    /// Runtime guard exits (entry or mid-loop) that handed execution to the interpreter.
+    pub guard_exits: u64
+    /// Function entries executed by the Wasm bytecode interpreter.
+    pub interpreted_calls: u64
+    /// Aggregated peak e-graph/GVN/DCE/bounds optimizer counts across compiled units.
+    pub peak_stats: ae.codegen.PeakStats
+    /// Aggregated interval-solver bounds-check proof results across compiled units.
+    pub smt_proof: ae.codegen.SmtProof
+}
+
+@derive(Copy, Eq)
+priv enum EntryGuard {
+    /// Require argument `param_idx` (`ValType::F64`) to be non-NaN so custom
+    /// NaN payload propagation falls back to the Wasm reference interpreter.
+    NonNanF64Param(u64)
+    /// Require argument `param_idx` (`ValType::F64`) to truncate cleanly within
+    /// `[-2^63, 2^63)` so trapping `i64.trunc_f64_s` traps in the interpreter.
+    InRangeTruncF64SParam(u64)
+}
+
+priv struct CompiledFunction {
+    result_ty: Option<ValType>
+    canonicalize_f64_return: bool
+    guards: Vec<EntryGuard>
+    arm64: ae.codegen.CompiledCode
+    x86_64: ae.codegen.CompiledCode
+    published: Option<ae.codegen.PublishedLeaves>
+}
+
+priv struct CompiledLoop {
+    /// Instruction index of `Op::End` closing this `Op::Loop`.
+    end_pc: u64
+    /// Indices into `Activation::locals` passed as arguments `0..arg_locals.len()`
+    /// to every leaf in this loop batch (`<= 8`).
+    arg_locals: Vec<(u64, ValType)>
+    /// Subset of `0..arg_locals.len()` written by the loop body (`(slot, canonicalize_f64)`);
+    /// leaves `0..M` compute their updated values at the end of one iteration.
+    updated_arg_slots: Vec<(u64, bool)>
+    /// Whether the loop body executes `f64` arithmetic requiring non-NaN guards.
+    guard_non_nan_f64: bool
+    /// Integer comparison width (`I32` or `I64`) feeding the trailing `BrIf(0)`.
+    cmp_width: Width
+    /// Integer comparison operator feeding the trailing `BrIf(0)`.
+    cmp_op: Cmp
+    /// Compiled `Arm64` leaves (`M` updated locals + `cond_lhs` + `cond_rhs`).
+    arm64_leaves: Vec<ae.codegen.CompiledCode>
+    /// Compiled `X86_64` leaves (`M` updated locals + `cond_lhs` + `cond_rhs`).
+    x86_64_leaves: Vec<ae.codegen.CompiledCode>
+    /// Host W^X mapping publishing all `M + 2` leaves atomically.
+    published: Option<ae.codegen.PublishedLeaves>
+}
+
+/// Outcome of attempting mid-loop OSR at `entry_pc == loop_pc + 1`.
+@derive(Copy, Eq)
+pub enum LoopOsrOutcome {
+    /// No compiled loop exists at `(func, entry_pc)`.
+    NotCompiled
+    /// Loop exited cleanly (`BrIf(0)` not taken); interpreter should jump to
+    /// `end_pc` (`Op::End`) with `frame.locals` already updated.
+    Completed { end_pc: u64 }
+    /// Runtime guard failed before or between iterations; `frame.locals` holds
+    /// exact state at `entry_pc` and OSR should be disabled for this activation.
+    GuardExit
+    /// Hit burst iteration cap or host W^X unavailable; continue in interpreter.
+    YieldedToInterpreter
+}
+
+/// Per-instance compiled code table and live execution telemetry.
+pub struct InstanceJit {
+    priv functions: Vec<Option<CompiledFunction>>
+    /// Keyed by `(defined_func_index, loop_entry_pc)` where `loop_entry_pc == loop_pc + 1`.
+    priv loops: Map<(u64, u64), CompiledLoop>
+    priv funcs_with_loops: Vec<bool>
+    pub report: WasmJitReport
+}
+
+/// Compiles all eligible defined functions and counted numeric loops in `module`.
+pub fn InstanceJit.compile_module(module: Module) -> InstanceJit {
+    let blinding_key = FALLBACK_BLINDING_KEY
+    let options = ae.codegen.CompileOptions { blinding_key: blinding_key }
+    let report = WasmJitReport.default()
+    report.host_arch = ae.codegen.HOST
+    report.wx_available = ae.codegen.TargetArch.host_can_publish_wx()
+    let functions: Vec<Option<CompiledFunction>> = Vec.with_capacity(module.funcs.len())
+    let loops: Map<(u64, u64), CompiledLoop> = Map.new()
+    let funcs_with_loops: Vec<bool> = Vec.filled(module.funcs.len(), false)
+
+    let func_idx: u64 = 0
+    while func_idx < module.funcs.len() {
+        match module.funcs[func_idx].kind {
+            .Defined(body) => {
+                if func_idx > std.u32.MAX.to_u64() {
+                    functions.push(.None)
+                } else {
+                    let func_idx_u32 = func_idx.to_u32()
+                    match module.func_type(func_idx_u32) {
+                        .Ok(sig) => {
+                            let compiled_fn = compile_straight_line_function(
+                                sig,
+                                body,
+                                options,
+                                mut report,
+                            )
+                            match compiled_fn {
+                                .Some(compiled) => functions.push(.Some(compiled))
+                                .None => {
+                                    functions.push(.None)
+                                    let compiled_loops = compile_counted_loops(
+                                        sig,
+                                        body,
+                                        options,
+                                        mut report,
+                                    )
+                                    if compiled_loops.len() > 0 {
+                                        funcs_with_loops[func_idx] = true
+                                        for pair in move compiled_loops {
+                                            let entry_pc = pair.0
+                                            let compiled_loop = pair.1
+                                            loops.insert((func_idx, entry_pc), compiled_loop)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => functions.push(.None)
+                    }
+                }
+            }
+            _ => functions.push(.None)
+        }
+        func_idx += 1
+    }
+
+    InstanceJit {
+        functions: functions
+        loops: loops
+        funcs_with_loops: funcs_with_loops
+        report: report
+    }
+}
+
+/// Fast O(1) check whether `func_idx` owns at least one compiled OSR loop.
+pub fn InstanceJit.has_loops_in_func(jit: InstanceJit, func_idx: u64) -> bool {
+    if func_idx < jit.funcs_with_loops.len() {
+        jit.funcs_with_loops[func_idx]
+    } else {
+        false
+    }
+}
+
+/// Returns `true` if `(func_idx, entry_pc)` is a compiled loop OSR entry.
+pub fn InstanceJit.is_loop_entry(jit: InstanceJit, func_idx: u64, entry_pc: u64) -> bool {
+    let key = (func_idx, entry_pc)
+    jit.loops.contains(key)
+}
+
+/// Attempts to execute `func_idx` via compiled native W^X or emulated code.
+///
+/// Returns `Some(results)` when executed by native or emulated machine code,
+/// or `None` when falling back to the Wasm bytecode interpreter (updating
+/// `guard_exits` and `interpreted_calls` accordingly).
+pub fn InstanceJit.try_call(
+    mut jit: InstanceJit,
+    mode: WasmJitMode,
+    func_idx: u64,
+    args: [Value],
+) -> Option<Vec<Value>> {
+    if mode == WasmJitMode.Interpreted {
+        jit.report.interpreted_calls += 1
+        return .None
+    }
+    if func_idx >= jit.functions.len() {
+        jit.report.interpreted_calls += 1
+        return .None
+    }
+    let compiled = match jit.functions[func_idx] {
+        .Some(entry) => entry
+        .None => {
+            jit.report.interpreted_calls += 1
+            return .None
+        }
+    }
+
+    let guard_idx: u64 = 0
+    while guard_idx < compiled.guards.len() {
+        let guard = compiled.guards[guard_idx]
+        if !check_entry_guard(guard, args) {
+            jit.report.guard_exits += 1
+            jit.report.interpreted_calls += 1
+            return .None
+        }
+        guard_idx += 1
+    }
+
+    if args.len() > 8 {
+        return .None
+    }
+    let raw_args: [u64; 8] = [0; 8]
+    let arg_i: u64 = 0
+    while arg_i < args.len() {
+        match pack_value(args[arg_i]) {
+            .Some(bits) => raw_args[arg_i] = bits
+            .None => return .None
+        }
+        arg_i += 1
+    }
+    let arg_slice = raw_args[0..args.len()]
+
+    let raw_out: u64 = match mode {
+        .Native => {
+            match compiled.published {
+                .Some(published) => {
+                    match ae.codegen.PublishedLeaves.execute_first(published, arg_slice) {
+                        .Ok(out) => {
+                            jit.report.native_calls += 1
+                            out
+                        }
+                        .Err(_) => {
+                            jit.report.interpreted_calls += 1
+                            return .None
+                        }
+                    }
+                }
+                .None => {
+                    jit.report.interpreted_calls += 1
+                    return .None
+                }
+            }
+        }
+        .Emulated(arch) => {
+            match arch {
+                .Arm64 => {
+                    match ae.codegen.emulate(compiled.arm64, arg_slice) {
+                        .Ok(out) => {
+                            jit.report.emulated_arm64_calls += 1
+                            out
+                        }
+                        .Err(_) => {
+                            jit.report.interpreted_calls += 1
+                            return .None
+                        }
+                    }
+                }
+                .X86_64 => {
+                    match ae.codegen.emulate(compiled.x86_64, arg_slice) {
+                        .Ok(out) => {
+                            jit.report.emulated_x86_64_calls += 1
+                            out
+                        }
+                        .Err(_) => {
+                            jit.report.interpreted_calls += 1
+                            return .None
+                        }
+                    }
+                }
+            }
+        }
+        .Interpreted => {
+            jit.report.interpreted_calls += 1
+            return .None
+        }
+    }
+
+    .Some(unpack_return(
+        compiled.result_ty,
+        raw_out,
+        compiled.canonicalize_f64_return,
+    ))
+}
+
+/// Executes remaining iterations of a compiled loop on-stack starting at
+/// `entry_pc == loop_pc + 1`, committing live local updates back to `locals`.
+pub fn InstanceJit.run_loop_osr(
+    mut jit: InstanceJit,
+    mode: WasmJitMode,
+    func_idx: u64,
+    entry_pc: u64,
+    mut locals: Vec<Value>,
+) -> LoopOsrOutcome {
+    if mode == WasmJitMode.Interpreted {
+        return LoopOsrOutcome.YieldedToInterpreter
+    }
+    let key = (func_idx, entry_pc)
+    let plan = match jit.loops.get_view(key) {
+        .Some(value) => value
+        .None => return LoopOsrOutcome.NotCompiled
+    }
+    if mode == WasmJitMode.Native && plan.published.is_none() {
+        return LoopOsrOutcome.YieldedToInterpreter
+    }
+
+    let arity = plan.arg_locals.len()
+    let state: [u64; 8] = [0; 8]
+    let slot: u64 = 0
+    while slot < arity {
+        let local_idx = plan.arg_locals[slot].0
+        if local_idx >= locals.len() {
+            return LoopOsrOutcome.YieldedToInterpreter
+        }
+        match pack_value(locals[local_idx]) {
+            .Some(bits) => state[slot] = bits
+            .None => return LoopOsrOutcome.YieldedToInterpreter
+        }
+        slot += 1
+    }
+
+    // Check entry guard before recording an OSR entry.
+    if plan.guard_non_nan_f64 && has_nan_f64_slot(plan.arg_locals, state[0..arity]) {
+        jit.report.guard_exits += 1
+        return LoopOsrOutcome.GuardExit
+    }
+
+    match mode {
+        .Native => jit.report.native_loop_osr_entries += 1
+        .Emulated(arch) => {
+            match arch {
+                .Arm64 => jit.report.emulated_arm64_loop_osr_entries += 1
+                .X86_64 => jit.report.emulated_x86_64_loop_osr_entries += 1
+            }
+        }
+        .Interpreted => return LoopOsrOutcome.YieldedToInterpreter
+    }
+
+    let update_count = plan.updated_arg_slots.len()
+    let burst: u64 = 0
+    loop {
+        let outputs = match eval_loop_leaves(mode, plan, state[0..arity]) {
+            .Some(values) => {
+                if values.len() == update_count + 2 {
+                    values
+                } else {
+                    commit_loop_state(plan.arg_locals, state[0..arity], mut locals)
+                    return LoopOsrOutcome.YieldedToInterpreter
+                }
+            }
+            .None => {
+                commit_loop_state(plan.arg_locals, state[0..arity], mut locals)
+                return LoopOsrOutcome.YieldedToInterpreter
+            }
+        }
+
+        let out_idx: u64 = 0
+        while out_idx < update_count {
+            let updated = plan.updated_arg_slots[out_idx]
+            let arg_slot = updated.0
+            let canonicalize_f64 = updated.1
+            let raw = outputs[out_idx]
+            let ty = plan.arg_locals[arg_slot].1
+            state[arg_slot] = canonicalize_slot_bits(ty, raw, canonicalize_f64)
+            out_idx += 1
+        }
+
+        match mode {
+            .Native => jit.report.native_loop_iterations += 1
+            .Emulated(_) => jit.report.emulated_loop_iterations += 1
+            .Interpreted => {}
+        }
+
+        let cond_lhs = outputs[update_count]
+        let cond_rhs = outputs[update_count + 1]
+        let backedge_taken = eval_wasm_int_cmp(plan.cmp_width, plan.cmp_op, cond_lhs, cond_rhs)
+        if !backedge_taken {
+            let end_pc = plan.end_pc
+            commit_loop_state(plan.arg_locals, state[0..arity], mut locals)
+            return LoopOsrOutcome.Completed { end_pc: end_pc }
+        }
+
+        // If an iteration produced NaN in a live f64 local and another
+        // iteration will run, bail out to the interpreter at the backedge
+        // boundary so subsequent NaN payload propagation stays exact.
+        if plan.guard_non_nan_f64 && has_nan_f64_slot(plan.arg_locals, state[0..arity]) {
+            commit_loop_state(plan.arg_locals, state[0..arity], mut locals)
+            jit.report.guard_exits += 1
+            return LoopOsrOutcome.GuardExit
+        }
+
+        burst += 1
+        if burst >= MAX_OSR_BURST_ITERATIONS {
+            commit_loop_state(plan.arg_locals, state[0..arity], mut locals)
+            return LoopOsrOutcome.YieldedToInterpreter
+        }
+    }
+}
+
+priv fn eval_loop_leaves(
+    mode: WasmJitMode,
+    plan: CompiledLoop,
+    args: [u64],
+) -> Option<Vec<u64>> {
+    match mode {
+        .Native => {
+            match plan.published {
+                .Some(published) => {
+                    match ae.codegen.PublishedLeaves.execute(published, args) {
+                        .Ok(values) => .Some(values)
+                        .Err(_) => .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        .Emulated(arch) => {
+            match arch {
+                .Arm64 => eval_leaf_batch(plan.arm64_leaves, args)
+                .X86_64 => eval_leaf_batch(plan.x86_64_leaves, args)
+            }
+        }
+        .Interpreted => .None
+    }
+}
+
+priv fn eval_leaf_batch(
+    leaves: [ae.codegen.CompiledCode],
+    args: [u64],
+) -> Option<Vec<u64>> {
+    let out: Vec<u64> = Vec.with_capacity(leaves.len())
+    let index: u64 = 0
+    while index < leaves.len() {
+        match ae.codegen.emulate(leaves[index], args) {
+            .Ok(value) => out.push(value)
+            .Err(_) => return .None
+        }
+        index += 1
+    }
+    .Some(out)
+}
+
+priv fn has_nan_f64_slot(arg_locals: [(u64, ValType)], state: [u64]) -> bool {
+    let index: u64 = 0
+    while index < arg_locals.len() && index < state.len() {
+        let entry = arg_locals[index]
+        if entry.1 == ValType.F64 && std.f64.is_nan(std.f64.from_bits(state[index])) {
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+priv fn canonicalize_slot_bits(ty: ValType, raw: u64, canonicalize_f64: bool) -> u64 {
+    match ty {
+        .I32 => raw & 0xFFFF_FFFF
+        .F64 => {
+            if canonicalize_f64 && std.f64.is_nan(std.f64.from_bits(raw)) {
+                CANONICAL_F64_NAN
+            } else {
+                raw
+            }
+        }
+        _ => raw
+    }
+}
+
+priv fn commit_loop_state(
+    arg_locals: [(u64, ValType)],
+    state: [u64],
+    mut locals: Vec<Value>,
+) {
+    let index: u64 = 0
+    while index < arg_locals.len() && index < state.len() {
+        let entry = arg_locals[index]
+        let local_idx = entry.0
+        let ty = entry.1
+        let bits = state[index]
+        if local_idx < locals.len() {
+            match unpack_typed(ty, bits, false) {
+                .Some(val) => locals[local_idx] = val
+                .None => {}
+            }
+        }
+        index += 1
+    }
+}
+
+priv fn check_entry_guard(guard: EntryGuard, args: [Value]) -> bool {
+    match guard {
+        .NonNanF64Param(idx) => {
+            if idx >= args.len() {
+                return false
+            }
+            match args[idx] {
+                .F64(bits) => !std.f64.is_nan(std.f64.from_bits(bits))
+                _ => false
+            }
+        }
+        .InRangeTruncF64SParam(idx) => {
+            if idx >= args.len() {
+                return false
+            }
+            match args[idx] {
+                .F64(bits) => {
+                    let value = std.f64.from_bits(bits)
+                    if !std.f64.is_finite(value) {
+                        false
+                    } else {
+                        let truncated = std.f64.trunc(value)
+                        truncated >= I64_TRUNC_S_MIN && truncated < I64_TRUNC_S_MAX
+                    }
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+priv fn is_supported_valtype(ty: ValType) -> bool {
+    ty == ValType.I32 || ty == ValType.I64 || ty == ValType.F64
+}
+
+priv fn expand_local_types(sig: FuncType, groups: [LocalGroup]) -> Option<Vec<ValType>> {
+    let out: Vec<ValType> = []
+    for ty in sig.params {
+        if !is_supported_valtype(ty) {
+            return .None
+        }
+        out.push(ty)
+    }
+    for group in groups {
+        if !is_supported_valtype(group.ty) {
+            return .None
+        }
+        let count = match to_index(group.count) {
+            .Ok(value) => value
+            .Err(_) => return .None
+        }
+        if count > 256 || out.len() > 256 - count {
+            return .None
+        }
+        let i: u64 = 0
+        while i < count {
+            out.push(group.ty)
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+priv fn pack_value(value: Value) -> Option<u64> {
+    match value {
+        .I32(bits) => .Some(bits.to_u64())
+        .I64(bits) => .Some(bits)
+        .F64(bits) => .Some(bits)
+        _ => .None
+    }
+}
+
+priv fn unpack_typed(ty: ValType, raw: u64, canonicalize_f64: bool) -> Option<Value> {
+    match ty {
+        .I32 => .Some(Value.I32(raw.to_u32()))
+        .I64 => .Some(Value.I64(raw))
+        .F64 => {
+            let bits = if canonicalize_f64 && std.f64.is_nan(std.f64.from_bits(raw)) {
+                CANONICAL_F64_NAN
+            } else {
+                raw
+            }
+            .Some(Value.F64(bits))
+        }
+        _ => .None
+    }
+}
+
+priv fn unpack_return(
+    result_ty: Option<ValType>,
+    raw: u64,
+    canonicalize_f64: bool,
+) -> Vec<Value> {
+    let out: Vec<Value> = []
+    match result_ty {
+        .Some(ty) => {
+            match unpack_typed(ty, raw, canonicalize_f64) {
+                .Some(value) => out.push(value)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum F64Kind {
+    Safe
+    Arith
+    RawBits
+}
+
+@derive(Copy, Eq)
+priv struct SymVal {
+    ir: ae.codegen.Value
+    const_u64: Option<u64>
+    unmodified_param: Option<u64>
+    ty: ValType
+    f64_kind: F64Kind
+}
+
+priv fn SymVal.computed(ir: ae.codegen.Value, ty: ValType) -> SymVal {
+    SymVal {
+        ir: ir
+        const_u64: .None
+        unmodified_param: .None
+        ty: ty
+        f64_kind: F64Kind.Safe
+    }
+}
+
+priv fn SymVal.computed_f64(ir: ae.codegen.Value, f64_kind: F64Kind) -> SymVal {
+    SymVal {
+        ir: ir
+        const_u64: .None
+        unmodified_param: .None
+        ty: ValType.F64
+        f64_kind: f64_kind
+    }
+}
+
+priv fn SymVal.constant(ir: ae.codegen.Value, bits: u64, ty: ValType) -> SymVal {
+    SymVal {
+        ir: ir
+        const_u64: .Some(bits)
+        unmodified_param: .None
+        ty: ty
+        f64_kind: F64Kind.Safe
+    }
+}
+
+priv struct LowerCtx {
+    func: ae.codegen.Function
+    locals: Vec<SymVal>
+    modified_locals: Vec<bool>
+    stack: Vec<SymVal>
+    has_f64_ops: bool
+    trunc_guards: Vec<u64>
+}
+
+priv fn LowerCtx.const_u64(mut ctx: LowerCtx, bits: u64, ty: ValType) -> Option<SymVal> {
+    let ir = ctx.func.iconst(std.u64.cast_signed(bits)).ok()?
+    .Some(SymVal.constant(ir, bits, ty))
+}
+
+priv fn LowerCtx.mask_i32(mut ctx: LowerCtx, val: ae.codegen.Value) -> Option<ae.codegen.Value> {
+    let mask = ctx.func.iconst(0xFFFF_FFFF).ok()?
+    ctx.func.binary(ae.codegen.Opcode.And, val, mask).ok()
+}
+
+priv fn LowerCtx.step_slice(
+    mut ctx: LowerCtx,
+    ops: [Op],
+    local_map: Option<Map<u64, u64>>,
+) -> Option<()> {
+    let idx: u64 = 0
+    while idx < ops.len() {
+        // Recognize Spectre bounds-checked index select:
+        // `[..., Compare(I32|I64, LtU), Select]` selecting `index` when `index < len`, else `0`.
+        if idx + 1 < ops.len()
+            && is_spectre_compare(ops[idx])
+            && ops[idx + 1] == Op.Select
+            && ctx.stack.len() >= 4
+        {
+            let top = ctx.stack.len()
+            let val1 = ctx.stack[top - 4]
+            let val2 = ctx.stack[top - 3]
+            let cmp_lhs = ctx.stack[top - 2]
+            let cmp_rhs = ctx.stack[top - 1]
+            let same_index = if val1.ir == cmp_lhs.ir {
+                true
+            } else {
+                match val1.const_u64 {
+                    .Some(left) => {
+                        match cmp_lhs.const_u64 {
+                            .Some(right) => left == right
+                            .None => false
+                        }
+                    }
+                    .None => false
+                }
+            }
+            let is_zero = match val2.const_u64 {
+                .Some(bits) => bits == 0
+                .None => false
+            }
+            if same_index && is_zero {
+                ctx.stack.truncate(top - 4)
+                let checked = ctx.func.checked_index(cmp_lhs.ir, cmp_rhs.ir).ok()?
+                ctx.stack.push(SymVal.computed(checked, val1.ty))
+                idx += 2
+                continue
+            }
+        }
+        ctx.step_one(ops[idx], local_map)?
+        idx += 1
+    }
+    .Some(())
+}
+
+priv fn is_spectre_compare(op: Op) -> bool {
+    match op {
+        .Compare(width, cmp) => {
+            (width == Width.I32 || width == Width.I64) && cmp == Cmp.LtU
+        }
+        _ => false
+    }
+}
+
+priv fn LowerCtx.map_local(
+    ctx: LowerCtx,
+    wasm_local: u32,
+    local_map: Option<Map<u64, u64>>,
+) -> Option<u64> {
+    let raw = to_index(wasm_local).ok()?
+    let mapped = match local_map {
+        .Some(map) => {
+            match map.lookup(raw) {
+                .Some(value) => value
+                .None => return .None
+            }
+        }
+        .None => raw
+    }
+    if mapped < ctx.locals.len() {
+        .Some(mapped)
+    } else {
+        .None
+    }
+}
+
+priv fn pop_stack(mut stack: Vec<SymVal>) -> Option<SymVal> {
+    (try stack.pop()).ok()
+}
+
+priv fn LowerCtx.step_one(
+    mut ctx: LowerCtx,
+    op: Op,
+    local_map: Option<Map<u64, u64>>,
+) -> Option<()> {
+    match op {
+        .Nop => {}
+        .Drop => {
+            let _dropped = pop_stack(mut ctx.stack)?
+        }
+        .LocalGet(local) => {
+            let slot = ctx.map_local(local, local_map)?
+            let value = ctx.locals[slot]
+            ctx.stack.push(value)
+        }
+        .LocalSet(local) => {
+            let slot = ctx.map_local(local, local_map)?
+            let value = pop_stack(mut ctx.stack)?
+            value.unmodified_param = .None
+            ctx.locals[slot] = value
+            ctx.modified_locals[slot] = true
+        }
+        .LocalTee(local) => {
+            let slot = ctx.map_local(local, local_map)?
+            if ctx.stack.len() == 0 {
+                return .None
+            }
+            let value = ctx.stack[ctx.stack.len() - 1]
+            value.unmodified_param = .None
+            ctx.locals[slot] = value
+            ctx.modified_locals[slot] = true
+        }
+        .I32Const(v) => {
+            let sym = ctx.const_u64(v.to_u64(), ValType.I32)?
+            ctx.stack.push(sym)
+        }
+        .I64Const(v) => {
+            let sym = ctx.const_u64(v, ValType.I64)?
+            ctx.stack.push(sym)
+        }
+        .F64Const(bits) => {
+            if std.f64.is_nan(std.f64.from_bits(bits)) {
+                return .None
+            }
+            let sym = ctx.const_u64(bits, ValType.F64)?
+            ctx.stack.push(sym)
+        }
+        .Binary(Width.I32, bin) => {
+            let rhs = pop_stack(mut ctx.stack)?
+            let lhs = pop_stack(mut ctx.stack)?
+            let ir = match bin {
+                .Add => {
+                    let sum = ctx.func.binary(ae.codegen.Opcode.Add, lhs.ir, rhs.ir).ok()?
+                    ctx.mask_i32(sum)?
+                }
+                .Sub => {
+                    let diff = ctx.func.binary(ae.codegen.Opcode.Sub, lhs.ir, rhs.ir).ok()?
+                    ctx.mask_i32(diff)?
+                }
+                .Mul => {
+                    let prod = ctx.func.binary(ae.codegen.Opcode.Mul, lhs.ir, rhs.ir).ok()?
+                    ctx.mask_i32(prod)?
+                }
+                .And => ctx.func.binary(ae.codegen.Opcode.And, lhs.ir, rhs.ir).ok()?
+                .Or => ctx.func.binary(ae.codegen.Opcode.Or, lhs.ir, rhs.ir).ok()?
+                .Xor => ctx.func.binary(ae.codegen.Opcode.Xor, lhs.ir, rhs.ir).ok()?
+                .Shl => {
+                    let mask5 = ctx.func.iconst(31).ok()?
+                    let count = ctx.func.binary(ae.codegen.Opcode.And, rhs.ir, mask5).ok()?
+                    let shifted = ctx.func.binary(ae.codegen.Opcode.Shl, lhs.ir, count).ok()?
+                    ctx.mask_i32(shifted)?
+                }
+                .ShrU => {
+                    let mask5 = ctx.func.iconst(31).ok()?
+                    let count = ctx.func.binary(ae.codegen.Opcode.And, rhs.ir, mask5).ok()?
+                    ctx.func.binary(ae.codegen.Opcode.Shr, lhs.ir, count).ok()?
+                }
+                _ => return .None
+            }
+            ctx.stack.push(SymVal.computed(ir, ValType.I32))
+        }
+        .Binary(Width.I64, bin) => {
+            let rhs = pop_stack(mut ctx.stack)?
+            let lhs = pop_stack(mut ctx.stack)?
+            let opcode = match bin {
+                .Add => ae.codegen.Opcode.Add
+                .Sub => ae.codegen.Opcode.Sub
+                .Mul => ae.codegen.Opcode.Mul
+                .And => ae.codegen.Opcode.And
+                .Or => ae.codegen.Opcode.Or
+                .Xor => ae.codegen.Opcode.Xor
+                .Shl => ae.codegen.Opcode.Shl
+                .ShrU => ae.codegen.Opcode.Shr
+                _ => return .None
+            }
+            let ir = ctx.func.binary(opcode, lhs.ir, rhs.ir).ok()?
+            ctx.stack.push(SymVal.computed(ir, ValType.I64))
+        }
+        .FloatBinary(FloatWidth.F64, fbin) => {
+            let rhs = pop_stack(mut ctx.stack)?
+            let lhs = pop_stack(mut ctx.stack)?
+            if lhs.f64_kind == F64Kind.RawBits || rhs.f64_kind == F64Kind.RawBits {
+                return .None
+            }
+            let opcode = match fbin {
+                .Add => ae.codegen.Opcode.FAdd
+                .Sub => ae.codegen.Opcode.FSub
+                .Mul => ae.codegen.Opcode.FMul
+                .Div => ae.codegen.Opcode.FDiv
+                _ => return .None
+            }
+            ctx.has_f64_ops = true
+            let ir = ctx.func.binary(opcode, lhs.ir, rhs.ir).ok()?
+            ctx.stack.push(SymVal.computed_f64(ir, F64Kind.Arith))
+        }
+        .Convert(cvt) => {
+            let src = pop_stack(mut ctx.stack)?
+            match cvt {
+                .WrapI64 => {
+                    let masked = ctx.mask_i32(src.ir)?
+                    ctx.stack.push(SymVal.computed(masked, ValType.I32))
+                }
+                .ExtendI32U => {
+                    ctx.stack.push(SymVal.computed(src.ir, ValType.I64))
+                }
+                .I64ReinterpretF64 => {
+                    if src.f64_kind == F64Kind.Arith {
+                        return .None
+                    }
+                    ctx.stack.push(SymVal.computed(src.ir, ValType.I64))
+                }
+                .F64ReinterpretI64 => {
+                    ctx.stack.push(SymVal.computed_f64(src.ir, F64Kind.RawBits))
+                }
+                .I64TruncSatF64S => {
+                    let converted = ctx.func.float_to_int(src.ir).ok()?
+                    ctx.stack.push(SymVal.computed(converted, ValType.I64))
+                }
+                .I64TruncF64S => {
+                    let param_idx = match src.unmodified_param {
+                        .Some(idx) => idx
+                        .None => return .None
+                    }
+                    if !ctx.trunc_guards.contains(param_idx) {
+                        ctx.trunc_guards.push(param_idx)
+                    }
+                    let converted = ctx.func.float_to_int(src.ir).ok()?
+                    ctx.stack.push(SymVal.computed(converted, ValType.I64))
+                }
+                _ => return .None
+            }
+        }
+        _ => return .None
+    }
+    .Some(())
+}
+
+priv fn accumulate_stats(mut dst: ae.codegen.PeakStats, src: ae.codegen.PeakStats) {
+    dst.nodes_in += src.nodes_in
+    dst.nodes_out += src.nodes_out
+    dst.constants_folded += src.constants_folded
+    dst.strength_reduced += src.strength_reduced
+    dst.cse_eliminated += src.cse_eliminated
+    dst.dead_eliminated += src.dead_eliminated
+    dst.bounds_verified += src.bounds_verified
+    dst.bounds_eliminated += src.bounds_eliminated
+}
+
+priv fn accumulate_proof(mut dst: ae.codegen.SmtProof, src: ae.codegen.SmtProof) {
+    dst.checks += src.checks
+    dst.verified_in_bounds += src.verified_in_bounds
+    dst.masked += src.masked
+}
+
+priv fn compile_straight_line_function(
+    sig: FuncType,
+    body: Body,
+    options: ae.codegen.CompileOptions,
+    mut report: WasmJitReport,
+) -> Option<CompiledFunction> {
+    if sig.params.len() > 8 || sig.results.len() > 1 {
+        return .None
+    }
+    let result_ty: Option<ValType> = if sig.results.len() > 0 {
+        .Some(sig.results[0])
+    } else {
+        .None
+    }
+    match result_ty {
+        .Some(ty) => {
+            if !is_supported_valtype(ty) {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    let local_types = expand_local_types(sig, body.locals)?
+    if body.ops.len() == 0 {
+        return .None
+    }
+    if !(body.ops[body.ops.len() - 1] is .End) {
+        return .None
+    }
+    let body_end: u64 = body.ops.len() - 1
+    if body_end > 0 && (body.ops[body_end - 1] is .Return) {
+        body_end -= 1
+    }
+
+    let arg_count: u8 = sig.params.len().to_u8()
+    let func = ae.codegen.Function.new(arg_count).ok()?
+    let locals: Vec<SymVal> = Vec.with_capacity(local_types.len())
+    let idx: u64 = 0
+    while idx < local_types.len() {
+        let ty = local_types[idx]
+        if idx < sig.params.len() {
+            let arg_idx: u8 = idx.to_u8()
+            let ir = func.arg(arg_idx).ok()?
+            locals.push(SymVal {
+                ir: ir
+                const_u64: .None
+                unmodified_param: .Some(idx)
+                ty: ty
+                f64_kind: F64Kind.Safe
+            })
+        } else {
+            let zero = func.iconst(0).ok()?
+            locals.push(SymVal.constant(zero, 0, ty))
+        }
+        idx += 1
+    }
+
+    let ctx = LowerCtx {
+        func: func
+        modified_locals: Vec.filled(locals.len(), false)
+        locals: locals
+        stack: Vec.new<SymVal>()
+        has_f64_ops: false
+        trunc_guards: Vec.new<u64>()
+    }
+    ctx.step_slice(body.ops[0..body_end], .None)?
+
+    let canonicalize_f64_return: bool = false
+    let ret_ir = match result_ty {
+        .Some(ty) => {
+            let ret_sym = pop_stack(mut ctx.stack)?
+            if ty == ValType.F64 && ret_sym.f64_kind == F64Kind.Arith {
+                canonicalize_f64_return = true
+            }
+            ret_sym.ir
+        }
+        .None => ctx.func.iconst(0).ok()?
+    }
+    if ctx.stack.len() != 0 {
+        return .None
+    }
+    ctx.func.set_return(ret_ir).ok()?
+
+    let proof = ae.codegen.verify_smt(ctx.func)
+    let stats = ae.codegen.optimize_peak(mut ctx.func)
+    let arm64 = ae.codegen.compile_for(
+        ae.codegen.TargetArch.Arm64,
+        ctx.func,
+        options,
+    ).ok()?
+    let x86_64 = ae.codegen.compile_for(
+        ae.codegen.TargetArch.X86_64,
+        ctx.func,
+        options,
+    ).ok()?
+
+    let published: Option<ae.codegen.PublishedLeaves> = match ae.codegen.HOST {
+        .Some(arch) => {
+            if ae.codegen.TargetArch.host_can_publish_wx() {
+                match arch {
+                    .Arm64 => {
+                        let single: [ae.codegen.CompiledCode; 1] = [arm64.clone()]
+                        ae.codegen.PublishedLeaves.publish(single).ok()
+                    }
+                    .X86_64 => {
+                        let single: [ae.codegen.CompiledCode; 1] = [x86_64.clone()]
+                        ae.codegen.PublishedLeaves.publish(single).ok()
+                    }
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let guards: Vec<EntryGuard> = []
+    if ctx.has_f64_ops {
+        let p: u64 = 0
+        while p < sig.params.len() {
+            if sig.params[p] == ValType.F64 {
+                guards.push(EntryGuard.NonNanF64Param(p))
+            }
+            p += 1
+        }
+    }
+    for param_idx in ctx.trunc_guards {
+        guards.push(EntryGuard.InRangeTruncF64SParam(param_idx))
+    }
+
+    report.compiled_functions += 1
+    if published.is_some() {
+        report.wx_published_functions += 1
+    }
+    accumulate_proof(mut report.smt_proof, proof)
+    accumulate_stats(mut report.peak_stats, stats)
+
+    .Some(CompiledFunction {
+        result_ty: result_ty
+        canonicalize_f64_return: canonicalize_f64_return
+        guards: guards
+        arm64: arm64
+        x86_64: x86_64
+        published: published
+    })
+}
+
+priv fn compile_counted_loops(
+    sig: FuncType,
+    body: Body,
+    options: ae.codegen.CompileOptions,
+    mut report: WasmJitReport,
+) -> Vec<(u64, CompiledLoop)> {
+    let out: Vec<(u64, CompiledLoop)> = []
+    let all_local_types = match collect_all_local_types(sig, body.locals) {
+        .Some(types) => types
+        .None => return out
+    }
+
+    let pc: u64 = 0
+    while pc < body.ops.len() {
+        let op = body.ops[pc]
+        match op {
+            .Loop { params, results, end } => {
+                if params == 0 && results == 0 {
+                    match to_index(end) {
+                        .Ok(end_pc) => {
+                            if end_pc > pc + 3
+                                && end_pc < body.ops.len()
+                                && (body.ops[end_pc] is .End)
+                            {
+                                let loop_ops = body.ops[pc + 1..end_pc]
+                                match try_compile_one_loop(
+                                    loop_ops,
+                                    end_pc,
+                                    all_local_types,
+                                    options,
+                                    mut report,
+                                ) {
+                                    .Some(compiled) => out.push((pc + 1, compiled))
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        pc += 1
+    }
+    out
+}
+
+priv fn collect_all_local_types(
+    sig: FuncType,
+    groups: [LocalGroup],
+) -> Option<Vec<ValType>> {
+    let out = sig.params.clone()
+    for group in groups {
+        let count = to_index(group.count).ok()?
+        if count > 512 || out.len() > 512 - count {
+            return .None
+        }
+        let i: u64 = 0
+        while i < count {
+            out.push(group.ty)
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+priv fn try_compile_one_loop(
+    loop_ops: [Op],
+    end_pc: u64,
+    all_local_types: [ValType],
+    options: ae.codegen.CompileOptions,
+    mut report: WasmJitReport,
+) -> Option<CompiledLoop> {
+    if loop_ops.len() < 3 {
+        return .None
+    }
+    let last_op = loop_ops[loop_ops.len() - 1]
+    let br_depth = match last_op {
+        .BrIf(depth) => depth
+        _ => return .None
+    }
+    if br_depth != 0 {
+        return .None
+    }
+    let cmp_entry = loop_ops[loop_ops.len() - 2]
+    let (cmp_width, cmp_op) = match cmp_entry {
+        .Compare(width, cmp) => (width, cmp)
+        _ => return .None
+    }
+    let body_prefix = loop_ops[0..loop_ops.len() - 2]
+
+    // Collect up to 8 distinct numeric locals referenced inside the loop.
+    let local_map: Map<u64, u64> = Map.new()
+    let arg_locals: Vec<(u64, ValType)> = []
+    for op in body_prefix {
+        if op is .LocalGet(idx) | .LocalSet(idx) | .LocalTee(idx) {
+            let local_idx = to_index(idx).ok()?
+            if local_idx >= all_local_types.len() {
+                return .None
+            }
+            let ty = all_local_types[local_idx]
+            if !is_supported_valtype(ty) {
+                return .None
+            }
+            if !local_map.contains(local_idx) {
+                let slot = arg_locals.len()
+                if slot >= 8 {
+                    return .None
+                }
+                local_map.insert(local_idx, slot)
+                arg_locals.push((local_idx, ty))
+            }
+        }
+    }
+    if arg_locals.len() == 0 {
+        return .None
+    }
+
+    let arity: u8 = arg_locals.len().to_u8()
+    let base_func = ae.codegen.Function.new(arity).ok()?
+    let init_locals: Vec<SymVal> = Vec.with_capacity(arg_locals.len())
+    let slot: u64 = 0
+    while slot < arg_locals.len() {
+        let ty = arg_locals[slot].1
+        let slot_u8: u8 = slot.to_u8()
+        let ir = base_func.arg(slot_u8).ok()?
+        init_locals.push(SymVal.computed(ir, ty))
+        slot += 1
+    }
+
+    let ctx = LowerCtx {
+        func: base_func
+        modified_locals: Vec.filled(arg_locals.len(), false)
+        locals: init_locals
+        stack: Vec.new<SymVal>()
+        has_f64_ops: false
+        trunc_guards: Vec.new<u64>()
+    }
+    ctx.step_slice(body_prefix, .Some(local_map))?
+    // Reject trapping truncations inside loop bodies; straight-line functions guard them at entry.
+    if ctx.trunc_guards.len() != 0 {
+        return .None
+    }
+    // Exactly the two operands of `Op::Compare` must sit on the loop operand stack.
+    if ctx.stack.len() != 2 {
+        return .None
+    }
+    let cond_rhs = pop_stack(mut ctx.stack)?.ir
+    let cond_lhs = pop_stack(mut ctx.stack)?.ir
+
+    let updated_arg_slots: Vec<(u64, bool)> = []
+    let modified_slot: u64 = 0
+    while modified_slot < ctx.modified_locals.len() {
+        if ctx.modified_locals[modified_slot] {
+            let canonicalize = ctx.locals[modified_slot].f64_kind == F64Kind.Arith
+            updated_arg_slots.push((modified_slot, canonicalize))
+        }
+        modified_slot += 1
+    }
+    if updated_arg_slots.len() == 0 {
+        return .None
+    }
+
+    let outputs: Vec<ae.codegen.Value> = Vec.with_capacity(updated_arg_slots.len() + 2)
+    let out_slot: u64 = 0
+    while out_slot < updated_arg_slots.len() {
+        let arg_slot = updated_arg_slots[out_slot].0
+        outputs.push(ctx.locals[arg_slot].ir)
+        out_slot += 1
+    }
+    outputs.push(cond_lhs)
+    outputs.push(cond_rhs)
+
+    let arm64_leaves: Vec<ae.codegen.CompiledCode> =
+        Vec.with_capacity(outputs.len())
+    let x86_64_leaves: Vec<ae.codegen.CompiledCode> =
+        Vec.with_capacity(outputs.len())
+    let loop_stats = ae.codegen.PeakStats.default()
+    let loop_proof = ae.codegen.SmtProof.default()
+
+    for out_val in outputs {
+        let leaf_fn = ctx.func.clone()
+        leaf_fn.set_return(out_val).ok()?
+        let proof = ae.codegen.verify_smt(leaf_fn)
+        let stats = ae.codegen.optimize_peak(mut leaf_fn)
+        accumulate_proof(mut loop_proof, proof)
+        accumulate_stats(mut loop_stats, stats)
+        let arm_leaf = ae.codegen.compile_for(
+            ae.codegen.TargetArch.Arm64,
+            leaf_fn,
+            options,
+        ).ok()?
+        arm64_leaves.push(arm_leaf)
+        let x86_leaf = ae.codegen.compile_for(
+            ae.codegen.TargetArch.X86_64,
+            leaf_fn,
+            options,
+        ).ok()?
+        x86_64_leaves.push(x86_leaf)
+    }
+
+    let published: Option<ae.codegen.PublishedLeaves> = match ae.codegen.HOST {
+        .Some(arch) => {
+            if ae.codegen.TargetArch.host_can_publish_wx() {
+                match arch {
+                    .Arm64 => ae.codegen.PublishedLeaves.publish(arm64_leaves).ok()
+                    .X86_64 => ae.codegen.PublishedLeaves.publish(x86_64_leaves).ok()
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    report.compiled_loops += 1
+    if published.is_some() {
+        report.wx_published_loops += 1
+    }
+    accumulate_proof(mut report.smt_proof, loop_proof)
+    accumulate_stats(mut report.peak_stats, loop_stats)
+
+    .Some(CompiledLoop {
+        end_pc: end_pc
+        arg_locals: arg_locals
+        updated_arg_slots: updated_arg_slots
+        guard_non_nan_f64: ctx.has_f64_ops
+        cmp_width: cmp_width
+        cmp_op: cmp_op
+        arm64_leaves: arm64_leaves
+        x86_64_leaves: x86_64_leaves
+        published: published
+    })
+}
+
+priv fn eval_wasm_int_cmp(width: Width, op: Cmp, lhs: u64, rhs: u64) -> bool {
+    match width {
+        .I32 => {
+            let a = (lhs & 0xFFFF_FFFF).to_u32()
+            let b = (rhs & 0xFFFF_FFFF).to_u32()
+            let sa = a.to_i32()
+            let sb = b.to_i32()
+            match op {
+                .Eq => a == b
+                .Ne => a != b
+                .LtU => a < b
+                .GtU => a > b
+                .LeU => a <= b
+                .GeU => a >= b
+                .LtS => sa < sb
+                .GtS => sa > sb
+                .LeS => sa <= sb
+                .GeS => sa >= sb
+            }
+        }
+        .I64 => {
+            let sa = lhs.to_i64()
+            let sb = rhs.to_i64()
+            match op {
+                .Eq => lhs == rhs
+                .Ne => lhs != rhs
+                .LtU => lhs < rhs
+                .GtU => lhs > rhs
+                .LeU => lhs <= rhs
+                .GeU => lhs >= rhs
+                .LtS => sa < sb
+                .GtS => sa > sb
+                .LeS => sa <= sb
+                .GeS => sa >= sb
+            }
+        }
+    }
+}

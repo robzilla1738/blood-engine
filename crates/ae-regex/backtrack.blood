@@ -1,0 +1,1041 @@
+namespace ae.regex
+
+// Explicit-stack backtracker for patterns with backreferences, and for
+// quantifiers the linear automaton declines to unroll.
+//
+// Spec: ECMA-262 §22.2.2.7.2 (`BackreferenceMatcher`) and §22.2.2 (leftmost-first
+// alternatives, greedy quantifiers tried before shorter ones). An unmatched
+// backreference matches the empty string. Quantifier bodies that match empty
+// do not spin: an iteration that consumes nothing is discarded once the
+// minimum is satisfied (ECMA-262 §22.2.2.3 RepeatMatcher step 2.a) and
+// otherwise counts against the minimum without looping the counter, which
+// keeps a minimum above the integer range from hanging.
+
+priv enum Ins {
+    /// Literal unit; the u8 is the effective `i`/`m`/`s` bitmask at this
+    /// instruction — regexp modifiers scope those flags per-instruction.
+    Char(u32, u8)
+    Dot(u8)
+    Class(Class, u8)
+    Anchor(Anchor, u8)
+    /// Backreference to `targets[id]` — one capture for `\1`, or every capture
+    /// sharing a `\k<name>` (duplicate named groups).
+    BackRef(u16, u8)
+    Split {
+        prefer: u32
+        alt: u32
+    }
+    Jump(u32)
+    Save(u16)
+    /// Clears the capture slots of the quantifier body before an iteration.
+    /// Spec: ECMA-262 §22.2.2.3 RepeatMatcher step 4.
+    ClearCaps {
+        /// First capture index, 1-based.
+        low: u16
+        /// Last capture index, inclusive.
+        high: u16
+    }
+    Accept
+    CountEnter {
+        id: u16
+        choice: u32
+    }
+    CountChoice {
+        id: u16
+        min: u64
+        max: Option<u64>
+        lazy: bool
+        body: u32
+        after: u32
+        nullable: bool
+    }
+    CountNext {
+        id: u16
+        choice: u32
+        min: u64
+        max: Option<u64>
+    }
+    Look {
+        positive: bool
+        sub: u32
+        backward: bool
+    }
+}
+
+@derive(Copy)
+priv struct Ctr {
+    count: u64
+    last_ip: u64
+    seen: bool
+}
+
+priv fn Ctr.fresh() -> Ctr {
+    Ctr { count: 0, last_ip: 0, seen: false }
+}
+
+priv struct Thread {
+    pc: u32
+    ip: u64
+    saves: Vec<Option<u64>>
+    counters: Vec<Ctr>
+}
+
+priv struct BacktrackProgram {
+    code: Vec<Ins>
+    flags: Flags
+    slots: u64
+    counters: u64
+    /// Capture-index lists behind each `Ins::BackRef` target.
+    targets: Vec<Vec<u16>>
+}
+
+priv struct BtCompiler {
+    code: Vec<Ins>
+    flags: Flags
+    /// Effective inline `i`/`m`/`s` bits at the emission point (bit 0
+    /// ignoreCase, bit 1 multiline, bit 2 dotAll) — adjusted by `(?ims:…)`
+    /// modifier groups, which scope flags per-instruction.
+    mods: u8
+    backward: bool
+    swap_caps: bool
+    counters: u64
+    targets: Vec<Vec<u16>>
+    numeric_targets: Map<u16, u16>
+    named_targets: Map<u16, u16>
+    named_refs: Vec<Vec<u16>>
+}
+
+priv fn BacktrackProgram.compile(
+    node: Node,
+    flags: Flags,
+    groups: u16,
+    named_refs: Vec<Vec<u16>>,
+) -> Result<BacktrackProgram, RegexError> {
+    let compiler = BtCompiler {
+        code: [],
+        flags,
+        mods: initial_mods(flags),
+        backward: false,
+        swap_caps: false,
+        counters: 0,
+        targets: [],
+        numeric_targets: Map.new(),
+        named_targets: Map.new(),
+        named_refs: named_refs.clone(),
+    }
+    compiler.emit(Ins.Save(0))?
+    compiler.node(node)?
+    compiler.emit(Ins.Save(1))?
+    compiler.emit(Ins.Accept)?
+    .Ok(BacktrackProgram {
+        code: compiler.code,
+        flags,
+        slots: std.u64.saturating_mul(std.u64.saturating_add(groups.to_u64(), 1), 2),
+        counters: compiler.counters,
+        targets: compiler.targets,
+    })
+}
+
+priv fn bt_stack_pop(mut stack: Vec<Thread>) -> Option<Thread> {
+    try {
+        Option.Some(stack.pop()?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+}
+
+priv fn BacktrackProgram.exec(
+    p: BacktrackProgram,
+    input: [u16],
+    from: u64,
+    sticky: bool,
+) -> Result<Option<Match>, RegexError> {
+    if from > input.len() {
+        return .Ok(.None)
+    }
+    let steps: u64 = 0
+    let limit = bt_step_limit(p.code.len(), input.len())
+    let index = from
+    loop {
+        let saves: Vec<Option<u64>> = Vec.filled(p.slots, .None)
+        let counters: Vec<Ctr> = Vec.filled(p.counters, Ctr.fresh())
+        let thread = Thread { pc: 0, ip: index, saves, counters }
+        let done_opt = p.execute(thread, input, false, mut steps, limit)?
+        if done_opt is .Some(done) {
+            let start = index
+            if done.saves.len() > 0 {
+                if done.saves[0] is .Some(value) {
+                    start = value
+                }
+            }
+            return .Ok(.Some(bt_saves_to_match(input, done.saves, start)))
+        }
+        if sticky || index == input.len() {
+            return .Ok(.None)
+        }
+        index = advance_index(input, index, unicode_mode(p.flags))
+    }
+}
+
+priv fn BacktrackProgram.execute(
+    p: BacktrackProgram,
+    move thread: Thread,
+    input: [u16],
+    backward: bool,
+    mut steps: u64,
+    limit: u64,
+) -> Result<Option<Thread>, RegexError> {
+    let stack: Vec<Thread> = []
+    loop {
+        steps = std.u64.saturating_add(steps, 1)
+        if steps > limit {
+            return .Err(RegexError {
+                message: "backtracker exceeded its step bound",
+                offset: .None,
+            })
+        }
+        let ins_opt: Option<Ins> = if thread.pc.to_u64() < p.code.len() {
+            Option.Some(p.code[thread.pc.to_u64()].clone())
+        } else {
+            Option.None
+        }
+        let ins = match ins_opt {
+            .Some(value) => value,
+            .None => {
+                match bt_stack_pop(mut stack) {
+                    .Some(next) => {
+                        thread = next
+                        continue
+                    }
+                    .None => return .Ok(.None),
+                }
+            }
+        }
+        match ins {
+            .Accept => return .Ok(.Some(thread)),
+            .Jump(target) => thread.pc = target,
+            .Split { prefer, alt } => {
+                let other = thread.clone()
+                other.pc = alt
+                stack.push(other)
+                thread.pc = prefer
+            }
+            .Save(slot) => {
+                if slot.to_u64() < thread.saves.len() {
+                    thread.saves[slot] = .Some(thread.ip)
+                }
+                thread.pc = std.u32.saturating_add(thread.pc, 1)
+            }
+            .Char(cp, mods) => {
+                let eaten = eat_char(input, thread.ip, cp, flags_with_mods(p.flags, mods), backward)
+                match eaten {
+                    .Some(ip) => {
+                        thread.ip = ip
+                        thread.pc = std.u32.saturating_add(thread.pc, 1)
+                    }
+                    .None => {
+                        match bt_stack_pop(mut stack) {
+                            .Some(next) => thread = next,
+                            .None => return .Ok(.None),
+                        }
+                    }
+                }
+            }
+            .Dot(mods) => {
+                let eaten = bt_eat_dot(input, thread.ip, flags_with_mods(p.flags, mods), backward)
+                match eaten {
+                    .Some(ip) => {
+                        thread.ip = ip
+                        thread.pc = std.u32.saturating_add(thread.pc, 1)
+                    }
+                    .None => {
+                        match bt_stack_pop(mut stack) {
+                            .Some(next) => thread = next,
+                            .None => return .Ok(.None),
+                        }
+                    }
+                }
+            }
+            .Class(class, mods) => {
+                let eaten = eat_class(
+                    input,
+                    thread.ip,
+                    class,
+                    flags_with_mods(p.flags, mods),
+                    backward,
+                )
+                match eaten {
+                    .Some(ip) => {
+                        thread.ip = ip
+                        thread.pc = std.u32.saturating_add(thread.pc, 1)
+                    }
+                    .None => {
+                        match bt_stack_pop(mut stack) {
+                            .Some(next) => thread = next,
+                            .None => return .Ok(.None),
+                        }
+                    }
+                }
+            }
+            .Anchor(kind, mods) => {
+                if anchor_matches(kind, input, thread.ip, flags_with_mods(p.flags, mods)) {
+                    thread.pc = std.u32.saturating_add(thread.pc, 1)
+                } else {
+                    match bt_stack_pop(mut stack) {
+                        .Some(next) => thread = next,
+                        .None => return .Ok(.None),
+                    }
+                }
+            }
+            .BackRef(target, mods) => {
+                let candidates: Vec<u16> = if target.to_u64() < p.targets.len() {
+                    p.targets[target.to_u64()].clone()
+                } else {
+                    []
+                }
+                let eaten = eat_backref(
+                    input,
+                    thread.ip,
+                    candidates,
+                    thread.saves,
+                    flags_with_mods(p.flags, mods),
+                    backward,
+                )
+                match eaten {
+                    .Some(ip) => {
+                        thread.ip = ip
+                        thread.pc = std.u32.saturating_add(thread.pc, 1)
+                    }
+                    .None => {
+                        match bt_stack_pop(mut stack) {
+                            .Some(next) => thread = next,
+                            .None => return .Ok(.None),
+                        }
+                    }
+                }
+            }
+            .ClearCaps { low, high } => {
+                // Group `i` owns save slots `2i` (start) and `2i + 1` (end).
+                let slot = low.to_u64() * 2
+                let end = (high.to_u64() + 1) * 2
+                let sc = slot
+                while sc < end {
+                    if sc < thread.saves.len() {
+                        thread.saves[sc] = .None
+                    }
+                    sc += 1
+                }
+                thread.pc = std.u32.saturating_add(thread.pc, 1)
+            }
+            .CountEnter { id, choice } => {
+                if id.to_u64() < thread.counters.len() {
+                    thread.counters[id] = Ctr { count: 0, seen: false, last_ip: thread.ip }
+                }
+                thread.pc = choice
+            }
+            .CountChoice { id, min, max, lazy, body, after, nullable } => {
+                let view = counter_view(thread, id, input.len(), backward)
+                let count = view.0
+                let remaining = view.1
+                if !nullable && std.u64.saturating_add(count, remaining) < min {
+                    match bt_stack_pop(mut stack) {
+                        .Some(next) => {
+                            thread = next
+                            continue
+                        }
+                        .None => return .Ok(.None),
+                    }
+                }
+                let can_take = match max {
+                    .Some(bound) => count < bound,
+                    .None => true,
+                }
+                let can_leave = count >= min
+                if lazy {
+                    if can_leave {
+                        if can_take {
+                            let alt = thread.clone()
+                            alt.pc = body
+                            stack.push(alt)
+                        }
+                        thread.pc = after
+                    } else if can_take {
+                        thread.pc = body
+                    } else {
+                        match bt_stack_pop(mut stack) {
+                            .Some(next) => thread = next,
+                            .None => return .Ok(.None),
+                        }
+                    }
+                } else if can_take {
+                    if can_leave {
+                        let alt = thread.clone()
+                        alt.pc = after
+                        stack.push(alt)
+                    }
+                    thread.pc = body
+                } else if can_leave {
+                    thread.pc = after
+                } else {
+                    match bt_stack_pop(mut stack) {
+                        .Some(next) => thread = next,
+                        .None => return .Ok(.None),
+                    }
+                }
+            }
+            .CountNext { id, choice, min, max } => {
+                let ip = thread.ip
+                if id.to_u64() >= thread.counters.len() {
+                    match bt_stack_pop(mut stack) {
+                        .Some(next) => {
+                            thread = next
+                            continue
+                        }
+                        .None => return .Ok(.None),
+                    }
+                }
+                let ctr = thread.counters[id]
+                let progressed = ip != ctr.last_ip
+                if progressed {
+                    thread.counters[id] = Ctr {
+                        count: std.u64.saturating_add(ctr.count, 1),
+                        last_ip: ip,
+                        seen: ctr.seen,
+                    }
+                    thread.pc = choice
+                    continue
+                }
+                // An iteration that consumed nothing. ECMA-262 §22.2.2.3
+                // RepeatMatcher step 2.a discards it once this invocation's
+                // minimum is already satisfied: the iteration fails, and
+                // the exit branch pushed by CountChoice — which holds the
+                // state from before the iteration — carries the captures.
+                if ctr.count >= min {
+                    match bt_stack_pop(mut stack) {
+                        .Some(next) => {
+                            thread = next
+                            continue
+                        }
+                        .None => return .Ok(.None),
+                    }
+                }
+                // The minimum is still owed. Count the empty iteration and
+                // retry, which explores any non-empty alternatives the body
+                // has left; the retry is bounded because the next empty
+                // iteration satisfies the minimum.
+                let count = min
+                match max {
+                    .Some(bound) => {
+                        if ctr.count >= bound {
+                            match bt_stack_pop(mut stack) {
+                                .Some(next) => {
+                                    thread = next
+                                    continue
+                                }
+                                .None => return .Ok(.None),
+                            }
+                        }
+                        if bound < count {
+                            count = bound
+                        }
+                    }
+                    .None => {}
+                }
+                thread.counters[id] = Ctr { count, last_ip: ip, seen: true }
+                thread.pc = choice
+            }
+            .Look { positive, sub, backward: look_back } => {
+                let saved_ip = thread.ip
+                let saved_saves = thread.saves.clone()
+                let nested = thread.clone()
+                nested.pc = sub
+                let found = p.execute(nested, input, look_back, mut steps, limit)?
+                let ok = found.is_some()
+                if ok == positive {
+                    if positive {
+                        match found {
+                            .Some(done) => thread.saves = done.saves,
+                            .None => {}
+                        }
+                    } else {
+                        thread.saves = saved_saves
+                    }
+                    thread.ip = saved_ip
+                    thread.pc = std.u32.saturating_add(thread.pc, 1)
+                } else {
+                    match bt_stack_pop(mut stack) {
+                        .Some(next) => thread = next,
+                        .None => return .Ok(.None),
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn counter_view(thread: Thread, id: u16, len: u64, backward: bool) -> (u64, u64) {
+    let count: u64 = 0
+    if id.to_u64() < thread.counters.len() {
+        count = thread.counters[id].count
+    }
+    // A backward matcher (lookbehind body) consumes toward index zero, so the
+    // input it can still take is the prefix, not the suffix.
+    let left = if backward {
+        thread.ip
+    } else {
+        std.u64.saturating_sub(len, thread.ip)
+    }
+    (count, left)
+}
+
+priv fn eat_char(input: [u16], ip: u64, cp: u32, flags: Flags, backward: bool) -> Option<u64> {
+    let unicode = unicode_mode(flags) || cp > 0xFFFF
+    if backward {
+        let prev = prev_atom(input, ip, unicode)?
+        if !fold_eq(prev.0, cp, flags) {
+            return .None
+        }
+        return if ip >= prev.1 { .Some(ip - prev.1) } else { .None }
+    }
+    let next = read_atom(input, ip, unicode)?
+    if !fold_eq(next.0, cp, flags) {
+        return .None
+    }
+    .Some(std.u64.saturating_add(ip, next.1))
+}
+
+priv fn bt_eat_dot(input: [u16], ip: u64, flags: Flags, backward: bool) -> Option<u64> {
+    if backward {
+        let prev = prev_atom(input, ip, unicode_mode(flags))?
+        if !flags.dot_all && is_line_terminator(prev.0) {
+            return .None
+        }
+        return if ip >= prev.1 { .Some(ip - prev.1) } else { .None }
+    }
+    let n = eat_dot(input, ip, flags)?
+    .Some(std.u64.saturating_add(ip, n))
+}
+
+priv fn eat_class(
+    input: [u16],
+    ip: u64,
+    class: Class,
+    flags: Flags,
+    backward: bool,
+) -> Option<u64> {
+    if backward {
+        let prev = prev_atom(input, ip, unicode_mode(flags))?
+        if !class_matches(class, prev.0, flags) {
+            return .None
+        }
+        return if ip >= prev.1 { .Some(ip - prev.1) } else { .None }
+    }
+    let next = read_atom(input, ip, unicode_mode(flags))?
+    if !class_matches(class, next.0, flags) {
+        return .None
+    }
+    .Some(std.u64.saturating_add(ip, next.1))
+}
+
+/// Matches a backreference. `candidates` is one capture for `\1`, and every
+/// capture sharing a name for `\k<name>`: duplicate names are legal in
+/// disjoint alternatives, so the reference follows the participating capture —
+/// the last one set in capture order. An unset reference matches empty
+/// (ECMA-262 §22.2.2.7.2 `BackreferenceMatcher`).
+priv fn eat_backref(
+    input: [u16],
+    ip: u64,
+    candidates: Vec<u16>,
+    saves: Vec<Option<u64>>,
+    flags: Flags,
+    backward: bool,
+) -> Option<u64> {
+    let span: Option<(u64, u64)> = .None
+    let idx = candidates.len()
+    while idx > 0 {
+        idx -= 1
+        let group = candidates[idx]
+        let base = group.to_u64() * 2
+        if base + 1 < saves.len() {
+            if saves[base] is .Some(start) && saves[base + 1] is .Some(end) {
+                if start <= end && end <= input.len() {
+                    span = .Some((start, end))
+                    break
+                }
+            }
+        }
+    }
+    let pair = match span {
+        .Some(value) => value,
+        .None => return .Some(ip),
+    }
+    let start = pair.0
+    let end = pair.1
+    if unicode_mode(flags) {
+        return eat_backref_unicode(input, ip, start, end, flags, backward)
+    }
+    let cap_len = end - start
+    if backward {
+        if ip < cap_len {
+            return .None
+        }
+        let offset: u64 = 0
+        while offset < cap_len {
+            if ip <= offset {
+                return .None
+            }
+            let at = ip - 1 - offset
+            if at >= input.len() {
+                return .None
+            }
+            let unit = input[end - 1 - offset]
+            let got = input[at].to_u32()
+            if !fold_eq(got, unit.to_u32(), flags) {
+                return .None
+            }
+            offset += 1
+        }
+        return .Some(ip - cap_len)
+    }
+    let offset: u64 = 0
+    while offset < cap_len {
+        let at = ip + offset
+        if at >= input.len() {
+            return .None
+        }
+        let unit = input[start + offset]
+        let got = input[at].to_u32()
+        if !fold_eq(got, unit.to_u32(), flags) {
+            return .None
+        }
+        offset += 1
+    }
+    .Some(ip + cap_len)
+}
+
+/// Compares a Unicode-mode backreference as encoded code points rather than as
+/// isolated UTF-16 units. This matters for astral case pairs such as Deseret:
+/// Canonicalize operates on the code point, not independently on its surrogates
+/// (ECMA-262 §22.2.2.7.2-§22.2.2.7.3).
+priv fn eat_backref_unicode(
+    input: [u16],
+    ip: u64,
+    start: u64,
+    end: u64,
+    flags: Flags,
+    backward: bool,
+) -> Option<u64> {
+    if backward {
+        let capture_at = end
+        let target_at = ip
+        while capture_at > start {
+            let capture = prev_atom(input, capture_at, true)?
+            if capture_at < capture.1 || capture_at - capture.1 < start {
+                return .None
+            }
+            let target = prev_atom(input, target_at, true)?
+            if !fold_eq(target.0, capture.0, flags) {
+                return .None
+            }
+            if target_at < target.1 {
+                return .None
+            }
+            capture_at = capture_at - capture.1
+            target_at = target_at - target.1
+        }
+        return .Some(target_at)
+    }
+    let capture_at = start
+    let target_at = ip
+    while capture_at < end {
+        let capture = read_atom(input, capture_at, true)?
+        if std.u64.saturating_add(capture_at, capture.1) > end {
+            return .None
+        }
+        let target = read_atom(input, target_at, true)?
+        if !fold_eq(target.0, capture.0, flags) {
+            return .None
+        }
+        capture_at = std.u64.saturating_add(capture_at, capture.1)
+        target_at = std.u64.saturating_add(target_at, target.1)
+    }
+    .Some(target_at)
+}
+
+priv fn bt_u16_units_vec(input: [u16], start: u64, end: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let at = start
+    while at < end {
+        out.push(input[at])
+        at += 1
+    }
+    out
+}
+
+priv fn bt_saves_to_match(input: [u16], saves: Vec<Option<u64>>, at: u64) -> Match {
+    let start = at
+    if saves.len() > 0 {
+        if saves[0] is .Some(value) {
+            start = value
+        }
+    }
+    let end = start
+    if saves.len() > 1 {
+        if saves[1] is .Some(value) {
+            end = value
+        }
+    }
+    let groups: Vec<Option<Vec<u16>>> = []
+    let group_spans: Vec<Option<(u64, u64)>> = []
+    let index: u64 = 0
+    while index + 1 < saves.len() {
+        let left = saves[index]
+        let right = saves[index + 1]
+        if left is .Some(l) && right is .Some(r) && l <= r && r <= input.len() {
+            let span = (l, r)
+            groups.push(.Some(bt_u16_units_vec(input, l, r)))
+            group_spans.push(.Some(span))
+        } else {
+            groups.push(.None)
+            group_spans.push(.None)
+        }
+        index += 2
+    }
+    Match { start, end, groups, group_spans }
+}
+
+priv fn bt_step_limit(code: u64, input_len: u64) -> u64 {
+    let count = if code > 1 { code } else { 1 }
+    let n = std.u64.saturating_add(input_len, 1)
+    let scaled = std.u64.saturating_mul(std.u64.saturating_mul(count, n), n)
+    std.u64.saturating_add(std.u64.saturating_mul(scaled, 32), 100_000)
+}
+
+/// Interns `\1` … so the emitted instruction carries a small target id
+/// instead of cloning the capture list at every step.
+priv fn BtCompiler.numeric_target(mut c: BtCompiler, group: u16) -> u16 {
+    let existing = c.numeric_targets.lookup(group)
+    if existing is .Some(target) {
+        return target
+    }
+    let target = if c.targets.len() > 65535 {
+        std.u16.MAX
+    } else {
+        c.targets.len().to_u16()
+    }
+    c.targets.push([group])
+    c.numeric_targets.insert(group, target)
+    target
+}
+
+/// Interns `\k<name>`'s candidate captures.
+priv fn BtCompiler.named_target(mut c: BtCompiler, slot: u16) -> Result<u16, RegexError> {
+    let existing = c.named_targets.lookup(slot)
+    if existing is .Some(target) {
+        return .Ok(target)
+    }
+    let slot_index = slot.to_u64()
+    if slot_index >= c.named_refs.len() {
+        return .Err(RegexError {
+            message: "missing named backreference target",
+            offset: .None,
+        })
+    }
+    if c.targets.len() > 65535 {
+        return .Err(RegexError {
+            message: "too many backreference targets",
+            offset: .None,
+        })
+    }
+    let target = c.targets.len().to_u16()
+    let indices = c.named_refs[slot_index].clone()
+    c.targets.push(indices)
+    c.named_targets.insert(slot, target)
+    .Ok(target)
+}
+
+priv fn BtCompiler.emit(mut c: BtCompiler, ins: Ins) -> Result<u32, RegexError> {
+    if c.code.len() > std.u32.MAX.to_u64() {
+        return .Err(RegexError {
+            message: "pattern bytecode does not fit in u32",
+            offset: .None,
+        })
+    }
+    let pc = c.code.len().to_u32()
+    c.code.push(ins.clone())
+    .Ok(pc)
+}
+
+priv fn BtCompiler.here(c: BtCompiler) -> Result<u32, RegexError> {
+    if c.code.len() > std.u32.MAX.to_u64() {
+        return .Err(RegexError {
+            message: "pattern bytecode does not fit in u32",
+            offset: .None,
+        })
+    }
+    .Ok(c.code.len().to_u32())
+}
+
+priv fn BtCompiler.node(mut c: BtCompiler, node: Node) -> Result<(), RegexError> {
+    let owned_kind = node.kind.clone()
+    match owned_kind {
+        .Empty => .Ok(())
+        .Char(cp) => {
+            let mods = c.mods
+            for unit in bt_expand_units(cp, unicode_mode(c.flags), c.backward) {
+                c.emit(Ins.Char(unit, mods))?
+            }
+            .Ok(())
+        }
+        .Dot => {
+            let mods = c.mods
+            c.emit(Ins.Dot(mods))?
+            .Ok(())
+        }
+        .Class(class) => {
+            let mods = c.mods
+            c.emit(Ins.Class(class, mods))?
+            .Ok(())
+        }
+        .Anchor(kind) => {
+            let mods = c.mods
+            c.emit(Ins.Anchor(kind, mods))?
+            .Ok(())
+        }
+        .BackRef(group) => {
+            let mods = c.mods
+            let target = c.numeric_target(group)
+            c.emit(Ins.BackRef(target, mods))?
+            .Ok(())
+        }
+        .NamedBackRef(slot) => {
+            let mods = c.mods
+            let target = c.named_target(slot)?
+            c.emit(Ins.BackRef(target, mods))?
+            .Ok(())
+        }
+        .Modifier { set, clear, body } => {
+            // The modifier scopes over the body only — save/restore the
+            // effective bitmask around the recursive emission.
+            let saved = c.mods
+            c.mods = (c.mods | set) & ~clear
+            let out = c.node(body.view())
+            c.mods = saved
+            out
+        }
+        .Concat(parts) => {
+            for part in parts {
+                c.node(part)?
+            }
+            .Ok(())
+        }
+        .Alt(parts) => c.alt(parts),
+        .Capture { index, body, .. } => {
+            let start = std.u16.saturating_mul(index, 2)
+            let end = std.u16.saturating_add(start, 1)
+            let open = if c.swap_caps { end } else { start }
+            let close = if c.swap_caps { start } else { end }
+            c.emit(Ins.Save(open))?
+            c.node(body.view())?
+            c.emit(Ins.Save(close))?
+            .Ok(())
+        }
+        .Repeat { body, min, max, lazy, min_saturates } => {
+            c.repeat(body.view(), min, max, lazy, min_saturates)
+        }
+        .Look { ahead, positive, body } => c.look(ahead, positive, body.view()),
+    }
+}
+
+priv fn BtCompiler.alt(mut c: BtCompiler, parts: Vec<Node>) -> Result<(), RegexError> {
+    if parts.len() == 0 {
+        return .Ok(())
+    }
+    let jumps: Vec<u32> = []
+    let index: u64 = 0
+    while index < parts.len() {
+        if index + 1 == parts.len() {
+            c.node(parts[index].clone())?
+        } else {
+            let split = c.emit(Ins.Split { prefer: 0, alt: 0 })?
+            let prefer = c.here()?
+            c.node(parts[index].clone())?
+            let jump = c.emit(Ins.Jump(0))?
+            jumps.push(jump)
+            let alt_pc = c.here()?
+            let split_index = split.to_u64()
+            if split_index < c.code.len() {
+                c.code[split_index] = Ins.Split { prefer, alt: alt_pc }
+            }
+        }
+        index += 1
+    }
+    let end = c.here()?
+    for jump in jumps {
+        let jump_index = jump.to_u64()
+        if jump_index < c.code.len() {
+            c.code[jump_index] = Ins.Jump(end)
+        }
+    }
+    .Ok(())
+}
+
+priv fn BtCompiler.repeat(
+    mut c: BtCompiler,
+    body: Node,
+    min: u64,
+    max: Option<u64>,
+    lazy: bool,
+    min_saturates: bool,
+) -> Result<(), RegexError> {
+    if c.counters > 65535 {
+        return .Err(RegexError {
+            message: "too many quantifiers in one pattern",
+            offset: .None,
+        })
+    }
+    let id = c.counters.to_u16()
+    c.counters += 1
+    let effective_min = if min_saturates { std.u64.MAX } else { min }
+    let body_nullable = nullable(body)
+    let enter = c.emit(Ins.CountEnter { id, choice: 0 })?
+    let choice = c.here()?
+    c.emit(Ins.CountChoice {
+        id,
+        min: effective_min,
+        max,
+        lazy,
+        body: 0,
+        after: 0,
+        nullable: body_nullable,
+    })?
+    let body_pc = c.here()?
+    // ECMA-262 §22.2.2.3 RepeatMatcher step 4: every iteration starts from a
+    // copy of the incoming captures with the body's own captures cleared.
+    let range = capture_range(body)
+    if range is .Some(pair) {
+        c.emit(Ins.ClearCaps { low: pair.0, high: pair.1 })?
+    }
+    c.node(body)?
+    c.emit(Ins.CountNext { id, choice, min: effective_min, max })?
+    let after = c.here()?
+    let enter_index = enter.to_u64()
+    if enter_index < c.code.len() {
+        c.code[enter_index] = Ins.CountEnter { id, choice }
+    }
+    let choice_index = choice.to_u64()
+    if choice_index < c.code.len() {
+        c.code[choice_index] = Ins.CountChoice {
+            id,
+            min: effective_min,
+            max,
+            lazy,
+            body: body_pc,
+            after,
+            nullable: body_nullable,
+        }
+    }
+    .Ok(())
+}
+
+priv fn BtCompiler.look(
+    mut c: BtCompiler,
+    ahead: bool,
+    positive: bool,
+    body: Node,
+) -> Result<(), RegexError> {
+    let jump = c.emit(Ins.Jump(0))?
+    let sub = c.here()?
+    let saved_backward = c.backward
+    let saved_swap = c.swap_caps
+    c.backward = !ahead
+    c.swap_caps = !ahead
+    if ahead {
+        c.node(body)?
+    } else {
+        let reversed = bt_reverse_node(body)
+        c.node(reversed)?
+    }
+    c.emit(Ins.Accept)?
+    c.backward = saved_backward
+    c.swap_caps = saved_swap
+    let after = c.here()?
+    let jump_index = jump.to_u64()
+    if jump_index < c.code.len() {
+        c.code[jump_index] = Ins.Jump(after)
+    }
+    c.emit(Ins.Look { positive, sub, backward: !ahead })?
+    .Ok(())
+}
+
+priv fn bt_expand_units(cp: u32, unicode: bool, backward: bool) -> Vec<u32> {
+    if unicode || cp <= 0xFFFF {
+        return [cp]
+    }
+    let value = cp - 0x10000
+    let high = 0xD800 + (value >> 10)
+    let low = 0xDC00 + (value & 0x3FF)
+    if backward {
+        [low, high]
+    } else {
+        [high, low]
+    }
+}
+
+priv fn bt_reverse_node(node: Node) -> Node {
+    let kind = match node.kind.clone() {
+        .Concat(parts) => {
+            let reversed: Vec<Node> = []
+            let i = parts.len()
+            while i > 0 {
+                i -= 1
+                reversed.push(bt_reverse_node(parts[i].clone()))
+            }
+            Kind.Concat(reversed)
+        }
+        .Alt(parts) => {
+            let mapped: Vec<Node> = []
+            for part in parts {
+                mapped.push(bt_reverse_node(part.clone()))
+            }
+            Kind.Alt(mapped)
+        }
+        .Repeat { body, min, max, lazy, min_saturates } => Kind.Repeat {
+            body: Box.new(bt_reverse_node(body.get())),
+            min,
+            max,
+            lazy,
+            min_saturates,
+        }
+        .Capture { index, name, body } => Kind.Capture {
+            index,
+            name,
+            body: Box.new(bt_reverse_node(body.get())),
+        },
+        .Look { ahead, positive, body } => Kind.Look {
+            ahead,
+            positive,
+            body,
+        },
+        other => other,
+    }
+    Node { id: node.id, kind }
+}
+
+priv fn bt_compile(
+    node: Node,
+    flags: Flags,
+    groups: u16,
+    named_refs: Vec<Vec<u16>>,
+) -> Result<BacktrackProgram, RegexError> {
+    BacktrackProgram.compile(node, flags, groups, named_refs)
+}
+
+priv fn bt_exec(
+    program: BacktrackProgram,
+    text: [u16],
+    from: u64,
+    sticky: bool,
+) -> Result<Option<Match>, RegexError> {
+    program.exec(text, from, sticky)
+}
