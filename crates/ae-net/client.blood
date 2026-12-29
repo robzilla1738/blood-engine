@@ -312,11 +312,12 @@ pub struct FetchResponse {
     pub redirected: bool
 }
 
-/// One pooled transport: plaintext or TLS stream over a raw socket descriptor.
-@derive(Copy)
+/// One pooled transport: plaintext or encrypted TLS stream over a raw socket
+/// descriptor. TLS transports retain the negotiated record session.
 pub struct Transport {
     priv raw: i32
     priv tls: bool
+    priv tls_conn: Option<ClientTlsStream>
 }
 
 /// Pooled connection state (opaque; internals are crate-private).
@@ -419,6 +420,8 @@ pub struct HttpClient {
     pub reputation: Option<fn(str) -> ReputationVerdict>
     /// TLS configuration shared across connections.
     priv tls_config: ClientConfig
+    /// Per-client TLS connection counter mixed into entropy derivation.
+    priv tls_nonce: u64
     /// User-Agent metadata attached to requests.
     priv user_agent: UserAgent
     /// Maximum redirects followed (Fetch uses 20).
@@ -451,10 +454,18 @@ pub fn HttpClient.with_tls_config(user_agent: UserAgent, tls_config: ClientConfi
         hsts: HstsStore.default()
         reputation: .None
         tls_config: tls_config.clone()
+        tls_nonce: 0
         user_agent: user_agent.clone()
         max_redirects: 20
         timeouts: Timeouts.default()
     }
+}
+
+/// Supplies a caller-provided entropy seed for TLS handshakes on this client.
+/// Draw the seed from an OS CSPRNG (for example `std.sys.Random.bytes`).
+pub fn HttpClient.with_entropy_seed(move client: HttpClient, seed: Vec<u8>) -> HttpClient {
+    client.tls_config = client.tls_config.clone().with_entropy(seed)
+    client
 }
 
 /// Performs a fetch end-to-end with the SPEC §6 pipeline.
@@ -906,8 +917,7 @@ priv fn HttpClient.round_trip(
                 .Some(h2_val) => {
                     let h2 = h2_val
                     let outcome = client.h2_round_trip(
-                        transport.raw,
-                        transport.tls,
+                        move transport,
                         h2,
                         authority,
                         target,
@@ -916,21 +926,20 @@ priv fn HttpClient.round_trip(
                         deadline,
                     )?
                     let resp = outcome.0
-                    let raw = outcome.1
-                    let tls = outcome.2
-                    let h2conn = outcome.3
+                    let updated_transport = outcome.1
+                    let h2conn = outcome.2
                     .Ok((
                         resp,
                         NegotiatedProtocol.Http2,
                         .Some(PooledConnection {
-                            transport: Transport { raw: raw, tls: tls }
+                            transport: updated_transport
                             connection: .Some(h2conn)
                         }),
                     ))
                 }
                 .None => {
                     let outcome = client.h1_round_trip(
-                        transport,
+                        move transport,
                         authority,
                         target,
                         request,
@@ -960,8 +969,7 @@ priv fn HttpClient.round_trip(
                 .Http2 => {
                     let h2 = H2Connection.new(H2Role.Client)
                     let outcome = client.h2_round_trip(
-                        transport.raw,
-                        transport.tls,
+                        move transport,
                         h2,
                         authority,
                         target,
@@ -970,21 +978,20 @@ priv fn HttpClient.round_trip(
                         deadline,
                     )?
                     let resp = outcome.0
-                    let raw = outcome.1
-                    let tls = outcome.2
-                    let h2conn = outcome.3
+                    let updated_transport = outcome.1
+                    let h2conn = outcome.2
                     .Ok((
                         resp,
                         NegotiatedProtocol.Http2,
                         .Some(PooledConnection {
-                            transport: Transport { raw: raw, tls: tls }
+                            transport: updated_transport
                             connection: .Some(h2conn)
                         }),
                     ))
                 }
                 .Http11 => {
                     let outcome = client.h1_round_trip(
-                        transport,
+                        move transport,
                         authority,
                         target,
                         request,
@@ -1010,7 +1017,7 @@ priv fn HttpClient.round_trip(
 }
 
 priv fn HttpClient.dial(
-    client: HttpClient,
+    mut client: HttpClient,
     host: str,
     authority: str,
     port: u16,
@@ -1027,7 +1034,7 @@ priv fn HttpClient.dial(
                 return .Err(.Transport(e.kind.message()))
             }
         }
-        return .Ok((Transport { raw: raw, tls: false }, NegotiatedProtocol.Http11))
+        return .Ok((Transport { raw: raw, tls: false, tls_conn: .None }, NegotiatedProtocol.Http11))
     }
     let name = match server_name(host) {
         .Ok(value) => value
@@ -1036,7 +1043,10 @@ priv fn HttpClient.dial(
             return .Err(.Tls(e))
         }
     }
-    let conn = match ClientConnection.new(client.tls_config.clone(), name) {
+    let nonce = client.tls_nonce
+    client.tls_nonce += 1
+    let tls_config = client.tls_config.clone().with_entropy_nonce(nonce)
+    let conn = match ClientConnection.new(tls_config, name) {
         .Ok(value) => value
         .Err(e) => {
             client_raw_close(raw)
@@ -1065,7 +1075,14 @@ priv fn HttpClient.dial(
     } else {
         NegotiatedProtocol.Http11
     }
-    .Ok((Transport { raw: raw, tls: true }, protocol))
+    let stream = match conn.into_tls_stream() {
+        .Ok(value) => value
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Tls(.Rustls(e)))
+        }
+    }
+    .Ok((Transport { raw: raw, tls: true, tls_conn: .Some(stream) }, protocol))
 }
 
 /// Resolves and connects, trying every address with the remaining connect budget.
@@ -1152,7 +1169,7 @@ priv fn client_append_header(mut headers: Headers, name: str, value: str) {
 
 priv fn HttpClient.h1_round_trip(
     client: HttpClient,
-    transport: Transport,
+    move transport: Transport,
     authority: str,
     target: str,
     request: FetchRequest,
@@ -1198,15 +1215,12 @@ priv fn HttpClient.h1_round_trip(
     let read_budget = budgets.0
     let write_budget = budgets.1
     let _ = write_budget
-    match client_write_all(transport.raw, wire.view_of()) {
-        .Ok(_) => {}
-        .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
-    }
-    let outcome = h1_read_response(transport.raw, request.method, 64 * 1024 * 1024, client.timeouts, deadline)?
+    client_transport_write_all(mut transport, wire.view_of(), deadline)?
+    let outcome = h1_read_response(mut transport, request.method, 64 * 1024 * 1024, client.timeouts, deadline)?
     let response = outcome.0
     let keep_alive = outcome.1
     if !keep_alive {
-        client_raw_close(transport.raw)
+        client_transport_close(mut transport)
     }
     let mut_transport: Option<Transport> = .None
     if keep_alive {
@@ -1228,22 +1242,17 @@ priv fn HttpClient.h1_round_trip(
 }
 
 priv fn h1_read_some(
-    raw: i32,
+    mut transport: Transport,
     want: u64,
     timeouts: Timeouts,
     deadline: Option<u64>,
 ) -> Result<Vec<u8>, ClientError> needs { std.sys.Net, std.sys.Clock } {
-    let budget = stage_budget(timeouts.read, deadline)?
-    let ns: u64 = if budget.ns <= 0 { 1_000_000 } else { budget.ns.to_u64() }
-    match client_read_chunk(raw, want, ns) {
-        .Ok(chunk) => .Ok(chunk)
-        .Err(e) => .Err(io_to_client(e, TimeoutStage.Read, deadline))
-    }
+    client_transport_read_some(mut transport, want, timeouts, deadline)
 }
 
 priv fn h1_take_or_read(
     pending: Vec<u8>,
-    raw: i32,
+    mut transport: Transport,
     want: u64,
     timeouts: Timeouts,
     deadline: Option<u64>,
@@ -1254,12 +1263,12 @@ priv fn h1_take_or_read(
         let rest = pending.slice(take, pending.len())
         return .Ok((chunk, rest))
     }
-    let chunk = h1_read_some(raw, want, timeouts, deadline)?
+    let chunk = h1_read_some(mut transport, want, timeouts, deadline)?
     .Ok((chunk, Vec.new<u8>()))
 }
 
 priv fn h1_read_response(
-    raw: i32,
+    mut transport: Transport,
     request_method: str,
     max_body_bytes: u64,
     timeouts: Timeouts,
@@ -1284,7 +1293,7 @@ priv fn h1_read_response(
                 }
             }
             .None => {
-                let chunk = h1_read_some(raw, 8192, timeouts, deadline)?
+                let chunk = h1_read_some(mut transport, 8192, timeouts, deadline)?
                 if chunk.len() == 0 {
                     return .Err(.Http1(.UnexpectedEof))
                 }
@@ -1323,7 +1332,7 @@ priv fn h1_read_response(
             while body.len() < length {
                 let want = length - body.len()
                 let request_want = if want < 8192 { want } else { 8192 }
-                let step = h1_take_or_read(pending, raw, request_want, timeouts, deadline)?
+                let step = h1_take_or_read(pending, mut transport, request_want, timeouts, deadline)?
                 pending = step.1
                 let chunk = step.0
                 if chunk.len() == 0 {
@@ -1346,7 +1355,7 @@ priv fn h1_read_response(
             let trailers: Option<Headers> = .None
             let finished = false
             while !finished {
-                let step = h1_take_or_read(pending, raw, 8192, timeouts, deadline)?
+                let step = h1_take_or_read(pending, mut transport, 8192, timeouts, deadline)?
                 pending = step.1
                 let chunk = step.0
                 if chunk.len() == 0 {
@@ -1374,7 +1383,7 @@ priv fn h1_read_response(
         .CloseDelimited => {
             let body = Vec.new<u8>()
             loop {
-                let step = h1_take_or_read(pending, raw, 8192, timeouts, deadline)?
+                let step = h1_take_or_read(pending, mut transport, 8192, timeouts, deadline)?
                 pending = step.1
                 let chunk = step.0
                 if chunk.len() == 0 {
@@ -1409,16 +1418,15 @@ priv fn client_h1_keep_alive(framing: BodyFraming, head: ResponseHead) -> bool {
 
 priv fn HttpClient.h2_round_trip(
     client: HttpClient,
-    raw: i32,
-    tls: bool,
+    move transport: Transport,
     move connection: H2Connection,
     authority: str,
     target: str,
     request: FetchRequest,
     cookie_header: Option<str>,
     deadline: Option<u64>,
-) -> Result<(FetchResponse, i32, bool, H2Connection), ClientError> needs { std.sys.Net, std.sys.Clock } {
-    let scheme = if tls { "https" } else { "http" }
+) -> Result<(FetchResponse, Transport, H2Connection), ClientError> needs { std.sys.Net, std.sys.Clock } {
+    let scheme = if transport.tls { "https" } else { "http" }
     let fields = request_headers(request.method, scheme, authority, target, .None)
     fields.push(HpackField.new(b"user-agent", client_user_agent_bytes(client.user_agent.ua_string).view_of()))
     let defaults = negotiation_defaults(request.clone())
@@ -1462,22 +1470,12 @@ priv fn HttpClient.h2_round_trip(
         }
     }
     let pending = connection.take_output()
-    let budgets = stage_budgets(client.timeouts, deadline)?
-    let _ = budgets
-    match client_write_all(raw, pending.view_of()) {
-        .Ok(_) => {}
-        .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
-    }
+    client_transport_write_all(mut transport, pending.view_of(), deadline)?
     let status: u16 = 0
     let headers = Headers.new()
     let body = Vec.new<u8>()
     for _ in 0..1000 {
-        let budget = stage_budget(client.timeouts.read, deadline)?
-        let ns: u64 = if budget.ns <= 0 { 1_000_000 } else { budget.ns.to_u64() }
-        let chunk = match client_read_chunk(raw, 16_384, ns) {
-            .Ok(value) => value
-            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Read, deadline))
-        }
+        let chunk = client_transport_read_some(mut transport, 16_384, client.timeouts, deadline)?
         if chunk.len() == 0 {
             return .Err(.Transport("unexpected EOF in h2 response"))
         }
@@ -1499,10 +1497,7 @@ priv fn HttpClient.h2_round_trip(
             }
             let updates = connection.take_output()
             if updates.len() > 0 {
-                match client_write_all(raw, updates.view_of()) {
-                    .Ok(_) => {}
-                    .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
-                }
+                client_transport_write_all(mut transport, updates.view_of(), deadline)?
             }
         }
         let processed = process_h2_response_events(events.view_of(), stream_id, status, move headers, move body)
@@ -1522,17 +1517,13 @@ priv fn HttpClient.h2_round_trip(
                     from_cache: false
                     redirected: false
                 },
-                raw,
-                tls,
+                transport,
                 connection,
             ))
         }
         let out = connection.take_output()
         if out.len() > 0 {
-            match client_write_all(raw, out.view_of()) {
-                .Ok(_) => {}
-                .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
-            }
+            client_transport_write_all(mut transport, out.view_of(), deadline)?
         }
     }
     .Err(.Transport("h2 response did not complete"))
@@ -1603,6 +1594,146 @@ priv fn process_h2_response_events(
 // Low-level raw-socket transport helpers (descriptors held as integers so the
 // blocking client API remains affine-safe under Blood's linear Fd rules).
 // ---------------------------------------------------------------------------
+
+priv fn client_tls_read_loop(
+    raw: i32,
+    mut conn: ClientTlsStream,
+    want: u64,
+    timeout_ns: u64,
+    deadline: Option<u64>,
+) -> Result<Vec<u8>, ClientError> needs { std.sys.Net, std.sys.Clock } {
+    if want == 0 {
+        return .Ok(Vec.new<u8>())
+    }
+    let start = std.sys.Clock.now()
+    let read_deadline = client_sat_add(start, timeout_ns)
+    loop {
+        if conn.has_plaintext() {
+            return .Ok(conn.take_plaintext(want))
+        }
+        if conn.peer_closed() {
+            return .Ok(Vec.new<u8>())
+        }
+        let now = std.sys.Clock.now()
+        if now >= read_deadline {
+            return .Err(.Timeout(expired_stage(TimeoutStage.Read, deadline)))
+        }
+        let remaining = read_deadline - now
+        let chunk = match client_read_chunk(raw, 16_384, remaining) {
+            .Ok(value) => value
+            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Read, deadline))
+        }
+        if chunk.len() == 0 {
+            return .Ok(Vec.new<u8>())
+        }
+        match conn.receive_ciphertext(chunk.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let pending = conn.take_pending()
+                if pending.len() > 0 {
+                    match client_write_all(raw, pending.view_of()) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                return .Err(.Tls(.Rustls(e)))
+            }
+        }
+        let pending = conn.take_pending()
+        if pending.len() > 0 {
+            match client_write_all(raw, pending.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+            }
+        }
+    }
+}
+
+priv fn client_transport_write_all(
+    mut transport: Transport,
+    bytes: [u8],
+    deadline: Option<u64>,
+) -> Result<(), ClientError> needs { std.sys.Net, std.sys.Clock } {
+    if !transport.tls {
+        match client_write_all(transport.raw, bytes) {
+            .Ok(_) => return .Ok(())
+            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+        }
+    }
+    let conn_opt = std.mem.take(mut transport.tls_conn)
+    let conn = match conn_opt {
+        .Some(value) => value
+        .None => return .Err(.Transport("missing TLS session"))
+    }
+    let pending = conn.take_pending()
+    let sealed_result = conn.seal_application_data(bytes)
+    transport.tls_conn = .Some(conn)
+    let sealed = match sealed_result {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Tls(.Rustls(e)))
+    }
+    if pending.len() > 0 {
+        match client_write_all(transport.raw, pending.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+        }
+    }
+    if sealed.len() > 0 {
+        match client_write_all(transport.raw, sealed.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+        }
+    }
+    .Ok(())
+}
+
+priv fn client_transport_read_some(
+    mut transport: Transport,
+    want: u64,
+    timeouts: Timeouts,
+    deadline: Option<u64>,
+) -> Result<Vec<u8>, ClientError> needs { std.sys.Net, std.sys.Clock } {
+    let budget = stage_budget(timeouts.read, deadline)?
+    let ns: u64 = if budget.ns <= 0 { 1_000_000 } else { budget.ns.to_u64() }
+    if !transport.tls {
+        return match client_read_chunk(transport.raw, want, ns) {
+            .Ok(chunk) => .Ok(chunk)
+            .Err(e) => .Err(io_to_client(e, TimeoutStage.Read, deadline))
+        }
+    }
+    let conn_opt = std.mem.take(mut transport.tls_conn)
+    let conn = match conn_opt {
+        .Some(value) => value
+        .None => return .Err(.Transport("missing TLS session"))
+    }
+    let outcome = client_tls_read_loop(transport.raw, mut conn, want, ns, deadline)
+    transport.tls_conn = .Some(conn)
+    outcome
+}
+
+priv fn client_transport_close(mut transport: Transport) needs { std.sys.Net } {
+    if transport.tls {
+        let conn_opt = std.mem.take(mut transport.tls_conn)
+        match conn_opt {
+            .Some(conn) => {
+                match conn.seal_close_notify() {
+                    .Ok(record) => {
+                        if record.len() > 0 {
+                            match client_write_all(transport.raw, record.view_of()) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+                transport.tls_conn = .Some(conn)
+            }
+            .None => {}
+        }
+    }
+    client_raw_close(transport.raw)
+}
 
 priv fn client_raw_set_nonblocking(raw: i32, on: bool) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
     let fd = std.os.from_raw(raw)
