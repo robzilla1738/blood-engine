@@ -2,9 +2,9 @@
 
 Blood Engine 0.1.0 is a standalone Blood workspace (`blood-engine/`). You do
 **not** need Cargo, rustc, or a Rust build to check, test, or inspect the Blood
-tree. The Rust workspace at the repository root is only the reference
-implementation and is not modified by Blood Engine; its
-[`README.md`](../../README.md) links to this Blood Engine edition and keeps the
+tree. The Rust workspace in the upstream Aux Engine repository is only the
+reference implementation and is not modified by Blood Engine; its
+[`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md) links to this Blood Engine edition and keeps the
 Rust build instructions separate.
 
 ## Requirements
@@ -20,7 +20,7 @@ Rust build instructions separate.
   in `.blood` files (including the full embedded URL/IDNA corpora).
 - The Rust reference tools (Cargo/Node/pnpm/cargo-deny and `.corpora`) are only
   needed if you deliberately run `xtask verify` against the Rust workspace; see
-  the repository-root [`README.md`](../../README.md#verify-changes). They are
+  the upstream Aux Engine repository's [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md#verify-changes). They are
   not used by `blood check`, `blood test`, or `blood lint`.
 
 ## Install and pin Blood 0.0.26
@@ -179,11 +179,11 @@ blood lint --json                         # machine-readable findings
 `blood test --help`. `blood lint` accepts package/file names and `--json`/`--fix`.
 Treat paths as relative to `blood-engine/`: tests open fixtures with
 workspace-relative paths such as `crates/ae-style/testdata/...`, so running from
-the repository root instead of `blood-engine/` will break fixture lookups.
+outside `blood-engine/` will break fixture lookups.
 
 ### What about `xtask`?
 
-`blood-engine/xtask/` is a port of the repository-root Rust `xtask` crate and
+`blood-engine/xtask/` is a port of the upstream Aux Engine Rust `xtask` crate and
 its unit tests run as part of `blood test`. Its `verify`/`perf` commands invoke
 Cargo and Node on the **Rust** workspace (locating the root by walking up to
 `security/unsafe-ledger.toml`), and `ledger` scans Rust crate sources. It is not
@@ -197,7 +197,7 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Wrong toolchain / manifest error** — run `blood --version` and
   `blood toolchain list`; select 0.0.26 with `blood toolchain use 0.0.26`.
 - **Fixture-not-found test failures** — ensure the working directory is
-  `blood-engine/`, not the repository root or a parent directory.
+  `blood-engine/`, not a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
   1,992 warnings/advice findings (1,000 warnings, 992 advice) measured on
   current main; focused lint cleanup (T115/T116) is in progress and totals will
@@ -228,7 +228,7 @@ the Blood Engine verification runner and does not build Blood packages. Use
   FFI symbol lists; only the stub/pure paths run in the committed workspace
   tests. See [SECURITY.md](SECURITY.md).
 - **Do not add `Cargo.toml`/Rust code to this tree.** Rust files belong to the
-  reference workspace at the repository root; Blood Engine changes stay in
+  reference workspace in the upstream Aux Engine repository; Blood Engine changes stay in
   `.blood`, `package.blood`, `workspace.blood`, or docs/fixtures.
 
 ## Related documents
@@ -240,4 +240,4 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - [ARCHITECTURE.md](ARCHITECTURE.md) — engine structure and adaptations.
 - [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — release identity and checks.
 - [`../fuzz/README.md`](../fuzz/README.md) — fuzz target mapping.
-- [`../../README.md`](../../README.md) — Rust reference build instructions.
+- [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md) — upstream Rust reference build instructions.

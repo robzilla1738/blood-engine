@@ -221,8 +221,8 @@ Guidelines for fixtures:
 - Prefer small, curated slices that exercise the ported behavior; do not make
   tests depend on external downloads, `/tmp` state, or `.corpora`. Full
   embedded corpora (URL/IDNA) are committed as `.blood` data.
-- Keep upstream notices/licenses with copied fixtures; the root
-  [`THIRD_PARTY.md`](../../THIRD_PARTY.md) records third-party data and WPT/
+- Keep upstream notices/licenses with copied fixtures; the
+  [`THIRD_PARTY.md`](../THIRD_PARTY.md) records third-party data and WPT/
   html5lib terms.
 - Goldens are byte comparisons where behavior matches. T95 made `ae-raster`
   match Rust fractional-edge coverage, so the `ae-shell-headless`
@@ -278,7 +278,9 @@ Notes:
 Release checks verify that every relative Markdown link and heading anchor in
 `blood-engine/README.md`, `blood-engine/CHANGELOG.md`,
 `blood-engine/fuzz/README.md`, and `blood-engine/docs/*.md` resolves; the
-current tree has 190+ relative links (including anchor links) and all resolve.
+current tree has 190+ Markdown links (including relative links, anchor links,
+and absolute links to the upstream Aux Engine repository) and all local
+relative links and anchors resolve.
 The link checker is a small local/temporary script and is not committed; run
 it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
@@ -287,8 +289,9 @@ anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 claims against non-skipped source `test "..."` declarations (currently 4,409
 local declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 58
 entries: 54 crates plus `xtask`, `bindings`, `devtools-ui`, and `fuzz`. The
-repository-root [`../../README.md`](../../README.md) links to this Blood Engine
-edition.
+upstream Aux Engine repository's
+[`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md)
+links to this Blood Engine edition.
 
 ## Verification checklist
 

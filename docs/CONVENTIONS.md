@@ -3,7 +3,7 @@
 This page collects the Blood 0.0.26 idioms and traps used throughout Blood
 Engine 0.1.0 (`blood-engine/`), plus the mapping decisions between Rust and
 Blood. Blood Engine pins Blood 0.0.26 in `workspace.blood`; the Rust workspace
-at the repository root is the reference implementation and is not modified by
+in the upstream Aux Engine repository is the reference implementation and is not modified by
 Blood Engine changes. The installed
 toolchain's own guides are authoritative and worth reading before a port:
 `blood guide language`, `blood guide ownership`, `blood guide effects`,

@@ -4,8 +4,8 @@ Blood Engine is the [Blood](https://blood-lang.org) edition of **Aux Engine**:
 a parallel, from-scratch port of the 54-crate Aux Engine workspace into Blood
 **0.0.26**. `blood-engine/` is the standalone workspace root for **Blood Engine
 0.1.0** (all Blood packages carry version `0.1.0`), pinned by
-[`workspace.blood`](workspace.blood) to Blood `0.0.26`. The Rust workspace at
-the repository root remains the reference implementation and is not modified by
+[`workspace.blood`](workspace.blood) to Blood `0.0.26`. The Rust workspace in the upstream Aux Engine
+repository remains the reference implementation and is not modified by
 this tree.
 
 > **Experimental, pre-alpha.** Blood Engine is a source-level port intended for
@@ -61,10 +61,11 @@ blood lint
 
 ## Relationship to the Rust reference
 
-- The Rust tree (`../crates/`, `../xtask/`, `../bindings/`, `../devtools-ui/`,
-  `../fuzz/`) is the behavioural reference. It is unchanged by Blood Engine.
-  The repository-root [`README.md`](../README.md) links to this Blood Engine
-  edition and keeps the Rust reference instructions separate.
+- The Rust tree in the upstream Aux Engine repository (`crates/`, `xtask/`,
+  `bindings/`, `devtools-ui/`, `fuzz/`) is the behavioural reference. It is
+  unchanged by Blood Engine. The upstream Aux Engine repository's
+  [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md) links to this Blood Engine edition and keeps the
+  Rust reference instructions separate.
 - Each Blood package mirrors one Rust crate: package name = Rust crate name,
   namespace = crate name with `-` replaced by `.` (for example `ae-net` → package
   `ae-net`, namespace `ae.net`). A few packages add sub-namespaces that mirror
@@ -84,18 +85,18 @@ blood lint
 ```text
 blood-engine/
 ├── workspace.blood          # Workspace members and toolchain pin (0.0.26)
-├── crates/<ae-*>/           # 54 Blood packages mirroring ../crates/
+├── crates/<ae-*>/           # 54 Blood packages mirroring upstream crates/
 │   ├── package.blood        # Package name, version, deps, optional ffi block
 │   ├── *.blood              # Source and tests mirroring the Rust module tree
 │   ├── testdata/            # Vendored fixture slices where needed
 │   └── PORT_STATUS.md       # Adaptation and gap notes where non-trivial
-├── fuzz/                    # Blood port of ../fuzz (20 seeded targets, 76 tests)
+├── fuzz/                    # Blood port of upstream fuzz (20 seeded targets, 76 tests)
 ├── xtask/                   # Blood port of the Rust xtask crate
-├── bindings/                # Blood model of the root language bindings
+├── bindings/                # Blood model of the upstream language bindings
 ├── devtools-ui/             # Blood port of devtools-ui/accessibility-panel.ts
 ├── docs/                    # This documentation set
 ├── CHANGELOG.md
-└── LICENSE                  # MIT (copy of the repository-root LICENSE)
+└── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
 There are 971 `.blood` files totalling 741,590 lines (source, tests, and
@@ -119,8 +120,8 @@ and `.DS_Store`.
 | [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) | Release identity (Blood Engine 0.1.0 / Blood 0.0.26) and verification checklist |
 | [fuzz/README.md](fuzz/README.md) | Rust fuzz target → Blood entry point mapping, URL invariants, JIT differential harness, fuzz commands |
 | [CHANGELOG.md](CHANGELOG.md) | Release history (initial 0.1.0) |
-| [`../SPEC.md`](../SPEC.md), [`../README.md`](../README.md), [`../docs/STATUS.md`](../docs/STATUS.md) | Rust reference specification, overview, and status |
-| [`../SECURITY.md`](../SECURITY.md) | Rust reference security policy |
+| [`SPEC.md`](https://github.com/robzilla1738/aux-engine/blob/main/SPEC.md), [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md), [`docs/STATUS.md`](https://github.com/robzilla1738/aux-engine/blob/main/docs/STATUS.md) | Upstream Aux Engine Rust reference specification, overview, and status |
+| [`SECURITY.md`](https://github.com/robzilla1738/aux-engine/blob/main/SECURITY.md) | Upstream Aux Engine Rust reference security policy |
 
 ## Status summary and documented gaps
 
@@ -357,10 +358,9 @@ documented limits. Key differences and gaps are:
 ## License
 
 Blood Engine is licensed under the [MIT License](LICENSE), copied from the
-repository-root [`LICENSE`](../LICENSE). Bundled data tables and fixtures retain
-their upstream terms; see the root
-[`THIRD_PARTY.md`](../THIRD_PARTY.md), including the Unicode license and the
-html5lib/WPT notices.
+upstream Aux Engine [`LICENSE`](https://github.com/robzilla1738/aux-engine/blob/main/LICENSE). Bundled data tables and fixtures retain
+their upstream terms; see [`THIRD_PARTY.md`](THIRD_PARTY.md), including the
+Unicode license and the html5lib/WPT notices.
 
-The Rust reference implementation is also MIT licensed; its security policy is
-in [`../SECURITY.md`](../SECURITY.md).
+The upstream Aux Engine Rust reference implementation is also MIT licensed; its
+security policy is in [`SECURITY.md`](https://github.com/robzilla1738/aux-engine/blob/main/SECURITY.md).

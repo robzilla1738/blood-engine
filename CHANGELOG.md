@@ -1,8 +1,8 @@
 # Changelog
 
 All notable changes to **Blood Engine 0.1.0**, the standalone Blood 0.0.26
-edition of Aux Engine under `blood-engine/`. The Rust workspace at the
-repository root is versioned and documented separately and is untouched by
+edition of Aux Engine under `blood-engine/`. The Rust workspace in the upstream
+Aux Engine repository is versioned and documented separately and is untouched by
 Blood Engine changes.
 
 ## [0.1.0] — 2026-12-29
@@ -37,9 +37,9 @@ under `blood-engine/`; the Rust reference remains unchanged.
   [PORTING.md](docs/PORTING.md), [CONVENTIONS.md](docs/CONVENTIONS.md),
   [SECURITY.md](docs/SECURITY.md),
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
-  [`fuzz/README.md`](fuzz/README.md). The repository-root [`README.md`](../README.md)
-  links to this Blood Engine edition.
-- MIT [`LICENSE`](LICENSE) copied from the repository-root license.
+  [`fuzz/README.md`](fuzz/README.md). The upstream Aux Engine repository's
+  [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md) links to this Blood Engine edition.
+- MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
 
 ### JavaScript runtime (`ae-js-vm`, 197 tests, partial)
 
@@ -447,8 +447,8 @@ source-phase modules and host `$262` module source hooks outside it). The
 - Rust reference tree untouched; existing Rust working-tree state was left
   as-is. Documentation links/anchors verified with a local checker (relative
   links/anchors all resolve); `CRATE_MAP.md` covers all 58 entries (54 crates
-  plus `xtask`, `bindings`, `devtools-ui`, and `fuzz`). The repository-root
-  README links to this edition.
+  plus `xtask`, `bindings`, `devtools-ui`, and `fuzz`). The upstream Aux Engine
+  repository's README links to this edition.
 
 ### Known limitations
 

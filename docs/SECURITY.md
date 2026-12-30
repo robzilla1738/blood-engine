@@ -7,12 +7,12 @@
 > with sensitive accounts or credentials, or rely on it for confidentiality,
 > integrity, or isolation guarantees.
 
-The Rust reference's policy is in [`../../SECURITY.md`](../../SECURITY.md);
+The Rust reference's policy is in [`SECURITY.md`](https://github.com/robzilla1738/aux-engine/blob/main/SECURITY.md);
 this page records the additional and changed risks specific to Blood Engine.
 Report vulnerabilities privately as described in the Rust reference policy
 (below). For engine-wide reference limits also see
-[`../../docs/STATUS.md`](../../docs/STATUS.md) and
-[`../../SPEC.md`](../../SPEC.md); the specification describes a target
+[`docs/STATUS.md`](https://github.com/robzilla1738/aux-engine/blob/main/docs/STATUS.md) and
+[`SPEC.md`](https://github.com/robzilla1738/aux-engine/blob/main/SPEC.md); the specification describes a target
 architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
@@ -343,7 +343,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## Reporting a vulnerability
 
-Follow the Rust reference [security policy](../../SECURITY.md):
+Follow the Rust reference [security policy](https://github.com/robzilla1738/aux-engine/blob/main/SECURITY.md):
 
 - Keep reports out of public issues, pull requests, and CI logs.
 - Use GitHub **Security → Report a vulnerability** if available; otherwise
@@ -361,6 +361,6 @@ Follow the Rust reference [security policy](../../SECURITY.md):
 - [PARITY.md](PARITY.md) — full gap and adaptation detail.
 - [STATUS.md](STATUS.md) — verification snapshot and coverage.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — arena VM, GPU/native Metal/Vulkan, FFI bridges.
-- [`../../SECURITY.md`](../../SECURITY.md) — Rust reference security policy.
-- [`../../docs/STATUS.md`](../../docs/STATUS.md) — Rust reference status.
+- [`SECURITY.md`](https://github.com/robzilla1738/aux-engine/blob/main/SECURITY.md) — Rust reference security policy.
+- [`docs/STATUS.md`](https://github.com/robzilla1738/aux-engine/blob/main/docs/STATUS.md) — Rust reference status.
 - [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — release verification flow.

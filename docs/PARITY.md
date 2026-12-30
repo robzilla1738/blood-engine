@@ -7,7 +7,7 @@ and it is **not** full browser conformance. This page gives the honest detail
 behind the status labels in [STATUS.md](STATUS.md) and [CRATE_MAP.md](CRATE_MAP.md).
 
 The Rust reference also documents engine-wide limits in
-[`../../docs/STATUS.md`](../../docs/STATUS.md) (for example, no native Linux
+[`docs/STATUS.md`](https://github.com/robzilla1738/aux-engine/blob/main/docs/STATUS.md) (for example, no native Linux
 ARM64 verification, pending conformance runs, and open roadmap nodes). Those
 reference limits carry over unless noted here.
 

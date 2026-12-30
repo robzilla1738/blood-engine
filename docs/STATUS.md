@@ -4,8 +4,8 @@ This page records the current state of **Blood Engine 0.1.0** (`blood-engine/`),
 the standalone Blood 0.0.26 edition of Aux Engine. For the detailed list of
 per-crate gaps and adaptations see [PARITY.md](PARITY.md); for the
 crate-by-crate mapping see [CRATE_MAP.md](CRATE_MAP.md). The Rust reference's
-own status is a separate document: [`../../docs/STATUS.md`](../../docs/STATUS.md);
-the repository-root [`../../README.md`](../../README.md) links to this Blood
+own status is a separate document: [`docs/STATUS.md`](https://github.com/robzilla1738/aux-engine/blob/main/docs/STATUS.md);
+the upstream Aux Engine repository's [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md) links to this Blood
 Engine edition.
 
 ## Verification snapshot
@@ -344,8 +344,8 @@ coverage but matter for users:
    latest verification snapshot and coverage totals; [CHANGELOG.md](../CHANGELOG.md)
    records releases; [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) defines the
    release verification flow; [`../fuzz/README.md`](../fuzz/README.md) maps the
-   fuzz targets. The repository-root [`../../README.md`](../../README.md) links
-   to this Blood Engine edition.
+   fuzz targets. The upstream Aux Engine repository's [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md)
+   links to this Blood Engine edition.
 4. **Status vocabulary:** *Complete* (ported API/module/test scope with notes),
    *Partial* (material unimplemented portion: currently only `ae-js-vm`), and
    the ancillary packages (complete). Reference-scope limits (things the Rust
@@ -375,6 +375,6 @@ coverage but matter for users:
 - [SECURITY.md](SECURITY.md) — experimental security posture.
 - [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — release identity and checks.
 - [`../fuzz/README.md`](../fuzz/README.md) — fuzz target mapping and invariants.
-- [`../../docs/STATUS.md`](../../docs/STATUS.md) — Rust reference status.
-- [`../../README.md`](../../README.md) — Rust reference overview (links to this
+- [`docs/STATUS.md`](https://github.com/robzilla1738/aux-engine/blob/main/docs/STATUS.md) — Rust reference status.
+- [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md) — upstream Rust reference overview (links to this
   Blood Engine edition).

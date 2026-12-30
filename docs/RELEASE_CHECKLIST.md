@@ -3,8 +3,8 @@
 Blood Engine is the standalone Blood edition of Aux Engine. The current
 release identity is **Blood Engine 0.1.0**: every Blood package is version
 `0.1.0`, and the workspace pins Blood toolchain **0.0.26** in
-[`../workspace.blood`](../workspace.blood). The Rust workspace at the repository
-root is the untouched reference implementation and has its own versioning.
+[`../workspace.blood`](../workspace.blood). The Rust workspace in the upstream Aux Engine
+repository is the untouched reference implementation and has its own versioning.
 
 Use this checklist before tagging or publishing a Blood Engine snapshot. All
 commands run from `blood-engine/` with Blood 0.0.26 on `PATH`:
@@ -23,8 +23,9 @@ cd blood-engine
       `crates/*/package.blood`, `xtask/package.blood`,
       `bindings/package.blood`, `devtools-ui/package.blood`, and
       `fuzz/package.blood`.
-- [ ] The Rust reference tree (`../crates/`, `../xtask/`, `../bindings/`,
-      `../devtools-ui/`) is untouched by Blood Engine changes.
+- [ ] The Rust reference tree in the upstream Aux Engine repository
+      (`crates/`, `xtask/`, `bindings/`, `devtools-ui/`) is untouched by Blood
+      Engine changes.
 - [ ] `git status --short` contains only intended Blood Engine files; generated
       caches (`target/`, `.blood/`) are ignored.
 
@@ -72,6 +73,6 @@ Run the full sequence and record exact outputs:
 - [ ] Keep the experimental pre-alpha warning and [SECURITY.md](SECURITY.md)
       caveats accurate; do not describe the release as production software or
       browser-conformant.
-- [ ] Confirm [`../LICENSE`](../LICENSE) is present and matches the
-      repository-root [`../../LICENSE`](../../LICENSE), and third-party fixture
-      notices still point to [`../../THIRD_PARTY.md`](../../THIRD_PARTY.md).
+- [ ] Confirm [`../LICENSE`](../LICENSE) is present and matches the upstream
+      Aux Engine license, and third-party fixture notices still point to
+      [`../THIRD_PARTY.md`](../THIRD_PARTY.md).

@@ -298,7 +298,7 @@ blocks, `extern service` declarations, and `allow_ffi: true` dependency edges.
 | `ae-net` | Opt-in macOS `KeychainFfi` over `keychain_bridge.c` (683 lines): `SecItem*` and isolated `SecKeychain*` calls; links `Security`/`CoreFoundation` on macOS; stubs elsewhere | Safe `keychain_*` and `KeychainProvider`/PEM bundle adapters; `needs { KeychainFfi }` only on opt-in entry points. Existing tests need no `allow_ffi` grant; no in-tree test touches an OS keychain (7 pure validation/in-memory tests). Isolated-keychain live verification ran in a standalone fixture copy on macOS; default login-keychain path, ACL prompts, and non-macOS backends are unverified (`Unavailable`). |
 | `ae-text` | Opt-in macOS `CoreTextFfi` over `coretext_bridge.c` (365 lines); links `CoreFoundation`/`CoreText` on macOS; non-Apple stubs | Font-descriptor enumeration through safe `CoreTextFfi`; `needs { CoreTextFfi }` only on opt-in entry points. Committed tests cover the pure record codec; live FFI tests require caller `allow_ffi`/`provide`. Existing filesystem discovery remains pure Blood. |
 | `ae-kernel` | `KernelSandbox` service with `KernelSandbox.Live` and `KernelSandbox.InProcess` layers | Isolates the FFI-bearing child launcher from the kernel package. `ae-kernel` and `ae-renderer` declare `ae-sandbox` with `allow_ffi: true`; `ae-shell` enables `ae-appkit` with `allow_ffi: true` and grants `allow_ffi: true` to `ae-gpu`/`ae-raster`/`ae-compositor`/`ae-paint`. |
-| `bindings` | `Native` service with `Native.CAbi` layer and deterministic test providers | Models the C ABI contract (status codes, truncation retry, UTF-8 validation, error formatting) from the repository-root bindings. |
+| `bindings` | `Native` service with `Native.CAbi` layer and deterministic test providers | Models the C ABI contract (status codes, truncation retry, UTF-8 validation, error formatting) from the upstream Aux Engine bindings. |
 
 `ae-a11y`'s `NSAccessibility` adapter is a pure-Blood, owned data model
 (`MacNode`, `MacRole`, attributes, actions) and links no AppKit; a native bridge
@@ -347,9 +347,9 @@ implementations:
 - **Configuration and version.** `workspace.blood` pins toolchain `0.0.26` and
   members `crates/*`, `devtools-ui`, `xtask`, `bindings`, and `fuzz`. Blood
   Engine 0.1.0 is the standalone workspace identity; every Blood package is
-  version `0.1.0`. The Rust reference workspace at the repository root is
-  separate and untouched; its [`README.md`](../../README.md) links to this
-  Blood Engine edition.
+  version `0.1.0`. The Rust reference workspace in the upstream Aux Engine
+  repository is separate and untouched; its [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md) links to
+  this Blood Engine edition.
 
 ### Host integration boundary
 
@@ -405,8 +405,8 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
   and the JIT differential harness locally; it complements, not replaces, the
   Rust libFuzzer workspace.
 
-The Rust reference's [SPEC.md](../../SPEC.md) and
-[docs/STATUS.md](../../docs/STATUS.md) describe the reference architecture and
+The upstream Rust reference's [SPEC.md](https://github.com/robzilla1738/aux-engine/blob/main/SPEC.md) and
+[docs/STATUS.md](https://github.com/robzilla1738/aux-engine/blob/main/docs/STATUS.md) describe the reference architecture and
 its conformance measurements. Blood Engine's port-specific status is tracked in
 [STATUS.md](STATUS.md), [PARITY.md](PARITY.md), and package `PORT_STATUS.md`
 files.
