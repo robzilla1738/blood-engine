@@ -5,12 +5,14 @@ Blood edition of the Rust fuzz harnesses under `fuzz/fuzz_targets/*.rs` and
 `fuzz` in `blood-engine/workspace.blood`) and every source file shares the
 `fuzz` namespace, so the public entry points are `fuzz.css_parse`,
 `fuzz.html_parse`, `fuzz.ipc_schema_decode`, `fuzz.js_parse`, `fuzz.url_parse`,
-`fuzz.wasm_decode`, the thirteen extended targets `fuzz.codec_image_decode`,
+`fuzz.wasm_decode`, the nineteen extended targets `fuzz.codec_image_decode`,
 `fuzz.text_font_linebreak`, `fuzz.encoding_decode`, `fuzz.xml_parse`,
 `fuzz.regex_parse`, `fuzz.shader_parse`, `fuzz.net_tls_x509_decode`,
 `fuzz.net_quic_h3_decode`, `fuzz.css_selector_match`,
 `fuzz.net_http1_h2_decode`, `fuzz.net_mime_cookie_decode`, `fuzz.pdf_extract`,
-`fuzz.webidl_parse`, and the `jit_diff` API/CLI.
+`fuzz.webidl_parse`, `fuzz.codec_exif_meta`, `fuzz.text_color_tables`,
+`fuzz.net_proxy_decode`, `fuzz.net_dns_decode`, `fuzz.net_ocsp_crl_decode`,
+`fuzz.pdf_filter_chain`, and the `jit_diff` API/CLI.
 
 The Rust `fuzz/` Cargo workspace remains the authoritative libFuzzer harness
 definition; this Blood package mirrors its totality/invariant checks for the
@@ -52,6 +54,12 @@ accepted results, and has deterministic edge-case tests plus a
 | `fuzz.net_mime_cookie_decode(data)` | `ae-net` MIME/cookies/headers: `MimeType.parse` with serialize/reparse/minimize/charset invariants, `parse_set_cookie` field invariants across host/path/secure/time combinations, cookie store round-trip, `parse_cookie_date` bounds, `HeaderName`/`HeaderValue` validation and round-trips |
 | `fuzz.pdf_extract(data)` | `ae-pdf`: `extract_text` over arbitrary bytes, bounded generated single-page PDFs with hex-string content streams (exact Latin-1 extraction and UTF-16BE BOM handling), output-size bound, input-selected truncation, and the `MAX_PDF_BYTES` file limit |
 | `fuzz.webidl_parse(data)` | `ae-webidl`: `bindings_from_idl` over lossy text and a comment-wrapped variant; accepted binding map/descriptor name agreement, member interface ownership, exposure/accessor/query totality, DOMJIT error path, and `core_dom_bindings` invariants |
+| `fuzz.codec_exif_meta(data)` | `ae-codec`: `exif_parse_tiff`, `extract_exif_metadata`, `extract_exif_orientation`, and `exif_orientation_inverse` over arbitrary bytes; accepted metadata respects `MAX_EXIF_ENTRIES`/`MAX_EXIF_IFDS`, tag/`tag_in` lookups and all `ExifValue` accessors are total, and orientation is always in 1..=8; generated little/big-endian TIFF headers exercise data-controlled directories and inline Orientation round-trips |
+| `fuzz.text_color_tables(data)` | `ae-text`: builds fonts from the builtin monospaced face with COLR/CPAL tables carrying arbitrary split/table bytes; accepted faces exercise `colr_version`, `color_layers`, `is_color_glyph`, `cpal_palette_count`/`entries`/`palette`, and the `Font` wrappers across in/out-of-range indices; deterministic COLR v0/CPAL v1 tables sourced from input bytes assert exact layer records and BGRA-to-RGBA conversion |
+| `fuzz.net_proxy_decode(data)` | `ae-net`: `parse_pac_result`/`ProxySettings.from_pac_result`/`from_url`, `with_basic_auth`, bypass CSV parsing and `should_bypass` (IPv4/IPv6 CIDR, domain/port wildcards), dedicated HTTPS proxy TLS config (`with_tls_config`/`proxy_tls_config`), `connect_request` authority/header validation, and RFC 1928/1929 SOCKS5 greeting/method/auth/connect request/reply codecs over arbitrary bytes and lossy text |
+| `fuzz.net_dns_decode(data)` | `ae-net`: `build_query`/`build_query_with_edns` round-trip through `parse_edns` with data-derived EDNS payload/version/DO/options, `dns_extended_rcode` composition, `parse_edns`/`parse_response` over arbitrary bytes (including compression loops), and `doh_request_body`/`doh_get_target` helpers without network calls |
+| `fuzz.net_ocsp_crl_decode(data)` | `ae-net`: `x509_parse_crl`/`x509_parse_ocsp_response` with field invariants, OCSP nonce/freshness/signature/status helpers, PEM block/certificate decoding, atomic `X509RevocationMaterial` add/clear/`refresh_from_pem`/`refresh_from_der` snapshot behavior, `x509_build_ocsp_request`/`_with_nonce`/`_full` and requestorName wrapping for accepted certificates, and civil-time/ECDSA helpers |
+| `fuzz.pdf_filter_chain(data)` | `ae-pdf`: generated single-page PDFs whose content stream is encoded with ASCIIHex, ASCII85, RunLength, stored-zlib Flate, and an ASCIIHex→RunLength chain assert exact extracted text; arbitrary bytes drive data-selected filter names, `/DecodeParms` predictor parameters, filter arrays, malformed filter/DecodeParms shapes, and input-selected truncation through `extract_text` |
 
 ### URL invariants and continuation checks
 
@@ -95,11 +103,11 @@ than left as a gap:
 `*_tests.blood` files hold deterministic tests with representative valid,
 invalid, malformed, invalid-UTF-8, unpaired-surrogate, malformed-WASM,
 malformed-codec/font/XML/shader/TLS/X.509/QUIC/PDF/selector/WebIDL inputs. Each
-of the 20 seeded targets (including `jit_diff`'s tape-driven expression test)
+of the 26 seeded targets (including `jit_diff`'s tape-driven expression test)
 has a `(seed: u64, mut t: std.Tape)` test compatible with `blood test --fuzz`
-(`blood test fuzz --fuzz 8` runs all 20 seeded targets with 8 cases each; the
-56 non-seeded tests are skipped in fuzz mode). The package has 76 tests total
-(7 original targets + 13 extended targets = 20 seeded, plus 56 deterministic
+(`blood test fuzz --fuzz 8` runs all 26 seeded targets with 8 cases each; the
+75 non-seeded tests are skipped in fuzz mode). The package has 101 tests total
+(7 original targets + 19 extended targets = 26 seeded, plus 75 deterministic
 tests).
 
 ### Previously exposed upstream bugs (fixed)
