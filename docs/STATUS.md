@@ -21,7 +21,7 @@ files were modified or built for these checks.
 | `blood check` | `ok: check` (whole workspace) |
 | `blood test` | `ok listed=0 picked=4470 executed=4470 passed=4470 failed=0 skipped=4 refused=0` |
 | `blood test fuzz --fuzz 8` | picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0 — 20 seeded targets × 8 cases; 56 non-seeded tests skipped in fuzz mode |
-| `blood lint --json` | Exit 1 because findings exist: `count=106 errors=0 warnings=43 advice=63` |
+| `blood lint --json` | Exit 1 because findings exist: `count=70 errors=0 warnings=40 advice=30` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (after docs count refresh) |
 
 A warm test cache can report fewer executed tests and a cache count; picked,
@@ -59,26 +59,20 @@ from the picked/passed totals.
 
 ### Lint status
 
-`blood lint` reports **0 errors** and **106 findings** (43 warnings and 63
-advice entries; correctness 40, style 41, perf 25) on current main at this
-snapshot. Earlier T110/T111/T112/T115/T116/T126 cleanup passes reduced debt and
-cleared `ae-pdf` to 0; T116 cleaned `ae-js-vm` to 9 advice findings; T126
-removed `ae-net` needless clones/unused needs, leaving `ae-net` at 12
-advice-only. T129's VM/runtime/headless-worker additions and `std.sys.Threads`
-service propagation account for the current total. Findings are concentrated
-in `ae-js-vm` (22 advice), `fuzz` (21 warnings), `ae-testing` (20: 17 warnings,
-3 advice), `ae-shell-headless` (15: 5 warnings, 10 advice), `ae-net` (12
-advice), `ae-runtime` (5 advice), `ae-js-bytecode` (3 advice), `ae-layout` (2
-advice), and single advice findings in `ae-css`, `ae-dom`, `ae-js-syntax`,
-`ae-paint`, `ae-storage`, and `ae-wasm`; `ae-pdf` and `ae-gpu` are at 0.
-Categories are `unwired_export` 40, `needless_clone` 21, `bool_param_flag` 19,
-`swappable_str_params` 9, `unused_needs` 6, `shadowed_param` 4,
-`unmarked_copy` 3, `large_copy_struct` 3, and `clone_in_loop` 1. These
-remaining items are deferred style/performance suggestions in behavior-sensitive
-VM/TLS/QUIC code, adapted test/fuzz harnesses, and deliberate API-shape
-signatures rather than correctness errors. A follow-up lint-cleanup pass is
-pending; refresh the counts after it lands. See
-[TESTING.md](TESTING.md#lint-status) for the cleanup policy.
+`blood lint` reports **0 errors** and **70 findings** (40 warnings and 30
+advice entries; correctness 40, style 27, perf 3) on current main at this
+snapshot. Behavior-neutral cleanup passes T110/T111/T112/T115/T116/T126/T132
+removed all mechanical debt (`ae-pdf` is at 0, `ae-net` at 12 advice-only,
+`ae-js-vm` at 6 advice). All 70 remaining findings are intentional:
+`unwired_export` 40 (21 public fuzz target entry points, 17 `ae-testing`
+public harness/utility exports, 2 `ae-shell-headless` public wrappers) and
+public-API advice (`bool_param_flag` 19, `swappable_str_params` 5,
+`unmarked_copy` 3, `large_copy_struct` 3) left to avoid API churn. Per
+package: `fuzz` 21, `ae-testing` 17, `ae-net` 12, `ae-js-vm` 6,
+`ae-js-bytecode` 3, `ae-layout` 2, `ae-shell-headless` 2, and single advice
+findings in `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`, `ae-runtime`,
+`ae-storage`, and `ae-wasm`; `ae-pdf`, `ae-gpu`, `ae-text`, `ae-codec`, and
+most others are at 0. See [TESTING.md](TESTING.md#lint-status) for policy.
 
 ## Coverage
 

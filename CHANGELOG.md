@@ -412,25 +412,21 @@ module-data wiring closed in T97.
 
 ### Lint cleanup
 
-- T110/T111/T112 behavior-neutral cleanup passes reduced earlier debt (T112
-  cleared `ae-pdf` to 0); T116 cleaned `ae-js-vm` (down to 9 advice findings)
-  and T126 removed `ae-net` needless clones/unused needs. Measured on current
-  main at this snapshot: **106 total findings** (`errors=0`, warnings=43,
-  advice=63; correctness 40, style 41, perf 25). T129's VM/runtime/
-  headless-worker additions and `std.sys.Threads` service propagation account
-  for the increase; a follow-up lint-cleanup pass is pending. Findings are
-  concentrated in `ae-js-vm` (22 advice), `fuzz` (21 warnings), `ae-testing`
-  (20: 17 warnings, 3 advice), `ae-shell-headless` (15: 5 warnings, 10
-  advice), `ae-net` (12 advice), `ae-runtime` (5 advice), `ae-js-bytecode`
-  (3 advice), `ae-layout` (2 advice), with single advice findings in
-  `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`, `ae-storage`, and `ae-wasm`;
-  `ae-pdf` and `ae-gpu` are at 0.
-  Categories are `unwired_export` (40), `needless_clone` (21),
-  `bool_param_flag` (19), `swappable_str_params` (9), `unused_needs` (6),
-  `shadowed_param` (4), `unmarked_copy` (3), `large_copy_struct` (3), and
-  `clone_in_loop` (1).
-  Remaining items are intentional/justified behavior, fuzz/adapted-test, and
-  API-shape findings or deferred style debt tracked in
+- T110/T111/T112/T115/T116/T126/T132 behavior-neutral cleanup passes removed
+  all mechanical debt (`needless_clone`, `clone_in_loop`, `shadowed_param`,
+  `unused_needs`, `unused_fails`, `silent_catch`, `while_push_grow`,
+  `swappable_str_params` in private helpers, etc.); T112 cleared `ae-pdf` to
+  0. Measured on current main at this snapshot: **70 total findings**
+  (`errors=0`, warnings=40, advice=30; correctness 40, style 27, perf 3).
+  All 70 are intentional: `unwired_export` (40 warnings: 21 public fuzz target
+  entry points, 17 `ae-testing` public harness/utility exports, and 2
+  `ae-shell-headless` public wrappers) and public-API advice
+  (`bool_param_flag` 19, `swappable_str_params` 5, `unmarked_copy` 3,
+  `large_copy_struct` 3). Per package: `fuzz` 21, `ae-testing` 17, `ae-net`
+  12, `ae-js-vm` 6, `ae-js-bytecode` 3, `ae-layout` 2, `ae-shell-headless` 2,
+  with single advice findings in `ae-css`, `ae-dom`, `ae-js-syntax`,
+  `ae-paint`, `ae-runtime`, `ae-storage`, and `ae-wasm`; `ae-pdf`, `ae-gpu`,
+  `ae-text`, `ae-codec`, and most others are at 0. See
   [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ### Complete coverage
@@ -533,9 +529,9 @@ module-data wiring closed in T97.
 - `blood check` — `ok: check` (whole workspace).
 - `blood test` — `ok listed=0 picked=4470 executed=4470 passed=4470 failed=0 skipped=4 refused=0`.
 - `blood test fuzz --fuzz 8` — picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0 — 20 seeded targets × 8 cases; 56 non-seeded tests skipped in fuzz mode.
-- `blood lint --json` — `count=106 errors=0 warnings=43 advice=63` (exit 1;
-  a follow-up lint-cleanup pass is pending); intentional/deferred findings
-  documented in [docs/TESTING.md](docs/TESTING.md#lint-status).
+- `blood lint --json` — `count=70 errors=0 warnings=40 advice=30` (exit 1;
+  all intentional public test/fuzz-export and API-shape findings documented
+  in [docs/TESTING.md](docs/TESTING.md#lint-status)).
 - `blood run xtask -- status` — status audit passed: 0 violations (workspace
   membership, relative links in `STATUS.md`/`README.md`, numeric test-count
   claims).
@@ -574,8 +570,8 @@ module-data wiring closed in T97.
 - Opt-in Linux seccomp/Landlock bridge is cross-compiled but not live-verified
   on a Linux kernel; default Linux sandbox enforcement remains
   `PR_SET_NO_NEW_PRIVS`.
-- Lint debt remains at 106 findings (0 errors; 43 warnings, 63 advice),
-  deferred to focused per-package cleanup.
+- Lint debt remains at 70 intentional findings (0 errors; 40 warnings,
+  30 advice) covering public test/fuzz exports and API-shape advice.
 - Native Linux verification of Blood Engine is not recorded for this release.
 
 [0.1.0]: https://github.com/robzilla1738/aux-engine

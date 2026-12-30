@@ -1128,9 +1128,9 @@ crate that the port preserves deliberately:
 5. Validate opt-in Linux seccomp/Landlock enforcement on a live Linux kernel
    and record results; keep the default `PR_SET_NO_NEW_PRIVS` warning accurate.
 6. Continue focused per-package `blood lint` cleanup on behavior-sensitive code
-   and non-test source from the current 106 findings (`errors=0`, 43 warnings,
-   63 advice; measured on current main at this snapshot, with a follow-up
-   cleanup pending; see [TESTING.md](TESTING.md#lint-status)).
+   and non-test source from the current 70 intentional findings (`errors=0`,
+   40 warnings, 30 advice; measured on current main at this snapshot; see
+   [TESTING.md](TESTING.md#lint-status)).
 7. Re-validate clean-room parsers/codecs against pinned Rust corpora where
    feasible (url/IdnaTestV2, WPT CSS syntax/selectors/cascade, html5lib, MIME
    types, encoding, codec/text/PDF fixtures) and record results in package

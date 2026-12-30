@@ -35,9 +35,10 @@ this tree.
   - `blood test fuzz --fuzz 8` — 20 seeded fuzz targets pass (8 cases each);
     56 non-seeded tests skip in fuzz mode (`picked=20 executed=20 passed=20
     failed=0 skipped=56 refused=0`)
-  - `blood lint --json` — 0 errors, 43 warnings,
-    63 advice findings (106 total; exit 1; deferred style/perf/API-shape
-    debt; see [docs/TESTING.md](docs/TESTING.md#lint-status))
+  - `blood lint --json` — 0 errors, 40 warnings,
+    30 advice findings (70 total; exit 1; all intentional public test/fuzz
+    exports and API-shape advice; see
+    [docs/TESTING.md](docs/TESTING.md#lint-status))
 
 Exact counts for a local run may differ with caching; see
 [docs/STATUS.md](docs/STATUS.md) for how the snapshot was taken.
@@ -393,25 +394,23 @@ Key differences and gaps are:
   parity tool, not a replacement for the Rust libFuzzer workspace.
   `blood test fuzz --fuzz 8` runs all 20 seeded targets for 8 cases each and
   skips 56 non-seeded tests.
-- **Lint debt.** `blood lint --json` reports 0 errors but 106 findings
-  (43 warnings, 63 advice; exit 1) on current main at this snapshot. Earlier
-  T110/T111/T112/T115/T116/T126 cleanup passes reduced debt (T112 cleared
-  `ae-pdf` to 0, T116 cleaned `ae-js-vm`, and T126 removed `ae-net` needless
-  clones/unused needs); T129's additional VM/runtime/headless-worker and
-  `std.sys.Threads` service changes account for the current total. Current
-  concentration: `ae-js-vm` (22 advice), `fuzz` (21 warnings), `ae-testing`
-  (20: 17 warnings, 3 advice), `ae-shell-headless` (15: 5 warnings, 10
-  advice), `ae-net` (12 advice), `ae-runtime` (5 advice), `ae-js-bytecode` (3
-  advice), `ae-layout` (2 advice), with single advice findings in `ae-css`,
-  `ae-dom`, `ae-js-syntax`, `ae-paint`, `ae-storage`, and `ae-wasm`, and
-  `ae-pdf`/`ae-gpu` at 0. Leading categories are `unwired_export` (40),
-  `needless_clone` (21), `bool_param_flag` (19), `swappable_str_params` (9),
-  `unused_needs` (6), `shadowed_param` (4), `unmarked_copy` (3),
-  `large_copy_struct` (3), and `clone_in_loop` (1). Remaining findings are
-  deferred style/perf suggestions in behavior-sensitive VM/TLS/QUIC code,
-  adapted tests/fuzz harnesses, and API-shape choices, not errors; a
-  follow-up lint-cleanup pass is pending and counts will be refreshed after it
-  lands. See [docs/TESTING.md](docs/TESTING.md#lint-status).
+- **Lint debt.** `blood lint --json` reports **0 errors** and **70 findings**
+  (40 warnings, 30 advice; exit 1) on current main at this snapshot. Behavior-
+  neutral cleanup passes T110/T111/T112/T115/T116/T126/T132 removed all
+  mechanical debt (`needless_clone`, `clone_in_loop`, `shadowed_param`,
+  `unused_needs`, `unused_fails`, `silent_catch`, `while_push_grow`, etc.;
+  `ae-pdf` is at 0, `ae-net` has 12 advice-only findings, `ae-js-vm` 6). The
+  remaining 70 are intentional: `unwired_export` (40 warnings: 21 public fuzz
+  target entry points, 17 `ae-testing` public harness/utility exports, and 2
+  `ae-shell-headless` public wrappers) plus public-API advice
+  (`bool_param_flag` 19, `swappable_str_params` 5, `unmarked_copy` 3,
+  `large_copy_struct` 3) kept to avoid churn. By tier: correctness 40, style
+  27, perf 3. Per package: `fuzz` 21, `ae-testing` 17, `ae-net` 12,
+  `ae-js-vm` 6, `ae-js-bytecode` 3, `ae-layout` 2, `ae-shell-headless` 2, and
+  single advice findings in `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`,
+  `ae-runtime`, `ae-storage`, and `ae-wasm`; `ae-pdf`, `ae-gpu`, `ae-text`,
+  `ae-codec`, and most others are at 0. See
+  [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ## License
 
