@@ -1,10 +1,11 @@
-# ae-net Blood port status (T30b + T76 + T81)
+# ae-net Blood port status (T30b + T76 + T81 + T85)
 
-This edition keeps the 196 pre-existing tests passing, retains T76's 227
-tests, and now runs **240 tests** (240 passed in `blood test crates/ae-net`).
-It materially closes TLS resumption/0-RTT, client-certificate, X.509
-revocation/trust-loader, and QUIC state-machine gaps versus the Rust crate
-while remaining an unaudited, non-production implementation.
+This edition keeps the pre-existing tests passing, retains T76/T81 coverage,
+and now runs **254 tests** (254 passed in `blood test crates/ae-net`). T85
+materially closes live TLS resumption plumbing, OCSP responder verification,
+IDNA/validity/RSA-PSS details, QUIC 0-RTT/ECN/path/migration/CID gaps, and
+HTTP/3 control/push/dynamic-QPACK gaps while remaining an unaudited,
+non-production implementation.
 
 > **Security warning:** Blood's `std.crypto`, `ae.storage.crypto`, and this TLS
 > and QUIC stack are early, **unaudited**, and not ready for production. Do not
@@ -15,148 +16,118 @@ while remaining an unaudited, non-production implementation.
 > not trust-anchor authentication. The TLS and QUIC implementations are not
 > interoperability-tested against external stacks.
 
-## Implemented in T81 (in addition to T76/earlier work)
+## Implemented in T85 (in addition to T81/T76/earlier work)
 
-### TLS live resumption, PSK, 0-RTT, and client certificates
-- `TlsSessionTicket` and stateful `TlsTicketStore`; `ServerConfig.with_session_tickets(lifetime,
-  max_early_data_size)`; server `server_with_tickets(...)`; server issues
-  `NewSessionTicket` messages after the handshake (including the `early_data`
-  extension carrying `max_early_data_size`) and client processes them post-
-  handshake into stored tickets.
-- Client offers a stored ticket via `ClientConfig.with_session_ticket`,
-  computes the RFC 8446 §4.2.11 PSK binder over the truncated ClientHello,
-  and offers `early_data` when the ticket allows 0-RTT. Server validates
-  ticket freshness/suite/ALPN and the binder in constant time, selects PSK in
-  ServerHello, skips Certificate/CertificateVerify, derives PSK-based
-  handshake secrets (`tls13_handshake_secrets_psk_suite`), accepts
-  `early_data` into EncryptedExtensions, and derives matching client early
-  traffic secrets. Unknown, expired, or tampered tickets fall back to a full
-  certificate handshake.
-- Client authentication: `ServerConfig.with_client_auth(roots)` /
-  `with_optional_client_auth(roots)` send CertificateRequest and verify the
-  client Certificate/CertificateVerify chain with clientAuth EKU via
-  `x509_verify_client_certificate`. `ClientConfig.with_client_certificate`
-  sends Certificate/CertificateVerify/Finished in the correct order. The
-  non-random `std.sys.Random`-free client path signs Ed25519 client certs;
-  RSA-PSS/ECDSA client-certificate signing requires the Random capability and
-  is not wired into `HttpClient.fetch` (which keeps its capability row).
-- P-521 server CertificateVerify signing/verification (`ecdsa_secp521r1_sha512`,
-  66-byte DER↔raw conversion, `TLS_GROUP_SECP521R1` SPKI recognition) with new
-  P-521 fixture tests.
+### TLS / X.509
+- Live cross-connection resumption over TCP: `ServerConnection` now owns a
+  `TlsTicketStore`, accepts a shared store via `with_ticket_store`, exposes
+  `ticket_store`/`take_ticket_store`. `ServerConfig.with_time` supplies ticket
+  timestamp authority. Post-handshake NewSessionTicket messages are sealed
+  under application traffic keys after the handshake. `ClientConnection`
+  exposes `receive_session_tickets`, `take_session_tickets`,
+  `take_ticket_store`, `psk_selected`, `early_data_offered`,
+  `early_data_accepted`, and `early_traffic_secret`; a loopback test drives two
+  real TCP handshakes where the second resumes via PSK with early data accepted.
+- OCSP responder signature verification: parsed responses retain raw
+  `tbsResponseData`, signature algorithm/parameters/signature, and optional
+  embedded responder certificates. `x509_verify_ocsp_response_signature` and
+  `x509_verify_ocsp_response` verify RSA-PKCS1/RSA-PSS/ECDSA/Ed25519 (using
+  embedded certs authorized by the issuer when present);
+  `x509_ocsp_cert_status` now fails closed on invalid responder signatures.
+- IDNA/punycode host handling: `server_name` normalizes via
+  `ae.url.domain_to_ascii` (UTS #46) and certificate DNS matching normalizes
+  Unicode hosts/patterns with punycode.
+- Exact calendar-day validity bounds: `x509_validate_civil_time`,
+  `x509_is_leap_year`, and `x509_days_in_month` reject impossible dates such
+  as Feb 29 in non-leap years, Feb 30, Apr 31, hour 24, and second 60.
+- RSA-PSS parameter inference and SPKI OID: omitted hash/MGF1/salt values are
+  inferred (hash defaults to MGF1 hash or SHA-256, MGF1 matches hash, salt
+  defaults to hash output length; explicit salt accepted). `id-RSASSA-PSS`
+  SPKI keys are parsed into RSA public keys, `tls_hs_spki_is_rsa_pss` is
+  exposed, default signature algorithms include `rsa_pss_pss_*`, and
+  CertificateVerify plus X.509 signature verification accept PSS SPKI keys.
+- Random-free client certificate signing now covers **RSA-PSS** via a seeded
+  deterministic EMSA-PSS signer (`tls13_sign_rsa_pss_seeded`,
+  `tls13_sign_certificate_verify_seeded`) using the configured client entropy
+  seed, alongside Ed25519. Added generated RSA client-certificate fixtures and
+  a full client-auth handshake test. ECDSA client signing remains on the
+  Random-requiring path.
+- Zeroization helpers: `tls_zeroize_bytes`, `tls_zeroize_byte_vecs`,
+  `TlsSessionTicket.zeroize`, `TlsTicketStore.zeroize` (explicit, because
+  Blood has no destructors).
 
-### X.509 trust loaders and revocation
-- `x509_pem_decode_blocks` / `x509_parse_pem_certificates` production PEM
-  parsing; `RootCertStore.from_der`/`from_pem`/`add_der`/`add_pem`;
-  `client_config_with_pem_roots`; `TrustStoreProvider` +
-  `client_config_with_trust_provider`; `platform_trust_store_roots` /
-  `client_config_with_platform_trust_store` reading standard OS PEM bundles
-  (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
-  `/etc/ssl/cert.pem`) with fail-closed behavior.
-- DER CRL parser (`x509_parse_crl`) and OCSP response parser
-  (`x509_parse_ocsp_response`) supporting OCSP BasicResponse SingleResponse
-  CertID/status (good/revoked/unknown) with SHA-1/SHA-256/SHA-384/SHA-512
-  CertID hashes. CRL signature, issuer, validity window, serial matching, and
-  OCSP CertID/freshness/status checks are exposed; `X509RevocationMaterial`
-  and `x509_verify_server_certificate_with_revocation` integrate CRL/OCSP
-  material into chain verification alongside the existing callback/serial
-  hooks.
-- Intermediate CA name-constraint enforcement: a CA's constraints are now
-  checked against subordinate intermediate certificates' subjectAltName
-  DNS/IP entries as well as the leaf (`x509_name_constraints_permit_subject`).
+### QUIC
+- 0-RTT packets: `QuicConnection` derives 0-RTT keys from TLS early traffic
+  secrets (client uses offered ticket suite before ServerHello), emits
+  long-header 0-RTT packets for pending application stream data, and servers
+  process 0-RTT packets only when early data is accepted. Added
+  `server_with_tickets`, early-data/PSK/ticket getters, and a loopback test
+  sending `0rtt-data` before the handshake completes.
+- ECN: outgoing codepoint configuration (`with_ecn_codepoint`) and
+  `quic_connection_take_transmits_ecn` return per-datagram ECN codepoints;
+  incoming ECN marks (`handle_datagram_*_ecn`) accumulate per-space ECT(0)/
+  ECT(1)/CE counts, ACK_ECN frames are emitted, and CE events drive congestion
+  response.
+- Path migration and per-path anti-amplification: `observe_peer_address`
+  starts validation with a PATH_CHALLENGE and resets per-path byte counters;
+  `QuicServerEndpoint.handle_datagram` challenges packets from a changed
+  source address and switches the validated remote after PATH_RESPONSE.
+  Per-path 3x amplification limit is enforced alongside connection-wide
+  accounting.
+- Stream priority scheduling (`stream_set_priority`, `stream_priority`) orders
+  pending STREAM frames by priority; proactive `MAX_STREAMS` granting
+  (`with_stream_grant_window`, `grant_streams`) advances local limits and
+  queues updates; multi-CID active-limit rotation (`rotate_issue`,
+  `set_active_cid_limit`, `local_connection_ids`) retires older local CIDs and
+  peers emit RETIRE_CONNECTION_ID.
+- Retransmission remains the compact stored-payload frame requeue mechanism
+  (non-ACK frames retained per sent packet); no external QUIC interop tests.
 
-### QUIC state-machine improvements
-- Stream-count limits: configurable `peer_*`/`local_*` bidi/uni limits
-  (`QuicConnection.with_stream_limits`), enforcement in `open_bi`/`open_uni`,
-  incoming STREAM/RESET_STREAM stream-limit errors, and `MAX_STREAMS` updates
-  (rejecting decreases).
-- RESET_STREAM/STOP_SENDING semantics: `stream_stop_sending`, local/remote
-  reset codes, final-size consistency checks, STOP_SENDING triggers a queued
-  RESET_STREAM with the received error code, and reset streams reject reads/
-  writes.
-- Path validation basics: `initiate_path_validation` queues PATH_CHALLENGE,
-  matching PATH_RESPONSE switches `remote()`/`validated_remote()` and records
-  a consumable validation result; PATH_CHALLENGE replies with PATH_RESPONSE.
-- Anti-amplification: received/sent byte accounting; unvalidated servers are
-  limited to 3x received bytes in flush, lifted by Retry/NEW_TOKEN validation
-  or handshake completion. Per-space discard drops Initial/Handshake state
-  after handshake confirmation (late packets in discarded spaces are ignored).
-- NEW_TOKEN: issue (`quic_new_token_issue`, `QuicConnection.issue_new_token`),
-  receive/storage (`take_new_tokens`), versioned validation
-  (`quic_new_token_validate`), Initial token reuse (`with_initial_token`), and
-  server-endpoint acceptance without Retry when a valid NEW_TOKEN is supplied.
-- Stateless reset: `quic_build_stateless_reset` / `quic_is_stateless_reset`
-  with constant-time token checks; connections detect peer reset tokens from
-  NEW_CONNECTION_ID or explicit registration and close; server endpoint emits
-  a stateless reset for unknown short-header CIDs.
-- Multi-CID server endpoint dispatch: existing connections are matched by
-  local CID (long-header DCID or short-header prefix) before remote fallback,
-  allowing colocated/migrated addresses to route correctly; NEW_CONNECTION_ID
-  reset tokens are tracked.
-- Automatic 1-RTT key-phase rotation policy (`with_key_phase_limit`, default
-  1000 packets; `rotate_keys`, `key_phase`) with receiver flip handling.
-- RFC 9002 additions: persistent-congestion detection on ACK/timeout resets
-  congestion state, ECN CE increases drive congestion-event window reduction
-  in ACK_ECN, and timeout persistent events are counted/exposed.
-
-### HTTP/3 over protected QUIC
-- New `h3_protected.blood` wires RFC 9114 frames and RFC 9204 static-mode
-  QPACK over protected QUIC streams: client control/QPACK stream setup,
-  SETTINGS validation on the server, request/response encode/decode with
-  pseudo-header extraction, DATA framing, and stream FIN handling.
-- Loopback test drives a full TLS 1.3-over-QUIC handshake, opens HTTP/3
-  streams, sends a POST and a GET request, asserts QPACK headers/body and
-  that request path bytes are not present in plaintext on the protected 1-RTT
-  wire. The legacy in-memory `QuicDriver.connect` / `LoopbackPair.pump`
-  path remains for existing tests.
-
-### WPT-like rows
-- Expanded the tracked `fetch/api/redirect/redirect-method.any.js` rows in
-  `wpt_fetch_rows.blood` from 3 to all 4 methods (including `TESTING`), adding
-  5 more status/method rows (20 total in that group).
+### HTTP/3
+- Control-stream tracker (`H3ControlTracker`) parses SETTINGS/GOAWAY/
+  MAX_PUSH_ID updates; `h3_send_goaway` and `h3_send_max_push_id` queue frames.
+- Request cancellation via `h3_client_cancel_request`/`h3_server_cancel_request`
+  (RESET_STREAM); `h3_server_receive_requests` skips reset streams.
+- Server push basics: `h3_server_send_push` writes PUSH_PROMISE and a
+  server-initiated unidirectional push stream with response HEADERS/DATA;
+  `h3_client_read_response` records push IDs and `h3_client_receive_push`
+  decodes a push stream.
+- Dynamic QPACK integration: `H3DynamicEndpoint` sessions
+  (`h3_client_start_dynamic_session`, `h3_server_start_dynamic_session`,
+  `h3_learn_peer_streams`) encode/decode dynamic table fields over HTTP/3
+  encoder/decoder streams, with dynamic client request/server response
+  helpers and a protected QUIC loopback test.
 
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
-- Live resumption is implemented in the handshake state machine and loopback
-  tests; `ServerConnection`/`ClientConnection` TCP wrappers do not yet expose
-  ticket store extraction/injection for multi-connection live resumption.
-- No QUIC 0-RTT packet transmission; TLS-level 0-RTT early-data secret and
-  acceptance are tested via TLS record keys, and QuicConnection does not send
-  or process 0-RTT packets.
-- Client-certificate signing on the `std.sys.Random`-free path supports
-  Ed25519 only; RSA-PSS/ECDSA client certs would require propagating Random
-  through the client capability row (not done to keep `HttpClient.fetch`'s
-  row unchanged).
-- No native platform keychain access (no FFI); only standard PEM bundle paths
-  and the `TrustStoreProvider` abstraction. Server-side client-auth revocation
-  material hooks are not exposed on `ServerConfig` (uses default verify
-  options); client-side verification supports `X509RevocationMaterial`.
-- OCSP responses are parsed and status/CertID/freshness checked, but OCSP
-  responder signatures are not cryptographically verified. CRL/OCSP tests use
-  generated fixtures; IDNA/punycode remains absent; timestamps still validate
-  field ranges rather than exact calendar-day bounds.
-- RSA-PSS certificate params still require explicit hash + matching MGF1; no
-  rsaPSS SPKI OID; no client certificate EKU policy options beyond clientAuth.
-- Key material in `Vec<u8>` is not automatically zeroized on drop (Blood has
-  no destructors); `TlsTrafficKeys.zeroize` is explicit. Crypto remains
-  unaudited.
+- No native platform keychain access (no FFI); only PEM bundle paths and
+  `TrustStoreProvider`. Server-side client-auth revocation material hooks are
+  not exposed on `ServerConfig`.
+- ECDSA client-certificate signing still requires `std.sys.Random` and is not
+  wired through the Random-free `HttpClient.fetch` path (Ed25519 and seeded
+  RSA-PSS are). Seeded RSA-PSS uses caller entropy-seed derivation, unaudited.
+- TCP wrappers do not emit 0-RTT application records before handshake
+  completion (TLS early_data negotiation is exposed on connections).
+- CRL/OCSP/PSS fixtures are generated locally; no external interop tests.
 
 ### QUIC
 - Still a compact protected state machine rather than full RFC 9000/9001/9002:
-  no 0-RTT packets, no peer address migration on the server side (client path
-  validation switches remote after PATH_RESPONSE; endpoint routes by CID but
-  does not emit PATH_CHALLENGE for a changed source address), no ECN outgoing
-  codepoint marking, no full anti-amplification per-path accounting, no
-  retransmission of frame-level pending data beyond stored packet payloads,
-  no complete stream priority/STOP_SENDING receive-drain control, no
-  MAX_STREAMS proactive granting notifications, no complete CID retirement/
-  active-limit rotation on endpoint, and no interop tests against external
-  QUIC stacks.
-- HTTP/3 protected adapter (`h3_protected.blood`) is request/response
-  focused: no server push, GOAWAY, cancellation, dynamic QPACK, or
-  `HttpClient` integration; legacy in-memory HTTP/3 path still exists.
+  retransmission requeues stored non-ACK frame payloads rather than a full
+  frame-level metadata/priority retransmission ledger; transport-parameter
+  negotiation of stream/CID limits is still explicit API configuration;
+  no external interop tests against independent QUIC stacks.
+- 0-RTT rejection fallback does not yet resend client stream data as 1-RTT
+  after server rejection.
+
+### HTTP/3
+- Protected HTTP/3 adapter still lacks `HttpClient` integration (fetch remains
+  HTTP/1.1 and HTTP/2 over TCP/TLS); no full independent stream state machines,
+  push cancellation, or legacy in-memory HTTP/3 removal.
+- QPACK dynamic integration is functional and tested in both request and
+  response directions but lacks capacity/blocked-stream backpressure controls.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net`: 240 listed, 240 passed, 0 failed/skipped/refused
-- `blood check` workspace: clean (see commit verification)
+- `blood test crates/ae-net`: 254 listed, 254 passed
+- `blood check` workspace: clean
