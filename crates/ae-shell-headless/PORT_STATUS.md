@@ -61,23 +61,26 @@ behavior.
    from script during evaluation):
    - `focus_tests.blood`: `ae.dom.Document.focus_element` / `set_focus_visible` +
      `render_live_document`.
-   - `fieldset_tests.blood`, `cssom_view_tests.blood`: `RuntimeDomHost`
-     `bounding_client_rect` / `client_rects` / `computed_property_value`, and
-     shell `resolve_styles` / `layout_page_with_frames` / `rasterize_document_image`
-     where the runtime viewport (fixed 1024x768) cannot express the test's
-     96 px media query or needs layout-backed `getBoundingClientRect`.
+   - `fieldset_tests.blood` (flex/distributed mutations), `cssom_view_tests.blood`:
+     `RuntimeDomHost` `bounding_client_rect` / `client_rects` /
+     `computed_property_value`, and shell `resolve_styles` /
+     `layout_page_with_frames` / `rasterize_document_image` for scripts that
+     mutate and read inside one evaluation; the static scripted fieldset legend
+     cases now run through the layout handler directly. `runtime_view_for` now
+     passes the render viewport size to the runtime view so 96 px media queries
+     match paint.
    - `control_tests.blood`, `shadow_stylesheets_tests.blood`,
-     `replaced_tests.blood`, `shadow_render_tests.blood` (generated-text case):
-     live `ae.dom.Document` with `set_control_value` / attribute and stylesheet
-     disabled mutations, then `rasterize_document_image`. Scripted equivalents
-     for dynamic inline scripts, shadow `StyleSheetList`/`CSSStyleSheet`,
-     `onload` style mutation, replaced-content CSSOM edits, textarea
-     `appendChild`, closed shadow-root painting, nested frame child viewports,
-     and deferred/dynamic external scripts are ported in
+     `replaced_tests.blood`, `focus_tests.blood`: live `ae.dom.Document` with
+     `set_control_value` / focus / attribute and stylesheet disabled mutations,
+     then `rasterize_document_image`. Scripted equivalents for dynamic inline
+     scripts, shadow `StyleSheetList`/`CSSStyleSheet`, `onload` style mutation,
+     replaced-content CSSOM edits, textarea `appendChild`, closed shadow-root
+     painting and hit retargeting, nested frame child viewports, and
+     deferred/dynamic external scripts are ported in
      `scripted_dom_tests.blood`/`replaced_tests.blood`/`shadow_render_tests.blood`.
-   Remaining script-dependent gaps are listed below (synchronous layout-backed
-   geometry and cascade-aware `getComputedStyle` for arbitrary scripted reads,
-   and `Element.animate` timeline playback beyond explicit seeks). Nested
+   Remaining script-dependent gaps are listed below (same-evaluation mutation
+   followed by a layout read, `Element.animate` timeline playback beyond
+   explicit seeks, and full glyph-coverage font checks). Nested
    frame `contentDocument`/`contentWindow.document` access and parent
    `load` dispatch are wired through `ae.runtime.WindowProxy.install_nested_frame_documents`
    / `frame_document_html` for loaded `iframe`/`object` children. CSS transition
@@ -107,20 +110,23 @@ behavior.
   the active `OpenedLoader`/`NetLoader`; dynamically inserted external classic
   scripts are fetched through the same loader and drained in order. Remaining
   limits are:
-  - **No general synchronous layout-backed geometry or full cascade styles in
-    script.** `getComputedStyle` covers inline, UA, and `list-style-image`
-    author/animation cascade declarations; other properties still do not read
-    the shell cascade. `document.elementFromPoint` still returns `null` during
-    script evaluation, and geometry getters (`getBoundingClientRect`,
-    `offset*`, `client*`) are bound from host layout only at font-settlement
-    time (enough for `document.fonts.ready` layout checks) rather than on every
-    scripted read. The current `ae-js-vm` tree has no synchronous layout-query
-    host handler API to wire (the layout-query work is tracked separately in
-    the VM package), so this still blocks layout-backed
-    `document.elementFromPoint` assertions and arbitrary script-time geometry.
-    Closed-shadow hit retargeting is covered host-side by `ae-runtime`'s hit
-    test suite and the closed script root painting case is ported in
-    `shadow_render_tests.blood`.
+  - **Layout-backed script reads use a per-evaluation host snapshot.** The
+    runtime installs `ae.runtime.layout_host_query` through
+    `Realm.set_layout_handler` and rebuilds one host layout snapshot before
+    script/event/timer/frame evaluations that mention geometry, hit testing,
+    CSSOM, viewport, or font APIs. Static scripted `getBoundingClientRect` /
+    `getClientRects` / `offset*` / `client*` / `getComputedStyle` /
+    `elementFromPoint` / `elementsFromPoint` (with closed-shadow retargeting
+    after a prior evaluation), viewport metrics, `document.fonts.check` family
+    checks, and `document.fonts.ready` settlement work through the handler.
+    Remaining limits: a mutation made and then read inside the *same* script
+    evaluation observes the snapshot taken before that evaluation (the next
+    host sync refreshes it), so the host-level `cssom_view` linked-styles test
+    and flex/distributed fieldset mutation cases stay adapted; scripts using
+    `Element.animate` / `listStyleImage` keep the VM animation fallback rather
+    than the layout handler so paused animation sampling stays live; and
+    `document.fonts.check` is a family/generic availability check, not full
+    glyph-coverage shaping.
   - **Nested frame script bridge is a document-mutation bridge, not a full
     child realm.** Loaded `iframe`/`object` children (including `srcdoc`, file,
     and HTTP sources) expose script-visible `contentDocument` and
@@ -251,7 +257,8 @@ and keeping the maintenance helper as an `@skip` test.
   certification smoke test.
 - 17 shadow render tests in `shadow_render_tests.blood` (static/shadow-tree
   cases including the three `:has-slotted` cases, the closed script root
-  painting case, and the host-adapted generated-text/dynamic-rules case).
+  painting and follow-up-script hit-retargeting case, and the scripted
+  generated-text/dynamic-rules case).
 - 7 replaced-content tests in `replaced_tests.blood` (static cases, scripted
   CSSOM `content` and textarea `appendChild` branches, nested `iframe`/`object`
   child viewport rasterization for `src`/`data`/`srcdoc`, display-change
@@ -303,3 +310,8 @@ and keeping the maintenance helper as an `@skip` test.
   is covered host-side for display-change child rasterization, and the scripted
   `f.onload` + `contentWindow.document` mutation case is ported in
   `replaced_tests.blood` through the runtime frame bridge.
+- `cssom_view::linked_styles_and_layout_stay_live_during_script` and the
+  flex/distributed fieldset mutation cases stay host-level because their
+  scripts mutate style and immediately read geometry/`getComputedStyle` inside
+  one evaluation; static scripted reads are covered by the un-adapted
+  fieldset legend tests and `shadow_render` closed-root/generated-text cases.

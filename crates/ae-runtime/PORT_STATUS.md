@@ -18,7 +18,8 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 | `src/dom.rs` snapshot bridge | `dom_sync.blood`, `dom_sync_tests.blood` | Host↔realm snapshot import/export, shadow-root/canvas/form/stylesheet/selection sync, minimal child reconciliation, and nested-frame `contentDocument`/`contentWindow.document` bridge helpers (`install_nested_frame_documents`, `frame_document_html`); 9 scripted end-to-end tests cover mutation, host-import, trusted events, shadow roots, forms, load events, fetch handler pointer, canvas pixels, and frame document mutation. |
 | `src/fetch.rs` bridge | `script_fetch.blood` | Host-driven `window.fetch()` queue for the arena realm: normalizes `Request` fields and headers into pending requests, settles them through `Response` objects with URL/status/headers/body/redirected state, and rejects transport errors with `TypeError`; wired into the headless renderer via `NetLoader.fetch_for_script`. |
 | `src/dom.rs` | `dom.blood` | `RuntimeDomHost` and all `DomHost` methods, handle packing, XML import, style invalidation, shared nested documents/overrides. |
-| `src/dom/hit_test.rs` | `dom/hit_test.blood` | `DocumentView`, `OfflineView`, `FileDocumentView`, CSSOM boxes/metrics, hit testing, intersection clip. |
+| `src/dom/hit_test.rs` | `dom/hit_testing.blood` | `DocumentView`, `OfflineView`, `FileDocumentView` (with configurable CSS viewport), CSSOM boxes/metrics, hit testing, intersection clip, and one-pass layout snapshot helpers. |
+| `src/dom.rs` layout host bridge | `layout_host.blood`, `layout_host_tests.blood` | Stateless `ae.js.vm.Realm` layout-query handler backed by per-node `std.hot` boxes, one host layout pass per evaluation boundary, hit-test/geometry/CSSOM/font queries, and runtime viewport/font-check glue; layout handler tests cover scripted geometry, offsets, styles, viewport, closed-shadow retargeting, cross-evaluation DOM sync, font checks, and `document.fonts.ready` layout settlement. |
 | `src/dom/layout_tree.rs` (+ `controls.rs`, `table_boxes.rs`) | `dom/layout_tree.blood`, `dom/layout_tree/controls.blood`, `dom/layout_tree/table_boxes.blood`, `layout_tree_tests.blood` | Box-tree projection, generated content, run-in fixup, controls, table fixup; all 34 integration tests ported. |
 | `src/dom/replaced.rs` | `dom/replaced.blood` | Image sniff/decode, data URLs, intrinsic sizing and `ReplacedElement`; all 16 unit tests ported. |
 | `src/dom/selectors.rs` | `dom/selectors.blood` | Selector query adapter over `ae-style`/`ae-css`; unit tests ported. |
@@ -69,13 +70,26 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    `install_nested_frame_documents`/`frame_document_html` over arena
    `DOMParser` child documents; the bridge does not expose the full child
    `Window` API or child-realm script execution during parent evaluation.
-   Remaining host seam gaps: general synchronous layout/cascade-backed geometry
-   inside evaluation (`getComputedStyle` over the full shell cascade,
-   `elementFromPoint`, arbitrary script-time rect reads; the current
-   `ae-js-vm` tree exposes no synchronous layout-query hook, so metrics remain
-   bound at font settlement and CSSOM/hit-test suites stay host-level until the
-   VM layout handler API is merged), stateful `ConsoleHost`/`WebStorageHost`
-   callbacks, and transition/animation event dispatch into JS; see
+   Synchronous layout-backed reads now use the merged
+   `ae.js.vm.Realm.set_layout_handler` API: `WindowProxy` builds a layout
+   snapshot from one host `DocumentView` pass before script/event/timer/frame
+   evaluations that mention geometry, hit testing, CSSOM, viewport, or font
+   APIs. Because the VM handler is a stateless function pointer, each
+   `Element`/`Document` realm node is bound to an opaque `std.hot`
+   `LayoutHostBox` handle; the query's own handle identifies the snapshot entry
+   and real host handles are translated on export. Static scripted
+   `getBoundingClientRect`/`offset*`/`client*`, `getComputedStyle`,
+   `elementFromPoint`/`elementsFromPoint` (including closed-shadow retargeting
+   after a prior evaluation), viewport metrics, `document.fonts.check` family
+   checks, and `document.fonts.ready` settlement work end-to-end. Remaining
+   host seam gaps: mutations made and then read inside one script evaluation
+   observe the snapshot taken before that evaluation (the next host
+   sync/evaluation refreshes it); scripts using `Element.animate` /
+   `listStyleImage` keep the VM animation fallback rather than the layout
+   handler so paused animation sampling stays live; `FontCheck` is a family /
+   generic availability check rather than full glyph-coverage shaping; stateful
+   `ConsoleHost`/`WebStorageHost` callbacks and transition/animation event
+   dispatch into JS remain; see
    `ae-js-vm/PORT_STATUS.md` for the full platform gap list.
 3. **`DocumentRef` API shape.** Rust `Rc<RefCell<Document>>` borrow guards are
    replaced by the index token and callback/`view` accessors above;
@@ -103,11 +117,14 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 ## Verification status
 
 - `blood check crates/ae-runtime` — ok
-- `blood test crates/ae-runtime` — 233 picked / 233 passed / 0 failed / 0
+- `blood test crates/ae-runtime` — 239 picked / 239 passed / 0 failed / 0
   skipped (all 223 Rust reference test functions are represented; the
-  `zz_scratch::dump_run_in` debug helper is omitted, and 10 added Blood tests
-  cover scripted DOM sync/bridge flows including nested-frame document access;
-  layout/replaced/selector/style/stylesheet/SVG suites are ported directly)
+  `zz_scratch::dump_run_in` debug helper is omitted, 10 added Blood tests
+  cover scripted DOM sync/bridge flows including nested-frame document access,
+  and 6 layout handler tests cover synchronous scripted geometry, hit testing,
+  CSSOM styles, viewport, closed-shadow retargeting, cross-evaluation DOM sync,
+  font checks, and font-ready layout settlement; layout/replaced/selector/
+  style/stylesheet/SVG suites are ported directly)
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-runtime` — advisory/warning suggestions only (mostly
   needless string-literal clones and minor style advice); no lint errors
