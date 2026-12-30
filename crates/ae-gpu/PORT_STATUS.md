@@ -127,19 +127,31 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 - **Native Vulkan graphics/texture features remain unimplemented:** matching
   the Rust crate's compile-time milestone, Vulkan render pipelines, textures,
   texture upload/readback, and render-pass execution return the same typed
-  errors instead of being implemented. Vulkan compute over real drivers is
-  implemented in the bridge/native API but not live-verified on this host.
-- **No live Linux Vulkan verification:** development runs on macOS arm64 with
-  no Linux Vulkan loader/device. Verified: `vulkan_bridge.c` compiles cleanly
-  with `-std=c11 -Wall -Wextra -Werror` for Linux x86-64 and Linux arm64
-  (`zig cc`) and for macOS (clang); the macOS stub symbols link through Blood
-  and are exercised by tests; pure Vulkan mapping/validation/SPIR-V checks and
-  typed-error mapping tests pass. Untested/unverified: actual `dlopen` of
-  `libvulkan.so.1`, instance/physical/logical device creation, VkFormat/usage
-  acceptance by a driver, SPIR-V module/pipeline creation on a driver,
-  buffer mapping/flush/invalidate on coherent and non-coherent memory,
-  descriptor updates, command submission, queue wait, and resource teardown
-  against a live Vulkan driver. No live Vulkan behavior is claimed.
+  errors instead of being implemented. The milestone errors were live-checked
+  on a real device at runtime (see Verification).
+- **Live Linux Vulkan verification (aarch64 Linux + lavapipe):** in a Docker
+  Desktop arm64 container (LinuxKit kernel 6.12.76, Debian trixie) with
+  `libvulkan1` and `mesa-vulkan-drivers` (lavapipe), a cross-built Blood probe
+  running with `VulkanFfi` created a native `VulkanDevice` through the real
+  `libvulkan.so.1`, created a shader module from glslang-validated SPIR-V,
+  built a compute pipeline, allocated/wrote/read a host-visible storage
+  buffer, dispatched a compute shader, and read back the written value `42`.
+  The same probe confirmed `create_render_pipeline` returns typed
+  `PipelineCreation` and `create_texture` returns typed `ResourceCreation`
+  from the live device. Resource release ran on the success path. The
+  portable `Device.new(BackendKind.Vulkan)` also created a live lavapipe device
+  and compiled a WGSL shader module through `ae-shader`.
+- **ae-shader SPIR-V caveat (outside ae-gpu):** driving a portable
+  `Device.compile_wgsl` shader to `vkCreateComputePipelines` on lavapipe
+  returned `VkResult -13` because `ae-shader` emits SPIR-V 1.5 with a
+  storage-buffer interface variable omitted from `OpEntryPoint` (confirmed by
+  `spirv-val`). The native Vulkan bridge succeeds with valid SPIR-V, so this
+  is an `ae-shader` emission gap rather than a bridge/ABI failure.
+- **Remaining live-unverified Vulkan edges:** native x86_64 Vulkan runtime was
+  not run (host is arm64; the x86_64 ELF was built/run under Docker qemu
+  emulation only), non-coherent memory flush/invalidate paths were not forced
+  on lavapipe, and GPU render graphics/texture/render-pass behavior remains the
+  intentional compile-time milestone rather than an implementation.
 - **Usage bits:** Metal texture usage maps `SHADER_READ`/`SHADER_WRITE`/
   `RENDER_TARGET` to Metal usage bits; `COPY_DST`/`COPY_SRC` rely on shared
   storage transfer exactly like the Rust backend. Native Vulkan maps all five
@@ -152,21 +164,41 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 ## Verification
 
 - `blood check crates/ae-gpu` — ok
-- `blood lint crates/ae-gpu` — 0 findings
+- `blood lint crates/ae-pdf crates/ae-gpu crates/ae-sandbox` — 0 findings
 - `blood test crates/ae-gpu` — 37 picked / 37 passed / 0 failed
-  (24 pre-existing tests including live native Metal tests + 10 native Vulkan
-  pure validation/config, bridge-stub, and typed-error mapping tests + 3 new
-  portable `Device` Vulkan unavailable/adapter error-mapping tests)
+- `blood test crates/ae-pdf crates/ae-gpu crates/ae-sandbox` —
+  picked=75 passed=75 failed=0 skipped=0 refused=0 (includes cached results)
 - `blood check` (workspace) — ok
-- `blood test crates/ae-gpu crates/ae-raster crates/ae-compositor crates/ae-webgpu crates/ae-paint crates/ae-shell crates/ae-shell-headless crates/ae-testing` —
-  picked=710 passed=710 failed=0 skipped=0 refused=0
-- `blood test` (workspace) — picked=4412 passed=4412 failed=0 skipped=3
-  refused=0 on macOS arm64 (cached counts vary across reruns)
 - `clang -std=c11 -Wall -Wextra -Werror -c vulkan_bridge.c` (macOS stub path) — ok
 - `zig cc -target x86_64-linux-gnu -std=c11 -Wall -Wextra -Werror -c vulkan_bridge.c` — ok
 - `zig cc -target aarch64-linux-gnu -std=c11 -Wall -Wextra -Werror -c vulkan_bridge.c` — ok
-- Verified on macOS arm64 host: workspace typecheck, portable Vulkan typed
-  unavailable/validation/error mapping tests, test suite, C bridge compile
-  (macOS stub + Linux x86-64/aarch64 cross-compile). Unverified: live Linux
-  `libvulkan.so.1` runtime/device/pipeline dispatch (no Linux Vulkan runtime on
-  this host).
+- **Cross-target Blood builds (macOS arm64 host → Linux ELF):**
+  plain `blood build cli --target x86_64-unknown-linux-gnu` compiles all
+  Blood objects but fails at link because the host has no Linux glibc sysroot
+  (`ld.lld: cannot open Scrt1.o/crti.o/... -lc`) and Blood emits clang flags
+  that zig's driver must translate. With a `BLOOD_CC` wrapper named
+  `x86_64-unknown-linux-gnu-clang` (and `aarch64-unknown-linux-gnu-clang`)
+  that invokes `zig cc --target=x86_64-linux-gnu` (or
+  `aarch64-linux-gnu`), maps `-march=x86-64-v3` to `-mcpu=x86_64_v3` (drops
+  `-march` on aarch64), and filters `--`, `-Wl,--no-dependent-libraries`,
+  `-Wl,--push-state`, `-Wl,--pop-state`, `-Wl,--icf=safe`, and
+  `-Wl,-z,nopack-relative-relocs`:
+  - `blood build cli --target x86_64-unknown-linux-gnu -o cli` — ok,
+    ELF 64-bit x86-64 dynamic executable; runs under Docker qemu emulation and
+    prints the headless CLI usage.
+  - `blood build crates/ae-shell --target x86_64-unknown-linux-gnu -o shell` —
+    ok, ELF x86-64; Blood itself preprocessed/compiled `metal_bridge.c` and
+    `vulkan_bridge.c` for the Linux target and linked them.
+  - `blood build cli --target aarch64-unknown-linux-gnu -o cli-arm` — ok,
+    ELF ARM aarch64.
+  - `blood build crates/ae-shell --target aarch64-unknown-linux-gnu -o shell-arm` —
+    ok, ELF ARM aarch64 with both C bridges compiled for the target.
+- **Live aarch64 Linux runtime (Docker Desktop arm64, LinuxKit 6.12.76,
+  Debian trixie + `libvulkan1` + `mesa-vulkan-drivers` lavapipe):**
+  the cross-built native Vulkan probe printed
+  `native device ok` / `vulkan live compute ok result=42 milestone-errors-ok`
+  (exit 0); the portable `Device.new(BackendKind.Vulkan)` probe printed
+  `device ok` on the same live lavapipe loader/device.
+- Verified limits: live Vulkan compute/milestone run is aarch64 lavapipe only;
+  no physical Vulkan GPU or native x86_64 Linux runtime was available on this
+  host.

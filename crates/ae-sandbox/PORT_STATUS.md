@@ -63,26 +63,50 @@ Compiled and verified here:
   (non-Linux stub path) is clean.
 - `zig cc -target x86_64-linux-gnu` and `zig cc -target aarch64-linux-gnu`
   with `-std=c11 -Wall -Wextra -Werror -c sandbox_bridge.c` are clean.
-- `blood check crates/ae-sandbox`, `blood test crates/ae-sandbox` (16/16), and
-  workspace `blood check` are clean.
+- `blood check crates/ae-sandbox`, `blood test crates/ae-sandbox` (16/16),
+  `blood lint crates/ae-sandbox` (0 findings), and workspace `blood check` are
+  clean.
 - On macOS the tests link the real bridge and exercise the C stub (`ENOSYS`
   from both apply entry points) plus the typed `Unavailable` path; no seccomp
   or Landlock syscall is called on macOS.
+- **Cross-target Blood link verification (macOS arm64 → Linux):** a Blood probe
+  package depending on `ae-sandbox` with `allow_ffi: true`, the two bridge
+  symbols in `Ffi.symbols`, and a root `provide { ae.sandbox.LinuxSandboxFfi }`
+  was built through `BLOOD_CC` zig wrappers to `x86_64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-gnu`: both linked as dynamic ELF executables with
+  `sandbox_bridge.c` compiled by Blood for the Linux target. (Plain
+  `blood build --target ...` needs a Linux glibc sysroot plus the wrapper flag
+  translations documented in `crates/ae-gpu/PORT_STATUS.md`.)
 
-Live-unverified (explicitly **no live Linux kernel run** was performed):
+Live-verified on Linux (Docker Desktop arm64 container, LinuxKit kernel
+6.12.76, Debian trixie, running the cross-built aarch64 ELF probe):
 
-- Installing the seccomp-BPF filter and observing `EPERM` for denied syscalls
-  on a running Linux kernel, and confirming the allow baseline covers the
-  runtime.
-- Installing Landlock rulesets and exercising `.NoFilesystem` /
-  `.PartitionReadWrite` enforcement, ABI probing, and `ENOSYS`/`EOPNOTSUPP`
-  handling on a Linux host.
-- Linux x86_64/aarch64 runtime behavior and arm64 native verification.
+- `apply_linux_seccomp(SandboxProfile.Renderer)` returned `Ok(())` on the live
+  kernel; a following libc `socket(AF_INET, SOCK_STREAM, 0)` failed with
+  `EPERM` (errno 1), confirming the installed seccomp-BPF filter denies the
+  Network category while the process can still report the result and exit.
+- `apply_linux_landlock(SandboxProfile.Renderer, [])` (`.NoFilesystem`)
+  returned `Ok(())`; `apply_linux_landlock(SandboxProfile.Storage, ["/tmp"])`
+  (`.PartitionReadWrite`) returned `Ok(())`, exercising the Landlock ABI probe,
+  ruleset creation, PATH_BENEATH rule add, and `restrict_self`.
+
+Still live-unverified:
+
+- Native x86_64 Linux runtime behavior: the x86_64 ELF probe was executed only
+  under Docker's qemu emulation, where `prctl(PR_SET_SECCOMP, ...)` itself
+  returned `EINVAL` even for a trivial allow filter (emulator limitation, not
+  a bridge rejection). aarch64 runtime above is native.
+- `NetworkBroker` and `DisplayBroker` filter categories at runtime (only the
+  `Strict` deny filter and socket denial were live-exercised).
+- Kernel-side `ENOSYS`/`EOPNOTSUPP` Landlock paths (the test kernel supports
+  Landlock; those branches are covered by policy/error-mapping tests only).
 
 ### Remaining gaps
 
 - Linux namespace isolation (`CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_NEWNET`,
-  `CLONE_NEWPID`) remains a policy model only; no namespace syscalls are issued.
+  `CLONE_NEWPID`) remains a policy model only; no namespace syscalls are issued
+  (live-verified seccomp/Landlock do not change this; namespace records are
+  still descriptive).
 - The seccomp filter is a documented deny-list over capability categories;
   NetworkBroker does not yet filter socket domains/addresses by argument, and
   DisplayBroker only restricts `socket`/`socketpair` to `AF_UNIX`.

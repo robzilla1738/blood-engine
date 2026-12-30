@@ -13,7 +13,10 @@ Implemented beyond the Rust reference crate scope:
   resolution and cycle/limit checks. Hybrid-reference `/XRefStm` supplements
   classic tables.
 - Filter chains: `FlateDecode`/`Fl`, `LZWDecode`/`LZW` (with `EarlyChange`),
-  `ASCIIHexDecode`/`AHx`, `ASCII85Decode`/`A85`, and `RunLengthDecode`/`RL`.
+  `ASCIIHexDecode`/`AHx`, `ASCII85Decode`/`A85`, `RunLengthDecode`/`RL`, and
+  `DCTDecode`/`DCT`. DCT streams are JPEG-validated and decoded through
+  `ae-codec` into its canonical straight RGBA8 pixels (the text extractor
+  consumes only the bounded decoded output; Image XObjects are still skipped).
   All outputs stay under `MAX_DECOMPRESSED_BYTES`; malformed data maps to
   typed `PdfError` values.
 - Predictors: TIFF predictor 2 (1/2/4/8/16-bit horizontal differencing) and
@@ -28,9 +31,12 @@ Implemented beyond the Rust reference crate scope:
   scanned for a whitespace-delimited `EI` terminator. Payload bytes are never
   interpreted as content operators. Inline image pixels are not decoded.
 - Marked content: direct `/ActualText` strings in `BDC` property dictionaries
-  replace the enclosed text runs (including UTF-16BE strings) until the
-  matching `EMC`; nested content is suppressed while replacement text is
-  active, and unbalanced `EMC` is a typed error.
+  and named `/ActualText` properties resolved through the active page or Form
+  `/Resources` `/Properties` dictionary replace the enclosed text runs
+  (literal or hex strings, including UTF-16BE) until the matching `EMC`;
+  nested content is suppressed while replacement text is active, and
+  unbalanced `EMC` is a typed error. Document string values are retained as
+  `Value.Bytes(Vec<u8>)` so resource dictionaries keep their literal/hex bytes.
 - Basic font decoding: `ToUnicode` CMap `bfchar`/`bfrange` (1–4 byte source
   codes), `Encoding` as a name or dictionary (direct or indirect), with
   `/BaseEncoding` (`StandardEncoding`, `MacRomanEncoding`, `WinAnsiEncoding`)
@@ -41,12 +47,14 @@ Implemented beyond the Rust reference crate scope:
 
 Honest gaps:
 
-- Inline image pixels are not decoded (DCT/JPX/CCITTFax/JBIG2 images and
-  image XObjects are skipped for text extraction); filters outside the list
-  above are still `Unsupported("filter")`.
-- Marked content `/ActualText` is resolved only from an inline property
-  dictionary on `BDC`; named property lists in a page or form `/Properties`
-  resource are not resolved yet.
+- Inline image pixels are not decoded and image XObjects are skipped for text
+  extraction; `JPXDecode`, `CCITTFaxDecode`, `JBIG2Decode`, `Crypt`, and other
+  filters outside the list above are still `Unsupported("filter")`.
+- `DCTDecode` returns `ae-codec`'s canonical straight RGBA8 pixels (with the
+  decoder's Exif-orientation handling), not ColorSpace-specific raw PDF image
+  samples; there is no image pixel consumer in this crate yet.
+- Named `/Properties` entries that lack `/ActualText` (or resolve to non-bytes)
+  are ignored; an unknown property name on `BDC` leaves enclosed text as-is.
 - Simple fonts with no `/Encoding` use a WinAnsi fallback rather than a
   subtype-specific built-in encoding; Type0 fonts without `ToUnicode` decode
   valid 2-byte codes as scalar Unicode values (no CID/CFF map lookup).
@@ -56,8 +64,10 @@ Honest gaps:
   boundary; compressed or unusual length objects are rejected.
 - Encryption, linearization, and rendering are out of scope.
 
-Tests: 19 passing tests covering the original reference cases (updated where
+Tests: 22 passing tests covering the original reference cases (updated where
 filter/predictor rejection became supported behavior), generated xref-stream,
 object-stream, predictor, filter-chain, incremental/hybrid, indirect xref
 length, content/font/Form fixtures, inline image skipping, Standard/MacRoman
-encoding and indirect encoding dictionaries, and direct `/ActualText`.
+encoding and indirect encoding dictionaries, direct and named/Form
+`/ActualText` properties, and DCT JPEG filter decode plus DCT Image XObject
+skipping.
