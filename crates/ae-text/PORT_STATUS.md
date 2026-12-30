@@ -5,7 +5,7 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
 
 ## Status
 
-- **Tests:** 234 passing tests in `blood test crates/ae-text` (T94 baseline
+- **Tests:** 247 passing tests in `blood test crates/ae-text` (T94 baseline
   had 178; T101 added fixed-point arithmetic/encoding/caret/FeatureLookups
   coverage, Khmer/Burmese dictionary tests, and a UTF-8 fuzz regression test;
   T121 added a handcrafted outline fixture for GDEF CaretValue format 2; T136
@@ -13,8 +13,12 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   28 upstream `ae-text` tests from Rust `80d9660b` plus 7 focused synthetic
   fixtures for COLR v1 paint, sbix/CBDT bitmaps, typed CPAL palettes,
   `parse_font_style`, slant-axis/descriptor resolution, and `ch`/glyph
-  advances). Rust `crates/ae-text` has 158 `#[test]` functions at `80d9660b`
-  (up from 130 at `47e5ce48`); Blood has 234 because it also carries Blood-only
+  advances; T209 adds 13 focused parity tests for COLR v1 variation deltas
+  (PaintVarSolid/LinearGradient/Translate/Transform, VarColorStop, ClipBox
+  format 2), COLR v1 paint cycle rejection and PaintGlyph2, EBDT/EBLC formats
+  1/5/9, CBDT formats 6/19 and IndexSubtable 5, and TTC collection indexing).
+  Rust `crates/ae-text` has 158 `#[test]` functions at `80d9660b` (up from
+  130 at `47e5ce48`); Blood has 247 because it also carries Blood-only
   CFF/CFF2/outline/caret fixtures not present in the Rust reference crate.
 - **CFF / CFF2 outlines:** path construction, hints, local/global subroutines,
   FDSelect formats 0/3/4, CID fonts, CFF2 `blend`/`vsindex` variation, legacy
@@ -47,7 +51,19 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   `cpal_palette_count`/`cpal_palette_entries`/`cpal_palette` converting CPAL
   BGRA records to RGBA. COLR v0 base glyph and layer records are parsed for
   version 0 and version 1 tables (v1 retains the v0 record fields); malformed
-  tables fail closed to empty/None results.
+  tables fail closed to empty/None results. COLR v1 paint traversal resolves
+  BaseGlyphList/LayerList/paint-internal offsets relative to their containing
+  tables, applies ItemVariationStore deltas via DeltaSetIndexMap formats 0/1
+  or implicit outer/inner indexing for variable paints/color stops/transforms
+  and ClipBox format 2, normalizes gradient stops and sweep angles, supports
+  PaintGlyph2 (format 33), and rejects paint cycles by tracking the active
+  paint-offset path.
+- **Embedded bitmaps:** `Face.bitmap_glyph` selects strikes by ppem_y across
+  `sbix`, `CBDT`/`CBLC`, and `EBDT`/`EBLC`. It decodes PNG formats 17/18/19,
+  byte-aligned and bit-aligned 1/2/4/8-bit alpha masks, 32-bit pre-multiplied
+  BGRA, inline small/big metrics, EBLC/CBLC metrics from IndexSubtable formats
+  2/5, IndexSubtable formats 1-5 (including sparse format 5 glyph arrays), and
+  composite formats 8/9.
 - **UAX #14 / UAX #29:** line breaking with CSS tailoring, grapheme clusters,
   and SA dictionary segmentation for Thai (185 words), Lao (161 words), Khmer
   (62 words), and Burmese (67 words). SA runs are restricted to raw-SA
@@ -79,9 +95,9 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   accept an explicit `ppem`.
 - Device/VariationIndex handling covers GPOS value records/anchors and GDEF
   ligature carets, not every possible legacy table (e.g. BASE/JSTF/MATH).
-- COLR v1 paint graphs (PaintSolid/Layers/gradients/transforms/clips) and CPAL
-  palette/entry labels are not interpreted; color glyph layers are exposed from
-  the v0 base glyph and layer records, and palettes from the CPAL color array.
+- CPAL palette/entry labels are not exposed; palettes come from the CPAL color
+  array. COLR v1 paint graphs, variation deltas, clips, bitmaps, and remaining
+  T209 gaps are detailed in the sections below.
 - CoreText live FFI tests require caller `allow_ffi: true` and
   `provide { CoreTextFfi }`; committed suite covers the pure record codec.
 - The Rust reference crate has no CFF implementation, so CFF behavior is
@@ -149,23 +165,27 @@ Implemented in Blood `ae-text` (clean-room, dependency-free, no unsafe/stubs):
   with deduplicated heads/glyph table and whole-cluster escape for clusters
   the compact columns cannot represent, round-tripping `ShapedText`.
 
-## Remaining gaps after T166
+## Remaining gaps after T209
 
-- **COLR v1 variation deltas:** variable paint formats parse base values and
-  skip `varIndexBase`; `ItemVariationStore` deltas for COLR paint coordinates,
-  colors, transforms and clip boxes are not applied yet. `paint_cached` reuse
-  and cycle caching are not modeled; ClipList only accepts format 1.
-- **Bitmap formats:** `EBDT`/`EBLC` and non-PNG `CBDT` data formats
-  (byte-aligned/BGRA, bit-aligned/byte-aligned 1/2/4/8-bit coverage masks,
-  composite bitmap formats) are not decoded; `Face.bitmap_glyph` handles
-  `sbix` PNG/dupe and `CBDT`/`CBLC` PNG formats 17-19.
-- **TTC blob sharing:** Blood `Face.from_bytes_named` copies owned bytes per
-  face; Rust's `Blob`-backed zero-copy sharing across faces in one TTC is not
-  reproduced (bundle unpacking reloads per face). `SystemFont.load` prefers a
-  matching PostScript name within 64 indices as in Rust.
-- **Apple hidden UI fonts:** added only to the filesystem
-  `discover_system_fonts` path; `discover_system_fonts_coretext` returns the
-  Core Text enumerator result unchanged.
+- **COLR v1:** paint traversal expands shared paint subgraphs inline and
+  rejects cycles and depth > 64; there is no caller-supplied paint-command
+  cache callback (Rust's `paint_cached` adapter returns `Unimplemented`, so
+  inline expansion matches the reference behavior). `ClipList` accepts format
+  1 as required by the spec; both ClipBox formats 1 and 2 (with format 2
+  variation deltas) are handled.
+- **Bitmap formats:** `EBDT`/`EBLC` and non-PNG `CBDT`/`CBLC` formats 1, 2, 5,
+  6, 7, 8, 9 and PNG formats 17, 18, 19 are decoded. Format 4 (obsolete
+  compressed EBDT data) is not specified by OpenType/fontations and is not
+  supported. Composite formats 8/9 composite raw alpha-mask or BGRA component
+  bitmaps recursively; a composite component that itself uses PNG is rejected
+  rather than PNG-decoded in `ae-text`.
+- **TTC blob sharing:** Multi-index TTC parsing and per-index table offsets
+  are tested, but Blood `Face` still owns a copied `Vec<u8>` per face; Rust's
+  refcounted `Blob`-backed zero-copy sharing across faces in one `.ttc` is not
+  reproduced (bundle unpacking and collection scans copy the blob per face).
+- **Apple hidden UI fonts:** appended in both `discover_system_fonts` and
+  `discover_system_fonts_coretext`; the Core Text entry point now also needs
+  `std.sys.Fs` to probe `/System/Library/Fonts` for hidden UI faces.
 - **Cluster glyph container:** Blood keeps `Cluster.glyphs: Vec<ShapedGlyph>`
   (existing public callers index/iterate it directly) instead of Rust's new
   `ClusterGlyphs` enum; `PackedShape` is the packed cache API. Ligature
@@ -194,3 +214,6 @@ Implemented in Blood `ae-text` (clean-room, dependency-free, no unsafe/stubs):
     `decode_woff1_with`/`decode_woff2_with` and gzip callbacks to
     `Face.resolve_svg_glyph_with`; brokered font bundle transport and
     `@font-face` CSSOM integration belong to later waves.
+- Existing CFF/CFF2/GDEF/UAX-dictionary limitations listed above still apply
+  (CFF format 2 carets skipped, deterministic CFF random, curated SA
+  dictionaries, CFF2 no glyph names, etc.).
