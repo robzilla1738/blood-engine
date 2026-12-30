@@ -9,8 +9,8 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 | `src/lib.rs` | `lib.blood` | Complete: backend/format enums, validation, ranges, usage bitsets, binding/pipeline compatibility, byte sizes, typed errors, portable `Device` API routed to native Metal on macOS arm64 and native Vulkan on Linux, with typed `BackendUnavailable`/`DeviceCreation` instead of a silent software fallback |
 | `src/software` (Rust clean-room shader execution not in crate) | `software.blood` | Complete pure-Blood execution core over `ae-shader` IR: compute dispatch, rasterization, blending, sRGB, texture formats; retained as a standalone no-FFI helper module (not consulted by portable `Device`) |
 | `src/metal/mod.rs` (portable Metal behavior) | `metal/mod.blood` | Portable `Device` Metal adapter over the native driver, validation, stage-in packing helpers, typed errors |
-| `src/metal/ffi.rs` + `src/metal/mod.rs` (native path) | `metal/ffi.blood`, `metal/native.blood`, `metal_bridge.c` | Native macOS arm64 Metal backend behind `MetalFfi`: device/queue, MSL shader library compilation, compute/render pipeline creation (including Metal `vertexAttributes` stage-in reflection/packing), shared buffers/textures, CPU read/write, compute dispatch, single-draw render pass, explicit release |
-| `src/metal/mod.rs` tests | `metal_tests.blood`, `native_tests.blood` | Stage-in packing tests, pure native Metal mapping/validation tests, and in-tree live Metal device/compute/render/stage-in/buffer/texture/error tests |
+| `src/metal/ffi.rs` + `src/metal/mod.rs` (native path) | `metal/ffi.blood`, `metal/native.blood`, `metal_bridge.c` | Native macOS arm64 Metal backend behind `MetalFfi`: device/queue, MSL shader library compilation, compute/render pipeline creation (including Metal `vertexAttributes` stage-in reflection/packing), shared buffers/textures, CPU read/write, compute dispatch, single-draw render pass, `IOSurface`-backed `MetalSharedSurface` create/import/read/write, `MTLSharedEvent` timeline fences with GPU clear/wait/signal, explicit release |
+| `src/metal/mod.rs` tests + `src/metal/surface.rs` (HOST-09a native delta) | `metal_tests.blood`, `native_tests.blood`, `surface_tests.blood` | Stage-in packing tests, pure native Metal mapping/validation tests, in-tree live Metal device/compute/render/stage-in/buffer/texture/error tests, and live shared-surface/timeline-fence create/import/clear/CPU roundtrip/typed-error tests |
 | `src/vulkan/mod.rs` (portable behavior) | `vulkan/mod.blood` | Portable `Device` Vulkan adapter over the native driver: SPIR-V validation via `VulkanDevice.compile_*`, host-visible buffers, compute dispatch and render-pass binding mapping through `VulkanFfi`, typed error mapping, and the Rust compile-time milestone errors for graphics pipeline/texture/render pass |
 | `src/vulkan/mod.rs` (native path) | `vulkan/ffi.blood`, `vulkan/native.blood`, `vulkan_bridge.c` | Native Linux Vulkan 1.3 backend behind `VulkanFfi`: `libvulkan.so.1` dlopen/dlsym loader, device/queue creation, SPIR-V shader module, compute pipeline/layout, host-visible buffer create/write/read, compute dispatch, explicit release, and the Rust backend's typed milestone errors for graphics pipeline/texture/render pass |
 | `src/lib.rs` + `src/vulkan/mod.rs` tests | `lib_tests.blood`, `vulkan_tests.blood` | Existing tests retained; native Vulkan validation/config tests, typed-error tests, bridge-stub symbol tests, and portable `Device` Vulkan unavailable/adapter error-mapping tests added |
@@ -23,17 +23,18 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
   platforms so Linux links do not change.
 - `metal/ffi.blood` declares the safe `MetalFfi` extern service over
   `metal_bridge.c`. `package.blood` lists every bridge symbol in `ffi.symbols`,
-  builds `metal_bridge.c`, and links `objc`, `Metal`, and `Foundation` on
-  macOS.
+  builds `metal_bridge.c`, and links `objc`, `Metal`, `Foundation`,
+  `CoreFoundation`, and `IOSurface` on macOS.
 - `metal/native.blood` exposes the native API:
   `MetalDevice`, `MetalShaderLibrary`, `MetalComputePipeline`,
-  `MetalRenderPipeline`, `MetalBuffer`, `MetalTexture`,
-  `MetalBufferBinding`, `MetalComputeDispatch`, and `MetalRenderPassDesc`.
-  Every construct/create/execute/transfer/release entry point carries
-  `needs { MetalFfi }`, validates the same HAL preconditions as `Device`, and
-  returns the same typed `GpuError` variants on failure. Off macOS,
-  `MetalDevice.new` returns `GpuError.BackendUnavailable`; a null driver device
-  or queue returns `GpuError.DeviceCreation` (no silent software fallback).
+  `MetalRenderPipeline`, `MetalBuffer`, `MetalTexture`, `MetalSharedSurface`,
+  `MetalSharedEvent`, `MetalBufferBinding`, `MetalComputeDispatch`, and
+  `MetalRenderPassDesc`. Every construct/create/execute/transfer/release entry
+  point carries `needs { MetalFfi }`, validates the same HAL preconditions as
+  `Device`, and returns the same typed `GpuError` variants on failure. Off
+  macOS, `MetalDevice.new` and the native shared-surface/timeline-fence entry
+  points return `GpuError.BackendUnavailable`; a null driver device or queue
+  returns `GpuError.DeviceCreation` (no silent software fallback).
 - On macOS arm64, `ae.gpu.Device.new(BackendKind.Metal)` (and
   `Device.new_preferred()`) creates a native `MetalDevice`; `compile_wgsl`,
   `compile_glsl`, pipeline/buffer/texture creation, host transfers, compute
@@ -178,11 +179,12 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 ## Verification
 
 - `blood check crates/ae-gpu` — ok
-- `blood lint crates/ae-pdf crates/ae-gpu crates/ae-sandbox` — 0 findings
-- `blood test crates/ae-gpu` — 38 source test declarations: 37 macOS-runnable
-  picked / 37 passed / 0 failed, with 1 `@target(os: "linux")` live Vulkan test
-  skipped on macOS (on Linux the 21 `@target(os: "macos")` tests are skipped
-  and the Linux live test runs, for 17 runnable)
+- `blood lint crates/ae-gpu` — 0 findings (`blood lint crates/ae-pdf crates/ae-gpu crates/ae-sandbox` reports only 2 pre-existing `ae-sandbox` advice rows, none in `ae-gpu`)
+- `blood test crates/ae-gpu` — 44 source test declarations: 43 macOS-runnable
+  picked / 43 passed / 0 failed, with 1 `@target(os: "linux")` live Vulkan test
+  skipped on macOS (on Linux the 24 `@target(os: "macos")` tests are skipped
+  and the Linux live test runs, for 20 runnable; Linux runtime not re-run in
+  T188)
 - `blood test crates/ae-pdf crates/ae-gpu crates/ae-sandbox` —
   picked=75 passed=75 failed=0 skipped=0 refused=0 (includes cached results)
 - **x86_64 Ubuntu 24.04 + Mesa lavapipe verification:** `blood test
@@ -250,4 +252,91 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
   `TimelineFence`) is not yet wired through `metal_bridge.c`/`metal/ffi.blood`;
   only the portable descriptors, handle kinds, swapchain validation, and
   `FencePoint` are implemented. Linux dmabuf and Windows D3D12 remain typed
-  `BackendUnavailable` as in Rust.
+  `BackendUnavailable` as in Rust. (The macOS Metal wiring was completed in
+  T188 below.)
+
+## T188: native macOS shared-surface / timeline-fence bridge
+
+- `metal_bridge.c` now implements the Rust `src/metal/surface.rs` operations
+  on Apple platforms using the real `CoreFoundation`, `IOSurface`, and Metal
+  APIs: `ae_gpu_metal_shared_surface_create` (builds the
+  `IOSurfaceWidth`/`Height`/`BytesPerElement`/`PixelFormat`/`IsGlobal`
+  `CFDictionary` exactly like Rust and wraps the surface with
+  `MTLDevice newTextureWithDescriptor:iosurface:plane:`),
+  `ae_gpu_metal_shared_surface_import` (`IOSurfaceLookup` + dimension check),
+  `_release`, `_info` (ID, dimensions, hardware row stride),
+  `_read` (`MTLTexture getBytes:bytesPerRow:fromRegion:mipmapLevel:`),
+  `_write` (CPU `IOSurfaceLock` + `IOSurfaceGetBaseAddress` row copy +
+  `IOSurfaceUnlock`), `_clear_signal` (optional
+  `MTLCommandBuffer encodeWaitForEvent:value:`, clear render pass,
+  `encodeSignalEvent:value:`, optional `waitUntilCompleted` + status check),
+  plus `ae_gpu_metal_shared_event_create`/`_release`/`_signaled_value`/
+  `_set_signaled_value` over `MTLSharedEvent`. Non-Apple builds compile the
+  same symbol set as clean stubs. `package.blood` adds the 11 new symbols and
+  links `CoreFoundation` and `IOSurface` on macOS.
+- `metal/ffi.blood` declares the new safe `MetalFfi` operations and
+  `metal/native.blood` exposes `MetalSharedSurface` / `MetalSharedEvent` with
+  `MetalDevice.create_shared_surface`, `import_shared_surface`,
+  `create_timeline_fence`, `clear_shared_surface_and_signal`,
+  `MetalSharedSurface.id`/`width`/`height`/`bytes_per_row`/`format`/
+  `read_pixels`/`write_pixels`/`release`, and
+  `MetalSharedEvent.signaled_value`/`set_signaled_value`/`release`. Pre-bridge
+  validation mirrors Rust (`SharedSurfaceDesc.validate`, width/height
+  `i32::MAX`, `RGBA32Float` has no IOSurface fourcc, zero IOSurface ID);
+  bridge return codes distinguish validation (`2` → `GpuError.Validation`)
+  from lookup/driver failures (`1` → `GpuError.ResourceCreation`), clear
+  status failures map to `GpuError.Command`, and off macOS every native
+  entry point returns `GpuError.BackendUnavailable`.
+- `surface.blood` exposes the portable `SharedSurface` / `TimelineFence`
+  types and the Rust `Device` API (`create_shared_surface`,
+  `import_shared_surface`, `create_timeline_fence`,
+  `clear_shared_surface_and_signal`, `read_shared_surface`) plus
+  `SharedSurface.export_handle`/`width`/`height`/`bytes_per_row`/`format`/
+  `release` and `TimelineFence.signaled_value`/`set_signaled_value`/`release`.
+  Non-macOS/Vulkan dmabuf/D3D12 handles return the same typed
+  `BackendUnavailable` messages as Rust.
+- **Live macOS tests (`surface_tests.blood`, 4 new tests):**
+  - `live metal shared surface create import clear signal and cpu roundtrip`:
+    creates a 16x16 `Bgra8Unorm` IOSurface-backed surface, asserts non-zero
+    exported `IoSurfaceId`, imports it through `IOSurfaceLookup` with matching
+    stride, creates an `MTLSharedEvent`, sets/reads `signaled_value` (1),
+    clears the surface red on the GPU with `wait_value: Some(1)`,
+    `signal_value: 2`, `wait_completed: true`, asserts fence became `2` and
+    every pixel read through the imported view is BGRA `[0, 0, 255, 255]`,
+    CPU-writes a `[11, 22, 33, 44]` pattern through the IOSurface mapping and
+    reads the identical bytes back through the imported view, then clears
+    green (`Some(5)`, signal `6`) and verifies every pixel is `[0, 255, 0, 255]`.
+    Releases surface, imported view, fence, and device.
+  - `live native metal shared surface and timeline fence api`: drives the
+    native `MetalDevice` API directly for a 8x8 `Rgba8Unorm` surface, import,
+    timeline fence signal/wait (`7` → `8`), GPU clear readback
+    `[0, 255, 0, 255]`, CPU write/readback, and explicit release.
+  - `live metal shared surface error paths stay typed`: short stride,
+    `Rgba32Float`, zero dimensions, zero IOSurface ID, nonexistent lookup
+    (`ResourceCreation`), import dimension mismatch (`Validation`), and
+    D3D12/dmabuf handles (`BackendUnavailable`).
+  - `shared surface iosurface validation mirrors rust before bridge`
+    (host-independent): desc/format/width validation.
+- **Verification:** `blood check crates/ae-gpu` ok; `blood test crates/ae-gpu`
+  uncached (`BLOOD_NO_VERDICT_CACHE=1`) — listed=43 picked=43 executed=43
+  passed=43 failed=0 skipped=1 (Linux-only Vulkan test); `blood lint
+  crates/ae-gpu` 0 findings; `blood check` (workspace) ok; `clang -std=c11
+  -Wall -Wextra -Werror -c metal_bridge.c` (Apple path) ok; `zig cc
+  --target=x86_64-linux-gnu -std=c11 -Wall -Wextra -Werror -c metal_bridge.c`
+  (stub path) ok.
+- **Deliberate adaptations / remaining gaps:**
+  - `SharedSurface.write_pixels` / `MetalSharedSurface.write_pixels` and
+    `MetalFfi.shared_surface_write` are Blood-only additions (the Rust
+    `ae-gpu` API has only GPU clear/readback); they exist to verify CPU-write
+    and readback coherence on the shared IOSurface mapping, and are documented
+    as such in `surface.blood`/`metal/native.blood`.
+  - The live timeline-fence wait test uses an already-signaled wait value with
+    `wait_completed: true` (exercising `encodeWaitForEvent:value:` +
+    `waitUntilCompleted`); an unsignaled cross-process blocking wait and
+    `wait_completed: false` asynchronous completion path are not
+    stress-tested. Cross-process (separate OS process) IOSurface handoff is
+    verified only as same-process `IOSurfaceLookup` import here; the Rust
+    `ae-kernel` `ae-gpu-proc` harness is outside this crate.
+  - Linux dmabuf and Windows D3D12 shared surfaces/timeline fences remain
+    typed `BackendUnavailable`, matching Rust. The non-Apple C stub path was
+    cross-compiled with `zig cc` but not run on a Linux host in T188.

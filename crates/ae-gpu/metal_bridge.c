@@ -16,6 +16,8 @@
 
 #if defined(__APPLE__)
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurface.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
@@ -78,6 +80,16 @@ typedef struct {
     void *device;
     void *queue;
 } ae_metal_device;
+
+typedef struct {
+    void *texture;
+    IOSurfaceRef iosurface;
+    uint32_t id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_format;
+    uint64_t bytes_per_row;
+} ae_metal_shared_surface;
 
 typedef struct {
     void *pool;
@@ -320,6 +332,48 @@ static void ae_send_get_bytes(
         region,
         (unsigned long)level
     );
+}
+
+static void *ae_send_new_texture_with_iosurface(
+    void *receiver,
+    const char *name,
+    void *descriptor,
+    void *iosurface,
+    uint64_t plane
+) {
+    return ((void *(*)(void *, SEL, void *, void *, unsigned long))objc_msgSend)(
+        receiver,
+        ae_sel(name),
+        descriptor,
+        iosurface,
+        (unsigned long)plane
+    );
+}
+
+static void ae_send_void2_id_u64(
+    void *receiver,
+    const char *name,
+    void *object,
+    uint64_t value
+) {
+    ((void (*)(void *, SEL, void *, uint64_t))objc_msgSend)(
+        receiver,
+        ae_sel(name),
+        object,
+        value
+    );
+}
+
+static void ae_send_void1_u64(void *receiver, const char *name, uint64_t value) {
+    ((void (*)(void *, SEL, uint64_t))objc_msgSend)(
+        receiver,
+        ae_sel(name),
+        value
+    );
+}
+
+static uint64_t ae_send_u64_0(void *receiver, const char *name) {
+    return ((uint64_t (*)(void *, SEL))objc_msgSend)(receiver, ae_sel(name));
 }
 
 static uint64_t ae_send_usize0(void *receiver, const char *name) {
@@ -1532,6 +1586,590 @@ int32_t ae_gpu_metal_execute_render_pass(
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// IOSurface-backed shared surfaces and MTLSharedEvent timeline fences
+// ---------------------------------------------------------------------------
+
+static int32_t shared_surface_fourcc(uint32_t pixel_format, int32_t *out_fourcc) {
+    switch (pixel_format) {
+        case AE_PIXEL_FORMAT_BGRA8_UNORM:
+            *out_fourcc = 0x42475241; // 'BGRA'
+            return 0;
+        case AE_PIXEL_FORMAT_RGBA8_UNORM:
+        case AE_PIXEL_FORMAT_RGBA8_UNORM_SRGB:
+            *out_fourcc = 0x52474241; // 'RGBA'
+            return 0;
+        case AE_PIXEL_FORMAT_RGBA16_FLOAT:
+            *out_fourcc = 0x52476841; // 'RGhA'
+            return 0;
+        case AE_PIXEL_FORMAT_RGBA32_FLOAT:
+            ae_set_error_text("IOSurface does not define an RGBA32Float fourcc");
+            return 2;
+        default:
+            ae_set_error_text("IOSurface pixel format is invalid");
+            return 2;
+    }
+}
+
+static int32_t shared_surface_validate_desc(
+    uint32_t width,
+    uint32_t height,
+    uint32_t pixel_format,
+    uint64_t bytes_per_row
+) {
+    if (width == 0 || height == 0) {
+        ae_set_error_text("texture dimensions must be non-zero");
+        return 2;
+    }
+    if (width > 0x7fffffffu) {
+        ae_set_error_text("IOSurface width exceeds i32::MAX");
+        return 2;
+    }
+    if (height > 0x7fffffffu) {
+        ae_set_error_text("IOSurface height exceeds i32::MAX");
+        return 2;
+    }
+    uint64_t bpp = pixel_bytes(pixel_format);
+    if (bpp == 0) {
+        ae_set_error_text("IOSurface pixel format is invalid");
+        return 2;
+    }
+    int32_t fourcc = 0;
+    int32_t fourcc_rc = shared_surface_fourcc(pixel_format, &fourcc);
+    if (fourcc_rc != 0) {
+        return fourcc_rc;
+    }
+    (void)fourcc;
+    uint64_t min_stride = (uint64_t)width * bpp;
+    if (bytes_per_row < min_stride) {
+        char message[160];
+        snprintf(
+            message,
+            sizeof(message),
+            "shared surface stride %llu is smaller than minimum %llu",
+            (unsigned long long)bytes_per_row,
+            (unsigned long long)min_stride
+        );
+        ae_set_error_text(message);
+        return 2;
+    }
+    if (bytes_per_row > UINT64_MAX / (uint64_t)height) {
+        ae_set_error_text("shared surface byte size overflows usize");
+        return 2;
+    }
+    uint64_t alloc = bytes_per_row * (uint64_t)height;
+    uint64_t packed_total = min_stride * (uint64_t)height;
+    if (alloc < packed_total) {
+        ae_set_error_text("shared surface byte size underflows packed texture size");
+        return 2;
+    }
+    return 0;
+}
+
+static int32_t wrap_iosurface(
+    ae_metal_device *device,
+    IOSurfaceRef iosurface,
+    uint32_t width,
+    uint32_t height,
+    uint32_t pixel_format,
+    uint32_t usage_bits,
+    uint64_t *out_surface
+) {
+    ae_pool pool;
+    ae_pool_begin(&pool);
+    uint32_t surface_id = IOSurfaceGetID(iosurface);
+    if (surface_id == 0) {
+        CFRelease(iosurface);
+        ae_pool_end(&pool);
+        ae_set_error_text("IOSurfaceGetID returned 0");
+        return 1;
+    }
+    uint64_t bytes_per_row = (uint64_t)IOSurfaceGetBytesPerRow(iosurface);
+    void *texture_class = ae_class("MTLTextureDescriptor");
+    if (texture_class == NULL) {
+        CFRelease(iosurface);
+        ae_pool_end(&pool);
+        ae_set_error_text("Objective-C class MTLTextureDescriptor not found");
+        return 1;
+    }
+    void *texture_descriptor = ae_send_texture2d_descriptor(
+        texture_class,
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        (uint64_t)pixel_format,
+        (uint64_t)width,
+        (uint64_t)height,
+        0
+    );
+    if (texture_descriptor == NULL) {
+        CFRelease(iosurface);
+        ae_pool_end(&pool);
+        ae_set_error_text("MTLTextureDescriptor returned null");
+        return 1;
+    }
+    ae_send_void1_usize(texture_descriptor, "setUsage:", (uint64_t)usage_bits);
+    void *texture = ae_send_new_texture_with_iosurface(
+        device->device,
+        "newTextureWithDescriptor:iosurface:plane:",
+        texture_descriptor,
+        (void *)iosurface,
+        0
+    );
+    if (texture == NULL) {
+        CFRelease(iosurface);
+        ae_pool_end(&pool);
+        ae_set_error_text("Metal returned null for IOSurface-backed MTLTexture");
+        return 1;
+    }
+    ae_metal_shared_surface *handle = (ae_metal_shared_surface *)calloc(1, sizeof(ae_metal_shared_surface));
+    if (handle == NULL) {
+        ae_release(texture);
+        CFRelease(iosurface);
+        ae_pool_end(&pool);
+        ae_set_error_text("failed to allocate Metal shared surface handle");
+        return 1;
+    }
+    handle->texture = texture;
+    handle->iosurface = iosurface;
+    handle->id = surface_id;
+    handle->width = width;
+    handle->height = height;
+    handle->pixel_format = pixel_format;
+    handle->bytes_per_row = bytes_per_row;
+    *out_surface = ae_u64(handle);
+    ae_pool_end(&pool);
+    return 0;
+}
+
+int32_t ae_gpu_metal_shared_surface_create(
+    uint64_t device,
+    uint32_t width,
+    uint32_t height,
+    uint32_t pixel_format,
+    uint32_t usage_bits,
+    uint64_t bytes_per_row,
+    uint64_t *out_surface
+) {
+    ae_clear_error();
+    if (out_surface == NULL) {
+        ae_set_error_text("Metal shared surface output pointer is null");
+        return 1;
+    }
+    *out_surface = 0;
+    ae_metal_device *handle = (ae_metal_device *)ae_obj(device);
+    if (handle == NULL || handle->device == NULL) {
+        ae_set_error_text("Metal device handle is invalid");
+        return 1;
+    }
+    int32_t validation = shared_surface_validate_desc(width, height, pixel_format, bytes_per_row);
+    if (validation != 0) {
+        return validation;
+    }
+    int32_t fourcc = 0;
+    if (shared_surface_fourcc(pixel_format, &fourcc) != 0) {
+        return 2;
+    }
+    uint64_t bpp = pixel_bytes(pixel_format);
+    SInt32 v_width_value = (SInt32)width;
+    SInt32 v_height_value = (SInt32)height;
+    SInt32 v_bpe_value = (SInt32)bpp;
+    SInt32 v_format_value = (SInt32)fourcc;
+    CFStringRef k_width = CFStringCreateWithCString(kCFAllocatorDefault, "IOSurfaceWidth", kCFStringEncodingUTF8);
+    CFStringRef k_height = CFStringCreateWithCString(kCFAllocatorDefault, "IOSurfaceHeight", kCFStringEncodingUTF8);
+    CFStringRef k_bpe = CFStringCreateWithCString(kCFAllocatorDefault, "IOSurfaceBytesPerElement", kCFStringEncodingUTF8);
+    CFStringRef k_format = CFStringCreateWithCString(kCFAllocatorDefault, "IOSurfacePixelFormat", kCFStringEncodingUTF8);
+    CFStringRef k_global = CFStringCreateWithCString(kCFAllocatorDefault, "IOSurfaceIsGlobal", kCFStringEncodingUTF8);
+    CFNumberRef v_width = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v_width_value);
+    CFNumberRef v_height = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v_height_value);
+    CFNumberRef v_bpe = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v_bpe_value);
+    CFNumberRef v_format = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v_format_value);
+    if (k_width == NULL || k_height == NULL || k_bpe == NULL || k_format == NULL || k_global == NULL
+        || v_width == NULL || v_height == NULL || v_bpe == NULL || v_format == NULL) {
+        if (k_width != NULL) CFRelease(k_width);
+        if (k_height != NULL) CFRelease(k_height);
+        if (k_bpe != NULL) CFRelease(k_bpe);
+        if (k_format != NULL) CFRelease(k_format);
+        if (k_global != NULL) CFRelease(k_global);
+        if (v_width != NULL) CFRelease(v_width);
+        if (v_height != NULL) CFRelease(v_height);
+        if (v_bpe != NULL) CFRelease(v_bpe);
+        if (v_format != NULL) CFRelease(v_format);
+        ae_set_error_text("CoreFoundation/IOSurface returned null for IOSurface properties");
+        return 1;
+    }
+    const void *keys[5] = { k_width, k_height, k_bpe, k_format, k_global };
+    const void *values[5] = { v_width, v_height, v_bpe, v_format, (const void *)kCFBooleanTrue };
+    CFDictionaryRef properties = CFDictionaryCreate(
+        kCFAllocatorDefault,
+        keys,
+        values,
+        5,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks
+    );
+    CFRelease(k_width);
+    CFRelease(k_height);
+    CFRelease(k_bpe);
+    CFRelease(k_format);
+    CFRelease(k_global);
+    CFRelease(v_width);
+    CFRelease(v_height);
+    CFRelease(v_bpe);
+    CFRelease(v_format);
+    if (properties == NULL) {
+        ae_set_error_text("CoreFoundation/IOSurface returned null for IOSurface dict");
+        return 1;
+    }
+    IOSurfaceRef iosurface = IOSurfaceCreate(properties);
+    CFRelease(properties);
+    if (iosurface == NULL) {
+        ae_set_error_text("CoreFoundation/IOSurface returned null for IOSurfaceCreate");
+        return 1;
+    }
+    return wrap_iosurface(handle, iosurface, width, height, pixel_format, usage_bits, out_surface);
+}
+
+int32_t ae_gpu_metal_shared_surface_import(
+    uint64_t device,
+    uint32_t iosurface_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t pixel_format,
+    uint32_t usage_bits,
+    uint64_t bytes_per_row,
+    uint64_t *out_surface
+) {
+    ae_clear_error();
+    if (out_surface == NULL) {
+        ae_set_error_text("Metal shared surface output pointer is null");
+        return 1;
+    }
+    *out_surface = 0;
+    ae_metal_device *handle = (ae_metal_device *)ae_obj(device);
+    if (handle == NULL || handle->device == NULL) {
+        ae_set_error_text("Metal device handle is invalid");
+        return 1;
+    }
+    if (iosurface_id == 0) {
+        ae_set_error_text("IOSurfaceID must be non-zero");
+        return 2;
+    }
+    int32_t validation = shared_surface_validate_desc(width, height, pixel_format, bytes_per_row);
+    if (validation != 0) {
+        return validation;
+    }
+    IOSurfaceRef iosurface = IOSurfaceLookup((IOSurfaceID)iosurface_id);
+    if (iosurface == NULL) {
+        ae_set_error_text("CoreFoundation/IOSurface returned null for IOSurfaceLookup");
+        return 1;
+    }
+    size_t actual_width = IOSurfaceGetWidth(iosurface);
+    size_t actual_height = IOSurfaceGetHeight(iosurface);
+    if (actual_width != (size_t)width || actual_height != (size_t)height) {
+        char message[200];
+        snprintf(
+            message,
+            sizeof(message),
+            "IOSurface %u dimensions %lux%lu != expected %ux%u",
+            (unsigned)iosurface_id,
+            (unsigned long)actual_width,
+            (unsigned long)actual_height,
+            (unsigned)width,
+            (unsigned)height
+        );
+        CFRelease(iosurface);
+        ae_set_error_text(message);
+        return 2;
+    }
+    return wrap_iosurface(handle, iosurface, width, height, pixel_format, usage_bits, out_surface);
+}
+
+void ae_gpu_metal_shared_surface_release(uint64_t surface) {
+    ae_clear_error();
+    ae_metal_shared_surface *handle = (ae_metal_shared_surface *)ae_obj(surface);
+    if (handle == NULL) {
+        return;
+    }
+    ae_release(handle->texture);
+    if (handle->iosurface != NULL) {
+        CFRelease(handle->iosurface);
+    }
+    free(handle);
+}
+
+int32_t ae_gpu_metal_shared_surface_info(
+    uint64_t surface,
+    uint32_t *out_id,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    uint64_t *out_bytes_per_row
+) {
+    ae_clear_error();
+    ae_metal_shared_surface *handle = (ae_metal_shared_surface *)ae_obj(surface);
+    if (handle == NULL || handle->texture == NULL || handle->iosurface == NULL) {
+        ae_set_error_text("Metal shared surface handle is invalid");
+        return 1;
+    }
+    if (out_id == NULL || out_width == NULL || out_height == NULL || out_bytes_per_row == NULL) {
+        ae_set_error_text("Metal shared surface info output pointer is null");
+        return 1;
+    }
+    *out_id = handle->id;
+    *out_width = handle->width;
+    *out_height = handle->height;
+    *out_bytes_per_row = handle->bytes_per_row;
+    return 0;
+}
+
+int32_t ae_gpu_metal_shared_surface_read(
+    uint64_t surface,
+    uint8_t *out,
+    size_t out_len
+) {
+    ae_clear_error();
+    ae_metal_shared_surface *handle = (ae_metal_shared_surface *)ae_obj(surface);
+    if (handle == NULL || handle->texture == NULL || handle->iosurface == NULL) {
+        ae_set_error_text("Metal shared surface handle is invalid");
+        return 1;
+    }
+    size_t row_bytes = 0;
+    size_t total = 0;
+    if (texture_dimensions(handle->width, handle->height, handle->pixel_format, &row_bytes, &total) != 0) {
+        return 2;
+    }
+    if (out_len != total) {
+        ae_set_error_text("Metal shared surface readback length does not match dimensions");
+        return 2;
+    }
+    if (out == NULL && out_len != 0) {
+        ae_set_error_text("Metal shared surface readback pointer is null");
+        return 1;
+    }
+    ae_mtl_region region;
+    region.origin.x = 0;
+    region.origin.y = 0;
+    region.origin.z = 0;
+    region.size.width = (uint64_t)handle->width;
+    region.size.height = (uint64_t)handle->height;
+    region.size.depth = 1;
+    ae_send_get_bytes(
+        handle->texture,
+        "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+        out,
+        (uint64_t)row_bytes,
+        region,
+        0
+    );
+    return 0;
+}
+
+int32_t ae_gpu_metal_shared_surface_write(
+    uint64_t surface,
+    const uint8_t *bytes,
+    size_t len
+) {
+    ae_clear_error();
+    ae_metal_shared_surface *handle = (ae_metal_shared_surface *)ae_obj(surface);
+    if (handle == NULL || handle->texture == NULL || handle->iosurface == NULL) {
+        ae_set_error_text("Metal shared surface handle is invalid");
+        return 1;
+    }
+    size_t row_bytes = 0;
+    size_t total = 0;
+    if (texture_dimensions(handle->width, handle->height, handle->pixel_format, &row_bytes, &total) != 0) {
+        return 2;
+    }
+    if (len != total) {
+        ae_set_error_text("Metal shared surface upload length does not match dimensions");
+        return 2;
+    }
+    if (bytes == NULL && len != 0) {
+        ae_set_error_text("Metal shared surface upload pointer is null");
+        return 1;
+    }
+    kern_return_t lock_result = IOSurfaceLock(handle->iosurface, 0, NULL);
+    if (lock_result != KERN_SUCCESS) {
+        ae_set_error_text("IOSurfaceLock failed for CPU write");
+        return 1;
+    }
+    uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(handle->iosurface);
+    if (base == NULL) {
+        IOSurfaceUnlock(handle->iosurface, 0, NULL);
+        ae_set_error_text("IOSurfaceGetBaseAddress returned null");
+        return 1;
+    }
+    size_t stride = IOSurfaceGetBytesPerRow(handle->iosurface);
+    if (stride < row_bytes) {
+        IOSurfaceUnlock(handle->iosurface, 0, NULL);
+        ae_set_error_text("IOSurface row stride is smaller than packed row bytes");
+        return 1;
+    }
+    for (uint32_t row = 0; row < handle->height; row++) {
+        memcpy(base + (size_t)row * stride, bytes + (size_t)row * row_bytes, row_bytes);
+    }
+    IOSurfaceUnlock(handle->iosurface, 0, NULL);
+    return 0;
+}
+
+int32_t ae_gpu_metal_shared_surface_clear_signal(
+    uint64_t device,
+    uint64_t surface,
+    double clear_red,
+    double clear_green,
+    double clear_blue,
+    double clear_alpha,
+    uint64_t event,
+    uint32_t has_wait,
+    uint64_t wait_value,
+    uint64_t signal_value,
+    uint32_t wait_completed
+) {
+    ae_clear_error();
+    ae_metal_device *device_handle = (ae_metal_device *)ae_obj(device);
+    ae_metal_shared_surface *surface_handle = (ae_metal_shared_surface *)ae_obj(surface);
+    void *shared_event = ae_obj(event);
+    if (device_handle == NULL || device_handle->queue == NULL) {
+        ae_set_error_text("Metal device handle is invalid");
+        return 1;
+    }
+    if (surface_handle == NULL || surface_handle->texture == NULL) {
+        ae_set_error_text("Metal shared surface handle is invalid");
+        return 1;
+    }
+    if (shared_event == NULL) {
+        ae_set_error_text("Metal timeline fence handle is invalid");
+        return 1;
+    }
+    ae_pool pool;
+    ae_pool_begin(&pool);
+    void *command_buffer = ae_send_id0(device_handle->queue, "commandBuffer");
+    if (command_buffer == NULL) {
+        ae_pool_end(&pool);
+        ae_set_error_text("commandBuffer returned null");
+        return 1;
+    }
+    if (has_wait != 0) {
+        ae_send_void2_id_u64(command_buffer, "encodeWaitForEvent:value:", shared_event, wait_value);
+    }
+    void *pass_class = ae_class("MTLRenderPassDescriptor");
+    if (pass_class == NULL) {
+        ae_pool_end(&pool);
+        ae_set_error_text("Objective-C class MTLRenderPassDescriptor not found");
+        return 1;
+    }
+    void *pass = ae_send_id0(pass_class, "renderPassDescriptor");
+    if (pass == NULL) {
+        ae_pool_end(&pool);
+        ae_set_error_text("renderPassDescriptor returned null");
+        return 1;
+    }
+    void *attachments = ae_send_id0(pass, "colorAttachments");
+    void *color0 = attachments != NULL
+        ? ae_send_id1_usize(attachments, "objectAtIndexedSubscript:", 0)
+        : NULL;
+    if (color0 == NULL) {
+        ae_pool_end(&pool);
+        ae_set_error_text("colorAttachment[0] returned null");
+        return 1;
+    }
+    ae_send_void1_id(color0, "setTexture:", surface_handle->texture);
+    ae_send_void1_usize(color0, "setLoadAction:", AE_LOAD_ACTION_CLEAR);
+    ae_send_void1_usize(color0, "setStoreAction:", AE_STORE_ACTION_STORE);
+    ae_mtl_clear_color color;
+    color.red = clear_red;
+    color.green = clear_green;
+    color.blue = clear_blue;
+    color.alpha = clear_alpha;
+    ae_send_void1_clear_color(color0, "setClearColor:", color);
+    void *encoder = ae_send_id1_id(
+        command_buffer,
+        "renderCommandEncoderWithDescriptor:",
+        pass
+    );
+    if (encoder == NULL) {
+        ae_pool_end(&pool);
+        ae_set_error_text("renderCommandEncoderWithDescriptor: returned null");
+        return 1;
+    }
+    ae_send_void0(encoder, "endEncoding");
+    ae_send_void2_id_u64(command_buffer, "encodeSignalEvent:value:", shared_event, signal_value);
+    ae_send_void0(command_buffer, "commit");
+    if (wait_completed != 0) {
+        ae_send_void0(command_buffer, "waitUntilCompleted");
+        uint64_t status = ae_send_usize0(command_buffer, "status");
+        if (status != AE_COMMAND_BUFFER_STATUS_COMPLETED) {
+            char message[160];
+            snprintf(
+                message,
+                sizeof(message),
+                "Metal shared-surface command buffer finished with status %lu",
+                (unsigned long)status
+            );
+            ae_pool_end(&pool);
+            ae_set_error_text(message);
+            return 1;
+        }
+    }
+    ae_pool_end(&pool);
+    return 0;
+}
+
+int32_t ae_gpu_metal_shared_event_create(uint64_t device, uint64_t *out_event) {
+    ae_clear_error();
+    if (out_event == NULL) {
+        ae_set_error_text("Metal timeline fence output pointer is null");
+        return 1;
+    }
+    *out_event = 0;
+    ae_metal_device *handle = (ae_metal_device *)ae_obj(device);
+    if (handle == NULL || handle->device == NULL) {
+        ae_set_error_text("Metal device handle is invalid");
+        return 1;
+    }
+    ae_pool pool;
+    ae_pool_begin(&pool);
+    void *event = ae_send_id0(handle->device, "newSharedEvent");
+    if (event == NULL) {
+        ae_pool_end(&pool);
+        ae_set_error_text("Metal returned null for MTLSharedEvent");
+        return 1;
+    }
+    *out_event = ae_u64(event);
+    ae_pool_end(&pool);
+    return 0;
+}
+
+void ae_gpu_metal_shared_event_release(uint64_t event) {
+    ae_clear_error();
+    ae_release(ae_obj(event));
+}
+
+int32_t ae_gpu_metal_shared_event_signaled_value(uint64_t event, uint64_t *out_value) {
+    ae_clear_error();
+    if (out_value == NULL) {
+        ae_set_error_text("Metal timeline fence value output pointer is null");
+        return 1;
+    }
+    *out_value = 0;
+    void *object = ae_obj(event);
+    if (object == NULL) {
+        ae_set_error_text("Metal timeline fence handle is invalid");
+        return 1;
+    }
+    *out_value = ae_send_u64_0(object, "signaledValue");
+    return 0;
+}
+
+int32_t ae_gpu_metal_shared_event_set_signaled_value(uint64_t event, uint64_t value) {
+    ae_clear_error();
+    void *object = ae_obj(event);
+    if (object == NULL) {
+        ae_set_error_text("Metal timeline fence handle is invalid");
+        return 1;
+    }
+    ae_send_void1_u64(object, "setSignaledValue:", value);
+    return 0;
+}
+
 #else
 
 // Non-Apple builds compile the bridge with the same symbols; the Blood layer
@@ -1718,6 +2356,106 @@ int32_t ae_gpu_metal_execute_render_pass(
     (void)buffers; (void)buffers_len; (void)offsets; (void)offsets_len;
     (void)indices; (void)indices_len; (void)topology; (void)first_vertex;
     (void)vertex_count; (void)instance_count;
+    return 1;
+}
+
+int32_t ae_gpu_metal_shared_surface_create(
+    uint64_t device,
+    uint32_t width,
+    uint32_t height,
+    uint32_t pixel_format,
+    uint32_t usage_bits,
+    uint64_t bytes_per_row,
+    uint64_t *out_surface
+) {
+    (void)device; (void)width; (void)height; (void)pixel_format;
+    (void)usage_bits; (void)bytes_per_row;
+    if (out_surface != NULL) { *out_surface = 0; }
+    return 1;
+}
+
+int32_t ae_gpu_metal_shared_surface_import(
+    uint64_t device,
+    uint32_t iosurface_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t pixel_format,
+    uint32_t usage_bits,
+    uint64_t bytes_per_row,
+    uint64_t *out_surface
+) {
+    (void)device; (void)iosurface_id; (void)width; (void)height;
+    (void)pixel_format; (void)usage_bits; (void)bytes_per_row;
+    if (out_surface != NULL) { *out_surface = 0; }
+    return 1;
+}
+
+void ae_gpu_metal_shared_surface_release(uint64_t surface) { (void)surface; }
+
+int32_t ae_gpu_metal_shared_surface_info(
+    uint64_t surface,
+    uint32_t *out_id,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    uint64_t *out_bytes_per_row
+) {
+    (void)surface; (void)out_id; (void)out_width; (void)out_height; (void)out_bytes_per_row;
+    return 1;
+}
+
+int32_t ae_gpu_metal_shared_surface_read(
+    uint64_t surface,
+    uint8_t *out,
+    size_t out_len
+) {
+    (void)surface; (void)out; (void)out_len;
+    return 1;
+}
+
+int32_t ae_gpu_metal_shared_surface_write(
+    uint64_t surface,
+    const uint8_t *bytes,
+    size_t len
+) {
+    (void)surface; (void)bytes; (void)len;
+    return 1;
+}
+
+int32_t ae_gpu_metal_shared_surface_clear_signal(
+    uint64_t device,
+    uint64_t surface,
+    double clear_red,
+    double clear_green,
+    double clear_blue,
+    double clear_alpha,
+    uint64_t event,
+    uint32_t has_wait,
+    uint64_t wait_value,
+    uint64_t signal_value,
+    uint32_t wait_completed
+) {
+    (void)device; (void)surface; (void)clear_red; (void)clear_green;
+    (void)clear_blue; (void)clear_alpha; (void)event; (void)has_wait;
+    (void)wait_value; (void)signal_value; (void)wait_completed;
+    return 1;
+}
+
+int32_t ae_gpu_metal_shared_event_create(uint64_t device, uint64_t *out_event) {
+    (void)device;
+    if (out_event != NULL) { *out_event = 0; }
+    return 1;
+}
+
+void ae_gpu_metal_shared_event_release(uint64_t event) { (void)event; }
+
+int32_t ae_gpu_metal_shared_event_signaled_value(uint64_t event, uint64_t *out_value) {
+    (void)event;
+    if (out_value != NULL) { *out_value = 0; }
+    return 1;
+}
+
+int32_t ae_gpu_metal_shared_event_set_signaled_value(uint64_t event, uint64_t value) {
+    (void)event; (void)value;
     return 1;
 }
 
