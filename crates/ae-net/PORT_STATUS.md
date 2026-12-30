@@ -1,7 +1,11 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **286 tests** (286 passed in `blood test crates/ae-net`).
+coverage, and now runs **294 tests** (294 passed in `blood test crates/ae-net`).
+T102 adds the opt-in native macOS Keychain FFI bridge and safe PEM bundle
+provider adapter (no existing tests require `KeychainFfi`), and fixes a T99
+fuzz-reported UTF-8 boundary issue in `x509_dns_matches` for invalid non-ASCII
+hostnames.
 T100 adds automatic QUIC transport-parameter exchange through the TLS
 `quic_transport_parameters` extension (0x0039) with negotiated limit
 application, protected connection close/draining and idle-timeout states,
@@ -16,8 +20,10 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 > **Security warning:** Blood's `std.crypto`, `ae.storage.crypto`, and this TLS
 > and QUIC stack are early, **unaudited**, and not ready for production. Do not
 > treat this implementation as providing production-grade transport security.
-> Native OS keychain APIs are not accessed; platform trust loading reads
-> standard distribution PEM bundles behind a testable provider abstraction.
+> Native OS keychain access is opt-in through `KeychainFfi`; the default login
+> keychain path is live-unverified, while only the isolated keychain fixture
+> path was exercised on macOS. Platform trust loading still reads standard
+> distribution PEM bundles behind the existing testable provider abstraction.
 > Default `client_config` still performs only structural certificate checks,
 > not trust-anchor authentication. The TLS and QUIC implementations are not
 > interoperability-tested against external stacks.
@@ -304,10 +310,10 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   valid PSK resumption; loopback tests cover accepted multi-record 0-RTT HTTP
   requests, rejected 0-RTT request resend over 1-RTT, and fail-closed handshake
   when rejection skip bounds are zero. Revocation remains snapshot-based with
-  the existing refresh helpers; no live fetch callback was added. Native OS
-  keychain FFI was not implemented because this Blood edition has no C FFI
-  surface in the workspace (no `extern` support observed); `TrustStoreProvider`
-  remains the extension point.
+  the existing refresh helpers; no live fetch callback was added. At T100 the
+  native OS keychain FFI was not implemented; T102 adds the opt-in
+  `KeychainFfi` bridge and `KeychainProvider` helpers documented below, while
+  `TrustStoreProvider` remains available unchanged.
 - Offline fixture sanity: OpenSSL 3.6.3 CLI parses the PEM fixtures
   (`TEST_CERT_PEM`, `TEST_CHAIN_ROOT_PEM`, `TEST_CHAIN_LEAF_PEM`) and reports
   matching subjects/dates/fingerprints. No external TLS stack interop suite is
@@ -333,13 +339,86 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   cache-control/date headers to pushed responses while `h3_server_send_push`
   keeps its existing signature.
 
+## Implemented in T102
+
+### Opt-in native Keychain FFI bridge
+- `keychain_bridge.c` implements raw-buffer macOS Security.framework calls
+  (`SecItemCopyMatching`, `SecItemAdd`, `SecItemUpdate`, `SecItemDelete`) for
+  generic-password items keyed by UTF-8 service + account bytes, plus isolated
+  keychain helpers using `SecKeychainCreate`/`SecKeychainOpen`/`SecKeychainUnlock`
+  with explicit passwords and no UI prompts. Status codes are numeric (`0`
+  success, `-1` not found, `-2` unavailable, `-3` invalid argument, `-4` too
+  large, `-5` denied, `-6` buffer too small, `-7` failure); loads use a
+  two-call length probe plus caller-owned buffer, with no heap returns or JSON.
+  Non-Apple builds compile stub symbols returning unavailable. Compiles cleanly
+  with `clang -std=c11 -Wall -Wextra -Werror` on macOS and simulated non-Apple
+  (`-U__APPLE__`) builds.
+- `package.blood` declares the `ffi` symbol list, `keychain_bridge.c`, and
+  macOS `Security` + `CoreFoundation` frameworks. `keychain_ffi.blood` declares
+  `extern service KeychainFfi` with `needs { KeychainFfi }` only on opt-in
+  Blood entry points; existing APIs, tests, and workspace consumers need no
+  `allow_ffi` grant or `provide`.
+- `keychain.blood` exposes safe APIs: `keychain_store_item`,
+  `keychain_load_item` (`NotFound` typed error), `keychain_delete_item`,
+  `keychain_platform_available` (constant symbol probe, no keychain access),
+  `KeychainError`, `keychain_error_from_status`, service/account/data
+  validation, isolated keychain helpers (`keychain_isolated_create`,
+  `keychain_isolated_store_item`, `keychain_isolated_load_item`,
+  `keychain_isolated_delete_item`), and PEM bundle adapters:
+  `KeychainPemAccounts`/`keychain_pem_accounts` (`tls-cert:<label>` /
+  `tls-key:<label>`), `KeychainPemBundle`, PEM validation/text helpers,
+  `KeychainItemStore` with pure `InMemoryKeychain` and generic
+  `keychain_store_pem_bundle`/`keychain_load_pem_bundle`/
+  `keychain_delete_pem_bundle`, `KeychainProvider` namespace/store/load/delete
+  and PEM methods, plus `TrustStoreProvider`-shaped adapter helpers
+  (`keychain_trust_store_roots`, `keychain_trust_store_der_roots`,
+  `KeychainProvider.trust_store_der_roots`, and
+  `keychain_client_config_with_trust_store`). Existing filesystem/PEM and
+  `TrustStoreProvider` paths are unchanged.
+- `keychain_tests.blood` adds 7 pure tests covering key/account/data/label
+  validation, status-code mapping, account naming, provider namespace
+  construction, PEM validation/UTF-8 failure mapping, in-memory bundle
+  round-trip/replacement/deletion, and malformed/corrupt input rejection. No
+  in-tree test reads, writes, or prompts an OS keychain.
+
+### T99 fuzz regression
+- `x509_dns_matches` now fails closed when IDNA normalization fails and leaves
+  raw non-ASCII bytes, before wildcard byte-suffix/prefix slicing, so malformed
+  Unicode hostnames cannot split a UTF-8 scalar. Added regression test
+  `t85 x509 dns matching rejects invalid non-ascii at utf8 boundaries` with
+  U+FFFD and combining-mark host/pattern cases while preserving valid IDNA
+  matching.
+
+### T102 verification scope
+- In-tree: `blood check crates/ae-net` clean; uncached `blood test crates/ae-net`
+  294 passed / 294 executed; `blood check` workspace clean.
+- Live isolated-keychain verification ran only in a standalone fixture copy of
+  `blood-engine` outside the repository (temp copy with `allow_ffi: true` added
+  to the copy's `ae-shell` `ae-net` dependency so the copy can `provide {
+  KeychainFfi }`; not committed). Command: `BLOOD_NO_VERDICT_CACHE=1 blood test
+  crates/ae-net --exact -k "fixture isolated keychain live store update load
+  delete"` -> `picked=1 executed=1 passed=1 failed=0`; availability probe
+  `[KeychainFfi] platform_available()` -> `picked=1 passed=1`. The fixture test
+  created a temporary isolated keychain file with an explicit password, stored
+  and updated a generic-password item via `SecItemUpdate`, loaded separate
+  cert/key items, verified missing item -> `NotFound`, wrong password ->
+  `Denied` without UI, deleted and verified `NotFound` afterwards; `security
+  list-keychains` before/after was unchanged. Live default login-keychain
+  operations, ACL prompts, and non-macOS native backends remain unverified.
+
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
-- No native platform keychain access (no FFI): Blood 0.0.26 exposes no C FFI /
-  `extern` surface in this workspace, so an opt-in `KeychainFfi` bridge would
-  not compile cleanly without a toolchain/runtime capability change; only PEM
-  bundle paths and `TrustStoreProvider` are available.
+- Keychain support is opt-in and only isolated-keychain live-verified; the
+  default login-keychain path (`keychain_store_item`/`load_item`/`delete_item`)
+  has no in-tree live test (no prompts/login-state dependency) and no default
+  trust-store auto-integration (use `KeychainProvider`/adapter helpers plus
+  `allow_ffi: true` + `provide { KeychainFfi }` explicitly). Non-macOS builds
+  only return `Unavailable`; Linux/Windows secret-store bridges, Data
+  Protection keychain semantics, and biometric/ACL UI policies are not
+  implemented. The shared workspace does not grant `allow_ffi` on `ae-net`
+  edges, so in-tree tests cannot provide `KeychainFfi`; adding an embedder FFI
+  root requires that manifest grant.
 - `ServerConfig` revocation stays snapshot-based with refresh helpers; there is
   no arbitrary function-pointer callback hook (function types are not
   `Portable` in Blood and would break threaded `ServerConfig` tests) and no live
@@ -392,6 +471,8 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net` (uncached): 286 executed, 286 passed
+- `blood test crates/ae-net` (uncached): 294 executed, 294 passed
 - `blood check` workspace: clean
 - Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
+- `clang -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/ae-net/keychain_bridge.c`: ok (macOS and `-U__APPLE__` stub branch)
+- Standalone fixture copy outside repo (not committed): isolated keychain live store/update/load/delete + availability probe passed; `security list-keychains` unchanged
