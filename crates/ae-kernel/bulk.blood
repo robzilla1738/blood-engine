@@ -1,0 +1,762 @@
+namespace ae.kernel
+
+// Large messages to and from one renderer, bounded and accounted.
+//
+// An answer longer than one frame arrives as a `BulkBegin` naming the request
+// and its exact length, then `BulkChunk`s. The kernel copies every chunk off
+// the socket before it looks at the message. A renderer has at most one stream
+// open, only for a request the kernel is waiting on, and the buffer grows with
+// the bytes that arrive rather than with the length it announced.
+
+/// Bytes a stream must add within each deadline to count as still arriving.
+priv const STREAM_PROGRESS_BYTES: u64 = 1024 * 1024
+
+/// Bytes of commands in shared memory one renderer may leave unanswered.
+pub const MAX_UNANSWERED_COMMAND_BYTES: u64 = 2 * ae.ipc.schema.MAX_BULK_BYTES
+
+/// Bytes of answers one renderer may leave queued for tabs that have not read them.
+pub const MAX_QUEUED_ANSWER_BYTES: u64 = 2 * ae.ipc.schema.MAX_BULK_BYTES
+
+/// Default per-request timeout in nanoseconds (10 seconds).
+pub const DEFAULT_REQUEST_TIMEOUT_NS: u64 = 10 * 1_000_000_000
+
+/// An answer that is still arriving.
+priv struct OpenStream {
+    request: u64
+    total: u64
+    received: u64
+    /// `None` when nobody waits for the answer any more: it is counted, not kept.
+    bytes: Option<Vec<u8>>
+    /// `received` past which the deadline starts again.
+    mark: u64
+    due_ns: u64
+}
+
+/// One command the renderer has not answered.
+@derive(Copy, Eq)
+priv struct Unanswered {
+    view: ae.ipc.schema.generated.types.ViewId
+    task: Option<ae.ipc.schema.generated.types.TaskId>
+    /// Cancelled or given up on: a streamed answer is drained, not kept.
+    unwanted: bool
+    shared_bytes: u64
+}
+
+/// Bulk traffic state of one renderer.
+pub struct BulkLedger {
+    priv unanswered: Map<u64, Unanswered>
+    /// Commands holding shared memory whose view closed before the answer.
+    priv abandoned: Map<u64, Unanswered>
+    priv shared_bytes: u64
+    priv newest_request: u64
+    priv stream: Option<OpenStream>
+    priv stall_deadline_ns: u64
+}
+
+/// Creates an empty bulk ledger.
+pub fn BulkLedger.new() -> BulkLedger {
+    BulkLedger {
+        unanswered: Map.new<u64, Unanswered>()
+        abandoned: Map.new<u64, Unanswered>()
+        shared_bytes: 0
+        newest_request: 0
+        stream: .None
+        stall_deadline_ns: DEFAULT_REQUEST_TIMEOUT_NS
+    }
+}
+
+/// Checks that `shared_bytes` more command bytes fit this renderer's budget.
+///
+/// # Errors
+/// Returns [`KernelError.QueueFull`] when the renderer already holds too much
+/// unanswered work.
+pub fn BulkLedger.admit(ledger: BulkLedger, shared_bytes: u64) -> Result<(), KernelError> {
+    if ledger.shared_bytes.saturating_add(shared_bytes) > MAX_UNANSWERED_COMMAND_BYTES {
+        return .Err(KernelError.QueueFull)
+    }
+    .Ok(())
+}
+
+/// Records a command that was sent, with the shared memory it occupies.
+pub fn BulkLedger.sent(
+    mut ledger: BulkLedger,
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+    shared_bytes: u64,
+) {
+    let route = kernel_request_route(msg)
+    let (request, view) = match route {
+        .Some(value) => value
+        .None => return
+    }
+    if request > ledger.newest_request {
+        ledger.newest_request = request
+    }
+    let task = kernel_task(msg)
+    let existing: Option<Unanswered> = match ledger.unanswered.lookup(request) {
+        .Some(entry) => .Some(entry)
+        .None => .None
+    }
+    let entry = match existing {
+        .Some(old) => Unanswered {
+            view: old.view
+            task: old.task
+            unwanted: old.unwanted
+            shared_bytes: old.shared_bytes
+        }
+        .None => Unanswered {
+            view: view
+            task: task
+            unwanted: false
+            shared_bytes: 0
+        }
+    }
+    if shared_bytes > 0 {
+        ledger.shared_bytes = ledger.shared_bytes.saturating_add(shared_bytes)
+        ledger.unanswered.insert(request, Unanswered {
+            view: entry.view
+            task: entry.task
+            unwanted: entry.unwanted
+            shared_bytes: entry.shared_bytes.saturating_add(shared_bytes)
+        })
+    } else {
+        ledger.unanswered.insert(request, entry)
+    }
+}
+
+/// Stops keeping what is streamed back for `task`.
+pub fn BulkLedger.cancel(mut ledger: BulkLedger, task: ae.ipc.schema.generated.types.TaskId) {
+    let request = ledger.stream_request()
+    let keys = key_list_u64(ledger.unanswered)
+    for request_key in keys {
+        let entry = match ledger.unanswered.get_view(request_key) {
+            .Some(value) => value
+            .None => continue
+        }
+        if entry.task is .Some(found) && found == task {
+            let updated = Unanswered {
+                view: entry.view
+                task: entry.task
+                unwanted: true
+                shared_bytes: entry.shared_bytes
+            }
+            ledger.unanswered.insert(request_key, updated)
+            if request is .Some(open) && open == request_key {
+                ledger.set_stream_unwanted()
+            }
+        }
+    }
+}
+
+/// Gives up on a stream that has made no progress for its deadline.
+pub fn BulkLedger.expire(mut ledger: BulkLedger, now_ns: u64) {
+    let expired = match ledger.stream {
+        .Some(stream) => {
+            match stream.bytes {
+                .Some(_) => now_ns >= stream.due_ns,
+                .None => false
+            }
+        }
+        .None => false
+    }
+    if expired {
+        let request = match ledger.stream {
+            .Some(stream) => stream.request
+            .None => 0
+        }
+        ledger.set_stream_unwanted()
+        match ledger.unanswered.get_view(request) {
+            .Some(entry) => {
+                ledger.unanswered.insert(request, Unanswered {
+                    view: entry.view
+                    task: entry.task
+                    unwanted: true
+                    shared_bytes: entry.shared_bytes
+                })
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Releases everything kept for a renderer that is gone.
+pub fn BulkLedger.release(mut ledger: BulkLedger) {
+    ledger.stream = .None
+    ledger.unanswered.clear()
+    ledger.abandoned.clear()
+    ledger.shared_bytes = 0
+}
+
+/// Bytes of the answer being assembled.
+pub fn BulkLedger.held_bytes(ledger: BulkLedger) -> u64 {
+    match ledger.stream {
+        .Some(stream) => match stream.bytes {
+            .Some(bytes) => bytes.len(),
+            .None => 0
+        }
+        .None => 0
+    }
+}
+
+/// Bytes of the answer that have arrived so far.
+pub fn BulkLedger.received_bytes(ledger: BulkLedger) -> u64 {
+    match ledger.stream {
+        .Some(stream) => stream.received
+        .None => 0
+    }
+}
+
+/// Bytes currently charged to this renderer.
+pub fn BulkLedger.shared_bytes(ledger: BulkLedger) -> u64 {
+    ledger.shared_bytes
+}
+
+/// Sets the stream progress deadline in nanoseconds.
+pub fn BulkLedger.set_stall_deadline_ns(mut ledger: BulkLedger, deadline_ns: u64, now_ns: u64) {
+    ledger.stall_deadline_ns = deadline_ns
+    let current = std.Option.take(mut ledger.stream)
+    match current {
+        .Some(stream) => {
+            let OpenStream { request, total, received, bytes, mark, .. } = stream
+            ledger.stream = .Some(OpenStream {
+                request: request
+                total: total
+                received: received
+                bytes: bytes
+                mark: mark
+                due_ns: now_ns.saturating_add(deadline_ns)
+            })
+        }
+        .None => {}
+    }
+}
+
+/// Stops waiting for the answers of a closed view.
+pub fn BulkLedger.forget_view(
+    mut ledger: BulkLedger,
+    view: ae.ipc.schema.generated.types.ViewId,
+) {
+    let keys = key_list_u64(ledger.unanswered)
+    let open_request = ledger.stream_request()
+    for request in keys {
+        let entry = match ledger.unanswered.get_view(request) {
+            .Some(value) => value
+            .None => continue
+        }
+        if entry.view != view {
+            continue
+        }
+        match open_request {
+            .Some(open) => {
+                if open == request {
+                    ledger.set_stream_unwanted()
+                }
+            }
+            .None => {}
+        }
+        let removed = ledger.unanswered.shift_remove(request)
+        match removed {
+            .Some(old) => {
+                if old.shared_bytes > 0 {
+                    ledger.abandoned.insert(request, old)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Takes one message of `wire_bytes` off the wire, returning it once it is
+/// whole, with the length of its encoding. Stream control frames return `None`.
+///
+/// # Errors
+/// Returns [`KernelError.ProtocolViolation`] when the renderer breaks the
+/// stream rules, or a wire error when the streamed answer does not decode.
+pub fn BulkLedger.receive(
+    mut ledger: BulkLedger,
+    move msg: ae.ipc.schema.generated.legacy_v5.LegacyRenderer,
+    wire_bytes: u64,
+) -> Result<Option<(ae.ipc.schema.generated.legacy_v5.LegacyRenderer, u64)>, KernelError> needs { std.sys.Clock } {
+    match msg {
+        ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkBegin { request, bytes } => {
+            ledger.begin(request, bytes.to_u64())?
+            .Ok(.None)
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkChunk { request, bytes } => {
+            ledger.chunk(request, bytes.view_of())
+        }
+        other => {
+            let answered = renderer_answered_request(other)
+            match answered {
+                .Some(request) => ledger.settle(request)
+                .None => {}
+            }
+            .Ok(.Some((other, wire_bytes)))
+        }
+    }
+}
+
+priv fn BulkLedger.stream_request(ledger: BulkLedger) -> Option<u64> {
+    match ledger.stream {
+        .Some(stream) => .Some(stream.request)
+        .None => .None
+    }
+}
+
+priv fn BulkLedger.set_stream_unwanted(mut ledger: BulkLedger) {
+    match ledger.stream {
+        .Some(stream) => {
+            ledger.stream = .Some(OpenStream {
+                request: stream.request
+                total: stream.total
+                received: stream.received
+                bytes: .None
+                mark: stream.mark
+                due_ns: stream.due_ns
+            })
+        }
+        .None => {}
+    }
+}
+
+priv fn BulkLedger.begin(
+    mut ledger: BulkLedger,
+    request: u64,
+    bytes: u64,
+) -> Result<(), KernelError> needs { std.sys.Clock } {
+    if ledger.stream.is_some() {
+        return .Err(KernelError.ProtocolViolation(
+            "a second bulk answer opened inside another",
+        ))
+    }
+    if request > ledger.newest_request {
+        return .Err(KernelError.ProtocolViolation(
+            "a bulk answer names a request that was never sent",
+        ))
+    }
+    let awaited = match ledger.unanswered.get_view(request) {
+        .Some(entry) => !entry.unwanted
+        .None => false
+    }
+    let now = std.sys.Clock.now()
+    let due = now.saturating_add(ledger.stall_deadline_ns)
+    ledger.stream = .Some(OpenStream {
+        request: request
+        total: bytes
+        received: 0
+        bytes: if awaited { .Some(Vec.new<u8>()) } else { .None }
+        mark: STREAM_PROGRESS_BYTES
+        due_ns: due
+    })
+    .Ok(())
+}
+
+priv fn BulkLedger.chunk(
+    mut ledger: BulkLedger,
+    request: u64,
+    bytes: [u8],
+) -> Result<Option<(ae.ipc.schema.generated.legacy_v5.LegacyRenderer, u64)>, KernelError> needs { std.sys.Clock } {
+    let stream_view = match ledger.stream {
+        .Some(stream) => stream
+        .None => {
+            return .Err(KernelError.ProtocolViolation(
+                "bulk chunk without an open answer",
+            ))
+        }
+    }
+    if stream_view.request != request {
+        return .Err(KernelError.ProtocolViolation(
+            "bulk chunk names another answer",
+        ))
+    }
+    let received = stream_view.received.saturating_add(bytes.len())
+    if received > stream_view.total {
+        return .Err(KernelError.ProtocolViolation(
+            "bulk answer is longer than announced",
+        ))
+    }
+    let mark = stream_view.mark
+    let due = stream_view.due_ns
+    if received >= mark {
+        mark = received.saturating_add(STREAM_PROGRESS_BYTES)
+        let now = std.sys.Clock.now()
+        due = now.saturating_add(ledger.stall_deadline_ns)
+    }
+    let buffer = stream_view.bytes.clone()
+    let taken_buffer = std.Option.take(mut buffer)
+    match taken_buffer {
+        .Some(inner) => {
+            std.Vec.push_bytes(mut inner, bytes)
+            buffer = .Some(inner)
+        }
+        .None => {}
+    }
+    if received < stream_view.total {
+        let held = std.Option.take(mut buffer)
+        ledger.stream = .Some(OpenStream {
+            request: request
+            total: stream_view.total
+            received: received
+            bytes: held
+            mark: mark
+            due_ns: due
+        })
+        return .Ok(.None)
+    }
+    let whole = std.Option.take(mut buffer)
+    ledger.stream = .None
+    let waiting: Option<ae.ipc.schema.generated.types.TaskId> = match ledger.unanswered.get_view(request) {
+        .Some(entry) => entry.task
+        .None => .None
+    }
+    ledger.settle(request)
+    let whole = match whole {
+        .Some(whole_bytes) => whole_bytes
+        .None => {
+            return .Ok(match waiting {
+                .Some(task) => .Some((dropped_answer(request, task), 0))
+                .None => .None
+            })
+        }
+    }
+    let no_handles: [u64] = []
+    let message = match ae.ipc.schema.generated.legacy_v5.decode_legacy_renderer(
+        whole.view_of(),
+        no_handles,
+    ) {
+        .Ok(value) => value
+        .Err(err) => return .Err(KernelError.Ipc(ae.ipc.IpcError.Wire(err)))
+    }
+    if renderer_answered_request(message) != .Some(request) {
+        return .Err(KernelError.ProtocolViolation(
+            "bulk answer holds a different message than announced",
+        ))
+    }
+    .Ok(.Some((message, whole.len())))
+}
+
+priv fn BulkLedger.settle(mut ledger: BulkLedger, request: u64) {
+    let removed = ledger.unanswered.shift_remove(request)
+    let released = match removed {
+        .Some(entry) => entry.shared_bytes
+        .None => match ledger.abandoned.shift_remove(request) {
+            .Some(entry) => entry.shared_bytes
+            .None => 0
+        }
+    }
+    ledger.shared_bytes = ledger.shared_bytes.saturating_sub(released)
+}
+
+priv fn key_list_u64(map: Map<u64, Unanswered>) -> Vec<u64> {
+    let keys = Vec.new<u64>()
+    for key in map.keys_view() {
+        keys.push(key)
+    }
+    keys
+}
+
+priv fn kernel_request_route(
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+) -> Option<(u64, ae.ipc.schema.generated.types.ViewId)> {
+    match msg {
+        .LoadDocument { view, request, .. }
+        | .LoadDocumentShm { view, request, .. }
+        | .Tick { view, request, .. }
+        | .Eval { view, request, .. }
+        | .Scroll { view, request, .. }
+        | .HitTest { view, request, .. }
+        | .Focusables { view, request, .. }
+        | .VisibleText { view, request, .. }
+        | .Accessibility { view, request, .. }
+        | .Dom { view, request, .. }
+        | .Pointer { view, request, .. }
+        | .Key { view, request, .. }
+        | .Ime { view, request, .. } => .Some((request, view)),
+        _ => .None
+    }
+}
+
+priv fn kernel_task(
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+) -> Option<ae.ipc.schema.generated.types.TaskId> {
+    match msg {
+        .LoadDocument { task, .. }
+        | .LoadDocumentShm { task, .. }
+        | .Tick { task, .. }
+        | .Eval { task, .. } => .Some(task),
+        _ => .None
+    }
+}
+
+/// Tells whoever waits that the answer to `request` was drained.
+priv fn dropped_answer(
+    request: u64,
+    task: ae.ipc.schema.generated.types.TaskId,
+) -> ae.ipc.schema.generated.legacy_v5.LegacyRenderer {
+    ae.ipc.schema.generated.legacy_v5.LegacyRenderer.Cancelled {
+        task: task
+        request: request
+    }
+}
+
+/// The request a renderer message answers, if any.
+pub fn renderer_answered_request(
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyRenderer,
+) -> Option<u64> {
+    match msg {
+        .DocLoaded { request, .. }
+        | .TickDone { request, .. }
+        | .Cancelled { request, .. }
+        | .Error { request, .. }
+        | .EvalDone { request, .. }
+        | .HitTestDone { request, .. }
+        | .FocusablesDone { request, .. }
+        | .VisibleTextDone { request, .. }
+        | .InputDone { request, .. }
+        | .AccessibilityDone { request, .. }
+        | .DomDone { request, .. } => .Some(request),
+        _ => .None
+    }
+}
+
+/// What a message of `wire_bytes` is charged while it waits to be read: a
+/// fixed slot plus its encoded length or decoded payload, whichever is larger.
+pub fn queued_charge(
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyRenderer,
+    wire_bytes: u64,
+) -> u64 {
+    let decoded = decoded_bytes(msg)
+    let larger = if decoded > wire_bytes { decoded } else { wire_bytes }
+    larger.saturating_add(64)
+}
+
+priv fn decoded_bytes(
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyRenderer,
+) -> u64 {
+    match msg {
+        .EvalDone { value, .. } => value.len(),
+        .VisibleTextDone { text, .. } => text.len(),
+        .FrameChunk { bytes, .. } => bytes.len(),
+        .HitTestDone { tag, dom_id, href, .. } => tag.len() + dom_id.len() + href.len(),
+        .BulkChunk { bytes, .. } => bytes.len(),
+        _ => 0
+    }
+}
+
+priv fn bulk_test_view(raw: u64) -> Result<ae.ipc.schema.generated.types.ViewId, KernelError> {
+    match ae.ipc.schema.generated.types.ViewId.new(raw) {
+        .Some(view) => .Ok(view)
+        .None => .Err(KernelError.MissingView)
+    }
+}
+
+priv fn bulk_test_task() -> Result<ae.ipc.schema.generated.types.TaskId, KernelError> {
+    match ae.ipc.schema.generated.types.TaskId.new(1) {
+        .Some(task) => .Ok(task)
+        .None => .Err(KernelError.MissingView)
+    }
+}
+
+priv fn bulk_eval(request: u64, view: u64) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyKernel, KernelError> {
+    .Ok(ae.ipc.schema.generated.legacy_v5.LegacyKernel.Eval {
+        view: bulk_test_view(view)?
+        nav: ae.ipc.schema.generated.types.NavId.new(1)
+        task: bulk_test_task()?
+        request: request
+        expr: Vec.new<u8>()
+    })
+}
+
+priv fn bulk_answer(
+    request: u64,
+    value: Vec<u8>,
+) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyRenderer, KernelError> {
+    .Ok(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.EvalDone {
+        view: bulk_test_view(1)?
+        nav: ae.ipc.schema.generated.types.NavId.new(1)
+        task: bulk_test_task()?
+        request: request
+        dom_mutations: 0
+        painted: false
+        value: value.clone()
+    })
+}
+
+priv fn bulk_stream(
+    mut ledger: BulkLedger,
+    request: u64,
+    payload: Vec<u8>,
+) -> Result<Option<ae.ipc.schema.generated.legacy_v5.LegacyRenderer>, KernelError> needs { std.sys.Clock } {
+    let total = payload.len()
+    ledger.receive(
+        ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkBegin {
+            request: request
+            bytes: total.to_u32()
+        },
+        0,
+    )?
+    let last: Option<ae.ipc.schema.generated.legacy_v5.LegacyRenderer> = .None
+    let offset: u64 = 0
+    while offset < total {
+        let take = std.num.min(ae.ipc.schema.MAX_CHUNK_BYTES, total - offset)
+        let chunk = payload.slice(offset, offset + take)
+        let received = ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkChunk {
+                request: request
+                bytes: chunk
+            },
+            0,
+        )?
+        match received {
+            .Some((message, _)) => last = .Some(message)
+            .None => {}
+        }
+        offset += take
+    }
+    .Ok(last)
+}
+
+test "a streamed answer is whole and settles its request" {
+    provide { std.sys.Clock.Live } {
+        let ledger = BulkLedger.new()
+        ledger.sent(bulk_eval(7, 1)?, 1000)
+        let value = Vec.filled<u8>(1 << 20, 122)
+        let message = bulk_answer(7, value)?
+        let encoded = ae.ipc.schema.generated.legacy_v5.encode_legacy_renderer(message.clone())?
+        let streamed = bulk_stream(mut ledger, 7, encoded.bytes)?
+        assert streamed == .Some(message)
+        assert ledger.shared_bytes == 0
+    }
+}
+
+test "stream rules are enforced" {
+    provide { std.sys.Clock.Live } {
+        // Never sent.
+        let ledger = BulkLedger.new()
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkBegin { request: 9, bytes: 8 },
+            0,
+        ).is_err()
+        // No stream open.
+        let ledger = BulkLedger.new()
+        ledger.sent(bulk_eval(7, 1)?, 0)
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkChunk { request: 7, bytes: [0] },
+            0,
+        ).is_err()
+        // Nested stream.
+        let ledger = BulkLedger.new()
+        ledger.sent(bulk_eval(7, 1)?, 0)
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkBegin { request: 7, bytes: 8 },
+            0,
+        ).is_ok()
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkBegin { request: 7, bytes: 8 },
+            0,
+        ).is_err()
+        // Another request's chunk.
+        let ledger = BulkLedger.new()
+        ledger.sent(bulk_eval(6, 1)?, 0)
+        ledger.sent(bulk_eval(7, 1)?, 0)
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkBegin { request: 7, bytes: 8 },
+            0,
+        ).is_ok()
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkChunk { request: 6, bytes: [0] },
+            0,
+        ).is_err()
+        // Too long.
+        let ledger = BulkLedger.new()
+        ledger.sent(bulk_eval(7, 1)?, 0)
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkBegin { request: 7, bytes: 8 },
+            0,
+        ).is_ok()
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkChunk { request: 7, bytes: Vec.filled<u8>(9, 0) },
+            0,
+        ).is_err()
+        // Not a message.
+        let ledger = BulkLedger.new()
+        ledger.sent(bulk_eval(7, 1)?, 0)
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkBegin { request: 7, bytes: 8 },
+            0,
+        ).is_ok()
+        assert ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkChunk { request: 7, bytes: Vec.filled<u8>(8, 0) },
+            0,
+        ).is_err()
+    }
+}
+
+test "a stream cannot smuggle the answer to another request" {
+    provide { std.sys.Clock.Live } {
+        let ledger = BulkLedger.new()
+        ledger.sent(bulk_eval(6, 1)?, 0)
+        ledger.sent(bulk_eval(7, 1)?, 0)
+        let value = Vec.filled<u8>(200_000, 120)
+        let payload = ae.ipc.schema.generated.legacy_v5.encode_legacy_renderer(
+            bulk_answer(6, value)?,
+        )?
+        assert bulk_stream(mut ledger, 7, payload.bytes).is_err()
+    }
+}
+
+test "an answer for a closed view is drained without being kept" {
+    provide { std.sys.Clock.Live } {
+        let ledger = BulkLedger.new()
+        ledger.sent(bulk_eval(7, 1)?, 500)
+        ledger.sent(bulk_eval(8, 2)?, 0)
+        let value = Vec.filled<u8>(200_000, 120)
+        let payload = ae.ipc.schema.generated.legacy_v5.encode_legacy_renderer(
+            bulk_answer(7, value)?,
+        )?
+        ledger.receive(
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkBegin {
+                request: 7
+                bytes: payload.bytes.len().to_u32()
+            },
+            0,
+        )?
+        ledger.forget_view(bulk_test_view(1)?)
+        assert ledger.held_bytes() == 0
+        let offset: u64 = 0
+        let total = payload.bytes.len()
+        while offset < total {
+            let take = std.num.min(ae.ipc.schema.MAX_CHUNK_BYTES, total - offset)
+            let chunk = payload.bytes.slice(offset, offset + take)
+            let received = ledger.receive(
+                ae.ipc.schema.generated.legacy_v5.LegacyRenderer.BulkChunk {
+                    request: 7
+                    bytes: chunk
+                },
+                0,
+            )?
+            assert received is .None
+            assert ledger.held_bytes() == 0
+            offset += take
+        }
+        assert ledger.shared_bytes == 0
+        let value2 = Vec.filled<u8>(200_000, 121)
+        let other = bulk_answer(8, value2)?
+        let encoded2 = ae.ipc.schema.generated.legacy_v5.encode_legacy_renderer(other)?
+        assert bulk_stream(mut ledger, 8, encoded2.bytes)? == .Some(bulk_answer(8, Vec.filled<u8>(200_000, 121))?)
+    }
+}
+
+test "unanswered command bytes are bounded per renderer" {
+    provide { std.sys.Clock.Live } {
+        let ledger = BulkLedger.new()
+        ledger.admit(ae.ipc.schema.MAX_BULK_BYTES)?
+        ledger.sent(bulk_eval(1, 1)?, ae.ipc.schema.MAX_BULK_BYTES)
+        ledger.sent(bulk_eval(2, 1)?, ae.ipc.schema.MAX_BULK_BYTES)
+        assert ledger.admit(1) is .Err(KernelError.QueueFull)
+        ledger.forget_view(bulk_test_view(1)?)
+        assert ledger.admit(1).is_err()
+        let reply = bulk_answer(1, Vec.new<u8>())?
+        let _ = ledger.receive(reply, 0)?
+        ledger.admit(1)?
+    }
+}

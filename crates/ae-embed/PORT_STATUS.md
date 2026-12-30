@@ -95,3 +95,14 @@ style mutation.
   `ae-shell-headless` when run through this package query)
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-embed/{lib,json,sdk}.blood` — exits 0 (advice-only notes)
+
+## Remaining gaps at 80d9660b (host contract v2)
+
+The Rust reference additionally ships the host-contract v2 surface
+(`src/host/{mod,delegate,diag,error,event,frames,ids,input,surface,view}.rs`,
+`src/navigation.rs`, `src/storage_client.rs`, `src/brokered.rs`,
+`src/database_thread.rs`, and the expanded `src/sdk.rs`/`src/lib.rs` host
+integration) plus its `tests/host_contract.rs` suite. That multi-thousand-line
+surface is not ported in this Blood edition yet; the existing `Embed`, `sdk`,
+and JSON modules above remain the compatible baseline, and no host-v2 API or
+test parity is claimed.
