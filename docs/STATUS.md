@@ -411,7 +411,8 @@ coverage but matter for users:
    VM/JIT behavior. `blood run xtask -- status` audits workspace members,
    relative links in `docs/STATUS.md`/`README.md`, and package-attached numeric
    test-count claims against source declarations; re-run it after documentation
-   edits. The production workspace loader was fixed in T97, so `xtask status`
+   edits. The production workspace loader was fixed in T97 and `xtask status`
+   resolves both Aux Engine and standalone Blood Engine roots, so `xtask status`
    runs cleanly from the workspace root. T115/T116/T126/T129 lint and service
    changes have merged; refresh lint counts after any further lint-cleanup pass
    (a follow-up pass is pending).
