@@ -93,13 +93,12 @@ behavior.
   `NetLoader.fetch_for_script` (host Fetch bridge) is not wired because the
   arena VM does not retain a `FetchHost`; the header-filter helper
   `script_header_allowed` is ported and tested.
-- **`:has-slotted` without an argument ignores slot assignment in `ae-style`.**
-  `crates/ae-style/matcher.blood` returns `element.tag_name() == "slot"` for
-  `.HasSlotted(None)` without consulting the flattened assignment, so
-  `slot:not(:has-slotted)` never matches a slot with no assigned nodes. This
-  blocks three `shadow_render` cases (listed below); fixing it requires a
-  change outside `crates/ae-shell-headless`, which is outside this task's
-  allowed path.
+- **`:has-slotted` fixed in `ae-style`/`ae-render-tree`.** Bare
+  `:has-slotted` now requires at least one flattened assigned node, functional
+  `:has-slotted(list)` requires both an assigned node and all flattened
+  assigned nodes to match, and `ae-render-tree` flattening now follows
+  `SlotAssignments.any_flattened` (including empty fallbacks). The three
+  previously blocked `shadow_render` cases are now ported and passing.
 - **`@color-profile` resolution is not invoked.** `CollectedStyles.apply_color_profiles`
   takes a pure callback and cannot call the service-using loader; sheets keep
   authored colors without ICC rewriting.
@@ -125,7 +124,7 @@ behavior.
 
 ## Tests
 
-`blood test crates/ae-shell-headless` runs **128 passing tests**:
+`blood test crates/ae-shell-headless` runs **131 passing tests**:
 
 - 7 CLI tests (`main.blood`): expression evaluation, missing/thrown rejection,
   serve argument validation, JSON-RPC request/escape parsing, JSON string
@@ -213,18 +212,19 @@ behavior.
 - `selection_highlight`: `selected_text_matches_highlight_reference` — requires
   untracked WPT corpus HTML and `getSelection().addRange` script selection.
 - `shadow_render`: `closed_script_root_paints_but_document_hits_retarget_to_host`
-  (script `attachShadow`, `elementFromPoint`, closed-root leak check),
-  `has_slotted_counts_whitespace_but_only_elements_match_star`,
+  (script `attachShadow`, `elementFromPoint`, closed-root leak check). The three
+  `:has-slotted` cases (`has_slotted_counts_whitespace_but_only_elements_match_star`,
   `reprojection_expands_fallback_and_respects_shadow_boundaries`,
-  `light_tree_slot_elements_are_not_projection_points` (the three `:has-slotted`
-  cases blocked by the `ae-style` matcher gap described above).
+  `light_tree_slot_elements_are_not_projection_points`) are now ported and
+  passing in `shadow_render_tests.blood`.
 - `shadow_stylesheets`: `live_sheet_list_tracks_owners_and_disabling_preserves_indices`
   — requires script CSSOM `StyleSheetList`/`CSSStyleSheet` identity,
   `ownerNode.sheet`, `item()`/indexing, and dynamic attach/style append/remove;
   the arena VM has no script CSSOM objects.
-- `top_sites`: `top_100_web_apps_pass_end_to_end` — requires `ae-embed` Engine/
-  StoragePartition/WebView navigation, accessible names, and evaluation; marker
-  `ae-embed` cannot run the end-to-end slice.
+- `top_sites`: `top_100_web_apps_pass_end_to_end` — requires the untracked WPT
+  top-sites corpus, live network/process checks, accessible names, and full
+  script-driven evaluation; the arena VM DOM/network platform gaps block the
+  end-to-end slice.
 - `golden_pages`: `regenerate_goldens` is an `#[ignore]` maintenance helper
   rather than a test expectation. `fixtures_match_their_goldens` is represented
   by the existing adapted render golden test (block/flex byte-exact, inline
