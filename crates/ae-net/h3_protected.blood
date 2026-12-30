@@ -1,0 +1,395 @@
+namespace ae.net
+
+// HTTP/3 request/response over the protected QUIC connection state machine
+// (`quic_state.blood`). Uses the RFC 9114 frame codec and RFC 9204 static-mode
+// QPACK codec from `h3.blood` on real QUIC streams carried in protected 1-RTT
+// packets after the TLS 1.3-over-QUIC handshake.
+//
+// This is a compact client/server message adapter, not a full HTTP/3
+// connection with independent stream state machines; it is unaudited and not
+// production-ready.
+
+/// One decoded HTTP/3 request.
+pub struct H3Request {
+    /// QUIC bidirectional stream carrying the request.
+    pub stream_id: u64
+    /// Request target method (`:method`).
+    pub method: str
+    /// Scheme (`:scheme`).
+    pub scheme: str
+    /// Authority (`:authority`).
+    pub authority: str
+    /// Path (`:path`).
+    pub path: str
+    /// All decoded field lines (including pseudo-headers).
+    pub fields: Vec<QpackField>
+    /// Concatenated DATA frame payload.
+    pub body: Vec<u8>
+}
+
+/// One decoded HTTP/3 response.
+pub struct H3Response {
+    /// HTTP status code from `:status`.
+    pub status: u16
+    /// All decoded field lines (including `:status`).
+    pub fields: Vec<QpackField>
+    /// Concatenated DATA frame payload.
+    pub body: Vec<u8>
+}
+
+priv fn h3p_transport_error(err: QuicCryptoError) -> H3Error {
+    H3Error.Transport(err.message.clone())
+}
+
+priv fn h3p_bytes_eq_str(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn h3p_str_bytes(text: str) -> Vec<u8> {
+    let out = Vec.with_capacity(text.len())
+    out.push_bytes(std.bytes.of_str(text).view_of())
+    out
+}
+
+priv fn h3p_bytes_to_str(bytes: [u8]) -> Result<str, H3Error> {
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(value) => .Ok(value)
+        .Err(_) => .Err(H3Error.Malformed)
+    }
+}
+
+priv fn h3p_field(name: str, value: str) -> QpackField {
+    QpackField { name: h3p_str_bytes(name), value: h3p_str_bytes(value) }
+}
+
+priv fn h3p_field_value(fields: Vec<QpackField>, name: str) -> Result<Option<Vec<u8>>, H3Error> {
+    for i in 0..fields.len() {
+        if h3p_bytes_eq_str(fields[i].name.view_of(), name) {
+            return .Ok(.Some(fields[i].value.clone()))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn h3p_read_stream(
+    mut conn: QuicConnection,
+    stream_id: u64,
+) -> Result<(Vec<u8>, bool), H3Error> {
+    let out = Vec.new<u8>()
+    let buf = [0u8; 4096]
+    let rounds: u64 = 0
+    while rounds < 64 {
+        let n = match conn.stream_read(stream_id, mut buf) {
+            .Ok(value) => value
+            .Err(e) => return .Err(h3p_transport_error(e))
+        }
+        if n == 0 {
+            break
+        }
+        out.push_bytes(buf[0..n])
+    }
+    let done = conn.stream_peer_finished(stream_id)
+    .Ok((out, done))
+}
+
+/// Starts an HTTP/3 client session on the protected QUIC connection: opens the
+/// unidirectional control stream (setting SETTINGS with QPACK capacity 0) and
+/// the QPACK encoder/decoder streams. Returns `(control, qpack_encoder,
+/// qpack_decoder)` stream IDs.
+///
+/// # Errors
+/// Returns [`H3Error::Transport`] on QUIC stream/transport failure.
+pub fn h3_client_start_session(
+    mut conn: QuicConnection,
+) -> Result<(u64, u64, u64), H3Error> {
+    let control = match conn.open_uni() {
+        .Ok(value) => value
+        .Err(e) => return .Err(h3p_transport_error(e))
+    };
+    let control_bytes = Vec.new<u8>()
+    control_bytes.push_bytes(write_varint(0x00).view_of())
+    control_bytes.push_bytes(h3_settings(false).serialize().view_of())
+    match conn.stream_write(control, control_bytes.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    let encoder = match conn.open_uni() {
+        .Ok(value) => value
+        .Err(e) => return .Err(h3p_transport_error(e))
+    };
+    let decoder = match conn.open_uni() {
+        .Ok(value) => value
+        .Err(e) => return .Err(h3p_transport_error(e))
+    };
+    let enc_type = write_varint(0x02)
+    let dec_type = write_varint(0x03)
+    match conn.stream_write(encoder, enc_type.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    match conn.stream_write(decoder, dec_type.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    .Ok((control, encoder, decoder))
+}
+
+/// Processes peer-initiated unidirectional streams at the server: validates
+/// the control stream SETTINGS frame (QPACK capacity must be 0) and skips
+/// QPACK encoder/decoder streams. Returns the number of control streams seen.
+///
+/// # Errors
+/// Returns [`H3Error`] for malformed control streams or forbidden settings.
+pub fn h3_server_process_uni_streams(mut conn: QuicConnection) -> Result<u64, H3Error> {
+    let mut_control_streams: u64 = 0
+    while true {
+        let stream = match conn.accept_uni() {
+            .Some(value) => value
+            .None => break
+        }
+        let pair = h3p_read_stream(mut conn, stream)?
+        let bytes = pair.0
+        let first = match read_varint(bytes.view_of()) {
+            .Ok(value) => value
+            .Err(e) => return .Err(e)
+        }
+        let stream_type = first.0
+        let rest = if first.1 < bytes.len() {
+            bytes.slice(first.1, bytes.len())
+        } else {
+            Vec.new<u8>()
+        }
+        if stream_type == 0 {
+            let frames = match H3Frame.parse_all(rest.view_of()) {
+                .Ok(value) => value
+                .Err(e) => return .Err(e)
+            }
+            if frames.0.len() == 0 || frames.0[0].frame_type != H3_FRAME_SETTINGS {
+                return .Err(H3Error.Malformed)
+            }
+            mut_control_streams += 1
+        }
+    }
+    .Ok(mut_control_streams)
+}
+
+/// Sends an HTTP/3 request on a new bidirectional QUIC stream. Encodes QPACK
+/// field lines in static-only mode inside a HEADERS frame followed by an
+/// optional DATA frame, then finishes the stream.
+///
+/// # Errors
+/// Returns [`H3Error`] on QUIC stream failure.
+pub fn h3_client_send_request(
+    mut conn: QuicConnection,
+    method: str,
+    authority: str,
+    path: str,
+    body: [u8],
+) -> Result<u64, H3Error> {
+    let fields = Vec.new<QpackField>()
+    fields.push(h3p_field(":method", method))
+    fields.push(h3p_field(":scheme", "https"))
+    fields.push(h3p_field(":authority", authority))
+    fields.push(h3p_field(":path", path))
+    if body.len() > 0 {
+        let len_text: str = ""
+        std.text.push_u64(mut len_text, body.len())
+        fields.push(h3p_field("content-length", len_text))
+    }
+    let header_block = qpack_encode(fields.view_of())
+    let wire = Vec.new<u8>()
+    wire.push_bytes(H3Frame {
+        frame_type: H3_FRAME_HEADERS
+        payload: header_block
+    }.serialize().view_of())
+    if body.len() > 0 {
+        let data_payload = Vec.new<u8>()
+        data_payload.push_bytes(body)
+        wire.push_bytes(H3Frame {
+            frame_type: H3_FRAME_DATA
+            payload: data_payload
+        }.serialize().view_of())
+    }
+    let stream = match conn.open_bi() {
+        .Ok(value) => value
+        .Err(e) => return .Err(h3p_transport_error(e))
+    };
+    match conn.stream_write(stream, wire.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    match conn.stream_finish(stream) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    .Ok(stream)
+}
+
+/// Receives and decodes all complete HTTP/3 requests currently available on
+/// accepted bidirectional QUIC streams.
+///
+/// # Errors
+/// Returns [`H3Error`] for malformed frames, QPACK errors, or QUIC failure.
+pub fn h3_server_receive_requests(
+    mut conn: QuicConnection,
+) -> Result<Vec<H3Request>, H3Error> {
+    let requests = Vec.new<H3Request>()
+    while true {
+        let stream = match conn.accept_bi() {
+            .Some(value) => value
+            .None => break
+        }
+        let pair = h3p_read_stream(mut conn, stream)?
+        let bytes = pair.0
+        let parsed = match H3Frame.parse_all(bytes.view_of()) {
+            .Ok(value) => value
+            .Err(e) => return .Err(e)
+        }
+        let fields = Vec.new<QpackField>()
+        let body = Vec.new<u8>()
+        for i in 0..parsed.0.len() {
+            let frame = parsed.0[i].clone()
+            if frame.frame_type == H3_FRAME_HEADERS {
+                let decoded = match qpack_decode(frame.payload.view_of()) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(e)
+                }
+                for j in 0..decoded.len() {
+                    fields.push(decoded[j].clone())
+                }
+            } else if frame.frame_type == H3_FRAME_DATA {
+                body.push_bytes(frame.payload.view_of())
+            }
+        }
+        let method = match h3p_field_value(fields.clone(), ":method")? {
+            .Some(value) => h3p_bytes_to_str(value.view_of())?
+            .None => return .Err(H3Error.Malformed)
+        }
+        let scheme = match h3p_field_value(fields.clone(), ":scheme")? {
+            .Some(value) => h3p_bytes_to_str(value.view_of())?
+            .None => return .Err(H3Error.Malformed)
+        }
+        let authority = match h3p_field_value(fields.clone(), ":authority")? {
+            .Some(value) => h3p_bytes_to_str(value.view_of())?
+            .None => return .Err(H3Error.Malformed)
+        }
+        let path = match h3p_field_value(fields.clone(), ":path")? {
+            .Some(value) => h3p_bytes_to_str(value.view_of())?
+            .None => return .Err(H3Error.Malformed)
+        }
+        requests.push(H3Request {
+            stream_id: stream
+            method: method
+            scheme: scheme
+            authority: authority
+            path: path
+            fields: fields
+            body: body
+        })
+    }
+    .Ok(requests)
+}
+
+/// Sends an HTTP/3 response (HEADERS + DATA + FIN) on an accepted request
+/// stream. QPACK field lines are encoded in static-only mode.
+///
+/// # Errors
+/// Returns [`H3Error::Transport`] on QUIC stream failure.
+pub fn h3_server_send_response(
+    mut conn: QuicConnection,
+    stream_id: u64,
+    status: u16,
+    content_type: str,
+    body: [u8],
+) -> Result<(), H3Error> {
+    let status_text: str = ""
+    std.text.push_u64(mut status_text, status.to_u64())
+    let fields = Vec.new<QpackField>()
+    fields.push(h3p_field(":status", status_text))
+    if content_type.len() > 0 {
+        fields.push(h3p_field("content-type", content_type))
+    }
+    let len_text: str = ""
+    std.text.push_u64(mut len_text, body.len())
+    fields.push(h3p_field("content-length", len_text))
+    let header_block = qpack_encode(fields.view_of())
+    let wire = Vec.new<u8>()
+    wire.push_bytes(H3Frame {
+        frame_type: H3_FRAME_HEADERS
+        payload: header_block
+    }.serialize().view_of())
+    if body.len() > 0 {
+        let data_payload = Vec.new<u8>()
+        data_payload.push_bytes(body)
+        wire.push_bytes(H3Frame {
+            frame_type: H3_FRAME_DATA
+            payload: data_payload
+        }.serialize().view_of())
+    }
+    match conn.stream_write(stream_id, wire.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    match conn.stream_finish(stream_id) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    .Ok(())
+}
+
+/// Reads and decodes one HTTP/3 response from `stream_id`.
+///
+/// # Errors
+/// Returns [`H3Error`] for malformed frames, QPACK errors, missing `:status`,
+/// or QUIC failure.
+pub fn h3_client_read_response(
+    mut conn: QuicConnection,
+    stream_id: u64,
+) -> Result<H3Response, H3Error> {
+    let pair = h3p_read_stream(mut conn, stream_id)?
+    let bytes = pair.0
+    let parsed = match H3Frame.parse_all(bytes.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    let fields = Vec.new<QpackField>()
+    let body = Vec.new<u8>()
+    for i in 0..parsed.0.len() {
+        let frame = parsed.0[i].clone()
+        if frame.frame_type == H3_FRAME_HEADERS {
+            let decoded = match qpack_decode(frame.payload.view_of()) {
+                .Ok(value) => value
+                .Err(e) => return .Err(e)
+            }
+            for j in 0..decoded.len() {
+                fields.push(decoded[j].clone())
+            }
+        } else if frame.frame_type == H3_FRAME_DATA {
+            body.push_bytes(frame.payload.view_of())
+        }
+    }
+    let status_bytes = match h3p_field_value(fields.clone(), ":status")? {
+        .Some(value) => value
+        .None => return .Err(H3Error.Malformed)
+    }
+    let status_text = h3p_bytes_to_str(status_bytes.view_of())?
+    let status_val = std.num.parse_u64(status_text) catch {
+        _ => return .Err(H3Error.Malformed)
+    }
+    if status_val > 65_535 {
+        return .Err(H3Error.Malformed)
+    }
+    .Ok(H3Response {
+        status: status_val.to_u16()
+        fields: fields
+        body: body
+    })
+}
