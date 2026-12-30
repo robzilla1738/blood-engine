@@ -5,8 +5,10 @@ This package is the Blood 0.0.26 edition of Rust `crates/ae-page` (commit
 implements the crate's public API and behavior over the current Blood
 dependencies without stubs or `unsafe`. All 98 Rust test names are present;
 69 Rust tests pass unchanged in intent, 29 are skipped with explicit dependency
-gaps below, and 13 adapted tests (plus one skipped manual golden regenerator)
-cover Blood-specific harness/bridge behavior.
+gaps below, 13 adapted tests cover Blood-specific harness/bridge behavior, and
+four T212 Blood-only tests cover color-glyph palette rules/mixes, COLR/SVG/
+bitmap lowering, paint-command lowering, and synthetic bold/oblique (plus one
+skipped manual golden regenerator).
 
 ## Module map
 
@@ -24,7 +26,7 @@ cover Blood-specific harness/bridge behavior.
 | `src/script.rs` | `script.blood` | Interaction probe script/eval/budget handling ported. Script-tier enum is local because Blood `ae-runtime` has no `ScriptTier`. |
 | `src/settle.rs` | `settle.blood` | Post-load report/pump and settle budget logic ported. |
 | `src/frames.rs` | `frames.blood` | Frame navigation/labels and frame cutoff reporting ported. |
-| `src/color_glyph.rs` | `color_glyph.blood` | COLR v0/CPAL vector lowering to raster display commands ported (`lower_color_glyph_commands`, palette resolution, component/variation handling supported by Blood `ae-text`/`ae-raster`). |
+| `src/color_glyph.rs` | `color_glyph.blood` | Full provider port: `@font-palette-values` collection and `FontPaletteMode` resolution (normal/light/dark/named/palette-mix premultiplied sRGB), SVG-in-OT glyph parsing/rasterization through `ae-xml` + `ae-layout` + `ae-paint`, COLR v0/v1 command lowering (transforms, clip outlines/rects, layers, solid and linear/radial/sweep gradients), embedded `sbix`/`CBDT`/`EBDT` bitmap decoding/placement, and synthetic bold/oblique instance interning in `GlyphText` (via the `TextProvider.lower_color_glyph` hook). Compatibility `lower_color_glyph_commands` wrapper retained. |
 | `src/` phase trace | `phase_trace.blood` | Local minimal `PhaseTrace`/`PhaseSpan`/`PhaseMark`/`Phase` receipt and JSON serializer because Blood `ae-base` has no `phase_trace`. Spans are not instrumented around every Rust phase. |
 | tests | `render_tests.blood`, `render_extra_tests.blood`, `image_tests.blood`, `progressive_tests.blood`, `color_glyph_tests.blood`, `load/net_loader.blood`, `tests_integration.blood` | All temporary helpers mirror `ae-shell-headless` test helpers and workspace testdata fixtures. |
 
@@ -113,9 +115,19 @@ Additional non-Rust/adapted skips:
 
 ## Known gaps in ported non-skipped behavior
 
-- COLR v1, bitmap/SVG glyphs, `FontPaletteSelection`, and
-  `@font-palette-values` CSS are not implemented in `color_glyph.blood`
-  (COLR v0/CPAL plus palette selection only).
+- `ae-raster` has no general multi-stop `FillGradient`: two-stop pad-extended
+  linear COLR fills lower to `LinearGradientPath`; multi-stop, repeating,
+  radial, and sweep fills are sampled into straight-alpha masked images at
+  glyph pixel bounds. COLR v1 composite layers lower through `BeginLayer`/
+  `EndLayer` with opacity 1.0 and `LayerFilter.None` (matching the upstream
+  lowering's current behavior).
+- SVG-in-OT rasterization parses the document with `ae-xml`, converts elements
+  to `ae-layout.SvgNode`, and renders through `ae-paint.svg_render_draws_to_surface`
+  with a 2048-px edge cap; it does not resolve external SVG stylesheets or
+  `@font-palette-values` variables inside SVG documents.
+- Synthetic bold dilates masks horizontally and synthetic oblique shears
+  outlines/masks; synthetic bold on `glyph_outline` (transformed-text path) is
+  not applied, matching the upstream provider.
 - `NetworkService` does not persist cookies/connections across navigations and
   has no HTTP/2, streaming credit window, async cancellation, or keepalive
   budget.

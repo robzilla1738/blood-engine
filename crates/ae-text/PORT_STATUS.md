@@ -5,7 +5,7 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
 
 ## Status
 
-- **Tests:** 247 passing tests in `blood test crates/ae-text` (T94 baseline
+- **Tests:** 248 passing tests in `blood test crates/ae-text` (T94 baseline
   had 178; T101 added fixed-point arithmetic/encoding/caret/FeatureLookups
   coverage, Khmer/Burmese dictionary tests, and a UTF-8 fuzz regression test;
   T121 added a handcrafted outline fixture for GDEF CaretValue format 2; T136
@@ -16,9 +16,12 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   advances; T209 adds 13 focused parity tests for COLR v1 variation deltas
   (PaintVarSolid/LinearGradient/Translate/Transform, VarColorStop, ClipBox
   format 2), COLR v1 paint cycle rejection and PaintGlyph2, EBDT/EBLC formats
-  1/5/9, CBDT formats 6/19 and IndexSubtable 5, and TTC collection indexing).
+  1/5/9, CBDT formats 6/19 and IndexSubtable 5, and TTC collection indexing;
+  T212 maps U+00A0 NO-BREAK SPACE to the ASCII space glyph in the builtin
+  cmap so `&nbsp;` shapes with the face's space advance instead of the
+  missing-glyph em).
   Rust `crates/ae-text` has 158 `#[test]` functions at `80d9660b` (up from
-  130 at `47e5ce48`); Blood has 247 because it also carries Blood-only
+  130 at `47e5ce48`); Blood has 248 because it also carries Blood-only
   CFF/CFF2/outline/caret fixtures not present in the Rust reference crate.
 - **CFF / CFF2 outlines:** path construction, hints, local/global subroutines,
   FDSelect formats 0/3/4, CID fonts, CFF2 `blend`/`vsindex` variation, legacy
@@ -128,6 +131,9 @@ Implemented in Blood `ae-text` (clean-room, dependency-free, no unsafe/stubs):
   `unicode_ranges`, coverage filtering in `Face.covers` and fallback
   selection; `FontDisplay` parsing/period tables/state machine and
   `Face.with_font_display`/`font_display`.
+- **Builtin faces:** Aux Sans/Aux Mono (regular and weight-700 bold) map
+  printable ASCII, U+00A0 NO-BREAK SPACE to the space glyph, and U+2022
+  BULLET; malformed or unsupported codepoints fall back to missing glyph.
 - **Synthetic styles:** `SyntheticStyle.compute`/`compute_oblique`/
   `is_none`, `Face.synthetic_style_for`/`synthetic_style_for_oblique` (bold
   dilation ratio and oblique tangent with synthesis flags).
