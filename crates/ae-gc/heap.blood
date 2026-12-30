@@ -160,6 +160,8 @@ pub struct GcHeapState {
     pub satb_mutated_owners: Set<CompressedPtr>
     pub pause_stats: PauseStats
     pub pending_major_sweep: Option<PendingMajorSweep>
+    pub pending_compaction: Vec<u32>
+    pub verify_remembered_set: bool
     pub remark_scratch: RemarkScratch
     pub nursery_semi_space_bytes: u64
     pub nursery_external_base_bytes: u64
@@ -336,6 +338,60 @@ priv fn record_generational_post_write(
     if owner_is_old && state.nursery.in_from_space(new_edge) {
         state.nursery.remembered.record_old_to_young(owner)
     }
+    if owner_is_old {
+        remember_if_unbarriered(mut state, owner)
+    }
+}
+
+/// Records an old-space owner whose mutation barrier was entered, before any closure runs.
+priv fn remember_opened_owner(mut state: GcHeapState, owner: CompressedPtr) {
+    if !state.nursery.contains(owner) {
+        state.nursery.remembered.record_opened(owner)
+    }
+}
+
+/// Keeps an old-space cell in every scavenge when its type can move edges behind `&self`.
+priv fn remember_if_unbarriered(mut state: GcHeapState, owner: CompressedPtr) {
+    let unbarriered = match state.trusted.get_cell(owner) {
+        .Some(record) => match state.trusted.descriptor(record.descriptor_id) {
+            .Some(descriptor) => !descriptor.barriered_edges
+            .None => false
+        }
+        .None => false
+    }
+    if unbarriered {
+        state.nursery.remembered.record_unbarriered(owner)
+    }
+}
+
+/// Runs the remembered-set barrier before handing out exclusive access to `owner`.
+priv fn open_for_mutation(mut state: GcHeapState, owner: CompressedPtr) {
+    remember_opened_owner(mut state, owner)
+    remember_if_unbarriered(mut state, owner)
+}
+
+/// Reads every old-space cell and reports one pointing into From-Space that is not remembered.
+priv fn find_unremembered_owner(
+    state: GcHeapState,
+    catalog: OpsCatalog,
+) -> Option<CompressedPtr> {
+    let records = state.trusted.cells_iter()
+    for i in 0..records.len() {
+        let record = records[i]
+        if is_nursery_region(record.cell_region) {
+            continue
+        }
+        if state.nursery.remembered.covers(record.ptr) {
+            continue
+        }
+        let children = trace_children(state, catalog, record.ptr)
+        for j in 0..children.len() {
+            if state.nursery.in_from_space(children[j]) {
+                return .Some(record.ptr)
+            }
+        }
+    }
+    .None
 }
 
 priv fn record_allocation_edges(
@@ -344,18 +400,21 @@ priv fn record_allocation_edges(
     owner_region: CellRegion,
     children: Vec<CompressedPtr>,
 ) {
+    let owner_is_old = match owner_region {
+        .Nursery { .. } => false
+        _ => true
+    }
     for i in 0..children.len() {
         let child = children[i]
         if state.satb.is_active() {
             state.satb.record_pre_write(child)
         }
-        let owner_is_old = match owner_region {
-            .Nursery { .. } => false
-            _ => true
-        }
         if owner_is_old && state.nursery.in_from_space(child) {
             state.nursery.remembered.record_old_to_young(owner)
         }
+    }
+    if owner_is_old {
+        remember_if_unbarriered(mut state, owner)
     }
 }
 
@@ -662,6 +721,8 @@ pub fn GcHeap.with_config(config: GcConfig) -> Result<GcHeap, GcError> {
         satb_mutated_owners: Set.new<CompressedPtr>()
         pause_stats: PauseStats.new()
         pending_major_sweep: .None
+        pending_compaction: []
+        verify_remembered_set: true
         remark_scratch: RemarkScratch {}
         nursery_semi_space_bytes: config.nursery_semi_space_bytes
         nursery_external_base_bytes: if DEFAULT_NURSERY_EXTERNAL_TRIGGER_BYTES < config.nursery_semi_space_bytes {
@@ -1002,6 +1063,9 @@ pub fn GcHeap.write_cell<T: Trace + std.Storable, R>(
     let payload = with_state(heap.state_box) { mut state =>
         state.trusted.verify_live<T>(ptr)
     }?
+    with_state(heap.state_box) { mut state =>
+        open_for_mutation(mut state, ptr)
+    }
     let value = match std.hot.try_box_claim<T>(payload) {
         .Claimed(v) => v
         .Invalid => return .Err(GcError.InvalidPointer(ptr))
@@ -1154,10 +1218,20 @@ pub fn GcHeap.is_concurrent_marking_idle(heap: GcHeap) -> bool {
 }
 
 /// Returns `true` when finished sweep chose blocks that still wait for compaction.
-/// This port compacts inside the sweep, so no compaction is left pending.
 pub fn GcHeap.is_compaction_pending(heap: GcHeap) -> bool {
-    let _ = heap
-    false
+    with_state(heap.state_box) { mut state =>
+        state.pending_compaction.len() > 0
+    }
+}
+
+/// Turns the exhaustive remembered-set check before every minor scavenge on or off.
+pub fn GcHeap.set_remembered_set_verification(
+    mut heap: GcHeap,
+    enabled: bool,
+) {
+    with_state(heap.state_box) { mut state =>
+        state.verify_remembered_set = enabled
+    }
 }
 
 /// Advances at every step that moves cells.
@@ -1356,7 +1430,15 @@ priv fn scope_alloc_value<T: Trace + std.Storable>(
     }
     let token = Trace.type_name<T>()
     let reg = with_state(scope.state_box) { mut state =>
-        state.trusted.register_descriptor_meta(token, size, align, sync_safe)
+        state.trusted.register_descriptor_meta(
+            token,
+            size,
+            align,
+            DescriptorFlags {
+                sync_safe: sync_safe
+                barriered_edges: Trace.BARRIERED_EDGES<T>()
+            }
+        )
     }
     let descriptor_id = match reg {
         .Ok(pair) => {
@@ -1460,6 +1542,9 @@ pub fn GcScope.mutate_cell<T: Trace + std.Storable, R>(
     let payload = with_state(scope.state_box) { mut state =>
         state.trusted.verify_live<T>(ptr)
     }?
+    with_state(scope.state_box) { mut state =>
+        open_for_mutation(mut state, ptr)
+    }
     let value = match std.hot.try_box_claim<T>(payload) {
         .Claimed(v) => v
         .Invalid => return .Err(GcError.InvalidPointer(ptr))
@@ -1497,6 +1582,9 @@ pub fn GcScope.mutate_cell_field<T: Trace + std.Storable, V, R>(
     let payload = with_state(scope.state_box) { mut state =>
         state.trusted.verify_live<T>(ptr)
     }?
+    with_state(scope.state_box) { mut state =>
+        open_for_mutation(mut state, ptr)
+    }
     let value = match std.hot.try_box_claim<T>(payload) {
         .Claimed(v) => v
         .Invalid => return .Err(GcError.InvalidPointer(ptr))
@@ -1525,6 +1613,9 @@ pub fn GcScope.mutate_cell_payload<T: Trace + std.Storable, R>(
     let payload = with_state(scope.state_box) { mut state =>
         state.trusted.verify_live<T>(ptr)
     }?
+    with_state(scope.state_box) { mut state =>
+        open_for_mutation(mut state, ptr)
+    }
     let value = match std.hot.try_box_claim<T>(payload) {
         .Claimed(v) => v
         .Invalid => return .Err(GcError.InvalidPointer(ptr))
@@ -2133,13 +2224,9 @@ priv fn discover_minor_live_with_stack(
     for i in 0..seeds.len() {
         discovery.scan_root(state, catalog, seeds[i])
     }
-    let records = state.trusted.cells_iter()
-    for i in 0..records.len() {
-        let record = records[i]
-        if is_nursery_region(record.cell_region) {
-            continue
-        }
-        discovery.scan_remembered_owner(state, catalog, record.ptr)
+    let remembered_owners = state.nursery.remembered.owners()
+    for i in 0..remembered_owners.len() {
+        discovery.scan_remembered_owner(state, catalog, remembered_owners[i])
     }
     loop {
         let added: Vec<CompressedPtr> = []
@@ -2604,6 +2691,12 @@ priv fn minor_body(
     roots_box: u64,
     mut stack_roots: Vec<CompressedPtr>,
 ) -> Result<MinorGcStats, GcError> {
+    if state.verify_remembered_set {
+        match find_unremembered_owner(state, catalog) {
+            .Some(owner) => return .Err(GcError.MissedWriteBarrier(owner))
+            .None => {}
+        }
+    }
     if state.satb.is_active() {
         drain_satb_nursery_before_minor(mut state, catalog)
     }
@@ -2653,6 +2746,9 @@ priv fn minor_body(
     }
     state.nursery.finish_scavenge(mut state.cage, true)?
     let remembered_count = rebuild_remembered_set(mut state, catalog, promoted)
+    for i in 0..promoted.len() {
+        remember_if_unbarriered(mut state, promoted[i])
+    }
     process_weakness_after_collection(mut state)
     .Ok(MinorGcStats {
         survivors_copied: evacuation.survivors
@@ -2671,7 +2767,7 @@ priv fn collect_minor_main(
 ) -> Result<MinorGcStats, GcError> {
     flush_orphaned_dom_slots(mut state)
     if state.pending_major_sweep is .Some(_) {
-        let _ = sweep_major_impl(mut state, catalog, roots_box)?
+        let _ = free_dead_cells_impl(mut state, catalog, roots_box, std.u64.MAX)?
     }
     state.satb.pause_worker()
     let start = std.perf.now_ns()
@@ -2741,7 +2837,7 @@ priv fn begin_major_impl(
     if state.satb.is_active() {
         return .Err(GcError.InvalidConfiguration("major SATB cycle already active"))
     }
-    if state.pending_major_sweep is .Some(_) {
+    if state.pending_major_sweep is .Some(_) || state.pending_compaction.len() > 0 {
         let _ = sweep_major_impl(mut state, catalog, roots_box)?
     }
     let start = std.perf.now_ns()
@@ -3220,12 +3316,16 @@ priv fn empty_major_sweep_stats() -> MajorSweepStats {
     }
 }
 
-priv fn sweep_major_step_impl(
+/// The non-moving part of the lazy sweep: frees at most `max_cells` dead objects and,
+/// after the last one, classifies Immix blocks and records evacuation candidates for
+/// [`GcHeap.compact_old_space`]. This is the only sweep work a scavenge may run.
+priv fn free_dead_cells_impl(
     mut state: GcHeapState,
     catalog: OpsCatalog,
     roots_box: u64,
     max_cells: u64,
 ) -> Result<(bool, MajorSweepStats), GcError> {
+    let _ = roots_box
     flush_orphaned_dom_slots(mut state)
     let pending = match std.mem.take(mut state.pending_major_sweep) {
         .Some(p) => p,
@@ -3274,12 +3374,36 @@ priv fn sweep_major_step_impl(
     let sweep_result = state.immix.finish_sweep(mut state.cage)?
     let (immix_stats, evacuation_candidates) = sweep_result
     stats.immix = immix_stats
+    let candidates: Vec<u32> = []
     let candidate_index: u64 = 0
     while candidate_index < evacuation_candidates.len()
         && candidate_index < MAX_EVACUATED_BLOCKS_PER_SWEEP
     {
-        let block_id = evacuation_candidates[candidate_index]
+        candidates.push(evacuation_candidates[candidate_index])
         candidate_index += 1
+    }
+    state.pending_compaction = candidates
+    let now = std.perf.now_ns()
+    stats.duration_ns = now.saturating_sub(start)
+    state.major_collections = std.u64.saturating_add(state.major_collections, 1)
+    state.remark_scratch.dead = dead_ptrs
+    .Ok((true, stats))
+}
+
+/// Evacuates the old-space blocks chosen by the last finished sweep.
+priv fn compact_old_space_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+) -> Result<MajorSweepStats, GcError> {
+    let stats = empty_major_sweep_stats()
+    let pending_blocks = std.mem.take(mut state.pending_compaction)
+    if pending_blocks.len() == 0 {
+        return .Ok(stats)
+    }
+    let start = std.perf.now_ns()
+    for i in 0..pending_blocks.len() {
+        let block_id = pending_blocks[i]
         let evacuated = evacuate_immix_block(mut state, catalog, roots_box, block_id)?
         stats.evacuated_objects += evacuated
         if evacuated > 0 {
@@ -3288,9 +3412,24 @@ priv fn sweep_major_step_impl(
     }
     let now = std.perf.now_ns()
     stats.duration_ns = now.saturating_sub(start)
-    state.major_collections = std.u64.saturating_add(state.major_collections, 1)
-    state.remark_scratch.dead = dead_ptrs
-    .Ok((true, stats))
+    .Ok(stats)
+}
+
+priv fn sweep_major_step_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+    max_cells: u64,
+) -> Result<(bool, MajorSweepStats), GcError> {
+    let free_pair = free_dead_cells_impl(mut state, catalog, roots_box, max_cells)?
+    let (finished, stats) = free_pair
+    if finished {
+        let moved = compact_old_space_impl(mut state, catalog, roots_box)?
+        stats.evacuated_objects += moved.evacuated_objects
+        stats.evacuated_blocks += moved.evacuated_blocks
+        stats.duration_ns = stats.duration_ns.saturating_add(moved.duration_ns)
+    }
+    .Ok((finished, stats))
 }
 
 priv fn sweep_major_impl(
@@ -3325,10 +3464,15 @@ pub fn GcHeap.sweep_major_step(
 }
 
 /// Evacuates old-space blocks selected by the last sweep.
-/// This port evacuates inside sweep, so nothing is left pending.
-pub fn GcHeap.compact_old_space(heap: GcHeap) -> Result<MajorSweepStats, GcError> {
-    let _ = heap
-    .Ok(empty_major_sweep_stats())
+pub fn GcHeap.compact_old_space(
+    mut heap: GcHeap,
+) -> Result<MajorSweepStats, GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    with_state(state_box) { mut state =>
+        compact_old_space_impl(mut state, catalog, roots_box)
+    }
 }
 
 priv fn collect_major_impl(
@@ -3829,6 +3973,12 @@ priv fn restore_inner_state(
         }
     }
     let _remembered = rebuild_remembered_set(mut state, catalog, old_owners)
+    let restored_records = state.trusted.cells_iter()
+    for i in 0..restored_records.len() {
+        if !is_nursery_region(restored_records[i].cell_region) {
+            remember_if_unbarriered(mut state, restored_records[i].ptr)
+        }
+    }
 
     let restored = RestoredRoots.new()
     for i in 0..snapshot.roots.len() {
@@ -4275,6 +4425,15 @@ pub fn GcHeap.audit_invariants(heap: GcHeap) -> Result<(), Vec<InvariantViolatio
         audit_region_ownership_and_cell_overlap(state, mut violations)
         audit_immix_block_metadata(state, mut violations)
         audit_root_weak_and_ephemeron_references(state, roots_box, mut violations)
+        match find_unremembered_owner(state, catalog) {
+            .Some(owner) => {
+                let msg = "old-space cell "
+                msg.push(std.text.show(owner))
+                msg.push(" points into the nursery but is not remembered")
+                violations.push(InvariantViolation.new(msg))
+            }
+            .None => {}
+        }
         if violations.len() == 0 {
             .Ok(())
         } else {
