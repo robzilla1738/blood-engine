@@ -75,3 +75,45 @@ Blood edition of the Rust crate `crates/ae-raster`, namespace `ae.raster`.
   passed / 0 failed) and `spirv-val --target-env vulkan1.2` accepted the Tier
   A/Tier B shaders.
 - `blood check` (workspace) — ok
+
+## R16 projected images (T181)
+
+Ported the R16 projected-image scene/raster core from Rust `80d9660b`
+(`scene.rs`, `cpu/projected.rs`):
+
+- `Projection { to_plane, depth, area, tile, repeating }` with `translated()`
+  and scene validation of finite homography/depth and positive tile area.
+- `DisplayCommand.ProjectedImage { rect, image, projection, opacity, clip }`.
+- CPU reference rasterization: per-device-pixel homography lookup into the
+  plane, behind-the-viewer (`depth <= 0`) rejection, plane-area containment,
+  tile repeat wrapping, premultiplied bilinear sRGB sampling with opacity, and
+  clip/device bounds. No extra pixels are allocated for a projected command.
+- `DisplayCommand.LinearGradientPath` with CPU analytic path fill over the
+  existing two-color linear gradient evaluator (used for 3D-projected gradient
+  rectangles).
+- GPU hybrid path returns explicit `RasterError.Unsupported` for both
+  `ProjectedImage` and `LinearGradientPath` (no textured/gradient path pipeline
+  yet).
+- Tests: `projected_tests.blood` ports all 4 upstream
+  `crates/ae-raster/tests/projected_image.rs` cases adapted to the single CPU
+  reference rasterizer (backplane rejection, translated projection, clip/
+  opacity, repeating tile wrap). `ae-raster` total: 66 tests (baseline 62, +4),
+  0 failures.
+
+### R16 remaining gaps (exact)
+
+- **`FastCpuRasterizer`/tiled occlusion not ported**: Blood raster has only the
+  exact CPU reference rasterizer, so upstream's tiled `draw_run`/`Occlusion`
+  opaque-plane skip optimization and its unit test
+  (`a_covering_opaque_image_closes_every_pixel_below_it`) are not ported. The
+  upstream projected-image tests' Fast-vs-CPU picture equality assertions are
+  replaced with direct reference-pixel checks.
+- **Warp budget/tiling**: there is no bounded strip warp buffer or
+  `SurfaceBudget`; a projected image is sampled directly over its clipped screen
+  rectangle, so the upstream "above the warp budget" stress case is not
+  exercised.
+- **GPU projected images**: `HybridRasterizer` returns `Unsupported` for
+  `ProjectedImage` and `LinearGradientPath`; no Metal/Vulkan textured warp or
+  gradient-path pipeline exists yet.
+- **SVG filter primitives / fast tile rasterizer** from the same upstream file
+  tree remain outside this R16 pass.

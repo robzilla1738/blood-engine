@@ -99,3 +99,83 @@ Blood 0.0.26 edition of the Rust crate `crates/ae-paint`
   (T176; `blood lint` reports no warnings/errors)
 - T141 x86_64 Ubuntu 24.04 + Mesa lavapipe combined run
   (`ae-shader`/`ae-gpu`/`ae-paint`/`ae-raster`) passed 199/199 picked tests.
+
+## R16 3D transform core (T181)
+
+Ported the feasible R16 3D transform core from Rust `80d9660b`
+(`properties.rs`, `builder/effects/transform.rs`, `display.rs`, `lower_3d.rs`):
+
+- **4×4 matrices and transform tree** (`properties.blood`): `Matrix4`
+  (`translation`, `scale`, `rotation_x/y/z`, `rotation_3d`, `perspective`,
+  `skew`, `multiply`, `flatten_to_2d`, `is_affine_2d`, `is_identity`,
+  `to_affine_2d`, `transform_point4`, `project_point`, `is_backface_at`,
+  `inverse_planar_homography`, `apply_homography`, `unproject_point`), plus
+  `TransformTree` 3D state: `insert_3d`, `set_local_3d`, `set_local`,
+  `set_perspective`/`perspective_of`, `set_preserve_3d`/`is_preserve_3d`,
+  `set_backface_hidden`/`is_backface_hidden`, `is_all_2d`, `has_3d`,
+  `context_matrix`, `is_hidden_backface_at`, `preserve_3d_context_root`,
+  `local_3d`, `to_root_3d`, `context_depth_matrix`, `is_ancestor_of`.
+- **Computed transform resolution** (`builder/effects.blood`): all CSS transform
+  functions including `perspective()`, `translate3d/Z`, `scale3d/Z`,
+  `rotateX/Y/Z`, `rotate3d`, `matrix3d`, plus `skew/X/Y`; individual
+  `translate`/`rotate`/`scale`; 3D `transform-origin` z; `perspective` and
+  `perspective-origin` container projection; `transform-style: preserve-3d`
+  with grouping-property flattening (opacity, filters, masks, clip, overflow,
+  isolation, blend mode, paint containment, will-change); `backface-visibility`.
+  Children of `preserve-3d`/perspective containers get an identity transform
+  node so a flat child flattens its own subtree.
+- **Compositor retargeting**: `resolve_animated_property_values` and
+  `AnimatedLocalTransform` (`Flat`/`ThreeD`), with `TransformTree.set_local_3d`.
+- **Hit testing** (`display.blood`): 3D items unproject the point onto their
+  plane, skip planes behind the viewer and hidden back faces, and map 3D clip
+  transforms through the same homography.
+- **Projected lowering** (`lower_3d.blood`, `lower.blood`): near-plane
+  (`w >= 1e-3`) clipping, backface culling, projected `FillPath`, projected
+  linear-gradient paths (`LinearGradientPath`), projected images
+  (`ProjectedImage`), outlined glyphs, projected `BackdropFilter` regions,
+  bounded BSP depth sort/splitting (depth 32, 1024 fragments) for
+  `preserve-3d` contexts, and context-depth matrices that keep depth inside a
+  flat wrapper.
+- **Tests**: `r16_transforms_3d_tests.blood` ports 17 of the 20 upstream
+  `crates/ae-paint/tests/r16_transforms_3d.rs` tests (perspective rotateX,
+  backface culling, depth sorting, BSP splitting, non-affine matrix3d/rotate3d/
+  near-plane clipping, flat vs preserve-3d, grouping opacity flatten, context
+  inside a flat wrapper, layout-vs-paint containment, plane behind parent,
+  grouped plane in a 3D context, plain child flattening, projected image,
+  backdrop filter, plane behind the viewer, alpha-masked group, animated 3D
+  retargeting). `ae-paint` total: 143 tests (baseline 126, +17), 0 failures.
+
+### R16 remaining gaps (exact)
+
+- **Upstream R16 tests not ported (3 of 20)**:
+  `projected_image_above_the_warp_budget_still_draws` (requires
+  `background-size`/non-repeat image pipeline and a warp budget; Blood paint
+  still rejects non-repeat/background-size images and has no warp buffer),
+  `a_filter_under_a_3d_transform_works_in_the_elements_own_plane` and
+  `a_translucent_3d_element_still_filters_its_backdrop` (require the bounded
+  `surface_3d.rs` group rasterizer described below).
+- **`surface_3d.rs` not ported**: groups (opacity/filter/mask/blend) inside a
+  3D context are not rasterized into a single element-plane surface and then
+  projected. `lower_preserve_3d_run` opens each plane's effect/clip scope per
+  plane, so a group spanning split planes composites per plane instead of once
+  as an isolated surface; filters (blur/drop-shadow/color matrices) and masks
+  under a 3D transform apply to projected screen-space output rather than in the
+  element's local plane. The bounded nested surface budget (`pass.rs`) is
+  likewise not ported.
+- **Style parse wiring (T182)**: `perspective-origin`, `transform-style`,
+  `backface-visibility`, and individual `translate`/`rotate`/`scale` are not
+  registered in the `ae-style` cascade yet; tests inject computed values
+  directly via `paint_test_styles`. `perspective`, `transform`, and
+  `transform-origin` are registered.
+- **Shell/runtime viewport hit-test integration (T173/T179)**: `paint::hit_test`
+  now handles 3D unprojection/backface/depth in display order, but
+  `ae-runtime`'s `elementFromPoint`/click path and `ae-shell` viewport code were
+  not modified in this task; runtime currently still uses its own hit testing
+  until it calls `ae_paint::hit_test`.
+- **Clip approximation**: complex/axis-aligned clip rectangles under a 3D
+  transform are lowered from the clip node's 2D affine root transform rather
+  than projected through the 4×4 homography.
+- **No `FillGradient`/`Filtered`/`ClippedTextBackground`/`AlphaMaskedGroup`
+  item kinds** in Blood paint; those upstream item kinds are not present to
+  lower in 3D. Blood's existing `BackdropFilter`/`LinearGradientRect`/
+  `RepeatedImage`/`Image` kinds are lowered.

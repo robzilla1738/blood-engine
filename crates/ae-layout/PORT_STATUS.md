@@ -58,3 +58,40 @@ shape_image.rs, exclusion.rs, flow.rs, block.rs, inline.rs}`.
 - `blood test crates/ae-css crates/ae-layout crates/ae-style`: 1149 passed,
   0 failed, 1 skipped (pre-existing WPT skip). Baseline before this task: 1133
   passed; +16 new shape tests.
+
+## R16 3D transform value core (T181)
+
+Ported the CSS transform value parser from Rust `crates/ae-layout/src/transform.rs`
+(commit `80d9660b`) to `crates/ae-layout/transform.blood`:
+
+- `compose_transform`, `multiply`, `finite`, `length`, `length_percentage_px`,
+  `transform_origin_offset`, `IDENTITY_TRANSFORM`, `TransformProperties`.
+- 2D functions plus the CSS Transforms 2 2D-planar 3D equivalents:
+  `translate3d()`, `translateZ()`, `scale3d()`, `scaleZ()`, `rotateX/Y/Z()`,
+  axis-aligned `rotate3d()`, `perspective()` (validates its length and maps to
+  identity in the 2D property tree), and orthographic affine `matrix3d()`.
+- Individual `translate`, `rotate`, and `scale` properties with unitless-zero
+  angle handling, and `transform-origin` axis/keyword parsing with rejection of
+  a non-zero third (z) component.
+- Tests: `transform_tests.blood` (4 tests) covering planar 3D functions,
+  affine/non-affine `matrix3d()`, individual property composition order, and
+  z-origin rejection.
+
+### R16 remaining gaps (exact)
+
+- **Blood type adaptation**: `TransformMatrix` is represented directly as
+  `[f32; 6]` in API signatures; Blood refined array type aliases are nominal and
+  not indexable, so the Rust `type TransformMatrix = [f32; 6]` alias is omitted.
+  `TransformProperties` owns computed `PropertyValue`s instead of borrowing.
+- **Not on Blood's layout/SVG geometry path**: `ae-layout` still does not apply
+  CSS transform matrices to fragment geometry or SVG `transform` attributes
+  (Blood paint owns rendering transforms in 4×4 space via `ae-paint`'s
+  `lower_3d`); upstream `svg_path/transform.rs` consumers are not present.
+- **Non-affine 3D values intentionally rejected here**: perspective
+  `matrix3d()` (w terms) and oblique `rotate3d()` axes have no exact 2D matrix
+  and return `None`; `ae-paint` parses and renders them as full 4×4 matrices.
+- **Style parse wiring**: `transform`/`transform-origin`/`perspective` are
+  registered in `ae-style`; `perspective-origin`, `transform-style`,
+  `backface-visibility`, and individual `translate`/`rotate`/`scale` are not yet
+  registered by the style cascade (T182), so tests inject computed values
+  directly. `ae-paint` already consumes those computed properties when present.
