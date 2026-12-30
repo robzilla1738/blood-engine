@@ -39,9 +39,11 @@ transitive `ae.paint`, `ae.shell`, and `ae.testing` tests), while the full
 the documentation are local non-skipped source declarations, which is also what
 the `xtask status` numeric-claim audit checks.
 
-### Recorded verification snapshot (2026-12-29)
+### Recorded verification snapshot (2026-12-30)
 
-Taken in a fresh `blood-engine/` worktree on macOS arm64 with Blood 0.0.26:
+Taken in a fresh `blood-engine/` worktree (`sg/T131`, from current `main` after
+T118, T119, T121–T128, and T130; T129 was still active) on macOS arm64 with
+Blood 0.0.26:
 
 ```text
 $ blood check
@@ -49,7 +51,7 @@ ok: check
 
 $ blood test
 ...
-ok listed=0 picked=4409 executed=4409 passed=4409 failed=0 skipped=3 refused=0
+ok listed=0 picked=4466 executed=4466 passed=4466 failed=0 skipped=4 refused=0
 
 $ blood test fuzz --fuzz 8   # abridged
 fuzz.codec_image_decode taped totality ...
@@ -58,7 +60,7 @@ fuzz.codec_image_decode taped totality ...
 ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":1992,"errors":0,"warnings":1000,"advice":992,...}
+{"schema_version":1,"count":78,"errors":0,"warnings":42,"advice":36,...}
 (exit status 1 because warnings/advice exist)
 ```
 
@@ -66,20 +68,22 @@ If the test verdict store is warm, `executed` is smaller and a `cached` count is
 reported; picked/passed/failed/skipped are the tracked numbers. The current
 snapshot numbers are also in [STATUS.md](STATUS.md).
 
-### Intentional skips (3)
+### Intentional skips (4)
 
 | Fully qualified test | Reason |
 | --- | --- |
 | `ae.render.tree.tests paired cached versus uncached timing` | `manual measurement: paired cached vs uncached build timing` |
 | `ae.render.tree.timing resolve cost grid full` | `full 100/1k/10k × 5/20/50 grid; run with --release for reportable ns/node` |
 | `ae.style.wpt_cascade wpt_scope_specificity_relative_selector_adds_no_specificity` | `relative scoped selectors gain :scope specificity in ae-css desugaring` |
+| `ae.shell.headless.golden_pages regenerate_goldens` | `writes testdata/golden; run manually to regenerate` |
 
 The first two mirror Rust `#[ignore]` manual timing harnesses. The third keeps
 a known upstream residual visible as a skipped row instead of deleting the
-expectation. `ae-shell` omits the two Rust `#[ignore]` macOS WindowServer CLI
-smoke tests entirely (see `crates/ae-shell/PORT_STATUS.md`), so they do not
-appear in the skip count. All three skips are excluded from the picked/passed
-counts.
+expectation. The fourth preserves the upstream `#[ignore]` golden-regeneration
+maintenance helper as an explicit skipped row. `ae-shell` omits the two Rust
+`#[ignore]` macOS WindowServer CLI smoke tests entirely (see
+`crates/ae-shell/PORT_STATUS.md`), so they do not appear in the skip count. All
+four skips are excluded from the picked/passed counts.
 
 ## Fuzz targets
 
@@ -147,12 +151,12 @@ program-root capability rules stay satisfied while the IPC target still calls
   Filesystem tests use `std.sys.MemFs` or `provide { std.sys.Host } { ... }`;
   live loopback tests provide `std.sys.Net`, `std.sys.Clock`, `std.sys.Dns`,
   and `std.sys.Threads` as needed. Native `ae-gpu` tests/programs require an
-  `allow_ffi: true` root and `provide { ae.gpu.MetalFfi }` (or, for the opt-in
-  native Vulkan tests, `provide { ae.gpu.VulkanFfi }` locally); workspace
-  manifests grant `allow_ffi: true` on `ae-gpu` in `ae-raster`,
+  `allow_ffi: true` root and `provide { ae.gpu.MetalFfi, ae.gpu.VulkanFfi }`;
+  workspace manifests grant `allow_ffi: true` on `ae-gpu` in `ae-raster`,
   `ae-compositor`, `ae-webgpu`, and `ae-paint`, and on `ae-gpu`/`ae-raster`/
   `ae-compositor`/`ae-paint` in `ae-shell`, whose test/`main` roots provide
-  `MetalFfi`. Opt-in `ae-sandbox` Linux enforcement (`LinuxSandboxFfi`),
+  both `MetalFfi` and `VulkanFfi`. Opt-in `ae-sandbox` Linux enforcement
+  (`LinuxSandboxFfi`),
   `ae-net` macOS Keychain (`KeychainFfi`), and `ae-text` CoreText
   (`CoreTextFfi`) require the caller to add the matching capability/provide
   row; the committed workspace tests exercise only the pure/stub paths for
@@ -234,30 +238,26 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint` currently reports **0 errors** and **1,992 findings**:
-1,000 warnings and 992 advice entries on current main, before the focused
-T115/T116 lint cleanup merges (totals will be refreshed after those land).
-Earlier T110/T111/T112 behavior-neutral cleanups reduced debt and cleared
-`ae-pdf` to 0, while T97/T109/T114 added new code and findings. Exit status is 1
-because findings exist. The remaining debt is deliberately deferred rather than
-mechanically rewritten across the tree.
+`blood lint` currently reports **0 errors** and **78 findings**:
+42 warnings and 36 advice entries on current main after T115/T116/T126
+cleanup. Earlier T110/T111/T112 behavior-neutral cleanups reduced debt and
+cleared `ae-pdf` to 0; T116 cleaned `ae-js-vm` to 9 advice findings; T126
+removed `ae-net` needless clones/unused needs, leaving `ae-net` at 12
+advice-only. Exit status is 1 because findings exist. The remaining debt is
+deliberately deferred rather than mechanically rewritten across the tree.
 
-Observed categories include: `needless_clone` (1,563), `clone_in_loop` (80),
-`silent_catch` (68), `shadowed_param` (52), `empty_catch_swallow` (41),
-`unwired_export` (41), `unmarked_copy` (37), `bool_param_flag` (28),
-`unused_fails` (18), `silent_try_discard` (17), `manual_for_else` (10),
-`swappable_str_params` (9), `unused_local` (8), `unsafe_text_push_byte` (6),
-`large_copy_struct` (5), `while_push_grow` (4), `redundant_self_copy` (2),
-plus single occurrences of `unchecked_hash_mul`, `unused_needs`, and
-`conditional_assert`. By tier: perf 1,654, correctness 183, style 155. Most
-remaining findings live in `ae-js-vm` (1,749), followed by `ae-testing` (87),
-`ae-shell-headless` (54), `ae-runtime` (42), `fuzz` (21), `ae-shell` (14), and
-`ae-net` (12), with smaller counts in `ae-js-bytecode` (3), `ae-embed` (2),
-`ae-layout` (2), and single findings in `ae-css`, `ae-dom`, `ae-js-syntax`,
-`ae-paint`, `ae-storage`, and `ae-wasm`; `ae-pdf` is at 0. These are
-intentional/justified behavior, fuzz/adapted-test, and API-shape items (for
-example `bool_param_flag` and `unwired_export`) or deferred clone/style debt,
-not correctness errors.
+Observed categories include: `unwired_export` (42 warnings),
+`bool_param_flag` (19 advice), `swappable_str_params` (9),
+`unmarked_copy` (3), `shadowed_param` (2), `large_copy_struct` (2), and
+`needless_clone` (1). By tier: correctness 42, style 33, perf 3. Most
+remaining findings live in `fuzz` (21 warnings), followed by `ae-testing`
+(20: 17 warnings, 3 advice), `ae-net` (12 advice), `ae-js-vm` (9 advice),
+`ae-shell-headless` (4 warnings), `ae-js-bytecode` (3 advice), `ae-layout`
+(2 advice), and single advice findings in `ae-css`, `ae-dom`, `ae-js-syntax`,
+`ae-paint`, `ae-runtime`, `ae-storage`, and `ae-wasm`; `ae-pdf` and `ae-gpu`
+are at 0. These are intentional/justified behavior, fuzz/adapted-test, and
+API-shape items (for example `bool_param_flag` and `unwired_export`) or
+deferred clone/style debt, not correctness errors.
 
 Notes:
 
@@ -286,9 +286,9 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 4,409
-local declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 58
-entries: 54 crates plus `xtask`, `bindings`, `devtools-ui`, and `fuzz`. The
+claims against non-skipped source `test "..."` declarations (currently 4,466
+local declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 59
+entries: 54 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and `cli`. The
 upstream Aux Engine repository's
 [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md)
 links to this Blood Engine edition.

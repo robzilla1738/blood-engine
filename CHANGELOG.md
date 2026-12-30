@@ -5,7 +5,7 @@ edition of Aux Engine under `blood-engine/`. The Rust workspace in the upstream
 Aux Engine repository is versioned and documented separately and is untouched by
 Blood Engine changes.
 
-## [0.1.0] — 2026-12-29
+## [0.1.0] — 2026-12-30
 
 Initial Blood Engine release: a full-workspace Blood 0.0.26 port of Aux Engine
 with the standalone workspace identity **Blood Engine 0.1.0**. Every Blood
@@ -16,20 +16,29 @@ under `blood-engine/`; the Rust reference remains unchanged.
 ### Added
 
 - Blood workspace (`workspace.blood`) with members `crates/*`, `devtools-ui`,
-  `xtask`, `bindings`, and `fuzz`, pinned to Blood toolchain **0.0.26**.
+  `xtask`, `bindings`, `fuzz`, and `cli`, pinned to Blood toolchain **0.0.26**.
 - **54 Blood crate packages** under `crates/`, one per Rust workspace crate,
   with matching package names and dotted namespaces (for example `ae-net` →
   `ae.net`, `ae-js-vm` → `ae.js.vm`). 53 crates are complete; `ae-js-vm` is
   partial.
-- **Four ancillary packages:** `xtask` (22 tests, including the Blood-native
+- **Five ancillary packages:** `xtask` (22 tests, including the Blood-native
   `xtask status` workspace/docs integrity audit), `bindings` (19 tests),
-  `devtools-ui` (7 tests), and the **`fuzz`** package (76 tests; 20 seeded
+  `devtools-ui` (7 tests), the **`fuzz`** package (76 tests; 20 seeded
   targets: 7 original Rust-mirrored targets plus 13 extended Blood-only parser/
-  codec/network targets).
+  codec/network targets), and **`cli`** (0 tests; root CLI wrapper for
+  `ae-shell-headless` with `entry: "cli.headless.main"`).
+- Buildable CLI/library entry points (T128): `blood build cli.headless.main -o
+  ae-shell-headless` (eval/render/serve CLI), `blood build ae.shell.main -o
+  ae-shell` (`eval` and `replay --surface headless --ipc-worker`), and
+  `blood build ae.embed.ffi --emit cdylib|staticlib` exporting
+  `aux_engine_abi_version`/`aux_engine_eval`. `ae-shell` declares
+  `entry: "ae.shell.main"`; `ae.shell.headless.main` remains rejected by the
+  Blood 0.0.26 non-root `needs` binary-entry restriction, so `cli.headless.main`
+  is the supported headless entry and wraps public `ae.shell.headless.run(args)`.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
-  embedded full corpora in `.blood` files. Totals: 971 `.blood` files,
-  741,590 lines.
+  embedded full corpora in `.blood` files. Totals: 978 `.blood` files,
+  751,945 lines.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
   [STATUS.md](docs/STATUS.md), [PARITY.md](docs/PARITY.md),
@@ -41,7 +50,7 @@ under `blood-engine/`; the Rust reference remains unchanged.
   [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md) links to this Blood Engine edition.
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
 
-### JavaScript runtime (`ae-js-vm`, 197 tests, partial)
+### JavaScript runtime (`ae-js-vm`, 203 tests, partial)
 
 The arena interpreter implements core values/symbols/collections, typed arrays/
 `ArrayBuffer`/`DataView`/`Atomics`, classes/private fields/`super`, RegExp
@@ -55,8 +64,12 @@ awaited; async-generator `yield*` awaiting, iterator close/finally unwinding),
 and revoked-proxy paths, **module graph linking/live bindings/TLA/dynamic
 `import()`/import attributes/JSON-text-bytes modules/module data maps/
 `import.meta.resolve`/deferred and `<module source>` namespaces**, the
-**WebAssembly JS API** (including externref globals/values through a per-realm
-intern table), broad **`crypto.subtle`** (SHA/HMAC/AES-GCM-CBC-CTR-KW/HKDF/
+**WebAssembly JS API** (including `WebAssembly.Tag` tag imports/exports with
+stable linked identities, `WebAssembly.Exception`, imported JavaScript function
+callbacks through resumable host-call steps, persistent live instances with
+start-once/unexported state, exported-only externref table writes, externref
+globals/values through a per-realm intern table, and externref `Table` JS
+`get`/`set`/`grow`), broad **`crypto.subtle`** (SHA/HMAC/AES-GCM-CBC-CTR-KW/HKDF/
 PBKDF2/ECDSA/ECDH/RSA-OAEP-PSS-PKCS1/Ed25519/X25519, raw/JWK/SPKI/PKCS8
 import/export, derive/sign/verify/encrypt/decrypt/wrap/unwrap including
 AES-GCM/CBC/CTR/RSA-OAEP, `getRandomValues`, `randomUUID`, JWK metadata
@@ -85,30 +98,37 @@ imports/exports, externref `Table` JS `get`/`set`/`grow` with imported table
 bridging, customized built-in elements (`extends`, parser `is`,
 upgrades/lifecycle), form-associated custom element basics with
 `ElementInternals`, and source-phase imports/`import.source` for JSON/text/bytes
-module source objects.
+module source objects. T124 adds WebAssembly imported JS callbacks via
+resumable host-call steps, persistent live instances/start-once, exported-only
+externref table writes, `WebAssembly.Exception` construction/materialization,
+ShadowRealm `importValue` JSON/text/bytes module data, and `ElementInternals`
+ARIA reflection with `formAssociatedCallback`/`formDisabledCallback`.
+`ae-wasm` gained resumable host-call suspension (`HostStep`/`HostFunc.suspend`/
+`invoke_step`/`resume_step`/`cancel_step`) and persistent live instance support
+for this bridge.
 
 Remaining gaps (see `crates/ae-js-vm/PORT_STATUS.md`): layout-backed
 synchronous reads inside script (`getBoundingClientRect` returns a zero
 `DOMRect`, `getClientRects`/`offset*`/`client*` empty/zero, `getComputedStyle`
 inline/UA only, `elementFromPoint` null, `document.fonts` immediate), shell
-animation cascade and transition/animation events into JS, full form
-submission/state callbacks, `ElementInternals` ARIA reflection, scoped
-registries and full custom-element reaction timing, stateful
+animation cascade and transition/animation events into JS (CSS transition/
+`transitionend` dispatch into the realm is implemented), full form
+submission/`formStateRestoreCallback`, scoped registries and full
+custom-element reaction timing, stateful
 `DomHost`/`ConsoleHost`/`WebStorageHost` trait delivery (snapshot sync
 instead), a stateless function-pointer `fetch()` handler, some exotic
-byte-stream/tee/pipe edges, WebAssembly imported JS functions rejected /
-per-call instance replay without persistent unexported state or start replay /
-module-defined tag identities regenerated on replay with no
-`WebAssembly.Exception` / exported-only externref table writes not injectable,
-deterministic per-realm CSPRNG and storage-limited RSA key parameters,
-deterministic English/Western Intl/Temporal subset with simplified named-zone
-DST gap/overlap disambiguation and legacy accessor leniency, weak sweeps not
-reclaiming arena cells, metadata-only JIT/GC tiering, `eval('import.meta')`
-SyntaxError, and limited ShadowRealm `importValue` breadth (JSON/text/bytes
-source-phase modules and host `$262` module source hooks outside it). The
-`ae-testing` test262 module-data wiring closed in T97.
+byte-stream/tee/pipe edges, WebAssembly start functions calling an imported JS
+function during instantiation (unsupported), multi-value host-callback results
+read as indexed object properties rather than full `CreateListFromArrayLike`,
+externref intern tables not GC traced/swept, deterministic per-realm CSPRNG and
+storage-limited RSA key parameters, deterministic English/Western
+Intl/Temporal subset with simplified named-zone DST gap/overlap disambiguation
+and legacy accessor leniency, weak sweeps not reclaiming arena cells,
+metadata-only JIT/GC tiering, `eval('import.meta')` SyntaxError, and ShadowRealm
+host `$262` source-phase hooks outside `importValue`. The `ae-testing` test262
+module-data wiring closed in T97.
 
-### Transport and networking (`ae-net`, 322 tests)
+### Transport and networking (`ae-net`, 358 tests)
 
 - Standard TLS 1.3 RFC 8446 wire messages and handshake state machine
   (ClientHello/ServerHello/HelloRetryRequest/EncryptedExtensions/Certificate/
@@ -121,7 +141,8 @@ source-phase modules and host `$262` module source hooks outside it). The
   authentication, CRL/OCSP parsing and revocation hooks
   (`ServerConfig.with_client_auth_revocation_material`/
   `with_client_auth_revoked_serials`), OCSP responder signature verification
-  (RSA-PKCS1/PSS/ECDSA/Ed25519, fail-closed), IDNA/punycode host matching
+  (RSA-PKCS1/PSS/ECDSA/Ed25519, fail-closed), OCSP requestorName and response
+  nonce echo/freshness verification, IDNA/punycode host matching
   (including T99/T102 invalid non-ASCII UTF-8 boundary fail-closed fix), exact
   civil calendar-day validity bounds, RSA-PSS parameter inference and
   `id-RSASSA-PSS` SPKI parameter restrictions, P-521 support, explicit
@@ -145,7 +166,16 @@ source-phase modules and host `$262` module source hooks outside it). The
   `X509RevocationRefreshPlan`. T114 adds `_with_config` fetch/plan helpers
   accepting a caller `ClientConfig` (pinned verifier or explicit trust roots,
   HTTPS accept/reject loopback tests), an OCSP request nonce extension
-  encoding, and a dedicated gzip/deflate DoH loopback test.
+  encoding, and a dedicated gzip/deflate DoH loopback test. T119 adds
+  requestorName encoding, response nonce echo/freshness verification,
+  `X509RevocationRefreshPlan.with_client_config`, verified fetch/refresh
+  helpers, and `ServerConfig` refresh with caller TLS configuration.
+- Proxy transports: HTTP proxy (`ProxySettings`, absolute-form HTTP, CONNECT
+  tunnels for HTTPS, Basic auth, bypass rules including IPv4 CIDR and port
+  wildcards, pool isolation, per-hop redirects, DoH-over-proxy), SOCKS5
+  (`socks5://`/`socks5h://`, no-auth/userpass, CONNECT host/IP, HTTPS tunnel,
+  DoH-over-SOCKS5), and HTTPS proxy URLs (TLS to proxy, CONNECT, nested TLS 1.3
+  handshake to target, Basic auth). All proxy paths are loopback-tested.
 - Opt-in native macOS Keychain FFI bridge: `keychain_bridge.c` (683 lines),
   safe `KeychainFfi` service, `keychain_*` APIs, isolated keychain helpers, PEM
   bundle adapters, and `KeychainProvider`/trust-store-shaped helpers. Seven
@@ -175,30 +205,35 @@ source-phase modules and host `$262` module source hooks outside it). The
   `NegotiatedProtocol.Http3`/connection counters.
 - Encrypted DNS resolver transports: DoH (RFC 8484) HTTP/1.1 POST and GET,
   gzip/deflate `Content-Encoding`, opt-in HTTP/2 via `HttpClient`, and T114
-  opt-in HTTP/3 over protected QUIC with loopback GET and pinned-config POST;
-  DoT (RFC 7858) with connection-reuse helper; DoQ (RFC 9250) over protected
-  QUIC with multi-address failover; EDNS(0) OPT encode/parse helpers; bounded
-  resolver retry policy.
+  opt-in HTTP/3 over protected QUIC with loopback GET and pinned-config POST,
+  PSK resumption (`ResolverOptions.doh_resume`), and proxy routing through
+  `ResolverOptions.doh_proxy`; DoT (RFC 7858) with connection-reuse helper and
+  T119 PSK resumption (`ResolverOptions.dot_resume`/`resolve_dot_resumed`);
+  DoQ (RFC 9250) over protected QUIC with multi-address failover; EDNS(0) OPT
+  encode/parse helpers with T119 automatic `ResolverOptions.edns`/
+  `edns_do_bit` attachment; bounded resolver retry policy.
 - Honest gaps: crypto/TLS/QUIC are unaudited and not interop-tested; default
   `client_config` is structural-only; no non-macOS keychain and default
   login-keychain path unverified; no automatic key zeroization (explicit
   helpers only); deterministic signers unaudited; revocation snapshot-based
   with explicit refresh/fetch helpers (no in-handshake fetch, background
-  scheduler, arbitrary callbacks, per-plan TLS config on the refresh plan,
-  `requestorName`, or OCSP response nonce verification; default fetch helpers
-  still use structural TLS checks, while T114 `_with_config` variants are
+  scheduler, or arbitrary callbacks; default fetch helpers still use
+  structural TLS checks, while T114/T119 configured variants are
   loopback-tested over pinned/root-trusted HTTPS); HTTP/2 0-RTT absent; compact
   QUIC lacks full RFC 9002 frame packing and an enforced pacing scheduler,
   0-RTT uses conservative pre-parameter defaults, key rotation is count-based,
   closing before 1-RTT keys omits a long-header close frame; HTTP/3 dynamic
   QPACK encoder ack heuristics remain compact and pushed `:path` extraction
-  decodes static-QPACK promises only; manual EDNS(0) OPT helpers; no
-  system-resolver integration, DNSSEC/TSIG, EDNS COOKIE/ECS policy, or proxy;
+  decodes static-QPACK promises only; no PAC fetching or in-client PAC
+  evaluation, no Digest/NTLM/Negotiate proxy auth, no IPv6 CIDR bypass, no
+  proxy option for DoT/DoQ/plaintext resolvers, no MASQUE/CONNECT-UDP or
+  HTTP/3-over-proxy, and no separate proxy TLS trust config; no
+  system-resolver integration, DNSSEC/TSIG, or EDNS COOKIE/ECS policy;
   HTTP/1.1 DoH and default DoT
-  open a new connection per query, DoT reuse is opt-in with no
-  session-resumption test; DoQ lacks 0-RTT/resumption/retry tokens; retry is
-  opt-in same-transport only with no cross-transport fallback; only loopback
-  tests exist. `ae-net` carries 12 advice-only lint findings after T111.
+  open a new connection per query; DoQ lacks 0-RTT/resumption/retry tokens;
+  retry is opt-in same-transport only with no cross-transport fallback; only
+  loopback tests exist. `ae-net` carries 12 advice-only lint findings after
+  T111/T126.
 
 ### Encoding, URL, codecs, PDF, and text
 
@@ -209,30 +244,36 @@ source-phase modules and host `$262` module source hooks outside it). The
 - **`ae-url` (68 tests):** Unicode 18.0 IDNA/NFC tables, latest Public Suffix
   List (10,637 rules), embedded full WPT corpora: 2,675 IdnaTestV2 rows, 976
   urltestdata rows, percent-encoding rows, and 93 toascii rows.
-- **`ae-codec` (57 tests):** PNG grayscale/RGB/indexed/gray+alpha/RGBA at
+- **`ae-codec` (61 tests):** PNG grayscale/RGB/indexed/gray+alpha/RGBA at
   1/2/4/8/16-bit including Adam7 interlacing, per-pass filters, `tRNS`,
-  `eXIf` orientation extraction/application, and `iCCP` extraction; JPEG
+  `eXIf` orientation extraction/application, `iCCP` extraction, and animated
+  PNG API (`png_decode_animation`/`PngAnimation`/`PngFrame`, `acTL`/`fcTL`/
+  `fdAT` sequence validation, default-image participation, source/over
+  blending, disposal none/background/previous, delays/loops/orientation, still
+  PNG one-frame animation); JPEG
   lossless Huffman (predictors 1–7, point transforms) and 12-bit baseline/
   progressive with Exif orientation and ICC APP2; GIF first-frame decode plus
   animated GIF API (compositing, local/global tables, disposal 0/1/2/3, loop
   metadata); WebP VP8 loop filter/bilinear chroma, VP8L, ALPH filtering,
   ICCP extraction, Exif orientation, and animated WebP API (blending/disposal,
-  opt-in ANIM background fill); ICC matrix RGB validation. Limits: APNG frames
-  and non-tag Exif payloads not decoded; default `decode_image` returns first
-  GIF/WebP frame while animation APIs expose all frames; JPEG rejects CMYK/YCCK
-  and arithmetic/hierarchical frames.
-- **`ae-text` (193 tests):** composite `glyf` outlines and transforms, `gvar`
+  opt-in ANIM background fill); ICC matrix RGB validation. Limits: non-tag
+  Exif payloads not decoded; default `decode_image` returns the default/first
+  GIF/WebP/APNG frame while animation APIs expose all frames; JPEG rejects
+  CMYK/YCCK and arithmetic/hierarchical frames.
+- **`ae-text` (194 tests):** composite `glyf` outlines and transforms, `gvar`
   outline interpolation and phantom metric deltas, CFF/CFF2 charstrings
   (INDEX/DICT/FDSelect/subroutines/variation blends), fixed-point Type 2
   arithmetic matching FreeType rounding, legacy `seac` (rejected for CID-keyed
   fonts per spec), predefined Standard/Expert/ExpertSubset charsets and
   encodings, glyph-name APIs, FeatureVariations 1.0/1.1 (including
   `ADD_DEFAULT_LOOKUPS`/condition records), ppem-aware GPOS Device formats 1-3
-  and GDEF ligature carets (CaretValue 1/3 with Device/VariationIndex), broad
+  and GDEF ligature carets (CaretValue 1-3 with Device/VariationIndex,
+  including CaretValue format 2 `glyf` outline point indices), broad
   GSUB/GPOS lookup coverage, UAX #14 line breaking with CSS tailoring (Unicode
   16 default LB rules), grapheme clusters, bidi, and Thai/Lao/Khmer/Burmese
   dictionaries. Limits: no AAT/color-font tables; CFF `random` deterministic
-  per glyph; GDEF CaretValue format 2 skipped; dictionaries curated;
+  per glyph; CFF/CFF2 outlines have no format 2 caret point numbering;
+  dictionaries curated;
   `shape_text*` defaults `ppem = 0`; opt-in macOS `CoreTextFfi` bridge
   (`coretext_bridge.c`, 365 lines) with pure record codec tests only.
 - **`ae-pdf` (19 tests, 0 lint findings):** classic xref tables, incremental
@@ -252,22 +293,25 @@ source-phase modules and host `$262` module source hooks outside it). The
 
 ### Graphics, shell, and platform
 
-- **`ae-gpu` (34 tests):** safe HAL plus portable `Device`, which routes its
+- **`ae-gpu` (37 tests):** safe HAL plus portable `Device`, which routes its
   Metal backend through the real native macOS arm64 Metal driver in
   `metal/native.blood` via the 1,724-line `metal_bridge.c` C shim and safe
   `MetalFfi` service (device lifecycle, compute/render pipelines, stage-in
   reflection, shared buffers/textures, transfers, dispatch/render pass, typed
   error paths, explicit release). Live native Metal tests run in-tree.
-  `allow_ffi: true` + `needs { ae.gpu.MetalFfi }` propagate through
-  `ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell`.
-  T93 adds an opt-in native Linux Vulkan 1.3 bridge (`vulkan_bridge.c`, 2,235
-  lines, `VulkanFfi`/`VulkanDevice`): `libvulkan.so.1` dlopen/dlsym,
-  device/queue, SPIR-V module, compute pipeline/layout, host-visible buffer,
-  dispatch, explicit release, and Rust typed milestone errors for graphics/
-  texture/render-pass. Cross-compiled for Linux x86_64/aarch64 and macOS stub
-  tests pass; live Linux Vulkan runtime is unverified. Portable `Device` on
-  Vulkan still uses `software.blood`; off-macOS Metal returns
-  `BackendUnavailable`.
+  Native Vulkan 1.3 (`vulkan_bridge.c`, 2,235 lines, `VulkanFfi`/
+  `VulkanDevice`): `libvulkan.so.1` dlopen/dlsym, device/queue, SPIR-V module,
+  compute pipeline/layout, host-visible buffer, dispatch, explicit release,
+  and Rust typed milestone errors for graphics/texture/render-pass.
+  Cross-compiled for Linux x86_64/aarch64 and macOS stub tests pass; live
+  Linux Vulkan runtime is unverified. T118 wires portable
+  `Device.new(BackendKind.Vulkan)` to native `VulkanDevice` on every host with
+  no silent software fallback (typed `BackendUnavailable` off Linux/missing
+  `libvulkan.so.1`); `Metal` and `Device.new_preferred()` remain on the native
+  Metal path. `allow_ffi: true` + `needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi }`
+  propagate through `ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`, and
+  `ae-shell`, whose roots provide both. `software.blood` is retained only as a
+  helper module.
 - **`ae-raster` (51 local tests):** T95 removed rectangle snapping and matched
   Rust fractional-edge coverage; `inline.png`, `block.png`, and `flex-grid.png`
   are byte-exact against shell-headless goldens. A scoped `blood test
@@ -281,7 +325,9 @@ source-phase modules and host `$262` module source hooks outside it). The
   compiled cleanly for Linux x86_64/aarch64; macOS stub tests pass; live
   Linux kernel enforcement unverified. Default Linux path remains
   `PR_SET_NO_NEW_PRIVS` only; namespace isolation stays a policy model.
-- **`ae-shell-headless` (172 tests):** T87's snapshot bridge unblocked 10
+- **`ae-shell-headless` (179 tests plus 1 skipped manual `regenerate_goldens`
+  helper; 158/162 Rust functions represented):** T87's snapshot bridge
+  unblocked 10
   previously scripted-blocked integration tests (scripted DOM mutations,
   trusted load events, canvas pixels, shadow roots/forms/stylesheets, dynamic
   inline scripts, `window.onload`). T97 ported serve-stdin/binary CLI cases,
@@ -293,11 +339,18 @@ source-phase modules and host `$262` module source hooks outside it). The
   host-side `elementFromPoint` adaptation, and exact byte-equality golden
   tests; `web_animation_paint.blood` was renamed
   `web_animation_paint_tests.blood` and the production workspace loader fixed.
-  Remaining gaps (layout-backed geometry/cascade for `font_ready`/`list_image`,
-  live external network image, concurrent prefetch, parent-to-child
+  T125 ported the six remaining `render.rs` cases (XHTML inline script, inline
+  rAF paint, opacity transition/`transitionend`, script-built element list,
+  decoration face offsets, 32-frame animation-loop single-cascade invariant),
+  the live `https://example.com/` render case, CSS transition/`transitionend`
+  dispatch into the realm, linear DOM reconciliation, and OS-TLS entropy
+  seeding for document fetch. Remaining gaps (layout-backed geometry/cascade
+  for `font_ready`/`list_image`, concurrent prefetch, parent-to-child
   `contentWindow`/`contentDocument` mutation and nested-frame `onload`,
-  scripted `web_animation`, ignored golden-regenerate helper, `@color-profile`)
-  are documented in `crates/ae-shell-headless/PORT_STATUS.md`.
+  in-script closed-root `elementFromPoint`, scripted `web_animation`, skipped
+  golden-regenerate helper, `@color-profile`, unseeded subresource HTTPS
+  entropy for `NetLoader.open`) are documented in
+  `crates/ae-shell-headless/PORT_STATUS.md`.
 - **`ae-runtime` (232 tests), `ae-embed` (20 tests), `ae-devtools` (11 tests),
   `ae-shell` (46 tests):** T87 added the `RuntimeDomHost`↔realm snapshot bridge
   (`dom_sync.blood`) with shadow-root/canvas/form/stylesheet sync, trusted
@@ -306,7 +359,11 @@ source-phase modules and host `$262` module source hooks outside it). The
   `ae.devtools.Session`, and interactive shell clicks. `Session.install_dom`
   installs the arena DOM platform. T97 added `script_fetch.blood` host-driven
   `fetch()` work queues, dynamic external classic script sources, Selection
-  export sync, bare-identifier `ReferenceError`, and body `onload`. Remaining
+  export sync, bare-identifier `ReferenceError`, and body `onload`. T125 added
+  CSS transition/`transitionend` dispatch into the realm, linear DOM
+  reconciliation, and OS-TLS entropy seeding for document fetch. `ae-shell`
+  declares `entry: "ae.shell.main"` and provides both GPU capabilities.
+  Remaining
   limits are layout-backed script geometry/cascade, stateful host trait
   retention, frame `contentWindow` cross-realm access, full
   WAAPI/custom-element behavior, and arena heap telemetry.
@@ -315,13 +372,17 @@ source-phase modules and host `$262` module source hooks outside it). The
   absent); corpus `fetch()` remains host-lexical. T97 closed the test262
   module data-map wiring (bytes/text/JSON module preload through the host
   loader) and added cooperative agent-execution/Atomics fallbacks.
-- **`xtask` (22 tests), `bindings` (19 tests), `devtools-ui` (7 tests):**
-  T99/T104 added the Blood-native `xtask status` audit (workspace membership,
-  relative links in `STATUS.md`/`README.md`, and package-attached numeric
-  test-count claims against non-skipped source `test "..."` declarations),
-  expanded `bindings` interpreter/contract coverage, and expanded
-  `devtools-ui` panel renderer tests. T97 fixed the workspace loader so
-  `blood run xtask -- status` works; its pure unit tests also pass.
+- **`xtask` (22 tests), `bindings` (19 tests), `devtools-ui` (7 tests), `cli`
+  (0 tests):** T99/T104 added the Blood-native `xtask status` audit (workspace
+  membership, relative links in `STATUS.md`/`README.md`, and package-attached
+  numeric test-count claims against non-skipped source `test "..."`
+  declarations), expanded `bindings` interpreter/contract coverage, and
+  expanded `devtools-ui` panel renderer tests. T97 fixed the workspace loader
+  so `blood run xtask -- status` works; its pure unit tests also pass. T128
+  added the root `cli` package (`cli.headless.main`, `headless.blood` calls
+  public `ae.shell.headless.run(args)`) so the headless CLI is buildable under
+  Blood 0.0.26's non-root `needs` binary-entry restriction, and declared
+  `entry: "ae.shell.main"` on `ae-shell`.
 - **`fuzz` (76 tests; 20 seeded targets):** T99/T104 added 13 extended
   parser/codec/network targets beyond the original seven, each with
   deterministic edge tests and a `(seed: u64, mut t: std.Tape)` seeded run.
@@ -331,20 +392,21 @@ source-phase modules and host `$262` module source hooks outside it). The
 ### Lint cleanup
 
 - T110/T111/T112 behavior-neutral cleanup passes reduced earlier debt (T112
-  cleared `ae-pdf` to 0), while T97/T109/T114 added new code and findings.
-  Measured on current main: **1,992 total findings** (`errors=0`, warnings=1,000,
-  advice=992; perf 1,654, correctness 183, style 155), with the focused
-  T115/T116 lint cleanup still in progress and totals to be refreshed after
-  those merges. T111 left `ae-net` at 12 advice-only findings (0 warnings) and
-  T110 cleaned `fuzz`/stable crates. Remaining debt is concentrated in
-  `ae-js-vm` (1,749), `ae-testing` (87), `ae-shell-headless` (54),
-  `ae-runtime` (42), `fuzz` (21), `ae-shell` (14), and `ae-net` (12), with
-  `ae-pdf` at 0; categories are dominated by `needless_clone` (1,563),
-  `clone_in_loop` (80), `silent_catch` (68), `shadowed_param` (52),
-  `empty_catch_swallow` (41), `unwired_export` (41), `unmarked_copy` (37),
-  `bool_param_flag` (28), `unused_fails` (18), and `silent_try_discard` (17).
+  cleared `ae-pdf` to 0); T116 cleaned `ae-js-vm` (down to 9 advice findings)
+  and T126 removed `ae-net` needless clones/unused needs. Measured on current
+  main: **78 total findings** (`errors=0`, warnings=42, advice=36; correctness
+  42, style 33, perf 3). T111/T126 left `ae-net` at 12 advice-only findings
+  (0 warnings) and T110 cleaned `fuzz`/stable crates. Remaining debt is
+  concentrated in `fuzz` (21 warnings), `ae-testing` (20: 17 warnings,
+  3 advice), `ae-net` (12 advice), `ae-js-vm` (9 advice), `ae-shell-headless`
+  (4 warnings), `ae-js-bytecode` (3 advice), `ae-layout` (2 advice), with
+  single advice findings in `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`,
+  `ae-runtime`, `ae-storage`, and `ae-wasm`; `ae-pdf` and `ae-gpu` are at 0.
+  Categories are `unwired_export` (42), `bool_param_flag` (19),
+  `swappable_str_params` (9), `unmarked_copy` (3), `shadowed_param` (2),
+  `large_copy_struct` (2), and `needless_clone` (1).
   Remaining items are intentional/justified behavior, fuzz/adapted-test, and
-  API-shape findings or deferred clone/style debt tracked in
+  API-shape findings or deferred style debt tracked in
   [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ### Complete coverage
@@ -377,22 +439,25 @@ source-phase modules and host `$262` module source hooks outside it). The
   arena cells.
 - **GPU HAL and native Metal/Vulkan:** portable `Device` validates through the
   safe HAL and routes its Metal backend to the native macOS arm64 driver via
-  `MetalFfi` plus `metal_bridge.c`; the pure-Blood `software.blood` core over
-  `ae-shader` IR is kept for the Vulkan portability path and helper tests.
-  Capacities are explicit: `allow_ffi: true` grants and
-  `provide { ae.gpu.MetalFfi }` roots are wired through `ae-raster`,
-  `ae-paint`, `ae-compositor`, `ae-webgpu`, and `ae-shell`. The opt-in Vulkan
-  bridge (`VulkanFfi`/`vulkan_bridge.c`) is Linux-only at runtime, cross-
-  compiled/unverified against a live driver, and not wired into portable
-  `Device` yet.
+  `MetalFfi` plus `metal_bridge.c`, and its Vulkan backend to native
+  `VulkanDevice` via `VulkanFfi` plus `vulkan_bridge.c` on every host with no
+  silent software fallback (typed `BackendUnavailable` off Linux/missing
+  `libvulkan.so.1`). The pure-Blood `software.blood` core over `ae-shader` IR
+  is retained only as a helper module.
+  Capabilities are explicit: `allow_ffi: true` grants and
+  `provide { ae.gpu.MetalFfi, ae.gpu.VulkanFfi }` roots are wired through
+  `ae-raster`, `ae-paint`, `ae-compositor`, `ae-webgpu`, and `ae-shell`. The
+  native Vulkan bridge (`VulkanFfi`/`vulkan_bridge.c`) is cross-compiled and
+  unverified against a live Linux driver; graphics/texture/render-pass entries
+  remain typed milestone errors matching Rust.
 - **Safe codegen and JIT planners:** `ae-codegen` emits arm64/x86-64 and runs
   leaves through safe byte-stream emulators (no native executable pages);
   `ae-jit` ports planners/safepoints/loop compilers but runtime entry points
   evaluate at Tier 0 with empty telemetry; `ae-wasm` JIT leaves use the safe
   emulator and a deterministic fallback blinding key.
 - **FFI bridges:** `ae-appkit` uses `appkit_bridge.c` and the safe `AppKitFfi`
-  service for live macOS windows; `ae-gpu` routes Metal through `MetalFfi`
-  and adds opt-in `VulkanFfi`; `ae-sandbox` keeps macOS Seatbelt and adds
+  service for live macOS windows; `ae-gpu` routes Metal through `MetalFfi` and
+  Vulkan through `VulkanFfi`; `ae-sandbox` keeps macOS Seatbelt and adds
   opt-in Linux `LinuxSandboxFfi` (seccomp-BPF/Landlock; default path still
   `PR_SET_NO_NEW_PRIVS` only); `ae-net` adds opt-in macOS `KeychainFfi`;
   `ae-text` adds opt-in macOS `CoreTextFfi`; `ae-embed-ffi` exports the C ABI
@@ -416,18 +481,21 @@ source-phase modules and host `$262` module source hooks outside it). The
   `Native`).
 - **Honest host/VM integration:** `ae-runtime` (232 tests), `ae-embed` (20
   tests), `ae-devtools` (11 tests), `ae-shell` (46 tests),
-  `ae-shell-headless` (172 tests), and `ae-testing` (285 tests) synchronize
+  `ae-shell-headless` (179 tests), and `ae-testing` (285 tests) synchronize
   DOM snapshots, adapt script-dependent tests, and report `ERROR`/`UNSUPPORTED`
-  rows rather than fabricating passes; 18 packages carry `PORT_STATUS.md` files
-  recording adaptations and gaps (where a package snapshot lags, the measured
+  rows rather than fabricating passes; 20 packages carry `PORT_STATUS.md` files
+  (including `ae-a11y` and `ae-agent` from T122) recording adaptations and gaps
+  (where a package snapshot lags, the measured
   snapshot in [docs/STATUS.md](docs/STATUS.md) is authoritative).
 - **Transport and platform gaps documented:** `ae-net` TLS 1.3/X.509/QUIC/
   HTTP-3 are clean-room and unaudited with no external interop, default
   `client_config` structural-only, and remaining gaps (non-macOS/default
-  keychain, snapshot revocation with loopback fetch helpers, per-plan TLS
-  config/requestorName/response nonce verification, HTTP/2 early data, compact
-  QUIC pacing/frame packing, dynamic QPACK push promise path limits, DNS system
-  integration/DNSSEC/TSIG/proxy, DoH/DoT connection reuse defaults, DoQ
+  keychain, snapshot revocation without auto-refresh, HTTP/2 early data, compact
+  QUIC pacing/frame packing, dynamic QPACK push promise path limits, PAC
+  fetching/in-client evaluation, Digest/NTLM/Negotiate auth, IPv6 CIDR bypass,
+  resolver proxy for DoT/DoQ/plaintext, MASQUE/CONNECT-UDP/H3-over-proxy,
+  separate proxy TLS trust, DNS system
+  integration/DNSSEC/TSIG, DoH/DoT connection reuse defaults, DoQ
   0-RTT/retry tokens) recorded in
   [docs/PARITY.md](docs/PARITY.md#networking-ae-net); default Linux sandbox
   enforcement is `PR_SET_NO_NEW_PRIVS` only with opt-in seccomp/Landlock
@@ -438,17 +506,28 @@ source-phase modules and host `$262` module source hooks outside it). The
 ### Verification
 
 - `blood check` — `ok: check` (whole workspace).
-- `blood test` — `ok listed=0 picked=4409 executed=4409 passed=4409 failed=0 skipped=3 refused=0`.
+- `blood test` — `ok listed=0 picked=4466 executed=4466 passed=4466 failed=0 skipped=4 refused=0`.
 - `blood test fuzz --fuzz 8` — picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0 — 20 seeded targets × 8 cases; 56 non-seeded tests skipped in fuzz mode.
-- `blood lint --json` — `count=1992 errors=0 warnings=1000 advice=992` (exit 1; measured before T115/T116 lint cleanup merges); intentional/deferred findings documented
+- `blood lint --json` — `count=78 errors=0 warnings=42 advice=36` (exit 1);
+  intentional/deferred findings documented
   in [docs/TESTING.md](docs/TESTING.md#lint-status).
+- `blood run xtask -- status` — status audit passed: 0 violations (workspace
+  membership, relative links in `STATUS.md`/`README.md`, numeric test-count
+  claims).
+- Buildable entry points verified: `blood build cli.headless.main -o
+  ae-shell-headless` (`./ae-shell-headless "1+2"` → `3`, render/serve work),
+  `blood build ae.shell.main -o ae-shell` (`eval "1+2"` → `3`, `replay
+  --surface headless --ipc-worker` works), and `blood build ae.embed.ffi
+  --emit cdylib|staticlib` exports `aux_engine_abi_version`/`aux_engine_eval`;
+  `blood build ae.shell.headless.main` is rejected by the non-root `needs`
+  binary-entry restriction.
 - Blood toolchain: 0.0.26 (`blood 0.0.26`), pinned in
   [`workspace.blood`](workspace.blood); release identity Blood Engine 0.1.0.
 - Rust reference tree untouched; existing Rust working-tree state was left
   as-is. Documentation links/anchors verified with a local checker (relative
-  links/anchors all resolve); `CRATE_MAP.md` covers all 58 entries (54 crates
-  plus `xtask`, `bindings`, `devtools-ui`, and `fuzz`). The upstream Aux Engine
-  repository's README links to this edition.
+  links/anchors all resolve); `CRATE_MAP.md` covers all 59 entries (54 crates
+  plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and `cli`). The upstream Aux
+  Engine repository's README links to this edition.
 
 ### Known limitations
 
@@ -462,15 +541,16 @@ source-phase modules and host `$262` module source hooks outside it). The
   to a deterministic per-realm CSPRNG; seeded deterministic TLS signers are
   unaudited.
 - Native Metal routes portable `Device` on macOS arm64 only when an
-  `allow_ffi: true` root provides `MetalFfi`; the Vulkan portability path uses
-  the pure-Blood software core, and the opt-in native Vulkan bridge is
-  cross-compiled but not live-verified on Linux.
+  `allow_ffi: true` root provides `MetalFfi`; portable Vulkan routes to native
+  `VulkanDevice` via `VulkanFfi` on every host with typed `BackendUnavailable`
+  off Linux/missing `libvulkan.so.1` (no software fallback). The native Vulkan
+  bridge is cross-compiled but not live-verified on Linux; `software.blood` is
+  retained only as a helper module.
 - Opt-in Linux seccomp/Landlock bridge is cross-compiled but not live-verified
   on a Linux kernel; default Linux sandbox enforcement remains
   `PR_SET_NO_NEW_PRIVS`.
-- Lint debt remains at 1,992 findings (0 errors), deferred to focused
-  per-package cleanup; the T115/T116 focused lint cleanup is in progress and
-  lint totals will be refreshed after those merges.
+- Lint debt remains at 78 findings (0 errors; 42 warnings, 36 advice), deferred
+  to focused per-package cleanup.
 - Native Linux verification of Blood Engine is not recorded for this release.
 
 [0.1.0]: https://github.com/robzilla1738/aux-engine

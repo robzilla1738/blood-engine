@@ -47,7 +47,7 @@ version for all package commands:
 
 ```text
 Workspace {
-    members: ["crates/*", "devtools-ui", "xtask", "bindings", "fuzz"]
+    members: ["crates/*", "devtools-ui", "xtask", "bindings", "fuzz", "cli"]
     toolchain: "0.0.26"
 }
 ```
@@ -77,9 +77,9 @@ Expected results for the recorded 0.0.26 snapshot:
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test` | `4,409 passed, 0 failed, 0 refused, 3 skipped` (`picked=4409 executed=4409 passed=4409 failed=0 skipped=3 refused=0`) |
+| `blood test` | `4,466 passed, 0 failed, 0 refused, 4 skipped` (`picked=4466 executed=4466 passed=4466 failed=0 skipped=4 refused=0`) |
 | `blood test fuzz --fuzz 8` | picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0 — 20 seeded targets × 8 cases; 56 non-seeded tests skipped in fuzz mode |
-| `blood lint` | Exit 1 with 0 errors, 1,000 warnings, 992 advice (1,992 findings; deferred debt with T115/T116 cleanup in progress, not a build failure) |
+| `blood lint` | Exit 1 with 0 errors, 42 warnings, 36 advice (78 findings; deferred debt, not a build failure) |
 
 See [TESTING.md](TESTING.md) for scoped commands, fuzz details, and the lint
 policy, and [STATUS.md](STATUS.md) for the full snapshot.
@@ -92,36 +92,48 @@ blood-engine/
 ├── crates/<ae-*>/package.blood
 ├── crates/<ae-*>/*.blood
 ├── crates/<ae-*>/testdata/       # where a package vendors fixtures
-├── crates/<ae-*>/PORT_STATUS.md  # 18 packages with adaptation notes
+├── crates/<ae-*>/PORT_STATUS.md  # 20 packages with adaptation notes
 ├── fuzz/package.blood            # 20 seeded targets, 76 tests
 ├── xtask/package.blood
 ├── bindings/package.blood
-└── devtools-ui/package.blood
+├── devtools-ui/package.blood
+└── cli/package.blood             # root CLI entry (cli.headless.main)
+    └── headless.blood            # wrapper calling ae.shell.headless.run(args)
 ```
 
 - **`workspace.blood`** lists members with globs: `crates/*`, `devtools-ui`,
-  `xtask`, `bindings`, `fuzz`. It is the only workspace manifest; do not look
-  for `Cargo.toml` files in this tree.
+  `xtask`, `bindings`, `fuzz`, and `cli`. It is the only workspace manifest; do
+  not look for `Cargo.toml` files in this tree.
 - **`package.blood`** declares each package's `name`, `version`, `deps` (and
-  `test_deps`), optional `entry` (for `xtask`), optional batches (used by
-  `fuzz`), and optional `ffi: Ffi` blocks. Examples:
+  `test_deps`), optional `entry` (for `xtask`, `ae-shell`, and `cli`), optional
+  batches (used by `fuzz`), and optional `ffi: Ffi` blocks. Examples:
   - `ae-base`: no dependencies.
   - `ae-jit`: depends on `ae-codegen`, `ae-gc`, `ae-js-bytecode`,
     `ae-js-syntax`, `ae-js-vm`.
   - `ae-shell`: includes `Dep { name: "ae-appkit", allow_ffi: true }` and
-    `allow_ffi: true` GPU edges.
+    `allow_ffi: true` GPU edges, and declares `entry: "ae.shell.main"`.
   - `ae-gpu`: declares the Metal and Vulkan bridge symbols,
     `c_sources: ["metal_bridge.c", "vulkan_bridge.c"]`, macOS `libs`/`frameworks`,
     and Linux `libs: ["dl"]`. Portable `Device` and the explicit native
-    `MetalDevice` APIs carry `needs { MetalFfi }`, so consuming packages grant
+    `MetalDevice`/`VulkanDevice` APIs carry `needs { MetalFfi, VulkanFfi }`,
+    so consuming packages grant
     `Dep { name: "ae-gpu", allow_ffi: true }` and test/`main` roots provide
-    `ae.gpu.MetalFfi`; the pure-Blood `software.blood` core remains for the
-    portable Vulkan path and helper tests. The opt-in Linux Vulkan 1.3 bridge
-    (`VulkanFfi`/`VulkanDevice`) is cross-compiled and stub-tested, not wired
-    into portable `Device`, and not live-verified on Linux. `ae-raster`,
+    `ae.gpu.MetalFfi` and `ae.gpu.VulkanFfi`. Portable `Device` Vulkan routes to
+    native `VulkanDevice` on every host with no silent software fallback (typed
+    `BackendUnavailable` off Linux/missing `libvulkan.so.1`); the native
+    Vulkan bridge is cross-compiled and stub-tested, not live-verified on Linux.
+    `ae-raster`,
     `ae-compositor`, `ae-webgpu`, and `ae-paint` grant `allow_ffi: true` on
     `ae-gpu`; `ae-shell` grants it on `ae-gpu`, `ae-raster`, `ae-compositor`,
-    and `ae-paint`.
+    and `ae-paint`. Portable `Device` Vulkan now routes to native
+    `VulkanDevice`/`VulkanFfi` on every host with no silent software fallback
+    (typed `BackendUnavailable` off Linux or when `libvulkan.so.1` is missing),
+    so `VulkanFfi` is propagated alongside `MetalFfi` through `ae-raster`,
+    `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell`; their test/`main`
+    roots provide both services. The pure-Blood `software.blood` core is
+    retained only as a helper module. Native Vulkan graphics/texture/render-pass
+    entries remain typed milestone errors matching Rust, and no live Linux
+    Vulkan runtime was verified.
   - `ae-sandbox`: keeps `OsSandbox` and adds opt-in `LinuxSandboxFfi` over
     `sandbox_bridge.c` for seccomp-BPF/Landlock (requires caller
     `allow_ffi: true`, bridge symbols, and `provide { LinuxSandboxFfi }`).
@@ -137,9 +149,17 @@ blood-engine/
   - `fuzz`: workspace member with `test_deps` on `ae-testing` and `fuzz`/`tests`
     batches; see [`../fuzz/README.md`](../fuzz/README.md).
   - `xtask`: declares `entry: "xtask.main"`.
+  - `cli`: declares `entry: "cli.headless.main"` and depends on
+    `ae-shell-headless`. Blood 0.0.26 rejects a non-root package's `main` as a
+    binary entry when it carries `needs` (`ae-shell-headless` is a dependency of
+    both `ae-shell` and `ae-testing`, so it cannot be a root entry package).
+    `cli/headless.blood` is a thin root wrapper that calls the public
+    `ae.shell.headless.run(args)` helper and preserves the stdout/stderr and
+    exit-status contract.
 - **Package names equal Rust crate names** (hyphens allowed), while namespaces
   use dots (for example package `ae-render-tree`, namespace `ae.render.tree`).
-  Ancillary namespaces are `xtask`, `bindings`, `devtools.ui`, and `fuzz`.
+  Ancillary namespaces are `xtask`, `bindings`, `devtools.ui`, `fuzz`, and
+  `cli.headless`.
 - **No build step for generated data.** Unicode tables, CLDR 49 data, spec
   snapshots, embedded corpora, fixtures, and goldens are committed in the tree.
   The Blood toolchain loads them directly during check/test.
@@ -181,6 +201,42 @@ Treat paths as relative to `blood-engine/`: tests open fixtures with
 workspace-relative paths such as `crates/ae-style/testdata/...`, so running from
 outside `blood-engine/` will break fixture lookups.
 
+## Buildable entry points and FFI artifacts
+
+Verified on 2026-12-30 under Blood 0.0.26 from `blood-engine/`:
+
+```sh
+# Headless renderer/serve CLI (supported entry; ae-shell-headless main is non-root)
+blood build cli.headless.main -o ae-shell-headless
+./ae-shell-headless "1+2"                    # prints 3
+./ae-shell-headless render crates/ae-shell-headless/testdata/pages/inline.html out.png
+printf '%s\n' '{"id":1,"expression":"1+2"}' | ./ae-shell-headless serve
+# -> {"id":1,"result":"3"} / served 1 requests
+
+# Interactive shell (ae-shell declares entry: "ae.shell.main")
+blood build ae.shell.main -o ae-shell
+./ae-shell eval "1+2"                        # prints 3
+./ae-shell replay --surface headless --ipc-worker
+
+# C ABI library artifacts (exported aux_engine_abi_version and aux_engine_eval)
+blood build ae.embed.ffi --emit cdylib --emit-header aux_engine.h -o libaux_engine.dylib
+blood build ae.embed.ffi --emit staticlib -o libaux_engine.a
+```
+
+- **`ae.shell.headless.main` is not a buildable binary entry in Blood 0.0.26.**
+  `ae-shell-headless` is a dependency of `ae-shell` and `ae-testing`, and a
+  non-root package's `main` cannot carry `needs` as a binary entry; `blood build
+  ae.shell.headless.main` fails with `service_wiring` ("a non-root package's
+  `main` cannot carry `needs` as a binary entry"). Use the root `cli` package's
+  `cli.headless.main` entry, which calls public `ae.shell.headless.run(args)`,
+  instead.
+- **`ae-shell`** now declares `entry: "ae.shell.main"` and can be built directly;
+  its `main`/tests provide `AppKitFfi`, `KernelSandbox`, `MetalFfi`, and
+  `VulkanFfi` as required.
+- **`ae.embed.ffi`** exposes `aux_engine_abi_version` and `aux_engine_eval` in
+  both `cdylib` and `staticlib` outputs; the generated header spells the
+  `out_len` pointer as `uint64_t *` (see [PARITY.md](PARITY.md#platform-ffi-and-process-isolation)).
+
 ### What about `xtask`?
 
 `blood-engine/xtask/` is a port of the upstream Aux Engine Rust `xtask` crate and
@@ -199,9 +255,8 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
-  1,992 warnings/advice findings (1,000 warnings, 992 advice) measured on
-  current main; focused lint cleanup (T115/T116) is in progress and totals will
-  change. Exit 1 on findings is Blood's lint behavior; see
+  78 warnings/advice findings (42 warnings, 36 advice) measured on current main;
+  exit 1 on findings is Blood's lint behavior; see
   [TESTING.md](TESTING.md#lint-status). Tests and checks are not blocked by
   this.
 - **`blood test` cache counts** — a clean store executes all tests; a warm store
@@ -216,12 +271,18 @@ the Blood Engine verification runner and does not build Blood packages. Use
   `ae.gpu.MetalFfi` is provided. To call it directly, depend on `ae-gpu` with
   `allow_ffi: true` and provide `ae.gpu.MetalFfi` (the workspace does this for
   `ae-raster`/`ae-compositor`/`ae-webgpu`/`ae-paint`/`ae-shell` test and `main`
-  roots); other hosts return `BackendUnavailable`.
-- **Opt-in native Vulkan on Linux** — `ae-gpu` ships `VulkanDevice`/`VulkanFfi`
+  roots, alongside `ae.gpu.VulkanFfi`); other hosts return
+  `BackendUnavailable`.
+- **Native Vulkan on Linux** — `ae-gpu` ships `VulkanDevice`/`VulkanFfi`
   over `vulkan_bridge.c` (`libvulkan.so.1` dlopen/dlsym). It is cross-compiled
   for Linux x86_64/aarch64 but not live-verified; callers provide
   `ae.gpu.VulkanFfi` at the root and grant `allow_ffi: true`. Portable `Device`
-  on Vulkan still uses the pure-Blood `software.blood` core.
+  on Vulkan routes to native `VulkanDevice` on every host with no silent
+  software fallback: Linux creates the native device (missing `libvulkan.so.1`
+  maps to typed `BackendUnavailable`) and non-Linux hosts return typed
+  `BackendUnavailable`. `Metal` and `Device.new_preferred()` remain on the
+  native Metal path. The pure-Blood `software.blood` core is retained only as a
+  helper module.
 - **Opt-in sandbox/keychain/CoreText bridges** — `ae-sandbox`
   (`LinuxSandboxFfi`, seccomp/Landlock), `ae-net` (`KeychainFfi`, macOS), and
   `ae-text` (`CoreTextFfi`, macOS) require caller capability/provide rows and

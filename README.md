@@ -20,24 +20,24 @@ this tree.
   T109 platform/module gap closure; remaining gaps are documented in
   [`crates/ae-js-vm/PORT_STATUS.md`](crates/ae-js-vm/PORT_STATUS.md)).
 - **Ancillary packages:** `xtask` (22 tests), `bindings` (19 tests),
-  `devtools-ui` (7 tests), and `fuzz` (76 tests; 20 seeded targets, 13 of them
-  extended Blood-only targets).
+  `devtools-ui` (7 tests), `fuzz` (76 tests; 20 seeded targets, 13 of them
+  extended Blood-only targets), and `cli` (0 tests; thin root CLI wrapper for
+  `ae-shell-headless`).
 - **Toolchain and version:** Blood **0.0.26**, pinned in
   [`workspace.blood`](workspace.blood); workspace members are `crates/*`,
-  `devtools-ui`, `xtask`, `bindings`, and `fuzz`. All packages are version
-  `0.1.0`.
-- **Verification snapshot (2026-12-29, macOS arm64):**
+  `devtools-ui`, `xtask`, `bindings`, `fuzz`, and `cli`. All packages are
+  version `0.1.0`.
+- **Verification snapshot (2026-12-30, macOS arm64):**
   - `blood check` — clean (`ok: check`)
-  - `blood test` — **4,409 picked / 4,409 passed**,
-    0 failed, 0 refused, 3 intentional skips
-    (`picked=4409 executed=4409 passed=4409 failed=0 skipped=3 refused=0`)
+  - `blood test` — **4,466 picked / 4,466 passed**,
+    0 failed, 0 refused, 4 intentional skips
+    (`picked=4466 executed=4466 passed=4466 failed=0 skipped=4 refused=0`)
   - `blood test fuzz --fuzz 8` — 20 seeded fuzz targets pass (8 cases each);
     56 non-seeded tests skip in fuzz mode (`picked=20 executed=20 passed=20
     failed=0 skipped=56 refused=0`)
-  - `blood lint --json` — 0 errors, 1,000 warnings,
-    992 advice findings (1,992 total; exit 1; deferred style/perf/API-shape
-    debt with focused cleanup in progress; see
-    [docs/TESTING.md](docs/TESTING.md#lint-status))
+  - `blood lint --json` — 0 errors, 42 warnings,
+    36 advice findings (78 total; exit 1; deferred style/perf/API-shape
+    debt; see [docs/TESTING.md](docs/TESTING.md#lint-status))
 
 Exact counts for a local run may differ with caching; see
 [docs/STATUS.md](docs/STATUS.md) for how the snapshot was taken.
@@ -55,8 +55,10 @@ blood lint
 
 `blood check`, `blood test`, and `blood lint` operate on the Blood workspace in
 `blood-engine/`; no Rust build is required for the Blood tree. See
-[docs/BUILDING.md](docs/BUILDING.md) for installing the toolchain,
-[docs/TESTING.md](docs/TESTING.md) for scoped commands, and
+[docs/BUILDING.md](docs/BUILDING.md) for installing the toolchain, verified
+`blood build` entry points (`cli.headless.main` for the headless CLI,
+`ae.shell.main` for the interactive shell, and the `ae.embed.ffi` C ABI
+library artifacts), [docs/TESTING.md](docs/TESTING.md) for scoped commands, and
 [`fuzz/README.md`](fuzz/README.md) for the fuzz target mapping.
 
 ## Relationship to the Rust reference
@@ -94,12 +96,13 @@ blood-engine/
 ├── xtask/                   # Blood port of the Rust xtask crate
 ├── bindings/                # Blood model of the upstream language bindings
 ├── devtools-ui/             # Blood port of devtools-ui/accessibility-panel.ts
+├── cli/                     # Root CLI entry for ae-shell-headless (cli.headless.main)
 ├── docs/                    # This documentation set
 ├── CHANGELOG.md
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 971 `.blood` files totalling 741,590 lines (source, tests, and
+There are 978 `.blood` files totalling 751,945 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories. The `.gitignore` excludes `/target`, `/.blood`, `*.swp`,
 and `.DS_Store`.
@@ -108,8 +111,8 @@ and `.DS_Store`.
 
 | Document | Contents |
 | --- | --- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Engine pipeline, crate layers, Blood adaptations (arena VM and DOM snapshot bridge, software/native Metal and opt-in Vulkan GPU HAL, FFI bridges, clean-room codecs), fuzz package |
-| [docs/CRATE_MAP.md](docs/CRATE_MAP.md) | All 54 crates and ancillary packages (`xtask`, `bindings`, `devtools-ui`, `fuzz`): Rust crate → Blood package/namespace → status and notes |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Engine pipeline, crate layers, Blood adaptations (arena VM and DOM snapshot bridge, native Metal/Vulkan GPU HAL, FFI bridges, clean-room codecs), fuzz package |
+| [docs/CRATE_MAP.md](docs/CRATE_MAP.md) | All 54 crates and five ancillary packages (`xtask`, `bindings`, `devtools-ui`, `fuzz`, `cli`): Rust crate → Blood package/namespace → status and notes (59 entries) |
 | [docs/STATUS.md](docs/STATUS.md) | Current verification snapshot, complete vs. partial coverage, how status is tracked |
 | [docs/PARITY.md](docs/PARITY.md) | Detailed parity and gap report per area, including `ae-js-vm` gaps, TLS/QUIC/HTTP-3 limits, native Metal/Vulkan/sandbox/Keychain/CoreText status, and clean-room implementations |
 | [docs/BUILDING.md](docs/BUILDING.md) | Installing Blood 0.0.26, PATH, package layout, commands |
@@ -125,13 +128,14 @@ and `.DS_Store`.
 
 ## Status summary and documented gaps
 
-53 crates and all four ancillary packages are classed **complete**: their
-public APIs, module coverage, and ported test suites exist and pass. "Complete"
-describes port scope relative to the Rust reference crate, not conformance of
-the overall engine against browsers. The port keeps the reference's own
-documented limits. Key differences and gaps are:
+53 crates and all ancillary packages (`xtask`, `bindings`, `devtools-ui`,
+`fuzz`, and the thin `cli` wrapper) are classed **complete**: their public APIs,
+module coverage, and ported test suites exist and pass. "Complete" describes
+port scope relative to the Rust reference crate, not conformance of the overall
+engine against browsers. The port keeps the reference's own documented limits.
+Key differences and gaps are:
 
-- **`ae-js-vm` is partial (197 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (203 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions and prototype symbol
   methods, `TextEncoder`/`TextDecoder`, `structuredClone`,
@@ -145,55 +149,61 @@ documented limits. Key differences and gaps are:
   deferred namespaces, source-phase imports and `import.source` for
   `<module source>` plus JSON/text/bytes module source objects, the
   WebAssembly JS API (including `WebAssembly.Tag` with tag imports/exports,
-  externref globals/values through a per-realm intern table, and externref
-  `Table` JS `get`/`set`/`grow` with imported table bridging), broad
-  `crypto.subtle` (digest/HMAC, AES-GCM/CBC/CTR/KW, HKDF/PBKDF2, ECDSA/ECDH,
-  RSA-OAEP/PSS/PKCS1-v1_5, Ed25519, X25519, key import/export, wrap/unwrap,
-  JWK metadata validation and secret/public/private JWK export metadata),
-  Intl constructors and Temporal basics with named-zone DST rules and
-  DurationFormat/RelativeTimeFormat `formatToParts`/Segmenter rules, the T87/T109
-  arena DOM platform (`Document`/`Node`/`Element`/`Text`/`Comment`/`Attr`/
-  `Doctype`/`ShadowRoot`, selectors, `innerHTML`/`outerHTML`,
-  `DOMParser`/`XMLSerializer`, `classList`, capture/bubble + trusted events,
-  MutationObserver microtasks, forms/validation/reset, CSSOM inline styles and
-  stylesheets, Range/Selection, canvas 2D, FileReader shell, customElements
-  registry/lifecycle including customized built-in elements (`extends`/parser
-  `is`) and form-associated `ElementInternals` basics, shadow roots,
-  `NodeFilter`/`TreeWalker`/`NodeIterator`, `DOMRect`/`DOMRectReadOnly`,
-  `Element.animate` style sampling, named window props, and window extras),
-  `Array[Symbol.species]` and array copy-with methods,
-  `WeakRef`/`FinalizationRegistry` with explicit weak-sweep collection,
-  `Blob`/`File`, pure-arena streams with byte/BYOB readers and writable
-  backpressure, `Headers`/`Request`/`Response`/`fetch` objects, and
-  `ShadowRealm` (separate intrinsic set and realm switching). Remaining gaps
-  include layout-backed synchronous reads inside script
-  (`getBoundingClientRect` returns a zero rect, `getClientRects`/`offset*`/
-  `client*` are empty/zero, `getComputedStyle` covers inline/UA only,
-  `elementFromPoint` returns `null`, `document.fonts` settles immediately),
-  shell animation cascade and transition/animation events into JS, trait-object
-  host delivery (stateful `DomHost`/`ConsoleHost`/`WebStorageHost` are not
-  retained; snapshot sync is used instead), some exotic byte-stream/tee/pipe
-  edge cases, WebAssembly imported JS callbacks rejected and per-call instance
-  replay (no persistent unexported state, start functions re-run, module-defined
-  tag identities regenerate on replay, `WebAssembly.Exception` construction/
-  trapping absent, exported-only externref table writes cannot be injected),
-  deterministic per-realm CSPRNG and storage-limited RSA key parameters,
-  deterministic English/Western Intl/Temporal subset with simplified
-  named-zone DST gap/overlap disambiguation and legacy bound-accessor leniency,
-  explicit weak sweeps that do not reclaim arena cells, metadata-only JIT/GC
-  hooks, `eval('import.meta')` parser SyntaxError, and partial form
-  submission/ARIA/custom-element reaction timing and ShadowRealm `importValue`
-  breadth. See [docs/PARITY.md](docs/PARITY.md#ae-js-vm-the-partial-crate) and
+  `WebAssembly.Exception`, imported JavaScript function callbacks via resumable
+  host-call steps, persistent live instances with start-once/unexported state,
+  exported-only externref table writes, externref globals/values through a
+  per-realm intern table, and externref `Table` JS `get`/`set`/`grow` with
+  imported table bridging), broad `crypto.subtle` (digest/HMAC,
+  AES-GCM/CBC/CTR/KW, HKDF/PBKDF2, ECDSA/ECDH, RSA-OAEP/PSS/PKCS1-v1_5,
+  Ed25519, X25519, key import/export, wrap/unwrap, JWK metadata validation and
+  secret/public/private JWK export metadata), Intl constructors and Temporal
+  basics with named-zone DST rules and DurationFormat/RelativeTimeFormat
+  `formatToParts`/Segmenter rules, the T87/T109/T124 arena DOM platform
+  (`Document`/`Node`/`Element`/`Text`/`Comment`/`Attr`/`Doctype`/`ShadowRoot`,
+  selectors, `innerHTML`/`outerHTML`, `DOMParser`/`XMLSerializer`, `classList`,
+  capture/bubble + trusted events, MutationObserver microtasks,
+  forms/validation/reset, CSSOM inline styles and stylesheets, Range/Selection,
+  canvas 2D, FileReader shell, customElements registry/lifecycle including
+  customized built-in elements (`extends`/parser `is`), form-associated
+  `ElementInternals` with ARIA reflection and `formAssociatedCallback`/
+  `formDisabledCallback`, shadow roots, `NodeFilter`/`TreeWalker`/
+  `NodeIterator`, `DOMRect`/`DOMRectReadOnly`, `Element.animate` style
+  sampling, named window props, and window extras), `Array[Symbol.species]` and
+  array copy-with methods, `WeakRef`/`FinalizationRegistry` with explicit
+  weak-sweep collection, `Blob`/`File`, pure-arena streams with byte/BYOB
+  readers and writable backpressure, `Headers`/`Request`/`Response`/`fetch`
+  objects, and `ShadowRealm` (separate intrinsic set, realm switching, and
+  JSON/text/bytes `importValue` module data). Remaining gaps include
+  layout-backed synchronous reads inside script (`getBoundingClientRect`
+  returns a zero rect, `getClientRects`/`offset*`/`client*` are empty/zero,
+  `getComputedStyle` covers inline/UA only, `elementFromPoint` returns `null`,
+  `document.fonts` settles immediately), shell animation cascade and
+  transition/animation events into JS, trait-object host delivery (stateful
+  `DomHost`/`ConsoleHost`/`WebStorageHost` are not retained; snapshot sync is
+  used instead), some exotic byte-stream/tee/pipe edge cases, WebAssembly start
+  functions that call an imported JS function during instantiation (unsupported)
+  plus multi-value host-callback results read as indexed object properties
+  rather than full `CreateListFromArrayLike`, and externref intern tables that
+  are not GC traced/swept, deterministic per-realm CSPRNG and storage-limited
+  RSA key parameters, deterministic English/Western Intl/Temporal subset with
+  simplified named-zone DST gap/overlap disambiguation and legacy
+  bound-accessor leniency, explicit weak sweeps that do not reclaim arena cells,
+  metadata-only JIT/GC hooks, `eval('import.meta')` parser SyntaxError, partial
+  form submission encodings/`formStateRestoreCallback`/scoped registries and
+  custom-element reaction timing, and ShadowRealm host `$262` source-phase
+  hooks outside `importValue`. See
+  [docs/PARITY.md](docs/PARITY.md#ae-js-vm-the-partial-crate) and
   [`crates/ae-js-vm/PORT_STATUS.md`](crates/ae-js-vm/PORT_STATUS.md) for the
   full list.
-- **`ae-net` (322 tests) has clean-room TLS 1.3, protected QUIC, and HTTP/3,
+- **`ae-net` (358 tests) has clean-room TLS 1.3, protected QUIC, and HTTP/3,
   but is unaudited.** Standard RFC 8446 wire messages and handshake state
   machine, record protection with AES-128/256-GCM and ChaCha20-Poly1305,
   X.509 PEM/DER parsing and validation with roots, name constraints, EKU,
-  CRL/OCSP material and revocation hooks, OCSP responder verification,
-  IDNA/punycode host matching, exact civil-time validity bounds, RSA-PSS
-  parameter inference/SPKI restrictions, P-521, client authentication
-  (Ed25519, RSA-PSS, seeded deterministic ECDSA P-256/P-384/P-521), live PSK
+  CRL/OCSP material and revocation hooks, OCSP responder verification plus
+  requestorName, response nonce echo and freshness verification, IDNA/punycode
+  host matching, exact civil-time validity bounds, RSA-PSS parameter
+  inference/SPKI restrictions, P-521, client authentication (Ed25519, RSA-PSS,
+  seeded deterministic ECDSA P-256/P-384/P-521), live PSK
   resumption/session-ticket storage, and TCP/HTTP 0-RTT early-data retry
   fallback are implemented in clean-room Blood. QUIC has protected
   packet/state/retry/stateless-reset/UDP layers, 0-RTT packets with rejection
@@ -209,73 +219,94 @@ documented limits. Key differences and gaps are:
   `HttpClient.with_http3(true)` (loopback requests, POST, GOAWAY drain,
   reconnect). Encrypted DNS transports include DoH (POST/GET, gzip/deflate,
   opt-in HTTP/2, and T114 opt-in HTTP/3 over protected QUIC with loopback GET
-  and pinned-config POST), DoT connection reuse, DoQ address failover, EDNS(0)
-  helpers, and an opt-in retry policy. TLS/X.509 adds OCSP/CRL loopback fetch
-  helpers plus T114 `_with_config` variants taking a caller `ClientConfig`
-  (pinned verifier or explicit roots, loopback accept/reject tested), an OCSP
-  request nonce extension encoding, explicit `ServerConfig` refresh wiring, and
-  an opt-in macOS `KeychainFfi` bridge (`keychain_bridge.c`, isolated-keychain
-  live-verified only). Remaining gaps: crypto/TLS/QUIC are unaudited and not
-  interop-tested against external stacks; default `client_config` is
-  structural-only; no native keychain outside macOS and the default
-  login-keychain path is unverified; revocation remains snapshot-based with
-  explicit fetch/refresh helpers (no in-handshake fetch or background
-  scheduler, refresh plan lacks a per-plan TLS config field, default fetch
-  helpers still use structural TLS checks, no `requestorName` or OCSP response
-  nonce verification); seeded P-521 ECDSA signing is deterministic but the
+  and pinned-config POST), DoT connection reuse and PSK resumption, DoH PSK
+  resumption, DoQ address failover, EDNS(0) helpers with automatic
+  `ResolverOptions.edns`/`edns_do_bit` OPT attachment, and an opt-in retry
+  policy. TLS/X.509 adds OCSP/CRL loopback fetch helpers, T114 `_with_config`
+  variants taking a caller `ClientConfig`, T119 per-plan TLS configuration
+  (`X509RevocationRefreshPlan.with_client_config`) and verified fetch/refresh
+  helpers, explicit `ServerConfig` refresh wiring, and an opt-in macOS
+  `KeychainFfi` bridge (`keychain_bridge.c`, isolated-keychain live-verified
+  only). HTTP proxy transport supports `ProxySettings`, absolute-form HTTP
+  requests, CONNECT tunnels for HTTPS, Basic auth, bypass rules (including IPv4
+  CIDR and port wildcards), pool isolation, per-hop redirects, and DoH-over-
+  proxy; SOCKS5 supports no-auth/userpass, CONNECT host/IP/HTTPS tunnels,
+  `socks5://`/`socks5h://`, and DoH-over-SOCKS5; HTTPS proxy URLs run TLS to
+  the proxy, CONNECT, and a nested TLS 1.3 handshake to the target. Remaining
+  gaps: crypto/TLS/QUIC are unaudited and not interop-tested against external
+  stacks; default `client_config` is structural-only; no native keychain
+  outside macOS and the default login-keychain path is unverified; revocation
+  remains snapshot-based with explicit fetch/refresh helpers (no in-handshake
+  fetch or background scheduler; default fetch helpers still use structural
+  TLS checks); seeded P-521 ECDSA signing is deterministic but the
   deterministic signers are unaudited; HTTP/2 0-RTT is not attempted; QUIC is a
   compact state machine without full RFC 9002 frame packing or an enforced
   pacing scheduler; HTTP/3 dynamic QPACK encoder acknowledgment heuristics
   remain compact and pushed `:path` extraction decodes static-QPACK promises
-  only; EDNS(0) OPT helpers remain manual; no DNS system-resolver integration, DNSSEC/TSIG, or proxy; HTTP/1.1
-  DoH and default DoT open a new connection per query; DoT reuse is opt-in and
-  has no session-resumption test; DoQ has no 0-RTT/resumption or retry tokens;
-  retry is same-transport only; only loopback tests exist. `ae-net` carries 12
-  advice-only lint findings.
-- **`ae-gpu` (34 tests) routes portable `Device` through native Metal on macOS
-  arm64 and exposes an opt-in native Vulkan bridge.** The portable `Device` and
-  safe HAL execute on the real Metal driver via the 1,724-line `metal_bridge.c`
-  C shim and safe `MetalFfi` extern service; `MetalDevice`, shader libraries,
-  compute/render pipelines, buffers, textures, transfers, compute/render
-  passes, and explicit release are live-tested in tree. `allow_ffi: true` and
-  `needs { ae.gpu.MetalFfi }` are propagated through `ae-raster`,
-  `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell`, whose tests/`main`
-  provide `MetalFfi`. T93 adds the opt-in Linux Vulkan 1.3 bridge
-  (`vulkan_bridge.c`, `VulkanDevice`, safe `VulkanFfi`): `libvulkan.so.1`
-  dlopen/dlsym, instance/physical/logical device, SPIR-V module, compute
-  pipeline, host-visible buffer, dispatch, and explicit release; graphics
-  pipeline/texture/render-pass entries preserve the Rust typed milestone
-  errors. The bridge cross-compiles cleanly for Linux x86_64/aarch64 and its
+  only; no PAC fetching or in-client PAC evaluation (only `from_pac_result`
+  parsing), no Digest/NTLM/Negotiate proxy auth, no IPv6 CIDR bypass, no
+  proxy option for DoT/DoQ/plaintext resolvers, no MASQUE/CONNECT-UDP or
+  HTTP/3-over-proxy, no separate proxy TLS trust configuration, and no DNS
+  system-resolver integration, DNSSEC, TSIG, or EDNS COOKIE/ECS policy;
+  HTTP/1.1 DoH and default DoT open a new connection per query; DoQ has no
+  0-RTT/resumption or retry tokens; retry is same-transport only; only
+  loopback tests exist. `ae-net` carries 12 advice-only lint findings.
+- **`ae-gpu` (37 tests) routes portable `Device` to native Metal on macOS
+  arm64 and to native Vulkan 1.3 on every host with no silent software
+  fallback.** The portable `Device` and safe HAL execute on the real Metal
+  driver via the 1,724-line `metal_bridge.c` C shim and safe `MetalFfi` extern
+  service; `MetalDevice`, shader libraries, compute/render pipelines, buffers,
+  textures, transfers, compute/render passes, and explicit release are
+  live-tested in tree. `VulkanDevice`/`VulkanFfi` over `vulkan_bridge.c`
+  implements `libvulkan.so.1` dlopen/dlsym, instance/physical/logical device,
+  SPIR-V module, compute pipeline, host-visible buffer, dispatch, and explicit
+  release; graphics pipeline/texture/render-pass entries preserve the Rust
+  typed milestone errors. T118 wires portable `Device.new(BackendKind.Vulkan)`
+  to the native `VulkanDevice` on every host: Linux creates the native device
+  and missing `libvulkan.so.1` maps to typed `BackendUnavailable`; non-Linux
+  hosts (including macOS) return typed `BackendUnavailable` with no silent
+  software fallback. `Metal` and `Device.new_preferred()` remain on the native
+  Metal path unchanged. `allow_ffi: true` and both `MetalFfi` and `VulkanFfi`
+  capabilities are propagated through `ae-raster`, `ae-compositor`,
+  `ae-webgpu`, `ae-paint`, and `ae-shell`, whose tests/`main` provide both
+  services. The bridge cross-compiles cleanly for Linux x86_64/aarch64 and its
   macOS stub symbols link and are tested, but **no live Linux Vulkan runtime
-  was exercised**. The portable `Device` Vulkan path still uses the
-  pure-Blood `software.blood` core over `ae-shader` IR; off macOS/without
-  Linux `libvulkan.so.1`, native entry points return typed `BackendUnavailable`.
-- **`ae-shell-headless` (172 tests).** T87's `RuntimeDomHost`↔realm snapshot
-  bridge and T97 integration closed the scripted CLI/serve, render, network,
-  golden, WPT, and top-sites gaps: serve-stdin/binary CLI tests, script
-  `fetch()` via `OpenedLoader`/`NetLoader`, dynamic external classic script
-  loading (deferred and dynamic), nested static `iframe`/`object` child
-  viewport rasterization, shadow closed-root painting with host-side
-  `elementFromPoint` adaptation, vendored WPT selection/filters fixtures,
-  network page/fetch/redirect/external-resource tests, 100 top-sites cases in
-  20 batches plus the daily-driver smoke test, and byte-exact goldens all pass
-  against the live document. `web_animation_paint.blood` was renamed
+  was exercised**. The pure-Blood `software.blood` core over `ae-shader` IR is
+  retained as a standalone helper module only.
+- **`ae-shell-headless` (179 tests plus 1 skipped manual `regenerate_goldens`
+  helper; 158 of 162 Rust functions represented).** T87's `RuntimeDomHost`↔
+  realm snapshot bridge, T97 integration, and T125 port closed the scripted
+  CLI/serve, render, network, golden, WPT, and top-sites gaps: serve-stdin/
+  binary CLI tests, script `fetch()` via `OpenedLoader`/`NetLoader`, dynamic
+  external classic script loading (deferred and dynamic), nested static
+  `iframe`/`object` child viewport rasterization, shadow closed-root painting
+  with host-side `elementFromPoint` adaptation, vendored WPT selection/filters
+  fixtures, network page/fetch/redirect/external-resource tests, 100 top-sites
+  cases in 20 batches plus the daily-driver smoke test, the six remaining
+  `render.rs` cases (XHTML inline script, inline rAF paint, opacity transition/
+  `transitionend`, script-built element list, decoration face offsets, and
+  32-frame animation-loop single-cascade invariant), and the live
+  `https://example.com/` render case. CSS transition/`transitionend` dispatch
+  into the realm, linear DOM reconciliation, and OS-TLS entropy seeding for
+  document fetch are implemented. `web_animation_paint.blood` was renamed
   `web_animation_paint_tests.blood` and the production workspace loader fixed
   so `blood run xtask -- status` works. Remaining gaps: layout-backed
   `getComputedStyle`/`Element.animate` cascade for `font_ready` and
-  `list_image`, live external network `example_domain_renders_a_png`,
-  sequential prefetch (concurrent prefetch test omitted), parent-to-child
-  `contentWindow`/`contentDocument` mutation and nested-frame `onload`
-  crossing realms, in-script closed-root `elementFromPoint`, the scripted
-  `web_animation` variant, the ignored golden-regenerate helper, and
-  `@color-profile` resolution listed in
+  `list_image`, sequential prefetch (concurrent prefetch test omitted),
+  parent-to-child `contentWindow`/`contentDocument` mutation and nested-frame
+  `onload` crossing realms, in-script closed-root `elementFromPoint`, the
+  scripted `web_animation` variant, the skipped golden-regenerate maintenance
+  helper, and `@color-profile` resolution, plus unported subresource entropy
+  for `NetLoader.open`; listed in
   [`crates/ae-shell-headless/PORT_STATUS.md`](crates/ae-shell-headless/PORT_STATUS.md).
 - **`ae-appkit`, `ae-gpu`, `ae-sandbox`, `ae-net`, `ae-text` and `ae-embed-ffi`
   use opt-in C/FFI bridges where needed.** `appkit_bridge.c` is the safe FFI
   shim for live AppKit window calls on macOS; `metal_bridge.c` plus `MetalFfi`
   route portable `Device` to native Metal on macOS arm64; `vulkan_bridge.c`
-  plus `VulkanFfi` is the opt-in Linux Vulkan bridge (cross-compiled, live
-  Linux runtime unverified); `ae-sandbox` keeps the audited `OsSandbox` surface
+  plus `VulkanFfi` routes portable `Device` Vulkan to the native Linux Vulkan
+  1.3 bridge on every host (typed `BackendUnavailable` off Linux/missing
+  `libvulkan.so.1`; cross-compiled, live Linux runtime unverified);
+  `ae-sandbox` keeps the audited `OsSandbox` surface
   and adds opt-in `LinuxSandboxFfi` (`sandbox_bridge.c`) for seccomp-BPF and
   Landlock (cross-compiled, live Linux runtime unverified; default Linux path
   remains `PR_SET_NO_NEW_PRIVS` only); `ae-net` adds opt-in macOS `KeychainFfi`
@@ -286,30 +317,33 @@ documented limits. Key differences and gaps are:
   WHATWG decoder/encoder set including GBK, gb18030, EUC-KR, and ISO-2022-JP;
   `ae-url` (68 tests) carries Unicode 18.0 IDNA/NFC tables, the latest PSL
   (10,637 rules), and embedded full WPT corpora (2,675 IdnaTestV2 rows, 976
-  urltestdata rows, and percent-encoding rows); `ae-text` (193 tests) covers
+  urltestdata rows, and percent-encoding rows); `ae-text` (194 tests) covers
   composite `glyf`/`gvar`, CFF/CFF2 outlines with fixed-point Type 2 arithmetic/
   `seac`/encodings, GSUB/GPOS including FeatureVariations 1.1 and ppem GPOS/
-  GDEF caret Devices, bidi/line breaking (Unicode 16 default LB rules)/grapheme
-  clusters, and Thai/Lao/Khmer/Burmese dictionaries, with opt-in CoreText FFI;
-  `ae-codec` (57 tests) covers WebP VP8 loop filter, bilinear chroma, ALPH,
-  ICC/Exif orientation and WebP/GIF animation APIs; JPEG lossless/12-bit, PNG
-  16-bit/Adam7/eXIf/iCCP, GIF, and ICC, plus PDF/XML/XSLT/regex/storage/shader
-  replacements; `ae-pdf` (19 tests, 0 lint findings) adds xref/object streams,
-  hybrid `XRefStm`, incremental `/Prev`, indirect xref `/Length`, safe inline
-  image (`BI`/`ID`/`EI`) skipping, Flate/LZW/ASCIIHex/ASCII85/RunLength filters
-  with TIFF/PNG predictors, StandardEncoding/MacRomanEncoding tables with
-  indirect `/Encoding` dictionaries, `ToUnicode`/`Differences` font decoding,
-  direct `/ActualText` replacement, and Form XObjects (matrix accepted but not
-  applied). Known limits remain (APNG frames and non-tag Exif payloads are not
-  decoded; GIF/WebP `decode_image` returns the first frame while the animation
-  APIs expose all frames; WebP ANIM background fill is opt-in; JPEG rejects
-  CMYK/YCCK and arithmetic/hierarchical frames; text has no AAT/color-font
-  tables, small curated SA dictionaries, GDEF CaretValue format 2 skipped, and
-  `shape_text*` defaults to `ppem = 0`; PDF inline-image pixels and
-  DCT/JPX/CCITTFax/JBIG2/Crypt filters are unsupported, named `/Properties`
-  `/ActualText` is not resolved, Type0 without `ToUnicode` lacks CID/CFF maps,
-  encryption and rendering are out of scope; regex tables stay on Unicode 17).
-  Details are in
+  GDEF caret Devices and CaretValue format 2 `glyf` point indices, bidi/line
+  breaking (Unicode 16 default LB rules)/grapheme clusters, and
+  Thai/Lao/Khmer/Burmese dictionaries, with opt-in CoreText FFI;
+  `ae-codec` (61 tests) covers WebP VP8 loop filter, bilinear chroma, ALPH,
+  ICC/Exif orientation and WebP/GIF/APNG animation APIs (`png_decode_animation`
+  with `acTL`/`fcTL`/`fdAT`, dispose/blend/delays/loops/orientation); JPEG
+  lossless/12-bit, PNG 16-bit/Adam7/eXIf/iCCP, GIF, and ICC, plus
+  PDF/XML/XSLT/regex/storage/shader replacements; `ae-pdf` (19 tests, 0 lint
+  findings) adds xref/object streams, hybrid `XRefStm`, incremental `/Prev`,
+  indirect xref `/Length`, safe inline image (`BI`/`ID`/`EI`) skipping,
+  Flate/LZW/ASCIIHex/ASCII85/RunLength filters with TIFF/PNG predictors,
+  StandardEncoding/MacRomanEncoding tables with indirect `/Encoding`
+  dictionaries, `ToUnicode`/`Differences` font decoding, direct `/ActualText`
+  replacement, and Form XObjects (matrix accepted but not applied). Known
+  limits remain (non-tag Exif payloads are not decoded; default
+  `decode_image` returns the default/first frame for GIF/WebP/APNG while the
+  animation APIs expose all frames; WebP ANIM background fill is opt-in; JPEG
+  rejects CMYK/YCCK and arithmetic/hierarchical frames; text has no
+  AAT/color-font tables, small curated SA dictionaries, CFF outlines have no
+  format 2 caret point numbering, and `shape_text*` defaults to `ppem = 0`;
+  PDF inline-image pixels and DCT/JPX/CCITTFax/JBIG2/Crypt filters are
+  unsupported, named `/Properties` `/ActualText` is not resolved, Type0
+  without `ToUnicode` lacks CID/CFF maps, encryption and rendering are out of
+  scope; regex tables stay on Unicode 17). Details are in
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
 - **Host/VM integration.** T87 added the `RuntimeDomHost`↔realm snapshot
   bridge (`dom_sync.blood`) wired through `WindowProxy`, `Embed`, `Session`,
@@ -322,17 +356,17 @@ documented limits. Key differences and gaps are:
   the test262 module data-map wiring in `ae-testing` (bytes/text/JSON module
   data through the host loader plus cooperative agent/Atomics fallbacks).
   `ae-runtime` (232 tests), `ae-embed` (20 tests), `ae-shell` (46 tests),
-  `ae-shell-headless` (172 tests), `ae-testing` (285 tests), and `ae-devtools`
+  `ae-shell-headless` (179 tests), `ae-testing` (285 tests), and `ae-devtools`
   (11 tests) expose host DOM/storage/snapshot APIs and sync snapshots around
   script/event execution. WPT DOM fixtures report 18 PASS / 3 FAIL / 2
   UNSUPPORTED (only Worker/WebSocket absent). Remaining gaps are
   layout-backed JS geometry/cascade and font settlement, stateful
   `ConsoleHost`/`WebStorageHost`/`FetchHost` trait delivery, frame
   `contentWindow`/`contentDocument` mutation and `onload` crossing realms,
-  shell cascade animation integration, concurrent prefetch, and corpus/live
-  network-dependent tests. 18 packages carry a `PORT_STATUS.md`; where a
-  package snapshot lags, this page's measured snapshot and passing tests are
-  authoritative.
+  shell cascade animation integration, concurrent prefetch, in-script
+  `elementFromPoint`, `@color-profile`, and corpus/network-dependent tests.
+  Twenty packages carry a `PORT_STATUS.md`; where a package snapshot lags,
+  this page's measured snapshot and passing tests are authoritative.
 - **Fuzz package.** The `fuzz` workspace member contains 76 tests and 20
   seeded targets: the seven original Rust-mirrored targets (`css_parse`,
   `html_parse`, `ipc_schema_decode`, `js_parse`, `url_parse`, `wasm_decode`,
@@ -340,20 +374,22 @@ documented limits. Key differences and gaps are:
   parity tool, not a replacement for the Rust libFuzzer workspace.
   `blood test fuzz --fuzz 8` runs all 20 seeded targets for 8 cases each and
   skips 56 non-seeded tests.
-- **Lint debt.** `blood lint --json` reports 0 errors but 1,992 findings
-  (1,000 warnings, 992 advice; exit 1) on current main before the in-progress
-  T115/T116 lint cleanup merges. T110/T111/T112 behavior-neutral cleanup passes
-  reduced earlier debt (T112 cleared `ae-pdf` to 0), while T97/T109/T114 added
-  new code and findings. Current concentration: `ae-js-vm` (1,749),
-  `ae-testing` (87), `ae-shell-headless` (54), `ae-runtime` (42), `fuzz` (21),
-  `ae-shell` (14), and `ae-net` (12 advice-only), with `ae-pdf` at 0. Leading
-  categories are `needless_clone` 1,563, `clone_in_loop` 80, `silent_catch` 68,
-  `shadowed_param` 52, `empty_catch_swallow` 41, `unwired_export` 41,
-  `unmarked_copy` 37, `bool_param_flag` 28, `unused_fails` 18, and
-  `silent_try_discard` 17. Remaining findings are deferred style/perf
-  suggestions in behavior-sensitive VM/TLS/QUIC code, adapted tests/fuzz
-  harnesses, and API-shape choices, not errors; see
-  [docs/TESTING.md](docs/TESTING.md#lint-status).
+- **Lint debt.** `blood lint --json` reports 0 errors but 78 findings
+  (42 warnings, 36 advice; exit 1) on current main after T115/T116/T126
+  cleanup. T110/T111/T112 behavior-neutral passes reduced earlier debt (T112
+  cleared `ae-pdf` to 0), T116 cleaned `ae-js-vm` to 9 advice findings, and
+  T126 removed `ae-net` needless clones/unused needs, leaving `ae-net` at 12
+  advice-only. Current concentration: `fuzz` (21 warnings), `ae-testing` (20:
+  17 warnings, 3 advice), `ae-net` (12 advice), `ae-js-vm` (9 advice),
+  `ae-shell-headless` (4 warnings), `ae-js-bytecode` (3 advice), `ae-layout`
+  (2 advice), with single advice findings in `ae-css`, `ae-dom`,
+  `ae-js-syntax`, `ae-paint`, `ae-runtime`, `ae-storage`, and `ae-wasm`, and
+  `ae-pdf`/`ae-gpu` at 0. Leading categories are `unwired_export` (42),
+  `bool_param_flag` (19), `swappable_str_params` (9), `unmarked_copy` (3),
+  `shadowed_param` (2), `large_copy_struct` (2), and `needless_clone` (1).
+  Remaining findings are deferred style/perf suggestions in behavior-sensitive
+  VM/TLS/QUIC code, adapted tests/fuzz harnesses, and API-shape choices, not
+  errors; see [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ## License
 
