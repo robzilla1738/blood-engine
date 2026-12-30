@@ -1,14 +1,17 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100)
 
-This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89
-coverage, and now runs **273 tests** (273 passed in `blood test crates/ae-net`).
-T92 adds Alt-Svc discovery with automatic HTTP/3 upgrade/fallback, dynamic
-QPACK and server-push consumption on the `HttpClient` HTTP/3 path, RFC 9002
-priority-weighted QUIC loss-ledger/PTO refinements with transport-parameter
-negotiation helpers, deterministic seeded ECDSA P-521 client signing, TCP client
-0-RTT early application data with accepted/rejected server paths, RSA-PSS SPKI
-parameter-restriction enforcement, and revocation material refresh helpers,
-while remaining an unaudited, non-production implementation.
+This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
+coverage, and now runs **286 tests** (286 passed in `blood test crates/ae-net`).
+T100 adds automatic QUIC transport-parameter exchange through the TLS
+`quic_transport_parameters` extension (0x0039) with negotiated limit
+application, protected connection close/draining and idle-timeout states,
+connection-level key-phase update coverage and advisory pacing/recovery edges;
+wires resumption tickets and 0-RTT early request data into the `HttpClient`
+HTTP/1.1 flow with multi-record early data and rejection resend fallback plus
+configurable server rejection skip bounds; and adds HTTP/3 push-to-cache
+wiring for cacheable server pushes (with promised `:path`), push policy edge
+tests, Alt-Svc cache/wildcard edge tests, and additional RFC 9204 dynamic
+QPACK coverage. It remains an unaudited, non-production implementation.
 
 > **Security warning:** Blood's `std.crypto`, `ae.storage.crypto`, and this TLS
 > and QUIC stack are early, **unaudited**, and not ready for production. Do not
@@ -245,33 +248,124 @@ while remaining an unaudited, non-production implementation.
   with a bounded sleep instead of breaking on the first `WouldBlock`, avoiding
   scheduling-sensitive failures under parallel test load.
 
+## Implemented in T100
+
+### QUIC
+- Automatic transport parameter exchange: `ClientConfig`/`ServerConfig`
+  accept `with_quic_transport_params`; the TLS 1.3 handshake includes the
+  `quic_transport_parameters` extension (0x0039) in ClientHello and
+  EncryptedExtensions, requires the peer extension in QUIC mode, rejects it in
+  non-QUIC mode, rejects duplicate/malformed parameters and changed values
+  across HelloRetryRequest, and exposes
+  `Tls13Handshake.peer_quic_transport_params`.
+- `QuicConnection` defaults to `quic_default_transport_params()`, automatically
+  applies negotiated peer limits after the handshake (peer `initial_max_data` /
+  stream data / stream counts, local receive limits, effective idle timeout,
+  max UDP payload size, `disable_active_migration`, active connection ID limit)
+  while preserving explicit `with_stream_limits` / `with_negotiated_transport_params`
+  overrides, and exposes `local_transport_params`,
+  `peer_transport_params`, `negotiated_transport_params`,
+  `idle_timeout_ms`, `max_udp_payload_size`, `migration_allowed`,
+  `active_connection_id_limit`, `stream_flow_limits`, `last_activity_ns`,
+  `is_idle_timed_out`, and `check_idle_timeout`.
+- Connection close/draining: `QuicConnection.close(now_ns, application,
+  error_code, reason)` queues a single CONNECTION_CLOSE frame and enters
+  closing; received CONNECTION_CLOSE records `QuicCloseInfo`
+  (`close_info`, `close_error_code`) and enters draining with a 3*PTO bound
+  (`is_draining`, `draining_until_ns`, `advance_draining`), ignoring packets
+  while draining. Idle timeout closes the connection with `idle_timed_out`.
+- Key-phase update coverage extended at connection level (both directions,
+  Key Phase bit toggle 0->1->0) on top of the existing `QuicKeyPhaseState`;
+  added advisory `QuicCongestionControl.pacing_delay_ns` /
+  `QuicConnection.pacing_delay_ns` plus NewReno recovery-window/ECN/persistent
+  congestion edge tests (pacing remains advisory, not a send scheduler).
+
+### TLS / X.509 / HTTP
+- `ClientTlsStream` now retains resumption metadata and exposes
+  `take_session_tickets`, letting `HttpClient` harvest NewSessionTicket
+  messages from responses on both HTTP/1.1 and HTTP/2 paths and cache the
+  latest ticket per `host:port`.
+- `HttpClient` automatically resumes TLS with cached unexpired tickets and, for
+  `http/1.1` tickets with early-data allowance and a request fitting
+  `max_early_data_size`, builds the request before the handshake and emits it
+  as TLS 0-RTT early application data via `complete_io_with_early_data`. On
+  rejection the cached early bytes are not treated as sent and the request is
+  resent over 1-RTT; accepted early requests are not resent.
+  Metrics/getters: `tls_resumptions`, `tls_early_data_offered`,
+  `tls_early_data_accepted`, `tls_early_data_rejected`,
+  `tls_tickets_stored`, `has_session_ticket`.
+- Multi-record 0-RTT emission: `ClientConnection.complete_io_with_early_data`
+  now chunks early data into 16 KiB TLS records; accepted-server reassembly
+  sums multiple early records; server rejection skip bounds are configurable
+  via `ServerConfig.with_early_data_rejection_bounds` (defaults 16 records /
+  64 KiB, zero disables skipping) and skipped counts are exposed through
+  `ServerConnection.early_data_discarded_records/bytes`.
+- Added ticket edge tests for expired tickets, ALPN-mismatched tickets, and
+  valid PSK resumption; loopback tests cover accepted multi-record 0-RTT HTTP
+  requests, rejected 0-RTT request resend over 1-RTT, and fail-closed handshake
+  when rejection skip bounds are zero. Revocation remains snapshot-based with
+  the existing refresh helpers; no live fetch callback was added. Native OS
+  keychain FFI was not implemented because this Blood edition has no C FFI
+  surface in the workspace (no `extern` support observed); `TrustStoreProvider`
+  remains the extension point.
+- Offline fixture sanity: OpenSSL 3.6.3 CLI parses the PEM fixtures
+  (`TEST_CERT_PEM`, `TEST_CHAIN_ROOT_PEM`, `TEST_CHAIN_LEAF_PEM`) and reports
+  matching subjects/dates/fingerprints. No external TLS stack interop suite is
+  wired into tests.
+
+### HTTP/3 / Alt-Svc / QPACK
+- Push-to-cache wiring: `H3ClientConnection` decodes static-QPACK promised
+  request `:path` from PUSH_PROMISE into `H3ClientPush.path`;
+  `HttpClient.cache_h3_push` stores cacheable pushed responses (RFC 9111
+  `is_storable` + positive freshness lifetime) in the partitioned `HttpCache`
+  keyed by origin URL, gated by `with_http3_push_cache` (default enabled) and
+  counted by `h3_push_cache_stores`; loopback test fetches the pushed URL from
+  cache without a second network request.
+- Added push-policy/cancellation stream-table edge tests (MAX_PUSH_ID bounds,
+  duplicate/parity/oversized push IDs, idempotent cancel, canceled push reuse,
+  half-close/reset transitions), Alt-Svc precedence/expiry/clear/per-origin
+  isolation/`"*"` wildcard-origin/an IPv6 authority tests, and additional RFC
+  9204 dynamic QPACK tests (decoder instruction streams, zero/truncated
+  instructions, static-name-reference insert, duplicate, capacity-zero inline
+  literals, exact capacity boundary/eviction, oversized insert, literal
+  fallback under capacity pressure).
+- Added `h3_server_send_push_with_response_fields` so servers can attach
+  cache-control/date headers to pushed responses while `h3_server_send_push`
+  keeps its existing signature.
+
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
-- No native platform keychain access (no FFI); only PEM bundle paths and
-  `TrustStoreProvider`.
+- No native platform keychain access (no FFI): Blood 0.0.26 exposes no C FFI /
+  `extern` surface in this workspace, so an opt-in `KeychainFfi` bridge would
+  not compile cleanly without a toolchain/runtime capability change; only PEM
+  bundle paths and `TrustStoreProvider` are available.
 - `ServerConfig` revocation stays snapshot-based with refresh helpers; there is
   no arbitrary function-pointer callback hook (function types are not
   `Portable` in Blood and would break threaded `ServerConfig` tests) and no live
   OCSP/CRL network fetcher.
-- Seeded deterministic ECDSA now covers P-256/P-384/P-521; the custom BigInt
-  deterministic ECDSA and seeded RSA-PSS derivations are unaudited.
-- TCP `ClientConnection.complete_io_with_early_data` emits 0-RTT application
-  records, but the HTTP client stack does not yet automatically attach early
-  data to resumption requests; server rejection skip is bounded to 16 records /
-  64 KiB rather than the full ticket-advertised allowance.
-- CRL/OCSP/PSS/ECDSA fixtures are generated locally; there are no external
-  TLS interop tests against OpenSSL/BoringSSL/etc.
+- Seeded deterministic ECDSA (P-256/P-384/P-521) and seeded RSA-PSS
+  derivations are unaudited.
+- HTTP client 0-RTT early data is limited to tickets whose ALPN is
+  `http/1.1` and requests fitting `max_early_data_size`; HTTP/2 early request
+  encoding is not attempted. Server rejection skip defaults remain 16 records /
+  64 KiB (now configurable) rather than the full ticket-advertised allowance.
+- CRL/OCSP/PSS/ECDSA fixtures are generated locally; only offline OpenSSL CLI
+  parsing was checked, with no live TLS interop tests against
+  OpenSSL/BoringSSL/etc.
 
 ### QUIC
 - Still a compact protected state machine rather than full RFC 9000/9001/9002:
-  the ledger now orders retransmissions by per-frame priority/epoch and applies
-  packet-threshold/PTO refinements, but frame packing/multiplexing remains
-  simplified and congestion recovery is advisory/simple.
-- Transport parameter encode/decode/negotiation helpers and connection apply
-  exist, but the protected QUIC handshake does not yet automatically exchange
-  transport parameters in the TLS extension; callers still configure/apply
-  negotiated limits explicitly.
+  frame packing/multiplexing remains simplified; congestion recovery is
+  NewReno-style plus an advisory pacing helper (no enforced pacing scheduler or
+  full RFC 9002 recovery). Transport parameters auto-exchange and negotiated
+  limits are now implemented; 0-RTT early data still uses the cached ticket
+  suite and conservative defaults before peer parameters arrive.
+- Key-phase updates are supported and connection-tested; automatic rotation
+  remains count-based (`with_key_phase_limit`) rather than time-based.
+- Connection close/draining and idle-timeout state transitions are modeled
+  with 3*PTO draining bounds; closing a connection before 1-RTT keys exist does
+  not emit a long-header close frame.
 - No external interop tests against independent QUIC stacks; no interop
   tooling is assumed available offline.
 
@@ -280,18 +374,24 @@ while remaining an unaudited, non-production implementation.
   `HttpClient` path; HTTP/3 still requires a client entropy seed and remains
   opt-in for forcing via `with_http3(true)` (automatic discovery uses Alt-Svc
   entries and is on by default unless disabled with `without_alt_svc()`).
-- Dynamic QPACK implements blocked-stream parking/retry and capacity backpressure
-  for the integrated client path, but encoder dynamic insert acknowledgment
-  heuristics remain compact (no full RFC 9204 blocked-stream drain scheduler or
-  dynamic-table size tuning beyond SETTINGS/literal fallback).
-- Server push can be consumed via `take_h3_pushes`/`poll_h3_pushes` and dynamic
-  push streams, but automatic push handling for HTTP cache population and
-  push-policy cancellation heuristics are not implemented.
+- Dynamic QPACK implements blocked-stream parking/retry and capacity
+  backpressure for the integrated client path, but encoder dynamic insert
+  acknowledgment heuristics remain compact (no full RFC 9204 blocked-stream
+  drain scheduler or dynamic-table size tuning beyond SETTINGS/literal
+  fallback).
+- Server push can be consumed via `take_h3_pushes`/`poll_h3_pushes`, decoded
+  with dynamic QPACK, and cacheable pushes are stored in the partitioned cache;
+  promised `:path` extraction decodes static-QPACK PUSH_PROMISE blocks only, so
+  dynamic-QPACK-encoded promises are consumed without a cache path. Push policy
+  heuristics beyond MAX_PUSH_ID/CANCEL_PUSH and RFC 9111 storability (such as
+  per-resource push prioritization or automatic cancellation policy) are not
+  implemented.
 - Legacy static H3 helpers remain in-tree (documented as static-mode/codec
   compatibility building blocks used by direct tests and static loopback test
   servers); no external HTTP/3 interop tests.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net`: 273 listed, 273 passed
+- `blood test crates/ae-net` (uncached): 286 executed, 286 passed
 - `blood check` workspace: clean
+- Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
