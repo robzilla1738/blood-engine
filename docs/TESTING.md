@@ -16,8 +16,8 @@ blood test fuzz                    # fuzz package tests
 blood test fuzz --fuzz 8           # fuzz package tests + VM fuzz search
 blood lint                         # style/soundness/dead-code lints
 
-blood check crates/ae-net          # one package
-blood test crates/ae-net           # one package's tests
+blood check crates/ae-net          # one package graph
+blood test crates/ae-net           # one package graph (includes transitive tests)
 blood test -k "idna"               # filter by test title text
 blood test --list                  # list selected test names
 blood lint crates/ae-net           # scoped lint
@@ -30,9 +30,18 @@ property/fuzz tests, and other flags shown by `blood test --help`. `blood check`
 accepts `PATH|SYM...` targets. `blood lint` accepts `NAME|FILE...` targets and
 `--json`, `--fix [--dry-run]`, and `--dead`.
 
+A scoped `blood test crates/<name>` query is graph-scoped: it picks the
+package's local tests plus transitive tests from test dependencies (reported as
+`omitted=...` for the rest of the workspace). For example
+`blood test crates/ae-raster` picks 127 tests (51 local `ae.raster.*` plus
+transitive `ae.paint`, `ae.shell`, and `ae.testing` tests), while the full
+`blood test` runs each local declaration once. Package-attached test counts in
+the documentation are local non-skipped source declarations, which is also what
+the `xtask status` numeric-claim audit checks.
+
 ### Recorded verification snapshot (2026-12-29)
 
-Taken in a clean `blood-engine/` checkout on macOS arm64 with Blood 0.0.26:
+Taken in a fresh `blood-engine/` worktree on macOS arm64 with Blood 0.0.26:
 
 ```text
 $ blood check
@@ -40,16 +49,16 @@ ok: check
 
 $ blood test
 ...
-ok listed=0 picked=4118 executed=4118 passed=4118 failed=0 skipped=3 refused=0
+ok listed=0 picked=4361 executed=4361 passed=4361 failed=0 skipped=3 refused=0
 
 $ blood test fuzz --fuzz 8   # abridged
-fuzz.css_parse taped totality (depth 0, Direct) vm
-  pass cases=8 corpus=4 edges=2248 milestones=0
-... 6 more seeded targets pass cases=8 ...
-ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=24 refused=0
+fuzz.codec_image_decode taped totality ...
+  pass cases=8 corpus=4 edges=371 milestones=0
+... 19 more seeded targets pass cases=8 ...
+ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":2099,"errors":0,"warnings":881,"advice":1218,...}
+{"schema_version":1,"count":1925,"errors":0,"warnings":978,"advice":947,...}
 (exit status 1 because warnings/advice exist)
 ```
 
@@ -75,12 +84,18 @@ counts.
 ## Fuzz targets
 
 The `fuzz` package (`blood-engine/fuzz/`, workspace member `fuzz`) ports the
-Rust fuzz targets: `css_parse`, `html_parse`, `ipc_schema_decode`, `js_parse`,
-`url_parse`, `wasm_decode`, and the `jit_diff` differential harness. It contains
-31 tests, including 7 seed-parameterized property/fuzz tests: six
-`(seed: u64, mut t: std.Tape)` total-decoder tests plus the JIT expression
-generator test. See [`../fuzz/README.md`](../fuzz/README.md) for the
-target-to-entry-point table and URL structural invariants.
+seven original Rust-mirrored targets (`css_parse`, `html_parse`,
+`ipc_schema_decode`, `js_parse`, `url_parse`, `wasm_decode`, and the `jit_diff`
+differential harness) and adds 13 extended Blood-only parser/codec/network
+targets (`codec_image_decode`, `text_font_linebreak`, `encoding_decode`,
+`xml_parse`, `regex_parse`, `shader_parse`, `net_tls_x509_decode`,
+`net_quic_h3_decode`, `css_selector_match`, `net_http1_h2_decode`,
+`net_mime_cookie_decode`, `pdf_extract`, `webidl_parse`). It contains 76 tests
+total: 20 seed-parameterized/fuzz targets (19 `(seed: u64, mut t: std.Tape)`
+total-decoder targets plus `jit_diff`'s tape-driven expression generator) and
+56 deterministic non-seeded tests. See
+[`../fuzz/README.md`](../fuzz/README.md) for the target-to-entry-point table
+and URL structural invariants.
 
 ```sh
 blood check fuzz
@@ -92,10 +107,11 @@ blood test fuzz -k "css_parse taped totality" --fuzz 8
 `--fuzz N|Ns` runs a VM candidate search (`N`) or timed search (`Ns`) over tests
 that take a seed/tape; it requires the VM engine (the default). The workspace
 suite (`blood test`) includes the deterministic `fuzz` tests; the explicit
-`--fuzz` run exercises the seeded search path as well. The `fuzz` manifest keeps
-`ae-testing` in `test_deps` and places `ipc_schema_decode.blood` in its `Test`
-batch so `ae-testing`'s program-root capability rules stay satisfied while the
-IPC target still calls `ae.testing.ipc_fuzz.mutate_valid_frame_structured`.
+`--fuzz` run exercises all 20 seeded targets for 8 cases each and skips the 56
+non-seeded tests. The `fuzz` manifest keeps `ae-testing` in `test_deps` and
+places `ipc_schema_decode.blood` in its `Test` batch so `ae-testing`'s
+program-root capability rules stay satisfied while the IPC target still calls
+`ae.testing.ipc_fuzz.mutate_valid_frame_structured`.
 
 ## Test conventions
 
@@ -131,10 +147,16 @@ IPC target still calls `ae.testing.ipc_fuzz.mutate_valid_frame_structured`.
   Filesystem tests use `std.sys.MemFs` or `provide { std.sys.Host } { ... }`;
   live loopback tests provide `std.sys.Net`, `std.sys.Clock`, `std.sys.Dns`,
   and `std.sys.Threads` as needed. Native `ae-gpu` tests/programs require an
-  `allow_ffi: true` root and `provide { ae.gpu.MetalFfi }`; workspace manifests
-  grant `allow_ffi: true` on `ae-gpu` in `ae-raster`, `ae-compositor`,
-  `ae-webgpu`, and `ae-paint`, and on `ae-gpu`/`ae-raster`/`ae-compositor`/
-  `ae-paint` in `ae-shell`, whose test/`main` roots provide `MetalFfi`.
+  `allow_ffi: true` root and `provide { ae.gpu.MetalFfi }` (or, for the opt-in
+  native Vulkan tests, `provide { ae.gpu.VulkanFfi }` locally); workspace
+  manifests grant `allow_ffi: true` on `ae-gpu` in `ae-raster`,
+  `ae-compositor`, `ae-webgpu`, and `ae-paint`, and on `ae-gpu`/`ae-raster`/
+  `ae-compositor`/`ae-paint` in `ae-shell`, whose test/`main` roots provide
+  `MetalFfi`. Opt-in `ae-sandbox` Linux enforcement (`LinuxSandboxFfi`),
+  `ae-net` macOS Keychain (`KeychainFfi`), and `ae-text` CoreText
+  (`CoreTextFfi`) require the caller to add the matching capability/provide
+  row; the committed workspace tests exercise only the pure/stub paths for
+  those opt-in bridges.
 - **Seeded/tape tests.** `(seed: u64)` runs seeds 0–7; `(seed: u64, mut t:
   std.Tape)` draws from the tape and supports `--fuzz`/`--replay`/shrinking.
   Keep tape-based tests deterministic and bounded.
@@ -187,6 +209,9 @@ inline test-corpora arrays:
 - `ae-net`: `hpack_huffman_table.blood`, `hpack_static_table.blood`,
   `h3_qpack_static.blood`, `wpt_fetch_rows.blood`, and
   `test_tls_fixture_ext.blood` X.509/TLS test fixtures.
+- `ae-codec`: generated/embedded PNG/GIF/WebP/JPEG fixtures built in tests
+  (including 16-bit/Adam7 PNG and animated WebP/GIF coverage); no external
+  files are read.
 
 Guidelines for fixtures:
 
@@ -199,32 +224,36 @@ Guidelines for fixtures:
 - Keep upstream notices/licenses with copied fixtures; the root
   [`THIRD_PARTY.md`](../../THIRD_PARTY.md) records third-party data and WPT/
   html5lib terms.
-- Goldens are byte comparisons where behavior matches; where a documented
-  Blood adaptation changes pixels (for example `ae-shell-headless` `inline.png`
-  raster edge snapping), the test asserts dimensions and semantic ink bands and
-  the difference is recorded in `PORT_STATUS.md`.
+- Goldens are byte comparisons where behavior matches. T95 made `ae-raster`
+  match Rust fractional-edge coverage, so the `ae-shell-headless`
+  `inline.png`, `block.png`, and `flex-grid.png` goldens are now byte-exact.
+  The `ae-shell-headless` `PORT_STATUS.md` still carries the older
+  raster-snapping note; current `ae-raster` tests pin fractional parity.
 
 ## Lint status
 
-`blood lint` currently reports **0 errors** and **2,099 findings**:
-881 warnings and 1,218 advice entries (down from the earlier 4,991 snapshot
-before cleanup passes; T74/T80/T86-style work cleared `clone_in_loop` copies,
-`shadowed_param`/`manual_for_else` findings, and mechanical clones across safe
-non-network crates, while recent `ae-js-vm` and `ae-net` feature code added
-new suggestions). Exit status is 1 because findings exist. The remaining debt
-is deliberately deferred rather than mechanically rewritten across the tree.
+`blood lint` currently reports **0 errors** and **1,925 findings**:
+978 warnings and 947 advice entries (down from the earlier 2,099 snapshot
+after T110/T111 behavior-neutral cleanups; T111 left `ae-net` at 12
+advice-only findings). Exit status is 1 because findings exist. The remaining
+debt is deliberately deferred rather than mechanically rewritten across the
+tree.
 
-Observed categories include: `needless_clone` (1,587), `clone_in_loop` (83),
-`unused_local` (79), `unmarked_copy` (69), `silent_catch` (61),
-`shadowed_param` (44), `empty_catch_swallow` (37), `unwired_export` (27),
-`bool_param_flag` (20), `silent_try_discard` (17), `unused_fails` (15),
-`large_copy_struct` (12), `redundant_self_copy` (12), plus smaller counts of
-other style/adaptation findings. By tier: perf 1,708, correctness 231, style
-160. Most remaining findings live in `ae-js-vm` (1,345) and `ae-net` (587),
-followed by `ae-testing` (72), `ae-shell-headless` (17), `ae-gpu` (14), and
-`ae-shell` (14). These are intentional/justified behavior, fuzz/adapted-test,
-and API-shape items (for example `bool_param_flag` and `unwired_export`) or
-deferred clone/style debt, not correctness errors.
+Observed categories include: `needless_clone` (1,504), `clone_in_loop` (78),
+`silent_catch` (64), `shadowed_param` (49), `empty_catch_swallow` (41),
+`unwired_export` (41), `unmarked_copy` (36), `bool_param_flag` (28),
+`unused_fails` (19), `silent_try_discard` (17), `manual_for_else` (10),
+`swappable_str_params` (9), `unused_local` (8), `while_push_grow` (6),
+`unsafe_text_push_byte` (6), `large_copy_struct` (5), `redundant_self_copy`
+(2), plus single occurrences of `unchecked_hash_mul` and `conditional_assert`.
+By tier: perf 1,595, correctness 179, style 151. Most remaining findings live in
+`ae-js-vm` (1,732), followed by `ae-testing` (72), `ae-runtime` (31), `fuzz`
+(21), `ae-shell-headless` (17), `ae-shell` (14), `ae-pdf` (13), and `ae-net`
+(12), with smaller counts in `ae-js-bytecode` (3), `ae-embed` (2), `ae-layout`
+(2), and single findings in `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`,
+`ae-storage`, and `ae-wasm`. These are intentional/justified behavior,
+fuzz/adapted-test, and API-shape items (for example `bool_param_flag` and
+`unwired_export`) or deferred clone/style debt, not correctness errors.
 
 Notes:
 
@@ -248,10 +277,14 @@ Release checks verify that every relative Markdown link and heading anchor in
 current tree has 190+ relative links (including anchor links) and all resolve.
 The link checker is a small local/temporary script and is not committed; run
 it before hand-off and fix any broken path or renamed heading (for example
-anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). Also
-confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 58 entries: 54 crates plus
-`xtask`, `bindings`, `devtools-ui`, and `fuzz`. The repository-root
-[`../../README.md`](../../README.md) links to this Blood Engine edition.
+anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
+`xtask status` audit also checks relative paths in `docs/STATUS.md` and
+`README.md`, workspace membership, and package-attached numeric test-count
+claims against non-skipped source `test "..."` declarations (currently 4,361
+local declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 58
+entries: 54 crates plus `xtask`, `bindings`, `devtools-ui`, and `fuzz`. The
+repository-root [`../../README.md`](../../README.md) links to this Blood Engine
+edition.
 
 ## Verification checklist
 
@@ -268,7 +301,7 @@ Before handing off a change:
    errors and no unexpected new violations.
 6. Update the relevant `PORT_STATUS.md`, `docs/STATUS.md`, `docs/PARITY.md`,
    `docs/CRATE_MAP.md`, `README.md` numbers, and `CHANGELOG.md` as needed; run
-   the Markdown link/anchor check; follow
+   the Markdown link/anchor check and the `xtask status` audits; follow
    [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for a release snapshot.
 
 The Rust reference verification (`cargo xtask verify`) is separate and is not

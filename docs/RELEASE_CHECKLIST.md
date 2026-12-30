@@ -36,8 +36,8 @@ Run the full sequence and record exact outputs:
 - [ ] `blood test` — record `picked`, `executed`, `passed`, `failed`, `skipped`,
       and `refused`; expected failed/refused are 0 and the only skips are the
       three intentional skips listed in [TESTING.md](TESTING.md#intentional-skips-3).
-- [ ] `blood test fuzz --fuzz 8` — fuzz-package tests plus VM candidate/timed
-      search over the seed-parameterized fuzz targets; see
+- [ ] `blood test fuzz --fuzz 8` — 20 seeded targets × 8 cases with 56
+      non-seeded tests skipped in fuzz mode; see
       [`../fuzz/README.md`](../fuzz/README.md) and
       [TESTING.md](TESTING.md#fuzz-targets).
 - [ ] `blood lint --json` — record `count`, `errors`, `warnings`, and `advice`.
@@ -61,6 +61,9 @@ Run the full sequence and record exact outputs:
 - [ ] Run the markdown link/anchor checker described in
       [TESTING.md](TESTING.md#documentation-links); all relative links and
       anchors must resolve.
+- [ ] Run the `xtask status` audits (workspace membership, relative links in
+      `STATUS.md`/`README.md`, and package-attached numeric test-count claims
+      against non-skipped source declarations).
 
 ## 4. Release notes
 

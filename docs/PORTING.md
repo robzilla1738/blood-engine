@@ -20,7 +20,7 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    API gains an FFI `needs` row (as `ae-gpu`'s portable `Device` did with
    `MetalFfi`), also propagate `allow_ffi: true` to every workspace consumer
    and provide the service in their test/`main` roots. The current tree has
-   899 `.blood` files (690,881 lines) across 54 crate packages and four
+   967 `.blood` files (735,655 lines) across 54 crate packages and four
    ancillary packages.
 3. **Preserve public API and semantics.** Keep public type, constant, error
    variant, and function names. Map Rust constructs to Blood equivalents
@@ -37,13 +37,14 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
 6. **Status must remain honest.** Update `PORT_STATUS.md`, [STATUS.md](STATUS.md),
    [PARITY.md](PARITY.md), [CRATE_MAP.md](CRATE_MAP.md), `README.md` counts,
    [CHANGELOG.md](../CHANGELOG.md), and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)
-   when behavior or gaps change. Eleven packages currently carry
-   `PORT_STATUS.md` (`ae-devtools`, `ae-embed`, `ae-embed-ffi`, `ae-gpu`,
-   `ae-jit`, `ae-js-vm`, `ae-net`, `ae-runtime`, `ae-shell`,
-   `ae-shell-headless`, `ae-testing`); packages without one record limits in
-   source comments and this documentation set. When a `PORT_STATUS.md` module
-   map still describes a closed gap or an older test count, refresh that file
-   alongside the docs rather than copying its stale snapshot forward.
+   when behavior or gaps change. 18 packages currently carry `PORT_STATUS.md`
+   (`ae-audio`, `ae-codec`, `ae-devtools`, `ae-embed`, `ae-embed-ffi`, `ae-gpu`,
+   `ae-jit`, `ae-js-vm`, `ae-net`, `ae-pdf`, `ae-raster`, `ae-runtime`,
+   `ae-sandbox`, `ae-shell`, `ae-shell-headless`, `ae-testing`, `ae-text`,
+   `ae-workers`); packages without one record limits in source comments and
+   this documentation set. When a `PORT_STATUS.md` module map still describes a
+   closed gap or an older test count, refresh that file alongside the docs
+   rather than copying its stale snapshot forward.
 
 ## Step-by-step: porting a Rust module
 
@@ -114,7 +115,10 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
   (for example `crates/ae-style/testdata/...`). Never depend on untracked
   `.corpora/`. Recent ports embed full WPT corpora directly where practical
   (`ae-url` IdnaTestV2, urltestdata, and percent-encoding rows; `ae-text`
-  generated font fixtures under `testdata/fonts/`).
+  generated font fixtures under `testdata/fonts/`). Keep package-attached
+  numeric test counts in docs equal to non-skipped source `test "..."`
+  declarations; `xtask status` audits those claims (active T97 may change
+  `ae-testing`/shell counts).
 - **Fuzz-seeded totality tests:** for byte-oriented decoders/parsers, add a
   deterministic totality test plus a `(seed: u64, mut t: std.Tape)` test where
   the fuzz package covers that surface. Keep the `fuzz` package manifest
@@ -204,11 +208,14 @@ the full current diagnostic list.
 ## Fuzz targets and parity corpora
 
 The `fuzz` package is a workspace member (`blood-engine/fuzz/`, namespace
-`fuzz`) mirroring the Rust fuzz targets: `css_parse`, `html_parse`,
-`ipc_schema_decode`, `js_parse`, `url_parse`, `wasm_decode`, and `jit_diff`. It
-runs as part of the whole workspace suite and supports Blood's tape/fuzz mode.
-See [`../fuzz/README.md`](../fuzz/README.md) for the Rust-target-to-Blood
-mapping and [TESTING.md](TESTING.md#fuzz-targets) for commands.
+`fuzz`) with 76 tests and 20 seeded targets: the seven original Rust-mirrored
+fuzz targets (`css_parse`, `html_parse`, `ipc_schema_decode`, `js_parse`,
+`url_parse`, `wasm_decode`, `jit_diff`) plus 13 extended Blood-only parser/
+codec/network targets. It runs as part of the whole workspace suite and
+supports Blood's tape/fuzz mode (`blood test fuzz --fuzz 8` runs the 20 seeded
+targets and skips 56 non-seeded tests). See
+[`../fuzz/README.md`](../fuzz/README.md) for the Rust-target-to-Blood mapping
+and [TESTING.md](TESTING.md#fuzz-targets) for commands.
 
 When adding a parser/decoder surface or closing a gap backed by an upstream
 corpus, prefer committed/embedded fixtures over untracked `.corpora/` paths:
@@ -241,5 +248,6 @@ remaining mismatch in [PARITY.md](PARITY.md) rather than weakening assertions.
       parser/VM behavior.
 - [ ] Update `PORT_STATUS.md` (if present or needed), [STATUS.md](STATUS.md),
       [PARITY.md](PARITY.md), [CRATE_MAP.md](CRATE_MAP.md), `README.md`
-      numbers, and [CHANGELOG.md](../CHANGELOG.md). Follow
+      numbers, and [CHANGELOG.md](../CHANGELOG.md); run the Markdown
+      link/anchor check and `xtask status` audits. Follow
       [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for release snapshots.
