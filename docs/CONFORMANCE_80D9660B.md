@@ -1,0 +1,89 @@
+# Conformance baseline against Aux Engine 80d9660b (Dec 24, 2026)
+
+Recorded from the T152 same-host comparison run on 2026-12-30 (macOS arm64):
+- Rust reference: `80d9660b`
+- Blood snapshot: `20eba1c15` (merge T149/T150; pre-T151/T153/T157/T161 fixes)
+- Corpora: `.corpora/test262` and `.corpora/wpt` (read-only)
+
+This baseline is kept for the record; subsequent fixes (T161 Test262 crashes, WPT fixes, and 80d parity ports) will be appended rather than erasing the original results.
+
+
+Date: 2026-12-30 (UTC 17:xx) · Host: macOS 27.3 arm64 (Darwin 27.3.0), 10 vCPU, 32 GiB RAM
+Toolchains: rustc 1.99.0 (b940084d7), cargo 1.99.0, blood 0.0.26 (#26b18274)
+
+## Tree state
+
+| Engine | Revision | Tree / snapshot | Working state |
+| --- | --- | --- | --- |
+| Rust reference | `80d9660bcde8957cf01c32ba89188439f1f0ffac` (`80d9660b`) | git tree `5778722ea4b69edd441996b95e98b343a92a4629` | Clean detached worktree `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/rust-80d9660b`; target dir `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/parity-runs/rust-80d9660b/target`; `.corpora` symlinked read-only into worktree |
+| Blood | aux-engine HEAD `20eba1c150017cfc348139c34edc02b1c568ab6f` (merge T149; includes T150) | git tree `3982d2b18973a5f7d24655731bed6c100dd0aa4b`; snapshot SHA-256 `b2b14e1e46d94ce152a42b56f2f613533feb10054e07fc9cf9134878f0c52c13` | Frozen snapshot copy `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/blood-snapshot-20eba1c15` (rsync of `blood-engine/` excluding `target`/`.blood`; crates clean, docs had in-progress edits at copy time). Main repo later advanced to `d98e142b4` (docs only); all Blood runs below used the frozen snapshot. Source snapshot SHA-256 excludes Blood's generated `target/wpt-reftest/` render artifacts created during WPT runs; source files remained unchanged (`b2b14e1e…` verified after runs excluding `target`).
+
+Corpora used read-only from `/Users/robert/Code/aux-engine/.corpora` (test262 265M, wpt 1.1G).
+
+Environment caveat: other agents were concurrently running heavy `blood test` jobs from `worktrees/T151` and `worktrees/T153` during these runs (several hundred % CPU, multi-GB RSS, swap in use). Wall times are therefore not clean isolated benchmarks; pass/fail counts are the primary result. Blood runs were sequential within each suite loop (no Blood/Rust overlap except the Blood WPT loop vs the final `array-map --jobs 1` retry; the main Rust/Blood Test262 loops did not overlap).
+
+## 1. Test262 (CI 9-suite scope, `--tier all --jobs 3`)
+
+Exact selected CI scope: 9 suites, 1,328 cases. Full corpus has 54,117 JS files (52,336 cases in committed `evidence/test262-full-2026-12-19.json` tier-0 run); full-corpus run was **not** attempted because even one 47-case Blood suite took 516 s and two Blood suites did not complete; selected CI scope is recorded explicitly.
+
+Counts are `passed / total` per tier from each runner's JSON report (`tiers.<tier>.passed`, `total`; Rust `accounting.correct` agrees with `passed`, `wrong` = 0 everywhere).
+
+| Suite | Cases | Rust tier0 | Rust tier1 | Rust tier2 | Rust tier3 | Blood tier0 | Blood tier1 | Blood tier2 | Blood tier3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| arguments (`language/arguments-object`) | 263 | 263/263 | 1/263 | 262/263 | 238/263 | 203/263 | 0/263 | 0/263 | 0/263 |
+| while (`language/statements/while`) | 38 | 38/38 | 0/38 | 22/38 | 1/38 | **crashed (SIGSEGV)** | — | — | — |
+| less-than (`language/expressions/less-than`) | 45 | 45/45 | 0/45 | 45/45 | 1/45 | 32/45 | 0/45 | 0/45 | 0/45 |
+| modulus (`language/expressions/modulus`) | 40 | 40/40 | 0/40 | 40/40 | 3/40 | 33/40 | 0/40 | 0/40 | 0/40 |
+| array-from (`built-ins/Array/from`) | 47 | 47/47 | 3/47 | 47/47 | 17/47 | 30/47 | 0/47 | 0/47 | 0/47 |
+| array-map (`built-ins/Array/prototype/map`) | 216 | 216/216 | 97/216 | 216/216 | 159/216 | **killed (exit 137, SIGKILL)** | — | — | — |
+| array-filter (`built-ins/Array/prototype/filter`) | 242 | 242/242 | 62/242 | 242/242 | 183/242 | 187/242 | 0/242 | 0/242 | 0/242 |
+| array-every (`built-ins/Array/prototype/every`) | 218 | 218/218 | 109/218 | 218/218 | 172/218 | 173/218 | 0/218 | 0/218 | 0/218 |
+| array-some (`built-ins/Array/prototype/some`) | 219 | 219/219 | 105/219 | 219/219 | 175/219 | 172/219 | 0/219 | 0/219 | 0/219 |
+| **Total (completed suites)** | **1328 Rust / 1074 Blood** | **1328/1328** | **377/1328** | **1311/1328** | **949/1328** | **830/1074** | **0/1074** | **0/1074** | **0/1074** |
+
+Blood failures/blocks:
+- `while`: exit 139 (SIGSEGV signal 11, possible stack overflow) after 4.0 s, repeating recursive frames `ae_js_vm.Interp.run_frame` / `call_user` / `call_value`; no JSON report written. Reproduced with `--jobs 1` (exit 139, same stack-overflow backtrace) in `blood/test262-while-jobs1-all.log`.
+- `array-map`: exit 137 (SIGKILL) after 267.0 s with empty stdout/stderr and no JSON report; observed process RSS grew to ~37% of 32 GiB while running under host memory pressure. Retried with `--jobs 1` (`blood/test262-array-map-jobs1-all.log`): also exit 137 (SIGKILL) after 242.2 s with no report, so the kill reproduces single-threaded.
+- Blood tier1/tier2/tier3 emitted 0 compiled cases in every completed suite (`emitted=0`, `passed=0`), with fail-safe `deoptimized`/`unavailable` accounting; Blood engine's Test262 JIT tiers are effectively not passing any selected test on Blood. Rust tier1/tier2/tier3 emit native code as recorded above.
+- Blood tier0 hand-written failures per completed suite: arguments 60, less-than 13, modulus 7, array-from 17, array-filter 55, array-every 45, array-some 47 (244 total). Diagnostic samples show semantic gaps (e.g. strict-mode SyntaxError tests yielding ReferenceError, `@@toPrimitive`/coercion errors, Array callback/thisArg/property semantics), not harness load errors; `harness_errors=0` in all suites on both engines.
+
+Raw outputs: `rust-80d9660b/test262-<name>-all.json` (+ `.log`), `blood/test262-<name>-all.json` (+ `.log`; `array-map` only log, `while` crash log).
+Exact commands: Rust `target/debug/test262_runner --tests .corpora/test262/test/<suite> --harness .corpora/test262/harness --tier all --jobs 3 --out <report>` from Rust worktree; Blood `blood run ae.testing.bin.test262_runner.main -- --tests /Users/robert/Code/aux-engine/.corpora/test262/test/<suite> --harness /Users/robert/Code/aux-engine/.corpora/test262/harness --tier all --jobs 3 --out <report>` from Blood snapshot.
+
+## 2. WPT reftests (`--artifact-paths none`)
+
+All tests use exact WPT css corpus; Rust passed 677/678 on this host (one committed-baseline discrepancy noted below). Blood could not complete `css-color` (runtime trap after 373.7 s, no report).
+
+| Suite | Rust passed | Rust failed/errors/skipped | Blood passed | Blood failed | Blood errors | Blood skipped |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| css-color | 321 | 0/0/0 | **aborted (exit 101, hot-reload trap, no report; 321 unmeasured)** | — | — | — |
+| css-display | 225 | 1/0/0 | 210 | 14 | 2 | 0 |
+| css-nesting | 17 | 0/0/0 | 17 | 0 | 0 | 0 |
+| css-shadow | 114 | 0/0/0 | 105 | 8 | 1 | 0 |
+| **Total** | **677/678** | **1/0/0** | **332/357 completed (of 678 total; 321 unmeasured in css-color)** | **22** | **3** | **0** |
+
+Key discrepancies:
+- Rust committed baseline `evidence/reftests/css-display.json` records 226/226 pass at `80d9660b`, but our fresh same-host run at `80d9660b` fails `run-in/run-in-replaced-001.xht` (`channel delta 255 exceeds threshold 0 (5637 differing pixels)`; actual/expected hashes `b96726ea...` vs `4e225f61...`). All other Rust WPT results match baselines (css-color 321/321, css-nesting 17/17, css-shadow 114/114). Likely host/platform rendering difference from baseline provenance, but recorded as observed.
+- Blood `css-color`: `blood trap: requires_violation in std.hot.hot_check at std/hot.blood:85`, `blood blame: caller std.hot.box_new_shared (expr 6)` during `WindowProxy.set_document_html` -> `ae_runtime.RuntimeDomHost.ensure_layout_box` via `ae.testing.bin.wpt_reftest_runner.render_path`; exit 101 after 373.7 s, no JSON report written.
+- Blood `css-display` non-pass 16: 14 pixel failures (display-contents-dynamic-before-after-first-letter-001, display-contents-dynamic-flex-002-inline, display-contents-dynamic-flex-002-none, display-contents-dynamic-flex-003-inline, display-contents-dynamic-flex-003-none, display-contents-first-letter-001, display-contents-first-letter-002, display-contents-flex-002, display-contents-flex-003, display-contents-state-change-001, display-first-line-002, run-in/run-in-basic-004.xht, run-in/run-in-float-between-002.xht, run-in/run-in-replaced-001.xht) and 2 errors (`display-contents-shadow-dom-1.html`, `display-table-cell-dynamic-replaced.html`: `actual: reftest-wait class remained after the deterministic event loop idled`). Rust fails only `run-in/run-in-replaced-001.xht` among these.
+- Blood `css-shadow` non-pass 9: 8 pixel failures (`css-scoping-shadow-slotted-nested.html`, `has-slotted-functional-001/004/006.tentative.html`, `has-slotted-functional-flattened-001/004/006.tentative.html`, `part/interaction-with-placeholder.html`) and 1 error (`part/interaction-with-nested-pseudo-class.html`: `actual: reftest-wait class remained after the deterministic event loop idled`). Rust passes all 114.
+
+Raw outputs: `rust-80d9660b/reftests/<suite>.json` (+ `.log`, `.receipt.json`), `blood/reftests/<suite>.json` (+ `.log`; css-color only `.log`).
+Exact commands: Rust `target/debug/wpt_reftest_runner --corpus-root .corpora/wpt --tests .corpora/wpt/css/<suite> --artifact-paths none --out <report>` from Rust worktree; Blood `blood run ae.testing.bin.wpt_reftest_runner.main -- --corpus-root /Users/robert/Code/aux-engine/.corpora/wpt --tests /Users/robert/Code/aux-engine/.corpora/wpt/css/<suite> --artifact-paths none --out <report>` from Blood snapshot.
+
+## 3. "100-site list": top_sites synthetic 100-app gate vs live compat lab
+
+Important distinction: two different "100-site" items exist at `80d9660b`.
+(a) `crates/ae-shell-headless/tests/top_sites.rs` — the 100 synthetic web-app daily-driver gate (10 archetypes × 10 variants) named in the task's exact commands. We ran this on both engines:
+- Rust: `cargo test -p ae-shell-headless --test top_sites` at `80d9660b` -> **1 test passed (`top_100_web_apps_pass_end_to_end`, 100 cases), 0 failed**, finished in 9.23 s. Log: `rust-80d9660b/top_sites.log`.
+- Blood: `blood test crates/ae-shell-headless -k top_100_web_apps` in snapshot -> **listed/picked 20, executed 20, passed 20, failed 0, skipped 0, refused 0** (20 batch tests × 5 apps = 100 cases), 1:37.71 wall. Log: `blood/top_sites.log`.
+
+(b) `evidence/compat-lab/corpus-100.json` — pinned 100 live public websites (schema `aux-engine/compat-corpus@1`, 100 sites, 2 viewports), driven by `tools/compat/live-lab.ts` against live network + Chrome for Testing, with committed historical baseline `evidence/compat-lab/baseline-100-2026-12-15.json` (100 sites). **Not run live** in this task: it requires live network, Node.js and Chrome for Testing on both engines; the task asked to report the `top_sites` result and document this distinction rather than performing live-network 100-site runs.
+
+## Raw output layout
+
+All under `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/parity-runs/`:
+- `environment.txt` — host/toolchain/revision metadata.
+- `rust-80d9660b/test262-*.json|log`, `rust-80d9660b/reftests/*`, `rust-80d9660b/top_sites.log`.
+- `blood/test262-*.json|log`, `blood/reftests/*`, `blood/top_sites.log`, `blood/snapshot-sha256.txt`; preflight smoke files `smoke-test262.json`, `smoke-wpt.json` (2-case limit checks only, not results).
+- `SUMMARY.md` — this file.
