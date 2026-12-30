@@ -102,22 +102,17 @@ has a `(seed: u64, mut t: std.Tape)` test compatible with `blood test --fuzz`
 (7 original targets + 13 extended targets = 20 seeded, plus 56 deterministic
 tests).
 
-### Known upstream guards
+### Previously exposed upstream bugs (fixed)
 
-Fuzzing exposed two non-ASCII byte-indexing traps in crate code that this task
-does not own and did not modify (`blood-engine/crates/**` is outside the task
-path). The targets still consume arbitrary lossy-UTF-8 text, but project to
-`fuzz.ascii_projection(text)` for the two affected helpers so the fuzz suite
-stays green until the owning crates are fixed:
+Fuzzing exposed two non-ASCII byte-indexing traps in crate code; both have
+since been fixed with regression tests, and the fuzz targets now exercise the
+raw text directly without projections:
 
-- `ae.text.parse_variation_settings`: `trim_css_end_at` calls
-  `std.text.decode_char(text, end - 1)` at a non-character-boundary when the
-  last scalar is multibyte (trap `requires_violation`).
-- `ae.net.x509_dns_matches`: byte slicing assumes ASCII boundaries and traps
-  `utf8_boundary` on non-ASCII host/pattern text.
-
-Both guards are called out in the target source comments and should be removed
-once the crate fixes land.
+- `ae.text.parse_variation_settings`: `trim_css_end_at` called
+  `std.text.decode_char(text, end - 1)` at a non-character boundary when the
+  last scalar was multibyte (trap `requires_violation`); fixed in `ae-text`.
+- `ae.net.x509_dns_matches`: byte slicing assumed ASCII boundaries and trapped
+  `utf8_boundary` on non-ASCII host/pattern text; fixed in `ae-net`.
 
 ```sh
 cd blood-engine
