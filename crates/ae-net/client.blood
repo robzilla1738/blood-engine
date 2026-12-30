@@ -112,6 +112,130 @@ priv fn is_h2_forbidden_field(name: str) -> bool {
         || name == "transfer-encoding" || name == "upgrade"
 }
 
+/// Whether a failed fresh-connection attempt is eligible for one automatic
+/// retry on a new connection (with rotated address candidates).
+@derive(Copy, Eq)
+priv enum ClientRetryEligibility {
+    /// Never retry (timeouts, TLS verification failures, malformed framing).
+    None
+    /// Premature peer close / reset; retryable only for idempotent methods
+    /// (RFC 9110 §9.2.2).
+    IdempotentOnly
+    /// Peer explicitly signaled that the stream was never processed
+    /// (RFC 9113 §6.8 GOAWAY with `stream_id > last_stream_id`, or RFC 9113
+    /// §8.7 `RST_STREAM(REFUSED_STREAM)`).
+    Unprocessed
+}
+
+priv fn client_is_idempotent_method(method: str) -> bool {
+    let upper = std.text.ascii_upper_str(method)
+    upper == "GET" || upper == "HEAD" || upper == "OPTIONS" || upper == "PUT"
+        || upper == "DELETE" || upper == "TRACE"
+}
+
+priv fn client_stale_pooled_error(err: ClientError) -> bool {
+    match err {
+        .Transport(_) => true
+        .Http1(.UnexpectedEof) => true
+        _ => false
+    }
+}
+
+priv fn client_check_deadline(deadline: Option<u64>) -> Result<(), ClientError> needs { std.sys.Clock } {
+    match deadline {
+        .Some(value) => {
+            if std.sys.Clock.now() >= value {
+                .Err(.Timeout(TimeoutStage.Total))
+            } else {
+                .Ok(())
+            }
+        }
+        .None => .Ok(())
+    }
+}
+
+/// RFC 9113 §6.8 / §8.7: `GOAWAY` with `stream_id > last_stream_id` and
+/// `RST_STREAM` with `REFUSED_STREAM` (0x7) guarantee zero server processing.
+priv fn h2_events_retry_eligibility(events: [H2Event], stream_id: u32) -> ClientRetryEligibility {
+    let refused_stream: u32 = 0x7
+    for i in 0..events.len() {
+        match events[i] {
+            .GoAway { last_stream_id, .. } => {
+                if stream_id > last_stream_id {
+                    return .Unprocessed
+                }
+            }
+            .StreamReset { stream_id: id, error_code } => {
+                if id == stream_id && error_code == refused_stream {
+                    return .Unprocessed
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn client_err_with_eligibility(
+    err: ClientError,
+    method: str,
+) -> (ClientError, ClientRetryEligibility) {
+    let eligibility = match err {
+        .Http1(.UnexpectedEof) => ClientRetryEligibility.IdempotentOnly
+        .Transport(_) => ClientRetryEligibility.IdempotentOnly
+        _ => ClientRetryEligibility.None
+    }
+    let effective = match eligibility {
+        .IdempotentOnly => {
+            if client_is_idempotent_method(method) {
+                ClientRetryEligibility.IdempotentOnly
+            } else {
+                ClientRetryEligibility.None
+            }
+        }
+        other => other
+    }
+    (err.clone(), effective)
+}
+
+priv fn client_interleave_socket_addrs(
+    resolved: Vec<std.sys.SocketAddr>,
+) -> Vec<std.sys.SocketAddr> {
+    if resolved.len() <= 1 {
+        return resolved.clone()
+    }
+    let first_is_v6 = !resolved[0].is_v4()
+    let primary = Vec.new<std.sys.SocketAddr>()
+    let secondary = Vec.new<std.sys.SocketAddr>()
+    for i in 0..resolved.len() {
+        let is_v6 = !resolved[i].is_v4()
+        if is_v6 == first_is_v6 {
+            primary.push(resolved[i])
+        } else {
+            secondary.push(resolved[i])
+        }
+    }
+    let out = Vec.with_capacity(primary.len() + secondary.len())
+    let pi: u64 = 0
+    let si: u64 = 0
+    loop {
+        let has_p = pi < primary.len()
+        let has_s = si < secondary.len()
+        if has_p {
+            out.push(primary[pi])
+            pi += 1
+        }
+        if has_s {
+            out.push(secondary[si])
+            si += 1
+        }
+        if !has_p && !has_s {
+            break
+        }
+    }
+    out
+}
+
 /// Errors surfaced by the client API.
 @derive(Eq)
 pub enum ClientError {
@@ -700,6 +824,7 @@ pub fn HttpClient.open_proxy_tunnel(
                 target_host,
                 proxy_format_authority(target_host, target_port),
                 target_port,
+                0,
                 deadline,
             )?
             .Ok(ProxyTunnel { raw: raw, outer: .None })
@@ -2012,15 +2137,17 @@ priv fn HttpClient.round_trip(
     }
     let ticket_key = client_ticket_key(host, port)
     let pooled = client.pool.take(key)
-    let conn_opt = std.mem.take(mut pooled)
-    match conn_opt {
+    match pooled {
         .Some(conn) => {
             let transport = conn.transport
             let h2_opt = conn.connection
-            match h2_opt {
+            let attempt: Result<
+                (FetchResponse, NegotiatedProtocol, Option<PooledConnection>),
+                ClientError,
+            > = match h2_opt {
                 .Some(h2_val) => {
                     let h2 = h2_val
-                    let outcome = client.h2_round_trip(
+                    match client.h2_round_trip(
                         move transport,
                         h2,
                         authority,
@@ -2030,21 +2157,23 @@ priv fn HttpClient.round_trip(
                         deadline,
                         host,
                         port,
-                    )?
-                    let resp = outcome.0
-                    let updated_transport = outcome.1
-                    let h2conn = outcome.2
-                    .Ok((
-                        resp,
-                        NegotiatedProtocol.Http2,
-                        .Some(PooledConnection {
-                            transport: updated_transport
-                            connection: .Some(h2conn)
-                        }),
-                    ))
+                    ) {
+                        .Ok(outcome) => {
+                            let resp = outcome.0
+                            let pooled_out: Option<PooledConnection> = match outcome.1 {
+                                .Some(pair) => Option.Some(PooledConnection {
+                                    transport: pair.0
+                                    connection: Option.Some(pair.1)
+                                }),
+                                .None => .None
+                            }
+                            .Ok((resp, NegotiatedProtocol.Http2, pooled_out))
+                        }
+                        .Err(pair) => .Err(pair.0)
+                    }
                 }
                 .None => {
-                    let outcome = client.h1_round_trip(
+                    match client.h1_round_trip(
                         move transport,
                         authority,
                         target,
@@ -2056,127 +2185,193 @@ priv fn HttpClient.round_trip(
                         port,
                         proxy_plain,
                         absolute_url,
-                    )?
-                    let resp = outcome.0
-                    let kept = outcome.1
-                    match kept {
-                        .Some(transport_value) => {
-                            .Ok((
-                                resp,
-                                NegotiatedProtocol.Http11,
-                                .Some(PooledConnection { transport: transport_value, connection: .None }),
-                            ))
-                        }
-                        .None => .Ok((resp, NegotiatedProtocol.Http11, .None))
-                    }
-                }
-            }
-        }
-        .None => {
-            let mut_ticket: Option<TlsSessionTicket> = .None
-            let mut_early_wire = Vec.new<u8>()
-            if secure {
-                let now_unix = client_now_unix()
-                match client.session_tickets.get_view(ticket_key.clone()) {
-                    .Some(cached) => {
-                        if cached.lifetime > 0
-                            && now_unix.to_i64() <= cached.issued_at + cached.lifetime.to_i64()
-                        {
-                            mut_ticket = .Some(cached.to_owned())
-                            if cached.alpn == .Some("http/1.1")
-                                && cached.max_early_data_size > 0
-                            {
-                                let wire = client_build_h1_request(
-                                    client,
-                                    authority,
-                                    target,
-                                    request,
-                                    cookie_header,
-                                    .None,
-                                    "",
-                                )?
-                                if wire.len() <= cached.max_early_data_size.to_u64() {
-                                    mut_early_wire = wire
+                    ) {
+                        .Ok(outcome) => {
+                            let resp = outcome.0
+                            let kept = outcome.1
+                            match kept {
+                                .Some(transport_value) => {
+                                    .Ok((
+                                        resp,
+                                        NegotiatedProtocol.Http11,
+                                        .Some(PooledConnection { transport: transport_value, connection: .None }),
+                                    ))
                                 }
+                                .None => .Ok((resp, NegotiatedProtocol.Http11, .None))
                             }
                         }
+                        .Err(err) => .Err(err)
                     }
-                    .None => {}
                 }
             }
-            let dialed = client.dial(
-                host,
-                authority,
-                port,
-                secure,
-                deadline,
-                mut_ticket,
-                mut_early_wire.view_of(),
-                proxy,
-            )?
-            let transport = dialed.0
-            let protocol = dialed.1
-            let early_request_sent = dialed.2
-            let _ = dialed.3
-            match protocol {
-                .Http2 => {
-                    let h2 = H2Connection.new(H2Role.Client)
-                    let outcome = client.h2_round_trip(
-                        move transport,
-                        h2,
-                        authority,
-                        target,
-                        request,
-                        cookie_header,
-                        deadline,
-                        host,
-                        port,
-                    )?
-                    let resp = outcome.0
-                    let updated_transport = outcome.1
-                    let h2conn = outcome.2
-                    .Ok((
-                        resp,
-                        NegotiatedProtocol.Http2,
-                        .Some(PooledConnection {
-                            transport: updated_transport
-                            connection: .Some(h2conn)
-                        }),
-                    ))
-                }
-                .Http3 => {
-                    return .Err(.Transport("HTTP/3 requires the QUIC transport path"))
-                }
-                .Http11 => {
-                    let outcome = client.h1_round_trip(
-                        move transport,
-                        authority,
-                        target,
-                        request,
-                        cookie_header,
-                        deadline,
-                        early_request_sent,
-                        host,
-                        port,
-                        proxy_plain,
-                        absolute_url,
-                    )?
-                    let resp = outcome.0
-                    let kept = outcome.1
-                    match kept {
-                        .Some(transport_value) => {
-                            .Ok((
-                                resp,
-                                NegotiatedProtocol.Http11,
-                                .Some(PooledConnection { transport: transport_value, connection: .None }),
-                            ))
-                        }
-                        .None => .Ok((resp, NegotiatedProtocol.Http11, .None))
+            match attempt {
+                .Ok(value) => return .Ok(value),
+                // RFC 9112 §6.3.1: retry idempotent requests once on a fresh
+                // connection if the peer closed an idle pooled socket.
+                .Err(err) => {
+                    let retry_pooled = client_is_idempotent_method(request.method)
+                        && client_stale_pooled_error(err.clone())
+                        && client_check_deadline(deadline).is_ok()
+                    if !retry_pooled {
+                        return .Err(err)
                     }
                 }
             }
         }
+        .None => {}
     }
+    // Spec: RFC 9113 §6.8 / §8.7, RFC 9110 §9.2.2, and RFC 8305 — on a
+    // fresh connection, retry once (rotating resolved IPv6/IPv4 candidates)
+    // when the peer rejects the stream before processing (GOAWAY with
+    // stream_id > last_stream_id or RST_STREAM REFUSED_STREAM) or drops an
+    // idempotent request with a premature EOF.
+    let init_ticket: Option<TlsSessionTicket> = .None
+    let init_early_wire = Vec.new<u8>()
+    if secure {
+        let now_unix = client_now_unix()
+        match client.session_tickets.get_view(ticket_key.clone()) {
+            .Some(cached) => {
+                if cached.lifetime > 0
+                    && now_unix.to_i64() <= cached.issued_at + cached.lifetime.to_i64()
+                {
+                    init_ticket = .Some(cached.to_owned())
+                    if cached.alpn == .Some("http/1.1")
+                        && cached.max_early_data_size > 0
+                    {
+                        let wire = client_build_h1_request(
+                            client,
+                            authority,
+                            target,
+                            request,
+                            cookie_header,
+                            .None,
+                            "",
+                        )?
+                        if wire.len() <= cached.max_early_data_size.to_u64() {
+                            init_early_wire = wire
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let attempt: u64 = 0
+    while attempt < 2 {
+        let mut_ticket = init_ticket.clone()
+        let mut_early_wire = init_early_wire.clone()
+        let dialed = client.dial(
+            host,
+            authority,
+            port,
+            secure,
+            attempt,
+            deadline,
+            mut_ticket,
+            mut_early_wire.view_of(),
+            proxy,
+        )?
+        let transport = dialed.0
+        let protocol = dialed.1
+        let early_request_sent = dialed.2
+        let _ = dialed.3
+        if protocol == NegotiatedProtocol.Http3 {
+            client_transport_close(mut transport)
+            return .Err(.Transport("HTTP/3 requires the QUIC transport path"))
+        }
+        let outcome: Result<
+            (FetchResponse, NegotiatedProtocol, Option<PooledConnection>),
+            (ClientError, ClientRetryEligibility),
+        > = match protocol {
+            .Http2 => {
+                let h2 = H2Connection.with_client_windows(
+                    CLIENT_INITIAL_STREAM_WINDOW,
+                    CLIENT_INITIAL_CONN_WINDOW,
+                )
+                match client.h2_round_trip(
+                    move transport,
+                    h2,
+                    authority,
+                    target,
+                    request,
+                    cookie_header,
+                    deadline,
+                    host,
+                    port,
+                ) {
+                    .Ok(outcome) => {
+                        let resp = outcome.0
+                        let pooled_out: Option<PooledConnection> = match outcome.1 {
+                            .Some(pair) => Option.Some(PooledConnection {
+                                transport: pair.0
+                                connection: Option.Some(pair.1)
+                            }),
+                            .None => .None
+                        }
+                        .Ok((resp, NegotiatedProtocol.Http2, pooled_out))
+                    }
+                    .Err(pair) => .Err(pair)
+                }
+            }
+            .Http11 => {
+                match client.h1_round_trip(
+                    move transport,
+                    authority,
+                    target,
+                    request,
+                    cookie_header,
+                    deadline,
+                    early_request_sent,
+                    host,
+                    port,
+                    proxy_plain,
+                    absolute_url,
+                ) {
+                    .Ok(outcome) => {
+                        let resp = outcome.0
+                        let kept = outcome.1
+                        match kept {
+                            .Some(transport_value) => {
+                                .Ok((
+                                    resp,
+                                    NegotiatedProtocol.Http11,
+                                    .Some(PooledConnection { transport: transport_value, connection: .None }),
+                                ))
+                            }
+                            .None => .Ok((resp, NegotiatedProtocol.Http11, .None))
+                        }
+                    }
+                    .Err(err) => .Err(client_err_with_eligibility(err, request.method))
+                }
+            }
+            .Http3 => .Err((
+                .Transport("HTTP/3 requires the QUIC transport path"),
+                .None,
+            )),
+        }
+        match outcome {
+            .Ok(value) => return .Ok(value),
+            .Err(pair) => {
+                let err = pair.0
+                let eligibility = pair.1
+                let can_retry = attempt + 1 < 2
+                    && client_check_deadline(deadline).is_ok()
+                    && match eligibility {
+                        .Unprocessed => true
+                        .IdempotentOnly => client_is_idempotent_method(request.method)
+                        .None => false
+                    }
+                if !can_retry {
+                    return .Err(err)
+                }
+            }
+        }
+        attempt += 1
+    }
+    let msg: str = "connect "
+    msg.push(authority)
+    msg.push(": exhausted retry attempts")
+    .Err(.Transport(msg))
 }
 
 priv fn HttpClient.h3_resolve(
@@ -2460,7 +2655,7 @@ priv fn HttpClient.connect_socks5_tunnel(
     deadline: Option<u64>,
 ) -> Result<i32, ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let proxy_authority = proxy_format_authority(proxy_host, proxy_port)
-    let raw = client.connect(proxy_host, proxy_authority, proxy_port, deadline)?
+    let raw = client.connect(proxy_host, proxy_authority, proxy_port, 0, deadline)?
     let budget = match stage_budget(client.timeouts.connect, deadline) {
         .Ok(value) => value
         .Err(e) => {
@@ -2628,7 +2823,7 @@ priv fn HttpClient.connect_http_proxy_tunnel(
     deadline: Option<u64>,
 ) -> Result<i32, ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let proxy_authority = proxy_format_authority(proxy_host, proxy_port)
-    let raw = client.connect(proxy_host, proxy_authority, proxy_port, deadline)?
+    let raw = client.connect(proxy_host, proxy_authority, proxy_port, 0, deadline)?
     let extra = Vec.new<(str, str)>()
     match settings.basic_authorization() {
         .Ok(.Some(value)) => extra.push(("Proxy-Authorization", value)),
@@ -2721,7 +2916,7 @@ priv fn HttpClient.connect_https_proxy_tls(
     mut proxy_tls_config: ClientConfig,
 ) -> Result<(i32, ClientTlsStream), ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let proxy_authority = proxy_format_authority(proxy_host, proxy_port)
-    let raw = client.connect(proxy_host, proxy_authority, proxy_port, deadline)?
+    let raw = client.connect(proxy_host, proxy_authority, proxy_port, 0, deadline)?
     let name = match server_name(proxy_host) {
         .Ok(value) => value
         .Err(e) => {
@@ -2951,6 +3146,7 @@ priv fn HttpClient.dial(
     authority: str,
     port: u16,
     secure: bool,
+    addr_offset: u64,
     deadline: Option<u64>,
     ticket: Option<TlsSessionTicket>,
     early_data: [u8],
@@ -2976,7 +3172,7 @@ priv fn HttpClient.dial(
                         )?
                     } else {
                         let proxy_authority = proxy_format_authority(proxy_host, proxy_port)
-                        client.connect(proxy_host, proxy_authority, proxy_port, deadline)?
+                        client.connect(proxy_host, proxy_authority, proxy_port, 0, deadline)?
                     }
                 }
                 .HttpsConnect { host: proxy_host, port: proxy_port } => {
@@ -3101,7 +3297,7 @@ priv fn HttpClient.dial(
                         psk_selected,
                     ))
                 }
-                .Direct => client.connect(host, authority, port, deadline)?
+                .Direct => client.connect(host, authority, port, addr_offset, deadline)?
                 .Socks5 { host: proxy_host, port: proxy_port } => {
                     client.connect_socks5_tunnel(
                         host,
@@ -3114,7 +3310,7 @@ priv fn HttpClient.dial(
                 }
             }
         }
-        .None => client.connect(host, authority, port, deadline)?
+        .None => client.connect(host, authority, port, addr_offset, deadline)?
     }
     if !secure {
         match client_raw_set_nonblocking(raw, true) {
@@ -3242,6 +3438,7 @@ priv fn HttpClient.connect(
     host: str,
     authority: str,
     port: u16,
+    addr_offset: u64,
     deadline: Option<u64>,
 ) -> Result<i32, ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let resolved = Vec.new<std.sys.SocketAddr>()
@@ -3283,15 +3480,28 @@ priv fn HttpClient.connect(
         msg.push(": no address")
         return .Err(.Transport(msg))
     }
+    let interleaved = client_interleave_socket_addrs(resolved)
+    let candidates = Vec.new<std.sys.SocketAddr>()
+    if addr_offset > 0 && interleaved.len() > 1 {
+        let shift = addr_offset % interleaved.len()
+        for i in 0..interleaved.len() {
+            let idx = (i + shift) % interleaved.len()
+            candidates.push(interleaved[idx])
+        }
+    } else {
+        for i in 0..interleaved.len() {
+            candidates.push(interleaved[i])
+        }
+    }
     let last_error: Option<str> = .None
-    for i in 0..resolved.len() {
+    for i in 0..candidates.len() {
         let budget = stage_budget(client.timeouts.connect, deadline)?
         let budget_ns = if budget.ns <= 0 { 0 } else { budget.ns.to_u64() }
         let ts = std.os.Timespec {
             sec: (budget_ns / 1_000_000_000).to_i64()
             nsec: (budget_ns % 1_000_000_000).to_i64()
         }
-        match try std.sys.Net.connect(resolved[i], .Some(ts)) {
+        match try std.sys.Net.connect(candidates[i], .Some(ts)) {
             .Ok(fd) => return .Ok(std.os.into_raw(fd))
             .Err(error) => {
                 if io_expired(error) {
@@ -3680,6 +3890,34 @@ priv fn client_h1_keep_alive(framing: BodyFraming, head: ResponseHead) -> bool {
     }
 }
 
+priv struct H2ResponseOutcome {
+    done: bool
+    status: u16
+    headers: Headers
+    body: Vec<u8>
+    goaway: bool
+}
+
+priv fn h2_reset_error(stream_id: u32, error_code: u32) -> ClientError {
+    let msg: str = "h2 stream "
+    std.text.push_u64(mut msg, stream_id.to_u64())
+    msg.push(" reset (")
+    std.text.push_u64(mut msg, error_code.to_u64())
+    msg.push(")")
+    .Transport(msg)
+}
+
+priv fn h2_goaway_error(stream_id: u32, last_stream_id: u32, error_code: u32) -> ClientError {
+    let msg: str = "h2 stream "
+    std.text.push_u64(mut msg, stream_id.to_u64())
+    msg.push(" rejected by goaway (last_stream_id=")
+    std.text.push_u64(mut msg, last_stream_id.to_u64())
+    msg.push(", error=")
+    std.text.push_u64(mut msg, error_code.to_u64())
+    msg.push(")")
+    .Transport(msg)
+}
+
 priv fn HttpClient.h2_round_trip(
     mut client: HttpClient,
     move transport: Transport,
@@ -3691,7 +3929,8 @@ priv fn HttpClient.h2_round_trip(
     deadline: Option<u64>,
     harvest_host: str,
     harvest_port: u16,
-) -> Result<(FetchResponse, Transport, H2Connection), ClientError> needs { std.sys.Net, std.sys.Clock } {
+) -> Result<(FetchResponse, Option<(Transport, H2Connection)>), (ClientError, ClientRetryEligibility)>
+    needs { std.sys.Net, std.sys.Clock } {
     let scheme = if transport.tls { "https" } else { "http" }
     let fields = request_headers(request.method, scheme, authority, target, .None)
     fields.push(HpackField.new(b"user-agent", client_user_agent_bytes(client.user_agent.ua_string).view_of()))
@@ -3724,30 +3963,45 @@ priv fn HttpClient.h2_round_trip(
             .None => {}
         }
     }
-    let end_stream = request.body.len() == 0
-    let stream_id = match connection.start_stream(fields, end_stream) {
+    let upload_done = request.body.len() == 0
+    let stream_id = match connection.start_stream(fields, upload_done) {
         .Ok(value) => value
-        .Err(e) => return .Err(.Http2(e))
+        .Err(e) => return .Err((.Http2(e), .None))
     }
-    if !end_stream {
-        match connection.send_data(stream_id, request.body.view_of(), true) {
-            .Ok(_) => {}
-            .Err(e) => return .Err(.Http2(e))
+    let upload_offset: u64 = 0
+    let upload_finished = upload_done
+    if !upload_finished {
+        let sent = match connection.send_data_partial(stream_id, request.body.view_of(), true) {
+            .Ok(value) => value
+            .Err(e) => return .Err((.Http2(e), .None))
         }
+        upload_offset += sent
+        upload_finished = upload_offset >= request.body.len()
     }
     let pending = connection.take_output()
-    client_transport_write_all(mut transport, pending.view_of(), deadline)?
-    let status: u16 = 0
-    let headers = Headers.new()
-    let body = Vec.new<u8>()
-    for _ in 0..1000 {
-        let chunk = client_transport_read_some(mut transport, 16_384, client.timeouts, deadline)?
+    match client_transport_write_all(mut transport, pending.view_of(), deadline) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(client_err_with_eligibility(e, request.method))
+    }
+    let outcome = H2ResponseOutcome {
+        done: false
+        status: 0
+        headers: Headers.new()
+        body: Vec.new<u8>()
+        goaway: false
+    }
+    let unacked_consumed: u32 = 0
+    loop {
+        let chunk = match client_transport_read_some(mut transport, 65_536, client.timeouts, deadline) {
+            .Ok(value) => value
+            .Err(e) => return .Err(client_err_with_eligibility(e, request.method))
+        }
         if chunk.len() == 0 {
-            return .Err(.Transport("unexpected EOF in h2 response"))
+            return .Err((.Transport("unexpected EOF in h2 response"), .IdempotentOnly))
         }
         let events = match connection.receive(chunk.view_of()) {
             .Ok(value) => value
-            .Err(e) => return .Err(.Http2(e))
+            .Err(e) => return .Err((.Http2(e), .None))
         }
         let consumed: u32 = 0
         for i in 0..events.len() {
@@ -3756,44 +4010,99 @@ priv fn HttpClient.h2_round_trip(
                 _ => {}
             }
         }
-        if consumed > 0 {
-            match connection.release_incoming_data(stream_id, consumed) {
-                .Ok(_) => {}
-                .Err(e) => return .Err(.Http2(e))
-            }
-            let updates = connection.take_output()
-            if updates.len() > 0 {
-                client_transport_write_all(mut transport, updates.view_of(), deadline)?
+        unacked_consumed = unacked_consumed.saturating_add(consumed)
+        let processed = match process_h2_response_events(events.view_of(), stream_id) {
+            .Ok(value) => value
+            .Err(err) => {
+                let eligibility = h2_events_retry_eligibility(events.view_of(), stream_id)
+                return .Err((err, eligibility))
             }
         }
-        let processed = process_h2_response_events(events.view_of(), stream_id, status, move headers, move body)
-        let done = processed.0
-        status = processed.1
-        headers = processed.2
-        body = processed.3
-        if done {
+        outcome.done = processed.done
+        outcome.status = processed.status
+        outcome.headers = processed.headers
+        outcome.body = processed.body
+        outcome.goaway = processed.goaway
+        // Honestly release flow-control credit for consumed bytes (RFC 9113
+        // §6.9), batching WINDOW_UPDATE frames to roughly a quarter window
+        // (and always flushing on completion so pooled connections never leak).
+        let target_window: i32 = match connection.local_stream_window_target(stream_id) {
+            .Some(value) => value
+            .None => 65_535
+        }
+        let quarter: i32 = if target_window > 0 { target_window / 4 } else { 0 }
+        let clamped: i32 = if quarter < 16_384 {
+            16_384
+        } else if quarter > 4 * 1024 * 1024 {
+            4 * 1024 * 1024
+        } else {
+            quarter
+        }
+        let release_threshold = clamped.to_u32()
+        if unacked_consumed > 0
+            && ((outcome.done && !outcome.goaway) || unacked_consumed >= release_threshold)
+        {
+            match connection.release_incoming_data(stream_id, unacked_consumed) {
+                .Ok(_) => {}
+                .Err(e) => return .Err((.Http2(e), .None))
+            }
+            unacked_consumed = 0
+        }
+        // Wait for peer WINDOW_UPDATE / SETTINGS_INITIAL_WINDOW_SIZE frames
+        // before sending the next slice of an upload body.
+        if !upload_finished && !outcome.done {
+            let sent = match connection.send_data_partial(
+                stream_id,
+                request.body[upload_offset..],
+                true,
+            ) {
+                .Ok(value) => value
+                .Err(e) => return .Err((.Http2(e), .None))
+            }
+            upload_offset += sent
+            upload_finished = upload_offset >= request.body.len()
+        }
+        let out = connection.take_output()
+        if out.len() > 0 && (!outcome.done || !outcome.goaway) {
+            if !upload_finished || !outcome.done {
+                match client_transport_write_all(mut transport, out.view_of(), deadline) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(client_err_with_eligibility(e, request.method))
+                }
+            } else {
+                let _ = client_transport_write_all(mut transport, out.view_of(), deadline)
+            }
+        }
+        if outcome.done {
             client.harvest_transport_tickets(mut transport, harvest_host, harvest_port)
-            return .Ok((
-                FetchResponse {
+            let structured = match outcome.status {
+                0 => FetchResponse {
                     url: ""
-                    status: status
+                    status: 0
                     status_text: ""
-                    headers: headers
-                    body: body
+                    headers: outcome.headers
+                    body: outcome.body
                     protocol: NegotiatedProtocol.Http2
                     from_cache: false
                     redirected: false
-                },
-                transport,
-                connection,
-            ))
-        }
-        let out = connection.take_output()
-        if out.len() > 0 {
-            client_transport_write_all(mut transport, out.view_of(), deadline)?
+                }
+                code => FetchResponse {
+                    url: ""
+                    status: code
+                    status_text: ""
+                    headers: outcome.headers
+                    body: outcome.body
+                    protocol: NegotiatedProtocol.Http2
+                    from_cache: false
+                    redirected: false
+                }
+            }
+            if outcome.goaway {
+                return .Ok((structured, .None))
+            }
+            return .Ok((structured, .Some((transport, connection))))
         }
     }
-    .Err(.Transport("h2 response did not complete"))
 }
 
 priv fn client_user_agent_bytes(ua: str) -> Vec<u8> {
@@ -3805,32 +4114,38 @@ priv fn client_user_agent_bytes(ua: str) -> Vec<u8> {
 priv fn process_h2_response_events(
     events: [H2Event],
     stream_id: u32,
-    start_status: u16,
-    move start_headers: Headers,
-    move start_body: Vec<u8>,
-) -> (bool, u16, Headers, Vec<u8>) {
-    let done = false
-    let status = start_status
-    let headers = start_headers
-    let body = start_body
+) -> Result<H2ResponseOutcome, ClientError> {
+    let outcome = H2ResponseOutcome {
+        done: false
+        status: 0
+        headers: Headers.new()
+        body: Vec.new<u8>()
+        goaway: false
+    }
     for i in 0..events.len() {
         match events[i] {
             .Headers { stream_id: id, fields, end_stream, .. } => {
                 if id == stream_id {
+                    let mut_block_status: u16 = 0
+                    let pending_names = Vec.new<str>()
+                    let pending_values = Vec.new<str>()
                     for j in 0..fields.len() {
                         let field = fields[j]
                         if std.slice.eq(field.name.view_of(), b":status") {
                             match try std.text.from_utf8_slice(field.value.view_of()) {
                                 .Ok(text) => {
-                                    status = client_parse_u16_opt(text) ?? 0
+                                    mut_block_status = client_parse_u16_opt(text) ?? 0
                                 }
-                                .Err(_) => status = 0
+                                .Err(_) => mut_block_status = 0
                             }
                         } else if field.name.len() > 0 && field.name[0] != ':' {
                             match try std.text.from_utf8_slice(field.name.view_of()) {
                                 .Ok(name_text) => {
                                     match try std.text.from_utf8_slice(field.value.view_of()) {
-                                        .Ok(value_text) => client_append_header(mut headers, name_text, value_text)
+                                        .Ok(value_text) => {
+                                            pending_names.push(name_text)
+                                            pending_values.push(value_text)
+                                        }
                                         .Err(_) => {}
                                     }
                                 }
@@ -3838,23 +4153,55 @@ priv fn process_h2_response_events(
                             }
                         }
                     }
+                    // RFC 9113 §8.1: skip informational 1xx blocks so they do
+                    // not overwrite final response headers or complete the stream.
+                    if mut_block_status >= 100 && mut_block_status <= 199 {
+                        continue
+                    }
+                    if mut_block_status != 0 {
+                        outcome.status = mut_block_status
+                    }
+                    for j in 0..pending_names.len() {
+                        client_append_header(
+                            mut outcome.headers,
+                            pending_names[j],
+                            pending_values[j],
+                        )
+                    }
                     if end_stream {
-                        done = true
+                        outcome.done = true
                     }
                 }
             }
             .Data { stream_id: id, data, end_stream, .. } => {
                 if id == stream_id {
-                    body.push_bytes(data.view_of())
-                    if end_stream {
-                        done = true
+                    if outcome.body.len().saturating_add(data.len()) > MAX_DECODED_BODY_BYTES {
+                        return .Err(.Transport("h2 response body exceeds limit"))
                     }
+                    outcome.body.push_bytes(data.view_of())
+                    if end_stream {
+                        outcome.done = true
+                    }
+                }
+            }
+            .StreamReset { stream_id: id, error_code } => {
+                if id == stream_id {
+                    return .Err(h2_reset_error(id, error_code))
+                }
+            }
+            .GoAway { last_stream_id, error_code, .. } => {
+                outcome.goaway = true
+                // Spec: RFC 9113 §6.8 — streams with identifiers greater than
+                // `last_stream_id` were not processed by the peer and will
+                // never receive a response on this connection.
+                if !outcome.done && stream_id > last_stream_id {
+                    return .Err(h2_goaway_error(stream_id, last_stream_id, error_code))
                 }
             }
             _ => {}
         }
     }
-    (done, status, headers, body)
+    .Ok(outcome)
 }
 
 // ---------------------------------------------------------------------------
@@ -5391,4 +5738,276 @@ test "client hsts and cache persistence hooks" {
         }
         assert http3.load_cache(cache_path).is_err()
     }
+}
+
+test "client h2 response events skip 1xx and track goaway and stream reset" {
+    let early_and_final = Vec.new<H2Event>()
+    let early_fields = Vec.new<HpackField>()
+    early_fields.push(HpackField.new(b":status", b"103"))
+    early_fields.push(HpackField.new(b"link", b"</app.css>; rel=preload"))
+    early_and_final.push(H2Event.Headers {
+        stream_id: 1
+        fields: early_fields
+        end_stream: false
+        trailers: false
+    })
+    let final_fields = Vec.new<HpackField>()
+    final_fields.push(HpackField.new(b":status", b"200"))
+    final_fields.push(HpackField.new(b"content-type", b"text/html"))
+    early_and_final.push(H2Event.Headers {
+        stream_id: 1
+        fields: final_fields
+        end_stream: false
+        trailers: false
+    })
+    let data = Vec.new<u8>()
+    data.push_bytes(b"ok")
+    early_and_final.push(H2Event.Data {
+        stream_id: 1
+        data: data
+        wire_len: 2
+        end_stream: true
+    })
+    early_and_final.push(H2Event.GoAway {
+        last_stream_id: 1
+        error_code: 0
+        debug: Vec.new<u8>()
+    })
+    let outcome = process_h2_response_events(early_and_final.view_of(), 1)?
+    assert outcome.done
+    assert outcome.status == 200
+    match outcome.headers.get("content-type") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => assert text == "text/html"
+            .None => assert false
+        }
+        .None => assert false
+    }
+    assert outcome.headers.get("link").is_none()
+    assert std.slice.eq(outcome.body.view_of(), b"ok")
+    assert outcome.goaway
+
+    let reset = Vec.new<H2Event>()
+    reset.push(H2Event.StreamReset { stream_id: 3, error_code: 0x8 })
+    match process_h2_response_events(reset.view_of(), 3) {
+        .Err(ClientError.Transport(_)) => {}
+        _ => assert false
+    }
+
+    let rejected = Vec.new<H2Event>()
+    rejected.push(H2Event.GoAway {
+        last_stream_id: 0
+        error_code: 0
+        debug: Vec.new<u8>()
+    })
+    match process_h2_response_events(rejected.view_of(), 1) {
+        .Err(ClientError.Transport(_)) => {}
+        _ => assert false
+    }
+    assert h2_events_retry_eligibility(rejected.view_of(), 1) == ClientRetryEligibility.Unprocessed
+}
+
+@derive(Copy)
+priv struct ClientH2UploadArg {
+    listener_raw: i32
+    body_len: u64
+}
+
+priv fn client_h2_upload_write(raw_conn: i32, bytes: [u8]) -> u64
+    needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_conn)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => bytes.len()
+        .Err(_) => 0
+    }
+}
+
+priv fn client_h2_upload_read(raw_conn: i32, want: u64) -> Result<Vec<u8>, std.sys.IoError>
+    needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_conn)
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let outcome: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, want)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(got) => {
+            if got == 0 {
+                .Ok(Vec.new<u8>())
+            } else {
+                .Ok(buf.into_vec())
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn client_h2_upload_server(arg: ClientH2UploadArg) -> u64
+    needs { std.sys.Net } {
+    let listener = arg.listener_raw
+    let listener_fd = std.os.from_raw(listener)
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener_fd)
+    let _ = std.os.into_raw(listener_fd)
+    let conn = match accepted {
+        .Ok(value) => value
+        .Err(_) => {
+            std.sys.Net.close_quiet(std.os.from_raw(listener))
+            return 0
+        }
+    }
+    let raw_conn = std.os.into_raw(move conn)
+    std.sys.Net.close_quiet(std.os.from_raw(listener))
+    let h2 = H2Connection.new(H2Role.Server)
+    let initial = h2.take_output()
+    let _ = client_h2_upload_write(raw_conn, initial.view_of())
+    let received: u64 = 0
+    let done = false
+    let stream: u32 = 0
+    while !done {
+        let chunk = match client_h2_upload_read(raw_conn, 65_536) {
+            .Ok(value) => value
+            .Err(_) => break
+        }
+        if chunk.len() == 0 {
+            break
+        }
+        let events = match h2.receive(chunk.view_of()) {
+            .Ok(value) => value
+            .Err(_) => break
+        }
+        let respond_stream: u32 = 0
+        for i in 0..events.len() {
+            match events[i] {
+                .Headers { stream_id, .. } => {
+                    stream = stream_id
+                }
+                .Data { stream_id, data, wire_len, end_stream } => {
+                    received += data.len()
+                    match h2.release_incoming_data(stream_id, wire_len) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    if end_stream {
+                        respond_stream = stream_id
+                    }
+                }
+                _ => {}
+            }
+        }
+        if respond_stream != 0 {
+            let resp_fields = Vec.new<HpackField>()
+            resp_fields.push(HpackField.new(b":status", b"200"))
+            resp_fields.push(HpackField.new(b"content-length", b"2"))
+            match h2.send_headers(respond_stream, resp_fields, false, false) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            match h2.send_data(respond_stream, b"ok", true) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            done = true
+        }
+        let out = h2.take_output()
+        if out.len() > 0 {
+            let _ = client_h2_upload_write(raw_conn, out.view_of())
+        }
+        let _ = stream
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(raw_conn))
+    received
+}
+
+test "client h2 upload waits for window updates" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let client = client_test_new()?
+        let listener = match test_listen_raw() {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        let body_len: u64 = 256 * 1024
+        let arg = ClientH2UploadArg { listener_raw: listener.0, body_len: body_len }
+        let spawned = std.sys.Thread.spawn(arg, { move a => client_h2_upload_server(a) })
+        let handle = match spawned {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let addr = std.sys.SocketAddr.v4(
+            std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
+            listener.1,
+        )
+        let fd = match try std.sys.Net.connect(addr, .None) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let raw = std.os.into_raw(fd)
+        let transport = Transport {
+            raw: raw
+            tls: false
+            tls_conn: .None
+            tls_outer: .None
+        }
+        let authority: str = "127.0.0.1:"
+        std.text.push_u64(mut authority, listener.1.to_u64())
+        let req = FetchRequest.get("http://127.0.0.1/upload", p)
+        req.method = "POST"
+        for _ in 0..body_len {
+            req.body.push('A')
+        }
+        let h2 = H2Connection.new(H2Role.Client)
+        let outcome = client.h2_round_trip(
+            transport,
+            h2,
+            authority,
+            "/upload",
+            req,
+            .None,
+            .None,
+            "127.0.0.1",
+            listener.1,
+        )
+        let received = std.sys.Thread.join(move handle)
+        match outcome {
+            .Ok(pair) => {
+                assert pair.0.status == 200
+                assert std.slice.eq(pair.0.body.view_of(), b"ok")
+            }
+            .Err(_) => assert false
+        }
+        assert received == body_len
+    }
+}
+
+test "client interleave socket addrs alternates ipv6 and ipv4" {
+    let v6_loop = std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    let v6_remote = std.sys.Ipv6Addr.from_octets([
+        0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ])
+    let v6a = std.sys.SocketAddr.from_ip(std.sys.IpAddr.V6(v6_loop), 443)
+    let v6b = std.sys.SocketAddr.from_ip(std.sys.IpAddr.V6(v6_remote), 443)
+    let v4a = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]), 443)
+    let v4b = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([8, 8, 8, 8]), 443)
+    let first = Vec.new<std.sys.SocketAddr>()
+    first.push(v6a)
+    first.push(v6b)
+    first.push(v4a)
+    first.push(v4b)
+    let ordered = client_interleave_socket_addrs(first)
+    assert ordered.len() == 4
+    assert ordered[0] == v6a && ordered[1] == v4a
+    assert ordered[2] == v6b && ordered[3] == v4b
+    let second = Vec.new<std.sys.SocketAddr>()
+    second.push(v4a)
+    second.push(v4b)
+    second.push(v6a)
+    let ordered2 = client_interleave_socket_addrs(second)
+    assert ordered2.len() == 3
+    assert ordered2[0] == v4a && ordered2[1] == v6a && ordered2[2] == v4b
 }

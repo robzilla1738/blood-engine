@@ -25,8 +25,26 @@ pub const FRAME_GOAWAY: u8 = 0x7
 pub const FRAME_WINDOW_UPDATE: u8 = 0x8
 pub const FRAME_CONTINUATION: u8 = 0x9
 pub const FRAME_PRIORITY_UPDATE: u8 = 0x10
+/// RFC 9113 §7 error codes.
+pub const ERROR_NO_ERROR: u32 = 0x0
+pub const ERROR_PROTOCOL_ERROR: u32 = 0x1
+pub const ERROR_INTERNAL_ERROR: u32 = 0x2
+pub const ERROR_FLOW_CONTROL_ERROR: u32 = 0x3
+pub const ERROR_SETTINGS_TIMEOUT: u32 = 0x4
+pub const ERROR_STREAM_CLOSED: u32 = 0x5
+pub const ERROR_FRAME_SIZE_ERROR: u32 = 0x6
+pub const ERROR_REFUSED_STREAM: u32 = 0x7
+/// RFC 9113 §7 `CANCEL` error code used with `RST_STREAM`.
+pub const ERROR_CANCEL: u32 = 0x8
+pub const ERROR_ENHANCE_YOUR_CALM: u32 = 0xB
 pub const DEFAULT_INITIAL_WINDOW_SIZE: i32 = 65_535
 pub const MAX_FRAME_SIZE_DEFAULT: u32 = 16_384
+/// Initial stream receive window used by tuned clients (6 MiB, matching RFC 9113 high-BDP guidance).
+pub const CLIENT_INITIAL_STREAM_WINDOW: i32 = 6 * 1024 * 1024
+/// Initial connection receive window used by tuned clients (15 MiB).
+pub const CLIENT_INITIAL_CONN_WINDOW: i32 = 15 * 1024 * 1024
+/// Upper bound for dynamic receive-window growth (32 MiB).
+priv const MAX_AUTO_WINDOW_SIZE: i32 = 32 * 1024 * 1024
 
 @derive(Copy, Eq)
 pub enum H2Error {
@@ -56,6 +74,10 @@ pub enum H2Error {
     InvalidTeHeader
     InvalidStatusValue
     InvalidStreamParity
+    /// Server push is not enabled on this connection (RFC 9113 §6.6/§8.4).
+    PushPromiseForbidden
+    /// Attempted to open a new stream after receiving `GOAWAY` (RFC 9113 §6.8).
+    GoAwayReceived
 }
 
 impl std.Show for H2Error {
@@ -88,6 +110,8 @@ impl std.Show for H2Error {
             .InvalidTeHeader => out.push("InvalidTeHeader")
             .InvalidStatusValue => out.push("InvalidStatusValue")
             .InvalidStreamParity => out.push("InvalidStreamParity")
+            .PushPromiseForbidden => out.push("PushPromiseForbidden")
+            .GoAwayReceived => out.push("GoAwayReceived")
         }
     }
 }
@@ -174,6 +198,9 @@ pub fn H2Frame.validate(frame: H2Frame, max_frame_size: u64) -> Result<(), H2Err
     if ft == FRAME_PRIORITY_UPDATE && len < 4 {
         return .Err(.InvalidPriorityUpdate)
     }
+    if ft == FRAME_PUSH_PROMISE && len < 4 {
+        return .Err(.Truncated)
+    }
     .Ok(())
 }
 
@@ -243,15 +270,19 @@ pub enum StreamState {
 priv struct StreamInfo {
     state: StreamState
     local_window: i32
+    local_window_target: i32
+    local_consumed_since_growth: u64
     remote_window: i32
     received_final_headers: bool
 }
 
-priv fn StreamInfo.new(initial: i32) -> StreamInfo {
+priv fn StreamInfo.new_with_remote(local_initial: i32, remote_initial: i32) -> StreamInfo {
     StreamInfo {
         state: StreamState.Idle
-        local_window: initial
-        remote_window: initial
+        local_window: local_initial
+        local_window_target: local_initial
+        local_consumed_since_growth: 0
+        remote_window: remote_initial
         received_final_headers: false
     }
 }
@@ -411,15 +442,62 @@ pub struct H2Connection {
     priv partial: Option<PartialHeaders>
     priv output: Vec<u8>
     priv next_stream_id: u32
+    priv highest_remote_stream_id: u32
     priv peer_settings_received: bool
+    priv peer_max_concurrent_streams: Option<u32>
+    priv goaway_last_stream_id: Option<u32>
     priv preface_consumed: u64
     priv pending_table_update: Vec<u8>
     priv connection_local_window: i32
+    priv connection_local_window_target: i32
+    priv connection_consumed_since_growth: u64
+    priv local_initial_window: i32
+    priv auto_grow_receive_window: bool
     priv connection_remote_window: i32
+    /// Peer's SETTINGS_INITIAL_WINDOW_SIZE for our sending direction.
+    priv peer_initial_window: i32
     priv max_remote_frame_size: u64
 }
 
 pub fn H2Connection.new(role: H2Role) -> H2Connection {
+    H2Connection.new_with_local_windows(
+        role,
+        DEFAULT_INITIAL_WINDOW_SIZE,
+        DEFAULT_INITIAL_WINDOW_SIZE,
+    )
+}
+
+/// Creates a client connection that advertises larger initial receive windows
+/// in its first flight (zero extra RTTs) and grows them dynamically up to
+/// `MAX_AUTO_WINDOW_SIZE` as data is consumed.
+///
+/// Spec: RFC 9113 §6.5.2, §6.9.1.
+pub fn H2Connection.with_client_windows(
+    initial_stream_window: i32,
+    initial_conn_window: i32,
+) -> H2Connection {
+    let stream_win = if initial_stream_window < DEFAULT_INITIAL_WINDOW_SIZE {
+        DEFAULT_INITIAL_WINDOW_SIZE
+    } else if initial_stream_window > MAX_AUTO_WINDOW_SIZE {
+        MAX_AUTO_WINDOW_SIZE
+    } else {
+        initial_stream_window
+    }
+    let conn_win = if initial_conn_window < stream_win {
+        stream_win
+    } else if initial_conn_window > MAX_AUTO_WINDOW_SIZE {
+        MAX_AUTO_WINDOW_SIZE
+    } else {
+        initial_conn_window
+    }
+    H2Connection.new_with_local_windows(H2Role.Client, stream_win, conn_win)
+}
+
+priv fn H2Connection.new_with_local_windows(
+    role: H2Role,
+    initial_stream_window: i32,
+    initial_conn_window: i32,
+) -> H2Connection {
     let output = Vec.new<u8>()
     if role == H2Role.Client {
         output.push_bytes(CLIENT_PREFACE)
@@ -433,20 +511,59 @@ pub fn H2Connection.new(role: H2Role) -> H2Connection {
         partial: .None
         output: output
         next_stream_id: if role == H2Role.Client { 1 } else { 2 }
+        highest_remote_stream_id: 0
         peer_settings_received: false
+        peer_max_concurrent_streams: .None
+        goaway_last_stream_id: .None
         preface_consumed: 0
         pending_table_update: Vec.new<u8>()
-        connection_local_window: DEFAULT_INITIAL_WINDOW_SIZE
+        connection_local_window: initial_conn_window
+        connection_local_window_target: initial_conn_window
+        connection_consumed_since_growth: 0
+        local_initial_window: initial_stream_window
+        auto_grow_receive_window: role == H2Role.Client
         connection_remote_window: DEFAULT_INITIAL_WINDOW_SIZE
+        peer_initial_window: DEFAULT_INITIAL_WINDOW_SIZE
         max_remote_frame_size: MAX_FRAME_SIZE_DEFAULT.to_u64()
+    }
+    let advertised_stream: u32 = if initial_stream_window < 0 {
+        0
+    } else {
+        initial_stream_window.to_u32()
     }
     let settings = Vec.new<(u16, u32)>()
     settings.push((0x1, 4096))
+    if role == H2Role.Client {
+        // Spec: RFC 9113 §6.5.2 — clients that do not process PUSH_PROMISE
+        // advertise SETTINGS_ENABLE_PUSH (0x2) = 0 in their initial SETTINGS.
+        settings.push((0x2, 0))
+    }
     settings.push((0x3, 128))
-    settings.push((0x4, 65_535))
+    settings.push((0x4, advertised_stream))
     settings.push((0x6, MAX_FRAME_SIZE_DEFAULT))
     connection.send_settings(settings.view_of())
+    if role == H2Role.Client {
+        let delta: i64 = initial_conn_window.to_i64() - DEFAULT_INITIAL_WINDOW_SIZE.to_i64()
+        if delta > 0 {
+            let inc = delta.to_u32()
+            connection
+                .queue_frame(FRAME_WINDOW_UPDATE, 0, 0, h2_u32_bytes(inc))
+        }
+    }
     connection
+}
+
+/// Current connection receive-window target in bytes.
+pub fn H2Connection.local_connection_window_target(conn: H2Connection) -> i32 {
+    conn.connection_local_window_target
+}
+
+/// Current receive-window target for `stream_id` in bytes, if open.
+pub fn H2Connection.local_stream_window_target(conn: H2Connection, stream_id: u32) -> Option<i32> {
+    match conn.streams.lookup(stream_id) {
+        .Some(stream) => .Some(stream.local_window_target)
+        .None => .None
+    }
 }
 
 pub fn H2Connection.take_output(mut conn: H2Connection) -> Vec<u8> {
@@ -466,6 +583,73 @@ pub fn H2Connection.send_settings(mut conn: H2Connection, settings: [(u16, u32)]
         payload.push((value & 0xFF).to_u8())
     }
     conn.queue_frame(FRAME_SETTINGS, 0, 0, payload)
+}
+
+/// Sends a connection-level `PING` frame (RFC 9113 §6.7).
+pub fn H2Connection.send_ping(mut conn: H2Connection, opaque: [u8; 8]) {
+    conn.queue_frame(FRAME_PING, 0, 0, h2_bytes_copy(opaque))
+}
+
+/// Sends a connection-level `GOAWAY` frame (RFC 9113 §6.8).
+pub fn H2Connection.send_goaway(
+    mut conn: H2Connection,
+    last_stream_id: u32,
+    error_code: u32,
+    debug: [u8],
+) {
+    let payload = Vec.new<u8>()
+    payload.push_bytes(h2_u32_bytes(last_stream_id & 0x7FFF_FFFF).view_of())
+    payload.push_bytes(h2_u32_bytes(error_code).view_of())
+    payload.push_bytes(debug)
+    conn.queue_frame(FRAME_GOAWAY, 0, 0, payload)
+}
+
+/// Peer's advertised `SETTINGS_MAX_CONCURRENT_STREAMS` (`0x3`), if received.
+pub fn H2Connection.peer_max_concurrent_streams(conn: H2Connection) -> Option<u32> {
+    conn.peer_max_concurrent_streams
+}
+
+/// Lowest `last_stream_id` received in a peer `GOAWAY` frame, if any.
+pub fn H2Connection.goaway_last_stream_id(conn: H2Connection) -> Option<u32> {
+    conn.goaway_last_stream_id
+}
+
+/// Whether the peer's initial `SETTINGS` frame has been received.
+pub fn H2Connection.has_received_peer_settings(conn: H2Connection) -> bool {
+    conn.peer_settings_received
+}
+
+/// Count of streams currently consuming concurrency budget (`Open` or half-closed).
+pub fn H2Connection.active_stream_count(conn: H2Connection) -> u64 {
+    let keys = conn.streams.keys_view().to_vec()
+    let count: u64 = 0
+    for i in 0..keys.len() {
+        let stream = match conn.streams.lookup(keys[i]) {
+            .Some(value) => value
+            .None => continue
+        }
+        if stream.state == StreamState.Open
+            || stream.state == StreamState.HalfClosedLocal
+            || stream.state == StreamState.HalfClosedRemote
+        {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Whether a new locally-initiated stream can be opened without violating
+/// `GOAWAY`, `local_cap`, `SETTINGS_MAX_CONCURRENT_STREAMS`, or stream-id space.
+pub fn H2Connection.can_open_stream(conn: H2Connection, local_cap: u64) -> bool {
+    if conn.goaway_last_stream_id.is_some() || conn.next_stream_id > 0x7FFF_FFFD {
+        return false
+    }
+    let peer_cap: u64 = match conn.peer_max_concurrent_streams {
+        .Some(value) => value.to_u64()
+        .None => 18_446_744_073_709_551_615u64
+    }
+    let cap = if local_cap < peer_cap { local_cap } else { peer_cap }
+    conn.active_stream_count() < cap
 }
 
 priv fn H2Connection.send_header_kind(conn: H2Connection) -> HeaderKind {
@@ -519,7 +703,10 @@ pub fn H2Connection.send_headers(
     }
     let stream = match conn.streams.lookup(stream_id) {
         .Some(value) => value
-        .None => StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE)
+        .None => StreamInfo.new_with_remote(
+            conn.local_initial_window,
+            conn.peer_initial_window,
+        )
     }
     match stream.state {
         .Idle => {
@@ -556,13 +743,41 @@ pub fn H2Connection.start_stream(
     fields: Vec<HpackField>,
     end_stream: bool,
 ) -> Result<u32, H2Error> {
+    if conn.goaway_last_stream_id.is_some() {
+        return .Err(.GoAwayReceived)
+    }
     let id = conn.next_stream_id
-    if conn.next_stream_id > 0x7FFF_FFFD {
+    if conn.next_stream_id > 0x7FFF_FFFD || (id & 0x8000_0000) != 0 {
         return .Err(.InvalidStreamId)
     }
     conn.next_stream_id += 2
     conn.send_headers(id, fields, end_stream, false)?
     .Ok(id)
+}
+
+/// Sends `RST_STREAM` for `stream_id` and transitions it to `Closed`.
+///
+/// Spec: RFC 9113 §6.4 (`RST_STREAM`).
+///
+/// # Errors
+/// Returns [`H2Error::InvalidStreamId`] for stream 0 or [`H2Error::UnknownStream`]
+/// if `stream_id` has not been opened.
+pub fn H2Connection.reset_stream(
+    mut conn: H2Connection,
+    stream_id: u32,
+    error_code: u32,
+) -> Result<(), H2Error> {
+    if stream_id == 0 {
+        return .Err(.InvalidStreamId)
+    }
+    let stream = match conn.streams.lookup(stream_id) {
+        .Some(value) => value
+        .None => return .Err(.UnknownStream)
+    }
+    stream.state = StreamState.Closed
+    conn.streams.insert(stream_id, stream)
+    conn.queue_frame(FRAME_RST_STREAM, 0, stream_id, h2_u32_bytes(error_code))
+    .Ok(())
 }
 
 /// Sends DATA respecting stream and connection flow-control windows.
@@ -586,7 +801,10 @@ pub fn H2Connection.send_data(
         return .Err(.FlowControlViolation)
     }
     let len = data.len().to_i32()
-    if len > stream.remote_window || len > conn.connection_remote_window {
+    // RFC 9113 §6.9.1: a zero-length DATA frame with END_STREAM may be sent
+    // even when no flow-control window space is available (including a
+    // negative stream window after a SETTINGS_INITIAL_WINDOW_SIZE change).
+    if len > 0 && (len > stream.remote_window || len > conn.connection_remote_window) {
         return .Err(.FlowControlViolation)
     }
     stream.remote_window -= len
@@ -617,18 +835,70 @@ pub fn H2Connection.send_data(
     .Ok(())
 }
 
+/// Sends as many bytes of `data` as currently fit in the peer's stream and
+/// connection flow-control windows (RFC 9113 §6.9), returning the byte count
+/// queued. Sets `END_STREAM` only when `end_stream_if_complete` is true and
+/// the entire slice was sent (including an empty slice).
+///
+/// # Errors
+/// Returns [`H2Error::UnknownStream`] or [`H2Error::StreamClosed`] if the
+/// stream cannot carry outbound data.
+pub fn H2Connection.send_data_partial(
+    mut conn: H2Connection,
+    stream_id: u32,
+    data: [u8],
+    end_stream_if_complete: bool,
+) -> Result<u64, H2Error> {
+    let stream = match conn.streams.lookup(stream_id) {
+        .Some(value) => value
+        .None => return .Err(.UnknownStream)
+    }
+    if stream.state == StreamState.Closed || stream.state == StreamState.HalfClosedLocal {
+        return .Err(.StreamClosed)
+    }
+    if data.len() == 0 {
+        if end_stream_if_complete {
+            conn.send_data(stream_id, b"", true)?
+        }
+        return .Ok(0)
+    }
+    let available = if stream.remote_window < conn.connection_remote_window {
+        stream.remote_window
+    } else {
+        conn.connection_remote_window
+    }
+    if available <= 0 {
+        return .Ok(0)
+    }
+    let avail_usize = available.to_u64()
+    let send_len = if data.len() < avail_usize {
+        data.len()
+    } else {
+        avail_usize
+    }
+    let is_end = end_stream_if_complete && send_len == data.len()
+    conn.send_data(stream_id, data[0..send_len], is_end)?
+    .Ok(send_len)
+}
+
+/// Sends a PRIORITY_UPDATE frame. RFC 9218 §7.2: the Prioritized Element ID
+/// must be a valid client- or server-initiated stream (never zero).
+///
+/// # Errors
+/// Returns [`H2Error::InvalidPriorityUpdate`] for a zero or out-of-range id.
 pub fn H2Connection.send_priority_update(
     mut conn: H2Connection,
     stream_id: u32,
     priority: ExtensiblePriority,
-) {
+) -> Result<(), H2Error> {
+    if stream_id == 0 || (stream_id & 0x8000_0000) != 0 {
+        return .Err(.InvalidPriorityUpdate)
+    }
     let payload = Vec.new<u8>()
-    payload.push(((stream_id >> 24) & 0xFF).to_u8())
-    payload.push(((stream_id >> 16) & 0xFF).to_u8())
-    payload.push(((stream_id >> 8) & 0xFF).to_u8())
-    payload.push((stream_id & 0xFF).to_u8())
+    payload.push_bytes(h2_u32_bytes(stream_id).view_of())
     payload.push_bytes(std.bytes.of_str(priority.serialize()))
     conn.queue_frame(FRAME_PRIORITY_UPDATE, 0, 0, payload)
+    .Ok(())
 }
 
 priv fn H2Connection.queue_frame(
@@ -691,9 +961,11 @@ priv fn H2Connection.process_frame(
         FRAME_CONTINUATION => conn.process_continuation(frame, mut events)
         FRAME_DATA => conn.process_data(frame, mut events)
         FRAME_RST_STREAM => {
+            // RFC 9113 §6.4: RST_STREAM for an idle stream is a connection
+            // error of type PROTOCOL_ERROR.
             let stream = match conn.streams.lookup(frame.stream_id) {
                 .Some(value) => value
-                .None => StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE)
+                .None => return .Err(.UnknownStream)
             }
             stream.state = StreamState.Closed
             conn.streams.insert(frame.stream_id, stream)
@@ -704,6 +976,16 @@ priv fn H2Connection.process_frame(
         FRAME_GOAWAY => {
             let last_stream_id = h2_read_u32(frame.payload.view_of(), 0)? & 0x7FFF_FFFF
             let error_code = h2_read_u32(frame.payload.view_of(), 4)?
+            conn.goaway_last_stream_id = match conn.goaway_last_stream_id {
+                .Some(prev) => {
+                    if last_stream_id < prev {
+                        .Some(last_stream_id)
+                    } else {
+                        .Some(prev)
+                    }
+                }
+                .None => .Some(last_stream_id)
+            }
             let debug = if frame.payload.len() > 8 {
                 frame.payload.slice(8, frame.payload.len())
             } else {
@@ -716,9 +998,30 @@ priv fn H2Connection.process_frame(
             })
             .Ok(())
         }
-        FRAME_WINDOW_UPDATE => conn.process_window_update(frame, mut events)
+        FRAME_WINDOW_UPDATE => {
+            if frame.stream_id != 0 && conn.streams.lookup(frame.stream_id).is_none() {
+                // RFC 9113 §5.1/§6.9: WINDOW_UPDATE on an idle stream is a
+                // connection error of type PROTOCOL_ERROR.
+                return .Err(.UnknownStream)
+            }
+            conn.process_window_update(frame, mut events)
+        }
         FRAME_PRIORITY_UPDATE => conn.process_priority_update(frame, mut events)
-        FRAME_PRIORITY | FRAME_PUSH_PROMISE => .Ok(())
+        FRAME_PRIORITY => {
+            // RFC 9113 §6.3 (retained from RFC 7540 §5.3.1): a stream cannot
+            // depend on itself.
+            let dependency = h2_read_u32(frame.payload.view_of(), 0)? & 0x7FFF_FFFF
+            if dependency == frame.stream_id {
+                return .Err(.InvalidPriority)
+            }
+            .Ok(())
+        }
+        FRAME_PUSH_PROMISE => {
+            // This implementation never enables server push (clients send
+            // SETTINGS_ENABLE_PUSH=0), and clients cannot send PUSH_PROMISE
+            // (RFC 9113 §6.6/§8.4).
+            .Err(.PushPromiseForbidden)
+        }
         _ => .Ok(())
     }
 }
@@ -746,15 +1049,53 @@ priv fn H2Connection.process_settings(
             if value.to_u64() != 4096 {
                 conn.pending_table_update = conn.hpack_encoder.set_table_size(value.to_u64())
             }
-        } else if id == 0x4 {
-            if value > 2_147_483_647 {
+        } else if id == 0x2 {
+            // SETTINGS_ENABLE_PUSH: only 0 or 1; a server MUST NOT set 1
+            // and a client treats receipt of 1 as PROTOCOL_ERROR.
+            if value > 1 || (conn.role == H2Role.Client && value == 1) {
                 return .Err(.InvalidSettings)
             }
-        } else if id == 0x6 {
+        } else if id == 0x3 {
+            // SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 §6.5.2)
+            conn.peer_max_concurrent_streams = .Some(value)
+        } else if id == 0x4 {
+            // SETTINGS_INITIAL_WINDOW_SIZE: > 2^31-1 is FLOW_CONTROL_ERROR;
+            // adjust existing streams by the difference (RFC 9113 §6.9.2).
+            if value > 2_147_483_647 {
+                return .Err(.FlowControlViolation)
+            }
+            let new_initial = value.to_i32()
+            let delta: i64 = new_initial.to_i64() - conn.peer_initial_window.to_i64()
+            if delta != 0 {
+                let keys = conn.streams.keys_view().to_vec()
+                for i in 0..keys.len() {
+                    let key = keys[i]
+                    let stream = match conn.streams.lookup(key) {
+                        .Some(value) => value
+                        .None => continue
+                    }
+                    if stream.state == StreamState.Open
+                        || stream.state == StreamState.HalfClosedRemote
+                    {
+                        let next: i64 = stream.remote_window.to_i64() + delta
+                        if next > 2_147_483_647 || next < -2_147_483_648 {
+                            return .Err(.FlowControlViolation)
+                        }
+                        stream.remote_window = next.to_i32()
+                        conn.streams.insert(key, stream)
+                    }
+                }
+                conn.peer_initial_window = new_initial
+            }
+        } else if id == 0x5 {
             if value < 16_384 || value > 16_777_215 {
                 return .Err(.InvalidSettings)
             }
             conn.max_remote_frame_size = value.to_u64()
+        } else if id == 0x8 {
+            if value > 1 {
+                return .Err(.InvalidSettings)
+            }
         }
         offset += 6
     }
@@ -814,6 +1155,10 @@ priv fn H2Connection.process_headers(
     }
     if priority {
         if mut_payload.len() < 5 {
+            return .Err(.InvalidPriority)
+        }
+        let dependency = h2_read_u32(mut_payload, 0)? & 0x7FFF_FFFF
+        if dependency == frame.stream_id {
             return .Err(.InvalidPriority)
         }
         mut_payload = mut_payload[5..]
@@ -895,6 +1240,12 @@ priv fn H2Connection.finish_header_block(
         if !peer_initiated_parity_ok {
             return .Err(.InvalidStreamParity)
         }
+        // RFC 9113 §5.1.1: newly initiated stream identifiers must be
+        // strictly greater than any previously opened peer stream.
+        if stream_id <= conn.highest_remote_stream_id {
+            return .Err(.InvalidStreamId)
+        }
+        conn.highest_remote_stream_id = stream_id
     }
     let mut_is_informational = false
     if !trailers && conn.receive_header_kind() == HeaderKind.Response {
@@ -907,9 +1258,16 @@ priv fn H2Connection.finish_header_block(
             .None => {}
         }
     }
+    // RFC 9113 §8.1: informational 1xx responses MUST NOT carry END_STREAM.
+    if mut_is_informational && end_stream {
+        return .Err(.InvalidHeaderBlock)
+    }
     let stream = match conn.streams.lookup(stream_id) {
         .Some(value) => value
-        .None => StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE)
+        .None => StreamInfo.new_with_remote(
+            conn.local_initial_window,
+            conn.peer_initial_window,
+        )
     }
     if !trailers && !mut_is_informational {
         stream.received_final_headers = true
@@ -972,7 +1330,6 @@ priv fn H2Connection.process_data(
     if accounted_len > conn.connection_local_window {
         return .Err(.FlowControlViolation)
     }
-    conn.connection_local_window -= accounted_len
     let stream = match conn.streams.lookup(frame.stream_id) {
         .Some(value) => value
         .None => return .Err(.UnknownStream)
@@ -983,6 +1340,7 @@ priv fn H2Connection.process_data(
     if accounted_len > stream.local_window {
         return .Err(.FlowControlViolation)
     }
+    conn.connection_local_window -= accounted_len
     stream.local_window -= accounted_len
     let end_stream = frame.flags & 1 != 0
     if end_stream {
@@ -1016,23 +1374,101 @@ pub fn H2Connection.release_incoming_data(
         return .Err(.InvalidWindowIncrement)
     }
     let increment = byte_count.to_i32()
-    conn.connection_local_window = h2_sat_add_i32(conn.connection_local_window, increment)
+    let mut_conn_growth: i32 = 0
+    if conn.auto_grow_receive_window {
+        conn.connection_consumed_since_growth = conn
+            .connection_consumed_since_growth
+            .saturating_add(byte_count.to_u64())
+        let target: u64 = if conn.connection_local_window_target > 0 {
+            conn.connection_local_window_target.to_u64()
+        } else {
+            1
+        }
+        if conn.connection_local_window_target < MAX_AUTO_WINDOW_SIZE
+            && conn.connection_consumed_since_growth >= target
+        {
+            let headroom = MAX_AUTO_WINDOW_SIZE - conn.connection_local_window_target
+            let base = h2_sat_add_i32(conn.connection_local_window, increment)
+            let max_inc: i32 = if base >= 2_147_483_647 {
+                0
+            } else {
+                2_147_483_647 - base
+            }
+            let mut_growth = conn.connection_local_window_target
+            if headroom < mut_growth {
+                mut_growth = headroom
+            }
+            if max_inc < mut_growth {
+                mut_growth = max_inc
+            }
+            mut_conn_growth = mut_growth
+            conn.connection_local_window_target =
+                h2_sat_add_i32(conn.connection_local_window_target, mut_conn_growth)
+            conn.connection_consumed_since_growth = 0
+        }
+    }
+    let conn_update = h2_sat_add_i32(increment, mut_conn_growth)
+    conn.connection_local_window = h2_sat_add_i32(conn.connection_local_window, conn_update)
+    if conn_update > 0 {
+        conn.queue_frame(FRAME_WINDOW_UPDATE, 0, 0, h2_u32_bytes(conn_update.to_u32()))
+    }
+    // RFC 9113 §5.1 / §6.9: only emit a stream-level WINDOW_UPDATE while
+    // the stream can still receive DATA; sending it after END_STREAM on a
+    // closed stream causes strict peers to tear down the connection.
     let existing = conn.streams.lookup(stream_id)
     match existing {
         .Some(info) => {
             let stream = info
-            stream.local_window = h2_sat_add_i32(stream.local_window, increment)
-            conn.streams.insert(stream_id, stream)
+            if stream.state != StreamState.Closed && stream.state != StreamState.HalfClosedRemote {
+                let mut_stream_growth: i32 = 0
+                if conn.auto_grow_receive_window {
+                    stream.local_consumed_since_growth = stream
+                        .local_consumed_since_growth
+                        .saturating_add(byte_count.to_u64())
+                    let target: u64 = if stream.local_window_target > 0 {
+                        stream.local_window_target.to_u64()
+                    } else {
+                        1
+                    }
+                    if stream.local_window_target < MAX_AUTO_WINDOW_SIZE
+                        && stream.local_consumed_since_growth >= target
+                    {
+                        let headroom = MAX_AUTO_WINDOW_SIZE - stream.local_window_target
+                        let base = h2_sat_add_i32(stream.local_window, increment)
+                        let max_inc: i32 = if base >= 2_147_483_647 {
+                            0
+                        } else {
+                            2_147_483_647 - base
+                        }
+                        let mut_growth = stream.local_window_target
+                        if headroom < mut_growth {
+                            mut_growth = headroom
+                        }
+                        if max_inc < mut_growth {
+                            mut_growth = max_inc
+                        }
+                        mut_stream_growth = mut_growth
+                        stream.local_window_target =
+                            h2_sat_add_i32(stream.local_window_target, mut_stream_growth)
+                        stream.local_consumed_since_growth = 0
+                    }
+                }
+                let stream_update = h2_sat_add_i32(increment, mut_stream_growth)
+                stream.local_window =
+                    h2_sat_add_i32(stream.local_window, stream_update)
+                if stream_update > 0 {
+                    conn.queue_frame(
+                        FRAME_WINDOW_UPDATE,
+                        0,
+                        stream_id,
+                        h2_u32_bytes(stream_update.to_u32()),
+                    )
+                }
+                conn.streams.insert(stream_id, stream)
+            }
         }
         .None => {}
     }
-    let payload = Vec.new<u8>()
-    payload.push(((byte_count >> 24) & 0xFF).to_u8())
-    payload.push(((byte_count >> 16) & 0xFF).to_u8())
-    payload.push(((byte_count >> 8) & 0xFF).to_u8())
-    payload.push((byte_count & 0xFF).to_u8())
-    conn.queue_frame(FRAME_WINDOW_UPDATE, 0, 0, payload.clone())
-    conn.queue_frame(FRAME_WINDOW_UPDATE, 0, stream_id, payload)
     .Ok(())
 }
 
@@ -1088,6 +1524,10 @@ priv fn H2Connection.process_priority_update(
     mut events: Vec<H2Event>,
 ) -> Result<(), H2Error> {
     let prioritized = h2_read_u32(frame.payload.view_of(), 0)? & 0x7FFF_FFFF
+    if prioritized == 0 {
+        // RFC 9218 §7.2: Prioritized Element ID 0 is PROTOCOL_ERROR.
+        return .Err(.InvalidPriorityUpdate)
+    }
     let rest = if frame.payload.len() > 4 { frame.payload[4..] } else { frame.payload[0..0] }
     let text = std.text.from_utf8_slice(rest) catch {
         _ => return .Err(.InvalidPriorityUpdate)
@@ -1109,6 +1549,19 @@ priv fn h2_read_u32(input: [u8], offset: u64) -> Result<u32, H2Error> {
         | (input[offset + 2].to_u32() << 8)
         | input[offset + 3].to_u32()
     .Ok(value)
+}
+
+priv fn h2_u32_bytes(value: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+    out
+}
+
+priv fn h2_bytes_copy(value: [u8]) -> Vec<u8> {
+    std.slice.to_vec(value)
 }
 
 /// Whether a header block is a request or a response — pseudo-header rules
@@ -1465,7 +1918,7 @@ test "h2 priority update frame uses stream zero rfc9218" {
         .Some(value) => value
         .None => return
     }
-    conn.send_priority_update(3, priority)
+    conn.send_priority_update(3, priority)?
     let wire = conn.take_output()
     let frame_bytes = wire.slice(CLIENT_PREFACE.len(), wire.len())
     let decoder = H2FrameDecoder.new(16_384)
@@ -1670,7 +2123,13 @@ test "h2 non numeric status is rejected" {
         let _ = client.receive(settings.serialize().view_of())?
         let fields = Vec.new<HpackField>()
         fields.push(HpackField.new(b":status", bads[i].view_of()))
-        client.streams.insert(1, StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE))
+        client.streams.insert(
+            1,
+            StreamInfo.new_with_remote(
+                DEFAULT_INITIAL_WINDOW_SIZE,
+                DEFAULT_INITIAL_WINDOW_SIZE,
+            ),
+        )
         let result = client.receive(headers_frame(1, fields.view_of()).serialize().view_of())
         match result {
             .Err(e) => assert e == H2Error.InvalidStatusValue
@@ -1695,7 +2154,7 @@ test "h2 send data chunks to peer max frame size" {
     let client = H2Connection.new(H2Role.Client)
     let _ = client.take_output()
     let payload = Vec.new<u8>()
-    payload.push_bytes([0x00, 0x06])
+    payload.push_bytes([0x00, 0x05])
     payload.push_bytes([0x00, 0x00, 0x40, 0x00])
     let settings = H2Frame {
         frame_type: FRAME_SETTINGS
@@ -1704,7 +2163,13 @@ test "h2 send data chunks to peer max frame size" {
         payload: payload
     }
     let _ = client.receive(settings.serialize().view_of())?
-    client.streams.insert(1, StreamInfo.new(DEFAULT_INITIAL_WINDOW_SIZE))
+    client.streams.insert(
+        1,
+        StreamInfo.new_with_remote(
+            DEFAULT_INITIAL_WINDOW_SIZE,
+            DEFAULT_INITIAL_WINDOW_SIZE,
+        ),
+    )
     let data = Vec.new<u8>()
     for _ in 0..40_000 {
         data.push('x')
@@ -1838,4 +2303,440 @@ test "h2 continuation size bound is frame malformation not a block cap" {
         .Err(e) => assert e == H2Error.FrameTooLarge
         .Ok(_) => assert false
     }
+}
+
+priv fn h2_test_frame_has_window_update(frames: [H2Frame], stream_id: u32) -> bool {
+    for i in 0..frames.len() {
+        if frames[i].frame_type == FRAME_WINDOW_UPDATE && frames[i].stream_id == stream_id {
+            return true
+        }
+    }
+    false
+}
+
+test "h2 release incoming data skips stream window update when half closed remote" {
+    let client = H2Connection.new(H2Role.Client)
+    let _ = client.take_output()
+    let sid = client.start_stream(
+        request_headers("GET", "https", "example.com", "/", .None),
+        true,
+    )?
+    let _ = client.take_output()
+
+    let enc = HpackEncoder.new(4096)
+    let wire = H2Frame.new(FRAME_SETTINGS, 0, 0, Vec.new<u8>())?.serialize()
+    let resp_hdrs = Vec.new<HpackField>()
+    resp_hdrs.push(HpackField.new(b":status", b"200"))
+    wire.push_bytes(
+        H2Frame.new(FRAME_HEADERS, 0x4, sid, enc.encode(resp_hdrs.view_of()))?
+            .serialize()
+            .view_of(),
+    )
+    let data = Vec.new<u8>()
+    for _ in 0..128 {
+        data.push('a')
+    }
+    wire.push_bytes(H2Frame.new(FRAME_DATA, 0x1, sid, data)?.serialize().view_of())
+    let _ = client.receive(wire.view_of())?
+    let _ = client.take_output()
+
+    client.release_incoming_data(sid, 128)?
+    let output = client.take_output()
+    let decoder = H2FrameDecoder.new(16_384)
+    let frames = decoder.push(output.view_of())?
+    assert h2_test_frame_has_window_update(frames.view_of(), 0)
+    assert !h2_test_frame_has_window_update(frames.view_of(), sid)
+}
+
+test "h2 rst stream and window update on idle streams are connection errors" {
+    let client = H2Connection.new(H2Role.Client)
+    let _ = client.take_output()
+    let settings = H2Frame.new(FRAME_SETTINGS, 0, 0, Vec.new<u8>())?
+    let _ = client.receive(settings.serialize().view_of())?
+    let rst = H2Frame.new(FRAME_RST_STREAM, 0, 1, h2_u32_bytes(0))?
+    match client.receive(rst.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.UnknownStream
+        .Ok(_) => assert false
+    }
+    let window = H2Frame.new(FRAME_WINDOW_UPDATE, 0, 1, h2_u32_bytes(1))?
+    match client.receive(window.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.UnknownStream
+        .Ok(_) => assert false
+    }
+    let conn_window = H2Frame.new(FRAME_WINDOW_UPDATE, 0, 0, h2_u32_bytes(1))?
+    let events = client.receive(conn_window.serialize().view_of())?
+    let mut_found = false
+    for i in 0..events.len() {
+        match events[i] {
+            .WindowUpdate { stream_id, .. } => {
+                if stream_id == 0 {
+                    mut_found = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert mut_found
+}
+
+test "h2 push promise and self dependent priorities are rejected" {
+    let server = server_after_preface()?
+    let push = H2Frame.new(FRAME_PUSH_PROMISE, 0x4, 1, h2_test_bytes([0, 0, 0, 2]))?
+    match server.receive(push.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.PushPromiseForbidden
+        .Ok(_) => assert false
+    }
+    let priority = H2Frame.new(FRAME_PRIORITY, 0, 1, h2_u32_bytes(2))?
+    match server.receive(priority.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.InvalidPriority
+        .Ok(_) => assert false
+    }
+    let fields = request_headers("GET", "https", "example.com", "/", .None)
+    let encoder = HpackEncoder.new(4096)
+    let encoded = encoder.encode(fields.view_of())
+    let payload = h2_u32_bytes(1)
+    payload.push(0)
+    payload.push_bytes(encoded.view_of())
+    let headers = H2Frame.new(FRAME_HEADERS, 0x20 | 0x4, 1, payload)?
+    match server.receive(headers.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.InvalidPriority
+        .Ok(_) => assert false
+    }
+}
+
+test "h2 priority update rejects stream zero" {
+    let client = H2Connection.new(H2Role.Client)
+    let _ = client.take_output()
+    let settings = H2Frame.new(FRAME_SETTINGS, 0, 0, Vec.new<u8>())?
+    let _ = client.receive(settings.serialize().view_of())?
+    let frame = H2Frame.new(FRAME_PRIORITY_UPDATE, 0, 0, h2_u32_bytes(0))?
+    match client.receive(frame.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.InvalidPriorityUpdate
+        .Ok(_) => assert false
+    }
+    let sender = H2Connection.new(H2Role.Client)
+    let priority = match ExtensiblePriority.new(3, false) {
+        .Some(value) => value
+        .None => return
+    }
+    match sender.send_priority_update(0, priority) {
+        .Err(e) => assert e == H2Error.InvalidPriorityUpdate
+        .Ok(_) => assert false
+    }
+}
+
+test "h2 settings enable push validation and initial window adjustment" {
+    let client = H2Connection.new(H2Role.Client)
+    let _ = client.take_output()
+    let payload = h2_u16_bytes_pair(0x2, 1)
+    let settings = H2Frame.new(FRAME_SETTINGS, 0, 0, payload)?
+    match client.receive(settings.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.InvalidSettings
+        .Ok(_) => assert false
+    }
+    let server = server_after_preface()?
+    let payload2 = h2_u16_bytes_pair(0x2, 2)
+    let settings2 = H2Frame.new(FRAME_SETTINGS, 0, 0, payload2)?
+    match server.receive(settings2.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.InvalidSettings
+        .Ok(_) => assert false
+    }
+
+    let client2 = H2Connection.new(H2Role.Client)
+    let _ = client2.take_output()
+    let sid = client2.start_stream(
+        request_headers("POST", "https", "example.com", "/upload", .None),
+        false,
+    )?
+    let _ = client2.take_output()
+    let payload3 = h2_u16_bytes_pair(0x4, 1000)
+    let settings3 = H2Frame.new(FRAME_SETTINGS, 0, 0, payload3)?
+    let _ = client2.receive(settings3.serialize().view_of())?
+    let _ = client2.take_output()
+    match client2.streams.lookup(sid) {
+        .Some(stream) => assert stream.remote_window == 1000
+        .None => assert false
+    }
+    let sid2 = client2.start_stream(
+        request_headers("POST", "https", "example.com", "/upload2", .None),
+        false,
+    )?
+    match client2.streams.lookup(sid2) {
+        .Some(stream) => assert stream.remote_window == 1000
+        .None => assert false
+    }
+    let payload4 = h2_u16_bytes_pair(0x4, 0x8000_0000u32)
+    let settings4 = H2Frame.new(FRAME_SETTINGS, 0, 0, payload4)?
+    match client2.receive(settings4.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.FlowControlViolation
+        .Ok(_) => assert false
+    }
+}
+
+priv fn h2_u16_bytes_pair(id: u16, value: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push((id >> 8).to_u8())
+    out.push((id & 0xFF).to_u8())
+    out.push_bytes(h2_u32_bytes(value).view_of())
+    out
+}
+
+test "h2 max header list size is advisory and max frame size uses id five" {
+    let client = H2Connection.new(H2Role.Client)
+    let _ = client.take_output()
+    let payload = h2_u16_bytes_pair(0x6, 8192)
+    let settings = H2Frame.new(FRAME_SETTINGS, 0, 0, payload)?
+    let _ = client.receive(settings.serialize().view_of())?
+    assert client.max_remote_frame_size == MAX_FRAME_SIZE_DEFAULT.to_u64()
+    let invalid = h2_u16_bytes_pair(0x5, 16_383)
+    let bad = H2Frame.new(FRAME_SETTINGS, 0, 0, invalid)?
+    match client.receive(bad.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.InvalidSettings
+        .Ok(_) => assert false
+    }
+    let valid = h2_u16_bytes_pair(0x5, 20_000)
+    let good = H2Frame.new(FRAME_SETTINGS, 0, 0, valid)?
+    let _ = client.receive(good.serialize().view_of())?
+    assert client.max_remote_frame_size == 20_000
+    let bad_ack = H2Frame.new(FRAME_SETTINGS, 1, 0, h2_test_bytes([0, 0, 0, 0, 0, 0]))?
+    match client.receive(bad_ack.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.InvalidSettings
+        .Ok(_) => assert false
+    }
+}
+
+test "h2 zero length data with end stream allowed with negative window" {
+    let client = H2Connection.new(H2Role.Client)
+    let _ = client.take_output()
+    let sid = client.start_stream(
+        request_headers("POST", "https", "example.com", "/x", .None),
+        false,
+    )?
+    let _ = client.take_output()
+    let hundred = Vec.new<u8>()
+    for _ in 0..100 {
+        hundred.push('x')
+    }
+    client.send_data(sid, hundred.view_of(), false)?
+    let _ = client.take_output()
+    let payload = h2_u16_bytes_pair(0x4, 0)
+    let settings = H2Frame.new(FRAME_SETTINGS, 0, 0, payload)?
+    let _ = client.receive(settings.serialize().view_of())?
+    let _ = client.take_output()
+    let mut_negative = false
+    match client.streams.lookup(sid) {
+        .Some(stream) => {
+            if stream.remote_window < 0 {
+                mut_negative = true
+            }
+        }
+        .None => {}
+    }
+    assert mut_negative
+    assert client.send_data(sid, h2_test_bytes(b"x").view_of(), false).is_err()
+    client.send_data(sid, b"", true)?
+}
+
+test "h2 receive window grows dynamically with consumption" {
+    let client = H2Connection.new(H2Role.Client)
+    let _ = client.take_output()
+    let sid = client.start_stream(
+        request_headers("GET", "https", "example.com", "/stream", .None),
+        true,
+    )?
+    let _ = client.take_output()
+
+    let enc = HpackEncoder.new(4096)
+    let wire = H2Frame.new(FRAME_SETTINGS, 0, 0, Vec.new<u8>())?.serialize()
+    let resp = Vec.new<HpackField>()
+    resp.push(HpackField.new(b":status", b"200"))
+    wire.push_bytes(
+        H2Frame.new(FRAME_HEADERS, 0x4, sid, enc.encode(resp.view_of()))?
+            .serialize()
+            .view_of(),
+    )
+    let _ = client.receive(wire.view_of())?
+    let _ = client.take_output()
+
+    let initial_conn_window = client.connection_local_window
+    let initial_stream_window = match client.streams.lookup(sid) {
+        .Some(stream) => stream.local_window
+        .None => 0
+    }
+    let data = Vec.new<u8>()
+    for _ in 0..16_384 {
+        data.push('z')
+    }
+    for _ in 0..8 {
+        let frame = H2Frame.new(FRAME_DATA, 0, sid, data.clone())?
+        let before = client.connection_local_window
+        let _ = client.receive(frame.serialize().view_of())?
+        assert client.connection_local_window == before - 16_384
+        client.release_incoming_data(sid, 16_384)?
+        let _ = client.take_output()
+    }
+    let grown_stream_window = match client.streams.lookup(sid) {
+        .Some(stream) => stream.local_window
+        .None => 0
+    }
+    assert client.connection_local_window > initial_conn_window
+    assert grown_stream_window > initial_stream_window
+}
+
+test "h2 max concurrent streams and goaway gate new streams" {
+    let client = H2Connection.new(H2Role.Client)
+    let _ = client.take_output()
+    let payload = h2_u16_bytes_pair(0x3, 2)
+    let settings = H2Frame.new(FRAME_SETTINGS, 0, 0, payload)?
+    let _ = client.receive(settings.serialize().view_of())?
+    match client.peer_max_concurrent_streams() {
+        .Some(value) => assert value == 2
+        .None => assert false
+    }
+    assert client.can_open_stream(128)
+
+    let s1 = client.start_stream(
+        request_headers("GET", "https", "example.com", "/1", .None),
+        true,
+    )?
+    let s2 = client.start_stream(
+        request_headers("GET", "https", "example.com", "/2", .None),
+        true,
+    )?
+    assert client.active_stream_count() == 2
+    assert !client.can_open_stream(128)
+    client.reset_stream(s1, ERROR_CANCEL)?
+    assert client.active_stream_count() == 1
+    assert client.can_open_stream(128)
+
+    let goaway_hi = Vec.new<u8>()
+    goaway_hi.push_bytes(h2_u32_bytes(s2).view_of())
+    goaway_hi.push_bytes(h2_u32_bytes(ERROR_NO_ERROR).view_of())
+    let _ = client.receive(H2Frame.new(FRAME_GOAWAY, 0, 0, goaway_hi)?.serialize().view_of())?
+    match client.goaway_last_stream_id() {
+        .Some(value) => assert value == s2
+        .None => assert false
+    }
+    let goaway_lo = Vec.new<u8>()
+    goaway_lo.push_bytes(h2_u32_bytes(s1).view_of())
+    goaway_lo.push_bytes(h2_u32_bytes(ERROR_ENHANCE_YOUR_CALM).view_of())
+    let _ = client.receive(H2Frame.new(FRAME_GOAWAY, 0, 0, goaway_lo)?.serialize().view_of())?
+    match client.goaway_last_stream_id() {
+        .Some(value) => assert value == s1
+        .None => assert false
+    }
+    assert !client.can_open_stream(128)
+    match client.start_stream(
+        request_headers("GET", "https", "example.com", "/3", .None),
+        true,
+    ) {
+        .Err(e) => assert e == H2Error.GoAwayReceived
+        .Ok(_) => assert false
+    }
+}
+
+test "h2 non monotonic peer stream id and informational end stream rejected" {
+    let server = server_after_preface()?
+    let req = request_headers("GET", "https", "example.com", "/", .None)
+    let _ = server.receive(headers_frame(5, req.view_of()).serialize().view_of())?
+    match server.receive(headers_frame(3, req.view_of()).serialize().view_of()) {
+        .Err(e) => assert e == H2Error.InvalidStreamId
+        .Ok(_) => assert false
+    }
+
+    let client = H2Connection.new(H2Role.Client)
+    let _ = client.take_output()
+    let sid = client.start_stream(req, true)?
+    let _ = client.take_output()
+    let settings = H2Frame.new(FRAME_SETTINGS, 0, 0, Vec.new<u8>())?
+    let _ = client.receive(settings.serialize().view_of())?
+    let info = Vec.new<HpackField>()
+    info.push(HpackField.new(b":status", b"103"))
+    let frame = headers_frame(sid, info.view_of())
+    frame.flags |= 0x1
+    match client.receive(frame.serialize().view_of()) {
+        .Err(e) => assert e == H2Error.InvalidHeaderBlock
+        .Ok(_) => assert false
+    }
+}
+
+test "h2 ping and goaway helpers round trip" {
+    let client = H2Connection.new(H2Role.Client)
+    let server = server_after_preface()?
+    let ping_bytes: [u8; 8] = [97, 117, 120, 112, 105, 110, 103, 33]
+    client.send_ping(ping_bytes)
+    client.send_goaway(0, ERROR_NO_ERROR, b"bye")
+    let wire = client.take_output()
+    let events = server.receive(wire.slice(CLIENT_PREFACE.len(), wire.len()).view_of())?
+    let mut_ping = false
+    let mut_goaway = false
+    for i in 0..events.len() {
+        match events[i] {
+            .Ping(opaque, ack) => {
+                if opaque == ping_bytes && !ack {
+                    mut_ping = true
+                }
+            }
+            .GoAway { last_stream_id, error_code, .. } => {
+                if last_stream_id == 0 && error_code == ERROR_NO_ERROR {
+                    mut_goaway = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert mut_ping && mut_goaway
+    let ack_wire = server.take_output()
+    let ack_events = client.receive(ack_wire.view_of())?
+    let mut_ack = false
+    for i in 0..ack_events.len() {
+        match ack_events[i] {
+            .Ping(opaque, ack) => {
+                if opaque == ping_bytes && ack {
+                    mut_ack = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert mut_ack
+}
+
+test "h2 with client windows advertises large initial windows" {
+    let conn = H2Connection.with_client_windows(
+        CLIENT_INITIAL_STREAM_WINDOW,
+        CLIENT_INITIAL_CONN_WINDOW,
+    )
+    assert conn.local_connection_window_target() == CLIENT_INITIAL_CONN_WINDOW
+    let wire = conn.take_output()
+    let decoder = H2FrameDecoder.new(16_384)
+    let frames = decoder.push(wire.slice(CLIENT_PREFACE.len(), wire.len()).view_of())?
+    let mut_saw_stream_setting = false
+    let mut_saw_conn_update = false
+    for i in 0..frames.len() {
+        if frames[i].frame_type == FRAME_SETTINGS {
+            let payload = frames[i].payload.view_of()
+            let off: u64 = 0
+            while off + 6 <= payload.len() {
+                let id = (payload[off].to_u16() << 8) | payload[off + 1].to_u16()
+                let val: u32 = (payload[off + 2].to_u32() << 24)
+                    | (payload[off + 3].to_u32() << 16)
+                    | (payload[off + 4].to_u32() << 8)
+                    | payload[off + 5].to_u32()
+                if id == 4 && val == CLIENT_INITIAL_STREAM_WINDOW.to_u32() {
+                    mut_saw_stream_setting = true
+                }
+                off += 6
+            }
+        }
+        if frames[i].frame_type == FRAME_WINDOW_UPDATE && frames[i].stream_id == 0 {
+            let inc = h2_read_u32(frames[i].payload.view_of(), 0)? & 0x7FFF_FFFF
+            if inc
+                == (CLIENT_INITIAL_CONN_WINDOW - DEFAULT_INITIAL_WINDOW_SIZE).to_u32()
+            {
+                mut_saw_conn_update = true
+            }
+        }
+    }
+    assert mut_saw_stream_setting && mut_saw_conn_update
 }

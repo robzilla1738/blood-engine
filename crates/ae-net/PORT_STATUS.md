@@ -1,7 +1,7 @@
 # ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **408 tests** (408 passed in `blood test crates/ae-net`). T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
+coverage, and now runs **436 tests** (436 passed in `blood test crates/ae-net`). T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
 T151 makes certificate issuer verification the default on every product TLS
 path: `HttpClient.new`, `HttpClient.new_with_system_entropy`, encrypted DNS
 resolver defaults, HTTPS proxy defaults, and default CRL/OCSP revocation
@@ -1323,4 +1323,136 @@ T185 ports the feasible NET-08 network privacy/state surface from upstream
 - `blood lint crates/ae-net`: 0 warnings, 0 errors (13 advice = 12 pre-existing
   baseline + 1 new `samesite_allows_with_policy` bool-parameter advice)
 - `blood check` workspace: clean
+
+## Implemented in T190 (network-core delta vs upstream `80d9660b`)
+
+T190 ports the feasible upstream `ae-net` network-core changes from
+`47e5ce48..80d9660b` into Blood `ae-net`, adding **28 tests** (436 total).
+The Rust tree is untouched.
+
+### DNS SVCB/HTTPS and resolver wire deltas (`bdc469c7b` subset)
+- RFC 9460 SVCB/HTTPS record parsing: `RR_A`/`RR_AAAA`/`RR_SVCB`/`RR_HTTPS`,
+  `SvcbRecord` methods `is_usable_service_mode`/`supports_h3`,
+  `parse_svcb_rdata` (uncompressed TargetName, strict ascending SvcParamKeys,
+  mandatory-key validation, alpn/port/ipv4hint/ech/ipv6hint parsing),
+  `parse_response_full`/`DnsResponse` (`prefers_h3`, HTTPS/SVCB sorted by
+  priority) and `decode_name` with compression loop/depth guards.
+- Happy Eyeballs v3: `happy_eyeballs_v3_candidates` produces HTTPS ServiceMode
+  `h3` candidates first with port override/ALPN/ECH, interleaving IPv6/IPv4
+  and falling back to A/AAAA; timing constants
+  `HAPPY_EYEBALLS_RESOLUTION_DELAY`/`HAPPY_EYEBALLS_ATTEMPT_DELAY`.
+- Partition-isolated positive/negative `DnsCache` (`new`, `get`, `insert`,
+  `insert_negative`, `len`, `is_empty`, `clear`) with TTL clamping, NXDOMAIN
+  negative TTL, bounded FIFO eviction, and expired-entry cleanup.
+- Existing Blood DoH/DoT/DoQ/EDNS/retry/resumption transports remain intact;
+  upstream `validate_response_shape`/CSPRNG query IDs were already present.
+- Ported upstream DNS tests: SVCB/HTTPS parse, key-order/compression target
+  rejection, unknown-mandatory rejection, partition/TTL/NXDOMAIN cache.
+
+### HTTP/2 protocol fixes (`899757f76`/`9451321ff`/`37146ff09`/`e07c5b1b3` core)
+- RFC 9113 error constants and new errors `PushPromiseForbidden`,
+  `GoAwayReceived`; `H2Connection.with_client_windows` (6 MiB stream / 15 MiB
+  connection initial windows, SETTINGS_ENABLE_PUSH=0, connection
+  WINDOW_UPDATE, dynamic auto-growth up to 32 MiB) plus
+  `local_connection_window_target`/`local_stream_window_target`.
+- Connection state: monotonic GOAWAY `last_stream_id`, `can_open_stream`,
+  `active_stream_count`, `peer_max_concurrent_streams`,
+  `has_received_peer_settings`, `send_ping`, `send_goaway`, `reset_stream`,
+  `send_data_partial`, `send_priority_update` returning errors for stream 0.
+- SETTINGS: ENABLE_PUSH validation, MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE
+  delta adjustment of existing streams (FLOW_CONTROL_ERROR > 2^31-1),
+  MAX_FRAME_SIZE fixed to id 5, MAX_HEADER_LIST_SIZE advisory, CONNECT_PROTOCOL
+  boolean validation, non-empty ACK rejection.
+- Frame/stream validation: RST_STREAM/WINDOW_UPDATE on idle streams are
+  connection errors, self-dependent PRIORITY/HEADERS rejected, PUSH_PROMISE
+  forbidden, PRIORITY_UPDATE id 0 rejected, informational 1xx with END_STREAM
+  rejected, non-monotonic peer stream ids rejected.
+- Flow control: zero-length DATA END_STREAM allowed with non-positive window,
+  connection window only debited after stream checks, `release_incoming_data`
+  skips stream-level WINDOW_UPDATE on closed/half-closed-remote streams and
+  auto-grows receive windows as data is consumed.
+- Ported all 12 new upstream HTTP/2 unit tests plus a client-windows test.
+
+### HTTP/3, HTTP/1.1, MIME, security
+- H3: `H3Error::SettingsError` and `parse_h3_settings` enforcing RFC 9114
+  §7.2.4 (reserved 0x2..0x5 ids, duplicates, boolean 0/1 values, unknown id
+  extensibility); ported both upstream H3 tests (settings validation, QPACK
+  static table ends).
+- HTTP/1.1: header line limit now uses the section `max_header_bytes`
+  (64 KiB default) instead of hard-coded 8192, for requests, responses, and
+  trailers; ported large single-header test.
+- MIME: `MimeType.groups()` in canonical MIME Sniffing §4.6 order and
+  `image/png` self-minimization; added groups/PNG test.
+- Security: CSP `'none'` ignored when other sources exist, `'self'` secure
+  scheme-upgrade matching (http -> https/wss, non-default port and blob
+  exclusion), CSP3 §6.8.3 fetch directive fallback chains
+  (`worker-src`/`frame-src`/`*-src-elem`/`*-src-attr` and non-fallback
+  base-uri/form-action/frame-ancestors), case-insensitive nonce/hash keyword
+  parsing and CSP host grammar validation, and Fetch §2.2.2 CORS-safelisted
+  header byte/value/MIME/range constraints. Ported all 5 previously missing
+  upstream security tests.
+
+### Client fetch behavior (`9451321ff`/`37146ff09`/`e07c5b1b3`)
+- HTTP/2 response handling skips informational 1xx blocks, fails fast on
+  stream reset and on GOAWAY with `stream_id > last_stream_id`, tracks GOAWAY
+  to avoid repooling, and honors body-size limits.
+- HTTP/2 uploads now use `H2Connection.with_client_windows`, send via
+  `send_data_partial`, wait for peer WINDOW_UPDATE/SETTINGS_INITIAL_WINDOW_SIZE
+  before sending the next slice, and batch `release_incoming_data` to a
+  quarter-window (16 KiB .. 4 MiB) or completion.
+- Retry: pooled idle EOF/transport failures retry idempotent requests once on
+  a fresh connection; fresh connections retry once (rotating resolved
+  addresses) for unprocessed GOAWAY/REFUSED_STREAM and idempotent EOF;
+  retries respect the total deadline. `connect` now interleaves IPv6/IPv4
+  candidates (Happy Eyeballs v2 order) and rotates by attempt offset.
+- Ported client upstream tests: 1xx/GOAWAY/reset event processing, IPv6/IPv4
+  address interleaving, and a 256 KiB plaintext loopback HTTP/2 upload that
+  only completes after server WINDOW_UPDATE credit returns.
+
+### T190 remaining gaps (honest)
+- **Service reactor (XL, not ported):** upstream `crates/ae-net/src/service/**`
+  (`NetworkService` single-reactor mio loop, `ReactorHandle`/`ReactorMsg`,
+  async non-blocking resolver with coalescing and Happy Eyeballs v3 racing,
+  HTTP/2 connection pool with SAN coalescing/421 retry/liveness PING/priority
+  queueing, shared cookie loader, disk-cache reactor hooks) is ~8k Rust lines
+  including tests and requires a polled/socket-adapter redesign in Blood.
+  Blood has no `ae.net.service` module yet; `NetworkService`, `RequestDescriptor`,
+  `LoadEvent`/`LoadCommand` credit backpressure, `PoolStats`, `ResolverStats`,
+  `select_initial_transport`, and the 19 upstream service tests remain absent.
+  The existing blocking `HttpClient` covers fetch, pool, H2 multiplex state, and
+  proxies but does not expose the single-reactor API.
+- **DNS resolver config surface:** Blood's resolver transport API is
+  endpoint-string based (`resolve_with`/`resolve_with_options`/`resolve_with_config`)
+  with existing DoH GET/POST/HTTP2/HTTP3, DoT reuse/resume, DoQ, EDNS,
+  proxy, and retry support; upstream's `ResolverConfig`/`resolve_full`/
+  `resolve_with_fallback` types and split-horizon fallback wiring plus async
+  resolver/coalescing (in `service/resolver.rs`) are not exposed with the
+  Rust signatures. SVCB/HTTPS parse/candidate/cache primitives are available.
+- **Client tests/behavior still short of upstream:** pooled-idle-EOF retry has
+  implementation coverage only through eligibility helpers (no dedicated
+  loopback server race test); the 1 MiB/100 MiB TLS H2 upload/download tests,
+  background stale-while-revalidate/range-revalidation/multipart-partial
+  client tests, and T185 cache/disk gaps (two-tier disk cache, memory LRU byte
+  budget, automatic cache/HSTS persistence hooks, 304 freshening/disk-only
+  entry) remain unported. H2 pool SAN coalescing/421/liveness/priority queue
+  are part of the absent service module.
+- **How to close service gaps:** implement a polled/queue adapter owning
+  `ConnectionPool`/`H2Connection`/`HttpClient` with explicit `LoadId`,
+  credit backpressure (`DEFAULT_INITIAL_CREDIT`), cancel/priority commands and
+  a non-blocking resolver queue; this is a multi-task XL effort.
+
+### T190 verification
+- `blood check crates/ae-net`: clean
+- `blood test crates/ae-net` (uncached): 436 executed, 436 passed, 0 skipped
+  (408 pre-existing + 28 new: 4 DNS SVCB/cache, 12 H2, 2 H3, 1 HTTP/1.1,
+  1 MIME, 5 security, 3 client)
+- `blood lint crates/ae-net`: 0 warnings, 0 errors, 13 advice (unchanged
+  baseline)
+- `blood check` workspace: clean
+- Upstream Rust comparison at `80d9660b`: 296 `#[test]` in `src/*.rs` plus 11
+  integration tests (`tests/tls_completeness.rs` 6, `tests/mime_types.rs` 5);
+  Blood has 436 test blocks (includes extra loopback/T100/T172/T185/T190
+  coverage). T190 ported the upstream test names for its new DNS/H2/H3/HTTP1/
+  MIME/security/client behavior; remaining upstream test gaps are the service
+  module and the client/cache tests listed above.
 
