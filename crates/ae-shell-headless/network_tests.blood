@@ -120,6 +120,227 @@ priv fn nls_close(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(std.os.from_raw(raw))
 }
 
+/// A route served after an optional per-connection delay by the
+/// concurrency-observing loopback server below.
+priv struct NetworkSlowRoute {
+    path: str
+    content_type: str
+    body: Vec<u8>
+    delay_ns: u64
+}
+
+priv struct NetworkSlowServerArg {
+    listener_raw: i32
+    expected: u64
+    routes: Vec<NetworkSlowRoute>
+}
+
+priv struct NetworkSlowServerResult {
+    requests: Vec<str>
+    max_in_flight: u64
+}
+
+priv struct NetworkSlowServer {
+    port: u16
+    handle: std.sys.Thread<NetworkSlowServerResult>
+}
+
+priv fn network_slow_server_start(
+    expected: u64,
+    routes: Vec<NetworkSlowRoute>,
+) -> Result<NetworkSlowServer, std.sys.IoError> needs {
+    std.sys.Net,
+    std.sys.Threads,
+    std.sys.Clock,
+} {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 128
+        v6_only: .None
+    }
+    let listener = match try std.sys.Net.listen(addr, opts) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(value) => value
+        .Err(error) => {
+            std.sys.Net.close_quiet(listener)
+            return .Err(error)
+        }
+    }
+    let raw = std.os.into_raw(listener)
+    let arg = NetworkSlowServerArg {
+        listener_raw: raw
+        expected: expected
+        routes: routes.clone()
+    }
+    match std.sys.Thread.spawn(arg, { move item => network_slow_server_run(item) }) {
+        .Ok(handle) => .Ok(NetworkSlowServer { port: port, handle: handle })
+        .Err(_) => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            .Err(std.sys.IoError {
+                kind: std.sys.IoKind.Other { code: 0 }
+                path: "thread spawn failed"
+            })
+        }
+    }
+}
+
+priv fn network_slow_server_finish(move server: NetworkSlowServer) -> NetworkSlowServerResult {
+    std.sys.Thread.join(move server.handle)
+}
+
+priv fn network_slow_server_url(server: NetworkSlowServer, path: str) -> str {
+    let out: str = "http://127.0.0.1:"
+    std.text.push_u64(mut out, server.port.to_u64())
+    out.push(path)
+    out
+}
+
+/// Accepts connections without blocking responses: each connection becomes
+/// in flight until its route's `delay_ns` elapses, so a serial client can never
+/// raise `max_in_flight` above one while a bounded worker pool can.
+priv fn network_slow_server_run(arg: NetworkSlowServerArg) -> NetworkSlowServerResult needs {
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    let listener = arg.listener_raw
+    let routes = arg.routes.clone()
+    if nls_set_nonblocking(listener, true) is .Err(_) {
+        nls_close(listener)
+        return NetworkSlowServerResult { requests: Vec.new<str>(), max_in_flight: 0 }
+    }
+    let active_raw = Vec.new<i32>()
+    let active_target = Vec.new<str>()
+    let active_ready = Vec.new<u64>()
+    let requests = Vec.new<str>()
+    let mut_max: u64 = 0
+    let served: u64 = 0
+    while served < arg.expected {
+        let accepted_any = false
+        loop {
+            let fd = std.os.from_raw(listener)
+            let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(fd)
+            let _ = std.os.into_raw(fd)
+            match accepted {
+                .Ok(conn) => {
+                    accepted_any = true
+                    let raw_conn = std.os.into_raw(move conn)
+                    let _ = nls_set_nonblocking(raw_conn, false)
+                    let buffer = Vec.new<u8>()
+                    let start = std.sys.Clock.now()
+                    let header_ready = false
+                    while !header_ready {
+                        let chunk = match nls_recv(raw_conn, 16384) {
+                            .Ok(value) => value
+                            .Err(_) => Vec.new<u8>()
+                        }
+                        if chunk.len() == 0 {
+                            if std.sys.Clock.now() > start + 2_000_000_000 {
+                                break
+                            }
+                            std.sys.Clock.sleep(std.time.nanos(500_000))
+                            continue
+                        }
+                        buffer.push_bytes(chunk.view_of())
+                        let j: u64 = 0
+                        while j + 3 < buffer.len() {
+                            if buffer[j] == 13 && buffer[j + 1] == 10
+                                && buffer[j + 2] == 13 && buffer[j + 3] == 10
+                            {
+                                header_ready = true
+                                break
+                            }
+                            j += 1
+                        }
+                    }
+                    let target = match nls_request_target(buffer) {
+                        .Some(value) => value
+                        .None => ""
+                    }
+                    requests.push(target.clone())
+                    active_raw.push(raw_conn)
+                    active_target.push(target)
+                    let delay: u64 = 0
+                    let ri = nls_route_index_slow(routes, active_target[active_target.len() - 1].clone())
+                    if ri >= 0 {
+                        delay = routes[ri.to_u64()].delay_ns
+                    }
+                    active_ready.push(std.sys.Clock.now() + delay)
+                    if active_raw.len() > mut_max {
+                        mut_max = active_raw.len()
+                    }
+                }
+                .Err(error) => {
+                    if error.kind != std.sys.IoKind.WouldBlock {
+                        break
+                    }
+                    break
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        let kept_raw = Vec.new<i32>()
+        let kept_target = Vec.new<str>()
+        let kept_ready = Vec.new<u64>()
+        let due_any = false
+        let i: u64 = 0
+        while i < active_raw.len() {
+            if now >= active_ready[i] {
+                due_any = true
+                let raw_conn = active_raw[i]
+                let target = active_target[i].clone()
+                let ri = nls_route_index_slow(routes, target.clone())
+                let content_type: str = if ri >= 0 { routes[ri.to_u64()].content_type.clone() } else { "text/plain" }
+                let body: Vec<u8> = if ri >= 0 { routes[ri.to_u64()].body.clone() } else { Vec.new<u8>() }
+                let status: u16 = if ri >= 0 { 200 } else { 404 }
+                let head: str = "HTTP/1.1 "
+                std.text.push_u64(mut head, status.to_u64())
+                head.push(" OK\r\ncontent-type: ")
+                head.push(content_type)
+                head.push("\r\ncontent-length: ")
+                std.text.push_u64(mut head, body.len())
+                head.push("\r\nconnection: close\r\n\r\n")
+                let wire = ae.encoding.utf8_encode(head)
+                wire.push_bytes(body.view_of())
+                let _ = nls_send(raw_conn, wire.view_of())
+                nls_close(raw_conn)
+                served += 1
+            } else {
+                kept_raw.push(active_raw[i])
+                kept_target.push(active_target[i].clone())
+                kept_ready.push(active_ready[i])
+            }
+            i += 1
+        }
+        active_raw = kept_raw
+        active_target = kept_target
+        active_ready = kept_ready
+        if served < arg.expected && !accepted_any && !due_any {
+            std.sys.Clock.sleep(std.time.nanos(1_000_000))
+        }
+    }
+    nls_close(listener)
+    NetworkSlowServerResult {
+        requests: requests
+        max_in_flight: mut_max
+    }
+}
+
+priv fn nls_route_index_slow(routes: Vec<NetworkSlowRoute>, target: str) -> i64 {
+    let i: u64 = 0
+    while i < routes.len() {
+        if routes[i].path == target {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
 priv fn nls_request_target(buffer: Vec<u8>) -> Option<str> {
     let line_end: u64 = buffer.len()
     let i: u64 = 0
@@ -628,6 +849,89 @@ test "integration network_page script_fetch_preserves_http_errors_and_checks_red
     }
 }
 
+test "integration network_prefetch independent_images_are_fetched_concurrently_and_stay_bounded" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let blue_rgba: [u8; 4] = [0, 0, 255, 255]
+        let blue = encode_rgba_png(1, 1, blue_rgba)?
+        let routes = Vec.new<NetworkSlowRoute>()
+        let body: str = "<!doctype html><html><head><style>html,body{margin:0;width:40px;height:32px}img{position:absolute;width:8px;height:8px}</style></head><body>"
+        let index: u64 = 0
+        while index < 12 {
+            let img: str = "<img src=\"/img"
+            std.text.push_u64(mut img, index)
+            img.push(".png\" style=\"left:")
+            std.text.push_u64(mut img, index * 2)
+            img.push("px\">")
+            body.push(img)
+            index += 1
+        }
+        body.push("</body></html>")
+        routes.push(NetworkSlowRoute {
+            path: "/page.html"
+            content_type: "text/html"
+            body: ae.encoding.utf8_encode(body)
+            delay_ns: 0
+        })
+        let img_index: u64 = 0
+        while img_index < 12 {
+            let path: str = "/img"
+            std.text.push_u64(mut path, img_index)
+            path.push(".png")
+            routes.push(NetworkSlowRoute {
+                path: path.clone()
+                content_type: "image/png"
+                body: blue.clone()
+                delay_ns: 150_000_000
+            })
+            img_index += 1
+        }
+        let server = match network_slow_server_start(13, routes) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let options = RenderOptions.new(40.0)
+        options.network = NetworkPolicy {
+            prefetch_workers: 6
+            ..NetworkPolicy.default()
+        }
+        let started = std.sys.Clock.now()
+        let result = render_url(network_slow_server_url(server, "/page.html"), options)
+        let elapsed = std.sys.Clock.now() - started
+        let observed = network_slow_server_finish(server)
+        let page = match result {
+            .Ok(value) => value
+            .Err(error) => {
+                std.sys.Stdio.eprintln("render failed: ${std.text.show(error)}")
+                assert false
+                return
+            }
+        }
+        assert page.resource_errors.len() == 0
+        let request_index: u64 = 0
+        while request_index < 12 {
+            let path: str = "/img"
+            std.text.push_u64(mut path, request_index)
+            path.push(".png")
+            let count: u64 = 0
+            let ri: u64 = 0
+            while ri < observed.requests.len() {
+                if observed.requests[ri] == path {
+                    count += 1
+                }
+                ri += 1
+            }
+            assert count == 1
+            request_index += 1
+        }
+        assert observed.max_in_flight >= 2
+        assert observed.max_in_flight <= 6
+        assert elapsed < 1_500_000_000
+    }
+}
+
 priv fn network_external_routes(
     page_html: str,
     script: str,
@@ -813,7 +1117,7 @@ test "integration network_page external_page_paints_css_script_image_and_font" {
 
 @timeout(ms: 60000)
 test "integration network_page example_domain_renders_a_png" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let page = match render_url("https://example.com/", RenderOptions.new(800.0)) {
             .Ok(value) => value
             .Err(error) => {
