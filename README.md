@@ -8,6 +8,10 @@ a parallel, from-scratch port of the 54-crate Aux Engine workspace into Blood
 repository remains the reference implementation and is not modified by
 this tree.
 
+**Status: complete against the Dec 14 commit (`47e5ce48`).** Upstream Aux
+Engine has since advanced (730+ commits at the Dec 24 commit `80d9660b`);
+parity work against that newer target is tracked separately.
+
 > **Experimental, pre-alpha.** Blood Engine is a source-level port intended for
 > development and conformance work. It is not production software. Read
 > [docs/SECURITY.md](docs/SECURITY.md) before running untrusted input.

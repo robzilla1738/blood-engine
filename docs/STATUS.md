@@ -1,7 +1,10 @@
 # Status
 
 This page records the current state of **Blood Engine 0.1.0** (`blood-engine/`),
-the standalone Blood 0.0.26 edition of Aux Engine. For the detailed list of
+the standalone Blood 0.0.26 edition of Aux Engine. **Status: complete against
+the Dec 14 commit (`47e5ce48`).** Upstream Aux Engine has since advanced
+(730+ commits at the Dec 24 commit `80d9660b`); parity work against that newer
+target is tracked separately. For the detailed list of
 per-crate gaps and adaptations see [PARITY.md](PARITY.md); for the
 crate-by-crate mapping see [CRATE_MAP.md](CRATE_MAP.md). The Rust reference's
 own status is a separate document: [`docs/STATUS.md`](https://github.com/robzilla1738/aux-engine/blob/main/docs/STATUS.md);
