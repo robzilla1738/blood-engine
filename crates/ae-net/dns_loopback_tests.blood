@@ -16,6 +16,8 @@ const DNSLT_MODE_DROP_THEN_SUCCESS: u8 = 7
 const DNSLT_MODE_REUSE: u8 = 8
 const DNSLT_MODE_GZIP: u8 = 9
 const DNSLT_MODE_DEFLATE: u8 = 10
+const DNSLT_MODE_RESUME: u8 = 11
+const DNSLT_MODE_EDNS_REQUIRE: u8 = 12
 const DNSLT_TIMEOUT_SUCCESS_NS: u64 = 5_000_000_000
 const DNSLT_TIMEOUT_STALL_NS: u64 = 150_000_000
 const DNSLT_STALL_NS: u64 = 400_000_000
@@ -64,12 +66,32 @@ priv fn dnslt_dns_response(query: [u8]) -> Vec<u8> {
     if query.len() < 17 {
         return dnslt_bytes([0, 1, 2, 3])
     }
-    let response = dnslt_bytes(query)
+    let qname_start: u64 = 12
+    let mut_qpos = qname_start
+    while mut_qpos < query.len() {
+        let label_len = query[mut_qpos]
+        if label_len == 0 {
+            mut_qpos += 1
+            break
+        }
+        if (label_len & 0xC0) == 0xC0 {
+            mut_qpos += 2
+            break
+        }
+        mut_qpos += 1 + label_len.to_u64()
+    }
+    let question_end = mut_qpos + 4
+    if question_end > query.len() {
+        return dnslt_bytes([0, 1, 2, 3])
+    }
+    let qtype = (query[mut_qpos].to_u16() << 8) | query[mut_qpos + 1].to_u16()
+    let response = dnslt_bytes(query[0..question_end])
     response[2] = 0x81
     response[3] = 0x80
     response[6] = 0x00
     response[7] = 0x01
-    let qtype = (query[query.len() - 4].to_u16() << 8) | query[query.len() - 3].to_u16()
+    response[10] = 0x00
+    response[11] = 0x00
     response.push_bytes([0xC0, 0x0C])
     response.push((qtype >> 8).to_u8())
     response.push((qtype & 0xFF).to_u8())
@@ -401,7 +423,18 @@ priv fn dnslt_serve_tls_connection(
             dnslt_close_raw(raw_conn)
             return
         }
-        let raw_body: Vec<u8> = if mode == DNSLT_MODE_MALFORMED {
+        let mut_edns_ok: bool = true
+        if mode == DNSLT_MODE_EDNS_REQUIRE {
+            match parse_edns(query.view_of()) {
+                .Ok(.Some(edns)) => {
+                    mut_edns_ok = edns.do_bit && edns.udp_payload_size >= 512
+                }
+                _ => mut_edns_ok = false
+            }
+        }
+        let raw_body: Vec<u8> = if mode == DNSLT_MODE_MALFORMED
+            || (mode == DNSLT_MODE_EDNS_REQUIRE && !mut_edns_ok)
+        {
             dnslt_bytes([0x00, 0x01, 0x02, 0x03])
         } else {
             dnslt_dns_response(query.view_of())
@@ -468,8 +501,18 @@ priv fn dnslt_serve_tls_connection(
                 dnslt_close_raw(raw_conn)
                 return
             }
-            let reply_mode: u8 = if mode == DNSLT_MODE_REUSE { DNSLT_MODE_SUCCESS } else { mode }
-            let reply = dnslt_framed_reply(reply_mode, query.view_of())
+            let mut_reply_mode: u8 = if mode == DNSLT_MODE_REUSE { DNSLT_MODE_SUCCESS } else { mode }
+            if mode == DNSLT_MODE_EDNS_REQUIRE {
+                let mut_ok: bool = false
+                match parse_edns(query.view_of()) {
+                    .Ok(.Some(edns)) => {
+                        mut_ok = edns.do_bit && edns.udp_payload_size >= 512
+                    }
+                    _ => {}
+                }
+                mut_reply_mode = if mut_ok { DNSLT_MODE_SUCCESS } else { DNSLT_MODE_MALFORMED }
+            }
+            let reply = dnslt_framed_reply(mut_reply_mode, query.view_of())
             let _ = dnslt_srv_write(raw_conn, mut server_conn, reply.view_of())
         }
         dnslt_srv_close_notify(raw_conn, mut server_conn)
@@ -477,8 +520,133 @@ priv fn dnslt_serve_tls_connection(
     dnslt_close_raw(raw_conn)
 }
 
+priv fn dnslt_resume_server_run(arg: DnsTlsServerArg) -> u64
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let listener = arg.listener_raw
+    let config = arg.server_config.clone()
+        .with_session_tickets(3600, 0)
+        .with_time(now_unix().to_i64())
+    let store = TlsTicketStore.new()
+    let mut_bits: u64 = 0
+    let round: u64 = 0
+    while round < 2 {
+        let last_activity = std.sys.Clock.now()
+        let accepted_raw: Option<i32> = .None
+        while accepted_raw.is_none() {
+            let fd = std.os.from_raw(listener)
+            let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(fd)
+            let _ = std.os.into_raw(fd)
+            match accepted {
+                .Ok(conn) => {
+                    accepted_raw = .Some(std.os.into_raw(move conn))
+                }
+                .Err(e) => {
+                    if e.kind == std.sys.IoKind.WouldBlock {
+                        if std.sys.Clock.now() > last_activity + 2_000_000_000 {
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        let raw_conn = match accepted_raw {
+            .Some(value) => value
+            .None => break
+        }
+        let _ = dnslt_set_nonblocking(raw_conn, false)
+        let new_conn = match ServerConnection.new(config) {
+            .Ok(value) => value
+            .Err(_) => {
+                dnslt_close_raw(raw_conn)
+                break
+            }
+        }
+        let server_conn = new_conn.with_ticket_store(store.clone())
+        let fd = std.os.from_raw(raw_conn)
+        let handshake = ServerConnection.complete_io(mut server_conn, fd)
+        let _ = std.os.into_raw(fd)
+        match handshake {
+            .Ok(_) => {}
+            .Err(_) => {
+                dnslt_close_raw(raw_conn)
+                break
+            }
+        }
+        if round == 0 && !server_conn.psk_selected() {
+            mut_bits = mut_bits | 1
+        }
+        if round == 1 && server_conn.psk_selected() {
+            mut_bits = mut_bits | 2
+        }
+        match server_conn.ticket_store() {
+            .Some(value) => store = value
+            .None => {}
+        }
+        if arg.is_doh {
+            match dnslt_srv_read_http_request(raw_conn, mut server_conn) {
+                .Some(parsed) => {
+                    let head = parsed.0
+                    let query: Vec<u8> = if head.method == "GET" {
+                        dnslt_decode_dns_get_target(head.target)
+                    } else {
+                        parsed.1
+                    }
+                    if query.len() > 0 {
+                        let body = dnslt_dns_response(query.view_of())
+                        let length_text: str = ""
+                        std.text.push_u64(mut length_text, body.len())
+                        let headers = Headers.new()
+                        dnslt_header(mut headers, "content-type", "application/dns-message")
+                        dnslt_header(mut headers, "content-length", length_text)
+                        dnslt_header(mut headers, "connection", "close")
+                        let wire = serialize_response_head(ResponseHead {
+                            version: HttpVersion.Http11
+                            status: 200
+                            reason: "OK"
+                            headers: headers
+                        })
+                        wire.push_bytes(body.view_of())
+                        let _ = dnslt_srv_write(raw_conn, mut server_conn, wire.view_of())
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            let prefix = dnslt_srv_read_exact(raw_conn, mut server_conn, 2)
+            if prefix.len() >= 2 {
+                let length = (prefix[0].to_u16() << 8) | prefix[1].to_u16()
+                if length > 0 {
+                    let query = dnslt_srv_read_exact(
+                        raw_conn,
+                        mut server_conn,
+                        length.to_u64(),
+                    )
+                    if query.len() >= length.to_u64() {
+                        let reply = dnslt_framed_reply(
+                            DNSLT_MODE_SUCCESS,
+                            query.view_of(),
+                        )
+                        let _ = dnslt_srv_write(raw_conn, mut server_conn, reply.view_of())
+                    }
+                }
+            }
+        }
+        dnslt_srv_close_notify(raw_conn, mut server_conn)
+        dnslt_close_raw(raw_conn)
+        round += 1
+    }
+    dnslt_close_raw(listener)
+    mut_bits
+}
+
 priv fn dnslt_tls_server_run(arg: DnsTlsServerArg) -> u64
     needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if arg.mode == DNSLT_MODE_RESUME {
+        return dnslt_resume_server_run(arg)
+    }
     let served: u64 = 0
     let listener = arg.listener_raw
     if dnslt_set_nonblocking(listener, true) is .Err(_) {
@@ -1780,6 +1948,95 @@ test "dns dot reuse loopback resolve success" {
             options,
         )
         dnslt_assert_answers(reused)
+    }
+}
+
+test "dns dot resumed session loopback resolve success" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let harness = match dnslt_start_tls("dot", false, DNSLT_MODE_RESUME, 2) {
+            .Ok(value) => value
+            .Err(e) => {
+                std.sys.Stdio.eprintln(std.text.show(e))
+                assert false
+                return
+            }
+        }
+        let port = harness.port
+        let handle = harness.handle
+        let endpoint = dnslt_tls_endpoint(false, port)
+        let timeout = std.time.Duration { ns: DNSLT_TIMEOUT_SUCCESS_NS.to_i64() }
+        let result = resolve_dot_resumed(endpoint, "example.com", timeout)
+        let bits = std.sys.Thread.join(move handle)
+        assert bits == 3
+        dnslt_assert_answers(result)
+    }
+}
+
+test "dns doh http1 resumed session loopback resolve success" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let harness = match dnslt_start_tls("http/1.1", true, DNSLT_MODE_RESUME, 2) {
+            .Ok(value) => value
+            .Err(e) => {
+                std.sys.Stdio.eprintln(std.text.show(e))
+                assert false
+                return
+            }
+        }
+        let port = harness.port
+        let handle = harness.handle
+        let endpoint = dnslt_tls_endpoint(true, port)
+        let timeout = std.time.Duration { ns: DNSLT_TIMEOUT_SUCCESS_NS.to_i64() }
+        let options = ResolverOptions.new()
+        options.doh_resume = true
+        let result = resolve_with_options(
+            .DnsOverHttps,
+            endpoint,
+            "example.com",
+            timeout,
+            options,
+        )
+        let bits = std.sys.Thread.join(move handle)
+        assert bits == 3
+        dnslt_assert_answers(result)
+    }
+}
+
+test "dns resolver edns auto attach loopback" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let options = ResolverOptions.new()
+        options.edns = true
+        options.edns_do_bit = true
+        let with_edns = dnslt_run_tls_options(
+            .DnsOverTls,
+            "dot",
+            DNSLT_MODE_EDNS_REQUIRE,
+            2,
+            DNSLT_TIMEOUT_SUCCESS_NS,
+            options,
+        )
+        dnslt_assert_answers(with_edns)
+        let doh_options = ResolverOptions.new()
+        doh_options.edns = true
+        doh_options.edns_do_bit = true
+        let doh_with_edns = dnslt_run_tls_options(
+            .DnsOverHttps,
+            "http/1.1",
+            DNSLT_MODE_EDNS_REQUIRE,
+            2,
+            DNSLT_TIMEOUT_SUCCESS_NS,
+            doh_options,
+        )
+        dnslt_assert_answers(doh_with_edns)
+        let without = ResolverOptions.new()
+        let missing = dnslt_run_tls_options(
+            .DnsOverTls,
+            "dot",
+            DNSLT_MODE_EDNS_REQUIRE,
+            1,
+            DNSLT_TIMEOUT_SUCCESS_NS,
+            without,
+        )
+        assert missing.is_err()
     }
 }
 

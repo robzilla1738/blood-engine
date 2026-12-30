@@ -1,7 +1,14 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **322 tests** (322 passed in `blood test crates/ae-net`).
+coverage, and now runs **329 tests** (329 passed in `blood test crates/ae-net`).
+T119 adds OCSP request `requestorName` encoding, OCSP response nonce
+extraction/echo/freshness verification and verified fetch helpers, per-plan TLS
+config wiring (`X509RevocationRefreshPlan.with_client_config` and
+`ServerConfig.refresh_client_auth_revocation_material_from_network_with_config`)
+with pinned-trust loopback tests, DoT and HTTP/1.1 DoH TLS session-resumption
+loopback tests, automatic EDNS(0) OPT attachment via `ResolverOptions`, and
+`ClientConnection.collect_session_tickets`; see the T119 section below.
 T114 adds opt-in HTTP/3 DoH through the protected QUIC `HttpClient` path,
 dedicated gzip/deflate DoH loopback coverage, caller-TLS-config HTTPS
 revocation fetch helpers with pinned/root-store loopback tests, and OCSP
@@ -497,6 +504,55 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   check bounds. During the response side, OCSP response nonce echo/freshness
   is not yet enforced, and `requestorName` is still absent.
 
+## Implemented in T119
+
+### OCSP request/response hardening and per-plan TLS config
+- `x509.blood`: `x509_build_ocsp_request_full(subject, issuer, nonce,
+  requestor_name_der)` encodes optional nonce and optional `[1] EXPLICIT
+  GeneralName` `requestorName`, validating a single context-specific
+  GeneralName DER value; `x509_ocsp_requestor_name_directory_name(subject_der)`
+  wraps a Name as `directoryName [4]` for callers.
+- `X509OcspResponse` now exposes `response_nonce` parsed from the
+  `id-pkix-ocsp-nonce` response extension (duplicate/malformed/bounds 1..32
+  rejected) plus `x509_ocsp_response_nonce`. New verifiers
+  `x509_verify_ocsp_response_nonce` (missing required, mismatch, present
+  without request nonce), `x509_verify_ocsp_response_freshness` (successful
+  status, `producedAt` future/age bounds, SingleResponse thisUpdate/nextUpdate
+  bounds), and `x509_verify_ocsp_response_for_request` combine echo and
+  freshness checks.
+- `x509_fetch_ocsp_verified` / `x509_fetch_ocsp_verified_with_config` fetch and
+  append an OCSP response only after parse, nonce echo, and freshness checks;
+  missing/mismatched/stale responses are rejected with prior material
+  unchanged (loopback-tested).
+- `X509RevocationRefreshPlan.with_client_config` pairs a plan with a caller
+  `ClientConfig`; `x509_fetch_configured_revocation_plan` consumes it.
+  `ServerConfig.refresh_client_auth_revocation_material_from_network_with_config`
+  refreshes client-auth revocation material with a caller TLS configuration
+  (pinned verifier/roots/trust store), installing atomically only on success
+  and preserving the previous snapshot on failure (pinned-trust loopback test
+  covers success and wrong-pin failure).
+
+### Resolver session resumption and EDNS auto-attach
+- `ClientConnection.collect_session_tickets` ingests pending post-handshake
+  NewSessionTicket messages and returns derived tickets.
+- `ResolverOptions.dot_resume` and `resolve_dot_resumed` harvest the first DoT
+  connection's ticket and offer it on the second connection for PSK
+  resumption; loopback test uses a shared server ticket store and verifies the
+  first full handshake plus second resumed handshake.
+- `ResolverOptions.doh_resume` does the same for HTTP/1.1 DoH (new connection
+  per query, second resumes via PSK); loopback-tested.
+- `ResolverOptions.edns` / `edns_do_bit` attach an EDNS(0) OPT record
+  (`DnsEdns.new()`, 1232-byte payload, optional DO bit) through
+  `resolver_build_query` across HTTP/1.1 DoH, HTTP/2/HTTP/3 DoH client paths,
+  DoT reuse/resume, and DoQ; loopback tests require OPT + DO on DoT and
+  HTTP/1.1 DoH and verify queries without EDNS are rejected by the test
+  server.
+
+### T119 verification scope
+- In-tree: `blood check crates/ae-net` clean; uncached `blood test crates/ae-net`
+  329 passed / 329 executed; `blood check` workspace clean.
+- Loopback tests only: no external DNS/TLS/OCSP/CRL endpoint was contacted.
+
 ## Implemented in T108
 
 ### DNS wire codec and resolver transports
@@ -579,16 +635,20 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   helpers (no arbitrary function-pointer callback hook; function types are not
   `Portable` in Blood and would break threaded `ServerConfig` tests). T108 adds
   explicit live OCSP/CRL fetch helpers and a configured plan refreshed only by
-  calling `refresh_client_auth_revocation_material_from_network`; there is no
-  in-handshake fetch or timed/background auto-refresh scheduler. T114 adds
+  calling `refresh_client_auth_revocation_material_from_network` (or the T119
+  `_with_config` variant); there is no in-handshake fetch or
+  timed/background auto-refresh scheduler. T114 adds
   `_with_config` fetch/plan variants supporting pinned verifiers and explicit
-  trust roots over HTTPS (loopback-tested), but the default
-  `x509_fetch_crl`/`x509_fetch_ocsp` helpers still use structural TLS checks
-  and `ServerConfig.refresh_client_auth_revocation_material_from_network` uses
-  the default plan path (no per-plan TLS config field yet). OCSP requests can
-  encode a nonce via `x509_build_ocsp_request_with_nonce`, but still lack
-  `requestorName` and response nonce verification; loopback revocation tests
-  now cover both cleartext HTTP and pinned/root-trusted HTTPS.
+  trust roots over HTTPS (loopback-tested). T119 adds per-plan TLS
+  configuration (`X509RevocationRefreshPlan.with_client_config`,
+  `x509_fetch_configured_revocation_plan`, and
+  `ServerConfig.refresh_client_auth_revocation_material_from_network_with_config`)
+  and OCSP `requestorName` encoding plus response nonce echo/freshness
+  verification with verified fetch helpers; loopback revocation tests cover
+  both cleartext HTTP and pinned/root-trusted HTTPS. The default
+  `x509_fetch_crl`/`x509_fetch_ocsp` helpers still use structural TLS checks,
+  and `ServerConfig` still has no in-handshake or timed/background auto-refresh
+  scheduler.
 - Seeded deterministic ECDSA (P-256/P-384/P-521) and seeded RSA-PSS
   derivations are unaudited.
 - HTTP client 0-RTT early data is limited to tickets whose ALPN is
@@ -642,11 +702,13 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   auto-integration; default `client_config` still performs only structural
   certificate checks, so callers needing authentication must pass
   `resolve_with_config` with a pinned verifier or roots.
-- EDNS(0) OPT encode/parse helpers exist, but resolver `resolve_*` queries do
-  not automatically include OPT and there is no caller knob to set EDNS
-  payload size/DO/options per resolution. Still no DNSSEC validation, TSIG,
-  EDNS COOKIE/ECS policy, or DNS message ID randomization beyond the 16-bit
-  query ID for DoH/DoT (DoQ uses ID 0 per RFC 9250).
+- EDNS(0) OPT encode/parse helpers exist, and T119 adds automatic OPT
+  attachment via `ResolverOptions.edns` / `edns_do_bit` (payload size 1232,
+  optional DO bit) across resolver transports; per-resolution custom EDNS
+  payload size/options are not exposed through `ResolverOptions`, and there is
+  still no DNSSEC validation, TSIG, EDNS COOKIE/ECS policy, or DNS message ID
+  randomization beyond the 16-bit query ID for DoH/DoT (DoQ uses ID 0 per RFC
+  9250).
 - DoH supports HTTP/1.1 POST/GET, an opt-in HTTP/2 path through the in-crate
   `HttpClient` pool (HTTP/2 GET loopback-tested with connection reuse), and an
   opt-in HTTP/3 path (`ResolverOptions.doh_http3` / `resolve_doh_http3`,
@@ -656,11 +718,18 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   only), and HTTP/1.1 paths still open a new TLS connection per query. DoH
   `Content-Encoding` gzip/deflate decoding is now covered by a dedicated
   loopback test. DoT connection reuse is available via `resolve_dot_reused`
-  (loopback-tested) but default resolution still opens a new TLS connection per
-  query and there is no DoT session-resumption test. DoQ fails over across
-  endpoint addresses (explicit-address loopback-tested) and reuses one QUIC
-  connection across A/AAAA queries, but has no 0-RTT/resumption or retry
-  tokens. The retry policy is opt-in (default `resolve_with` remains
+  (loopback-tested); T119 adds PSK session resumption between the two DoT
+  connections via `ResolverOptions.dot_resume` / `resolve_dot_resumed`
+  (loopback-tested), while default resolution still opens a new TLS connection
+  per query. HTTP/1.1 DoH still opens a new TLS connection per query (no
+  connection reuse) but T119 adds PSK session resumption between the two
+  connections via `ResolverOptions.doh_resume` (loopback-tested). DoQ fails
+  over across endpoint addresses (explicit-address loopback-tested) and reuses
+  one QUIC connection across A/AAAA queries, but still has no 0-RTT/resumption
+  or retry tokens. The in-crate `HttpClient` still has no proxy transport
+  configuration: `ConnectionKey.proxy` exists but `fetch_once` always passes
+  `None`, and `proxy.blood` provides only CONNECT/SOCKS5/PAC codecs, so DoH
+  proxy tunneling is not implemented. The retry policy is opt-in (default `resolve_with` remains
   single-attempt) and retries only the same transport/endpoint with no
   cross-transport fallback. EDNS(0) OPT helpers remain manual; no DNSSEC/TSIG
   or external interop tests.
@@ -674,7 +743,7 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net` (uncached): 322 executed, 322 passed
+- `blood test crates/ae-net` (uncached): 329 executed, 329 passed
 - `blood lint crates/ae-net`: 0 warnings, 0 errors (pre-existing advice findings only)
 - `blood check` workspace: clean
 - Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
