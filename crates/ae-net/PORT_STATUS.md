@@ -1,11 +1,15 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **304 tests** (304 passed in `blood test crates/ae-net`).
-T105 adds encrypted DNS resolver transports (DoH RFC 8484, DoT RFC 7858, DoQ
-RFC 9250) over the in-crate TLS 1.3/HTTP/1.1 and protected QUIC stacks with
-loopback tests; see the T105 section and remaining gaps below. It remains an
-unaudited, non-production implementation.
+coverage, and now runs **317 tests** (317 passed in `blood test crates/ae-net`).
+T108 adds EDNS(0) OPT encode/parse helpers, DoH GET/HTTP-2/Content-Encoding
+handling, DoT connection reuse, DoQ multi-address failover, bounded resolver
+retry policy, live OCSP/CRL fetch helpers with explicit `ServerConfig` refresh
+wiring, and an opt-in `KeychainProvider` client-config helper; see the T108
+section and remaining gaps below. T105 adds encrypted DNS resolver transports
+(DoH RFC 8484, DoT RFC 7858, DoQ RFC 9250) over the in-crate TLS 1.3/HTTP/1.1
+and protected QUIC stacks with loopback tests. It remains an unaudited,
+non-production implementation.
 T102 adds the opt-in native macOS Keychain FFI bridge and safe PEM bundle
 provider adapter (no existing tests require `KeychainFfi`), and fixes a T99
 fuzz-reported UTF-8 boundary issue in `x509_dns_matches` for invalid non-ASCII
@@ -448,6 +452,71 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   was run. DoH/DoT/DoQ loopback servers use the test-only self-signed
   `TEST_CERT_PEM` fixture and the in-crate TLS/QUIC stacks.
 
+## Implemented in T108
+
+### DNS wire codec and resolver transports
+- EDNS(0) OPT pseudo-RR helpers in `dns.blood`: `DnsEdns`/`DnsEdnsOption`,
+  `DnsEdns.new`, `build_query_with_edns` (ARCOUNT=1, UDP payload size >= 512,
+  extended RCODE/version/DO bit, bounded option TLV encoding),
+  `parse_edns` (sections/items framing, options, duplicate-OPT rejection) and
+  `dns_extended_rcode`. Resolver query builders do not automatically add OPT.
+- DoH: `DohMethod.Post`/`.Get`, `doh_get_target` (unpadded base64url
+  `?dns=`), HTTP/1.1 GET support via `resolve_doh_get`, and an opt-in
+  HTTP/2-capable path through the existing `HttpClient`/HPACK connection pool
+  (`resolve_doh_http2`, `ResolverOptions.doh_http2`; ALPN `h2` with
+  `http/1.1` fallback, GET and POST request construction, redirect disabled).
+  HTTP/1.1 DoH now decodes gzip/deflate `Content-Encoding` bodies via
+  `ae.codec` (H2 path inherits `HttpClient` decoding).
+- DoT: `resolve_dot_reused`/`ResolverOptions.dot_reuse` reuses one TLS
+  connection for A and AAAA queries (RFC 7858 connection reuse); default
+  `resolve_with` still opens one connection per query.
+- DoQ: `resolve_doq_addresses` plus internal endpoint address-list failover
+  splits the remaining deadline across untried addresses; `resolve_doq` also
+  fails over across addresses returned for its endpoint host.
+- Retry policy: `ResolverRetryPolicy` (`none`, 3-attempt default) and
+  `resolve_with_retry`/`resolve_with_options` retry bounded retryable failures
+  (timeout, IO, transport, HTTP 5xx) with backoff inside the shared overall
+  timeout; default `resolve_with` remains single-attempt.
+- Loopback tests added in `dns_loopback_tests.blood` for DoH GET success, DoH
+  HTTP/2 success over one reused TLS/H2 connection, DoH retry drop-then-success
+  and retry-disabled failure, DoT connection reuse on one connection, DoQ
+  dead-then-live address failover, plus unit tests for EDNS(0), GET targets,
+  and retry/option defaults.
+
+### TLS/X.509 revocation fetch and keychain helper
+- `x509.blood`: atomic validated `X509RevocationMaterial.refresh_from_der`,
+  `x509_build_ocsp_request` (SHA-256 CertID OCSPRequest DER),
+  `X509RevocationFetchError`, HttpClient-backed helpers
+  `x509_fetch_crl` (GET) and `x509_fetch_ocsp` (POST
+  `application/ocsp-request`) using the in-crate `HttpClient` with caller
+  timeout budgets and status/body/parse validation, plus
+  `X509RevocationRefreshPlan`/`X509OcspRefreshTarget` and
+  `x509_fetch_revocation_plan`.
+- `tls.blood`: `ServerConfig.with_client_auth_revocation_refresh`,
+  `ServerConfig.clear_client_auth_revocation_refresh`,
+  `ServerConfig.client_auth_revocation_material_counts`, and explicit
+  `ServerConfig.refresh_client_auth_revocation_material_from_network` which
+  atomically installs freshly fetched material only on success and preserves
+  the previous snapshot on failure. Existing snapshot/refresh helpers and
+  handshake behavior are unchanged.
+- `keychain.blood`: opt-in
+  `KeychainProvider.client_config_with_trust_store(alpn, label)` helper
+  (calls existing keychain trust store adapter only behind `KeychainFfi`; no
+  existing test requires FFI).
+- `revocation_fetch_tests.blood` adds loopback plaintext HTTP tests for CRL
+  GET and OCSP POST success (local DER fixtures plus recorded request
+  headers/body), 404 status, malformed CRL/OCSP bodies,
+  empty request/body, timeout, refresh plan fetch, `ServerConfig` refresh
+  wiring, failure snapshot preservation, invalid URL rejection, and
+  deterministic OCSP request construction.
+
+### T108 verification scope
+- In-tree: `blood check crates/ae-net` clean; uncached `blood test crates/ae-net`
+  317 passed / 317 executed; `blood check` workspace clean.
+- Loopback tests only: no external DNS/TLS/OCSP/CRL endpoint was contacted.
+  H2 DoH and revocation fetches use the in-crate TLS/HTTP stacks and test-only
+  fixtures; revocation fetch loopback is cleartext HTTP.
+
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
@@ -461,10 +530,15 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   implemented. The shared workspace does not grant `allow_ffi` on `ae-net`
   edges, so in-tree tests cannot provide `KeychainFfi`; adding an embedder FFI
   root requires that manifest grant.
-- `ServerConfig` revocation stays snapshot-based with refresh helpers; there is
-  no arbitrary function-pointer callback hook (function types are not
-  `Portable` in Blood and would break threaded `ServerConfig` tests) and no live
-  OCSP/CRL network fetcher.
+- `ServerConfig` revocation remains snapshot-based with explicit refresh
+  helpers (no arbitrary function-pointer callback hook; function types are not
+  `Portable` in Blood and would break threaded `ServerConfig` tests). T108 adds
+  explicit live OCSP/CRL fetch helpers and a configured plan refreshed only by
+  calling `refresh_client_auth_revocation_material_from_network`; there is no
+  in-handshake fetch or timed/background auto-refresh scheduler, OCSP requests
+  carry no nonce/requestorName, and the fetch helper's `HttpClient` uses the
+  default structural TLS verifier (no pinned/trust-store verification of
+  HTTPS revocation URLs). Loopback fetch tests are cleartext HTTP only.
 - Seeded deterministic ECDSA (P-256/P-384/P-521) and seeded RSA-PSS
   derivations are unaudited.
 - HTTP client 0-RTT early data is limited to tickets whose ALPN is
@@ -518,15 +592,23 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   auto-integration; default `client_config` still performs only structural
   certificate checks, so callers needing authentication must pass
   `resolve_with_config` with a pinned verifier or roots.
-- No DNSSEC validation, DNS message ID randomization beyond the 16-bit query
-  ID for DoH/DoT (DoQ uses ID 0 per RFC 9250), EDNS(0) options, TSIG, or query
-  retry/fallback beyond returning the final error.
-- DoH implements only HTTP/1.1 POST; no DoH GET, HTTP/2, HTTP/3, HTTP
-  compression (`Content-Encoding`) handling, proxy support, or TLS connection
-  reuse (each query opens a new TLS connection). DoT likewise opens a new TLS
-  connection per query and has no session resumption. DoQ reuses one QUIC
-  connection across A/AAAA queries but has no 0-RTT/resumption, retry tokens,
-  or multi-address failover (the first endpoint address is used).
+- EDNS(0) OPT encode/parse helpers exist, but resolver `resolve_*` queries do
+  not automatically include OPT and there is no caller knob to set EDNS
+  payload size/DO/options per resolution. Still no DNSSEC validation, TSIG,
+  EDNS COOKIE/ECS policy, or DNS message ID randomization beyond the 16-bit
+  query ID for DoH/DoT (DoQ uses ID 0 per RFC 9250).
+- DoH supports HTTP/1.1 POST/GET and an opt-in HTTP/2 path through the
+  in-crate `HttpClient` pool (HTTP/2 GET loopback-tested with connection
+  reuse); no HTTP/3 DoH, no proxy support, and HTTP/1.1 paths still open a new
+  TLS connection per query. DoH `Content-Encoding` gzip/deflate decoding is
+  implemented but not covered by a dedicated compressed-body loopback test.
+  DoT connection reuse is available via `resolve_dot_reused` (loopback-tested)
+  but default resolution still opens a new TLS connection per query and there
+  is no DoT session-resumption test. DoQ fails over across endpoint addresses
+  (explicit-address loopback-tested) and reuses one QUIC connection across
+  A/AAAA queries, but has no 0-RTT/resumption or retry tokens. The retry policy
+  is opt-in (default `resolve_with` remains single-attempt) and retries only
+  the same transport/endpoint with no cross-transport fallback.
 - The caller timeout bounds connect, query exchange, and response reads, but
   the in-crate TLS handshake after TCP connect uses blocking record reads and
   is not individually bounded by the socket timeout; DoQ handshake polling is
@@ -537,7 +619,7 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net` (uncached): 304 executed, 304 passed
+- `blood test crates/ae-net` (uncached): 317 executed, 317 passed
 - `blood check` workspace: clean
 - Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
 - `clang -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/ae-net/keychain_bridge.c`: ok (macOS and `-U__APPLE__` stub branch)
