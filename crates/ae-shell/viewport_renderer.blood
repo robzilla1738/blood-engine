@@ -1010,3 +1010,566 @@ test "hollow rounded border decomposition is pixel identical" {
     }
     assert ref_img == opt_img
 }
+
+// ---------------------------------------------------------------------------
+// Retained incremental scene planning: device-rect projection, paint-order
+// aware backdrop expansion, scene-unit diffing, sprite fallback eligibility,
+// and shifted-pixel/patch copies.
+// ---------------------------------------------------------------------------
+
+/// Projects a document-space CSS rectangle into a clamped device-pixel damage
+/// rectangle, padded on every side and clipped to the viewport.
+priv fn PixelRect.from_device_rect(
+    rect: ae.raster.Rect,
+    pad: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<PixelRect> {
+    if !std.f32.is_finite(rect.x0)
+        || !std.f32.is_finite(rect.y0)
+        || !std.f32.is_finite(rect.x1)
+        || !std.f32.is_finite(rect.y1)
+    {
+        return .None
+    }
+    let x0_raw = std.f32.floor(std.f32.max(rect.x0, 0.0)).to_u32()
+    let y0_raw = std.f32.floor(std.f32.max(rect.y0, 0.0)).to_u32()
+    let x1_raw = std.f32.ceil(std.f32.max(rect.x1, 0.0)).to_u32()
+    let y1_raw = std.f32.ceil(std.f32.max(rect.y1, 0.0)).to_u32()
+    let x0 = std.num.min(std.u32.saturating_sub(x0_raw, pad), max_w)
+    let y0 = std.num.min(std.u32.saturating_sub(y0_raw, pad), max_h)
+    let x1 = std.num.min(std.u32.saturating_add(x1_raw, pad), max_w)
+    let y1 = std.num.min(std.u32.saturating_add(y1_raw, pad), max_h)
+    let projected = PixelRect.new(x0, y0, x1, y1)
+    if projected.is_empty() {
+        .None
+    } else {
+        .Some(projected)
+    }
+}
+
+/// Viewport-space input/output footprints and paint-order key for one
+/// `BackdropFilter` unit (Spec: Filter Effects Level 2 §2).
+@derive(Copy, Eq)
+pub struct BackdropRegion {
+    /// Viewport pixels sampled by the backdrop blur (border-box + blur halo).
+    pub input_rect: PixelRect
+    /// Viewport pixels written by the backdrop filter (clipped to border-box).
+    pub output_rect: PixelRect
+    /// Lexicographical paint-order key `(chunk_idx, local_unit_idx)`.
+    pub paint_order: (u64, u64)
+}
+
+/// One dirty rectangle tagged with the paint-order position that produced it.
+@derive(Copy, Eq)
+pub struct DirtyEntry {
+    /// Device-pixel dirty rectangle.
+    pub rect: PixelRect
+    /// Paint-order key `(chunk_idx, local_unit_idx)`.
+    pub paint_order: (u64, u64)
+}
+
+/// Geometry-only retained scene unit used by incremental damage planning.
+///
+/// The full renderer attaches display commands and paint property trees; the
+/// planning functions only need identity (`key`), document bounds, paint pad,
+/// backdrop pad, and whether the unit contains a backdrop filter.
+@derive(Copy, Eq)
+pub struct RetainedSceneUnit {
+    /// Opaque display-list identity; equal keys mean unchanged commands.
+    pub key: u64
+    /// Conservative document-space device-pixel bounds, or unbounded.
+    pub bounds: Option<ae.raster.Rect>
+    /// Outward layer-blur bleed.
+    pub paint_pad_px: u32
+    /// Inward `backdrop-filter` sample halo.
+    pub backdrop_pad_px: u32
+    /// Whether this unit contains a `BackdropFilter`.
+    pub has_backdrop_filter: bool
+}
+
+/// Collects viewport-space [`BackdropRegion`]s for every backdrop unit.
+/// Returns `false` if any backdrop unit is unbounded (requiring honest
+/// `BackdropFilter` fallback).
+priv fn collect_backdrop_regions(
+    units: Vec<((u64, u64), RetainedSceneUnit)>,
+    origin_x: f32,
+    origin_y: f32,
+    dev_w: u32,
+    dev_h: u32,
+) -> (bool, Vec<BackdropRegion>) {
+    let out = Vec.new<BackdropRegion>()
+    for entry in units.view_of() {
+        let paint_order = entry.0
+        let unit = entry.1
+        if !unit.has_backdrop_filter {
+            continue
+        }
+        let bounds = match unit.bounds {
+            .Some(value) => value
+            .None => return (false, out)
+        }
+        let shifted = ae.raster.Rect {
+            x0: bounds.x0 - origin_x
+            y0: bounds.y0 - origin_y
+            x1: bounds.x1 - origin_x
+            y1: bounds.y1 - origin_y
+        }
+        let output_rect = match PixelRect.from_device_rect(shifted, 0, dev_w, dev_h) {
+            .Some(value) => value
+            .None => continue
+        }
+        let input_rect = match PixelRect.from_device_rect(
+            shifted,
+            unit.backdrop_pad_px,
+            dev_w,
+            dev_h,
+        ) {
+            .Some(value) => value
+            .None => output_rect
+        }
+        out.push(BackdropRegion {
+            input_rect: input_rect
+            output_rect: output_rect
+            paint_order: paint_order
+        })
+    }
+    (true, out)
+}
+
+/// Expands `dirty` to include any `BackdropFilter` region whose input pixels
+/// behind it changed (on scroll, or by paint-order-aware fixpoint overlap with
+/// a dirty unit painted at or before the backdrop).
+///
+/// Spec: Filter Effects Level 2 §2 — a `backdrop-filter` reads only content
+/// painted behind the element and writes only inside the element's border box.
+/// Changes strictly painted on top (`dirty.paint_order > backdrop.paint_order`)
+/// do not alter the backdrop's input outside the changed child's own dirty rect.
+priv fn expand_dirty_for_backdrops(
+    move dirty: Vec<DirtyEntry>,
+    backdrop_regions: Vec<BackdropRegion>,
+    scrolled: bool,
+) -> Vec<DirtyEntry> {
+    let expanded = dirty
+    if backdrop_regions.is_empty() {
+        return expanded
+    }
+    if scrolled {
+        for bf in backdrop_regions.view_of() {
+            expanded.push(DirtyEntry {
+                rect: bf.output_rect
+                paint_order: bf.paint_order
+            })
+        }
+        return expanded
+    }
+    let included = Vec.filled<bool>(backdrop_regions.len(), false)
+    let changed = true
+    while changed {
+        changed = false
+        let idx: u64 = 0
+        while idx < backdrop_regions.len() {
+            if !included[idx] {
+                let bf = backdrop_regions[idx]
+                let behind = false
+                for d in expanded.view_of() {
+                    if d.paint_order.0 < bf.paint_order.0
+                        || (d.paint_order.0 == bf.paint_order.0
+                            && d.paint_order.1 <= bf.paint_order.1)
+                    {
+                        if d.rect.touches_or_overlaps(bf.input_rect) {
+                            behind = true
+                            break
+                        }
+                    }
+                }
+                if behind {
+                    included[idx] = true
+                    expanded.push(DirtyEntry {
+                        rect: bf.output_rect
+                        paint_order: bf.paint_order
+                    })
+                    changed = true
+                }
+            }
+            idx += 1
+        }
+    }
+    expanded
+}
+
+/// Diffs two ordered retained-unit slices using common prefix/suffix matching
+/// and projects every changed/added/removed unit's bounds into viewport device
+/// pixels tagged with its paint-order key.
+///
+/// Removed/replaced old units are tagged at `(chunk_idx, prefix)` in
+/// `new_units`' paint-order coordinate space so a matched suffix containing a
+/// backdrop still expands soundly.
+priv fn append_diff_dirty_rects(
+    old_units: Vec<RetainedSceneUnit>,
+    new_units: Vec<RetainedSceneUnit>,
+    chunk_idx: u64,
+    origin_x: f32,
+    origin_y: f32,
+    dev_w: u32,
+    dev_h: u32,
+    move out: Vec<DirtyEntry>,
+) -> Vec<DirtyEntry> {
+    let min_len = std.num.min(old_units.len(), new_units.len())
+    let prefix: u64 = 0
+    while prefix < min_len && old_units[prefix] == new_units[prefix] {
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    while suffix < (min_len - prefix)
+        && old_units[old_units.len() - 1 - suffix] == new_units[new_units.len() - 1 - suffix]
+    {
+        suffix += 1
+    }
+    let old_end = old_units.len() - suffix
+    let new_end = new_units.len() - suffix
+    let old_idx = prefix
+    while old_idx < old_end {
+        push_unit_dirty(old_units[old_idx], prefix, chunk_idx, origin_x, origin_y, dev_w, dev_h, mut out)
+        old_idx += 1
+    }
+    let new_idx = prefix
+    while new_idx < new_end {
+        push_unit_dirty(new_units[new_idx], new_idx, chunk_idx, origin_x, origin_y, dev_w, dev_h, mut out)
+        new_idx += 1
+    }
+    out
+}
+
+priv fn push_unit_dirty(
+    unit: RetainedSceneUnit,
+    paint_idx: u64,
+    chunk_idx: u64,
+    origin_x: f32,
+    origin_y: f32,
+    dev_w: u32,
+    dev_h: u32,
+    mut out: Vec<DirtyEntry>,
+) {
+    let b = match unit.bounds {
+        .Some(value) => value
+        .None => return
+    }
+    let shifted = ae.raster.Rect {
+        x0: b.x0 - origin_x
+        y0: b.y0 - origin_y
+        x1: b.x1 - origin_x
+        y1: b.y1 - origin_y
+    }
+    match PixelRect.from_device_rect(shifted, unit.paint_pad_px, dev_w, dev_h) {
+        .Some(pr) => out.push(DirtyEntry {
+            rect: pr
+            paint_order: (chunk_idx, paint_idx)
+        })
+        .None => {}
+    }
+}
+
+/// Returns `true` if any unit painted AFTER the animated unit has a
+/// `BackdropFilter` whose sample halo overlaps `dirty`, or has an unbounded
+/// command, so sprite composition cannot decompose `fg over (sprite over bg)`.
+priv fn has_later_backdrop_or_unbounded(
+    later_units: Vec<RetainedSceneUnit>,
+    dirty: PixelRect,
+    origin_x: f32,
+    origin_y: f32,
+) -> bool {
+    let doc_dirty = ae.raster.Rect {
+        x0: origin_x + dirty.x0.to_f32()
+        y0: origin_y + dirty.y0.to_f32()
+        x1: origin_x + dirty.x1.to_f32()
+        y1: origin_y + dirty.y1.to_f32()
+    }
+    for unit in later_units.view_of() {
+        if unit.has_backdrop_filter {
+            let b = match unit.bounds {
+                .Some(value) => value
+                .None => return true
+            }
+            let pad = unit.backdrop_pad_px.to_f32()
+            if (b.x1 + pad) > doc_dirty.x0
+                && (b.x0 - pad) < doc_dirty.x1
+                && (b.y1 + pad) > doc_dirty.y0
+                && (b.y0 - pad) < doc_dirty.y1
+            {
+                return true
+            }
+        } else if unit.bounds.is_none() {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a transform is a pure translation (unit linear part, finite
+/// translation) so a sprite can be repositioned without repainting it.
+priv fn is_pure_translation(tx: ae.raster.AffineTransform) -> bool {
+    std.f32.abs(tx.a - 1.0) <= 1e-6
+        && std.f32.abs(tx.b) <= 1e-6
+        && std.f32.abs(tx.c) <= 1e-6
+        && std.f32.abs(tx.d - 1.0) <= 1e-6
+        && std.f32.is_finite(tx.e)
+        && std.f32.is_finite(tx.f)
+}
+
+/// Copies overlapping pixels from `prev` shifted by `(-delta_x, -delta_y)`
+/// into a new buffer, leaving newly exposed strips zeroed for repaint.
+priv fn blit_shifted_pixels(
+    prev: ae.raster.Image,
+    delta_x: i32,
+    delta_y: i32,
+) -> Vec<u8> {
+    let w = prev.width.to_u64()
+    let h = prev.height.to_u64()
+    let dst = Vec.filled<u8>(prev.pixels.len(), 0)
+    if delta_x == 0 && delta_y == 0 {
+        dst = prev.pixels.clone()
+        return dst
+    }
+    let abs_x = abs_i32(delta_x).to_u64()
+    let abs_y = abs_i32(delta_y).to_u64()
+    let src_col = if delta_x > 0 { abs_x } else { 0 }
+    let dst_col = if delta_x < 0 { abs_x } else { 0 }
+    let copy_w = std.u64.saturating_sub(w, abs_x)
+    let src_row = if delta_y > 0 { abs_y } else { 0 }
+    let dst_row = if delta_y < 0 { abs_y } else { 0 }
+    let copy_h = std.u64.saturating_sub(h, abs_y)
+    if copy_w == 0 || copy_h == 0 {
+        return dst
+    }
+    let row_bytes = copy_w * 4
+    let src_stride = w * 4
+    let dst_stride = w * 4
+    let row: u64 = 0
+    while row < copy_h {
+        let s_off = (src_row + row) * src_stride + src_col * 4
+        let d_off = (dst_row + row) * dst_stride + dst_col * 4
+        let byte: u64 = 0
+        while byte < row_bytes {
+            dst[d_off + byte] = prev.pixels[s_off + byte]
+            byte += 1
+        }
+        row += 1
+    }
+    dst
+}
+
+/// Copies a rasterized sub-rectangle `patch` into `dst` at `rect`.
+priv fn copy_patch_into(
+    mut dst: Vec<u8>,
+    dst_w: u32,
+    patch: ae.raster.Image,
+    rect: PixelRect,
+) {
+    let pw = rect.width().to_u64()
+    let ph = rect.height().to_u64()
+    if pw == 0 || ph == 0 || patch.width != rect.width() || patch.height != rect.height() {
+        return
+    }
+    let dst_row_bytes = dst_w.to_u64() * 4
+    let src_row_bytes = pw * 4
+    let dst_x_off = rect.x0.to_u64() * 4
+    let row: u64 = 0
+    while row < ph {
+        let src_off = row * src_row_bytes
+        let dst_off = (rect.y0.to_u64() + row) * dst_row_bytes + dst_x_off
+        if dst_off + src_row_bytes > dst.len() || src_off + src_row_bytes > patch.pixels.len() {
+            break
+        }
+        let byte: u64 = 0
+        while byte < src_row_bytes {
+            dst[dst_off + byte] = patch.pixels[src_off + byte]
+            byte += 1
+        }
+        row += 1
+    }
+}
+
+priv fn abs_i32(value: i32) -> u32 {
+    if value < 0 {
+        let wide = 0 - value.to_i64()
+        wide.to_u32()
+    } else {
+        value.to_u32()
+    }
+}
+
+test "non rounded paths remain untouched by optimizer" {
+    let b = ae.raster.Path.builder()
+    b.move_to(2.0, 2.0)?
+    b.line_to(40.0, 12.0)?
+    b.line_to(14.0, 38.0)?
+    b.close()
+    let original = ae.raster.DisplayCommand.FillPath {
+        path: b.finish()
+        fill_rule: ae.raster.FillRule.NonZero
+        color: ae.raster.LinearColor.BLACK
+        clip: .None
+    }
+    let out = Vec.new<ae.raster.DisplayCommand>()
+    optimize_command(original.clone(), mut out)
+    assert out.len() == 1
+    assert out[0] == original
+}
+
+test "viewport backdrop expansion respects paint order and scroll" {
+    let bf = BackdropRegion {
+        input_rect: PixelRect.new(0, 0, 40, 40)
+        output_rect: PixelRect.new(8, 8, 32, 32)
+        paint_order: (1, 0)
+    }
+    let regions = Vec.new<BackdropRegion>()
+    regions.push(bf)
+    // A dirty unit painted on top of the backdrop does not expand it.
+    let top_dirty = Vec.new<DirtyEntry>()
+    top_dirty.push(DirtyEntry { rect: PixelRect.new(4, 4, 12, 12), paint_order: (2, 0) })
+    let expanded_top = expand_dirty_for_backdrops(move top_dirty, regions.clone(), false)
+    assert expanded_top.len() == 1
+    // A dirty unit behind the backdrop inside its input halo expands it.
+    let behind = Vec.new<DirtyEntry>()
+    behind.push(DirtyEntry { rect: PixelRect.new(4, 4, 12, 12), paint_order: (0, 3) })
+    let expanded_behind = expand_dirty_for_backdrops(move behind, regions.clone(), false)
+    assert expanded_behind.len() == 2
+    assert expanded_behind[1].rect == bf.output_rect
+    assert expanded_behind[1].paint_order == bf.paint_order
+    // Scrolling always repaints every backdrop output rectangle.
+    let none = Vec.new<DirtyEntry>()
+    let scrolled = expand_dirty_for_backdrops(none, regions, true)
+    assert scrolled.len() == 1
+    assert scrolled[0].rect == bf.output_rect
+
+    let unit = RetainedSceneUnit {
+        key: 1
+        bounds: .Some(ae.raster.Rect.new(0.0, 0.0, 60.0, 60.0)?)
+        paint_pad_px: 2
+        backdrop_pad_px: 6
+        has_backdrop_filter: true
+    }
+    let (bounded, collected) = collect_backdrop_regions(
+        [((1, 0), unit)],
+        0.0,
+        0.0,
+        100,
+        100,
+    )
+    assert bounded
+    assert collected.len() == 1
+    assert collected[0].input_rect == PixelRect.new(0, 0, 66, 66)
+    let unbounded = RetainedSceneUnit {
+        key: 2
+        bounds: .None
+        paint_pad_px: 0
+        backdrop_pad_px: 0
+        has_backdrop_filter: true
+    }
+    let (ok, empty) = collect_backdrop_regions([((0, 0), unbounded)], 0.0, 0.0, 100, 100)
+    assert !ok
+    assert empty.is_empty()
+}
+
+test "viewport scene diff marks only changed units" {
+    let rect_a = ae.raster.Rect.new(10.0, 10.0, 30.0, 30.0)?
+    let rect_b = ae.raster.Rect.new(50.0, 10.0, 70.0, 30.0)?
+    let rect_c = ae.raster.Rect.new(90.0, 10.0, 110.0, 30.0)?
+    let a = RetainedSceneUnit {
+        key: 1
+        bounds: .Some(rect_a)
+        paint_pad_px: 0
+        backdrop_pad_px: 0
+        has_backdrop_filter: false
+    }
+    let b = RetainedSceneUnit {
+        key: 2
+        bounds: .Some(rect_b)
+        paint_pad_px: 0
+        backdrop_pad_px: 0
+        has_backdrop_filter: false
+    }
+    let c = RetainedSceneUnit {
+        key: 3
+        bounds: .Some(rect_c)
+        paint_pad_px: 0
+        backdrop_pad_px: 0
+        has_backdrop_filter: false
+    }
+    let old_units: Vec<RetainedSceneUnit> = [a, b]
+    let new_units: Vec<RetainedSceneUnit> = [a, c]
+    let out = Vec.new<DirtyEntry>()
+    let dirty = append_diff_dirty_rects(old_units, new_units, 0, 0.0, 0.0, 200, 200, move out)
+    // b removed at prefix index 1 and c added at index 1; prefix a is clean.
+    assert dirty.len() == 2
+    assert dirty[0].rect == PixelRect.new(50, 10, 70, 30)
+    assert dirty[0].paint_order == (0, 1)
+    assert dirty[1].rect == PixelRect.new(90, 10, 110, 30)
+    assert dirty[1].paint_order == (0, 1)
+    // Identical scenes produce zero damage.
+    let out2 = Vec.new<DirtyEntry>()
+    let same: Vec<RetainedSceneUnit> = [a, c]
+    let none = append_diff_dirty_rects(same.clone(), same, 0, 0.0, 0.0, 200, 200, move out2)
+    assert none.is_empty()
+    // Sprite eligibility: a later overlapping backdrop or unbounded unit
+    // forces fallback; an offscreen backdrop does not.
+    let glass = RetainedSceneUnit {
+        key: 9
+        bounds: .Some(ae.raster.Rect.new(45.0, 0.0, 80.0, 40.0)?)
+        paint_pad_px: 0
+        backdrop_pad_px: 4
+        has_backdrop_filter: true
+    }
+    let dirty_rect = PixelRect.new(50, 10, 70, 30)
+    let later = Vec.new<RetainedSceneUnit>()
+    later.push(glass)
+    assert has_later_backdrop_or_unbounded(later.clone(), dirty_rect, 0.0, 0.0)
+    let far = RetainedSceneUnit {
+        key: 10
+        bounds: .Some(ae.raster.Rect.new(150.0, 0.0, 190.0, 40.0)?)
+        paint_pad_px: 0
+        backdrop_pad_px: 0
+        has_backdrop_filter: true
+    }
+    let later_far = Vec.new<RetainedSceneUnit>()
+    later_far.push(far)
+    assert !has_later_backdrop_or_unbounded(later_far, dirty_rect, 0.0, 0.0)
+}
+
+test "viewport blit shift and patch copy preserve pixels" {
+    let pixels = Vec.new<u8>()
+    let value: u8 = 1
+    while value <= 16 {
+        pixels.push_byte(value)
+        pixels.push_byte(0)
+        pixels.push_byte(0)
+        pixels.push_byte(255)
+        value += 1
+    }
+    let image = match ae.raster.Image.new(4, 4, move pixels) {
+        .Ok(value) => value
+        .Err(error) => {
+            assert false
+            return
+        }
+    }
+    let shifted = blit_shifted_pixels(image.clone(), 1, 0)
+    // Scrolling right by one device pixel moves previous x=1 to new x=0 and
+    // leaves the exposed right column zeroed for repaint.
+    assert shifted[0] == image.pixels[4]
+    assert shifted[4] == image.pixels[8]
+    assert shifted[12] == 0
+    assert shifted[15] == 0
+    let patch = match ae.raster.Image.new(1, 1, std.bytes.of_str("abcd")) {
+        .Ok(value) => value
+        .Err(error) => {
+            assert false
+            return
+        }
+    }
+    let dst = Vec.filled<u8>(4 * 4 * 4, 0)
+    copy_patch_into(mut dst, 4, patch, PixelRect.new(2, 3, 3, 4))
+    assert dst[(3 * 4 + 2) * 4] == 'a'
+    assert dst[(3 * 4 + 2) * 4 + 3] == 'd'
+}
