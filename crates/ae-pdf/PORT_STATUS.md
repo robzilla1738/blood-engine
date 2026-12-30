@@ -19,6 +19,11 @@ Implemented beyond the Rust reference crate scope:
   consumes only the bounded decoded output; Image XObjects are still skipped).
   All outputs stay under `MAX_DECOMPRESSED_BYTES`; malformed data maps to
   typed `PdfError` values.
+- `CCITTFaxDecode`/`CCF` Group 3 1-D, Group 3 2-D mixed (T.4 line tags), and
+  Group 4 2-D (T.6 pass/horizontal/vertical modes, EOFB) fax decoding into
+  packed MSB-first 1-bit rows, honoring `/K`, `/Columns`, `/Rows`,
+  `/EndOfLine`, `/EncodedByteAlign`, `/EndOfBlock`, `/BlackIs1`, and
+  `/DamagedRowsBeforeError` (negative `/K` treated as Group 4).
 - Predictors: TIFF predictor 2 (1/2/4/8/16-bit horizontal differencing) and
   PNG predictors 10–15 (None/Sub/Up/Average/Paeth/optimum per-row tags).
 - Content extraction: `Tj`, `TJ`, `'`, `"`, `T*`, `Tf`, and `Do`; Form
@@ -48,8 +53,14 @@ Implemented beyond the Rust reference crate scope:
 Honest gaps:
 
 - Inline image pixels are not decoded and image XObjects are skipped for text
-  extraction; `JPXDecode`, `CCITTFaxDecode`, `JBIG2Decode`, `Crypt`, and other
-  filters outside the list above are still `Unsupported("filter")`.
+  extraction; `JPXDecode`, `JBIG2Decode`, `Crypt`, and other filters outside
+  the list above are still `Unsupported("filter")`.
+- `CCITTFaxDecode` returns packed 1-bit samples (rows padded to bytes, `1`
+  white unless `/BlackIs1`), not ColorSpace-converted pixels. T.6 2-D
+  extension codes are `Unsupported("ccitt extension")`; `/DamagedRowsBeforeError`
+  recovery only resynchronizes Group 3 streams with `/EndOfLine` and
+  `/EndOfBlock`; Group 3 mixed streams require the T.4 line tag bit after
+  each EOL; `/EncodedByteAlign` aligns after each row.
 - `DCTDecode` returns `ae-codec`'s canonical straight RGBA8 pixels (with the
   decoder's Exif-orientation handling), not ColorSpace-specific raw PDF image
   samples; there is no image pixel consumer in this crate yet.
@@ -64,10 +75,10 @@ Honest gaps:
   boundary; compressed or unusual length objects are rejected.
 - Encryption, linearization, and rendering are out of scope.
 
-Tests: 22 passing tests covering the original reference cases (updated where
+Tests: 26 passing tests covering the original reference cases (updated where
 filter/predictor rejection became supported behavior), generated xref-stream,
 object-stream, predictor, filter-chain, incremental/hybrid, indirect xref
 length, content/font/Form fixtures, inline image skipping, Standard/MacRoman
 encoding and indirect encoding dictionaries, direct and named/Form
-`/ActualText` properties, and DCT JPEG filter decode plus DCT Image XObject
-skipping.
+`/ActualText` properties, DCT JPEG filter decode plus DCT Image XObject skipping, and generated
+CCITT Group 3/4 fax fixtures plus libtiff-compatible G3/G4 strips.
