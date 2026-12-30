@@ -13,7 +13,7 @@ behavior.
 | `src/lib.rs` | `lib.blood` | Marker `CRATE_NAME` exported; public items live in the flat `ae.shell.headless` namespace as in the other Blood ports. |
 | `src/main.rs` | `main.blood` | CLI `run`, `render_command`, `serve_command`/`serve_text`, report helpers, request/JSON escaping, `parse_size`, and all 7 unit tests ported; the two `tests/cli.rs` integration cases are ported through `serve_text` and the in-process CLI path. `main()` returns the process exit status. |
 | `src/page_loader.rs` | `page_loader.blood` | `ResourceFailure`, `ResourceFailureReason`, `SubdocumentLoad`, `FilePageLoader` ported. The Rust `PageLoader` trait becomes the concrete `OpenedLoader` enum in `render_resources.blood`; service-using file reads declare `needs { std.sys.Fs }`. |
-| `src/net_loader.rs` | `net_loader.blood` | `FetchedDocument`, `NetworkError`, `NetworkPolicy`, `NetLoader`, all fetch/document/script/resolve/MIME/decode helpers, `fetch_for_script`, and all 5 Rust unit tests ported plus two adaptation tests (`script_header_allowed`, `document_fetch_rejects_bad_urls_without_network`). Network tests use `ae.net.ScriptedServer` for status, redirect, charset, and MIME checks. |
+| `src/net_loader.rs` | `net_loader.blood` | `FetchedDocument`, `NetworkError`, `NetworkPolicy`, `NetLoader`, all fetch/document/script/resolve/MIME/decode helpers, `fetch_for_script`, and all 5 Rust unit tests ported plus four adaptation tests (`script_header_allowed`, bad-URL rejection without network, `system_tls_entropy_seeds` independence, and `open_with_seeds` entropy storage). `NetLoader.open`/`open_with_seeds` seed the ordered client, prefetch workers, script fetch, and subdocuments with OS TLS entropy drawn from `std.sys.Random`; `render_url` seeds `RenderOptions.tls_entropy_seeds` through `RenderOptions.with_system_entropy`. Network tests use `ae.net.ScriptedServer` for status, redirect, charset, and MIME checks. |
 | `src/render.rs` | `render.blood`, `render_resources.blood`, `render_layout.blood`, `png.blood` | Public options/types/errors/live frame, render entry points, stylesheet collection, fonts, images, layout, paint style keying, glyph text provider, selection, reftest wait, scroll clamping, nested-frame child rasterization, and the deterministic PNG encoder ported. Render uses the window's live `RuntimeDomHost` document after script execution, installs the host-driven `fetch()` queue, loads dynamically inserted external classic scripts through the active loader, fires trusted `DOMContentLoaded`/`load`, then pumps animation frames. Unit tests plus static fixture probes ported in `render_tests.blood` and `golden_tests.blood` (including XHTML script, inline rAF paint, opacity transition/reftest-wait, script-built list, decoration face offsets, and the 32-frame animation-loop single-cascade invariant); nested-frame and WPT reftest cases in `replaced_tests.blood` and `wpt_render_tests.blood`. |
 | `src/web_animation_paint.rs` | `web_animation_paint_tests.blood` | Test ported directly: paused property-indexed `backgroundColor` keyframes interpolate and resolve `currentColor` into inline style so script `getComputedStyle(ref).backgroundColor` copies the same pixels as `color-mix`. |
 | `package.blood` | — | Adds `ae-js-vm` as a direct dependency so host-side geometry/computed-style tests can call `ae.js.vm.DomHost` methods (`bounding_client_rect`, `client_rects`, `computed_property_value`) returned by `ae.runtime.RuntimeDomHost`. |
@@ -77,10 +77,12 @@ behavior.
      `scripted_dom_tests.blood`/`replaced_tests.blood`/`shadow_render_tests.blood`.
    Remaining script-dependent gaps are listed below (synchronous layout-backed
    geometry and cascade-aware `getComputedStyle` for arbitrary scripted reads,
-   `Element.animate` timeline playback beyond explicit seeks, and cross-realm
-   frame `contentWindow`). CSS transition lifecycle/`transitionend` events are
-   dispatched into the realm by `ae-runtime`, and text-only snapshot updates
-   avoid per-frame restyling. `document.fonts` keeps one `FontFaceSet` per
+   and `Element.animate` timeline playback beyond explicit seeks). Nested
+   frame `contentDocument`/`contentWindow.document` access and parent
+   `load` dispatch are wired through `ae.runtime.WindowProxy.install_nested_frame_documents`
+   / `frame_document_html` for loaded `iframe`/`object` children. CSS transition
+   lifecycle/`transitionend` events are dispatched into the realm by
+   `ae-runtime`, and text-only snapshot updates avoid per-frame restyling. `document.fonts` keeps one `FontFaceSet` per
    document; its `ready` promise stays pending until the rendering update
    settles it after layout, with host layout-backed `offset*`/rect geometry
    bound into the realm before microtasks run. `Element.animate` samples
@@ -112,33 +114,40 @@ behavior.
     script evaluation, and geometry getters (`getBoundingClientRect`,
     `offset*`, `client*`) are bound from host layout only at font-settlement
     time (enough for `document.fonts.ready` layout checks) rather than on every
-    scripted read, because the realm cannot call the host layout/view
-    synchronously during evaluation. This still blocks layout-backed
+    scripted read. The current `ae-js-vm` tree has no synchronous layout-query
+    host handler API to wire (the layout-query work is tracked separately in
+    the VM package), so this still blocks layout-backed
     `document.elementFromPoint` assertions and arbitrary script-time geometry.
     Closed-shadow hit retargeting is covered host-side by `ae-runtime`'s hit
     test suite and the closed script root painting case is ported in
     `shadow_render_tests.blood`.
-  - **Frame `contentWindow`/`contentDocument` and frame `load` event bridging
-    are not available to script.** Parent scripts cannot synchronously read or
-    mutate a child document during evaluation; child documents are still loaded
-    and rasterized at their viewport size for static `iframe`/`object` content
-    (including `srcdoc`, file, and HTTP sources and display toggles), and child
-    classic scripts run in their own render pass. Parent `f.onload` handlers
-    for nested browsing contexts are not dispatched.
+  - **Nested frame script bridge is a document-mutation bridge, not a full
+    child realm.** Loaded `iframe`/`object` children (including `srcdoc`, file,
+    and HTTP sources) expose script-visible `contentDocument` and
+    `contentWindow.document` backed by an arena `DOMParser` child document;
+    parent `f.onload` handlers are dispatched before the document `load` event,
+    mutations made through those properties are serialized back into the
+    child rasterization input, and `f.style.display` toggles are preserved.
+    Child classic scripts still execute in the child document's own render
+    pass, and `contentWindow` exposes only `{document}` (no child `Window`
+    navigator/location/event APIs or cross-origin isolation).
   - **XHTML is imported and walked for scripts** rather than streamed
     incrementally at each end tag.
 - **Network prefetch is bounded-parallel.** `NetLoader.prefetch` splits uncached
   resolved keys round-robin into at most `NetworkPolicy.workers()` buckets and
   fetches each bucket sequentially on its own dedicated worker thread with its
-  own `ae.net.HttpClient`, then merges results into the shared page cache. The
-  worker-thread service row `std.sys.Threads` is now part of the public render
-  entry points and their tests. `render_url` document fetches acquire OS TLS
-  entropy (`fetch_document_with_entropy`) so the live `https://example.com/`
-  render case works; subresource HTTPS loads through `NetLoader.open` still use
-  the unseeded client until their callers can provide `std.sys.Random`.
-  `NetLoader.fetch_for_script` is wired into the headless render path through
-  `OpenedLoader.fetch_for_script`; the header-filter helper
-  `script_header_allowed` is ported and tested and
+  own seeded `ae.net.HttpClient`, then merges results into the shared page
+  cache. The worker-thread service row `std.sys.Threads` is now part of the
+  public render entry points and their tests. `render_url` document fetches
+  acquire OS TLS entropy (`fetch_document_with_entropy`) and seed
+  `RenderOptions.tls_entropy_seeds` through `RenderOptions.with_system_entropy`
+  before rendering; `NetLoader.open` draws independent OS seeds for the ordered
+  client and each prefetch worker, `read_subdocument` uses the stored seed,
+  and `fetch_for_script` reuses the seeded client. Direct `render_html` callers
+  with an HTTPS `document_url` can pass seeds with
+  `RenderOptions.with_system_entropy`. `NetLoader.fetch_for_script` is wired
+  into the headless render path through `OpenedLoader.fetch_for_script`; the
+  header-filter helper `script_header_allowed` is ported and tested and
   `WindowProxy.set_fetch_handler_fn` still exposes the stateless VM transport.
 - **`:has-slotted` fixed in `ae-style`/`ae-render-tree`.** Bare
   `:has-slotted` now requires at least one flattened assigned node, functional
@@ -146,9 +155,16 @@ behavior.
   assigned nodes to match, and `ae-render-tree` flattening now follows
   `SlotAssignments.any_flattened` (including empty fallbacks). The three
   previously blocked `shadow_render` cases are now ported and passing.
-- **`@color-profile` resolution is not invoked.** `CollectedStyles.apply_color_profiles`
-  takes a pure callback and cannot call the service-using loader; sheets keep
-  authored colors without ICC rewriting.
+- **`@color-profile` resolution uses pre-fetched ICC bytes.** `ae-runtime`
+  adds `CollectedStyles.color_profile_sources` and
+  `CollectedStyles.apply_color_profiles_from_bytes`; the headless
+  `OpenedLoader.collect_sheets` prefetches each profile through the file or
+  network loader, parses it with `ae.codec.parse_icc_profile`, and rewrites
+  literal `color(--name ...)` declarations to ICC-computed sRGB. Both file and
+  network paths are covered by tests using the synthetic swapped-colorant ICC
+  fixture. The runtime's pure `FileDocumentView` stylesheet methods still use
+  the documented offline/NoLoader adaptation (external profile URLs require a
+  capability-holding loader).
 - **Raster fractional coverage.** `ae.raster` now rasterizes fractional flat
   edges with the same coverage as the Rust golden generator; all three
   committed goldens (`inline`, `block`, `flex-grid`) match byte-for-byte and the
@@ -174,26 +190,29 @@ behavior.
 
 ## Tests
 
-`blood test crates/ae-shell-headless` runs **183 passing tests plus 1 skipped
+`blood test crates/ae-shell-headless` runs **188 passing tests plus 1 skipped
 maintenance helper**. All 162 Rust reference `#[test]`/`#[ignore]` functions
 are represented here (some renamed or adapted as noted; `regenerate_goldens`
 matches upstream `#[ignore]` with an `@skip` helper). The higher Blood count
 comes from splitting the single 100-app top-sites test into 20 batches (+19),
-adding two `net_loader` adaptation tests, adding one nested-frame child-viewport
-test, and keeping the maintenance helper as an `@skip` test.
+adding four `net_loader` adaptation tests, adding two `@color-profile` tests
+(file and network), adding one nested-frame `contentWindow`/load-event test,
+and keeping the maintenance helper as an `@skip` test.
 
 - 9 CLI tests (`main.blood`): the 7 `src/main.rs` unit tests plus the two
   active `tests/cli.rs` cases (serve JSON-RPC lines via `serve_text` and binary
   value/error output; the two `#[ignore]` macOS WindowServer tests are omitted
   like upstream), including unbound-identifier `ReferenceError` rejection.
-- 7 net-loader tests (`net_loader.blood`): all 5 Rust tests plus two adaptation
-  tests (`script_header_allowed`, bad-URL rejection without network).
-- 29 render pipeline/static probe tests in `render_tests.blood`: the complete
+- 9 net-loader tests (`net_loader.blood`): all 5 Rust tests plus four
+  adaptation tests (`script_header_allowed`, bad-URL rejection without network,
+  `system_tls_entropy_seeds` independence, and `open_with_seeds` entropy
+  storage).
+- 30 render pipeline/static probe tests in `render_tests.blood`: the complete
   `src/render.rs` suite plus the direct `font_ready` loaded/missing-face
   settlement and paint case (including the XHTML inline script, inline rAF
   paint, opacity transition/`transitionend`, script-built element list,
-  decoration face offsets, and 32-frame animation-loop tests asserting one
-  style build and final label/fade pixels), the exact committed-golden
+  decoration face offsets, `@color-profile` ICC rewriting, and 32-frame
+  animation-loop tests asserting one style build and final label/fade pixels), the exact committed-golden
   comparison for block/inline/flex-grid, hello ink-column probes, family-list
   layout/paint probes, and the skipped `regenerate_goldens` maintenance
   helper.
@@ -215,15 +234,15 @@ test, and keeping the maintenance helper as an `@skip` test.
   module-script skipping, live shadow `StyleSheetList`/`CSSStyleSheet`
   identity/disabling, `window.onload` style mutation, and deferred/dynamic
   external classic script loading.
-- 10 network integration tests in `network_tests.blood`: failed subresource
+- 11 network integration tests in `network_tests.blood`: failed subresource
   reporting, document error classification, hanging-resource deadline, document
   timeout, concurrent bounded prefetch (worker pool observing real loopback
   in-flight bounds and request counts), scripted style mutation with
   stylesheet/script order, post-script prefetch budget refresh (dynamic `img`
   insertion), script `fetch()` HTTP error and redirect/CORS rejection handling,
   external page CSS/script/image/font loading through the CLI and renderer,
-  and the live external `https://example.com/` render (requires network
-  access).
+  HTTP `@color-profile` ICC profile loading, and the live external
+  `https://example.com/` render (requires network access).
 - 2 WPT reftest tests in `wpt_render_tests.blood`: selection highlight
   reference match and filters under `will-change: opacity` reference pixel.
 - 20 top-sites batch tests in `driver_tests.blood` (100 synthetic web apps
@@ -233,10 +252,10 @@ test, and keeping the maintenance helper as an `@skip` test.
 - 17 shadow render tests in `shadow_render_tests.blood` (static/shadow-tree
   cases including the three `:has-slotted` cases, the closed script root
   painting case, and the host-adapted generated-text/dynamic-rules case).
-- 6 replaced-content tests in `replaced_tests.blood` (static cases, scripted
+- 7 replaced-content tests in `replaced_tests.blood` (static cases, scripted
   CSSOM `content` and textarea `appendChild` branches, nested `iframe`/`object`
-  child viewport rasterization for `src`/`data`/`srcdoc`, and display-change
-  rasterization).
+  child viewport rasterization for `src`/`data`/`srcdoc`, display-change
+  rasterization, and scripted `f.onload` + `contentWindow.document` mutation).
 - 3 focus tests in `focus_tests.blood`, 3 fieldset tests in
   `fieldset_tests.blood`, 1 control test in `control_tests.blood`, 1 CSSOM view
   test in `cssom_view_tests.blood`, 2 declarative shadow stylesheet tests in
@@ -281,7 +300,6 @@ test, and keeping the maintenance helper as an `@skip` test.
   by the external network-page font-face test and media system-font tests; the
   Ahem glyph-size comparison is not ported.
 - `replaced_elements`: `nested_iframe_and_object_preserve_child_dom_across_display_change`
-  is adapted host-side (display-change child rasterization); its scripted
-  `f.onload` + `contentWindow.document` mutation is not ported because parent
-  scripts cannot synchronously cross into the child realm, and parent nested
-  frame `onload` dispatch remains an arena gap.
+  is covered host-side for display-change child rasterization, and the scripted
+  `f.onload` + `contentWindow.document` mutation case is ported in
+  `replaced_tests.blood` through the runtime frame bridge.
