@@ -83,7 +83,7 @@ typedef struct {
     void *pool;
 } ae_pool;
 
-static _Thread_local char ae_error_text[768];
+static _Thread_local char ae_error_text[8192];
 
 static inline void *ae_obj(uint64_t raw) {
     return (void *)(uintptr_t)raw;
