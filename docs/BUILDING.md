@@ -3,7 +3,9 @@
 Blood Engine 0.1.0 is a standalone Blood workspace (`blood-engine/`). You do
 **not** need Cargo, rustc, or a Rust build to check, test, or inspect the Blood
 tree. The Rust workspace at the repository root is only the reference
-implementation and is not modified by Blood Engine.
+implementation and is not modified by Blood Engine; its
+[`README.md`](../../README.md) links to this Blood Engine edition and keeps the
+Rust build instructions separate.
 
 ## Requirements
 
@@ -75,9 +77,9 @@ Expected results for the recorded 0.0.26 snapshot:
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test` | `4,077 passed, 0 failed, 0 refused, 3 skipped` (`picked=4077 executed=4077 passed=4077 failed=0 skipped=3 refused=0`) |
+| `blood test` | `4,118 passed, 0 failed, 0 refused, 3 skipped` (`picked=4118 executed=4118 passed=4118 failed=0 skipped=3 refused=0`) |
 | `blood test fuzz --fuzz 8` | picked=7 executed=7 passed=7 failed=0 skipped=24 refused=0 — 7 seeded targets × 8 cases; 24 non-seeded tests skipped in fuzz mode |
-| `blood lint` | Exit 1 with 0 errors, 885 warnings, 1,058 advice (deferred debt, not a build failure) |
+| `blood lint` | Exit 1 with 0 errors, 881 warnings, 1,218 advice (deferred debt, not a build failure) |
 
 See [TESTING.md](TESTING.md) for scoped commands, fuzz details, and the lint
 policy, and [STATUS.md](STATUS.md) for the full snapshot.
@@ -107,10 +109,15 @@ blood-engine/
   - `ae-jit`: depends on `ae-codegen`, `ae-gc`, `ae-js-bytecode`,
     `ae-js-syntax`, `ae-js-vm`.
   - `ae-shell`: includes `Dep { name: "ae-appkit", allow_ffi: true }`.
-  - `ae-gpu`: declares Metal bridge symbols, `c_sources: ["metal_bridge.c"]`,
-    and macOS `libs`/`frameworks`; its portable `Device` needs no capability,
-    while native `MetalDevice` entry points require a consumer root with
-    `allow_ffi: true` and `provide { ae.gpu.MetalFfi }`.
+  - `ae-gpu`: declares the Metal bridge symbols, `c_sources: ["metal_bridge.c"]`,
+    and macOS `libs`/`frameworks`. Portable `Device` and the explicit native
+    `MetalDevice` APIs carry `needs { MetalFfi }`, so consuming packages grant
+    `Dep { name: "ae-gpu", allow_ffi: true }` and test/`main` roots provide
+    `ae.gpu.MetalFfi`; the pure-Blood `software.blood` core remains for the
+    Vulkan portability path and helper tests, and native Vulkan FFI is absent.
+    `ae-raster`, `ae-compositor`, `ae-webgpu`, and `ae-paint` grant
+    `allow_ffi: true` on `ae-gpu`; `ae-shell` grants it on `ae-gpu`,
+    `ae-raster`, `ae-compositor`, and `ae-paint`.
   - `ae-appkit`: declares FFI symbols, `c_sources: ["appkit_bridge.c"]`, and
     macOS `libs`/`frameworks`.
   - `ae-embed-ffi`: declares exported `aux_engine_abi_version`,
@@ -180,7 +187,7 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not the repository root or a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
-  1,943 warnings/advice findings. Exit 1 on findings is Blood's
+  2,099 warnings/advice findings. Exit 1 on findings is Blood's
   lint behavior; see [TESTING.md](TESTING.md#lint-status). Tests and checks are
   not blocked by this.
 - **`blood test` cache counts** — a clean store executes all tests; a warm store
@@ -190,10 +197,14 @@ the Blood Engine verification runner and does not build Blood packages. Use
   the `allow_ffi: true` edge (`ae-shell` in this workspace) and on macOS builds;
   other hosts return typed unavailable errors rather than pretending a window
   exists.
-- **Native Metal on macOS** — `ae-gpu`'s portable `Device` stays on the pure-Blood
-  software core. To use `MetalDevice`, depend on `ae-gpu` with
-  `allow_ffi: true` and provide `ae.gpu.MetalFfi`; other hosts return
-  `BackendUnavailable`.
+- **Native Metal on macOS** — `ae-gpu`'s portable `Device` routes its Metal
+  backend through the native `MetalDevice` driver in-tree on macOS arm64 when
+  `ae.gpu.MetalFfi` is provided. To call it directly, depend on `ae-gpu` with
+  `allow_ffi: true` and provide `ae.gpu.MetalFfi` (the workspace does this for
+  `ae-raster`/`ae-compositor`/`ae-webgpu`/`ae-paint`/`ae-shell` test and `main`
+  roots); other hosts return `BackendUnavailable`. The pure-Blood
+  `software.blood` core is retained for the Vulkan portability path and helper
+  tests; native Vulkan FFI is absent.
 - **Do not add `Cargo.toml`/Rust code to this tree.** Rust files belong to the
   reference workspace at the repository root; Blood Engine changes stay in
   `.blood`, `package.blood`, `workspace.blood`, or docs/fixtures.

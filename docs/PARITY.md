@@ -13,11 +13,13 @@ reference limits carry over unless noted here.
 
 ## ae-js-vm: the partial crate
 
-`ae-js-vm` (`ae.js.vm`, 152 tests) is the only crate marked **Partial**. It
+`ae-js-vm` (`ae.js.vm`, 166 tests) is the only crate marked **Partial**. It
 replaces Rust's NaN-boxed values and moving GC cells with a typed `JsValue`
 enum and `Vec` arenas, and uses explicit `fails` values instead of panics. The
 full module map is in
-[`../crates/ae-js-vm/PORT_STATUS.md`](../crates/ae-js-vm/PORT_STATUS.md).
+[`../crates/ae-js-vm/PORT_STATUS.md`](../crates/ae-js-vm/PORT_STATUS.md); that
+file's verification snapshot still records the earlier 152-test checkpoint,
+while the current tree runs 166 tests.
 
 ### Implemented (arena interpreter and extensions)
 
@@ -47,22 +49,40 @@ full module map is in
   with `String.prototype` dispatch through those symbols.
 - **Promises, generators, and async:** Promise constructor/resolve/reject/then/
   catch/finally/all/race/allSettled/any with thenable adoption, resolver/
-  finally callbacks, pending-input combinators, microtask drain; sync/async
-  generators (`GeneratorStart`, `Yield`, `yield*` sync delegation,
-  `next`/`return`/`throw`, iterator/asyncIterator protocols), async functions
-  with `Await` suspension/continuations, async generators, async-from-sync
-  iterators, and `for await`.
+  finally callbacks, pending-input combinators, microtask drain; Promise
+  `@@species` getter, species-derived `.then`/`.catch`/`.finally`, static
+  combinators using the receiver constructor prototype, constructor-prototype
+  derived promises, and `class extends Promise` subclass prototypes; sync/async
+  generators (`GeneratorStart`, `Yield`, `next`/`return`/`throw`,
+  iterator/asyncIterator protocols), async functions with `Await` suspension/
+  continuations, async generators, async-from-sync iterators, and `for await`
+  `GetAsyncIterator`/`Await` stepping. Async-generator `yield*` acquires async
+  iterators, awaits delegated next/return/throw results and yielded values,
+  forwards return/throw, and catches delegated rejection; `IterClose` invokes
+  iterator `return()` on loop abort and `unwind_to`/`finally` records route
+  abrupt completions through pending finally handlers.
 - **Proxy and Reflect:** `Proxy` traps for get/set/has/deleteProperty/ownKeys/
   getOwnPropertyDescriptor/defineProperty/getPrototypeOf/setPrototypeOf/
   isExtensible/preventExtensions/apply/construct, forwarding,
   `Proxy.revocable`/revoker binding, and the `Reflect` namespace; core property
   operations route through traps and callable/constructable proxies participate
-  in call/construct.
+  in call/construct. Fundamental invariants are enforced for non-configurable
+  data/accessor properties, target extensibility, ownKeys completeness,
+  descriptor compatibility, prototype invariants, and trap-returned
+  extensibility agreement.
 - **Modules:** module graph prepare/compile/link/evaluate with per-module
-  environments and `import.meta`, live import binding cells, namespace objects
-  (sorted keys, null prototype, live accessors), top-level await and dependency
-  ordering, cycle TDZ, JSON/text/bytes module defaults, dynamic `import()` graph
-  extension through loaders, and `with { type }` attributes.
+  environments and `import.meta` (including `import.meta.resolve`), live import
+  binding cells, namespace objects (sorted keys, null prototype, live
+  accessors), top-level await and dependency ordering, cycle TDZ, JSON/text/
+  bytes module defaults, dynamic `import()` graph extension through loaders/
+  module data maps (`set_module_byte_data`/text/json/source, `clear_module_data`,
+  `prepare_graph_with_data`), `with { type }` attributes, `import defer * as ns`
+  and dynamic `import.defer()` lazy `[object Deferred Module]` namespaces
+  (evaluate on get/has/descriptor access, re-export chains, shared evaluation
+  errors), and source-phase `<module source>` imports returning cached
+  `%AbstractModuleSource%` instances (host `$262.AbstractModuleSource` preferred,
+  internal `[object ModuleSource]` fallback); dynamic `import.source` supports
+  `<module source>` only.
 - **WebAssembly JS API:** `WebAssembly.validate/compile/instantiate`, `Module`
   exports/imports/customSections, `Instance` exports with JS↔Wasm conversions,
   `Memory` buffer/grow, `Table`, `Global`, imported memory/table/global/function
@@ -70,16 +90,22 @@ full module map is in
   `ae-wasm`.
 - **WebCrypto:** brand-checked `crypto`/`crypto.subtle` over
   `ae.storage.crypto`: SHA-1/256/384/512 digest, HMAC, AES-GCM/CBC/CTR/KW,
-  HKDF/PBKDF2, ECDSA P-256/P-384/P-521, ECDH, RSA-OAEP/PSS/PKCS1-v1_5,
+  HKDF/PBKDF2, ECDSA P-256/P-384/P-521, ECDH, RSA-OAEP/PSS/PKCS1_v1_5,
   Ed25519, X25519, `raw`/`jwk`/`spki`/`pkcs8` import/export, `generateKey`,
   `sign`/`verify`, `encrypt`/`decrypt`, `deriveBits`/`deriveKey`,
-  `wrapKey`/`unwrapKey`, `getRandomValues`, and `randomUUID`.
+  `wrapKey`/`unwrapKey` (AES-KW, AES-GCM, AES-CBC, AES-CTR, RSA-OAEP),
+  `getRandomValues`, and `randomUUID`; JWK metadata validation
+  (`kty`/`alg`/`use`/`key_ops`/`ext`) and secret JWK export metadata are
+  implemented.
 - **Intl and Temporal:** `Intl.getCanonicalLocales`, `Intl.Locale`,
   `Intl.PluralRules`, `Collator`, `DateTimeFormat`, `NumberFormat`,
   `ListFormat`, `RelativeTimeFormat`, `DisplayNames`, `DurationFormat`, and
   `Segmenter` over CLDR 49 tables; `Temporal` `Duration`, `Instant`,
   `PlainDate`/`PlainTime`/`PlainDateTime`/`PlainYearMonth`/`PlainMonthDay`,
-  `ZonedDateTime`, `TimeZone`, and `Now`.
+  `ZonedDateTime`, `TimeZone`, and `Now`. `Intl.Collator.prototype.compare`,
+  `Intl.NumberFormat.prototype.format`, and `Intl.DateTimeFormat.prototype.format`
+  are accessor getters returning cached per-instance bound functions (with
+  legacy prototype-receiver compatibility for ported tests).
 - **Browser-adjacent helpers:** `structuredClone` (Date, RegExp, boxed
   primitives, Error, Map/Set, ArrayBuffer/typed arrays/DataView cloning,
   ArrayBuffer transfer), `URL`/`URLSearchParams` over `ae.url`,
@@ -88,8 +114,28 @@ full module map is in
   `sessionStorage` and `Storage`, console record capture (drainable through
   `Realm.take_console_records`), timers (`run_due_timers`,
   `next_timer_deadline`), `performance.now`/`timeOrigin`, `queueMicrotask`,
-  `requestAnimationFrame`/`cancelAnimationFrame`, `Array[Symbol.species]`
-  getter, `WeakRef`/`FinalizationRegistry`, `Blob`/`File`, and `ShadowRealm`.
+  `requestAnimationFrame`/`cancelAnimationFrame`, `Array[Symbol.species]` and
+  array copy-with methods, `WeakRef`/`FinalizationRegistry` (with explicit
+  mark/sweep clearing unreachable WeakRef targets and invoking cleanup
+  callbacks), `Blob`/`File`, and `ShadowRealm`.
+- **Streams, fetch objects, and Web Animations basics:** pure-arena
+  `ReadableStream`/`WritableStream`/`TransformStream`, default controllers/
+  readers/writers, queuing strategies (`highWaterMark`/`size`), enqueue/close/
+  error, reader read/cancel/releaseLock/closed, writer write/close/abort/
+  releaseLock/ready/closed/desiredSize, promise serialization, `pipeTo`/
+  `pipeThrough`/`tee`, `values`/async iteration, and transform start/transform/
+  flush wiring; `Headers` (case-insensitive, sorted combined iteration,
+  validation, forEach/entries/keys/values/size), `Request`, `Response` (status/
+  statusText/ok/type/url/headers/body/clone/body mixin, static `json`/`error`/
+  `redirect`), Blob/File body integration with lazy `ReadableStream` bodies,
+  and `fetch()` over `HostFetchRequest`/`HostFetchResponse` via
+  `Realm.set_fetch_handler(fn(HostFetchRequest) -> Result<HostFetchResponse, str>)`;
+  `DocumentTimeline`/`AnimationTimeline`, `KeyframeEffect` timing/keyframe APIs,
+  `Animation` playback/timing/ready/finished/events, `EventTarget`
+  (`addEventListener`/`removeEventListener`/`dispatchEvent`, once/object
+  handleEvent), and `window`/`self`/`frames` global aliases with `EventTarget`
+  methods on `globalThis`. CSS layout/sampling/interpolation and real DOM
+  wrappers remain gaps.
 - **Pure DOM helper modules and JIT metadata:** host data types,
   `resolve_module_specifier`, 200-method `DomHost` trait with default bodies,
   DOM event/options/target-key helpers, traversal filter, namespace/equality
@@ -102,20 +148,19 @@ full module map is in
 
 These are calls that fail or surfaces that are absent rather than fake stubs:
 
-- **Generators/async limitations:** `yield*` delegation inside async
-  generators does not await delegated promises; Promise species constructor
-  lookup is not implemented (`Promise[@@species]` absent); `queueMicrotask`
-  continuation ordering is FIFO as implemented.
-- **Module edge cases:** `import defer * as ns` does not lazily evaluate on
-  namespace access (deferred edges skip evaluation, so accessing an
-  uninitialized deferred export throws ReferenceError); source-phase imports
-  reject everything except `<module source>`; dynamic-import byte/text loaders
-  work for bytes only when a host byte loader is installed; `import.meta.resolve`
-  is not installed; `eval('import.meta')` is a parser SyntaxError.
-- **Proxy invariant checking:** non-configurable property/target-extensibility
-  invariants and proxy-of-proxy revocation details are partial;
-  `getOwnPropertyDescriptor` invariants and `Proxy.revocable` brand edge cases
-  are simplified.
+- **Async disposal and microtask ordering:** async iteration disposal on abrupt
+  completion invokes an async iterator's `return()` but does not await the
+  returned promise before propagating the completion; async module/generator
+  rejection paths are exercised for direct TLA rejection and generator returns;
+  `queueMicrotask` continuation ordering is FIFO as implemented.
+- **Module edge cases:** source-phase imports reject everything except
+  `<module source>`; dynamic `import.source` supports `<module source>` only;
+  module data maps and `prepare_graph_with_data` are exposed on `Realm`, but
+  the Rust `ae-testing` test262 executor has not been rewired to call them;
+  `eval('import.meta')` remains a parser SyntaxError.
+- **Proxy invariant checking:** invariants are enforced for the common traps;
+  proxy-of-proxy revocation edge cases and some exotic target descriptor corner
+  cases remain simplified.
 - **WebAssembly:** imported JS functions are rejected with explicit `TypeError`
   (stateless `HostFunc` cannot capture the JS callback); `ae.wasm.Instance`
   cannot be stored in a `std.hot` box because it holds `HostFunc` closures, so
@@ -126,19 +171,22 @@ These are calls that fail or surfaces that are absent rather than fake stubs:
 - **WebCrypto:** default per-realm CSPRNG is deterministically seeded from realm
   state because `std.sys.Random` capabilities cannot be propagated through
   `call_crypto_native`; embedders/tests can seed with
-  `Interp.seed_crypto_random()`. `wrapKey`/`unwrapKey` support AES-KW only; RSA
-  key sizes/exponents follow storage limits; JWK optional metadata checks are
-  omitted.
+  `Interp.seed_crypto_random()`. `wrapKey`/`unwrapKey` support AES-KW plus
+  AES-GCM/AES-CBC/AES-CTR/RSA-OAEP; RSA key sizes/exponents follow storage
+  limits; JWK import validates `kty`/`alg`/`use`/`key_ops`/`ext`, RSA canonical
+  exponents and multi-prime forms, but JWK export metadata (`alg`/`ext`/
+  `key_ops`) is emitted only for secret keys (public/private RSA/EC export
+  metadata omitted to preserve existing ported tests).
 - **Intl/Temporal:** deterministic English/Western subset rather than full CLDR
   catalogs; collation accent folding is Latin-only; `DateTimeFormat` uses
   ISO Gregorian/UTC fallback for named zones; number/currency/unit names are
   common subsets; `DisplayNames` short/dialect names simplified;
   `DurationFormat` per-unit display options/`formatToParts` missing;
-  `RelativeTimeFormat.formatToParts` simplified; `Segmenter` segmentation is
-  ASCII-oriented; Collator/NumberFormat/DateTimeFormat `format`/`compare` are
-  prototype methods rather than bound accessor functions; Temporal is ISO
-  Gregorian/fixed-offset with `since`/`until` rounding options ignored and fixed
-  duration conversions.
+  `RelativeTimeFormat.formatToParts` simplified; `Segmenter` word/sentence
+  segmentation is ASCII-oriented; bound accessor getters keep legacy
+  prototype-property leniency for existing tests (a prototype getter may return
+  the last bound function); Temporal is ISO Gregorian/fixed-offset with
+  `since`/`until` rounding options ignored and fixed duration conversions.
 - **Storage host:** `Realm.install_web_storage` installs in-memory arena-backed
   `localStorage`/`sessionStorage`; the generic `WebStorageHost` callback table
   is not retained (no trait objects), so embedder persistence, quota,
@@ -148,41 +196,49 @@ These are calls that fail or surfaces that are absent rather than fake stubs:
   `Realm.take_console_records`; `ConsoleHost` trait-object delivery is not
   possible, and `console.dir`/`table`/`group`/preview cycle formatting are
   partial.
-- **WeakRef/FinalizationRegistry:** GC collection is a no-op in the arena tier,
-  so cleanup callbacks never run and `WeakRef.deref` keeps returning its
-  target; registration/unregistration bookkeeping is real.
-- **Streams/DOM/platform:** `ReadableStream`/`WritableStream`/`TransformStream`
-  and `fetch` host DTO/stream integration are absent; native DOM wrappers
-  (`Document`/`Node`/`Element`, events, ranges, observers, custom-element
-  upgrade, forms, canvas, CSSOM, selection, shadow DOM, navigation), Web
-  Animations, and full `window`/`document` globals remain arena gaps. `Event`
-  and `DOMException` are installed for `AbortSignal` without a DOM host;
-  `Blob`/`File` are implemented standalone.
-- **Array edges:** `ArraySpeciesCreate` is not applied by
-  `map`/`filter`/`slice`/`splice`/`concat`; `toSpliced`/`toSorted`/`copyWithin`
-  methods are absent; extended-length/hole descriptor edge cases remain
-  simplified.
-- **JIT/GC:** tiering hooks remain metadata-only, `Realm.collect_*` are no-ops,
-  `heap_stats` reports the fixed 32 GiB reservation with zero collection
-  counters, and the Rust crate's moving-GC/safepoint/deopt tests are not
-  ported.
+- **WeakRef/FinalizationRegistry:** `Realm.collect_minor`/`collect_major` run an
+  explicit mark/sweep weak-reference pass that clears unreachable WeakRef
+  targets and invokes FinalizationRegistry cleanup callbacks, but arena object
+  cells are not reclaimed and collection is not automatic on allocation
+  pressure.
+- **Streams/DOM/platform:** streams are pure-arena with simplified byte/BYOB
+  stream and complex backpressure semantics; `fetch()` uses a function-pointer
+  handler API because Blood 0.0.26 has no trait objects, so `FetchHost` is not
+  stored directly. Native DOM wrappers (`Document`/`Node`/`Element`, DOM
+  events, ranges, observers, custom-element upgrade, forms, canvas, CSSOM,
+  selection, shadow DOM, navigation), CSS animation sampling/interpolation, and
+  full DOM `window`/`document` globals remain arena gaps. `Event` and
+  `DOMException` are installed for `AbortSignal` even without a DOM host;
+  `EventTarget`, `window`/`self`/`frames` aliases, and Web Animations basics
+  exist without DOM wrappers. `Blob`/`File` are implemented standalone, and a
+  DOM host trait-object bridge is not feasible without a larger API redesign.
+- **Array edges:** `ArraySpeciesCreate` is applied by `map`/`filter`/`slice`/
+  `splice`/`concat`/`flat`/`flatMap`; `toSpliced`/`toSorted`/`copyWithin`/
+  `toReversed`/`with` exist with generic array-like handling; extended-length
+  and exotic descriptor corner cases remain simplified.
+- **JIT/GC:** tiering hooks remain metadata-only; `Realm.collect_*` now sweep
+  weak references but do not reclaim arena cells, and the Rust crate's moving-
+  GC/safepoint/deopt tests are not ported.
 - **ShadowRealm:** uses a persistent alternate global environment sharing the
   caller's intrinsic prototypes rather than a completely separate intrinsic
-  set; `importValue` supports source modules over the host loader and rejects
-  unsupported module types.
+  set; `importValue` supports source modules over the host loader or module
+  source data map and rejects unsupported module types.
 - **Strings:** strings are UTF-8 `str`; lone UTF-16 surrogates render as U+FFFD
   outside sentinel-storage tests.
 
 ### Downstream effects
 
-The arena VM's missing host retention and DOM globals still explain most
-adaptations in `ae-runtime`, `ae-embed`, `ae-devtools`, `ae-shell`,
-`ae-shell-headless`, and `ae-testing`:
+The arena VM's missing host retention and native DOM/platform wrappers still
+explain most adaptations in `ae-runtime`, `ae-embed`, `ae-devtools`,
+`ae-shell`, `ae-shell-headless`, and `ae-testing` (streams/fetch objects,
+`EventTarget`, Web Animations basics, and `window`/`self`/`frames` aliases exist
+but do not replace DOM wrappers):
 
-- Scripts that touch `document.*`, CSSOM, Web Animations, canvas 2D,
-  `getComputedStyle`, dynamic DOM insertion, or `window.onload` cannot observe
-  or mutate the document. Host-side tests exercise DOM operations through
-  `Embed.with_document_mut`, `Embed.document`, and `RuntimeDomHost` directly.
+- Scripts that touch `document.*`, CSSOM, DOM Web Animations (`Element.animate`),
+  canvas 2D, `getComputedStyle`, dynamic DOM insertion, or `window.onload`
+  cannot observe or mutate the document. Host-side tests exercise DOM operations
+  through `Embed.with_document_mut`, `Embed.document`, and `RuntimeDomHost`
+  directly.
 - `ae-devtools` guards bare unbound identifiers on `evaluate`/`run_script`
   (arena missing properties otherwise resolve as `undefined`); compound
   expressions reading missing globals still follow arena behavior.
@@ -194,14 +250,17 @@ adaptations in `ae-runtime`, `ae-embed`, `ae-devtools`, `ae-shell`,
 - `ae-shell-headless` `serve` reads stdin to EOF before replying, uses
   `WindowProxy.eval` instead of the Rust CDP `Embed` session (the Blood
   `ae-embed` package itself is complete), and resolves unbound identifiers as
-  `undefined`; its CLI rejection test uses a syntax error.
+  `undefined`; its CLI rejection test uses a syntax error. `NetLoader.fetch_for_script`
+  remains unwired because the arena VM does not retain a `FetchHost` trait
+  object (fetch exists with a function-pointer handler API).
 - `ae-testing` runners execute real scripts and publish honest
   `ERROR`/`UNSUPPORTED` rows for missing DOM/WASM surfaces rather than
   fabricating passes. Its WPT DOM prelude evaluates a `var`→`let` copy as a
   workaround for the arena VM's function-local `var` behavior. Although the
   `WebAssembly` JS API now exists, its replay/import/`externref` limits above
   keep `wpt_wasm` and idlharness rows honestly classified where surfaces are
-  incomplete.
+  incomplete; the test262 executor has not yet been rewired to the new module
+  data-map APIs.
 
 ## JavaScript pipeline beyond the VM
 
@@ -252,24 +311,27 @@ adaptations in `ae-runtime`, `ae-embed`, `ae-devtools`, `ae-shell`,
 
 ## Networking (`ae-net`)
 
-The HTTP/transport stack is clean-room Blood (**240 tests**; see
+The HTTP/transport stack is clean-room Blood (**262 tests**; see
 [`../crates/ae-net/PORT_STATUS.md`](../crates/ae-net/PORT_STATUS.md)):
 
 - **HTTP/1.1:** message model, incremental parser, chunked coding, header/body
   limits, partitioned pooling.
 - **HTTP/2:** clean-room frame codec, HPACK integration, flow control, RFC 9218
   priority, RFC 8441 Extended CONNECT; synchronous embedder-driven state machine.
-- **HTTP/3:** QUIC varints, HTTP/3 frame codec, QPACK static-table mode
-  (dynamic table capacity negotiated as zero; peers requiring a dynamic table
-  are rejected with `DynamicTableForbidden`), plus `h3_protected.blood` wiring
-  RFC 9114 frames and static QPACK over protected QUIC streams.
+- **HTTP/3:** QUIC varints, HTTP/3 frame codec, QPACK static-table codec plus
+  the dynamic QPACK table/encoder/decoder instruction streams in
+  `qpack_dyn.blood`; `h3_protected.blood` wires RFC 9114 frames and streams
+  over protected QUIC, and `h3_client.blood` adds persistent UDP client
+  sessions for `HttpClient.with_http3(true)`.
 - **DNS:** clean-room wire codec (A/AAAA queries, compression-pointer loop and
   depth limits, TCP fallback) with a plaintext resolver only.
   `ResolverTransport` deliberately omits DoH/DoT/DoQ because those transports
   are not implemented.
 - **Client helpers:** cache, cookies, HSTS, proxy, reputation, user agent,
   partitions, redirect modes, per-stage wall-clock `Timeouts`, H2 header
-  filtering, loopback tests with scripted servers, and WPT fetch rows.
+  filtering, loopback tests with scripted servers, WPT fetch rows, and opt-in
+  HTTP/3 routing with `NegotiatedProtocol.Http3`,
+  `HttpClient.h3_connections_opened`, and `HttpClient.h3_goaway_events`.
 
 ### Transport capabilities now implemented
 
@@ -281,29 +343,60 @@ The HTTP/transport stack is clean-room Blood (**240 tests**; see
   `TLS_CHACHA20_POLY1305_SHA256`, per-direction sequence numbers, KeyUpdate,
   alerts, and close_notify. Supported key shares are X25519/P-256/P-384;
   server CertificateVerify supports RSA-PSS, ECDSA P-256/P-384/P-521, and
-  Ed25519, with client verification against leaf SPKI.
+  Ed25519, with client verification against leaf SPKI. Live cross-connection
+  resumption is wired to real TCP connections: `ServerConnection` owns a
+  `TlsTicketStore` (with `with_ticket_store` and ticket-store accessors),
+  post-handshake NewSessionTicket messages are sealed under application
+  traffic keys, and `ClientConnection` exposes
+  `receive_session_tickets`/`take_session_tickets`/`take_ticket_store`,
+  `psk_selected`, `early_data_offered/accepted`, and `early_traffic_secret`;
+  a loopback test resumes over PSK with early data accepted. Client-certificate
+  signing covers Ed25519, RSA-PSS (seeded deterministic EMSA-PSS), and seeded
+  deterministic ECDSA P-256/P-384 (RFC 6979-style HMAC-DRBG nonces, low-S
+  normalization).
 - **X.509 and trust:** DER/PEM parsing and validation, root stores
   (`RootCertStore`, `from_der`, `from_pem`), `TrustStoreProvider` and standard
-  platform PEM bundle paths, server/client chain verification, EKU and
+  distribution PEM bundle paths, server/client chain verification, EKU and
   name-constraint enforcement (including intermediate SANs), P-521 support,
-  client-certificate authentication, and DER CRL / OCSP response parsing with
-  CRL/OCSP revocation material integrated into verification. Live PSK
-  resumption/session tickets, binder validation, PSK secret derivation, and
-  0-RTT early-data acceptance/derivation are implemented and covered by
-  loopback state-machine tests.
-- **QUIC:** protected packet layer (Initial/Handshake/1-RTT key derivation, AES
-  and ChaCha20 AEAD, header protection, packet-number coding, Retry integrity,
-  version negotiation, coalescing, frame codecs, CRYPTO reassembly, 1-RTT key
-  phase), protected state machine (stream limits, RESET_STREAM/STOP_SENDING,
-  path validation basics, anti-amplification, NEW_TOKEN, stateless reset,
-  multi-CID dispatch, automatic key rotation, RFC 9002 congestion/persistent
-  congestion/ECN CE response), and a loopback UDP transport adapter
-  (`quic_udp.blood`).
+  client-certificate authentication, and DER CRL/OCSP parsing with revocation
+  material integrated into verification. OCSP responder signatures are
+  cryptographically verified (RSA-PKCS1/RSA-PSS/ECDSA/Ed25519, using embedded
+  responder certificates authorized by the issuer when present) and OCSP
+  status fails closed on invalid responder signatures. Certificate host
+  matching normalizes IDNA/punycode via `ae.url.domain_to_ascii`; timestamps
+  enforce exact civil calendar-day validity bounds; RSA-PSS parameters are
+  inferred when omitted and `id-RSASSA-PSS` SPKI keys are supported. Client
+  authentication includes `ServerConfig.with_client_auth_revocation_material`
+  and `with_client_auth_revoked_serials` hooks checked during verification.
+  Explicit zeroization helpers exist (`tls_zeroize_bytes`,
+  `tls_zeroize_byte_vecs`, ticket-store zeroize).
+- **QUIC:** protected packet layer (Initial/0-RTT/Handshake/1-RTT key
+  derivation, AES and ChaCha20 AEAD, header protection, packet-number coding,
+  Retry integrity, version negotiation, coalescing, frame codecs, CRYPTO
+  reassembly, 1-RTT key phase), protected state machine (stream limits,
+  RESET_STREAM/STOP_SENDING, stream priority scheduling, proactive MAX_STREAMS
+  granting, path validation, 0-RTT packet emission/processing and rejection
+  fallback, outgoing/incoming ECN with ACK_ECN and CE congestion response,
+  server-endpoint PATH_CHALLENGE on changed source addresses with per-path
+  anti-amplification, NEW_TOKEN, stateless reset, multi-CID dispatch, active-
+  limit CID rotation, automatic key rotation, RFC 9002 congestion/persistent
+  congestion, and a frame-metadata retransmission ledger), and a loopback UDP
+  transport adapter (`quic_udp.blood`).
 - **HTTP/3 over protected QUIC:** `h3_protected.blood` sets up client control/
   QPACK streams, validates server SETTINGS, encodes/decodes requests/responses
   and DATA/FIN, and is tested end-to-end over a TLS 1.3-over-QUIC loopback
   handshake (including asserting request path bytes are not plaintext on the
-  protected 1-RTT wire).
+  protected 1-RTT wire). `H3ControlTracker` parses SETTINGS/GOAWAY/MAX_PUSH_ID/
+  CANCEL_PUSH; cancellation uses RESET_STREAM; server push writes PUSH_PROMISE
+  and push streams and supports CANCELLED_PUSH; `H3StreamTable` enforces stream
+  ID parity, half-close/reset state, GOAWAY decrease-only IDs, MAX_PUSH_ID
+  increase-only limits, and push cancellation. `H3DynamicEndpoint` runs dynamic
+  QPACK encoder/decoder streams with `SETTINGS_QPACK_BLOCKED_STREAMS`
+  blocked-stream budgets, parked-section retry/backpressure, capacity-limit
+  checks, deferred oversized inserts, and literal fallback. `h3_client.blood`
+  backs `HttpClient.with_http3(true)` over real UDP sockets with persistent
+  per-origin sessions, headers/POST/multiple requests, GOAWAY drain, automatic
+  reconnect, and connection/GOAWAY counters.
 
 ### Remaining gaps (honest list)
 
@@ -312,46 +405,35 @@ The HTTP/transport stack is clean-room Blood (**240 tests**; see
   QUIC implementations are not interoperability-tested against external
   stacks. Do not rely on them for production confidentiality or integrity.
 - **TLS/X.509:**
-  - Live resumption is implemented in the handshake state machine and loopback
-    tests; `ServerConnection`/`ClientConnection` TCP wrappers do not yet expose
-    ticket store extraction/injection for multi-connection live resumption.
-  - No QUIC 0-RTT packet transmission; TLS-level 0-RTT early-data secret and
-    acceptance are tested via TLS record keys, while `QuicConnection` does not
-    send or process 0-RTT packets.
-  - Client-certificate signing on the `std.sys.Random`-free path supports
-    Ed25519 only; RSA-PSS/ECDSA client cert signing needs Random propagation
-    and is not wired into `HttpClient.fetch` (its capability row is unchanged).
-  - No native platform keychain access (no FFI); only standard PEM bundle paths
-    and the `TrustStoreProvider` abstraction. Server-side client-auth revocation
-    material hooks are not exposed on `ServerConfig` (default verify options);
-    client-side verification supports `X509RevocationMaterial`.
-  - OCSP responses are parsed and status/CertID/freshness checked, but OCSP
-    responder signatures are not cryptographically verified. CRL/OCSP tests use
-    generated fixtures; IDNA/punycode remains absent in certificate host
-    handling; timestamps validate field ranges rather than exact calendar-day
-    bounds.
-  - RSA-PSS certificate params still require explicit hash + matching MGF1; no
-    rsaPSS SPKI OID; no client certificate EKU policy options beyond
-    clientAuth.
+  - No native platform keychain access (no FFI); only standard PEM bundle
+    paths and the `TrustStoreProvider` abstraction.
+  - `ServerConfig` exposes revocation material/serial hooks, not arbitrary
+    function-pointer callbacks (function types are not `Portable` in Blood);
+    OCSP material must be supplied up front, and there is no live OCSP/CRL
+    network fetcher.
+  - Seeded deterministic ECDSA signing covers P-256/P-384; P-521 client-
+    certificate signing still requires `std.sys.Random`. The custom-BigInt
+    deterministic ECDSA and seeded RSA-PSS derivations are unaudited.
+  - TCP wrappers do not emit 0-RTT application records before handshake
+    completion (TLS early_data negotiation is exposed on connections).
+  - CRL/OCSP/PSS/ECDSA fixtures are generated locally; there are no external
+    interop tests.
   - Key material in `Vec<u8>` is not automatically zeroized (Blood has no
-    destructors); `TlsTrafficKeys.zeroize` is explicit.
+    destructors); zeroization helpers are explicit.
   - Default `client_config` still performs only structural certificate checks,
     not trust-anchor authentication; use explicit roots/verifier/trust-provider
     configuration when trust is required.
 - **QUIC:**
-  - Compact protected state machine rather than full RFC 9000/9001/9002: no
-    0-RTT packets, no peer address migration on the server side (client path
-    validation switches remote after PATH_RESPONSE; the endpoint routes by CID
-    but does not emit PATH_CHALLENGE for a changed source address), no ECN
-    outgoing codepoint marking, no full anti-amplification per-path accounting,
-    no retransmission of frame-level pending data beyond stored packet
-    payloads, no complete stream priority/STOP_SENDING receive-drain control,
-    no MAX_STREAMS proactive granting notifications, no complete CID
-    retirement/active-limit rotation on endpoint, and no interop tests against
-    external QUIC stacks.
-  - The protected HTTP/3 adapter (`h3_protected.blood`) is request/response
-    focused: no server push, GOAWAY, cancellation, dynamic QPACK, or
-    `HttpClient` integration; the legacy in-memory HTTP/3 path remains.
+  - Still a compact protected state machine rather than full RFC 9000/9001/
+    9002: ledger-based retransmission covers CRYPTO/STREAM/control metadata but
+    lacks RFC 9002 per-frame priority/in-flight epoch weighting;
+    transport-parameter negotiation of stream/CID limits is still explicit API
+    configuration; no external interop tests against independent QUIC stacks.
+- **HTTP/3:**
+  - HTTP/3 is opt-in via `HttpClient.with_http3(true)` rather than Alt-Svc
+    discovery; the `HttpClient` path does not yet integrate dynamic QPACK or
+    consume server push; no external interop tests; the legacy static helpers
+    remain in-tree.
 - **Live network tests are loopback/scripted.** `ScriptedServer` and
   `tls_loopback_tests.blood` use real loopback TCP/UDP but no external
   processes, real DNS, or external servers. This is a port-testing scope limit,
@@ -362,43 +444,59 @@ The HTTP/transport stack is clean-room Blood (**240 tests**; see
 
 ## Graphics and shaders
 
-- **`ae-gpu` (19 tests):** the safe HAL is complete (types, validation,
+- **`ae-gpu` (24 tests):** the safe HAL is complete (types, validation,
   resources, pipelines, command encoding, error variants, tests). The portable
-  `Device` API executes over the pure-Blood `software.blood` core and
-  `ae-shader` IR with no FFI capability requirement. On macOS arm64, an opt-in
-  native Metal path exists behind the safe `MetalFfi` service backed by
-  `metal_bridge.c` (1,724-line C shim; C mode on all targets, stubs off Apple):
-  `metal/native.blood` exposes `MetalDevice`, shader library, compute/render
-  pipelines (including Metal `vertexAttributes` stage-in reflection), shared
-  buffers/textures, CPU read/write, compute dispatch, one-draw render pass, and
-  explicit release, with HAL validation and typed `GpuError` variants. The live
-  native path (5 native Metal tests plus existing package tests) was verified in
-  a standalone workspace copy that grants `Dep { name: "ae-gpu", allow_ffi:
-  true }` and provides `MetalFfi` (macOS arm64, Metal 4, Apple M1 Pro).
-- **Why portable `Device` stays software:** Blood 0.0.26 computes `.Ffi`
-  capability from workspace-root reachability along `allow_ffi: true` edges.
-  `ae-raster`, `ae-compositor`, and `ae-webgpu` depend on `ae-gpu` without
-  `allow_ffi: true`, and `ae-gpu`'s own tests cannot provide `MetalFfi`; adding
-  `needs { MetalFfi }` to portable `Device` methods would break those callers
-  with `service_wiring`. Wiring portable `Device.new(BackendKind.Metal)` to
-  `MetalDevice` requires propagating `allow_ffi: true` across those downstream
-  manifests (outside the current package scope).
-- **Native Vulkan is not implemented:** `vulkan/mod.blood` preserves SPIR-V
-  validation, host-visible buffer state, software compute dispatch, and typed
-  milestone errors; `vulkan_api_load_probe` returns `BackendUnavailable`. There
-  is no `libvulkan.so.1` dlopen/dlsym bridge and no Linux Vulkan runtime
-  verification.
+  `Device` API validates every request and, on macOS arm64, routes
+  `BackendKind.Metal` to the real native Metal driver in `metal/native.blood`
+  (`MetalDevice`) through the safe `MetalFfi` service backed by
+  `metal_bridge.c` (1,724-line C shim; C mode on all targets, stubs off Apple).
+  `Device.new`, `new_preferred`, shader compilation, pipeline/resource creation,
+  transfers, compute dispatch, render-pass execution, and release carry
+  `needs { MetalFfi }`; off macOS `BackendKind.Metal` returns
+  `BackendUnavailable` with no silent software fallback. The live in-tree tests
+  cover device lifecycle, compute/buffer roundtrip, triangle render/texture
+  roundtrip, stage-in draw, typed error paths, WGSL differential semantics, and
+  stage-in packing/validation. Direct `MetalDevice`/`MetalShaderLibrary`/
+  `MetalComputePipeline`/`MetalRenderPipeline`/`MetalBuffer`/`MetalTexture`
+  APIs expose MSL library compilation, compute/render pipelines (including
+  Metal `vertexAttributes` stage-in reflection), shared buffers/textures, CPU
+  read/write, compute dispatch, one-draw render pass, and explicit release with
+  HAL validation and typed `GpuError` variants.
+- **Capability propagation:** Blood 0.0.26 computes `.Ffi` capability from
+  workspace-root reachability along `allow_ffi: true` edges. The workspace
+  grants `allow_ffi: true` on `ae-gpu` in `ae-raster`, `ae-compositor`,
+  `ae-webgpu`, and `ae-paint`; `ae-shell` grants `allow_ffi: true` on `ae-gpu`,
+  `ae-raster`, `ae-compositor`, and `ae-paint` and provides `ae.gpu.MetalFfi`
+  alongside `AppKitFfi`/`KernelSandbox` at its `main`/test roots. Package tests
+  provide `MetalFfi` as well. Every function transitively reaching the native
+  Metal driver carries `needs { ae.gpu.MetalFfi }`.
+- **Pure-Blood software core and native Vulkan gap:** `software.blood` has no
+  FFI and remains the execution core over `ae-shader` IR for the Vulkan
+  portability path (`vulkan/mod.blood` preserves SPIR-V validation,
+  host-visible buffer state, software compute dispatch, and typed milestone
+  errors for incomplete graphics/texture operations; `vulkan_api_load_probe`
+  returns `BackendUnavailable`) and pure helper tests. Native Vulkan is not
+  implemented: there is no `libvulkan.so.1` dlopen/dlsym bridge and no Linux
+  Vulkan runtime verification on this macOS host.
 - **`ae-shader`:** WGSL/GLSL parsers, validator, MSL 3.x and SPIR-V 1.5 emitters
-  are complete; no GPU execution.
-- **`ae-raster`:** CPU and hybrid GPU pipelines match within test bounds. Flat
-  rectangle edges snap to whole pixels; the shell-headless inline golden shows a
-  one-row antialiasing difference on 0.8px auto text decorations relative to the
-  Rust fractional-edge rasterizer. `ae-raster` does not parse font bytes; glyph
-  outlines are supplied by `ae-text`.
+  are complete; no GPU execution. Execution runs through the `ae-gpu` portable
+  `Device` (native Metal on macOS when `MetalFfi` is provided; software core for
+  the Vulkan portability path and helper tests).
+- **`ae-raster`:** CPU scanline/sample rasterizer plus `HybridRasterizer`, which
+  builds WGSL shaders and submits through the preferred `ae-gpu` backend
+  (native Metal on macOS with `MetalFfi`; Vulkan execution is Linux-only and
+  untested here). CPU and hybrid GPU results match within test bounds. Flat
+  rectangle edges snap to whole pixels; the shell-headless inline golden shows
+  a one-row antialiasing difference on 0.8px auto text decorations relative to
+  the Rust fractional-edge rasterizer. `ae-raster` does not parse font bytes;
+  glyph outlines are supplied by `ae-text`.
 - **`ae-compositor`:** tile grid, transforms, clock, frame schedule, and
-  offscreen present through `ae-gpu`'s software HAL.
-- **`ae-webgpu`:** validates compute WGSL and may dispatch a single increment
-  shader via `ae-gpu`; it is not a W3C WebGPU implementation.
+  `present_one_frame` over the `ae-gpu` Metal render path (7 tests; needs
+  `MetalFfi` and returns typed errors when Metal is unavailable).
+- **`ae-webgpu`:** validates compute WGSL and dispatches a single increment
+  shader through the portable `ae-gpu` `Device(BackendKind.Metal)` when Metal is
+  available, returning `ValidatedOnly` otherwise; it is not a W3C WebGPU
+  implementation.
 
 ## Platform, FFI, and process isolation
 
@@ -439,10 +537,15 @@ The HTTP/transport stack is clean-room Blood (**240 tests**; see
   extracted ABI was additionally probed with the Rust smoke script in a
   standalone probe package (see `crates/ae-embed-ffi/PORT_STATUS.md`).
 - **`ae-gpu` native Metal:** `metal_bridge.c` plus `MetalFfi` is the other
-  native C shim. It is opt-in: any program root using `MetalDevice` adds
+  native C shim. It is opt-in at program roots: any root that calls portable
+  `Device` Metal operations or `MetalDevice` adds
   `Dep { name: "ae-gpu", allow_ffi: true }` and
-  `provide { ae.gpu.MetalFfi }`. Off macOS, `MetalDevice.new` returns
-  `BackendUnavailable`; C stubs keep Linux links working.
+  `provide { ae.gpu.MetalFfi }`; the workspace grants `allow_ffi: true` in
+  `ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell`. Off
+  macOS, `MetalDevice.new`/`Device(BackendKind.Metal)` return
+  `BackendUnavailable`; C stubs keep Linux links working. The pure-Blood
+  `software.blood` core remains for the Vulkan portability path and helper
+  tests; native Vulkan FFI is absent.
 - **`bindings`:** models the C ABI contract and binding error/retry behavior
   through a `Native` service (`Native.CAbi` layer using `CSymbols`, plus
   deterministic test providers). It is not a compiled Swift/Kotlin/Python/TS
@@ -454,7 +557,7 @@ The HTTP/transport stack is clean-room Blood (**240 tests**; see
 
 ## Host runtime, shells, embedding, and testing
 
-- **`ae-runtime`:** full host-side DOM host (`RuntimeDomHost` implements every
+- **`ae-runtime` (224 tests):** full host-side DOM host (`RuntimeDomHost` implements every
   `DomHost` method), event loop, `WindowProxy`, Web Storage runtime, script
   preparation, document views/hit testing, layout-tree projection, replaced
   content, stylesheets/imports, SVG text/effects. Adaptations:
@@ -487,15 +590,18 @@ The HTTP/transport stack is clean-room Blood (**240 tests**; see
   Host mouse dispatch reports explicit `SessionError.Realm(...)`;
   unbound-identifier guards are applied on eval (compound missing-global reads
   still follow arena behavior).
-- **`ae-shell`:** interactive browser, chrome, replay, geometry, CLI, and native
-  window pump are ported. Adaptations: no `Arc`/`Rc<RefCell<_>>`/trait objects
+- **`ae-shell` (46 tests):** interactive browser, chrome, replay, geometry,
+  CLI, and native window pump are ported, with `allow_ffi: true` grants on
+  `ae-appkit` and the GPU packages and `MetalFfi`/`AppKitFfi` provided at
+  `main`/test roots. Adaptations: no `Arc`/`Rc<RefCell<_>>`/trait objects
   (concrete `RecordingDelegate`, `std.hot` boxes, `Vec` frame map); native pump
   drives AppKit per-slice via the documented bridge selectors; the stretchy
   re-present fallback when a handler does not present after resize is omitted
-  (handlers always present); JS listener `preventDefault` and observation are
-  not observable through the arena VM; realm-isolation probes use
-  `globalThis.*`; CLI tests call `shell_run` in-process; the two Rust
-  `#[ignore]` WindowServer smoke tests are omitted.
+  (handlers always present); JS DOM listener `preventDefault` and observation
+  are not observable through the arena VM (its `EventTarget` exists without DOM
+  wrappers); realm-isolation probes use `globalThis.*`; CLI tests call
+  `shell_run` in-process; the two Rust `#[ignore]` WindowServer smoke tests are
+  omitted.
 - **`ae-shell-headless` (131 tests):** complete CLI/render pipeline and
   deterministic PNG encoder with 52 added static integration tests and 3 added
   shadow-render tests; `:has-slotted` flattening semantics are fixed in
@@ -524,9 +630,9 @@ The HTTP/transport stack is clean-room Blood (**240 tests**; see
     `replaced_elements` nested frame, closed shadow root, shadow stylesheets
     live list, and similar cases) are listed with reasons in
     [`../crates/ae-shell-headless/PORT_STATUS.md`](../crates/ae-shell-headless/PORT_STATUS.md).
-- **`ae-testing`:** complete harness surface (ratchet, Test262, WPT DOM/WASM,
-  HTML5lib, URL suite, wasm suite/WAT, perf, repeatability, oracle, IPC fuzz,
-  startup, idlharness, CLI bins) with adaptations:
+- **`ae-testing` (284 tests):** complete harness surface (ratchet, Test262,
+  WPT DOM/WASM, HTML5lib, URL suite, wasm suite/WAT, perf, repeatability,
+  oracle, IPC fuzz, startup, idlharness, CLI bins) with adaptations:
   - Trait objects become generic executor bounds; owned executors replace
     `Rc<RefCell<_>>`; maps/sets are explicitly sorted where Rust iteration order
     was observable.
@@ -576,13 +682,13 @@ not a libFuzzer replacement:
 | `ae-regex` | ECMA-262 16th edition parser, prioritized NFA with memoization, explicit-stack backtracker, class sets, Unicode 17 tables (ICU4X 2.4 + Unicode 17 deltas), emoji sequences, `v`-mode sets | Unicode data version is 17.0.0; no known parse/regex gap beyond the reference's own scope |
 | `ae-text` | Face parser: cmap 4/12/14, metrics (`hhea`/`OS/2`/`post`/`hmtx`), simple and composite `glyf` outlines, `gvar` outline interpolation and phantom metric deltas, `fvar`/`hvar`/`mvar` variation deltas, CFF/CFF2 charstrings (INDEX/DICT/FDSelect/subroutines/CFF2 blends), GSUB types 1–6/8 + extension 7, GPOS types 1–8 + extension 9 (reverse chaining, cursive, mark-to-base/ligature/mark, contextual/chaining formats, feature variations, VariationIndex/device adjustments, lookup flags), UAX #9 bidi, UAX #14 line breaking (Unicode 16 default LB rules with CSS `line-break`/`word-break`), UAX #29 grapheme clusters/word breaks, builtin fonts, font matching, filesystem font discovery | No AAT tables (`morx`/`kerx`), no color-font tables (COLR/CPAL/SVG/bitmap); complex-script shaping is bounded by the ported GSUB/GPOS/bidi paths; macOS font discovery scans font directories and derives family names from filenames (pure-FS, no CoreText unsafe) |
 | `ae-codec` | Bounded zlib/gzip inflate; non-interlaced PNG 8-bit plus 1/2/4-bit indexed; baseline/progressive 8/12-bit JPEG plus lossless Huffman (SOF3 predictors 1–7, point transforms), Exif orientation 1–8, ICC APP2; GIF first frame; WebP lossless/lossy/extended with VP8 loop filter, bilinear chroma upsampling, ALPH raw/lossless with none/horizontal/vertical/gradient filtering, first animation frame; ICC matrix RGB profile parsing/matrix/curves | PNG rejects interlaced, 16-bit, and unsupported depths/chunks; JPEG rejects CMYK/YCCK, arithmetic-coded, and hierarchical frames; WebP does not apply extended color profiles or Exif orientation; animated GIF/WebP return only the first frame; ICC supports only RGB matrix display profiles (`mntr`/`spac`), others return typed `Unsupported` |
-| `ae-storage` | IndexedDB-shaped stores/indexes/ranges/cursors/transactions; OPFS file map; Web Storage; Cache API; durable partition images with fsync/rename/checksum; WebCrypto service primitives (SHA digests, HMAC, HKDF, PBKDF2, AES-GCM/CBC/CTR/KW, Ed25519, X25519, ECDSA P-256/P-384/P-521, RSA-OAEP/PSS/PKCS1-v1_5); WebAuthn software authenticator; FedCM mediation; gated devices | Crypto primitives are unaudited (see [SECURITY.md](SECURITY.md)); JS `crypto.subtle` in `ae-js-vm` bridges the broad surface with a deterministic per-realm CSPRNG default and AES-KW-only wrap/unwrap; WebAuthn is a test authenticator, not a platform dialog; FedCM requires embedder mediation; service-level algorithm normalization/JWK/JS exception mapping are outside `ae.storage.crypto` |
+| `ae-storage` | IndexedDB-shaped stores/indexes/ranges/cursors/transactions; OPFS file map; Web Storage; Cache API; durable partition images with fsync/rename/checksum; WebCrypto service primitives (SHA digests, HMAC, HKDF, PBKDF2, AES-GCM/CBC/CTR/KW, Ed25519, X25519, ECDSA P-256/P-384/P-521, RSA-OAEP/PSS/PKCS1-v1_5); WebAuthn software authenticator; FedCM mediation; gated devices | Crypto primitives are unaudited (see [SECURITY.md](SECURITY.md)); JS `crypto.subtle` in `ae-js-vm` bridges the broad surface with a deterministic per-realm CSPRNG default and AES-KW/AES-GCM/AES-CBC/AES-CTR/RSA-OAEP wrapping (public/private JWK export metadata omitted); WebAuthn is a test authenticator, not a platform dialog; FedCM requires embedder mediation; service-level algorithm normalization/JWK/JS exception mapping are outside `ae.storage.crypto` |
 | `ae-storage-kv` | MVCC B+ tree, snapshots, copy-on-write transactions, conflict detection, forks | Rust `Arc` sharing replaced by owned tree copies with identical observable semantics; memory/perf characteristics may differ |
 | `ae-pdf` | Classic-xref PDF reader, minimal page-tree content-stream text extraction, bounded `FlateDecode` | No rendering, forms, remote fetching, cross-reference streams; caps `MAX_PDF_BYTES` 8 MiB and decompressed streams 1 MiB |
 | `ae-xml` / `ae-xslt` | Streaming namespace-aware XML 1.0/XHTML parser; XPath 1.0 and XSLT 1.0 over the strict tree (paths, predicates, functions, templates, modes, vars, AVTs, copy, sort, keys) | XSLT recursion backstop 16,384 and cycle detection; no XSLT 2.0/XPath 2.0 features (matches reference crate scope) |
-| `ae-shader` | WGSL/GLSL ES 3.00 parsing, semantic/type validation, MSL 3.x and SPIR-V 1.5 emission | Compiler/validator only; code executes on `ae-gpu` software core (or opt-in native Metal), not native drivers |
+| `ae-shader` | WGSL/GLSL ES 3.00 parsing, semantic/type validation, MSL 3.x and SPIR-V 1.5 emission | Compiler/validator only; execution runs through the `ae-gpu` portable `Device` (native Metal on macOS when `MetalFfi` is provided; pure-Blood software core for the Vulkan portability path and helper tests), not native drivers directly |
 | `ae-specgen` | JSON, WebIDL parser, SHA-256, embedded spec snapshots, deterministic HTML/CSS/WebIDL/AAM emitters and manifest | Emitted tables/manifest validated byte-identical to the Rust reference during the port; outputs are Rust-shaped source text because the crate's contract is spec-table generation |
-| `ae-paint` / `ae-raster` / `ae-compositor` | Property trees, display list lowering, CPU rasterizer, hybrid GPU paths, tiling/schedule/present | GPU paths use the portable software HAL; flat rectangle edge snapping; output matches CPU within test bounds, not byte-identical for every fractional-edge fixture |
+| `ae-paint` / `ae-raster` / `ae-compositor` | Property trees, display list lowering, CPU rasterizer, hybrid GPU paths, tiling/schedule/present | Portable `Device` routes Metal to the native macOS driver when the `MetalFfi` capability is provided (with `needs` propagated through raster/paint/compositor/webgpu/shell); the pure-Blood software core remains the Vulkan portability path and helper-test path, and native Vulkan is absent. Flat rectangle edge snapping; output matches CPU within test bounds, not byte-identical for every fractional-edge fixture |
 
 ## Other reference-scope limits
 
@@ -621,23 +727,33 @@ crate that the port preserves deliberately:
 
 ## Recommended follow-up order
 
-1. Continue `ae-js-vm` in focused increments for the remaining gaps: async
-   generator `yield*`/Promise species edge cases → module defer/source-phase/
-   `import.meta.resolve` details → Proxy invariants → WebAssembly imported
-   functions/persistent instances/`externref`/tags → CSPRNG/Random propagation
-   deep into WebCrypto → Intl/Temporal locale/segmenter coverage → DOM/window
-   host retention, fetch/streams, Web Animations → array edge cases and GC/JIT
-   hooks. Re-run the full `blood check && blood test` after each increment
-   because adapted tests assert current arena behavior.
-2. Propagate `allow_ffi: true` across `ae-raster`/`ae-compositor`/`ae-webgpu` if
-   portable `ae-gpu.Device` should select native Metal; implement and validate
-   native Vulkan on Linux when a Linux Vulkan runtime is available. Treat the
-   Metal/AppKit C shims as native attack surfaces.
+1. Continue `ae-js-vm` in focused increments for the remaining gaps: native
+   DOM/window/document wrappers, CSSOM/selection/shadow DOM/forms/canvas,
+   CSS animation sampling → async-iterator `return()` promise disposal and
+   exotic Proxy/per-invocation edges → WebAssembly imported functions/
+   persistent instances/`externref`/tags → CSPRNG/Random propagation deep into
+   WebCrypto and public/private JWK export metadata → Intl/Temporal locale/
+   segmenter/accessor legacy edges → stream byte/BYOB/backpressure semantics →
+   weak-sweep cell reclamation and JIT/GC hooks. Re-run the full
+   `blood check && blood test` after each increment because adapted tests assert
+   current arena behavior and `ae-testing`/`ae-jit`/shell tests may need
+   expectations updated.
+2. Continue native GPU coverage: validate native Vulkan on Linux when a Linux
+   Vulkan runtime is available, keep pure-Blood `software.blood` as the
+   portability/helper path, and maintain the `allow_ffi: true` +
+   `provide { ae.gpu.MetalFfi }` propagation through `ae-raster`,
+   `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell` if portable
+   `Device` signatures change. Treat the Metal/AppKit C shims as native attack
+   surfaces.
 3. Harden and interop-test `ae-net` TLS 1.3/X.509/QUIC/HTTP/3 against external
-   stacks, audit the clean-room crypto, and close the documented connection-
-   wrapper/ticket, 0-RTT packet, migration, ECN, CID, and dynamic QPACK gaps.
-4. Continue per-package `blood lint` cleanup on non-test source from the current
-   1,943 findings (see [TESTING.md](TESTING.md#lint-status)).
+   stacks, audit the clean-room crypto, and close the documented gaps: native
+   keychain/live OCSP-CRL fetch/revocation callbacks, seeded P-521 client
+   signing, TCP 0-RTT application records, RFC 9002 per-frame priority/in-flight
+   epoch weighting and transport-parameter limit negotiation, Alt-Svc/dynamic
+   QPACK/server-push consumption in `HttpClient`, and encrypted DNS transports.
+4. Continue focused per-package `blood lint` cleanup on behavior-sensitive code
+   and non-test source from the current 2,099 findings (`errors=0`; see
+   [TESTING.md](TESTING.md#lint-status)).
 5. Re-validate clean-room parsers/codecs against pinned Rust corpora where
    feasible (url/IdnaTestV2, WPT CSS syntax/selectors/cascade, html5lib, MIME
    types, encoding, codec/text fixtures) and record results in package

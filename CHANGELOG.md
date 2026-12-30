@@ -28,8 +28,8 @@ under `blood-engine/`; the Rust reference remains unchanged.
   `wasm_decode`, and `jit_diff`.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
-  embedded full corpora in `.blood` files. Totals: 887 `.blood` files,
-  674,898 lines.
+  embedded full corpora in `.blood` files. Totals: 899 `.blood` files,
+  690,881 lines.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
   [STATUS.md](docs/STATUS.md), [PARITY.md](docs/PARITY.md),
@@ -37,61 +37,94 @@ under `blood-engine/`; the Rust reference remains unchanged.
   [PORTING.md](docs/PORTING.md), [CONVENTIONS.md](docs/CONVENTIONS.md),
   [SECURITY.md](docs/SECURITY.md),
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
-  [`fuzz/README.md`](fuzz/README.md).
+  [`fuzz/README.md`](fuzz/README.md). The repository-root [`README.md`](../README.md)
+  links to this Blood Engine edition.
 - MIT [`LICENSE`](LICENSE) copied from the repository-root license.
 
-### JavaScript runtime (`ae-js-vm`, 152 tests, partial)
+### JavaScript runtime (`ae-js-vm`, 166 tests, partial)
 
-The arena interpreter now implements core values/symbols/collections, typed
-arrays/`ArrayBuffer`/`DataView`/`Atomics`, classes/private fields/`super`,
-RegExp extensions and prototype symbol methods, `TextEncoder`/`TextDecoder`,
+The arena interpreter implements core values/symbols/collections, typed arrays/
+`ArrayBuffer`/`DataView`/`Atomics`, classes/private fields/`super`, RegExp
+extensions and prototype symbol methods, `TextEncoder`/`TextDecoder`,
 `structuredClone`, `URL`/`URLSearchParams`, `Event`/`DOMException`,
 `AbortController`/`AbortSignal`, in-memory Web Storage, console capture,
-timers/rAF, Promises, **generators and async functions/async generators**,
-**`Proxy`/`Reflect`**, **module graph linking/live bindings/TLA/dynamic
-`import()`/import attributes/JSON-text-bytes modules**, the **WebAssembly JS
-API**, broad **`crypto.subtle`** (SHA/HMAC/AES-GCM-CBC-CTR-KW/HKDF/PBKDF2/
-ECDSA/ECDH/RSA-OAEP-PSS-PKCS1/Ed25519/X25519, raw/JWK/SPKI/PKCS8 import/export,
-derive/sign/verify/encrypt/decrypt/wrap/unwrap, `getRandomValues`,
-`randomUUID`), **Intl constructors and Temporal basics**, `Array[Symbol.species]`,
-`WeakRef`/`FinalizationRegistry`, `Blob`/`File`, and `ShadowRealm`.
+timers/rAF, Promises with `@@species` and subclass construction, **generators
+and async functions/async generators** (async-generator `yield*` awaiting,
+iterator close/finally unwinding), **`Proxy`/`Reflect`** with common trap
+invariants, **module graph linking/live bindings/TLA/dynamic `import()`/import
+attributes/JSON-text-bytes modules/module data maps/`import.meta.resolve`/
+deferred and `<module source>` namespaces**, the **WebAssembly JS API**, broad
+**`crypto.subtle`** (SHA/HMAC/AES-GCM-CBC-CTR-KW/HKDF/PBKDF2/ECDSA/ECDH/
+RSA-OAEP-PSS-PKCS1/Ed25519/X25519, raw/JWK/SPKI/PKCS8 import/export,
+derive/sign/verify/encrypt/decrypt/wrap/unwrap including AES-GCM/CBC/CTR/
+RSA-OAEP, `getRandomValues`, `randomUUID`, JWK metadata), **Intl constructors
+and Temporal basics** with bound accessor getters, `Array[Symbol.species]` and
+array copy-with methods, `WeakRef`/`FinalizationRegistry` with explicit
+weak-sweep clearing/cleanup, `Blob`/`File`, pure-arena **streams**,
+**`Headers`/`Request`/`Response`/`fetch` objects**, Web Animations basics,
+`EventTarget`, `window`/`self`/`frames` aliases, and `ShadowRealm`.
 
-Remaining gaps (see `crates/ae-js-vm/PORT_STATUS.md`): async-generator `yield*`
-awaiting, Promise species, deferred/source-phase module edge cases and
-`import.meta.resolve`, partial Proxy invariants, WebAssembly imported JS
-function rejection / per-call instance replay / no non-null `externref` or tag
-bridge, deterministic per-realm CSPRNG and AES-KW-only wrap/unwrap, deterministic
-English/Western Intl/Temporal subset, no retained storage/console host
-callbacks, no-op weak GC, absent streams/fetch and DOM/window/document wrappers,
-Web Animations, simplified array edges, metadata-only JIT/GC tiering, and
-shared-intrinsics ShadowRealm.
+Remaining gaps (see `crates/ae-js-vm/PORT_STATUS.md`; its verification line
+still records the earlier 152-test checkpoint): native DOM/window/document
+wrappers, CSSOM/selection/shadow DOM/forms/canvas/navigation, CSS animation
+sampling/interpolation, async-iterator `return()` promise disposal not awaited,
+exotic Proxy revocation/descriptor edges, WebAssembly imported JS function
+rejection / per-call instance replay / no non-null `externref` or tag bridge,
+deterministic per-realm CSPRNG and omitted public/private JWK export metadata,
+deterministic English/Western Intl/Temporal subset with legacy accessor
+leniency, no retained storage/console/fetch host trait objects, weak sweeps not
+reclaiming arena cells, simplified stream byte/BYOB/backpressure, metadata-only
+JIT/GC tiering, `eval('import.meta')` SyntaxError, and shared-intrinsics
+ShadowRealm.
 
-### Transport and networking (`ae-net`, 240 tests)
+### Transport and networking (`ae-net`, 262 tests)
 
-- Standard TLS 1.3 wire messages and handshake state machine (ClientHello/
-  ServerHello/HelloRetryRequest/EncryptedExtensions/Certificate/
+- Standard TLS 1.3 RFC 8446 wire messages and handshake state machine
+  (ClientHello/ServerHello/HelloRetryRequest/EncryptedExtensions/Certificate/
   CertificateVerify/Finished), AES-128/256-GCM and ChaCha20-Poly1305 record
   protection, KeyUpdate/alerts/close_notify, X25519/P-256/P-384 key shares,
-  RSA-PSS/ECDSA P-256/P-384/P-521/Ed25519 CertificateVerify.
+  RSA-PSS/ECDSA P-256/P-384/P-521/Ed25519 CertificateVerify; PKCS#8/SPKI
+  validation.
 - X.509 DER/PEM parsing and validation with root stores, trust-provider and
-  standard PEM bundle loaders, name constraints, EKU, client authentication,
-  CRL/OCSP parsing and revocation material, P-521 support, live PSK resumption/
-  session tickets and 0-RTT early-data primitives.
-- Protected QUIC packet layer (Initial/Handshake/1-RTT, header protection,
-  Retry integrity, version negotiation, coalescing, frame codecs, key phase),
-  protected state machine (stream limits, RESET_STREAM/STOP_SENDING, path
-  validation, anti-amplification, NEW_TOKEN, stateless reset, multi-CID
-  dispatch, key rotation, RFC 9002 persistent congestion/ECN response), and
-  loopback UDP adapter (`quic_udp.blood`).
-- `h3_protected.blood`: RFC 9114 HTTP/3 request/response over protected QUIC
-  streams with static QPACK and loopback end-to-end tests.
+  standard distribution PEM bundle loaders, name constraints, EKU, client
+  authentication, CRL/OCSP parsing and revocation hooks
+  (`ServerConfig.with_client_auth_revocation_material`/
+  `with_client_auth_revoked_serials`), OCSP responder signature verification
+  (RSA-PKCS1/PSS/ECDSA/Ed25519, fail-closed), IDNA/punycode host matching,
+  exact civil calendar-day validity bounds, RSA-PSS parameter inference and
+  `id-RSASSA-PSS` SPKI keys, P-521 support, explicit zeroization helpers.
+- Live PSK resumption/session-ticket storage over TCP (`TlsTicketStore`,
+  `ServerConnection.with_ticket_store`, client ticket APIs, post-handshake
+  NewSessionTicket sealed under application keys), 0-RTT early-data key
+  schedule, and client-certificate signing with Ed25519, seeded deterministic
+  RSA-PSS, and seeded deterministic ECDSA P-256/P-384 (P-521 still requires
+  randomness).
+- Protected QUIC packet layer (Initial/0-RTT/Handshake/1-RTT, header
+  protection, Retry integrity, version negotiation, coalescing, frame codecs,
+  CRYPTO reassembly, key phase), protected state machine (stream limits,
+  RESET_STREAM/STOP_SENDING, stream priority, proactive MAX_STREAMS, path
+  validation, 0-RTT packets with rejection fallback, ECN marking/ACK_ECN/CE
+  response, server-endpoint PATH_CHALLENGE on changed source addresses with
+  per-path anti-amplification, NEW_TOKEN, stateless reset, multi-CID dispatch,
+  active-limit CID rotation, key rotation, RFC 9002 congestion/persistent
+  congestion, frame-metadata retransmission ledger), and loopback UDP adapter
+  (`quic_udp.blood`).
+- HTTP/3 over protected QUIC: control-stream tracker (SETTINGS/GOAWAY/
+  MAX_PUSH_ID/CANCEL_PUSH), RESET_STREAM cancellation, stream-state table,
+  server push basics and push cancellation, dynamic QPACK sessions with
+  blocked-stream/capacity backpressure, legacy static helpers, and
+  `HttpClient.with_http3(true)` over UDP loopback with persistent connections,
+  POST, multiple requests, GOAWAY drain, automatic reconnect, and
+  `NegotiatedProtocol.Http3`/connection counters.
 - Honest gaps: crypto/TLS/QUIC are unaudited and not interop-tested; default
-  `client_config` is structural-only; no keychain; OCSP responder signatures
-  are not verified; no automatic key zeroization; no QUIC 0-RTT packets,
-  server-side migration, outgoing ECN marking, full CID rotation, or complete
-  per-path anti-amplification; protected HTTP/3 has no server push/GOAWAY/
-  cancellation/dynamic QPACK/`HttpClient` integration; encrypted DNS transports
-  remain absent (plaintext DNS only).
+  `client_config` is structural-only; no native keychain, live OCSP/CRL fetch,
+  or arbitrary revocation callbacks; no automatic key zeroization (explicit
+  helpers only); seeded P-521 ECDSA signing still requires randomness; TCP
+  wrappers do not emit 0-RTT application records before handshake completion;
+  compact QUIC lacks full RFC 9002 per-frame priority/in-flight epoch weighting
+  and transport-parameter limit negotiation; HTTP/3 is opt-in (no Alt-Svc), the
+  `HttpClient` path lacks dynamic QPACK integration and server-push application
+  consumption; encrypted DNS transports remain absent (plaintext DNS only).
 
 ### Encoding, URL, codecs, and text
 
@@ -120,15 +153,21 @@ shared-intrinsics ShadowRealm.
 
 ### Graphics, shell, and platform
 
-- **`ae-gpu` (19 tests):** portable safe HAL keeps the pure-Blood
-  `software.blood` core over `ae-shader` IR; added native macOS arm64 Metal
-  bridge (`metal_bridge.c`, 1,724 lines) and opt-in `MetalDevice` API behind
-  `MetalFfi`, with compute/render pipelines, shared buffers/textures, transfers,
-  dispatch/render pass, and explicit release. Live path verified in a standalone
-  FFI-root workspace on macOS arm64. Portable `Device` remains software because
-  downstream `allow_ffi: true` propagation is not wired; native Vulkan absent.
-- **`ae-shell-headless` (131 tests):** ported 52 additional static integration
-  tests and 3 shadow-render tests; `:has-slotted` matcher fixed in
+- **`ae-gpu` (24 tests):** safe HAL plus portable `Device`, which routes its
+  Metal backend through the real native macOS arm64 Metal driver in
+  `metal/native.blood` via the 1,724-line `metal_bridge.c` C shim and safe
+  `MetalFfi` service (device lifecycle, compute/render pipelines, stage-in
+  reflection, shared buffers/textures, transfers, dispatch/render pass, typed
+  error paths, explicit release). Live native Metal tests run in-tree.
+  `allow_ffi: true` + `needs { ae.gpu.MetalFfi }` are propagated through
+  `ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell`, whose
+  tests/`main` provide `MetalFfi`. The pure-Blood `software.blood` core over
+  `ae-shader` IR remains for the Vulkan portability path and pure helper tests;
+  native Vulkan FFI is absent (`vulkan/mod.blood` keeps typed milestone errors
+  and software compute). Off macOS, `BackendKind.Metal` returns
+  `BackendUnavailable`.
+- **`ae-shell-headless` (131 tests):** ported static/shadow/golden/host-adapted
+  integration tests; `:has-slotted` matcher fixed in
   `ae-style`/`ae-render-tree`; remaining scripted tests documented in
   `crates/ae-shell-headless/PORT_STATUS.md`.
 - `ae-dom`/`ae-render-tree` flattened slot traversal fix without reentrant box
@@ -137,12 +176,15 @@ shared-intrinsics ShadowRealm.
 
 ### Lint cleanup
 
-- Workspace lint cleanup passes reduced findings from the earlier 4,991
-  snapshot to **1,943 total findings** (`errors=0`,
-  warnings=885, advice=1,058) across
-  `clone_in_loop`, `shadowed_param`, `manual_for_else`, and mechanical lint
-  categories. Remaining debt is deferred and tracked in
-  [docs/TESTING.md](docs/TESTING.md#lint-status).
+- Workspace lint cleanup passes cleared `clone_in_loop` copies,
+  `shadowed_param`/`manual_for_else` findings, and mechanical clone/style
+  findings across safe non-network crates (down from the earlier 4,991
+  snapshot), while recent `ae-js-vm`/`ae-net` feature code added suggestions.
+  The current snapshot is **2,099 total findings** (`errors=0`, warnings=881,
+  advice=1,218; perf 1,708, correctness 231, style 160), concentrated in
+  `ae-js-vm` (1,345) and `ae-net` (587). Remaining items are intentional/
+  justified behavior, fuzz/adapted-test, and API-shape findings or deferred
+  clone/style debt tracked in [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ### Complete coverage
 
@@ -166,25 +208,32 @@ shared-intrinsics ShadowRealm.
   NaN-boxed GC cells and moving GC; no `unsafe`; host installers use generic
   bounds because Blood has no stored trait objects. `Realm` still does not
   retain `DomHost`/`ConsoleHost`/`WebStorageHost`/`FetchHost`; in-memory storage
-  and console records live on the realm, and `heap_stats` reports the fixed
-  reservation with zero collection counters.
-- **GPU HAL and native Metal:** portable `Device` executes over pure-Blood
-  `software.blood`; native Metal is isolated behind `MetalFfi` and requires an
-  `allow_ffi: true` program root. `ae-raster`, `ae-paint`, `ae-compositor`, and
-  `ae-webgpu` submit through the software HAL unless an embedder opts into the
-  native API.
+  and console records live on the realm, `fetch` uses a function-pointer handler
+  API, and weak sweeps clear unreachable `WeakRef` targets/invoke cleanup
+  callbacks without reclaiming arena cells. Pure-arena streams, fetch objects,
+  `EventTarget`, Web Animations basics, and `window`/`self`/`frames` aliases do
+  not replace native DOM wrappers.
+- **GPU HAL and native Metal:** portable `Device` validates through the safe HAL
+  and routes its Metal backend to the native macOS arm64 driver via `MetalFfi`
+  plus `metal_bridge.c`; the pure-Blood `software.blood` core over `ae-shader`
+  IR is kept for the Vulkan portability path and helper tests. Capacities are
+  explicit: `allow_ffi: true` grants and `provide { ae.gpu.MetalFfi }` roots are
+  wired through `ae-raster`, `ae-paint`, `ae-compositor`, `ae-webgpu`, and
+  `ae-shell`; native Vulkan FFI is absent.
 - **Safe codegen and JIT planners:** `ae-codegen` emits arm64/x86-64 and runs
   leaves through safe byte-stream emulators (no native executable pages);
   `ae-jit` ports planners/safepoints/loop compilers but runtime entry points
   evaluate at Tier 0 with empty telemetry; `ae-wasm` JIT leaves use the safe
   emulator and a deterministic fallback blinding key.
 - **FFI bridges:** `ae-appkit` uses `appkit_bridge.c` and the safe `AppKitFfi`
-  service for live macOS windows; `ae-gpu` uses `metal_bridge.c` behind
-  `MetalFfi`; `ae-sandbox` uses the `OsSandbox` extern service with macOS
-  Seatbelt and Linux `PR_SET_NO_NEW_PRIVS` only; `ae-embed-ffi` exports the C
-  ABI with `out_len: *mut u64`; `ae-kernel` isolates sandbox spawn behind the
-  `KernelSandbox` service; `bindings` models the binding contract with a
-  `Native` service.
+  service for live macOS windows; `ae-gpu` routes portable `Device` Metal calls
+  (and the explicit `MetalDevice` API) through `metal_bridge.c` behind
+  `MetalFfi`, with `allow_ffi: true` edges in `ae-raster`/`ae-compositor`/
+  `ae-webgpu`/`ae-paint`/`ae-shell`; `ae-sandbox` uses the `OsSandbox` extern
+  service with macOS Seatbelt and Linux `PR_SET_NO_NEW_PRIVS` only;
+  `ae-embed-ffi` exports the C ABI with `out_len: *mut u64`; `ae-kernel`
+  isolates sandbox spawn behind the `KernelSandbox` service; `bindings` models
+  the binding contract with a `Native` service.
 - **Clean-room data and codecs:** pure-Blood implementations replace external
   Rust crates for encoding (`ae-encoding`), URL/IDNA/PSL (`ae-url`, Unicode 18
   tables + full embedded corpora), regex (Unicode 17 tables), text/OpenType
@@ -196,15 +245,20 @@ shared-intrinsics ShadowRealm.
   index tokens/callbacks), and explicit `needs`/`provide` service rows for host
   I/O/randomness/FFI (`OsSandbox`, `AppKitFfi`, `KernelSandbox`, `MetalFfi`,
   `Native`).
-- **Honest host/VM integration:** `ae-runtime`, `ae-embed`, `ae-devtools`,
-  `ae-shell`, `ae-shell-headless`, and `ae-testing` drive host DOM and snapshot
-  APIs directly, adapt script-dependent tests, and report `ERROR`/`UNSUPPORTED`
-  rows rather than fabricating passes; eleven packages carry `PORT_STATUS.md`
-  files recording adaptations and gaps.
+- **Honest host/VM integration:** `ae-runtime` (224 tests), `ae-embed`,
+  `ae-devtools`, `ae-shell`, `ae-shell-headless`, and `ae-testing` (284 tests)
+  drive host DOM and snapshot APIs directly, adapt script-dependent tests, and
+  report `ERROR`/`UNSUPPORTED` rows rather than fabricating passes; eleven
+  packages carry `PORT_STATUS.md` files recording adaptations and gaps (some
+  verification snapshots predate this refresh, as noted in
+  [docs/STATUS.md](docs/STATUS.md)).
 - **Transport and platform gaps documented:** `ae-net` TLS 1.3/X.509/QUIC/
   HTTP-3 are clean-room and unaudited with no external interop, default
-  client_config structural-only, and the remaining connection/migration/0-RTT/
-  dynamic-QPACK/encrypted-DNS gaps recorded in
+  client_config structural-only, and remaining gaps (native keychain, live
+  OCSP/CRL fetch/arbitrary revocation callbacks, seeded P-521 signing, TCP 0-RTT
+  application records, RFC 9002 per-frame priority/epoch weighting, transport-
+  parameter limit negotiation, Alt-Svc/dynamic QPACK/push consumption in
+  `HttpClient`, encrypted DNS) recorded in
   [docs/PARITY.md](docs/PARITY.md#networking-ae-net); Linux sandbox enforcement
   is `PR_SET_NO_NEW_PRIVS` only; native Vulkan is absent; `ae-js-vm` remaining
   gaps are itemized in [docs/PARITY.md](docs/PARITY.md#ae-js-vm-the-partial-crate).
@@ -212,16 +266,17 @@ shared-intrinsics ShadowRealm.
 ### Verification
 
 - `blood check` — `ok: check` (whole workspace).
-- `blood test` — `ok listed=0 picked=4077 executed=4077 passed=4077 failed=0 skipped=3 refused=0`.
+- `blood test` — `ok listed=0 picked=4118 executed=4118 passed=4118 failed=0 skipped=3 refused=0`.
 - `blood test fuzz --fuzz 8` — picked=7 executed=7 passed=7 failed=0 skipped=24 refused=0 — 7 seeded targets × 8 cases; 24 non-seeded tests skipped in fuzz mode.
-- `blood lint --json` — `count=1943 errors=0 warnings=885 advice=1058` (exit 1); deferred debt documented
+- `blood lint --json` — `count=2099 errors=0 warnings=881 advice=1218` (exit 1); intentional/deferred findings documented
   in [docs/TESTING.md](docs/TESTING.md#lint-status).
 - Blood toolchain: 0.0.26 (`blood 0.0.26`), pinned in
   [`workspace.blood`](workspace.blood); release identity Blood Engine 0.1.0.
 - Rust reference tree untouched; existing Rust working-tree state was left
-  as-is. Documentation links/anchors verified with an uncommitted local checker;
-  `CRATE_MAP.md` covers all 54 crates plus `xtask`, `bindings`, `devtools-ui`,
-  and `fuzz`.
+  as-is. Documentation links/anchors verified with a local checker (190+
+  relative links/anchors all resolve); `CRATE_MAP.md` covers all 58 entries
+  (54 crates plus `xtask`, `bindings`, `devtools-ui`, and `fuzz`). The
+  repository-root README links to this edition.
 
 ### Known limitations
 
@@ -233,10 +288,11 @@ shared-intrinsics ShadowRealm.
 - Cryptography, TLS 1.3, X.509, QUIC, and HTTP/3 are unaudited clean-room
   implementations without external interop verification; JS WebCrypto defaults
   to a deterministic per-realm CSPRNG.
-- Native Metal is opt-in and macOS-only (portable `Device` remains software);
-  native Vulkan is absent.
-- Lint debt remains at 1,943 findings (0 errors), deferred to
-  focused per-package cleanup.
+- Native Metal routes portable `Device` on macOS arm64 only when an
+  `allow_ffi: true` root provides `MetalFfi`; the Vulkan portability path uses
+  the pure-Blood software core and native Vulkan is absent.
+- Lint debt remains at 2,099 findings (0 errors), deferred to focused
+  per-package cleanup.
 - Native Linux verification of Blood Engine is not recorded for this release.
 
 [0.1.0]: https://github.com/robzilla1738/aux-engine
