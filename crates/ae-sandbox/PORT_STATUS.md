@@ -1,119 +1,105 @@
 # ae-sandbox Blood port — status
 
 This package is the Blood 0.0.26 edition of `crates/ae-sandbox`
-(namespace `ae.sandbox`).
+(namespace `ae.sandbox`) at Rust reference commit `80d9660b` (HOST-04/HOST-05,
+STO-05).
 
-- Sandbox profiles, Seatbelt policy, Linux restriction records
-  (`isolated_namespaces`, `seccomp`, `landlock`, Wayland display), display
-  server detection, Wayland socket candidates, sandboxed child spawn, and error
-  formatting match the Rust reference. `Namespace` static slices are represented
-  by the copyable `NamespaceList` value.
-- 16 tests: all 6 Rust reference tests plus profile-environment mapping, error
-  display text, environment-driven Wayland candidates, exhaustive policy model
-  coverage for every profile and namespace-list accessor, pure seccomp/Landlock
-  policy-plan mapping, Landlock path encoding, Linux error formatting, and
-  non-Linux stub/unavailable behavior.
+## Ported behavior
 
-## Linux kernel enforcement (opt-in)
+- Per-role macOS Seatbelt profiles (`renderer`, `decoder`, `network`,
+  `storage`, `gpu`, `extension-host`) embedded as constants matching the Rust
+  `profiles/*.sb` text, `seatbelt_profile`, and `STRICT_SEATBELT_PROFILE`
+  (alias of renderer). The shared profile validator
+  (`validate_seatbelt_profile`), allow-rule counter, and scoped-profile renderer
+  from `profile_policy.rs` are ported in `profile_policy.blood`, including
+  comment/whitespace normalization, broad-rule rejection, exact `global-name`
+  Mach filtering, and injection-character rejection for scoped subpaths.
+- `SandboxScope`, `SANDBOX_RW_DIR_ENV`, `render_role_profile`,
+  `validate_scoped_rw_dir`, `validate_extra_env`, and
+  `spawn_sandboxed_child_with_scope`: only `Network` and `Storage` accept a
+  scoped directory, `$HOME` and its ancestors are rejected (with canonical
+  resolution), reserved/unsafe environment keys are rejected, and the existing
+  `spawn_sandboxed_child` path remains unchanged in capability needs.
+- `apply_current_process_sandbox(profile)` now applies the role-specific
+  Seatbelt profile; `apply_current_process_sandbox_with_scope` renders and
+  validates scoped profiles before `sandbox_init`.
+- Host-side `FontBroker` (`font_broker.blood`) with canonical root confinement,
+  traversal/symlink-escape denial, extension allowlist, 32 MiB size bound, and
+  bounded depth font enumeration.
+- Active self-test model (`SandboxSelfTest`, `run_sandbox_self_test`,
+  `run_sandbox_self_test_for`) with macOS/Linux probes implemented in the C
+  bridge, plus `exec_was_denied`, `is_sandbox_enforced`, and
+  `ALLOW_UNSANDBOXED_WEB_FLAG`.
+- Linux staged policy updated with the `Ipc` namespace
+  (`ALL_NAMESPACES`=5, `NONET_NAMESPACES`=4), pure seccomp-BPF allowlist builder
+  and evaluator for x86-64 and ARM64 (`linux_seccomp.blood`), and the pure
+  `LinuxSandboxStatus` report model (`linux_status.blood`).
+- Linux opt-in FFI bridge (`LinuxSandboxFfi`/`sandbox_bridge.c`):
+  - `apply_linux_seccomp`: installs the reference allowlist filter
+    (architecture check, `PROT_EXEC` mmap/mprotect denial, `clone3`->`ENOSYS`,
+    in-process-thread-only `clone`, AF_UNIX-only display sockets, explicit
+    EACCES filesystem denials, explicit EPERM process/network denials, sorted
+    allowlist, kill-process default). `allow_fs` is passed for Storage so
+    Landlock remains the filesystem gate.
+  - `apply_linux_landlock`: ABI probe, handled-mask trimming, minimal
+    partition read/write rights (no execute/device/FIFO/socket/symlink/ioctl
+    rights), O_DIRECTORY open, typed errors.
+  - `apply_linux_namespaces`: `unshare` with id-map writes, explicit fallback
+    mode when unprivileged namespaces are denied, and PID-1 fork with
+    `PR_SET_PDEATHSIG` and status forwarding.
+  - `apply_linux_harden_self`: `PR_SET_DUMPABLE=0` and
+    `PR_SET_NO_NEW_PRIVS=1`.
+  - `apply_linux_kernel_sandbox`: namespaces -> harden -> Landlock -> seccomp.
+- macOS C bridge applies dynamic validated Seatbelt profiles and implements the
+  fork/ptrace/dynamic-code/Mach-lookup/POSIX-shm probes.
 
-`sandbox_bridge.c` is the new C/FFI bridge for real Linux kernel enforcement,
-behind the distinct `LinuxSandboxFfi` extern service:
+## Tests
 
-- `apply_linux_seccomp(profile)`: builds a seccomp-BPF deny-list program and
-  installs it with `prctl(PR_SET_NO_NEW_PRIVS)` then
-  `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)`. The filter checks the
-  audit architecture (x86_64 / aarch64), blocks the x86_64 x32 syscall range,
-  returns `SECCOMP_RET_ERRNO | EPERM` for forbidden categories, and allows the
-  baseline runtime syscalls at the final `SECCOMP_RET_ALLOW`. Policy mapping:
-  `.Strict` denies Network + Exec + KernelAttack categories; `.NetworkBroker`
-  allows socket calls and denies Exec + KernelAttack; `.DisplayBroker` allows
-  only `AF_UNIX` sockets and denies Exec + KernelAttack. Pure planning mirrors
-  are `seccomp_policy_plan` / `SeccompPolicyPlan`.
-- `apply_linux_landlock(profile, paths)`: probes the Landlock ABI with
-  `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` and uses
-  raw syscalls (`landlock_create_ruleset`, `landlock_add_rule`,
-  `landlock_restrict_self`, syscall numbers 444/445/446 on x86_64/aarch64 with
-  `<sys/syscall.h>` preference), setting `PR_SET_NO_NEW_PRIVS` first.
-  `.NoFilesystem` installs an empty-rule ruleset over all ABI-supported FS
-  rights; `.PartitionReadWrite` (Storage) adds `PATH_BENEATH` read/write rules
-  for the NUL-terminated path blob, excluding execute, device-node, socket-node,
-  and device-ioctl rights. Missing kernel support (`ENOSYS`/`EOPNOTSUPP`)
-  becomes typed `LinuxSandboxError.Unavailable`; malformed input becomes
-  `Invalid`; other kernel refusals become `KernelRejected(errno, message)`.
-  Pure planning mirrors are `landlock_policy_plan` / `LandlockPolicyPlan`.
-- `apply_linux_kernel_sandbox(profile, paths)`: full Linux sequence, Landlock
-  first then seccomp. On non-Linux hosts the three safe APIs return
-  `LinuxSandboxError.Unavailable` without touching the service; C stubs compile
-  with `errno = ENOSYS` and return -1.
-- Existing `apply_current_process_sandbox` and `spawn_sandboxed_child` remain
-  on `OsSandbox` with unchanged behavior (macOS Seatbelt `sandbox_init` /
-  `sandbox_free_error`; Linux `PR_SET_NO_NEW_PRIVS` only), so existing callers
-  need no manifest change.
-- Capability requirements for opt-in callers: `Dep { name: "ae-sandbox",
-  allow_ffi: true }` (or workspace grant), the two new C symbols
-  (`ae_sandbox_linux_seccomp_apply`, `ae_sandbox_linux_landlock_apply`) in the
-  dependent root's `Ffi.symbols`, and a test/program root
-  `provide { LinuxSandboxFfi } { ... }`.
+30 Blood tests: all 6 original Rust reference tests (adapted for the Ipc
+namespace), profile validator and scoped-profile tests, FontBroker tests,
+seccomp-BPF evaluator tests covering both architectures and all roles,
+namespace-mask and status-report tests, extra-env/home validation, and the
+unsandboxed self-test report.
 
-### Verification split
+### Verification evidence
 
-Compiled and verified here:
+- `blood check crates/ae-sandbox`, `blood test crates/ae-sandbox` (30/30),
+  `blood lint crates/ae-sandbox` (0 errors/warnings), workspace `blood check`.
+- `clang -std=c11 -Wall -Wextra -Werror -c sandbox_bridge.c` on macOS arm64:
+  clean; `zig cc -target x86_64-linux-gnu` and
+  `zig cc -target aarch64-linux-gnu` with the same flags: clean.
+- **Live Linux aarch64 Docker verification** (static musl probe compiled with
+  `zig cc -target aarch64-linux-musl`): `harden_self` set dumpable=0 and
+  no_new_privs=1; Strict denied socket/fork/ptrace/execve (`EPERM`),
+  openat/getcwd (`EACCES`), mprotect PROT_EXEC (`EPERM`); NetworkBroker allowed
+  AF_INET socket and denied execve/openat; DisplayBroker denied AF_INET,
+  allowed AF_UNIX, denied bind; Landlock NoFilesystem denied `/etc/hosts`
+  (`EACCES`); Storage Landlock+seccomp allowed a scoped file, denied outside
+  openat and socket; namespaces fell back without privileges and entered full
+  user/mount/net/pid/ipc isolation with PID-1 reaping under `--privileged`.
+- **Live macOS Seatbelt verification** (clang probe over the C bridge, all six
+  role profile files from 80d9660b): every role denied `/etc/hosts` and network
+  connect, storage scope allowed writing only its scoped directory, Network
+  allowed outbound connect (ECONNREFUSED), fork/Mach/posix-shm probes blocked,
+  and Decoder dynamic-code probe blocked.
+- Docker Desktop `linux/amd64` emulation lacks seccomp/Landlock support
+  (a trivial allow-all seccomp filter returns `EINVAL` there and Landlock
+  returns `ENOSYS`); x86-64 policy is covered by the pure BPF evaluator tests,
+  and the C bridge compiles clean for x86_64 Linux.
 
-- `clang -std=c11 -Wall -Wextra -Werror -c sandbox_bridge.c` on macOS arm64
-  (non-Linux stub path) is clean.
-- `zig cc -target x86_64-linux-gnu` and `zig cc -target aarch64-linux-gnu`
-  with `-std=c11 -Wall -Wextra -Werror -c sandbox_bridge.c` are clean.
-- `blood check crates/ae-sandbox`, `blood test crates/ae-sandbox` (16/16),
-  `blood lint crates/ae-sandbox` (0 findings), and workspace `blood check` are
-  clean.
-- On macOS the tests link the real bridge and exercise the C stub (`ENOSYS`
-  from both apply entry points) plus the typed `Unavailable` path; no seccomp
-  or Landlock syscall is called on macOS.
-- **Cross-target Blood link verification (macOS arm64 → Linux):** a Blood probe
-  package depending on `ae-sandbox` with `allow_ffi: true`, the two bridge
-  symbols in `Ffi.symbols`, and a root `provide { ae.sandbox.LinuxSandboxFfi }`
-  was built through `BLOOD_CC` zig wrappers to `x86_64-unknown-linux-gnu` and
-  `aarch64-unknown-linux-gnu`: both linked as dynamic ELF executables with
-  `sandbox_bridge.c` compiled by Blood for the Linux target. (Plain
-  `blood build --target ...` needs a Linux glibc sysroot plus the wrapper flag
-  translations documented in `crates/ae-gpu/PORT_STATUS.md`.)
+## Remaining gaps
 
-Live-verified on Linux (Docker Desktop arm64 container, LinuxKit kernel
-6.12.76, Debian trixie, running the cross-built aarch64 ELF probe):
-
-- `apply_linux_seccomp(SandboxProfile.Renderer)` returned `Ok(())` on the live
-  kernel; a following libc `socket(AF_INET, SOCK_STREAM, 0)` failed with
-  `EPERM` (errno 1), confirming the installed seccomp-BPF filter denies the
-  Network category while the process can still report the result and exit.
-- `apply_linux_landlock(SandboxProfile.Renderer, [])` (`.NoFilesystem`)
-  returned `Ok(())`; `apply_linux_landlock(SandboxProfile.Storage, ["/tmp"])`
-  (`.PartitionReadWrite`) returned `Ok(())`, exercising the Landlock ABI probe,
-  ruleset creation, PATH_BENEATH rule add, and `restrict_self`.
-
-Still live-unverified:
-
-- Native x86_64 Linux runtime behavior: the x86_64 ELF probe was executed only
-  under Docker's qemu emulation, where `prctl(PR_SET_SECCOMP, ...)` itself
-  returned `EINVAL` even for a trivial allow filter (emulator limitation, not
-  a bridge rejection). aarch64 runtime above is native.
-- `NetworkBroker` and `DisplayBroker` filter categories at runtime (only the
-  `Strict` deny filter and socket denial were live-exercised).
-- Kernel-side `ENOSYS`/`EOPNOTSUPP` Landlock paths (the test kernel supports
-  Landlock; those branches are covered by policy/error-mapping tests only).
-
-### Remaining gaps
-
-- Linux namespace isolation (`CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_NEWNET`,
-  `CLONE_NEWPID`) remains a policy model only; no namespace syscalls are issued
-  (live-verified seccomp/Landlock do not change this; namespace records are
-  still descriptive).
-- The seccomp filter is a documented deny-list over capability categories;
-  NetworkBroker does not yet filter socket domains/addresses by argument, and
-  DisplayBroker only restricts `socket`/`socketpair` to `AF_UNIX`.
-- Landlock network/scoping rules (ABI 4+ `handled_access_net` / `scoped`) are
-  not installed; seccomp handles network categories instead.
-- Storage partition paths are caller-supplied (`apply_linux_landlock` /
-  `apply_linux_kernel_sandbox`); no automatic broker directory discovery.
-- `apply_current_process_sandbox` still applies only `PR_SET_NO_NEW_PRIVS` on
-  Linux; callers must opt into `apply_linux_kernel_sandbox` to enforce the
-  staged seccomp/Landlock policy.
+- `linux_sandbox_status()` is not exposed: only the pure status model and
+  formatter are ported; the C bridge does not yet retain a per-process status
+  snapshot query for Blood.
+- The portable `apply_current_process_sandbox`/`spawn_sandboxed_child` keep
+  their existing `OsSandbox` capability set; full Linux kernel enforcement is
+  opt-in through `LinuxSandboxFfi` (`apply_linux_kernel_sandbox`) rather than
+  automatically invoked by the portable path. Existing callers (ae-renderer)
+  still use the portable macOS Seatbelt + Linux no_new_privs floor unless
+  updated.
+- No in-repo Blood integration test spawns itself as a sandboxed child
+  (the Rust `tests/macos_roles.rs` pattern); live coverage above used external
+  C probes.
+- `is_sandbox_enforced()` mirrors 80d9660b (macOS only); Linux full enforcement
+  remains gated on opt-in callers.
