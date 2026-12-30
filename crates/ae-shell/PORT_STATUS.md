@@ -351,3 +351,58 @@ unsafe/stubs/trait objects):
 - `blood test crates/ae-shell --timeout 180` — 116 picked / 116 passed / 0 failed / 0 skipped / 0 refused
 - `blood lint crates/ae-shell` — exit 0, 0 warnings (advice-only legacy findings remain)
 - `blood check` (workspace) — ok
+
+## T213 upstream deltas (80d9660b)
+
+Closed the next feasible `ae-shell` live-wiring slice in Blood (no Rust tree
+changes, no unsafe/stubs/trait objects, no other crate edits):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| `WebDriver` live TCP / BiDi listener | `webdriver.blood`, `main.blood` | Added the `webdriver [--host H] [--port P] [--profile-dir DIR]` CLI subcommand over the existing T193 `ae.devtools` transport adapters and `ShellWebDriverBackend`: `webdriver_command` resolves/validates the bind address, prints `listening http://<addr>`, and serves Classic HTTP requests and RFC 6455 BiDi WebSocket upgrades serially through `ae.shell.headless.webdriver_serve_listener`. Added loopback TCP tests for Classic (`POST /session`) and BiDi (`session.new` over an upgraded WebSocket) plus CLI flag/address validation. |
+| Window CLI flags and URL targets | `main.blood`, `window_ui.blood` | `WindowLaunchConfig`/`WindowLaunchTarget` now thread `--theme`, `--width`, `--height`, `--timeout-ms`, `--script`, `--profile-dir`, file targets, and `http://`/`https://` URL targets into the live window. `command_window` runs `check_web_sandbox_gate` with platform sandbox enforcement, emits the unsandboxed notice to stderr and refuses web targets without `--allow-unsandboxed-web`; URL targets fetch through `ae.shell.headless.fetch_document_with_entropy`; the resolved theme (CLI > `AUX_PREVIEW_THEME` > `Window.appearance`) drives the live presentation buffer. `--profile-dir` is explicitly gated with the honest persistent-`ae-storage-proc` error because that service is unavailable in this Blood edition. Added target-parse and launch-gate tests. |
+| `--script` journey execution | `window_ui.blood` | `window_ui_run_config` loads/validates `--script` files through `window_journey::load_script` before opening the window. The pump executes the supported journey subset (omnibox/back/forward/reload, typing, basic keys including Cmd+F, scroll, waits, save/assert scroll/url/title/text/tab-count, screenshot PNG, open/close tab, resize, close). Unsupported directives fail loudly with a named diagnostic rather than being skipped. |
+| Live context menu / find bar / chrome icons | `window_ui.blood`, `chrome_pages.blood`, `chrome_icons.blood` | Right-click on the page opens the `ContextMenuState` with clamped menu rendering; menu clicks execute Back/Forward/Reload/OpenLink/Copy actions and dismiss on outside click/Escape. Find bar state toggles via script Cmd+F, edits the query over the page text, counts case-insensitive matches, navigates/ closes via keyboard or bar clicks, and renders as an overlay when no context menu is active. Navigation buttons in the live chrome image are painted with the vector `Back`/`Forward`/`Reload` icons over their button pills. Added find/count/find-bar HTML and chrome-icon overlay tests. |
+| Retained dirty-chunk presentation | `viewport_renderer.blood`, `window_ui.blood` | Added `CachedViewport`/`CachedViewportUpdate` over per-tile `RetainedSceneCache` units: tile hashes feed the retained scene cache, pixel tile diffs report exact `dirty_chunks` and tile `DamageRect`s, scroll/scene fallback rects are preserved, and unchanged frames report no dirty chunks. `WindowSession` now owns a `CachedViewport`; `window_present` commits every rendered frame through it and feeds the exact dirty tile rectangles into `PresentBuffer` incremental patching instead of a single bounding box. Added a dirty-tile incremental presentation test. |
+| `perf-lab` renderer PID / shared-kernel helpers | `perf_lab_cmd.blood`, `kernel_sharing.blood` | `perf-lab tab-ready` now reports the root renderer's kernel `ProcessId` instead of `unknown` (conversion rejects zero/overflow; documented Blood in-process id semantics). Added a shared-kernel `SharedKernelTabSet` helper over `ae.kernel.BrowserKernel` with per-tab renderer pids and partition grouping, plus a test covering 4 tabs over 2 partitions (shared pids within a partition, distinct across partitions, reuse counters). |
+
+### Test count after T213
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes across `src/` and
+  `tests/` (unchanged upstream target).
+- Blood `ae-shell`: **126** active tests, all passing (116 preserved + 10 new:
+  WebDriver CLI/loopback 3, window target parse 1, find/find-bar 1, chrome icon
+  overlay 1, launch config gates 1, CachedViewport dirty chunks 1, perf-lab pid
+  conversion 1, shared-kernel tab set 1).
+
+### Remaining gaps after T213
+
+- **WebDriver network/file navigation and action routes**: the live listener
+  serves the snapshot `ShellWebDriverBackend`; HTTP(S)/`file:` document fetching
+  inside a WebDriver session and non-null window-action routes remain unported
+  (the backend trait methods are strictly pure). `--profile-dir` is accepted by
+  the CLI parser but sessions remain in-memory.
+- **Shared-kernel InteractiveBrowser tabs**: `InteractiveBrowser` still owns a
+  per-tab `IsolatedSession`; the new `SharedKernelTabSet` helper is a tested
+  shared-kernel building block, but live `InteractiveBrowser` tabs/perf-lab
+  sessions are not yet backed by one shared `BrowserKernel`.
+- **Live `HostPage`/surface lifecycle and AppKit rich pump**: `HostPage` and
+  the `ae-appkit` surface/patch presentation remain tested models; `window_ui`
+  still drives the older `WindowEvent` pump and `InteractiveBrowser`.
+- **`--script` directive coverage**: link/hover/focus/IME/clipboard/error-page/
+  crash/attach-cycle journey directives fail loudly as unsupported in the live
+  path; `WaitIdle`/`WaitLoading` advance on the next idle slice rather than
+  awaiting a full network/DOM idle predicate. `--profile-dir` persistence
+  requires the unported persistent storage service.
+- **ViewportRenderer retained scene lowering/sprite compositor**: `CachedViewport`
+  wires retained tile dirty chunks into live presentation, but the full
+  fragment-tree scene lowering, cached canvas/sprite compositor, and hit-test
+  scene cache remain unported.
+- **Linux Wayland native smoke** remains platform-gated/unported.
+
+## T213 verification
+
+- `blood check crates/ae-shell` — ok
+- `blood test crates/ae-shell --timeout 180` — 126 picked / 126 passed / 0 failed / 0 skipped / 0 refused
+- `blood lint crates/ae-shell` — exit 0, 0 warnings (advice-only legacy findings remain)
+- `blood check` (workspace) — ok
