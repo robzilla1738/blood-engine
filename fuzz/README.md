@@ -5,10 +5,12 @@ Blood edition of the Rust fuzz harnesses under `fuzz/fuzz_targets/*.rs` and
 `fuzz` in `blood-engine/workspace.blood`) and every source file shares the
 `fuzz` namespace, so the public entry points are `fuzz.css_parse`,
 `fuzz.html_parse`, `fuzz.ipc_schema_decode`, `fuzz.js_parse`, `fuzz.url_parse`,
-`fuzz.wasm_decode`, the eight extended targets `fuzz.codec_image_decode`,
+`fuzz.wasm_decode`, the thirteen extended targets `fuzz.codec_image_decode`,
 `fuzz.text_font_linebreak`, `fuzz.encoding_decode`, `fuzz.xml_parse`,
 `fuzz.regex_parse`, `fuzz.shader_parse`, `fuzz.net_tls_x509_decode`,
-`fuzz.net_quic_h3_decode`, and the `jit_diff` API/CLI.
+`fuzz.net_quic_h3_decode`, `fuzz.css_selector_match`,
+`fuzz.net_http1_h2_decode`, `fuzz.net_mime_cookie_decode`, `fuzz.pdf_extract`,
+`fuzz.webidl_parse`, and the `jit_diff` API/CLI.
 
 The Rust `fuzz/` Cargo workspace remains the authoritative libFuzzer harness
 definition; this Blood package mirrors its totality/invariant checks for the
@@ -45,6 +47,11 @@ accepted results, and has deterministic edge-case tests plus a
 | `fuzz.shader_parse(data)` | `ae-shader`: bounded WGSL/GLSL parse for all stages, `validate_module`, `emit_msl`, `emit_spirv` + `validate_spirv` summary invariants; raw little-endian byte chunks through `validate_spirv` |
 | `fuzz.net_tls_x509_decode(data)` | `ae-net` TLS/X.509: handshake split and all TLS 1.3 message-body/complete decoders, extension decoders for every extension payload, QUIC transport parameters at TLS extension layer; X.509 certificate/CRL/OCSP DER parsing with field invariants, PEM decoding, hostname matching, ECDSA/RSA-PSS/SPKI helpers, civil-time helpers |
 | `fuzz.net_quic_h3_decode(data)` | `ae-net` QUIC/H3: QUIC/H3 varint minimal round-trips, HTTP/3 `H3Frame.parse_all` + serialize round-trip, QPACK int/string/decode/encode round-trip, HPACK encoder/decoder + dynamic-table cap, Huffman encode/decode round-trip, QUIC long/short/retry/version-negotiation headers, coalescing split bound, frame decode/encode, transport-parameter decode/validate/canonical re-encode and negotiation |
+| `fuzz.css_selector_match(data)` | `ae-css` + `ae-style`: strict, forgiving, relative, and restrictive selector-list parsing and An+B parsing over lossy text; selector-list/relative-selector metadata and specificity invariants; deterministic matching against a fixed element tree |
+| `fuzz.net_http1_h2_decode(data)` | `ae-net` HTTP/1.1 + HTTP/2: request/response head parse with canonical serialize/reparse round-trip, body framing, bounded chunked decode/encode, `Http1Reader` responses and `HEAD`, HTTP/2 frame decode/validate/serialize, RFC 9218 priority parse/serialize round-trip, and `H2Connection` client/server event and output-frame invariants |
+| `fuzz.net_mime_cookie_decode(data)` | `ae-net` MIME/cookies/headers: `MimeType.parse` with serialize/reparse/minimize/charset invariants, `parse_set_cookie` field invariants across host/path/secure/time combinations, cookie store round-trip, `parse_cookie_date` bounds, `HeaderName`/`HeaderValue` validation and round-trips |
+| `fuzz.pdf_extract(data)` | `ae-pdf`: `extract_text` over arbitrary bytes, bounded generated single-page PDFs with hex-string content streams (exact Latin-1 extraction and UTF-16BE BOM handling), output-size bound, input-selected truncation, and the `MAX_PDF_BYTES` file limit |
+| `fuzz.webidl_parse(data)` | `ae-webidl`: `bindings_from_idl` over lossy text and a comment-wrapped variant; accepted binding map/descriptor name agreement, member interface ownership, exposure/accessor/query totality, DOMJIT error path, and `core_dom_bindings` invariants |
 
 ### URL invariants and continuation checks
 
@@ -87,12 +94,13 @@ than left as a gap:
 
 `*_tests.blood` files hold deterministic tests with representative valid,
 invalid, malformed, invalid-UTF-8, unpaired-surrogate, malformed-WASM,
-malformed-codec/font/XML/shader/TLS/X.509/QUIC inputs. Each of the 15
-byte-oriented targets has a `(seed: u64, mut t: std.Tape)` test compatible with
-`blood test --fuzz` (`blood test fuzz --fuzz 8` runs all 15 seeded targets with
-8 cases each; the 46 non-seeded tests are skipped in fuzz mode). The package has
-61 tests total (7 original targets + 8 extended targets = 15 seeded, plus 46
-deterministic tests).
+malformed-codec/font/XML/shader/TLS/X.509/QUIC/PDF/selector/WebIDL inputs. Each
+of the 20 seeded targets (including `jit_diff`'s tape-driven expression test)
+has a `(seed: u64, mut t: std.Tape)` test compatible with `blood test --fuzz`
+(`blood test fuzz --fuzz 8` runs all 20 seeded targets with 8 cases each; the
+56 non-seeded tests are skipped in fuzz mode). The package has 76 tests total
+(7 original targets + 13 extended targets = 20 seeded, plus 56 deterministic
+tests).
 
 ### Known upstream guards
 
@@ -121,9 +129,9 @@ blood test fuzz --fuzz 8
 ## Dependencies
 
 Workspace-internal only: `ae-codec`, `ae-css`, `ae-encoding`, `ae-html`,
-`ae-ipc-schema`, `ae-jit`, `ae-js-syntax`, `ae-js-vm`, `ae-net`, `ae-regex`,
-`ae-shader`, `ae-text`, `ae-url`, `ae-wasm`, `ae-xml`, plus `ae-testing` in
-`test_deps`.
+`ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`, `ae-js-syntax`, `ae-js-vm`,
+`ae-net`, `ae-pdf`, `ae-regex`, `ae-shader`, `ae-style`, `ae-text`, `ae-url`,
+`ae-wasm`, `ae-webidl`, `ae-xml`, plus `ae-testing` in `test_deps`.
 
 `ae-testing` is declared in `test_deps`, and the IPC target module
 (`ipc_schema_decode.blood`) is in the manifest's `tests` `.Test` batch, because
