@@ -293,3 +293,61 @@ Blood (no Rust tree changes, no unsafe/stubs/trait objects):
 - `blood test crates/ae-shell --timeout 120` — 109 picked / 109 passed / 0 failed / 0 skipped / 0 refused
 - `blood lint crates/ae-shell` — exit 0 (0 warnings; advice-only needless-clone findings remain in legacy helpers)
 - `blood check` (workspace) — ok
+
+## T205 upstream deltas (80d9660b)
+
+Ported the next feasible `ae-shell` slice into Blood (no Rust tree changes, no
+unsafe/stubs/trait objects):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| Shell `WebDriverBackend` over `Embed`/`InteractiveBrowser` session state (T193 request) | `webdriver.blood` (new), `package.blood` | Storable snapshot backend (`ShellWebDriverBackend`, `shell_webdriver_state`) driven by T193 `ae.devtools` Classic HTTP + BiDi dispatchers: `about:blank` / `data:text/html` (plain + base64) navigation/history/refresh, document title/source, sync/async script evaluation with virtual timer ticks, css/tag/id/link-text/partial-link-text element lookup and nested roots, active element, text/tag/attribute/property/css/enabled/selected/rect (pure layout), click/clear/send keys, window rect, cookies, and real PNG screenshots through the pure layout/display-list/raster/PNG pipeline. Live JS globals, form values, document HTML/title, cookies, history, and element paths survive across requests via snapshot rehydration. 2 tests cover Classic HTTP and BiDi WebSocket dispatch. |
+| `interactive/broker.rs` HTTP(S) MIME/content-type path + `ScriptCache` sharing (third upstream test) | `broker.blood`, `interactive/scripts.blood` | `broker_document_with` accepts `ScriptCache`, `ae.page.SharedSubresourceCache`, and `ae.page.NetworkProfile`; HTTP(S) subresources fetch through `ae.page.fetch_for_script_url_with_profile` and are accepted/rejected by response `Content-Type` and request destination (`text/css` only for stylesheets, JavaScript MIME group only for scripts, header MIME preserved for images/runtime data URLs) rather than URL suffix; bounded shared `ScriptCache` (96 entries / 16 MiB reset) caches hits/refusals across brokered documents. Added local loopback HTTP MIME server test and script-cache sharing test; 4 broker tests pass. |
+| `window_ui.rs` `PresentBuffer` BGRA patch presentation wiring | `present_buffer.blood`, `window_ui.blood` | `WindowSession` now owns a `PresentBuffer`; `window_present` compares chrome/page pixels, computes an incremental dirty rectangle from the changed pixel bounds, feeds `PresentFrameInput` (`Incremental`/`NoOp`/`FirstFrame`), and presents through `ae.appkit.Window.present_bgra_opaque` or `present_bgra_opaque_patch` (skipping `Unchanged` frames). Added `window_diff_rect` test. The old RGBA `composite`/`paint_scrollbar` helpers remain for existing unit tests. |
+| `perf_lab_cmd.rs` live headless runner | `perf_lab_cmd.blood`, `main.blood` | CLI `perf-lab` now routes to `run_perf_lab`: fetches seeded tab URLs over the shell network loader, opens headless `InteractiveBrowser` tabs, streams `first-frame`/`tab-ready`/`ready` lines to stdout, and supports `--hold` stdin commands (`grow`, `check-last`, `leak`, `exit`) with the protocol lines. Added live two-tab loopback test. |
+| `viewport_renderer.rs` retained scene cache slice | `viewport_renderer.blood` | Added `RetainedSceneCache`/`RetainedSceneUpdate` over per-chunk `RetainedSceneUnit`s: full first-frame decision, unchanged reuse, scroll-only exposed-strip/backdrop damage, per-chunk diff dirty chunks/rects, conservative single-dirty-chunk sprite eligibility blocked by later backdrops/unbounded units. 1 test covers scroll reuse and dirty-chunk/sprite reporting. |
+| `main.rs` window `--width`/`--height` live wiring | `main.blood`, `window_ui.blood` | `window_ui_run_with_size` honors parsed width/height overrides (default 1024x768 preserved); `window` CLI passes parsed values. |
+
+### Test count after T205
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes across `src/` and
+  `tests/`.
+- Blood `ae-shell`: **116** active tests, all passing (109 preserved + 7 new:
+  WebDriver 2, broker HTTP MIME + script cache 2, perf-lab live 1,
+  RetainedSceneCache 1, window diff rect 1).
+
+### Remaining gaps after T205
+
+- **WebDriver live TCP/WebSocket listener loop**: `ae-devtools` exposes byte
+  request/frame transports and the shell backend is ready, but no host accept
+  loop/thread wiring (`run_webdriver_cli`) or `webdriver` CLI subcommand is
+  added in `ae-shell` yet; tests drive the pure HTTP/WebSocket adapters directly.
+- **WebDriver network/file navigation**: Blood trait methods are strictly pure;
+  `navigate` supports `about:blank` and `data:text/html` and host-seeded HTML,
+  but HTTP(S)/`file:` document fetching inside a WebDriver session remains
+  unported. Window actions routes return the T193 server's null response.
+- **ViewportRenderer live incremental renderer**: `RetainedSceneCache` is a
+  tested retained planning cache, but the full `ViewportRenderer` scene
+  lowering/canvas cache, command-level sprite compositor, hit-test scene cache,
+  and live `CachedViewport`/dirty-chunk presentation into `window_ui` remain
+  unported.
+- **Perf-lab shared kernel and renderer PID**: live runner opens one
+  `IsolatedSession` per tab through `InteractiveBrowser` (Unix-socket worker
+  fallback when no renderer binary is found), reports `renderer_pid=unknown`,
+  and does not yet share a `BrowserKernel` or exercise the sandboxed renderer
+  PID path.
+- **Window live flags/script**: `--width`/`--height` are now executed;
+  `--theme`, `--script` journey execution, `--profile-dir`, URL window targets,
+  `--allow-unsandboxed-web` runtime gate, HostPage/chrome_icons/find bar/context
+  menu live wiring remain unported.
+- **Shared-kernel InteractiveBrowser tabs**: live 20-tab shared-kernel JS realm
+  isolation/shutdown remains gated on shell shared-kernel session wiring.
+- **Linux Wayland native smoke**: platform-gated Linux Wayland event-loop
+  deltas/smoke tests remain unported.
+
+## T205 verification
+
+- `blood check crates/ae-shell` — ok
+- `blood test crates/ae-shell --timeout 180` — 116 picked / 116 passed / 0 failed / 0 skipped / 0 refused
+- `blood lint crates/ae-shell` — exit 0, 0 warnings (advice-only legacy findings remain)
+- `blood check` (workspace) — ok
