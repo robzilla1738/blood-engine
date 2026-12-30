@@ -17,7 +17,7 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (4,574 passed, 0 failed, 5 skipped at the
+- `blood check` and `blood test` (4,587 passed, 0 failed, 5 skipped at the
   recorded macOS snapshot) verify the ported API surface and ported test suite.
   A separate live x86_64 Ubuntu 24.04 full run on the latest merged tree
   (before the final lint-only T146 and layout `for-else` commits) reported
@@ -303,7 +303,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (220 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (229 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic

@@ -81,7 +81,7 @@ Expected results for the recorded 0.0.26 snapshot:
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test` | `4,574 passed, 0 failed, 0 refused, 5 skipped` (`picked=4574 executed=4574 passed=4574 failed=0 skipped=5 refused=0`) |
+| `blood test` | `4,587 passed, 0 failed, 0 refused, 5 skipped` (`picked=4587 executed=4587 passed=4587 failed=0 skipped=5 refused=0`) |
 | `blood test fuzz --fuzz 8` | picked=26 executed=26 passed=26 failed=0 skipped=75 refused=0 — 26 seeded targets × 8 cases; 75 non-seeded tests skipped in fuzz mode |
 | `blood lint` | Exit 1 with 0 errors, 46 warnings, 30 advice (76 intentional findings; not a build failure) |
 

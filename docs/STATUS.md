@@ -1,10 +1,10 @@
 # Status
 
 This page records the current state of **Blood Engine 0.1.0** (`blood-engine/`),
-the standalone Blood 0.0.26 edition of Aux Engine. **Status: complete against
-the Dec 14 commit (`47e5ce48`).** Upstream Aux Engine has since advanced
-(730+ commits at the Dec 24 commit `80d9660b`); parity work against that newer
-target is tracked separately. For the detailed list of
+the standalone Blood 0.0.26 edition of Aux Engine. **Parity target: Aux
+Engine commit `80d9660b` (Dec 24, 2026).** This tree currently matches the
+Dec 14 commit `47e5ce48`; 730 commits landed upstream after that point and are
+being ported. For the detailed list of
 per-crate gaps and adaptations see [PARITY.md](PARITY.md); for the
 crate-by-crate mapping see [CRATE_MAP.md](CRATE_MAP.md). The Rust reference's
 own status is a separate document: [`docs/STATUS.md`](https://github.com/robzilla1738/aux-engine/blob/main/docs/STATUS.md);
@@ -24,7 +24,7 @@ built for these checks.
 | Command (run from `blood-engine/`) | Result |
 | --- | --- |
 | `blood check` | `ok: check` (whole workspace) |
-| `blood test` | `ok listed=0 picked=4574 executed=4574 passed=4574 failed=0 skipped=5 refused=0` |
+| `blood test` | `ok listed=0 picked=4587 executed=4587 passed=4587 failed=0 skipped=5 refused=0` |
 | `blood test fuzz --fuzz 8` | picked=26 executed=26 passed=26 failed=0 skipped=75 refused=0 — 26 seeded targets × 8 cases; 75 non-seeded tests skipped in fuzz mode |
 | `blood lint --json` | Exit 1 because findings exist: `count=76 errors=0 warnings=46 advice=30` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (after docs count refresh) |
@@ -32,13 +32,13 @@ built for these checks.
 A warm test cache can report fewer executed tests and a cache count; picked,
 passed, failed, and skipped counts are the meaningful ones. Representative
 local per-package counts from the full run (each equals non-skipped source
-`test "..."` declarations; the full workspace run executes 4,574 tests):
-`ae-js-vm` 220, `ae-net` 366, `ae-gpu` 38 (37 macOS + 1 Linux-only),
+`test "..."` declarations; the full workspace run executes 4,587 tests):
+`ae-js-vm` 229, `ae-net` 366, `ae-gpu` 38 (37 macOS + 1 Linux-only),
 `ae-testing` 285, `ae-runtime` 239, `ae-shell-headless` 189 (+1 skip),
 `ae-css` 322, `ae-layout` 522, `ae-wasm` 171, `ae-jit` 235, `ae-a11y` 150,
 `ae-dom` 163, `ae-style` 285 (+1 skip), `ae-render-tree` 32 (+2 skip),
 `ae-paint` 109, `ae-raster` 51, `ae-encoding` 67, `ae-url` 68, `ae-codec` 66,
-`ae-text` 199, `ae-pdf` 22, `ae-sandbox` 16, `ae-shell` 46, `ae-devtools` 11,
+`ae-text` 199, `ae-pdf` 26, `ae-sandbox` 16, `ae-shell` 46, `ae-devtools` 11,
 `ae-embed` 21 (26 picked scoped including transitive tests), `ae-audio` 14,
 `ae-webnn` 7, `ae-webrtc` 10, `ae-workers` 8, `fuzz` 101, `xtask` 22,
 `bindings` 19, `devtools-ui` 7, and `cli` 0 (thin CLI wrapper); every other
@@ -105,7 +105,7 @@ for policy.
 | --- | ---: | --- |
 | Rust workspace crates mirrored | 54 | 54/54 Blood packages exist |
 | Complete crates | 53 | Public API/module coverage and ported tests pass |
-| Partial crates | 1 | `ae-js-vm` — arena interpreter, T87/T109/T124 arena DOM platform, T134 layout handler/Function/wasm/ARIA, and T145 Worker/WebSocket implemented (220 tests); remaining gaps listed below and in `crates/ae-js-vm/PORT_STATUS.md` |
+| Partial crates | 1 | `ae-js-vm` — arena interpreter, T87/T109/T124 arena DOM platform, T134 layout handler/Function/wasm/ARIA, and T145 Worker/WebSocket implemented (229 tests); remaining gaps listed below and in `crates/ae-js-vm/PORT_STATUS.md` |
 | Ancillary packages | 5 | `xtask` (22 tests), `bindings` (19 tests), `devtools-ui` (7 tests), `fuzz` (101 tests; 26 seeded targets), and `cli` (0 tests; thin root CLI wrapper for `ae-shell-headless`) |
 
 "Complete" means the Blood package covers the Rust crate's modules, public API
@@ -130,7 +130,7 @@ limits (for example `ae-pdf` extracts text only, `ae-webrtc` is in-process, and
 Several of these have honest Blood-specific gaps that do not reduce port
 coverage but matter for users:
 
-- **`ae-js-vm` (partial, 220 tests):** the arena runtime implements core
+- **`ae-js-vm` (partial, 229 tests):** the arena runtime implements core
   values/symbols/collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/super, RegExp extensions and prototype symbol methods,
   `TextEncoder`/`TextDecoder`, `structuredClone`, `URL`/`URLSearchParams`,
@@ -378,7 +378,7 @@ coverage but matter for users:
   adjustments, lookup flags), bidi, UAX #14 line breaking,
   grapheme clusters, Thai/Lao/Khmer/Burmese dictionaries, and COLR v0 layers +
   CPAL v0/v1 palette APIs with malformed-table fail-closed behavior, with
-  opt-in CoreText FFI. `ae-pdf` (22 tests, 0 lint findings) adds xref/object
+  opt-in CoreText FFI. `ae-pdf` (26 tests, 0 lint findings) adds xref/object
   streams, hybrid `XRefStm`, incremental `/Prev`, indirect xref `/Length`, safe
   inline image (`BI`/`ID`/`EI`) skipping, Flate/LZW/ASCIIHex/ASCII85/RunLength
   filters with TIFF/PNG predictors, StandardEncoding/MacRomanEncoding tables

@@ -20,7 +20,7 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    API gains an FFI `needs` row (as `ae-gpu`'s portable `Device` did with
    `MetalFfi` and later `VulkanFfi`), also propagate `allow_ffi: true` to every
    workspace consumer and provide the services in their test/`main` roots. The
-   current tree has 1,003 `.blood` files (767,290 lines) across 54 crate packages
+   current tree has 1,004 `.blood` files (769,883 lines) across 54 crate packages
    and five ancillary packages (`xtask`, `bindings`, `devtools-ui`, `fuzz`, and
    `cli`).
 3. **Preserve public API and semantics.** Keep public type, constant, error

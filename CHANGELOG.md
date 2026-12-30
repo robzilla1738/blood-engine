@@ -37,8 +37,8 @@ under `blood-engine/`; the Rust reference remains unchanged.
   is the supported headless entry and wraps public `ae.shell.headless.run(args)`.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
-  embedded full corpora in `.blood` files. Totals: 1,003 `.blood` files,
-  767,290 lines.
+  embedded full corpora in `.blood` files. Totals: 1,004 `.blood` files,
+  769,883 lines.
 - **T134–T146 improvement wave:** `ae-js-vm` layout-query handler, Function
   constructor, wasm start/arity, ShadowRealm dependencies, FormData/ARIA
   reflection, and Worker/WebSocket interfaces; `ae-net` dedicated proxy TLS
@@ -63,7 +63,7 @@ under `blood-engine/`; the Rust reference remains unchanged.
   [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md) links to this Blood Engine edition.
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
 
-### JavaScript runtime (`ae-js-vm`, 220 tests, partial)
+### JavaScript runtime (`ae-js-vm`, 229 tests, partial)
 
 The arena interpreter implements core values/symbols/collections, typed arrays/
 `ArrayBuffer`/`DataView`/`Atomics`, classes/private fields/`super`, RegExp
@@ -322,7 +322,7 @@ The `ae-testing` test262 module-data wiring closed in T97.
   point numbering; dictionaries curated; `shape_text*` defaults `ppem = 0`;
   opt-in macOS `CoreTextFfi` bridge (`coretext_bridge.c`, 365 lines) with pure
   record codec tests only.
-- **`ae-pdf` (22 tests, 0 lint findings):** classic xref tables, incremental
+- **`ae-pdf` (26 tests, 0 lint findings):** classic xref tables, incremental
   `/Prev`, PDF 1.5 xref streams (`/W`, `/Index`, bounds), indirect xref
   `/Length`, object streams (`/N`, `/First`) with cycle/limit checks, hybrid
   `/XRefStm`, filter chains (`FlateDecode`/`LZWDecode` with `EarlyChange`/
@@ -609,7 +609,7 @@ The `ae-testing` test262 module-data wiring closed in T97.
 ### Verification
 
 - `blood check` — `ok: check` (whole workspace).
-- `blood test` — `ok listed=0 picked=4574 executed=4574 passed=4574 failed=0 skipped=5 refused=0` (5 intentional skips: two render-tree timing harnesses, style WPT relative specificity, shell-headless `regenerate_goldens`, and the Linux-only live Vulkan test skipped on macOS).
+- `blood test` — `ok listed=0 picked=4587 executed=4587 passed=4587 failed=0 skipped=5 refused=0` (5 intentional skips: two render-tree timing harnesses, style WPT relative specificity, shell-headless `regenerate_goldens`, and the Linux-only live Vulkan test skipped on macOS).
 - `blood test fuzz --fuzz 8` — picked=26 executed=26 passed=26 failed=0 skipped=75 refused=0 — 26 seeded targets × 8 cases; 75 non-seeded tests skipped in fuzz mode.
 - `blood lint --json` — `count=76 errors=0 warnings=46 advice=30` (exit 1;
   all intentional public test/fuzz-export and API-shape findings documented

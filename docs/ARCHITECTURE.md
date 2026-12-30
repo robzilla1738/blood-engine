@@ -98,7 +98,7 @@ Linux runtime unverified); `ae-sandbox` ships opt-in `LinuxSandboxFfi`;
 ### Arena JavaScript VM (`ae-js-vm`)
 
 The Rust VM uses NaN-boxed values, GC cells, trait-object host sinks, and a
-four-tier JIT pipeline. The Blood port (`ae.js.vm`, 220 tests) uses a safe arena
+four-tier JIT pipeline. The Blood port (`ae.js.vm`, 229 tests) uses a safe arena
 and has grown well beyond the initial core:
 
 - Values are a typed `JsValue` enum; objects, strings, environments, and

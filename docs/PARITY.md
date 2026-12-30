@@ -13,7 +13,7 @@ reference limits carry over unless noted here.
 
 ## ae-js-vm: the partial crate
 
-`ae-js-vm` (`ae.js.vm`, 220 tests) is the only crate marked **Partial**. It
+`ae-js-vm` (`ae.js.vm`, 229 tests) is the only crate marked **Partial**. It
 replaces Rust's NaN-boxed values and moving GC cells with a typed `JsValue`
 enum and `Vec` arenas, and uses explicit `fails` values instead of panics. The
 full module map is in
@@ -1269,7 +1269,7 @@ crate that the port preserves deliberately:
 
 ## Current verification context
 
-The macOS arm64 snapshot on current main through T146 is 4,574 passed /
+The macOS arm64 snapshot on current main through T146 is 4,587 passed /
 0 failed / 5 skipped / 0 refused (`blood check` ok; `blood test fuzz --fuzz 8`
 26 seeded targets passed with 75 skipped; `blood lint --json` 0 errors, 46
 warnings, 30 advice = 76 intentional findings; `blood run xtask -- status`

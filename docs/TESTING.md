@@ -50,7 +50,7 @@ ok: check
 
 $ blood test
 ...
-ok listed=0 picked=4574 executed=4574 passed=4574 failed=0 skipped=5 refused=0
+ok listed=0 picked=4587 executed=4587 passed=4587 failed=0 skipped=5 refused=0
 
 $ blood test fuzz --fuzz 8   # abridged
 fuzz.codec_image_decode taped totality ...
@@ -302,7 +302,7 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 4,574
+claims against non-skipped source `test "..."` declarations (currently 4,587
 local declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 59
 entries: 54 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and `cli`. The
 upstream Aux Engine repository's

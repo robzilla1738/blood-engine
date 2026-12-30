@@ -8,9 +8,9 @@ a parallel, from-scratch port of the 54-crate Aux Engine workspace into Blood
 repository remains the reference implementation and is not modified by
 this tree.
 
-**Status: complete against the Dec 14 commit (`47e5ce48`).** Upstream Aux
-Engine has since advanced (730+ commits at the Dec 24 commit `80d9660b`);
-parity work against that newer target is tracked separately.
+**Parity target: Aux Engine commit `80d9660b` (Dec 24, 2026).** This tree
+currently matches the Dec 14 commit `47e5ce48`; 730 commits landed upstream
+after that point and are being ported.
 
 > **Experimental, pre-alpha.** Blood Engine is a source-level port intended for
 > development and conformance work. It is not production software. Read
@@ -34,12 +34,12 @@ parity work against that newer target is tracked separately.
 - **Verification snapshot (2026-12-30, macOS arm64, current main through
   T134–T146):**
   - `blood check` — clean (`ok: check`)
-  - `blood test` — **4,574 picked / 4,574 passed**,
+  - `blood test` — **4,587 picked / 4,587 passed**,
     0 failed, 0 refused, 5 intentional skips (the two render-tree timing
     harnesses, style WPT relative specificity, the shell-headless
     `regenerate_goldens` helper, and the Linux-only live Vulkan test skipped on
     macOS)
-    (`picked=4574 executed=4574 passed=4574 failed=0 skipped=5 refused=0`)
+    (`picked=4587 executed=4587 passed=4587 failed=0 skipped=5 refused=0`)
   - `blood test fuzz --fuzz 8` — 26 seeded fuzz targets pass (8 cases each);
     75 non-seeded tests skip in fuzz mode (`picked=26 executed=26 passed=26
     failed=0 skipped=75 refused=0`)
@@ -116,7 +116,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 1,003 `.blood` files totalling 767,290 lines (source, tests, and)
+There are 1,004 `.blood` files totalling 769,883 lines (source, tests, and)
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories. The `.gitignore` excludes `/target`, `/.blood`, `*.swp`,
 and `.DS_Store`.
@@ -149,7 +149,7 @@ port scope relative to the Rust reference crate, not conformance of the overall
 engine against browsers. The port keeps the reference's own documented limits.
 Key differences and gaps are:
 
-- **`ae-js-vm` is partial (220 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (229 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions and prototype symbol
   methods, `TextEncoder`/`TextDecoder`, `structuredClone`,
@@ -409,7 +409,7 @@ Key differences and gaps are:
   Exif/TIFF metadata extraction (JPEG/PNG eXIf/WebP EXIF; IFD0/Exif/GPS/Interop;
   all standard TIFF value types; caps/loop protection), JPEG lossless/12-bit,
   PNG 16-bit/Adam7/eXIf/iCCP, GIF, and ICC, plus PDF/XML/XSLT/regex/storage/
-  shader replacements; `ae-pdf` (22 tests, 0 lint findings) adds xref/object
+  shader replacements; `ae-pdf` (26 tests, 0 lint findings) adds xref/object
   streams, hybrid `XRefStm`, incremental `/Prev`, indirect xref `/Length`,
   safe inline image (`BI`/`ID`/`EI`) skipping, Flate/LZW/ASCIIHex/ASCII85/
   RunLength filters with TIFF/PNG predictors, StandardEncoding/MacRomanEncoding
