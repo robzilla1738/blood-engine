@@ -1,0 +1,863 @@
+namespace ae.paint
+
+// Projective 3D lowering, backface culling, near-plane clipping, and
+// `preserve-3d` BSP plane-splitting depth sorting.
+//
+// Spec: CSS Transforms Module Level 2 §§3–4, §10.
+
+/// Minimum homogeneous `w` coordinate retained by near-plane clipping.
+priv const EFFECTS_3D_W_EPS: f32 = 1.0e-3
+/// Coplanar classification tolerance in post-perspective space.
+priv const EFFECTS_3D_PLANE_EPS: f32 = 1.0e-3
+/// Bounded BSP recursion depth to guard against adversarial intersecting planes.
+priv const EFFECTS_3D_MAX_BSP_DEPTH: u64 = 32
+/// Maximum total polygon fragments produced by BSP plane splitting.
+priv const EFFECTS_3D_MAX_BSP_FRAGMENTS: u64 = 1024
+
+/// A single item participating in a 3D transform or `preserve-3d` context.
+pub struct SceneItem3d {
+    orig_idx: u64
+    item: DisplayItem
+    world: Matrix4
+    opacity: f32
+    clip: Option<ae.raster.Rect>
+    transfers: Vec<ColorTransfer>
+    poly: Vec<[f32; 3]>
+    split: bool
+}
+
+/// Clips a homogeneous `(x, y, z, w)` polygon against the near eye plane
+/// `w >= W_EPS` (Sutherland–Hodgman).
+priv fn effects_clip_polygon_w(poly: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    if poly.len() < 3 {
+        return out
+    }
+    let prev = poly[poly.len() - 1]
+    let prev_in = prev[3] >= EFFECTS_3D_W_EPS
+    for curr in poly {
+        let curr_in = curr[3] >= EFFECTS_3D_W_EPS
+        if curr_in != prev_in {
+            let denom = curr[3] - prev[3]
+            if std.f32.abs(denom) > 1.0e-9 {
+                let t = std.f32.clamp(
+                    (EFFECTS_3D_W_EPS - prev[3]) / denom,
+                    0.0,
+                    1.0,
+                )
+                out.push([
+                    prev[0] + t * (curr[0] - prev[0]),
+                    prev[1] + t * (curr[1] - prev[1]),
+                    prev[2] + t * (curr[2] - prev[2]),
+                    EFFECTS_3D_W_EPS
+                ])
+            }
+        }
+        if curr_in {
+            out.push(curr)
+        }
+        prev = curr
+        prev_in = curr_in
+    }
+    if out.len() < 3 {
+        out.clear()
+    }
+    out
+}
+
+/// Transforms a CSS-space rectangle through `world`, clips against `w >= W_EPS`,
+/// and returns post-perspective `(sx, sy, sz)` vertices.
+pub fn effects_rect_poly_3d(rect: ae.raster.Rect, world: Matrix4) -> Vec<[f32; 3]> {
+    let corners: Vec<[f32; 4]> = [
+        world.transform_point4(rect.x0, rect.y0, 0.0),
+        world.transform_point4(rect.x1, rect.y0, 0.0),
+        world.transform_point4(rect.x1, rect.y1, 0.0),
+        world.transform_point4(rect.x0, rect.y1, 0.0)
+    ]
+    let clipped = effects_clip_polygon_w(corners)
+    let out: Vec<[f32; 3]> = []
+    for v in clipped {
+        let inv = 1.0 / v[3]
+        let px = v[0] * inv
+        let py = v[1] * inv
+        let pz = v[2] * inv
+        if std.f32.is_finite(px)
+            && std.f32.is_finite(py)
+            && std.f32.is_finite(pz)
+        {
+            out.push([px, py, pz])
+        }
+    }
+    out
+}
+
+/// Returns the CSS-space bounding rect of a display item for 3D plane checks.
+pub fn effects_item_local_rect(item: DisplayItem) -> Option<ae.raster.Rect> {
+    match item.kind {
+        .SolidRect { rect, .. } => .Some(rect),
+        .LinearGradientRect { rect, .. } => .Some(rect),
+        .RepeatedImage { rect, .. } => .Some(rect),
+        .BackdropFilter { rect, .. } => .Some(rect),
+        .Image(tile) => .Some(tile.rect),
+        .FillPath { path, .. } => path.control_bounds(),
+        .GlyphRun(_) => Option.None
+    }
+}
+
+/// Returns whether an item should be culled due to `backface-visibility: hidden`.
+pub fn effects_is_culled_backface(
+    item: DisplayItem,
+    trees: PaintPropertyTrees,
+) -> bool {
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    match effects_item_local_rect(item) {
+        .Some(r) => {
+            cx = r.x0 + r.width() * 0.5
+            cy = r.y0 + r.height() * 0.5
+        }
+        .None => {}
+    }
+    match trees.transforms.is_hidden_backface_at(item.transform, cx, cy) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+}
+
+/// Computes the unit plane `(nx, ny, nz, d)` oriented toward the viewer (`nz >= 0`).
+priv fn effects_plane_equation(poly: [ [f32; 3] ]) -> Option<[f32; 4]> {
+    if poly.len() < 3 {
+        return Option.None
+    }
+    // Newell's method handles collinear leading edges cleanly.
+    let nx: f32 = 0.0
+    let ny: f32 = 0.0
+    let nz: f32 = 0.0
+    for i in 0..poly.len() {
+        let a = poly[i]
+        let b = poly[(i + 1) % poly.len()]
+        nx += (a[1] - b[1]) * (a[2] + b[2])
+        ny += (a[2] - b[2]) * (a[0] + b[0])
+        nz += (a[0] - b[0]) * (a[1] + b[1])
+    }
+    let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    if !std.f32.is_finite(len) || len <= 1.0e-6 {
+        return Option.None
+    }
+    let sign = if nz < 0.0 { -1.0 } else { 1.0 }
+    let ux = (nx / len) * sign
+    let uy = (ny / len) * sign
+    let uz = (nz / len) * sign
+    let d = -(ux * poly[0][0] + uy * poly[0][1] + uz * poly[0][2])
+    .Some([ux, uy, uz, d])
+}
+
+priv fn effects_signed_dist(plane: [f32; 4], p: [f32; 3]) -> f32 {
+    plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] + plane[3]
+}
+
+priv fn effects_split_polygon_by_plane(
+    poly: [ [f32; 3] ],
+    plane: [f32; 4],
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let back: Vec<[f32; 3]> = []
+    let front: Vec<[f32; 3]> = []
+    if poly.len() < 3 {
+        return (back, front)
+    }
+    let prev = poly[poly.len() - 1]
+    let prev_d = effects_signed_dist(plane, prev)
+    for curr in poly {
+        let curr_d = effects_signed_dist(plane, curr)
+        let prev_front = prev_d > EFFECTS_3D_PLANE_EPS
+        let prev_back = prev_d < -EFFECTS_3D_PLANE_EPS
+        let curr_front = curr_d > EFFECTS_3D_PLANE_EPS
+        let curr_back = curr_d < -EFFECTS_3D_PLANE_EPS
+        if (prev_front && curr_back) || (prev_back && curr_front) {
+            let denom = curr_d - prev_d
+            if std.f32.abs(denom) > 1.0e-9 {
+                let t = std.f32.clamp(-prev_d / denom, 0.0, 1.0)
+                let mid: [f32; 3] = [
+                    prev[0] + t * (curr[0] - prev[0]),
+                    prev[1] + t * (curr[1] - prev[1]),
+                    prev[2] + t * (curr[2] - prev[2])
+                ]
+                back.push(mid)
+                front.push(mid)
+            }
+        }
+        if curr_front {
+            front.push(curr)
+        } else if curr_back {
+            back.push(curr)
+        } else {
+            front.push(curr)
+            back.push(curr)
+        }
+        prev = curr
+        prev_d = curr_d
+    }
+    if back.len() < 3 {
+        back.clear()
+    }
+    if front.len() < 3 {
+        front.clear()
+    }
+    (back, front)
+}
+
+priv fn effects_poly_aabb_2d(
+    poly: [ [f32; 3] ],
+) -> Option<(f32, f32, f32, f32)> {
+    if poly.is_empty() {
+        return Option.None
+    }
+    let x0 = std.f32.INFINITY
+    let y0 = std.f32.INFINITY
+    let x1 = std.f32.NEG_INFINITY
+    let y1 = std.f32.NEG_INFINITY
+    for p in poly {
+        x0 = std.f32.min(x0, p[0])
+        y0 = std.f32.min(y0, p[1])
+        x1 = std.f32.max(x1, p[0])
+        y1 = std.f32.max(y1, p[1])
+    }
+    .Some((x0, y0, x1, y1))
+}
+
+priv fn effects_aabbs_overlap(
+    a: (f32, f32, f32, f32),
+    b: (f32, f32, f32, f32),
+) -> bool {
+    a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
+}
+
+/// Orders and splits a batch of `preserve-3d` items back-to-front using a
+/// bounded 3D BSP tree (CSS Transforms 2 §4.1).
+pub fn effects_sort_and_split_preserve_3d(
+    items: Vec<SceneItem3d>,
+) -> Vec<SceneItem3d> {
+    let out: Vec<SceneItem3d> = []
+    let budget: u64 = EFFECTS_3D_MAX_BSP_FRAGMENTS
+    effects_bsp_traverse(items, 0, mut budget, mut out)
+    out
+}
+
+priv fn effects_bsp_traverse(
+    items: Vec<SceneItem3d>,
+    depth: u64,
+    mut budget: u64,
+    mut out: Vec<SceneItem3d>,
+) {
+    if items.len() <= 1 || depth >= EFFECTS_3D_MAX_BSP_DEPTH {
+        effects_sort_by_orig_idx_3d(items, mut out)
+        return
+    }
+    let pivot: Option<u64> = Option.None
+    for i in 0..items.len() {
+        if pivot.is_none() {
+            match effects_plane_equation(items[i].poly.clone()) {
+                .Some(_) => pivot = .Some(i)
+                .None => {}
+            }
+        }
+    }
+    let pivot_index = match pivot {
+        .Some(value) => value,
+        .None => {
+            effects_sort_by_orig_idx_3d(items, mut out)
+            return
+        }
+    }
+    let root = items[pivot_index].clone()
+    let plane = match effects_plane_equation(root.poly.clone()) {
+        .Some(value) => value,
+        .None => {
+            out.push(root)
+            effects_sort_by_orig_idx_3d(items, mut out)
+            return
+        }
+    }
+    let root_aabb = effects_poly_aabb_2d(root.poly.clone())
+    let root_tx = root.item.transform
+    let back: Vec<SceneItem3d> = []
+    let coplanar: Vec<SceneItem3d> = [root.clone()]
+    let front: Vec<SceneItem3d> = []
+    for i in 0..items.len() {
+        if i == pivot_index {
+            continue
+        }
+        effects_classify_bsp_entry(
+            items[i].clone(),
+            root_tx,
+            plane,
+            root_aabb,
+            mut budget,
+            mut back,
+            mut coplanar,
+            mut front,
+        )
+    }
+    effects_bsp_traverse(back, depth + 1, mut budget, mut out)
+    effects_sort_by_orig_idx_3d(coplanar, mut out)
+    effects_bsp_traverse(front, depth + 1, mut budget, mut out)
+}
+
+priv fn effects_sort_by_orig_idx_3d(
+    items: Vec<SceneItem3d>,
+    mut out: Vec<SceneItem3d>,
+) {
+    let used: Vec<bool> = Vec.filled(items.len(), false)
+    for _ in 0..items.len() {
+        let best: u64 = u64.MAX
+        for j in 0..items.len() {
+            if used[j] {
+                continue
+            }
+            if best == u64.MAX || items[j].orig_idx < items[best].orig_idx {
+                best = j
+            }
+        }
+        if best != u64.MAX {
+            used[best] = true
+            out.push(items[best].clone())
+        }
+    }
+}
+
+priv fn effects_classify_bsp_entry(
+    entry: SceneItem3d,
+    root_tx: TransformNodeId,
+    plane: [f32; 4],
+    root_aabb: Option<(f32, f32, f32, f32)>,
+    mut budget: u64,
+    mut back: Vec<SceneItem3d>,
+    mut coplanar: Vec<SceneItem3d>,
+    mut front: Vec<SceneItem3d>,
+) {
+    if entry.item.transform == root_tx {
+        coplanar.push(entry.clone())
+        return
+    }
+    let has_front = false
+    let has_back = false
+    for p in entry.poly.clone() {
+        let d = effects_signed_dist(plane, p)
+        if d > EFFECTS_3D_PLANE_EPS {
+            has_front = true
+        } else if d < -EFFECTS_3D_PLANE_EPS {
+            has_back = true
+        }
+    }
+    if !has_front && !has_back {
+        coplanar.push(entry.clone())
+    } else if has_front && !has_back {
+        front.push(entry.clone())
+    } else if has_back && !has_front {
+        back.push(entry.clone())
+    } else {
+        let split_done = false
+        if budget > 0 {
+            match (root_aabb, effects_poly_aabb_2d(entry.poly.clone())) {
+                (.Some(ra), .Some(ea)) => {
+                    if effects_aabbs_overlap(ra, ea) {
+                        let halves = effects_split_polygon_by_plane(
+                            entry.poly.clone(),
+                            plane,
+                        )
+                        let b_poly = halves.0
+                        let f_poly = halves.1
+                        if !b_poly.is_empty() && !f_poly.is_empty() {
+                            budget = budget.saturating_sub(1)
+                            let f_entry = entry.clone()
+                            f_entry.poly = f_poly
+                            f_entry.split = true
+                            front.push(f_entry)
+                            let b_entry = entry.clone()
+                            b_entry.poly = b_poly
+                            b_entry.split = true
+                            back.push(b_entry)
+                            split_done = true
+                        } else if !f_poly.is_empty() {
+                            front.push(entry.clone())
+                            split_done = true
+                        } else {
+                            back.push(entry.clone())
+                            split_done = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !split_done {
+            let sum = 0.0
+            for p in entry.poly.clone() {
+                sum += effects_signed_dist(plane, p)
+            }
+            let avg_d = if entry.poly.is_empty() {
+                0.0
+            } else {
+                sum / entry.poly.len().to_f32()
+            }
+            if avg_d >= 0.0 {
+                front.push(entry.clone())
+            } else {
+                back.push(entry.clone())
+            }
+        }
+    }
+}
+
+priv fn effects_poly_to_path_scaled(
+    poly: Vec<[f32; 3]>,
+    scale: f32,
+) -> Option<ae.raster.Path> {
+    if poly.is_empty() {
+        return Option.None
+    }
+    let builder = ae.raster.Path.builder()
+    let first = poly[0]
+    match builder.move_to(first[0] * scale, first[1] * scale) {
+        .Ok(_) => {}
+        .Err(_) => return Option.None
+    }
+    for i in 1..poly.len() {
+        let p = poly[i]
+        match builder.line_to(p[0] * scale, p[1] * scale) {
+            .Ok(_) => {}
+            .Err(_) => return Option.None
+        }
+    }
+    builder.close()
+    let path = builder.finish()
+    if path.is_empty() {
+        return Option.None
+    }
+    .Some(path)
+}
+
+priv fn effects_flush_projected_polygon(
+    pts: Vec<[f32; 4]>,
+    mut builder: ae.raster.PathBuilder,
+    scale: f32,
+) {
+    if pts.len() >= 3 {
+        let clipped = effects_clip_polygon_w(pts)
+        if clipped.len() >= 3 {
+            let first = clipped[0]
+            let inv = 1.0 / first[3]
+            let ok = match builder.move_to(first[0] * inv * scale, first[1] * inv * scale) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+            if ok {
+                for i in 1..clipped.len() {
+                    let v = clipped[i]
+                    let s = 1.0 / v[3]
+                    match builder.line_to(v[0] * s * scale, v[1] * s * scale) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                builder.close()
+            }
+        }
+    }
+}
+
+priv fn effects_project_local_path(
+    path: ae.raster.Path,
+    world: Matrix4,
+    scale: f32,
+) -> Option<ae.raster.Path> {
+    let builder = ae.raster.Path.builder()
+    let current: Vec<[f32; 4]> = []
+    let cursor = ae.raster.Point { x: 0.0, y: 0.0 }
+    for command in path.commands() {
+        match command {
+            .MoveTo(p) => {
+                effects_flush_projected_polygon(
+                    current.clone(),
+                    mut builder,
+                    scale,
+                )
+                current.clear()
+                cursor = p
+                current.push(world.transform_point4(p.x, p.y, 0.0))
+            }
+            .LineTo(p) => {
+                cursor = p
+                current.push(world.transform_point4(p.x, p.y, 0.0))
+            }
+            .QuadTo { control, end } => {
+                for step in 1..=6 {
+                    let t = step.to_f32() / 6.0
+                    let mt = 1.0 - t
+                    let qx = mt * mt * cursor.x
+                        + 2.0 * mt * t * control.x
+                        + t * t * end.x
+                    let qy = mt * mt * cursor.y
+                        + 2.0 * mt * t * control.y
+                        + t * t * end.y
+                    current.push(world.transform_point4(qx, qy, 0.0))
+                }
+                cursor = end
+            }
+            .CubicTo { control1, control2, end } => {
+                for step in 1..=8 {
+                    let t = step.to_f32() / 8.0
+                    let mt = 1.0 - t
+                    let qx = mt * mt * mt * cursor.x
+                        + 3.0 * mt * mt * t * control1.x
+                        + 3.0 * mt * t * t * control2.x
+                        + t * t * t * end.x
+                    let qy = mt * mt * mt * cursor.y
+                        + 3.0 * mt * mt * t * control1.y
+                        + 3.0 * mt * t * t * control2.y
+                        + t * t * t * end.y
+                    current.push(world.transform_point4(qx, qy, 0.0))
+                }
+                cursor = end
+            }
+            .Close => {
+                effects_flush_projected_polygon(
+                    current.clone(),
+                    mut builder,
+                    scale,
+                )
+                current.clear()
+            }
+        }
+    }
+    effects_flush_projected_polygon(current.clone(), mut builder, scale)
+    let out = builder.finish()
+    if out.is_empty() {
+        return Option.None
+    }
+    .Some(out)
+}
+
+priv fn effects_project_pt_scaled(
+    world: Matrix4,
+    x: f32,
+    y: f32,
+    scale: f32,
+) -> ae.raster.Point {
+    match world.project_point(x, y) {
+        .Some(p) => ae.raster.Point {
+            x: p.0 * scale
+            y: p.1 * scale
+        }
+        .None => ae.raster.Point { x: x * scale, y: y * scale }
+    }
+}
+
+/// Lowers one 3D-transformed item into projected `ae-raster` commands.
+pub fn effects_lower_item_3d<T: TextProvider>(
+    scene: SceneItem3d,
+    scene_w: u32,
+    scene_h: u32,
+    mut text: T,
+    mut commands: Vec<ae.raster.DisplayCommand>,
+) -> Result<(), PaintError> {
+    if scene.split {
+        match effects_poly_to_path_scaled(scene.poly, 1.0) {
+            .Some(clip_path) => {
+                commands.push(ae.raster.DisplayCommand.BeginClipLayer)
+                let kind = scene.item.kind.clone()
+                effects_emit_kind_3d(
+                    scene.clone(),
+                    kind,
+                    scene_w,
+                    scene_h,
+                    mut text,
+                    mut commands,
+                )?
+                commands.push(ae.raster.DisplayCommand.EndClipLayer {
+                    path: clip_path
+                    fill_rule: ae.raster.FillRule.NonZero
+                    clip: scene.clip
+                })
+                return .Ok(())
+            }
+            .None => {}
+        }
+    }
+    let kind = scene.item.kind.clone()
+    effects_emit_kind_3d(scene, kind, scene_w, scene_h, mut text, mut commands)
+}
+
+priv fn effects_kind_tone(
+    color: ae.raster.LinearColor,
+    scene: SceneItem3d,
+) -> ae.raster.LinearColor {
+    tone(color, DirectPaint {
+        opacity: scene.opacity
+        transfers: scene.transfers.clone()
+    })
+}
+
+priv fn effects_emit_kind_3d<T: TextProvider>(
+    scene: SceneItem3d,
+    kind: DisplayItemKind,
+    scene_w: u32,
+    scene_h: u32,
+    mut text: T,
+    mut commands: Vec<ae.raster.DisplayCommand>,
+) -> Result<(), PaintError> {
+    match kind {
+        .SolidRect { rect, color } => {
+            let poly = effects_rect_poly_3d(rect, scene.world)
+            match effects_poly_to_path_scaled(poly, 1.0) {
+                .Some(path) => {
+                    commands.push(ae.raster.DisplayCommand.FillPath {
+                        path: path
+                        fill_rule: ae.raster.FillRule.NonZero
+                        color: effects_kind_tone(color, scene)
+                        clip: scene.clip
+                    })
+                }
+                .None => {}
+            }
+        }
+        .FillPath { path, fill_rule, color } => {
+            match effects_project_local_path(path, scene.world, 1.0) {
+                .Some(projected) => {
+                    commands.push(ae.raster.DisplayCommand.FillPath {
+                        path: projected
+                        fill_rule: fill_rule
+                        color: effects_kind_tone(color, scene)
+                        clip: scene.clip
+                    })
+                }
+                .None => {}
+            }
+        }
+        .LinearGradientRect { rect, gradient } => {
+            let poly = effects_rect_poly_3d(rect, scene.world)
+            match effects_poly_to_path_scaled(poly, 1.0) {
+                .Some(path) => {
+                    let p0 = effects_project_pt_scaled(
+                        scene.world,
+                        gradient.x0,
+                        gradient.y0,
+                        1.0,
+                    )
+                    let p1 = effects_project_pt_scaled(
+                        scene.world,
+                        gradient.x1,
+                        gradient.y1,
+                        1.0,
+                    )
+                    let placed = ae.raster.LinearGradient {
+                        x0: p0.x
+                        y0: p0.y
+                        x1: p1.x
+                        y1: p1.y
+                        start_color: effects_kind_tone(
+                            gradient.start_color,
+                            scene.clone(),
+                        )
+                        end_color: effects_kind_tone(
+                            gradient.end_color,
+                            scene.clone(),
+                        )
+                        start_pos: gradient.start_pos
+                        end_pos: gradient.end_pos
+                        interpolation: gradient.interpolation
+                    }
+                    commands.push(ae.raster.DisplayCommand.LinearGradientPath {
+                        path: path
+                        fill_rule: ae.raster.FillRule.NonZero
+                        gradient: placed
+                        clip: scene.clip
+                    })
+                }
+                .None => {}
+            }
+        }
+        .Image(tile) => {
+            match effects_project_image(
+                scene,
+                scene_w,
+                scene_h,
+                tile.image.clone(),
+                tile.rect,
+                tile.rect,
+                false,
+            ) {
+                .Some(command) => commands.push(command)
+                .None => {}
+            }
+        }
+        .RepeatedImage { rect, tile } => {
+            match effects_project_image(
+                scene,
+                scene_w,
+                scene_h,
+                tile.image.clone(),
+                rect,
+                tile.rect,
+                true,
+            ) {
+                .Some(command) => commands.push(command)
+                .None => {}
+            }
+        }
+        .GlyphRun(run) => {
+            if !std.f32.is_finite(run.face.size_px) || run.face.size_px <= 0.0 {
+                return .Ok(())
+            }
+            let face_key = match text.face_key(run.face.clone()) {
+                .Some(value) => value
+                .None => return .Ok(())
+            }
+            let color = effects_kind_tone(run.color, scene.clone())
+            for glyph in run.glyphs {
+                if glyph.missing || glyph.glyph_id == u32.MAX {
+                    continue
+                }
+                let outline = match text.glyph_outline(
+                    face_key,
+                    glyph.glyph_id,
+                    run.face.size_px,
+                )? {
+                    .Some(value) => value
+                    .None => continue
+                }
+                let placed = ae.raster.Path.builder()
+                let shift = ae.raster.AffineTransform.translation(glyph.x, glyph.y)
+                for command in outline.commands() {
+                    match command {
+                        .MoveTo(p) => {
+                            let q = shift.transform_point(p)
+                            let _ = placed.move_to(q.x, q.y)
+                        }
+                        .LineTo(p) => {
+                            let q = shift.transform_point(p)
+                            let _ = placed.line_to(q.x, q.y)
+                        }
+                        .QuadTo { control, end } => {
+                            let qc = shift.transform_point(control)
+                            let qe = shift.transform_point(end)
+                            let _ = placed.quad_to(qc.x, qc.y, qe.x, qe.y)
+                        }
+                        .CubicTo { control1, control2, end } => {
+                            let q1 = shift.transform_point(control1)
+                            let q2 = shift.transform_point(control2)
+                            let qe = shift.transform_point(end)
+                            let _ = placed.cubic_to(q1.x, q1.y, q2.x, q2.y, qe.x, qe.y)
+                        }
+                        .Close => placed.close()
+                    }
+                }
+                match effects_project_local_path(placed.finish(), scene.world, 1.0) {
+                    .Some(proj) => {
+                        commands.push(ae.raster.DisplayCommand.FillPath {
+                            path: proj
+                            fill_rule: ae.raster.FillRule.NonZero
+                            color: color
+                            clip: scene.clip
+                        })
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .BackdropFilter { rect, mask, filters } => {
+            let projected_region = match mask {
+                .Some(path) => effects_project_local_path(path, scene.world, 1.0),
+                .None => effects_poly_to_path_scaled(
+                    effects_rect_poly_3d(rect, scene.world),
+                    1.0,
+                )
+            }
+            match projected_region {
+                .Some(projected) => {
+                    let bounds = match projected.control_bounds() {
+                        .Some(value) => value
+                        .None => rect
+                    }
+                    commands.push(ae.raster.DisplayCommand.BackdropFilter {
+                        rect: bounds
+                        mask: .Some(projected)
+                        filters: filters.clone()
+                        clip: scene.clip
+                    })
+                }
+                .None => {}
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// The command drawing `image` over `area` of the item's plane, one copy
+/// covering `tile`; `None` when nothing of it reaches the screen.
+priv fn effects_project_image(
+    scene: SceneItem3d,
+    scene_w: u32,
+    scene_h: u32,
+    image: ae.raster.Image,
+    area: ae.raster.Rect,
+    tile: ae.raster.Rect,
+    repeating: bool,
+) -> Option<ae.raster.DisplayCommand> {
+    if area.is_empty() || tile.is_empty() || scene.opacity <= 0.0 {
+        return Option.None
+    }
+    let poly = effects_rect_poly_3d(area, scene.world)
+    let aabb = match effects_poly_aabb_2d(poly) {
+        .Some(value) => value
+        .None => return Option.None
+    }
+    let rect = ae.raster.Rect {
+        x0: std.f32.max(std.f32.floor(aabb.0), 0.0)
+        y0: std.f32.max(std.f32.floor(aabb.1), 0.0)
+        x1: std.f32.min(std.f32.ceil(aabb.2), scene_w.to_f32())
+        y1: std.f32.min(std.f32.ceil(aabb.3), scene_h.to_f32())
+    }
+    match scene.clip {
+        .Some(clip) => {
+            let clipped = match rect.intersection(clip) {
+                .Some(value) => value
+                .None => return Option.None
+            }
+            rect = clipped
+        }
+        .None => {}
+    }
+    if rect.is_empty() {
+        return Option.None
+    }
+    let to_plane = match scene.world.inverse_planar_homography() {
+        .Some(value) => value
+        .None => return Option.None
+    }
+    .Some(ae.raster.DisplayCommand.ProjectedImage {
+        rect: rect
+        image: image.clone()
+        projection: ae.raster.Projection {
+            to_plane: to_plane
+            depth: [
+                scene.world.m[3],
+                scene.world.m[7],
+                scene.world.m[15]
+            ]
+            area: area
+            tile: tile
+            repeating: repeating
+        }
+        opacity: scene.opacity
+        clip: scene.clip
+    })
+}
+
+/// Returns whether a 3D context root id changes across a contiguous slice.
+pub fn effects_item_context_root(
+    item: DisplayItem,
+    trees: PaintPropertyTrees,
+) -> Result<Option<TransformNodeId>, PaintError> {
+    trees.transforms.preserve_3d_context_root(item.transform)
+}
