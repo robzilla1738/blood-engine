@@ -1,0 +1,1728 @@
+//! The database server of one storage service: connections, the queue of
+//! opens and deletes per database, and transaction scheduling.
+//!
+//! Spec: W3C `IndexedDB` 3.0 §2.1.1 (connection queues), §2.7.2 (scheduling),
+//! §5.1–§5.3 (opening, upgrading, deleting) and §5.2 (closing).
+
+namespace ae.storage
+
+/// What one request, transaction, connection or open costs beyond its data.
+priv const IDB_SRV_ITEM_BYTES: u64 = 256
+
+@derive(Copy, Eq)
+priv struct IdbUsage {
+    bytes: u64
+    handles: u64
+}
+
+priv fn idb_srv_usage_none() -> IdbUsage {
+    IdbUsage { bytes: 0, handles: 0 }
+}
+
+priv fn idb_srv_usage_handle(bytes: u64) -> IdbUsage {
+    IdbUsage {
+        bytes: std.u64.saturating_add(IDB_SRV_ITEM_BYTES, bytes)
+        handles: 1
+    }
+}
+
+priv fn idb_srv_usage_add(left: IdbUsage, right: IdbUsage) -> IdbUsage {
+    IdbUsage {
+        bytes: std.u64.saturating_add(left.bytes, right.bytes)
+        handles: std.u64.saturating_add(left.handles, right.handles)
+    }
+}
+
+priv fn idb_srv_usage_within(base: IdbUsage, more: IdbUsage, limits: IdbLimits) -> bool {
+    let added = idb_srv_usage_add(base, more)
+    added.bytes <= limits.held_bytes && added.handles <= limits.handles
+}
+
+@derive(Copy, Eq, Ord)
+priv enum IdbAccount {
+    Process(u64)
+    Page(u64)
+}
+
+priv fn idb_srv_account_of(client: u64) -> IdbAccount {
+    let process = client >> 32
+    if process == 0 {
+        IdbAccount.Page(client)
+    } else {
+        IdbAccount.Process(process)
+    }
+}
+
+priv fn idb_srv_op_bytes(op: Op) -> u64 {
+    let data: u64 = match op {
+        .Put { value, .. } => value.len()
+        _ => 0
+    }
+    std.u64.saturating_add(IDB_SRV_ITEM_BYTES, data)
+}
+
+priv fn idb_srv_request_usage(op: Op) -> IdbUsage {
+    IdbUsage { bytes: idb_srv_op_bytes(op), handles: 0 }
+}
+
+priv fn idb_srv_handle_of(command: Command) -> Option<IdbUsage> {
+    let names: u64 = match command {
+        .Open { name, .. } => name.len()
+        .DeleteDatabase { name, .. } => name.len()
+        .ListDatabases(_) => 0
+        .Begin { scope, .. } => {
+            let sum: u64 = 0
+            for one in scope {
+                sum = std.u64.saturating_add(sum, one.len())
+            }
+            sum
+        }
+        _ => return .None
+    }
+    .Some(idb_srv_usage_handle(std.u64.saturating_mul(names, 2)))
+}
+
+priv fn idb_srv_record_bytes(record: Record) -> u64 {
+    let key = record.key.len()
+    let primary = record.primary_key.len()
+    let value = record.value.len()
+    std.u64.saturating_add(std.u64.saturating_add(key, primary), value)
+}
+
+priv fn idb_srv_output_bytes(output: Output) -> u64 {
+    match output {
+        .Key(bytes) => bytes.len()
+        .Value(bytes) => bytes.len()
+        .Values(all) => {
+            let sum: u64 = 0
+            for one in all {
+                sum = std.u64.saturating_add(sum, one.len())
+            }
+            sum
+        }
+        .Keys(all) => {
+            let sum: u64 = 0
+            for one in all {
+                sum = std.u64.saturating_add(sum, one.len())
+            }
+            sum
+        }
+        .Records(all) => {
+            let sum: u64 = 0
+            for one in all {
+                sum = std.u64.saturating_add(sum, idb_srv_record_bytes(one.clone()))
+            }
+            sum
+        }
+        .Cursor(record) => match record {
+            .Some(found) => idb_srv_record_bytes(found)
+            .None => 0
+        }
+        .Nothing | .Count(_) => 0
+    }
+}
+
+priv fn idb_srv_event_bytes(event: Event) -> u64 {
+    let result: u64 = match event {
+        .Done { result, .. } => match result {
+            .Ok(output) => idb_srv_output_bytes(output)
+            .Err(_) => 0
+        }
+        _ => 0
+    }
+    std.u64.saturating_add(result, 64)
+}
+
+priv struct IdbAccounts {
+    limits: IdbLimits
+    running: std.BTreeMap<IdbAccount, IdbUsage>
+    refused: std.BTreeSet<IdbAccount>
+}
+
+priv fn idb_srv_accounts_new() -> IdbAccounts {
+    IdbAccounts {
+        limits: IdbLimits.default()
+        running: std.BTreeMap.new<IdbAccount, IdbUsage>()
+        refused: std.BTreeSet.new<IdbAccount>()
+    }
+}
+
+priv fn idb_srv_accounts_new_batch(mut accounts: IdbAccounts) {
+    accounts.refused.clear()
+}
+
+priv fn idb_srv_accounts_admit(
+    mut accounts: IdbAccounts,
+    account: IdbAccount,
+    more: IdbUsage,
+    held: IdbUsage,
+) -> bool {
+    if accounts.refused.contains(account) {
+        return false
+    }
+    let running = match accounts.running.get_cloned(account) {
+        .Some(value) => value
+        .None => idb_srv_usage_none()
+    }
+    if !idb_srv_usage_within(running, more, accounts.limits) {
+        if !idb_srv_usage_within(held, more, accounts.limits) {
+            accounts.refused.insert(account)
+            return false
+        }
+        let added = idb_srv_usage_add(held, more)
+        accounts.running.insert(account, added)
+        return true
+    }
+    let added = idb_srv_usage_add(running, more)
+    accounts.running.insert(account, added)
+    true
+}
+
+// ----- server types -----
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct IdbHandle {
+    client: u64
+    id: u64
+}
+
+@derive(Eq, Ord)
+priv struct IdbPlace {
+    key: StorageBucketKey
+    name: Vec<u16>
+}
+
+@derive(Copy, Eq)
+priv struct IdbConnection {
+    close_pending: bool
+}
+
+priv fn idb_srv_connection_new() -> IdbConnection {
+    IdbConnection { close_pending: false }
+}
+
+priv enum IdbOpenState {
+    Queued
+    Waiting {
+        old_version: u64
+        new_version: Option<u64>
+        unanswered: std.BTreeSet<IdbHandle>
+        blocked: bool
+    }
+    Upgrading
+}
+
+priv struct IdbOpenJob {
+    client: u64
+    request: u64
+    open: Option<(u64, u64, Option<u64>)>
+    state: IdbOpenState
+}
+
+priv struct IdbDatabase {
+    connections: std.BTreeMap<IdbHandle, IdbConnection>
+    opens: std.VecDeque<IdbOpenJob>
+    transactions: std.BTreeMap<IdbHandle, IdbServerTransaction>
+    order: Vec<IdbHandle>
+}
+
+priv fn idb_srv_database_new() -> IdbDatabase {
+    IdbDatabase {
+        connections: std.BTreeMap.new<IdbHandle, IdbConnection>()
+        opens: std.VecDeque.new<IdbOpenJob>()
+        transactions: std.BTreeMap.new<IdbHandle, IdbServerTransaction>()
+        order: []
+    }
+}
+
+priv fn idb_srv_database_idle(database: IdbDatabase) -> bool {
+    database.connections.len() == 0
+        && database.opens.len() == 0
+        && database.transactions.len() == 0
+}
+
+/// Everything the server knows that is not on disk.
+pub struct IdbServer {
+    priv databases: std.BTreeMap<IdbPlace, IdbDatabase>
+    priv connections: std.BTreeMap<IdbHandle, IdbPlace>
+    priv transactions: std.BTreeMap<IdbHandle, IdbPlace>
+    priv outboxes: std.BTreeMap<u64, Vec<Event>>
+    priv outbox_bytes: std.BTreeMap<u64, u64>
+    priv stalled: std.BTreeSet<u64>
+    priv accounts: IdbAccounts
+}
+
+pub fn IdbServer.new() -> IdbServer {
+    IdbServer {
+        databases: std.BTreeMap.new<IdbPlace, IdbDatabase>()
+        connections: std.BTreeMap.new<IdbHandle, IdbPlace>()
+        transactions: std.BTreeMap.new<IdbHandle, IdbPlace>()
+        outboxes: std.BTreeMap.new<u64, Vec<Event>>()
+        outbox_bytes: std.BTreeMap.new<u64, u64>()
+        stalled: std.BTreeSet.new<u64>()
+        accounts: idb_srv_accounts_new()
+    }
+}
+
+impl std.Default for IdbServer {
+    pub fn default() -> IdbServer {
+        IdbServer.new()
+    }
+}
+
+priv fn idb_srv_committed(
+    mut service: StorageService,
+    key: StorageBucketKey,
+) -> Result<ae.storage.kv.Snapshot, ErrorKind> needs { std.sys.Fs } {
+    match idb_snapshot(mut service, key) {
+        .Ok(snapshot) => .Ok(snapshot)
+        .Err(error) => .Err(idb_srv_backend_err(error))
+    }
+}
+
+priv fn idb_srv_load_meta(
+    snapshot: ae.storage.kv.Snapshot,
+    name: [u16],
+) -> Result<Option<IdbDatabaseMeta>, ErrorKind> {
+    let key = idb_srv_database_key(name)
+    let stored = match snapshot.try_get(key.view_of()) {
+        .Ok(value) => value
+        .Err(_) => return .Err(ErrorKind.Unknown)
+    }
+    match stored {
+        .Some(bytes) => match idb_wire_decode_meta(bytes.view_of()) {
+            .Ok(meta) => .Ok(.Some(meta))
+            .Err(error) => .Err(idb_srv_backend_err(error))
+        }
+        .None => .Ok(.None)
+    }
+}
+
+// ----- emission and accounting -----
+
+priv fn idb_srv_emit(mut server: IdbServer, client: u64, event: Event) {
+    let bytes = idb_srv_event_bytes(event.clone())
+    let current = match server.outbox_bytes.get_cloned(client) {
+        .Some(value) => value
+        .None => 0
+    }
+    server.outbox_bytes.insert(
+        client,
+        std.u64.saturating_add(current, bytes),
+    )
+    let list = match server.outboxes.get_cloned(client) {
+        .Some(value) => value
+        .None => []
+    }
+    list.push(event.clone())
+    server.outboxes.insert(client, list)
+}
+
+priv fn idb_srv_emit_aborted(
+    mut server: IdbServer,
+    handle: IdbHandle,
+    error: Option<ErrorKind>,
+) {
+    idb_srv_emit(mut server, handle.client, Event.Aborted {
+        txn: handle.id
+        error: error
+    })
+}
+
+priv fn idb_srv_held_by(server: IdbServer, account: IdbAccount) -> IdbUsage {
+    let held = idb_srv_usage_none()
+    for pair in server.databases.entries_cloned() {
+        let database = pair.1
+        for handle in database.connections.keys_cloned() {
+            if idb_srv_account_of(handle.client) == account {
+                held = idb_srv_usage_add(held, idb_srv_usage_handle(0))
+            }
+        }
+        let open_len = database.opens.len()
+        let open_at: u64 = 0
+        while open_at < open_len {
+            match database.opens.get(open_at) {
+                .Some(job) => {
+                    if idb_srv_account_of(job.client) == account {
+                        held = idb_srv_usage_add(held, idb_srv_usage_handle(0))
+                    }
+                }
+                .None => {}
+            }
+            open_at += 1
+        }
+        for txn in database.transactions.entries_cloned() {
+            let one = txn.1
+            if idb_srv_account_of(one.client) == account {
+                let amount = std.u64.saturating_add(one.queued, one.written)
+                held = idb_srv_usage_add(held, idb_srv_usage_handle(amount))
+            }
+        }
+    }
+    for pair in server.outbox_bytes.entries_cloned() {
+        if idb_srv_account_of(pair.0) == account {
+            held.bytes = std.u64.saturating_add(held.bytes, pair.1)
+        }
+    }
+    held
+}
+
+priv fn idb_srv_within_share(
+    mut server: IdbServer,
+    account: IdbAccount,
+    more: IdbUsage,
+) -> bool {
+    let held = idb_srv_held_by(server.clone(), account)
+    idb_srv_accounts_admit(mut server.accounts, account, more, held)
+}
+
+// ----- lookup helpers -----
+
+priv fn idb_srv_place_of(
+    map: std.BTreeMap<IdbHandle, IdbPlace>,
+    handle: IdbHandle,
+    key: StorageBucketKey,
+) -> Option<IdbPlace> {
+    match map.get_cloned(handle) {
+        .Some(place) => {
+            if place.key == key {
+                .Some(place)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+// ----- public entry points called by StorageService -----
+
+pub fn idb_server_has_events(server: IdbServer, client: u64) -> bool {
+    server.outboxes.contains(client)
+}
+
+pub fn idb_server_set_limits(mut server: IdbServer, limits: IdbLimits) {
+    server.accounts.limits = limits
+}
+
+pub fn idb_server_in_use(server: IdbServer, key: StorageBucketKey) -> bool {
+    for pair in server.databases.entries_cloned() {
+        if pair.0.key == key && !idb_srv_database_idle(pair.1) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn idb_server_in_use_keys(server: IdbServer) -> std.BTreeSet<StorageBucketKey> {
+    let keys = std.BTreeSet.new<StorageBucketKey>()
+    for pair in server.databases.entries_cloned() {
+        if !idb_srv_database_idle(pair.1) {
+            keys.insert(pair.0.key.clone())
+        }
+    }
+    keys
+}
+
+pub fn idb_server_take(mut server: IdbServer, client: u64) -> Vec<Event> {
+    let _ = server.outbox_bytes.remove(client)
+    match server.outboxes.remove(client) {
+        .Some(events) => events
+        .None => []
+    }
+}
+
+pub fn idb_server_submit(
+    mut server: IdbServer,
+    mut service: StorageService,
+    key: StorageBucketKey,
+    client: u64,
+    commands: Vec<Command>,
+) needs { std.sys.Fs } {
+    idb_srv_accounts_new_batch(mut server.accounts)
+    for command in commands {
+        let refused = idb_srv_refuse(mut server, key, client, command)
+        let places = match refused {
+            .Some(places) => places
+            .None => idb_srv_apply(mut server, mut service, key, client, command)
+        }
+        for place in places {
+            idb_srv_drive(mut server, mut service, place)
+        }
+    }
+}
+
+pub fn idb_server_resume(
+    mut server: IdbServer,
+    mut service: StorageService,
+    client: u64,
+) needs { std.sys.Fs } {
+    if !server.stalled.remove(client) {
+        return
+    }
+    let waiting: Vec<IdbPlace> = []
+    for pair in server.databases.entries_cloned() {
+        let has_waiting = false
+        for txn in pair.1.transactions.entries_cloned() {
+            if txn.1.client == client && txn.1.queue.len() > 0 {
+                has_waiting = true
+                break
+            }
+        }
+        if has_waiting {
+            waiting.push(pair.0.clone())
+        }
+    }
+    for place in waiting {
+        idb_srv_drive(mut server, mut service, place)
+    }
+}
+
+// ----- refusal and command application -----
+
+priv fn idb_srv_refuse(
+    mut server: IdbServer,
+    key: StorageBucketKey,
+    client: u64,
+    command: Command,
+) -> Option<Vec<IdbPlace>> {
+    let account = idb_srv_account_of(client)
+    let error = ErrorKind.QuotaExceeded
+    match command {
+        .Request { txn, op, .. } => {
+            let handle = IdbHandle { client: client, id: txn }
+            let place = match idb_srv_place_of(server.transactions.clone(), handle, key) {
+                .Some(place) => place
+                .None => return .None
+            }
+            if idb_srv_within_share(mut server, account, idb_srv_request_usage(op)) {
+                return .None
+            }
+            idb_srv_abort(mut server, place.clone(), handle, .Some(error))
+            return .Some([place])
+        }
+        _ => {}
+    }
+    let more = match idb_srv_handle_of(command.clone()) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if idb_srv_within_share(mut server, account, more) {
+        return .None
+    }
+    match command {
+        .Open { request, .. } => {
+            idb_srv_emit(mut server, client, Event.Failed { request: request, error: error })
+        }
+        .DeleteDatabase { request, .. } => {
+            idb_srv_emit(mut server, client, Event.Failed { request: request, error: error })
+        }
+        .ListDatabases(request) => {
+            idb_srv_emit(mut server, client, Event.Failed { request: request, error: error })
+        }
+        .Begin { txn, .. } => {
+            idb_srv_emit_aborted(
+                mut server,
+                IdbHandle { client: client, id: txn },
+                .Some(error),
+            )
+        }
+        _ => {}
+    }
+    .Some([])
+}
+
+priv fn idb_srv_queue_open(
+    mut server: IdbServer,
+    place: IdbPlace,
+    client: u64,
+    request: u64,
+    open: Option<(u64, u64, Option<u64>)>,
+) -> IdbPlace {
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => idb_srv_database_new()
+    }
+    database.opens.push_back(IdbOpenJob {
+        client: client
+        request: request
+        open: open
+        state: IdbOpenState.Queued
+    })
+    server.databases.insert(place.clone(), database)
+    place.clone()
+}
+
+priv fn idb_srv_list_databases(
+    mut server: IdbServer,
+    mut service: StorageService,
+    key: StorageBucketKey,
+    client: u64,
+    request: u64,
+) needs { std.sys.Fs } {
+    let snapshot = match idb_srv_committed(mut service, key) {
+        .Ok(snapshot) => snapshot
+        .Err(error) => {
+            idb_srv_emit(mut server, client, Event.Failed { request: request, error: error })
+            return
+        }
+    }
+    let prefix = idb_srv_database_prefix()
+    let databases: Vec<(Vec<u16>, u64)> = []
+    let failed: Option<ErrorKind> = .None
+    let scan = snapshot.scan(idb_srv_under(prefix.view_of()))
+    let done = false
+    while !done {
+        match scan.next() {
+            .None => {
+                done = true
+            }
+            .Some(pair) => {
+                let name = match idb_srv_database_name(pair.0.view_of()) {
+                    .Some(name) => name
+                    .None => {
+                        failed = .Some(ErrorKind.Unknown)
+                        break
+                    }
+                }
+                let meta = match idb_wire_decode_meta(pair.1.view_of()) {
+                    .Ok(meta) => meta
+                    .Err(error) => {
+                        failed = .Some(idb_srv_backend_err(error))
+                        break
+                    }
+                }
+                databases.push((name, meta.version))
+            }
+        }
+    }
+    match failed {
+        .Some(error) => {
+            idb_srv_emit(mut server, client, Event.Failed { request: request, error: error })
+        }
+        .None => {
+            idb_srv_emit(mut server, client, Event.Databases {
+                request: request
+                databases: databases
+            })
+        }
+    }
+}
+
+priv fn idb_srv_apply(
+    mut server: IdbServer,
+    mut service: StorageService,
+    key: StorageBucketKey,
+    client: u64,
+    command: Command,
+) -> Vec<IdbPlace> needs { std.sys.Fs } {
+    match command {
+        .Open { request, connection, upgrade, name, version } => {
+            let place = IdbPlace { key: key.clone(), name: name.clone() }
+            let queued = idb_srv_queue_open(
+                mut server,
+                place,
+                client,
+                request,
+                .Some((connection, upgrade, version)),
+            )
+            [queued]
+        }
+        .DeleteDatabase { request, name } => {
+            let place = IdbPlace { key: key.clone(), name: name.clone() }
+            let queued = idb_srv_queue_open(mut server, place, client, request, .None)
+            [queued]
+        }
+        .ListDatabases(request) => {
+            idb_srv_list_databases(mut server, mut service, key, client, request)
+            []
+        }
+        .VersionChangeHandled(connection) => {
+            idb_srv_answered(mut server, key, IdbHandle { client: client, id: connection })
+        }
+        .Close(connection) => {
+            idb_srv_close(mut server, key, IdbHandle { client: client, id: connection })
+        }
+        .Begin { txn, connection, scope, mode, durability } => {
+            let transaction = idb_srv_transaction_new(client, txn, connection, mode)
+            transaction.scope = scope.clone()
+            transaction.durability = durability
+            idb_srv_begin(mut server, key, move transaction)
+        }
+        .Request { txn, request, op } => {
+            let handle = IdbHandle { client: client, id: txn }
+            let place = match idb_srv_place_of(server.transactions.clone(), handle, key.clone()) {
+                .Some(place) => place
+                .None => {
+                    idb_srv_emit_aborted(mut server, handle, .Some(ErrorKind.Unknown))
+                    return []
+                }
+            }
+            let database = match server.databases.remove(place.clone()) {
+                .Some(database) => database
+                .None => {
+                    idb_srv_emit_aborted(mut server, handle, .Some(ErrorKind.Unknown))
+                    return []
+                }
+            }
+            match database.transactions.remove(handle) {
+                .Some(transaction) => {
+                    transaction.queued = std.u64.saturating_add(
+                        transaction.queued,
+                        idb_srv_op_bytes(op.clone()),
+                    )
+                    transaction.queue.push_back((request, op.clone()))
+                    database.transactions.insert(handle, transaction)
+                    server.databases.insert(place.clone(), database)
+                    [place]
+                }
+                .None => {
+                    server.databases.insert(place.clone(), move database)
+                    idb_srv_emit_aborted(mut server, handle, .Some(ErrorKind.Unknown))
+                    []
+                }
+            }
+        }
+        .Commit(txn) => {
+            let handle = IdbHandle { client: client, id: txn }
+            let place = match idb_srv_place_of(server.transactions.clone(), handle, key.clone()) {
+                .Some(place) => place
+                .None => {
+                    idb_srv_emit_aborted(mut server, handle, .Some(ErrorKind.Unknown))
+                    return []
+                }
+            }
+            let database = match server.databases.remove(place.clone()) {
+                .Some(database) => database
+                .None => {
+                    idb_srv_emit_aborted(mut server, handle, .Some(ErrorKind.Unknown))
+                    return []
+                }
+            }
+            match database.transactions.remove(handle) {
+                .Some(transaction) => {
+                    transaction.commit_requested = true
+                    database.transactions.insert(handle, transaction)
+                    server.databases.insert(place.clone(), database)
+                    [place]
+                }
+                .None => {
+                    server.databases.insert(place.clone(), move database)
+                    idb_srv_emit_aborted(mut server, handle, .Some(ErrorKind.Unknown))
+                    []
+                }
+            }
+        }
+        .Abort(txn) => {
+            let handle = IdbHandle { client: client, id: txn }
+            idb_srv_abort_requested(mut server, key, handle)
+        }
+        .Disconnect => idb_srv_disconnect(mut server, client),
+    }
+}
+
+priv fn idb_srv_answered(
+    mut server: IdbServer,
+    key: StorageBucketKey,
+    connection: IdbHandle,
+) -> Vec<IdbPlace> {
+    let place = match idb_srv_place_of(server.connections.clone(), connection, key) {
+        .Some(place) => place
+        .None => return []
+    }
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => return []
+    }
+    match database.opens.pop_front() {
+        .Some(job) => {
+            match job.state {
+                .Waiting { old_version, new_version, unanswered, blocked } => {
+                    let remaining = std.BTreeSet.new<IdbHandle>()
+                    for one in unanswered.to_vec_cloned() {
+                        if !(one.client == connection.client && one.id == connection.id) {
+                            remaining.insert(one)
+                        }
+                    }
+                    job.state = IdbOpenState.Waiting {
+                        old_version: old_version
+                        new_version: new_version
+                        unanswered: remaining
+                        blocked: blocked
+                    }
+                }
+                _ => {}
+            }
+            database.opens.push_front(job)
+        }
+        .None => {}
+    }
+    server.databases.insert(place.clone(), database)
+    [place]
+}
+
+priv fn idb_srv_close(
+    mut server: IdbServer,
+    key: StorageBucketKey,
+    connection: IdbHandle,
+) -> Vec<IdbPlace> {
+    let place = match idb_srv_place_of(server.connections.clone(), connection, key) {
+        .Some(place) => place
+        .None => return []
+    }
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => return []
+    }
+    match database.connections.remove(connection) {
+        .Some(found) => {
+            let updated = IdbConnection { close_pending: true }
+            database.connections.insert(connection, updated)
+        }
+        .None => {}
+    }
+    server.databases.insert(place.clone(), database)
+    [place]
+}
+
+priv fn idb_srv_begin(
+    mut server: IdbServer,
+    key: StorageBucketKey,
+    move transaction: IdbServerTransaction,
+) -> Vec<IdbPlace> {
+    let handle = IdbHandle { client: transaction.client, id: transaction.id }
+    let connection = IdbHandle { client: transaction.client, id: transaction.connection }
+    let place = match idb_srv_place_of(server.connections.clone(), connection, key) {
+        .Some(place) => place
+        .None => {
+            idb_srv_emit_aborted(mut server, handle, .Some(ErrorKind.Unknown))
+            return []
+        }
+    }
+    if transaction.mode != .VersionChange && !server.transactions.contains(handle) {
+        let database = match server.databases.remove(place.clone()) {
+            .Some(database) => database
+            .None => {
+                idb_srv_emit_aborted(mut server, handle, .Some(ErrorKind.Unknown))
+                return []
+            }
+        }
+        database.transactions.insert(handle, move transaction)
+        database.order.push(handle)
+        server.databases.insert(place.clone(), database)
+        server.transactions.insert(handle, place.clone())
+        return [place]
+    }
+    idb_srv_emit_aborted(mut server, handle, .Some(ErrorKind.Unknown))
+    []
+}
+
+priv fn idb_srv_abort_requested(
+    mut server: IdbServer,
+    key: StorageBucketKey,
+    handle: IdbHandle,
+) -> Vec<IdbPlace> {
+    let place = match idb_srv_place_of(server.transactions.clone(), handle, key) {
+        .Some(place) => place
+        .None => return []
+    }
+    idb_srv_abort(mut server, place.clone(), handle, .None)
+    [place]
+}
+
+priv fn idb_srv_remove_transaction(
+    mut server: IdbServer,
+    place: IdbPlace,
+    handle: IdbHandle,
+) -> Option<IdbServerTransaction> {
+    let _ = server.transactions.remove(handle)
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => return .None
+    }
+    let removed = database.transactions.remove(handle)
+    match removed {
+        .None => {
+            server.databases.insert(place.clone(), move database)
+            .None
+        }
+        .Some(transaction) => {
+            let kept: Vec<IdbHandle> = []
+            for one in database.order {
+                if !(one.client == handle.client && one.id == handle.id) {
+                    kept.push(one)
+                }
+            }
+            database.order = kept
+            server.databases.insert(place.clone(), move database)
+            .Some(transaction)
+        }
+    }
+}
+
+priv fn idb_srv_abort(
+    mut server: IdbServer,
+    place: IdbPlace,
+    handle: IdbHandle,
+    error: Option<ErrorKind>,
+) {
+    match idb_srv_remove_transaction(mut server, place.clone(), handle) {
+        .Some(transaction) => {
+            idb_srv_emit_aborted(mut server, handle, error)
+            if transaction.mode == .VersionChange {
+                idb_srv_finish_upgrade(mut server, place, .None)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn idb_srv_finish_upgrade(
+    mut server: IdbServer,
+    place: IdbPlace,
+    committed: Option<IdbDatabaseMeta>,
+) {
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => return
+    }
+    let job = match database.opens.pop_front() {
+        .Some(job) => job
+        .None => {
+            server.databases.insert(place.clone(), move database)
+            return
+        }
+    }
+    let connection = match job.open {
+        .Some(open) => open.0
+        .None => {
+            server.databases.insert(place.clone(), move database)
+            return
+        }
+    }
+    let handle = IdbHandle { client: job.client, id: connection }
+    let closed = match database.connections.get_cloned(handle) {
+        .Some(found) => found.close_pending
+        .None => true
+    }
+    let event: Event = match committed {
+        .Some(meta) if !closed => Event.Opened {
+            request: job.request
+            schema: idb_srv_meta_schema(meta)
+        }
+        _ => {
+            let _ = database.connections.remove(handle)
+            let _ = server.connections.remove(handle)
+            Event.Failed { request: job.request, error: ErrorKind.Abort }
+        }
+    }
+    server.databases.insert(place.clone(), move database)
+    idb_srv_emit(mut server, job.client, event)
+}
+
+priv fn idb_srv_disconnect(mut server: IdbServer, client: u64) -> Vec<IdbPlace> {
+    let touched = std.BTreeSet.new<IdbPlace>()
+    let places = server.databases.keys_cloned()
+    for place in places {
+        let database = match server.databases.remove(place.clone()) {
+            .Some(database) => database
+            .None => continue
+        }
+        let before_conn = database.connections.len()
+        let before_open = database.opens.len()
+        let before_txn = database.transactions.len()
+        let upgrading = match database.opens.front() {
+            .Some(job) => job.client == client
+            .None => false
+        }
+        let connections = std.BTreeMap.new<IdbHandle, IdbConnection>()
+        for pair in database.connections.entries_cloned() {
+            if pair.0.client != client {
+                connections.insert(pair.0, pair.1)
+            }
+        }
+        database.connections = connections
+        let kept = std.VecDeque.new<IdbOpenJob>()
+        while database.opens.pop_front() is .Some(job) {
+            if job.client != client {
+                kept.push_back(job)
+            }
+        }
+        database.opens = kept
+        let transactions = std.BTreeMap.new<IdbHandle, IdbServerTransaction>()
+        for pair in database.transactions.entries_cloned() {
+            if pair.0.client != client {
+                transactions.insert(pair.0, pair.1.clone())
+            }
+        }
+        database.transactions = transactions
+        let kept_order: Vec<IdbHandle> = []
+        for one in database.order {
+            if one.client != client {
+                kept_order.push(one)
+            }
+        }
+        database.order = kept_order
+        let changed = before_conn != database.connections.len()
+            || before_open != database.opens.len()
+            || before_txn != database.transactions.len()
+        if changed || upgrading {
+            touched.insert(place.clone())
+        }
+        server.databases.insert(place.clone(), move database)
+    }
+    let connections = std.BTreeMap.new<IdbHandle, IdbPlace>()
+    for pair in server.connections.entries_cloned() {
+        if pair.0.client != client {
+            connections.insert(pair.0, pair.1.clone())
+        }
+    }
+    server.connections = connections
+    let transactions = std.BTreeMap.new<IdbHandle, IdbPlace>()
+    for pair in server.transactions.entries_cloned() {
+        if pair.0.client != client {
+            transactions.insert(pair.0, pair.1.clone())
+        }
+    }
+    server.transactions = transactions
+    let _ = server.outboxes.remove(client)
+    let _ = server.outbox_bytes.remove(client)
+    let _ = server.stalled.remove(client)
+    touched.to_vec_cloned()
+}
+
+// ----- driving databases -----
+
+priv fn idb_srv_drive(
+    mut server: IdbServer,
+    mut service: StorageService,
+    place: IdbPlace,
+) needs { std.sys.Fs } {
+    loop {
+        idb_srv_drop_closed(mut server, place)
+        let opened = idb_srv_drive_open(mut server, mut service, place)
+        let advanced = if !opened {
+            idb_srv_drive_transactions(mut server, mut service, place)
+        } else {
+            false
+        }
+        if !opened && !advanced {
+            break
+        }
+    }
+    match server.databases.get_cloned(place.clone()) {
+        .Some(database) => {
+            if idb_srv_database_idle(database) {
+                let _ = server.databases.remove(place)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn idb_srv_drop_closed(mut server: IdbServer, place: IdbPlace) {
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => return
+    }
+    let upgrading: Option<IdbHandle> = match database.opens.front() {
+        .Some(job) => match job.state {
+            .Upgrading => match job.open {
+                .Some(open) => .Some(IdbHandle { client: job.client, id: open.0 })
+                .None => .None
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+    let gone: Vec<IdbHandle> = []
+    for pair in database.connections.entries_cloned() {
+        let handle = pair.0
+        let connection = pair.1
+        if !connection.close_pending {
+            continue
+        }
+        if upgrading == .Some(handle) {
+            continue
+        }
+        let busy = false
+        for txn in database.transactions.entries_cloned() {
+            if txn.1.client == handle.client && txn.1.connection == handle.id {
+                busy = true
+                break
+            }
+        }
+        if !busy {
+            gone.push(handle)
+        }
+    }
+    for handle in gone {
+        let _ = database.connections.remove(handle)
+        let _ = server.connections.remove(handle)
+    }
+    server.databases.insert(place.clone(), move database)
+}
+
+priv fn idb_srv_drive_open(
+    mut server: IdbServer,
+    mut service: StorageService,
+    place: IdbPlace,
+) -> bool needs { std.sys.Fs } {
+    let job_info: Option<(u64, u64, IdbOpenState)> = match server.databases.get_cloned(place.clone()) {
+        .Some(database) => match database.opens.front() {
+            .Some(job) => {
+                let client = job.client
+                let request = job.request
+                let state = job.state.clone()
+                .Some((client, request, state))
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let job = match job_info {
+        .Some(job) => job
+        .None => return false
+    }
+    let client = job.0
+    let request = job.1
+    let outcome = match job.2 {
+        .Queued => idb_srv_start_open(mut server, mut service, place.clone())
+        .Waiting { old_version: _, new_version: _, unanswered: _, blocked: _ } => {
+            idb_srv_continue_open(mut server, mut service, place.clone())
+        }
+        .Upgrading => return false
+    }
+    match outcome {
+        .Ok(changed) => changed
+        .Err(error) => {
+            match server.databases.remove(place.clone()) {
+                .Some(database) => {
+                    let _ = database.opens.pop_front()
+                    server.databases.insert(place.clone(), move database)
+                }
+                .None => {}
+            }
+            idb_srv_emit(mut server, client, Event.Failed { request: request, error: error })
+            true
+        }
+    }
+}
+
+priv fn idb_srv_finish_job(mut server: IdbServer, place: IdbPlace, event: Event) {
+    match server.databases.remove(place.clone()) {
+        .Some(database) => match database.opens.pop_front() {
+            .Some(job) => {
+                server.databases.insert(place.clone(), move database)
+                idb_srv_emit(mut server, job.client, event)
+            }
+            .None => {
+                server.databases.insert(place.clone(), move database)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn idb_srv_start_open(
+    mut server: IdbServer,
+    mut service: StorageService,
+    place: IdbPlace,
+) -> Result<bool, ErrorKind> needs { std.sys.Fs } {
+    let snapshot = idb_srv_committed(mut service, place.key.clone())?
+    let meta = idb_srv_load_meta(snapshot, place.name.view_of())?
+    let job_info: Option<(u64, u64, Option<(u64, u64, Option<u64>)>)> = match server.databases.get_cloned(place.clone()) {
+        .Some(database) => match database.opens.front() {
+            .Some(job) => .Some((job.client, job.request, job.open)),
+            .None => .None
+        }
+        .None => .None
+    }
+    let info = match job_info {
+        .Some(info) => info
+        .None => return .Ok(false)
+    }
+    let client = info.0
+    let request = info.1
+    let open = info.2
+    let current = match meta.clone() {
+        .Some(found) => found.version
+        .None => 0
+    }
+    let new_version: Option<u64> = match open {
+        .None => {
+            if meta.is_none() {
+                idb_srv_finish_job(mut server, place, Event.Deleted {
+                    request: request
+                    old_version: 0
+                })
+                return .Ok(true)
+            }
+            .None
+        }
+        .Some(triple) => {
+            let connection = triple.0
+            let version = triple.2
+            let wanted = match version {
+                .Some(value) => value
+                .None => if current > 1 { current } else { 1 }
+            }
+            if wanted < current {
+                return .Err(ErrorKind.Version)
+            }
+            let same = match meta.clone() {
+                .Some(found) => wanted == current && found.version == current,
+                .None => false
+            }
+            if same {
+                let found = match meta.clone() {
+                    .Some(found) => found
+                    .None => return .Err(ErrorKind.Unknown)
+                }
+                idb_srv_connect(mut server, place.clone(), IdbHandle { client: client, id: connection })
+                idb_srv_finish_job(mut server, place, Event.Opened {
+                    request: request
+                    schema: idb_srv_meta_schema(found)
+                })
+                return .Ok(true)
+            }
+            .Some(wanted)
+        }
+    }
+    idb_srv_send_version_change(mut server, place, current, new_version)
+    .Ok(true)
+}
+
+priv fn idb_srv_connect(mut server: IdbServer, place: IdbPlace, handle: IdbHandle) {
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => return
+    }
+    database.connections.insert(handle, idb_srv_connection_new())
+    server.databases.insert(place.clone(), database)
+    server.connections.insert(handle, place.clone())
+}
+
+priv fn idb_srv_send_version_change(
+    mut server: IdbServer,
+    place: IdbPlace,
+    old_version: u64,
+    new_version: Option<u64>,
+) {
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => return
+    }
+    let open = std.BTreeSet.new<IdbHandle>()
+    for pair in database.connections.entries_cloned() {
+        if !pair.1.close_pending {
+            open.insert(pair.0)
+        }
+    }
+    match database.opens.pop_front() {
+        .Some(job) => {
+            job.state = IdbOpenState.Waiting {
+                old_version: old_version
+                new_version: new_version
+                unanswered: open.clone()
+                blocked: false
+            }
+            database.opens.push_front(job)
+        }
+        .None => {}
+    }
+    server.databases.insert(place.clone(), move database)
+    for handle in open.to_vec_cloned() {
+        idb_srv_emit(mut server, handle.client, Event.VersionChange {
+            connection: handle.id
+            old_version: old_version
+            new_version: new_version
+        })
+    }
+}
+
+priv fn idb_srv_continue_open(
+    mut server: IdbServer,
+    mut service: StorageService,
+    place: IdbPlace,
+) -> Result<bool, ErrorKind> needs { std.sys.Fs } {
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => return .Ok(false)
+    }
+    let job = match database.opens.pop_front() {
+        .Some(job) => job
+        .None => {
+            server.databases.insert(place.clone(), move database)
+            return .Ok(false)
+        }
+    }
+    let request = job.request
+    let state_copy = job.state.clone()
+    let old_version: u64 = match state_copy {
+        .Waiting { old_version, .. } => old_version
+        _ => {
+            database.opens.push_front(job)
+            server.databases.insert(place.clone(), move database)
+            return .Ok(false)
+        }
+    }
+    let new_version: Option<u64> = match state_copy {
+        .Waiting { new_version, .. } => new_version
+        _ => .None
+    }
+    let blocked: bool = match state_copy {
+        .Waiting { blocked, .. } => blocked
+        _ => false
+    }
+    let unanswered_old: Vec<IdbHandle> = match state_copy {
+        .Waiting { unanswered, .. } => unanswered.to_vec_cloned()
+        _ => []
+    }
+    let remaining = std.BTreeSet.new<IdbHandle>()
+    for handle in unanswered_old {
+        if database.connections.contains(handle) {
+            remaining.insert(handle)
+        }
+    }
+    if remaining.len() > 0 {
+        let updated = job.clone()
+        updated.state = IdbOpenState.Waiting {
+            old_version: old_version
+            new_version: new_version
+            unanswered: remaining
+            blocked: blocked
+        }
+        database.opens.push_front(updated)
+        server.databases.insert(place.clone(), move database)
+        return .Ok(false)
+    }
+    if database.connections.len() > 0 {
+        let all_closing = true
+        for pair in database.connections.entries_cloned() {
+            if !pair.1.close_pending {
+                all_closing = false
+                break
+            }
+        }
+        if blocked || all_closing {
+            let updated = job.clone()
+            updated.state = IdbOpenState.Waiting {
+                old_version: old_version
+                new_version: new_version
+                unanswered: remaining
+                blocked: blocked
+            }
+            database.opens.push_front(updated)
+            server.databases.insert(place.clone(), move database)
+            return .Ok(false)
+        }
+        let updated = job.clone()
+        updated.state = IdbOpenState.Waiting {
+            old_version: old_version
+            new_version: new_version
+            unanswered: remaining
+            blocked: true
+        }
+        database.opens.push_front(updated)
+        server.databases.insert(place.clone(), database)
+        idb_srv_emit(mut server, job.client, Event.Blocked {
+            request: request
+            old_version: old_version
+            new_version: new_version
+        })
+        return .Ok(true)
+    }
+    let updated = job.clone()
+    updated.state = IdbOpenState.Waiting {
+        old_version: old_version
+        new_version: new_version
+        unanswered: remaining
+        blocked: blocked
+    }
+    database.opens.push_front(updated)
+    server.databases.insert(place.clone(), database)
+    match new_version {
+        .Some(version) => {
+            idb_srv_upgrade(mut server, mut service, place, version)?
+            .Ok(true)
+        }
+        .None => {
+            idb_srv_delete(mut service, place.clone())?
+            idb_srv_finish_job(mut server, place, Event.Deleted {
+                request: request
+                old_version: old_version
+            })
+            .Ok(true)
+        }
+    }
+}
+
+priv fn idb_srv_upgrade(
+    mut server: IdbServer,
+    mut service: StorageService,
+    place: IdbPlace,
+    version: u64,
+) -> Result<(), ErrorKind> needs { std.sys.Fs } {
+    let snapshot = idb_srv_committed(mut service, place.key.clone())?
+    let job_info: Option<(u64, u64, Option<(u64, u64, Option<u64>)>)> = match server.databases.get_cloned(place.clone()) {
+        .Some(database) => match database.opens.front() {
+            .Some(job) => .Some((job.client, job.request, job.open)),
+            .None => .None
+        }
+        .None => .None
+    }
+    let info = match job_info {
+        .Some(info) => info
+        .None => return .Ok(())
+    }
+    let client = info.0
+    let request = info.1
+    let open = info.2
+    let (connection, id) = match open {
+        .Some(triple) => (triple.0, triple.1)
+        .None => return .Ok(())
+    }
+    let handle = IdbHandle { client: client, id: id }
+    if server.transactions.contains(handle) {
+        return .Err(ErrorKind.Unknown)
+    }
+    let transaction = idb_srv_transaction_new(client, id, connection, .VersionChange)
+    let existing = idb_srv_load_meta(snapshot, place.name.view_of())?
+    let is_new = existing.is_none()
+    let meta = match existing {
+        .Some(meta) => meta
+        .None => IdbDatabaseMeta.default()
+    }
+    let old_version = meta.version
+    meta.version = version
+    if is_new {
+        meta.id = idb_srv_allocate_database(mut service, place.key.clone())?
+    }
+    let encoded = idb_wire_encode_meta(meta.clone())
+    let database_key = idb_srv_database_key(place.name.view_of())
+    idb_srv_view_put(mut transaction.overlay, database_key, encoded)
+    let schema = idb_srv_meta_schema(meta.clone())
+    transaction.meta = .Some(meta)
+    idb_srv_connect(mut server, place.clone(), IdbHandle { client: client, id: connection })
+    server.transactions.insert(handle, place.clone())
+    match server.databases.remove(place.clone()) {
+        .Some(database) => {
+            match database.opens.pop_front() {
+                .Some(job) => {
+                    job.state = IdbOpenState.Upgrading
+                    database.opens.push_front(job)
+                }
+                .None => {}
+            }
+            database.transactions.insert(handle, transaction)
+            database.order.push(handle)
+            server.databases.insert(place.clone(), move database)
+        }
+        .None => {}
+    }
+    idb_srv_emit(mut server, client, Event.UpgradeNeeded {
+        request: request
+        old_version: old_version
+        schema: schema
+    })
+    .Ok(())
+}
+
+priv fn idb_srv_drive_transactions(
+    mut server: IdbServer,
+    mut service: StorageService,
+    place: IdbPlace,
+) -> bool needs { std.sys.Fs } {
+    let database = match server.databases.get_cloned(place.clone()) {
+        .Some(database) => database
+        .None => return false
+    }
+    let all_scopes = std.BTreeSet.new<Vec<u16>>()
+    let writer_scopes = std.BTreeSet.new<Vec<u16>>()
+    let earlier_any = false
+    let earlier_version = false
+    let ready: Vec<IdbHandle> = []
+    for handle in database.order {
+        let one = match database.transactions.get_cloned(handle) {
+            .Some(one) => one
+            .None => continue
+        }
+        let ready_now: bool = if one.mode == .VersionChange {
+            !earlier_any
+        } else if earlier_version {
+            false
+        } else if one.mode == .ReadOnly {
+            let conflict = false
+            for name in one.scope {
+                if writer_scopes.contains(name.clone()) {
+                    conflict = true
+                    break
+                }
+            }
+            !conflict
+        } else {
+            let conflict = false
+            for name in one.scope {
+                if all_scopes.contains(name.clone()) {
+                    conflict = true
+                    break
+                }
+            }
+            !conflict
+        }
+        if ready_now {
+            ready.push(handle)
+        }
+        earlier_any = true
+        if one.mode == .VersionChange {
+            earlier_version = true
+        }
+        for name in one.scope {
+            all_scopes.insert(name.clone())
+            if one.mode != .ReadOnly {
+                writer_scopes.insert(name.clone())
+            }
+        }
+    }
+    let ended = false
+    for handle in ready {
+        if server.transactions.contains(handle) && idb_srv_drive_one(mut server, mut service, place, handle) {
+            ended = true
+        }
+    }
+    ended
+}
+
+priv fn idb_srv_drive_one(
+    mut server: IdbServer,
+    mut service: StorageService,
+    place: IdbPlace,
+    handle: IdbHandle,
+) -> bool needs { std.sys.Fs } {
+    match idb_srv_run_queue(mut server, mut service, place.clone(), handle) {
+        .Ok(false) => false
+        .Ok(true) => {
+            idb_srv_commit(mut server, mut service, place, handle)
+            true
+        }
+        .Err(error) => {
+            idb_srv_abort(mut server, place, handle, .Some(error))
+            true
+        }
+    }
+}
+
+priv fn idb_srv_run_queue(
+    mut server: IdbServer,
+    mut service: StorageService,
+    place: IdbPlace,
+    handle: IdbHandle,
+) -> Result<bool, ErrorKind> needs { std.sys.Fs } {
+    let quota = service.total_quota()
+    let backlog = match server.outbox_bytes.get_cloned(handle.client) {
+        .Some(value) => value
+        .None => 0
+    }
+    let backlog_limit = server.accounts.limits.result_backlog
+    let preview = match server.databases.get_cloned(place.clone()) {
+        .Some(database) => match database.transactions.get_cloned(handle) {
+            .Some(transaction) => transaction
+            .None => return .Ok(false)
+        }
+        .None => return .Ok(false)
+    }
+    if preview.queue.len() == 0 {
+        return .Ok(preview.commit_requested)
+    }
+    let snapshot = idb_srv_committed(mut service, place.key.clone())?
+    let meta = match preview.meta {
+        .Some(meta) => meta
+        .None => match idb_srv_load_meta(snapshot, place.name.view_of())? {
+            .Some(meta) => meta
+            .None => return .Err(ErrorKind.Unknown)
+        }
+    }
+    let database = match server.databases.remove(place.clone()) {
+        .Some(database) => database
+        .None => return .Ok(false)
+    }
+    let transaction = match database.transactions.remove(handle) {
+        .Some(transaction) => transaction
+        .None => {
+            server.databases.insert(place.clone(), move database)
+            return .Ok(false)
+        }
+    }
+    transaction.meta = .Some(meta)
+    let done: Vec<Event> = []
+    let failed: Option<ErrorKind> = .None
+    let untaken: u64 = backlog
+    let stalled = false
+    loop {
+        let item = transaction.queue.pop_front()
+        match item {
+            .None => break
+            .Some(pair) => {
+                let request = pair.0
+                let op = pair.1
+                if untaken > 0 && untaken >= backlog_limit {
+                    transaction.queue.push_front((request, op))
+                    stalled = true
+                    break
+                }
+                transaction.queued = std.u64.saturating_sub(
+                    transaction.queued,
+                    idb_srv_op_bytes(op.clone()),
+                )
+                match op.clone() {
+                    .Put { value, .. } => {
+                        transaction.written = std.u64.saturating_add(
+                            transaction.written,
+                            value.len(),
+                        )
+                        if transaction.written > quota {
+                            failed = .Some(ErrorKind.QuotaExceeded)
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+                let result = idb_srv_transaction_run(
+                    mut transaction,
+                    snapshot,
+                    place.name.view_of(),
+                    op,
+                )
+                if request == 0 {
+                    match result {
+                        .Ok(_) => {}
+                        .Err(error) => {
+                            failed = .Some(error)
+                            break
+                        }
+                    }
+                } else {
+                    let event = Event.Done {
+                        txn: handle.id
+                        request: request
+                        result: result
+                    }
+                    untaken = std.u64.saturating_add(untaken, idb_srv_event_bytes(event.clone()))
+                    done.push(event)
+                }
+            }
+        }
+    }
+    let commit = transaction.commit_requested && !stalled
+    if stalled {
+        server.stalled.insert(handle.client)
+    }
+    database.transactions.insert(handle, transaction)
+    server.databases.insert(place.clone(), move database)
+    for event in done {
+        idb_srv_emit(mut server, handle.client, event)
+    }
+    match failed {
+        .Some(error) => .Err(error)
+        .None => .Ok(commit)
+    }
+}
+
+priv fn idb_srv_commit(
+    mut server: IdbServer,
+    mut service: StorageService,
+    place: IdbPlace,
+    handle: IdbHandle,
+) needs { std.sys.Fs } {
+    let transaction = match idb_srv_remove_transaction(mut server, place.clone(), handle) {
+        .Some(transaction) => transaction
+        .None => return
+    }
+    let overlay = std.mem.take(mut transaction.overlay)
+    let strict = transaction.durability == .Strict
+    let stored: Result<(), ErrorKind> = if overlay.len() == 0 {
+        .Ok(())
+    } else {
+        match idb_commit(mut service, place.key.clone(), move overlay, strict) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(idb_srv_backend_err(error))
+        }
+    }
+    let upgrade = transaction.mode == .VersionChange
+    match stored {
+        .Ok(_) => {
+            idb_srv_emit(mut server, handle.client, Event.Committed { txn: handle.id })
+            if upgrade {
+                idb_srv_finish_upgrade(mut server, place, transaction.meta)
+            }
+        }
+        .Err(error) => {
+            idb_srv_emit_aborted(mut server, handle, .Some(error))
+            if upgrade {
+                idb_srv_finish_upgrade(mut server, place, .None)
+            }
+        }
+    }
+}
+
+/// A number for a new database, stored before it is used: upgrades of other
+/// databases run alongside, and two databases must never share one.
+priv fn idb_srv_allocate_database(
+    mut service: StorageService,
+    key: StorageBucketKey,
+) -> Result<u32, ErrorKind> needs { std.sys.Fs } {
+    let snapshot = idb_srv_committed(mut service, key.clone())?
+    let key_bytes = idb_srv_next_database_key()
+    let next: u32 = match snapshot.try_get(key_bytes.view_of()) {
+        .Ok(found) => match found {
+            .Some(bytes) => {
+                if bytes.len() != 4 {
+                    return .Err(ErrorKind.Unknown)
+                }
+                std.bytes.load_u32_be(bytes.view_of(), 0)
+            }
+            .None => 1
+        }
+        .Err(_) => return .Err(ErrorKind.Unknown)
+    }
+    if next == std.u32.MAX {
+        return .Err(ErrorKind.Unknown)
+    }
+    let following = next + 1
+    let writes = std.BTreeMap.new<Vec<u8>, Option<Vec<u8>>>()
+    let encoded: Vec<u8> = []
+    encoded.push_u32_be(following)
+    writes.insert(key_bytes, Option.Some(encoded))
+    match idb_commit(mut service, key, move writes, false) {
+        .Ok(_) => .Ok(next)
+        .Err(error) => .Err(idb_srv_backend_err(error))
+    }
+}
+
+priv fn idb_srv_delete(
+    mut service: StorageService,
+    place: IdbPlace,
+) -> Result<(), ErrorKind> needs { std.sys.Fs } {
+    let snapshot = idb_srv_committed(mut service, place.key.clone())?
+    let meta = match idb_srv_load_meta(snapshot, place.name.view_of())? {
+        .Some(meta) => meta
+        .None => return .Ok(())
+    }
+    let overlay = std.BTreeMap.new<Vec<u8>, Option<Vec<u8>>>()
+    idb_srv_view_remove(
+        mut overlay,
+        idb_srv_database_key(place.name.view_of()),
+    )
+    for prefix in idb_srv_data_prefixes(meta.id) {
+        idb_srv_view_remove_under(snapshot, mut overlay, prefix.view_of())?
+    }
+    match idb_commit(mut service, place.key, move overlay, false) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(idb_srv_backend_err(error))
+    }
+    match idb_compact(mut service, place.key) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(idb_srv_backend_err(error))
+    }
+}

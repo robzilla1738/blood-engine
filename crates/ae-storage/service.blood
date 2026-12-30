@@ -29,7 +29,7 @@ priv const SERVICE_REGISTRY_PREFIX: str = "b/"
 /// Four-tuple isolation key for one storage bucket.
 ///
 /// Spec: Storage Standard §2–§4 (`(partition, top-level site, origin, bucket)`).
-@derive(Eq, Hash)
+@derive(Eq, Hash, Ord)
 pub struct StorageBucketKey {
     /// Embedder-assigned storage partition (e.g. profile or incognito session).
     pub partition: ae.base.StoragePartitionId
@@ -104,6 +104,9 @@ pub struct StorageService {
     priv registry: Option<ae.storage.kv.DurableStore>
     priv buckets: Map<StorageBucketKey, BucketMeta>
     priv memory: Map<StorageBucketKey, Partition>
+    priv idb: IdbServer
+    priv idb_in_use: std.BTreeSet<StorageBucketKey>
+    priv registry_syncs: u64
 }
 
 /// Creates an ephemeral in-memory storage service.
@@ -115,6 +118,9 @@ pub fn StorageService.in_memory(total_quota: u64) -> StorageService {
         registry: .None
         buckets: Map.new<StorageBucketKey, BucketMeta>()
         memory: Map.new<StorageBucketKey, Partition>()
+        idb: IdbServer.new()
+        idb_in_use: std.BTreeSet.new<StorageBucketKey>()
+        registry_syncs: 0
     }
 }
 
@@ -160,6 +166,9 @@ pub fn StorageService.open(
         registry: .Some(store)
         buckets: Map.new<StorageBucketKey, BucketMeta>()
         memory: Map.new<StorageBucketKey, Partition>()
+        idb: IdbServer.new()
+        idb_in_use: std.BTreeSet.new<StorageBucketKey>()
+        registry_syncs: 0
     }
     match service_load_registry(mut service) {
         .Ok(_) => .Ok(service)
@@ -404,29 +413,45 @@ pub fn StorageService.commit(
     key: StorageBucketKey,
     move tx: StorageTx,
 ) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    service_commit_with_durability(mut service, key, move tx, false)
+}
+
+/// `IndexedDB` keeps its records in a store of their own beside the bucket's,
+/// so the smaller Web Storage allowance does not apply to them. The control
+/// character keeps the name apart from any bucket a page can create.
+priv fn idb_bucket(key: StorageBucketKey) -> StorageBucketKey {
+    let bucket = key.bucket.clone()
+    bucket.push("\u{1}idb")
+    StorageBucketKey {
+        partition: key.partition
+        top_level_site: key.top_level_site.clone()
+        origin: key.origin.clone()
+        bucket: bucket
+    }
+}
+
+priv fn service_commit_with_durability(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    move tx: StorageTx,
+    strict: bool,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
     let clock = std.u64.saturating_add(service.clock, 1)
     service.clock = clock
     let target = match service.buckets.lookup(key.clone()) {
         .Some(meta) => meta
         .None => return .Err(StorageError.UnknownOrigin)
     }
+    let revision: u64 = 0
+    let cached_usage: u64 = 0
     match service.memory.lookup(key.clone()) {
         .Some(partition) => {
             service_commit_quota_check(mut service, key.clone(), partition.revision(), partition.used(), tx)?
-            let revision = match partition.commit(move tx) {
+            revision = match partition.commit(move tx) {
                 .Ok(value) => value
                 .Err(error) => return .Err(error)
             }
-            let updated = BucketMeta {
-                dir_name: target.dir_name
-                last_used: clock
-                persisted: target.persisted
-                per_bucket_quota: target.per_bucket_quota
-                cached_usage: partition.used()
-            }
-            service_save_bucket_meta(mut service, key.clone(), updated)?
-            service.buckets.insert(key.clone(), updated)
-            .Ok(revision)
+            cached_usage = partition.used()
         }
         .None => {
             let root = match service.profile_dir.clone() {
@@ -442,22 +467,43 @@ pub fn StorageService.commit(
             let current_rev = partition.revision()
             let current_used = partition.used()
             service_commit_quota_check(mut service, key.clone(), current_rev, current_used, tx)?
-            let revision = match partition.commit(move tx) {
+            revision = match partition.commit_with_durability(move tx, strict) {
                 .Ok(value) => value
                 .Err(error) => return .Err(error)
             }
-            let updated = BucketMeta {
-                dir_name: target.dir_name
-                last_used: clock
-                persisted: target.persisted
-                per_bucket_quota: target.per_bucket_quota
-                cached_usage: partition.used()
-            }
-            service_save_bucket_meta(mut service, key.clone(), updated)?
-            service.buckets.insert(key.clone(), updated)
-            .Ok(revision)
+            cached_usage = partition.used()
         }
     }
+    let updated = BucketMeta {
+        dir_name: target.dir_name
+        last_used: clock
+        persisted: target.persisted
+        per_bucket_quota: target.per_bucket_quota
+        cached_usage: cached_usage
+    }
+    service_save_bucket_meta(mut service, key.clone(), updated)?
+    service.buckets.insert(key.clone(), updated)
+    if strict {
+        match move service.registry {
+            .None => {
+                service.registry = .None
+            }
+            .Some(store) => {
+                let outcome: Result<(), StorageError> = match ae.storage.kv.DurableStore.sync(mut store) {
+                    .Ok(_) => .Ok(())
+                    .Err(error) => .Err(storage_error_from_kv(error))
+                }
+                service.registry = .Some(store)
+                match outcome {
+                    .Ok(_) => {
+                        service.registry_syncs = std.u64.saturating_add(service.registry_syncs, 1)
+                    }
+                    .Err(error) => return .Err(error)
+                }
+            }
+        }
+    }
+    .Ok(revision)
 }
 
 priv fn service_commit_quota_check(
@@ -490,7 +536,7 @@ priv fn service_commit_quota_check(
             }
             match service.buckets.lookup(name) {
                 .Some(meta) => {
-                    if !meta.persisted {
+                    if !meta.persisted && !service_bucket_in_use(service, name.clone()) {
                         let used = match service.memory.lookup(name) {
                             .Some(partition) => partition.used()
                             .None => meta.cached_usage
@@ -536,7 +582,7 @@ priv fn service_evict_lru_except(
         }
         match service.buckets.lookup(name) {
             .Some(meta) => {
-                if !meta.persisted {
+                if !meta.persisted && !service_bucket_in_use(service, name.clone()) {
                     candidates.push((meta.last_used, name.clone()))
                 }
             }
@@ -576,6 +622,17 @@ pub fn StorageService.estimate(
         .Some(partition) => partition.used()
         .None => meta.cached_usage
     }
+    let databases = idb_bucket(key)
+    match service.buckets.lookup(databases.clone()) {
+        .Some(database_meta) => {
+            let database_used = match service.memory.lookup(databases) {
+                .Some(partition) => partition.used()
+                .None => database_meta.cached_usage
+            }
+            usage = std.u64.saturating_add(usage, database_used)
+        }
+        .None => {}
+    }
     .Ok(StorageEstimate {
         usage: usage
         quota: service.total_quota
@@ -600,6 +657,7 @@ pub fn StorageService.persist(
     }
     service_save_bucket_meta(mut service, key.clone(), updated)?
     service.buckets.insert(key.clone(), updated)
+    service_protect_databases(mut service, key)?
     .Ok(true)
 }
 
@@ -619,7 +677,13 @@ pub fn StorageService.clear_bucket(
     mut service: StorageService,
     key: StorageBucketKey,
 ) -> Result<u64, StorageError> needs { std.sys.Fs } {
-    service_clear_bucket_inner(mut service, key)
+    let removed = service_clear_bucket_inner(mut service, key.clone())?
+    let databases = idb_bucket(key)
+    if service.buckets.contains(databases.clone()) {
+        let database_removed = service_clear_bucket_inner(mut service, databases)?
+        return .Ok(std.u64.saturating_add(removed, database_removed))
+    }
+    .Ok(removed)
 }
 
 priv fn service_clear_bucket_inner(
@@ -1052,6 +1116,199 @@ priv fn service_make_dir_all(path: str) -> Result<(), StorageError> needs { std.
         .Ok(_) => .Ok(())
         .Err(error) => .Err(StorageError.Io("$error"))
     }
+}
+
+/// A persisted bucket's databases are persisted with it.
+priv fn service_protect_databases(
+    mut service: StorageService,
+    key: StorageBucketKey,
+) -> Result<(), StorageError> needs { std.sys.Fs } {
+    let persisted = match service.buckets.lookup(key.clone()) {
+        .Some(meta) => meta.persisted
+        .None => false
+    }
+    if !persisted {
+        return .Ok(())
+    }
+    let databases = idb_bucket(key)
+    let meta = match service.buckets.lookup(databases.clone()) {
+        .Some(meta) => meta
+        .None => return .Ok(())
+    }
+    if meta.persisted {
+        return .Ok(())
+    }
+    let updated = BucketMeta {
+        dir_name: meta.dir_name
+        last_used: meta.last_used
+        persisted: true
+        per_bucket_quota: meta.per_bucket_quota
+        cached_usage: meta.cached_usage
+    }
+    service_save_bucket_meta(mut service, databases.clone(), updated)?
+    service.buckets.insert(databases, updated)
+    .Ok(())
+}
+
+/// Whether a bucket is held by an open connection or live transaction.
+/// A bucket's `IndexedDB` data is held by the same origin's server place.
+priv fn service_bucket_in_use(service: StorageService, key: StorageBucketKey) -> bool {
+    if service.idb_in_use.contains(key.clone()) || idb_server_in_use(service.idb, key.clone()) {
+        return true
+    }
+    if key.bucket.ends_with("\u{1}idb") {
+        let base_bucket = key.bucket[0..key.bucket.len() - 4].clone()
+        let base = StorageBucketKey {
+            partition: key.partition
+            top_level_site: key.top_level_site.clone()
+            origin: key.origin.clone()
+            bucket: base_bucket
+        }
+        if service.idb_in_use.contains(base.clone()) || idb_server_in_use(service.idb, base) {
+            return true
+        }
+    }
+    false
+}
+
+/// Committed `IndexedDB` data of `key`; empty if nothing was ever written.
+priv fn idb_snapshot(
+    mut service: StorageService,
+    key: StorageBucketKey,
+) -> Result<ae.storage.kv.Snapshot, StorageError> needs { std.sys.Fs } {
+    let bucket = idb_bucket(key)
+    match service.try_snapshot(bucket)? {
+        .Some(snapshot) => .Ok(storage_snapshot_into_inner(move snapshot))
+        .None => .Ok(ae.storage.kv.Store.new().snapshot())
+    }
+}
+
+/// Writes one `IndexedDB` transaction's changes in a single commit.
+priv fn idb_commit(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    move writes: std.BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    strict: bool,
+) -> Result<(), StorageError> needs { std.sys.Fs } {
+    let bucket = idb_bucket(key.clone())
+    let total = service.total_quota()
+    let tx = service.begin(bucket.clone(), .ReadWrite, total)?
+    let applied = storage_tx_mutate(mut tx) { inner =>
+        for pair in writes.entries_cloned() {
+            match pair.1 {
+                .Some(value) => {
+                    match inner.insert(pair.0.view_of(), value.view_of()) {
+                        .Ok(_) => {}
+                        .Err(error) => return .Err(storage_error_from_kv(error))
+                    }
+                }
+                .None => {
+                    match inner.remove(pair.0.view_of()) {
+                        .Ok(_) => {}
+                        .Err(error) => return .Err(storage_error_from_kv(error))
+                    }
+                }
+            }
+        }
+        .Ok(())
+    }
+    match applied {
+        .Ok(_) => {}
+        .Err(error) => return .Err(error)
+    }
+    service_commit_with_durability(mut service, bucket, move tx, strict)?
+    service_protect_databases(mut service, key)
+}
+
+/// Flushes and reclaims a persistent database bucket's unused disk.
+priv fn idb_compact(
+    mut service: StorageService,
+    key: StorageBucketKey,
+) -> Result<(), StorageError> needs { std.sys.Fs } {
+    let bucket = idb_bucket(key.clone())
+    let meta = match service.buckets.lookup(bucket.clone()) {
+        .Some(meta) => meta
+        .None => return .Ok(())
+    }
+    if service.memory.contains(bucket.clone()) {
+        return .Ok(())
+    }
+    let root = match service.profile_dir.clone() {
+        .Some(root) => root
+        .None => return .Ok(())
+    }
+    let bucket_path = std.path.join(std.path.join(root, SERVICE_BUCKETS_DIR), meta.dir_name)
+    let partition = service_open_partition(bucket_path, bucket, meta, false)?
+    defer DurablePartition.close_quiet(move partition)
+    partition.compact()
+}
+
+/// Runs `IndexedDB` commands from one page against the databases of `key`
+/// and returns the events waiting for that page. The caller fixes `key`;
+/// nothing in a command can name another.
+pub fn StorageService.idb(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    client: u64,
+    commands: Vec<Command>,
+) -> Vec<Event> needs { std.sys.Fs } {
+    let first = service.idb_step(key.clone(), client, commands)
+    let events: Vec<Event> = []
+    for event in first.0 {
+        events.push(event.clone())
+    }
+    let more = first.1
+    while more {
+        let next = service.idb_step(key, client, [])
+        for event in next.0 {
+            events.push(event.clone())
+        }
+        more = next.1
+    }
+    events
+}
+
+/// [`StorageService.idb`] taking no more results at once than the server holds for a
+/// page. The flag says that more are waiting.
+pub fn StorageService.idb_step(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    client: u64,
+    commands: Vec<Command>,
+) -> (Vec<Event>, bool) needs { std.sys.Fs } {
+    service.idb_in_use = idb_server_in_use_keys(service.idb)
+    let server = std.mem.replace(mut service.idb, IdbServer.new())
+    idb_server_submit(mut server, mut service, key, client, commands)
+    let events = idb_server_take(mut server, client)
+    idb_server_resume(mut server, mut service, client)
+    let more = idb_server_has_events(server, client)
+    service.idb = server
+    service.idb_in_use.clear()
+    (events, more)
+}
+
+/// Whether events wait for `client`.
+pub fn StorageService.idb_has_events(service: StorageService, client: u64) -> bool {
+    idb_server_has_events(service.idb, client)
+}
+
+/// [`StorageService.idb`] leaving the events queued for a later call.
+pub fn StorageService.idb_submit(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    client: u64,
+    commands: Vec<Command>,
+) needs { std.sys.Fs } {
+    service.idb_in_use = idb_server_in_use_keys(service.idb)
+    let server = std.mem.replace(mut service.idb, IdbServer.new())
+    idb_server_submit(mut server, mut service, key, client, commands)
+    service.idb = server
+    service.idb_in_use.clear()
+}
+
+/// Bounds what one renderer process's pages can make the server hold.
+pub fn StorageService.set_idb_limits(mut service: StorageService, limits: IdbLimits) {
+    idb_server_set_limits(mut service.idb, limits)
 }
 
 // ----- unit tests -----
