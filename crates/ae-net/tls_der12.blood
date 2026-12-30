@@ -1,0 +1,348 @@
+namespace ae.net
+
+// NET-12 (T172) bounded DER scanner for Certificate Transparency
+// precertificate reconstruction (RFC 6962 §3.2) and certificate metadata.
+// Base certificate validation reuses `x509_parse_certificate`; this scanner
+// additionally locates the embedded SCT list extension and re-encodes the
+// TBSCertificate with that extension removed, rejecting duplicate SCT
+// extensions per RFC 5280 §4.2.
+
+const NET12_OID_CT_SCT_LIST: [u8; 10] =
+    [0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x02]
+
+/// DER scan failure.
+@derive(Copy, Eq)
+pub enum TlsDerError {
+    Truncated
+    InvalidLength
+    UnexpectedTag
+    MalformedCertificate
+    DuplicateSctExtension
+}
+
+@derive(Copy)
+priv struct Net12Tlv {
+    tag: u8
+    start: u64
+    body: u64
+    end: u64
+}
+
+/// Parsed certificate metadata needed by CT/CRLite/strong-crypto policy.
+pub struct TlsParsedCertificate {
+    /// Canonical positive serial bytes (leading sign-pad zero stripped).
+    pub serial: Vec<u8>
+    /// Signature algorithm OID content bytes.
+    pub signature_alg_oid: Vec<u8>
+    /// notBefore as Unix seconds.
+    pub not_before_unix: i64
+    /// notAfter as Unix seconds.
+    pub not_after_unix: i64
+    /// Raw SubjectPublicKeyInfo DER.
+    pub spki_full: Vec<u8>
+    /// RSA modulus bits when SPKI is RSA/RSA-PSS.
+    pub rsa_key_bits: Option<u64>
+    /// True when raw DER issuer equals raw DER subject.
+    pub is_self_issued: bool
+    /// Embedded SignedCertificateTimestampList inner bytes, if present.
+    pub ct_sct_list: Option<Vec<u8>>
+    /// TBSCertificate DER re-encoded without the SCT extension (RFC 6962 §3.2).
+    pub precert_tbs_without_sct: Option<Vec<u8>>
+}
+
+priv fn net12_der_next(data: [u8], pos: u64, limit: u64) -> Result<(Net12Tlv, u64), TlsDerError> {
+    if pos >= limit {
+        return .Err(TlsDerError.Truncated)
+    }
+    let tag = data[pos]
+    if pos + 1 >= limit {
+        return .Err(TlsDerError.Truncated)
+    }
+    let first = data[pos + 1]
+    let cursor = pos + 2
+    let body_len: u64 = if (first & 0x80) == 0 {
+        first.to_u64()
+    } else {
+        let count = (first & 0x7F).to_u64()
+        if count == 0 || count > 4 {
+            return .Err(TlsDerError.InvalidLength)
+        }
+        if cursor + count > limit {
+            return .Err(TlsDerError.Truncated)
+        }
+        let value: u64 = 0
+        for i in 0..count {
+            value = (value << 8) | data[cursor + i].to_u64()
+        }
+        cursor += count
+        if value < 128 {
+            return .Err(TlsDerError.InvalidLength)
+        }
+        value
+    }
+    if body_len > limit - cursor {
+        return .Err(TlsDerError.Truncated)
+    }
+    let end = cursor + body_len
+    .Ok((Net12Tlv { tag: tag, start: pos, body: cursor, end: end }, end))
+}
+
+priv fn net12_der_copy(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(end - start)
+    out.push_bytes(data[start..end])
+    out
+}
+
+priv fn net12_der_encode_tlv(tag: u8, content: [u8]) -> Vec<u8> {
+    let len = content.len()
+    let out = Vec.with_capacity(len + 6)
+    out.push(tag)
+    if len < 0x80 {
+        out.push(len.to_u8())
+    } else if len <= 0xFF {
+        out.push(0x81)
+        out.push(len.to_u8())
+    } else if len <= 0xFFFF {
+        out.push(0x82)
+        out.push(((len >> 8) & 0xFF).to_u8())
+        out.push((len & 0xFF).to_u8())
+    } else if len <= 0xFF_FFFF {
+        out.push(0x83)
+        out.push(((len >> 16) & 0xFF).to_u8())
+        out.push(((len >> 8) & 0xFF).to_u8())
+        out.push((len & 0xFF).to_u8())
+    } else {
+        out.push(0x84)
+        let clamped: u32 = if len > 4_294_967_295 { 4_294_967_295u32 } else { len.to_u32() }
+        out.push(((clamped >> 24) & 0xFF).to_u8())
+        out.push(((clamped >> 16) & 0xFF).to_u8())
+        out.push(((clamped >> 8) & 0xFF).to_u8())
+        out.push((clamped & 0xFF).to_u8())
+    }
+    out.push_bytes(content)
+    out
+}
+
+priv fn net12_strip_serial_pad(serial: Vec<u8>) -> Vec<u8> {
+    if serial.len() > 1 && serial[0] == 0 {
+        return serial.slice(1, serial.len())
+    }
+    serial.clone()
+}
+
+/// Parses certificate metadata and extracts/reconstructs embedded CT SCT data.
+///
+/// # Errors
+/// Returns [`TlsDerError`] on malformed DER or duplicate SCT extensions.
+pub fn net12_parse_certificate_fields(der: [u8]) -> Result<TlsParsedCertificate, TlsDerError> {
+    let base = match x509_parse_certificate(der) {
+        .Ok(value) => value
+        .Err(_) => return .Err(TlsDerError.MalformedCertificate)
+    }
+    let outer = match net12_der_next(der, 0, der.len()) {
+        .Ok(pair) => pair.0
+        .Err(e) => return .Err(e)
+    }
+    if outer.tag != 0x30 || outer.end != der.len() {
+        return .Err(TlsDerError.MalformedCertificate)
+    }
+    let tbs = match net12_der_next(der, outer.body, outer.end) {
+        .Ok(pair) => pair.0
+        .Err(e) => return .Err(e)
+    }
+    if tbs.tag != 0x30 {
+        return .Err(TlsDerError.MalformedCertificate)
+    }
+    let cursor = tbs.body
+    // Optional version [0] EXPLICIT.
+    if cursor < tbs.end && der[cursor] == 0xA0 {
+        cursor = match net12_der_next(der, cursor, tbs.end) {
+            .Ok(pair) => pair.1
+            .Err(e) => return .Err(e)
+        }
+    }
+    // serialNumber, signature, issuer, validity, subject, spki.
+    for _ in 0..6 {
+        if cursor >= tbs.end {
+            return .Err(TlsDerError.MalformedCertificate)
+        }
+        cursor = match net12_der_next(der, cursor, tbs.end) {
+            .Ok(pair) => pair.1
+            .Err(e) => return .Err(e)
+        }
+    }
+    let ct_sct_list: Option<Vec<u8>> = .None
+    let precert_tbs_without_sct: Option<Vec<u8>> = .None
+    while cursor < tbs.end {
+        let field = match net12_der_next(der, cursor, tbs.end) {
+            .Ok(pair) => pair.0
+            .Err(e) => return .Err(e)
+        }
+        cursor = match net12_der_next(der, cursor, tbs.end) {
+            .Ok(pair) => pair.1
+            .Err(e) => return .Err(e)
+        }
+        if field.tag != 0xA3 {
+            continue
+        }
+        let exts_seq = match net12_der_next(der, field.body, field.end) {
+            .Ok(pair) => pair.0
+            .Err(e) => return .Err(e)
+        }
+        if exts_seq.tag != 0x30 || exts_seq.end != field.end {
+            return .Err(TlsDerError.MalformedCertificate)
+        }
+        let ecur = exts_seq.body
+        let kept_exts = Vec.new<u8>()
+        let found_sct = false
+        while ecur < exts_seq.end {
+            let ext = match net12_der_next(der, ecur, exts_seq.end) {
+                .Ok(pair) => pair.0
+                .Err(e) => return .Err(e)
+            }
+            ecur = match net12_der_next(der, ecur, exts_seq.end) {
+                .Ok(pair) => pair.1
+                .Err(e) => return .Err(e)
+            }
+            if ext.tag != 0x30 {
+                return .Err(TlsDerError.MalformedCertificate)
+            }
+            let oid_field = match net12_der_next(der, ext.body, ext.end) {
+                .Ok(pair) => pair.0
+                .Err(e) => return .Err(e)
+            }
+            let val_cur = match net12_der_next(der, ext.body, ext.end) {
+                .Ok(pair) => pair.1
+                .Err(e) => return .Err(e)
+            }
+            if oid_field.tag != 0x06 {
+                return .Err(TlsDerError.MalformedCertificate)
+            }
+            let is_sct = std.slice.eq(der[oid_field.body..oid_field.end], NET12_OID_CT_SCT_LIST)
+            if is_sct {
+                if found_sct {
+                    return .Err(TlsDerError.DuplicateSctExtension)
+                }
+                found_sct = true
+                if val_cur < ext.end && der[val_cur] == 0x01 {
+                    val_cur = match net12_der_next(der, val_cur, ext.end) {
+                        .Ok(pair) => pair.1
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                if val_cur >= ext.end {
+                    return .Err(TlsDerError.MalformedCertificate)
+                }
+                let octets = match net12_der_next(der, val_cur, ext.end) {
+                    .Ok(pair) => pair.0
+                    .Err(e) => return .Err(e)
+                }
+                if octets.tag != 0x04 || octets.end != ext.end {
+                    return .Err(TlsDerError.MalformedCertificate)
+                }
+                let inner = match net12_der_next(der, octets.body, octets.end) {
+                    .Ok(pair) => pair.0
+                    .Err(e) => return .Err(e)
+                }
+                if inner.tag != 0x04 || inner.end != octets.end {
+                    return .Err(TlsDerError.MalformedCertificate)
+                }
+                ct_sct_list = .Some(net12_der_copy(der, inner.body, inner.end))
+            } else {
+                kept_exts.push_bytes(der[ext.start..ext.end])
+            }
+        }
+        if found_sct {
+            let new_tbs_body = Vec.with_capacity(tbs.end - tbs.body)
+            new_tbs_body.push_bytes(der[tbs.body..field.start])
+            if kept_exts.len() > 0 {
+                let wrapped_seq = net12_der_encode_tlv(0x30, kept_exts.view_of())
+                let wrapped_ext = net12_der_encode_tlv(0xA3, wrapped_seq.view_of())
+                new_tbs_body.push_bytes(wrapped_ext.view_of())
+            }
+            precert_tbs_without_sct = .Some(net12_der_encode_tlv(0x30, new_tbs_body.view_of()))
+        }
+        break
+    }
+    let rsa_key_bits = certificate_rsa_key_bits(base)
+    .Ok(TlsParsedCertificate {
+        serial: net12_strip_serial_pad(base.serial)
+        signature_alg_oid: base.signature_algorithm.clone()
+        not_before_unix: base.not_before
+        not_after_unix: base.not_after
+        spki_full: base.spki_der.clone()
+        rsa_key_bits: rsa_key_bits
+        is_self_issued: std.slice.eq(base.issuer_der.view_of(), base.subject_der.view_of())
+        ct_sct_list: ct_sct_list
+        precert_tbs_without_sct: precert_tbs_without_sct
+    })
+}
+
+/// Parses the RSA modulus bit length directly from a DER SubjectPublicKeyInfo
+/// without enforcing a minimum key size (so weak <2048-bit keys can be
+/// detected and rejected by policy).
+pub fn tls12_spki_rsa_key_bits(spki_der: [u8]) -> Option<u64> {
+    let seq = match net12_der_next(spki_der, 0, spki_der.len()) {
+        .Ok(pair) => pair.0
+        .Err(_) => return .None
+    }
+    if seq.tag != 0x30 || seq.end != spki_der.len() {
+        return .None
+    }
+    let alg = match net12_der_next(spki_der, seq.body, seq.end) {
+        .Ok(pair) => pair.0
+        .Err(_) => return .None
+    }
+    if alg.tag != 0x30 {
+        return .None
+    }
+    let after_alg = match net12_der_next(spki_der, seq.body, seq.end) {
+        .Ok(pair) => pair.1
+        .Err(_) => return .None
+    }
+    let oid = match net12_der_next(spki_der, alg.body, alg.end) {
+        .Ok(pair) => pair.0
+        .Err(_) => return .None
+    }
+    if oid.tag != 0x06 {
+        return .None
+    }
+    let oid_bytes = spki_der[oid.body..oid.end]
+    let rsa_oid: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+    let rsa_pss_oid: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A]
+    if !std.slice.eq(oid_bytes, rsa_oid) && !std.slice.eq(oid_bytes, rsa_pss_oid) {
+        return .None
+    }
+    let bits = match net12_der_next(spki_der, after_alg, seq.end) {
+        .Ok(pair) => pair.0
+        .Err(_) => return .None
+    }
+    if bits.tag != 0x03 || bits.end <= bits.body + 1 || spki_der[bits.body] != 0 {
+        return .None
+    }
+    let rsa_seq = match net12_der_next(spki_der, bits.body + 1, bits.end) {
+        .Ok(pair) => pair.0
+        .Err(_) => return .None
+    }
+    if rsa_seq.tag != 0x30 {
+        return .None
+    }
+    let modulus = match net12_der_next(spki_der, rsa_seq.body, rsa_seq.end) {
+        .Ok(pair) => pair.0
+        .Err(_) => return .None
+    }
+    if modulus.tag != 0x02 || modulus.end <= modulus.body {
+        return .None
+    }
+    let mut_first = modulus.body
+    while mut_first < modulus.end && spki_der[mut_first] == 0 {
+        mut_first += 1
+    }
+    if mut_first >= modulus.end {
+        return .None
+    }
+    let first = spki_der[mut_first]
+    let leading_bits = 8u32 - first.leading_zeros().to_u32()
+    let lower_bytes = (modulus.end - mut_first - 1) * 8
+    .Some(lower_bytes + leading_bits.to_u64())
+}
