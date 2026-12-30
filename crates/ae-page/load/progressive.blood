@@ -1,0 +1,1330 @@
+namespace ae.page
+
+//! Non-blocking progressive navigation and prioritized background subresource
+//! loading keyed by [`NavigationToken`].
+//!
+//! Spec: WHATWG HTML §7.4.2 (navigating across documents), §13.2.5 (speculative
+//! resource prefetch), §4.12.1 (script loading), and CSS Fonts 4 §4.1.
+//!
+//! Blood adaptation: the navigation runs on the calling thread through the
+//! profile transport and queues its [`ProgressiveEvent`] stream immediately
+//! (the handle's `try_recv`/`drain_events` still expose the stream and
+//! `cancel`/`is_complete` state). Background worker threads and `ae-net`'s
+//! reactor are not available in the Blood 0.0.26 dependency set; see
+//! PORT_STATUS.md.
+
+const MAX_CRITICAL_STYLESHEETS: u64 = 32
+const MAX_IMPORT_DEPTH: u64 = 4
+const MAX_CRITICAL_SCRIPTS: u64 = 160
+const MAX_MODULE_DEPTH: u64 = 16
+const MAX_PROGRESSIVE_SUBRESOURCES: u64 = 256
+const HIGH_PRIORITY_IMAGE_COUNT: u64 = 6
+
+/// Main-document request issued by [`ProgressiveNavigation.start_with_wake`].
+@derive(Eq)
+pub enum ProgressiveRequest {
+    /// Safe, idempotent `GET` navigation.
+    Get {
+        url: str
+    }
+    /// Non-idempotent `POST` form submission navigation.
+    Post {
+        url: str
+        body: Vec<u8>
+        content_type: str
+    }
+}
+
+pub fn ProgressiveRequest.url(r#self: ProgressiveRequest) -> str {
+    match r#self {
+        .Get { url } => url.clone()
+        .Post { url, .. } => url.clone()
+    }
+}
+
+pub fn ProgressiveRequest.method(r#self: ProgressiveRequest) -> NavigationMethod {
+    match r#self {
+        .Get { .. } => NavigationMethod.Get
+        .Post { .. } => NavigationMethod.Post
+    }
+}
+
+/// Resource category delivered by a progressive background arrival.
+@derive(Copy, Eq)
+pub enum ProgressiveResourceKind {
+    Image
+    Font
+    Stylesheet
+    Other
+}
+
+/// Targeted cache invalidation hint for [`LiveRenderCache`].
+@derive(Copy, Eq)
+pub enum ResourceInvalidation {
+    ImagesOnly
+    FontsAndLayout
+    StylesAndLayout
+}
+
+pub fn ProgressiveResourceKind.invalidation(r#self: ProgressiveResourceKind) -> ResourceInvalidation {
+    match r#self {
+        .Image | .Other => ResourceInvalidation.ImagesOnly
+        .Font => ResourceInvalidation.FontsAndLayout
+        .Stylesheet => ResourceInvalidation.StylesAndLayout
+    }
+}
+
+/// Critical-path payload ready for immediate document commit.
+@derive(Eq)
+pub struct CriticalDocumentReady {
+    pub token: NavigationToken
+    pub final_url: str
+    pub html: str
+    pub status: u16
+    pub content_type: str
+    pub redirect_chain: Vec<str>
+    pub preloaded_scripts: Map<str, str>
+    pub pending_subresource_count: u64
+}
+
+/// Incremental notification emitted when background subresources finish.
+@derive(Eq)
+pub struct ResourceReadyUpdate {
+    pub token: NavigationToken
+    pub kind: ProgressiveResourceKind
+    pub resolved_urls: Vec<str>
+    pub invalidation: ResourceInvalidation
+}
+
+/// Non-blocking events streamed from a [`ProgressiveNavigation`] handle.
+@derive(Eq)
+pub enum ProgressiveEvent {
+    Stage {
+        token: NavigationToken
+        stage: NavigationStage
+        url_redacted: str
+    }
+    CriticalReady(CriticalDocumentReady)
+    ResourceReady(ResourceReadyUpdate)
+    AllComplete {
+        token: NavigationToken
+        loaded_count: u64
+        failed_count: u64
+    }
+    Failed {
+        token: NavigationToken
+        failure: NavigationFailure
+    }
+}
+
+/// Optional wake callback invoked when new events are queued.
+///
+/// Blood adaptation: Rust stores `Arc<dyn Fn() + Send + Sync>`; the Blood
+/// wrapper holds the bare callback pointer.
+@derive(Copy)
+pub struct WakeCallback {
+    priv callback: fn()
+}
+
+pub fn WakeCallback.new(callback: fn()) -> WakeCallback {
+    WakeCallback { callback: callback }
+}
+
+pub fn WakeCallback.call(r#self: WakeCallback) {
+    let cb = r#self.callback
+    cb()
+}
+
+struct ProgressiveState {
+    events: Vec<ProgressiveEvent>
+    cancelled: bool
+    complete: bool
+    base_url: Option<str>
+    seen: Vec<str>
+}
+
+/// Cancellable handle to a progressive navigation.
+pub struct ProgressiveNavigation {
+    priv token: NavigationToken
+    priv state: u64
+    priv shared_cache: SharedSubresourceCache
+    priv policy: NetworkPolicy
+    priv profile: Option<NetworkProfile>
+    priv wake: Option<WakeCallback>
+}
+
+pub fn ProgressiveNavigation.start_with_wake(
+    token: NavigationToken,
+    request: ProgressiveRequest,
+    shared_cache: SharedSubresourceCache,
+    policy: NetworkPolicy,
+    wake: Option<WakeCallback>,
+) -> ProgressiveNavigation needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let profile = match NetworkProfile.default_profile() {
+        .Ok(value) => value
+        .Err(error) => {
+            let state = std.hot.box_new_shared<ProgressiveState>(ProgressiveState {
+                events: Vec.new<ProgressiveEvent>()
+                cancelled: false
+                complete: true
+                base_url: .None
+                seen: Vec.new<str>()
+            })
+            let nav = ProgressiveNavigation {
+                token: token
+                state: state
+                shared_cache: shared_cache
+                policy: policy
+                profile: .None
+                wake: wake
+            }
+            emit_progressive_event(state, wake, ProgressiveEvent.Failed {
+                token: token
+                failure: error.to_navigation_failure()
+            })
+            return nav
+        }
+    }
+    ProgressiveNavigation.start_with_profile_and_wake(
+        token,
+        request,
+        shared_cache,
+        policy,
+        profile,
+        wake,
+    )
+}
+
+pub fn ProgressiveNavigation.start_with_profile_and_wake(
+    token: NavigationToken,
+    request: ProgressiveRequest,
+    shared_cache: SharedSubresourceCache,
+    policy: NetworkPolicy,
+    profile: NetworkProfile,
+    wake: Option<WakeCallback>,
+) -> ProgressiveNavigation needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let state = std.hot.box_new_shared<ProgressiveState>(ProgressiveState {
+        events: Vec.new<ProgressiveEvent>()
+        cancelled: false
+        complete: false
+        base_url: .None
+        seen: Vec.new<str>()
+    })
+    let nav = ProgressiveNavigation {
+        token: token
+        state: state
+        shared_cache: shared_cache
+        policy: policy
+        profile: .Some(profile)
+        wake: wake
+    }
+    run_progressive_navigation(token, state, request, shared_cache, policy, profile, wake)
+    nav
+}
+
+pub fn ProgressiveNavigation.token(r#self: ProgressiveNavigation) -> NavigationToken {
+    r#self.token
+}
+
+pub fn ProgressiveNavigation.try_recv(r#self: ProgressiveNavigation) -> Option<ProgressiveEvent> {
+    std.hot.with_box_mut<ProgressiveState, Option<ProgressiveEvent>>(r#self.state) { mut state =>
+        if state.events.len() == 0 {
+            return .None
+        }
+        let first = state.events.get_cloned(0)
+        let kept = Vec.new<ProgressiveEvent>()
+        for i in 1..state.events.len() {
+            match state.events.get_cloned(i) {
+                .Some(item) => kept.push(item)
+                .None => {}
+            }
+        }
+        state.events = kept
+        first
+    }
+}
+
+pub fn ProgressiveNavigation.drain_events(r#self: ProgressiveNavigation) -> Vec<ProgressiveEvent> {
+    std.hot.with_box_mut<ProgressiveState, Vec<ProgressiveEvent>>(r#self.state) { mut state =>
+        std.mem.take(mut state.events)
+    }
+}
+
+pub fn ProgressiveNavigation.cancel(r#self: ProgressiveNavigation) {
+    std.hot.with_box_mut<ProgressiveState, ()>(r#self.state) { mut state =>
+        state.cancelled = true
+        state.complete = true
+    }
+}
+
+pub fn ProgressiveNavigation.is_cancelled(r#self: ProgressiveNavigation) -> bool {
+    std.hot.with_box<ProgressiveState, bool>(r#self.state) { state =>
+        state.cancelled
+    }
+}
+
+pub fn ProgressiveNavigation.is_complete(r#self: ProgressiveNavigation) -> bool {
+    std.hot.with_box<ProgressiveState, bool>(r#self.state) { state =>
+        state.complete
+    }
+}
+
+pub fn ProgressiveNavigation.enqueue_missing(
+    r#self: ProgressiveNavigation,
+    kind: ProgressiveResourceKind,
+    resolved_urls: [str],
+) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let accepted = Vec.new<str>()
+    if resolved_urls.len() == 0 || r#self.is_cancelled() {
+        return accepted
+    }
+    let profile = match r#self.profile {
+        .Some(value) => value
+        .None => return accepted
+    }
+    let base_url = std.hot.with_box<ProgressiveState, Option<str>>(r#self.state) { state =>
+        state.base_url.clone()
+    }
+    for raw in resolved_urls {
+        let candidate: str = match base_url {
+            .Some(base) => {
+                match ae.url.Url.parse(base) {
+                    .Ok(parsed) => match resolve_reference(parsed, raw.clone()) {
+                        .Ok(value) => value
+                        .Err(_) => continue
+                    }
+                    .Err(_) => raw.clone()
+                }
+            }
+            .None => raw.clone()
+        }
+        if candidate.starts_with("data:") || r#self.shared_cache.contains(candidate.clone()) {
+            continue
+        }
+        let duplicate = std.hot.with_box<ProgressiveState, bool>(r#self.state) { state =>
+            state.seen.contains(candidate.clone())
+        }
+        if duplicate {
+            accepted.push(candidate)
+            continue
+        }
+        let limit = std.hot.with_box<ProgressiveState, bool>(r#self.state) { state =>
+            state.seen.len() >= MAX_PROGRESSIVE_SUBRESOURCES
+        }
+        if limit {
+            break
+        }
+        std.hot.with_box_mut<ProgressiveState, ()>(r#self.state) { mut state =>
+            state.seen.push(candidate.clone())
+        }
+        accepted.push(candidate.clone())
+        fetch_and_record_noncritical(
+            profile,
+            r#self.policy,
+            kind,
+            candidate,
+            r#self.shared_cache,
+            r#self.token,
+            r#self.state,
+            r#self.wake,
+        )
+    }
+    accepted
+}
+
+priv fn emit_progressive_event(
+    state: u64,
+    wake: Option<WakeCallback>,
+    event: ProgressiveEvent,
+) {
+    let alive = std.hot.with_box<ProgressiveState, bool>(state) { state =>
+        !state.cancelled
+    }
+    if !alive {
+        return
+    }
+    std.hot.with_box_mut<ProgressiveState, ()>(state) { mut state =>
+        state.events.push(event.clone())
+    }
+    match wake {
+        .Some(callback) => callback.call()
+        .None => {}
+    }
+}
+
+priv fn progressive_is_cancelled(state: u64) -> bool {
+    std.hot.with_box<ProgressiveState, bool>(state) { state =>
+        state.cancelled
+    }
+}
+
+priv fn progressive_mark_complete(state: u64) {
+    std.hot.with_box_mut<ProgressiveState, ()>(state) { mut state =>
+        state.complete = true
+    }
+}
+
+priv fn parsed_redirect_base(final_url: str, fallback: ae.url.Url) -> ae.url.Url {
+    match ae.url.Url.parse(final_url) {
+        .Ok(value) => value
+        .Err(_) => fallback.clone()
+    }
+}
+
+priv fn emit_navigation_stages(
+    token: NavigationToken,
+    state: u64,
+    wake: Option<WakeCallback>,
+    initial_url: str,
+    fetched: FetchedDocument,
+) {
+    let prev: str = initial_url.clone()
+    let hop_index: u64 = 0
+    for hop_url in fetched.redirect_chain {
+        let hop = std.num.min(hop_index + 1, 255).to_u8()
+        emit_progressive_event(state, wake, ProgressiveEvent.Stage {
+            token: token
+            stage: NavigationStage.Redirected {
+                from_redacted: redact_url_for_trace(prev)
+                to_redacted: redact_url_for_trace(hop_url.clone())
+                hop: hop
+            }
+            url_redacted: redact_url_for_trace(hop_url.clone())
+        })
+        prev = hop_url.clone()
+        hop_index += 1
+    }
+    emit_progressive_event(state, wake, ProgressiveEvent.Stage {
+        token: token
+        stage: NavigationStage.ResponseReceived {
+            status: fetched.status
+            content_type: .Some(fetched.content_type.clone())
+        }
+        url_redacted: redact_url_for_trace(fetched.final_url.clone())
+    })
+    emit_progressive_event(state, wake, ProgressiveEvent.Stage {
+        token: token
+        stage: NavigationStage.ContentDecoded {
+            bytes: fetched.html.len()
+        }
+        url_redacted: redact_url_for_trace(fetched.final_url)
+    })
+}
+
+priv fn run_progressive_navigation(
+    token: NavigationToken,
+    state: u64,
+    request: ProgressiveRequest,
+    shared_cache: SharedSubresourceCache,
+    policy: NetworkPolicy,
+    profile: NetworkProfile,
+    wake: Option<WakeCallback>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let request_url = request.url()
+    let fetched = match request {
+        .Get { url } => fetch_document_navigation_with_profile(profile, url, policy.document_timeout)
+        .Post { url, body, content_type } => {
+            fetch_document_post_navigation_with_profile(
+                profile,
+                url,
+                body.view_of(),
+                content_type,
+                policy.document_timeout,
+            )
+        }
+    }
+    let fetched = match fetched {
+        .Ok(value) => value
+        .Err(failure) => {
+            emit_progressive_event(state, wake, ProgressiveEvent.Failed {
+                token: token
+                failure: failure
+            })
+            progressive_mark_complete(state)
+            return
+        }
+    }
+    if progressive_is_cancelled(state) {
+        progressive_mark_complete(state)
+        return
+    }
+    emit_navigation_stages(token, state, wake, request_url, fetched.clone())
+    let base_url = match ae.url.Url.parse(fetched.final_url.clone()) {
+        .Ok(value) => value
+        .Err(_) => {
+            emit_critical_only(token, state, wake, fetched.clone(), Map.new<str, str>(), 0)
+            return
+        }
+    }
+    let partition = match partition_for(profile, base_url.clone()) {
+        .Ok(value) => value
+        .Err(_) => {
+            emit_critical_only(token, state, wake, fetched.clone(), Map.new<str, str>(), 0)
+            return
+        }
+    }
+    std.hot.with_box_mut<ProgressiveState, ()>(state) { mut state =>
+        state.base_url = .Some(base_url.href())
+    }
+    let discovered = discover_document_resources(fetched.html.clone(), base_url.clone())
+    let fetched_sheets = Vec.new<(ae.url.Url, str)>()
+    let preloaded_scripts = Map.new<str, str>()
+    let mut_meta = Map.new<str, Option<str>>()
+    let _ = mut_meta
+    // Critical stylesheets, following @import edges up to MAX_IMPORT_DEPTH.
+    let seen_sheets = Vec.new<str>()
+    let sheet_queue = Vec.new<(str, u64)>()
+    let stylesheet_urls = discovered.stylesheets.clone()
+    for url in move stylesheet_urls {
+        if seen_sheets.len() >= MAX_CRITICAL_STYLESHEETS {
+            break
+        }
+        if !url.starts_with("data:") && !seen_sheets.contains(url.clone()) {
+            seen_sheets.push(url.clone())
+            sheet_queue.push((url, 0))
+        }
+    }
+    let sheet_index: u64 = 0
+    while sheet_index < sheet_queue.len() {
+        let item = sheet_queue[sheet_index].clone()
+        let url = item.0
+        let depth = item.1
+        let outcome = profile_fetch_body(profile, partition, url.clone(), url.clone(), policy.resource_timeout)
+        match outcome {
+            .Ok(ready) => {
+                let text = decode_subresource(ready.body.view_of(), ready.content_type.clone())
+                shared_cache.insert_ready(
+                    url.clone(),
+                    ready.content_type.clone(),
+                    ready.body.clone(),
+                    ready.final_url.clone(),
+                )
+                let parsed_base = match ae.url.Url.parse(ready.final_url.clone()) {
+                    .Ok(value) => value
+                    .Err(_) => base_url.clone()
+                }
+                if depth < MAX_IMPORT_DEPTH {
+                    let parsed = ae.css.Stylesheet.parse(text.clone())
+                    for imp in parsed.imports {
+                        if seen_sheets.len() >= MAX_CRITICAL_STYLESHEETS {
+                            break
+                        }
+                        match resolve_reference(parsed_base, imp.url.clone()) {
+                            .Ok(resolved) => {
+                                if !resolved.starts_with("data:") && !seen_sheets.contains(resolved.clone()) {
+                                    seen_sheets.push(resolved.clone())
+                                    sheet_queue.push((resolved, depth + 1))
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                fetched_sheets.push((parsed_base, text))
+            }
+            .Err(failure) => {
+                shared_cache.insert_failed(url, failure)
+            }
+        }
+        sheet_index += 1
+    }
+    // Critical scripts and their static module graphs.
+    let seen_scripts = Vec.new<str>()
+    let script_queue = Vec.new<(str, u64)>()
+    let script_urls = discovered.scripts.clone()
+    for url in move script_urls {
+        if seen_scripts.len() >= MAX_CRITICAL_SCRIPTS {
+            break
+        }
+        if !url.starts_with("data:") && !seen_scripts.contains(url.clone()) {
+            seen_scripts.push(url.clone())
+            script_queue.push((url, 0))
+        }
+    }
+    let inline_module_urls = discovered.inline_module_imports.clone()
+    for url in move inline_module_urls {
+        if seen_scripts.len() >= MAX_CRITICAL_SCRIPTS {
+            break
+        }
+        if !url.starts_with("data:") && !seen_scripts.contains(url.clone()) {
+            seen_scripts.push(url.clone())
+            script_queue.push((url, 0))
+        }
+    }
+    let script_index: u64 = 0
+    while script_index < script_queue.len() {
+        let item = script_queue[script_index].clone()
+        let url = item.0
+        let depth = item.1
+        let outcome = profile_fetch_body(profile, partition, url.clone(), url.clone(), policy.resource_timeout)
+        match outcome {
+            .Ok(ready) => {
+                let is_js = match ready.content_type.clone() {
+                    .Some(raw) => match ae.net.MimeType.parse(raw) {
+                        .Some(mime) => script_mime(mime)
+                        .None => false
+                    }
+                    .None => false
+                }
+                if is_js {
+                    let text = decode_subresource(ready.body.view_of(), ready.content_type.clone())
+                    shared_cache.insert_ready(
+                        url.clone(),
+                        ready.content_type.clone(),
+                        ready.body.clone(),
+                        ready.final_url.clone(),
+                    )
+                    let parsed_base = parsed_redirect_base(ready.final_url, base_url)
+                    if depth < MAX_MODULE_DEPTH {
+                        for spec in extract_static_module_specifiers(text.clone()) {
+                            if seen_scripts.len() >= MAX_CRITICAL_SCRIPTS {
+                                break
+                            }
+                            if names_a_url(spec.clone()) {
+                                match resolve_reference(parsed_base, spec) {
+                                    .Ok(resolved) => {
+                                        if !resolved.starts_with("data:") && !seen_scripts.contains(resolved.clone()) {
+                                            seen_scripts.push(resolved.clone())
+                                            script_queue.push((resolved, depth + 1))
+                                        }
+                                    }
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    preloaded_scripts.insert(url.clone(), text)
+                }
+            }
+            .Err(failure) => {
+                shared_cache.insert_failed(url, failure)
+            }
+        }
+        script_index += 1
+    }
+    // Seed non-critical queue.
+    let noncritical = Vec.new<(u8, ProgressiveResourceKind, str)>()
+    let seen_noncritical = Vec.new<str>()
+    let discovered_noncritical = discovered.noncritical.clone()
+    for entry in move discovered_noncritical {
+        let url = entry.2.clone()
+        if noncritical.len() < MAX_PROGRESSIVE_SUBRESOURCES
+            && !url.starts_with("data:")
+            && !shared_cache.contains(url.clone())
+            && !seen_noncritical.contains(url.clone())
+        {
+            seen_noncritical.push(url.clone())
+            noncritical.push((entry.0, entry.1, url))
+        }
+    }
+    let assets = discover_stylesheet_subresources(fetched_sheets, discovered.inline_styles, base_url)
+    let font_urls = assets.fonts.clone()
+    for url in move font_urls {
+        if noncritical.len() < MAX_PROGRESSIVE_SUBRESOURCES
+            && !url.starts_with("data:")
+            && !shared_cache.contains(url.clone())
+            && !seen_noncritical.contains(url.clone())
+        {
+            seen_noncritical.push(url.clone())
+            noncritical.push((0, ProgressiveResourceKind.Font, url))
+        }
+    }
+    let image_urls = assets.images.clone()
+    for url in move image_urls {
+        if noncritical.len() < MAX_PROGRESSIVE_SUBRESOURCES
+            && !url.starts_with("data:")
+            && !shared_cache.contains(url.clone())
+            && !seen_noncritical.contains(url.clone())
+        {
+            seen_noncritical.push(url.clone())
+            noncritical.push((1, ProgressiveResourceKind.Image, url))
+        }
+    }
+    std.hot.with_box_mut<ProgressiveState, ()>(state) { mut state =>
+        for url in seen_noncritical.clone() {
+            state.seen.push(url.clone())
+        }
+    }
+    let pending_count = noncritical.len()
+    emit_progressive_event(state, wake, ProgressiveEvent.CriticalReady(CriticalDocumentReady {
+        token: token
+        final_url: fetched.final_url.clone()
+        html: fetched.html.clone()
+        status: fetched.status
+        content_type: fetched.content_type.clone()
+        redirect_chain: fetched.redirect_chain.clone()
+        preloaded_scripts: preloaded_scripts.clone()
+        pending_subresource_count: pending_count
+    }))
+    if pending_count == 0 {
+        progressive_mark_complete(state)
+        emit_progressive_event(state, wake, ProgressiveEvent.AllComplete {
+            token: token
+            loaded_count: 0
+            failed_count: 0
+        })
+        return
+    }
+    let loaded_count: u64 = 0
+    let failed_count: u64 = 0
+    // Fetch noncritical resources in priority order (high, normal, low).
+    let priority_index: u8 = 0
+    while priority_index < 3 {
+        for item in noncritical.clone() {
+            if progressive_is_cancelled(state) {
+                break
+            }
+            if item.0 != priority_index {
+                continue
+            }
+            let ok = fetch_and_record_noncritical(
+                profile,
+                policy,
+                item.1,
+                item.2.clone(),
+                shared_cache,
+                token,
+                state,
+                wake,
+            )
+            if ok {
+                loaded_count += 1
+            } else {
+                failed_count += 1
+            }
+        }
+        priority_index += 1
+    }
+    progressive_mark_complete(state)
+    emit_progressive_event(state, wake, ProgressiveEvent.AllComplete {
+        token: token
+        loaded_count: loaded_count
+        failed_count: failed_count
+    })
+}
+
+priv fn fetch_and_record_noncritical(
+    profile: NetworkProfile,
+    policy: NetworkPolicy,
+    kind: ProgressiveResourceKind,
+    url: str,
+    shared_cache: SharedSubresourceCache,
+    token: NavigationToken,
+    state: u64,
+    wake: Option<WakeCallback>,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let partition = match ae.url.Url.parse(url.clone()) {
+        .Ok(parsed) => match partition_for(profile, parsed) {
+            .Ok(value) => value
+            .Err(_) => return false
+        }
+        .Err(_) => return false
+    }
+    let outcome = profile_fetch_body(profile, partition, url.clone(), url.clone(), policy.resource_timeout)
+    match outcome {
+        .Ok(ready) => {
+            if kind == ProgressiveResourceKind.Image {
+                match decode_image_bytes(ready.body.view_of()) {
+                    .Some(decoded) => match ae.raster.Image.new(decoded.0, decoded.1, decoded.2) {
+                        .Ok(image) => shared_cache.insert_decoded_image(url.clone(), image)
+                        .Err(_) => {}
+                    }
+                    .None => {}
+                }
+            }
+            shared_cache.insert_ready(
+                url.clone(),
+                ready.content_type.clone(),
+                ready.body.clone(),
+                ready.final_url.clone(),
+            )
+            emit_progressive_event(state, wake, ProgressiveEvent.ResourceReady(ResourceReadyUpdate {
+                token: token
+                kind: kind
+                resolved_urls: [url.clone()]
+                invalidation: kind.invalidation()
+            }))
+            true
+        }
+        .Err(failure) => {
+            shared_cache.insert_failed(url, failure)
+            false
+        }
+    }
+}
+
+priv fn emit_critical_only(
+    token: NavigationToken,
+    state: u64,
+    wake: Option<WakeCallback>,
+    fetched: FetchedDocument,
+    preloaded_scripts: Map<str, str>,
+    pending_subresource_count: u64,
+) {
+    emit_progressive_event(state, wake, ProgressiveEvent.CriticalReady(CriticalDocumentReady {
+        token: token
+        final_url: fetched.final_url.clone()
+        html: fetched.html.clone()
+        status: fetched.status
+        content_type: fetched.content_type.clone()
+        redirect_chain: fetched.redirect_chain.clone()
+        preloaded_scripts: preloaded_scripts.clone()
+        pending_subresource_count: pending_subresource_count
+    }))
+    progressive_mark_complete(state)
+    emit_progressive_event(state, wake, ProgressiveEvent.AllComplete {
+        token: token
+        loaded_count: 0
+        failed_count: 0
+    })
+}
+
+/// Static ES module specifier scan.
+///
+/// Handles minified Rollup/Vite/esbuild syntax (`import{a}from"./chunk.js"`,
+/// `export*from"./b.js"`, bare side-effect `import"./poly.js"`).
+pub fn extract_static_module_specifiers(source: str) -> Vec<str> {
+    let specs = Vec.new<str>()
+    let len = source.len()
+    let mut_i: u64 = 0
+    let i = mut_i
+    while i < len {
+        let b = source.byte(i)
+        if b == '"' || b == '\'' || b == '`' {
+            let quote = b
+            i += 1
+            while i < len {
+                if source.byte(i) == '\\' {
+                    i = std.num.min(i + 2, len)
+                    continue
+                }
+                if source.byte(i) == quote {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < len {
+            if source.byte(i + 1) == '/' {
+                i += 2
+                while i < len && source.byte(i) != '\n' {
+                    i += 1
+                }
+                continue
+            }
+            if source.byte(i + 1) == '*' {
+                i += 2
+                while i + 1 < len && !(source.byte(i) == '*' && source.byte(i + 1) == '/') {
+                    i += 1
+                }
+                i = std.num.min(i + 2, len)
+                continue
+            }
+        }
+        let prev_is_ident = i > 0 && spec_is_ident_byte(source.byte(i - 1))
+        let matched: Option<u64> = if !prev_is_ident && source_starts_at(source, i, "from") {
+            let after = i + 4
+            if after < len && spec_is_ident_byte(source.byte(after)) {
+                .None
+            } else {
+                .Some(after)
+            }
+        } else if !prev_is_ident && source_starts_at(source, i, "import") {
+            let after = i + 6
+            if after < len && spec_is_ident_byte(source.byte(after)) {
+                .None
+            } else {
+                .Some(after)
+            }
+        } else {
+            .None
+        }
+        match matched {
+            .Some(start) => {
+                let j = start
+                while j < len && is_ascii_ws(source.byte(j)) {
+                    j += 1
+                }
+                if j < len && (source.byte(j) == '"' || source.byte(j) == '\'') {
+                    let quote = source.byte(j)
+                    let spec_start = j + 1
+                    let mut_end = spec_start
+                    let end = mut_end
+                    let escaped = false
+                    while end < len && source.byte(end) != quote {
+                        if source.byte(end) == '\\' || source.byte(end) == '\n' || source.byte(end) == '\r' {
+                            escaped = true
+                            break
+                        }
+                        end += 1
+                    }
+                    if !escaped && end < len && end > spec_start {
+                        match try std.text.from_utf8_slice(source[spec_start..end]) {
+                            .Ok(spec) => {
+                                specs.push(spec.clone())
+                                i = end + 1
+                                continue
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                i = j
+                continue
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    specs
+}
+
+priv fn spec_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '$'
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+priv fn source_starts_at(source: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > source.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if source.byte(at + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+struct DiscoveredResources {
+    stylesheets: Vec<str>
+    inline_styles: Vec<str>
+    scripts: Vec<str>
+    inline_module_imports: Vec<str>
+    noncritical: Vec<(u8, ProgressiveResourceKind, str)>
+}
+
+impl std.Default for DiscoveredResources {
+    pub fn default() -> DiscoveredResources {
+        DiscoveredResources {
+            stylesheets: Vec.new<str>()
+            inline_styles: Vec.new<str>()
+            scripts: Vec.new<str>()
+            inline_module_imports: Vec.new<str>()
+            noncritical: Vec.new<(u8, ProgressiveResourceKind, str)>()
+        }
+    }
+}
+
+priv fn discover_document_resources(html: str, base_url: ae.url.Url) -> DiscoveredResources {
+    let out = DiscoveredResources.default()
+    let doc = match ae.dom.Document.new() {
+        .Ok(value) => value
+        .Err(_) => return out
+    }
+    match doc.set_document_html(html) {
+        .Ok(_) => {}
+        .Err(_) => return out
+    }
+    let eager_images_seen: u64 = 0
+    let stack = Vec.new<ae.base.NodeSlot>()
+    stack.push(doc.root())
+    while stack.try_pop() is .Some(node) {
+        match doc.node_type(node) {
+            .Ok(1) => {
+                match doc.element_local_name(node) {
+                    .Ok(tag) => {
+                        if tag == "link" {
+                            collect_link_element(doc, node, base_url, mut out)
+                        } else if tag == "style" {
+                            match doc.text_content(node) {
+                                .Ok(css) => {
+                                    if !css.trim().is_empty() {
+                                        out.inline_styles.push(css)
+                                    }
+                                }
+                                .Err(_) => {}
+                            }
+                        } else if tag == "script" {
+                            collect_script_element(doc, node, base_url, mut out)
+                        } else if tag == "img" {
+                            collect_image_element(doc, node, base_url, mut eager_images_seen, mut out)
+                        } else if tag == "video" {
+                            match doc.attribute(node, "poster") {
+                                .Ok(.Some(poster)) => {
+                                    match resolve_reference(base_url, poster) {
+                                        .Ok(resolved) => out.noncritical.push((1, ProgressiveResourceKind.Image, resolved))
+                                        .Err(_) => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+        let children = Vec.new<ae.base.NodeSlot>()
+        let cursor: Option<ae.base.NodeSlot> = match doc.first_child(node) {
+            .Ok(value) => value
+            .Err(_) => .None
+        }
+        while cursor is .Some(child) {
+            children.push(child)
+            let next: Option<ae.base.NodeSlot> = match doc.next_sibling(child) {
+                .Ok(value) => value
+                .Err(_) => .None
+            }
+            cursor = next
+        }
+        let count = children.len()
+        let index: u64 = 0
+        while index < count {
+            match children.get_cloned(count - 1 - index) {
+                .Some(child) => stack.push(child)
+                .None => {}
+            }
+            index += 1
+        }
+    }
+    out
+}
+
+priv fn collect_link_element(
+    doc: ae.dom.Document,
+    node: ae.base.NodeSlot,
+    base_url: ae.url.Url,
+    mut out: DiscoveredResources,
+) {
+    let rel_raw = match doc.attribute(node, "rel") {
+        .Ok(.Some(value)) => value
+        _ => return
+    }
+    let href = match doc.attribute(node, "href") {
+        .Ok(.Some(value)) => value
+        _ => return
+    }
+    let resolved = match resolve_reference(base_url.clone(), href) {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    if resolved.starts_with("data:") {
+        return
+    }
+    let has_stylesheet = rel_token(rel_raw.clone(), "stylesheet")
+    let has_alternate = rel_token(rel_raw.clone(), "alternate")
+    let has_preload = rel_token(rel_raw.clone(), "preload")
+    let has_modulepreload = rel_token(rel_raw.clone(), "modulepreload")
+    if has_stylesheet && !has_alternate {
+        out.stylesheets.push(resolved)
+        return
+    }
+    if has_preload || has_modulepreload {
+        if has_modulepreload {
+            out.scripts.push(resolved)
+            return
+        }
+        let as_attr = match doc.attribute(node, "as") {
+            .Ok(.Some(value)) => std.text.ascii_lower_str(value.trim())
+            _ => ""
+        }
+        if as_attr == "style" {
+            out.stylesheets.push(resolved)
+        } else if as_attr == "script" {
+            out.scripts.push(resolved)
+        } else if as_attr == "font" {
+            out.noncritical.push((0, ProgressiveResourceKind.Font, resolved))
+        } else if as_attr == "image" {
+            out.noncritical.push((0, ProgressiveResourceKind.Image, resolved))
+        }
+    }
+}
+
+priv fn rel_token(rel: str, needle: str) -> bool {
+    for tok in std.text.split_whitespace(rel) {
+        if std.text.eq_ignore_ascii_case(tok, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_script_element(
+    doc: ae.dom.Document,
+    node: ae.base.NodeSlot,
+    base_url: ae.url.Url,
+    mut out: DiscoveredResources,
+) {
+    let raw_type = match doc.attribute(node, "type") {
+        .Ok(.Some(value)) => std.text.ascii_lower_str(value.trim())
+        _ => ""
+    }
+    match doc.attribute(node, "src") {
+        .Ok(.Some(src)) => {
+            let is_exec = raw_type.is_empty()
+                || raw_type == "module"
+                || match ae.net.MimeType.parse(raw_type.clone()) {
+                    .Some(mime) => script_mime(mime)
+                    .None => false
+                }
+            if is_exec {
+                match resolve_reference(base_url.clone(), src) {
+                    .Ok(resolved) => {
+                        let is_async = match doc.attribute(node, "async") {
+                            .Ok(.Some(_)) => true
+                            _ => false
+                        }
+                        if is_async && !is_same_site(base_url.clone(), resolved.clone()) {
+                            return
+                        }
+                        out.scripts.push(resolved)
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        _ => {
+            if raw_type == "module" {
+                match doc.text_content(node) {
+                    .Ok(source) => {
+                        for spec in extract_static_module_specifiers(source) {
+                            match resolve_reference(base_url, spec) {
+                                .Ok(resolved) => out.inline_module_imports.push(resolved)
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_image_element(
+    doc: ae.dom.Document,
+    node: ae.base.NodeSlot,
+    base_url: ae.url.Url,
+    mut eager_images_seen: u64,
+    mut out: DiscoveredResources,
+) {
+    let src = match doc.attribute(node, "src") {
+        .Ok(.Some(value)) => value
+        _ => return
+    }
+    let resolved = match resolve_reference(base_url, src) {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    if resolved.starts_with("data:") {
+        return
+    }
+    let loading = match doc.attribute(node, "loading") {
+        .Ok(.Some(value)) => value
+        _ => ""
+    }
+    let fetch_priority = match doc.attribute(node, "fetchpriority") {
+        .Ok(.Some(value)) => value
+        _ => ""
+    }
+    let priority: u8 = if std.text.eq_ignore_ascii_case(fetch_priority, "high") {
+        eager_images_seen += 1
+        0
+    } else if std.text.eq_ignore_ascii_case(loading, "lazy")
+        || std.text.eq_ignore_ascii_case(fetch_priority, "low")
+    {
+        2
+    } else {
+        eager_images_seen += 1
+        if eager_images_seen <= HIGH_PRIORITY_IMAGE_COUNT { 0 } else { 1 }
+    }
+    out.noncritical.push((priority, ProgressiveResourceKind.Image, resolved))
+}
+
+/// Whether `resolved` shares the same HTTP(S) scheme, port, and site as `base`.
+priv fn is_same_site(base: ae.url.Url, resolved: str) -> bool {
+    let other = match ae.url.Url.parse(resolved) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    let base_port = base.port_or_known_default()
+    let other_port = other.port_or_known_default()
+    let ports_match = match (base_port, other_port) {
+        (.Some(a), .Some(b)) => a == b
+        (.None, .None) => true
+        _ => false
+    }
+    if !ports_match {
+        return false
+    }
+    if ae.url.Origin.is_same_site(base.origin(), other.origin()) {
+        return true
+    }
+    // Blood ae-url treats an unlisted TLD as no public suffix; WHATWG HTML
+    // §7.5 / PSL implicit "*" rule makes the last label a public suffix, so
+    // eTLD+1 is the last two labels. Compare those when the TLD is not a
+    // listed public suffix.
+    let bh = base.hostname()
+    let oh = other.hostname()
+    if bh.is_empty() || oh.is_empty() {
+        return false
+    }
+    if bh == oh {
+        return true
+    }
+    let b_labels = bh.split(".")
+    let o_labels = oh.split(".")
+    if b_labels.len() < 2 || o_labels.len() < 2 {
+        return false
+    }
+    let b_tld = b_labels[b_labels.len() - 1].clone()
+    let o_tld = o_labels[o_labels.len() - 1].clone()
+    if b_tld != o_tld || ae.url.is_public_suffix(b_tld) {
+        return false
+    }
+    let b_site = "${b_labels[b_labels.len() - 2]}.${b_tld}"
+    let o_site = "${o_labels[o_labels.len() - 2]}.${o_tld}"
+    b_site == o_site
+}
+
+struct SheetSubresources {
+    fonts: Vec<str>
+    images: Vec<str>
+}
+
+impl std.Default for SheetSubresources {
+    pub fn default() -> SheetSubresources {
+        SheetSubresources {
+            fonts: Vec.new<str>()
+            images: Vec.new<str>()
+        }
+    }
+}
+
+priv fn discover_stylesheet_subresources(
+    fetched_sheets: Vec<(ae.url.Url, str)>,
+    inline_styles: [str],
+    doc_base: ae.url.Url,
+) -> SheetSubresources {
+    let out = SheetSubresources.default()
+    for pair in fetched_sheets {
+        let parsed = ae.css.Stylesheet.parse(pair.1)
+        collect_sheet_assets(parsed, pair.0, mut out)
+    }
+    for text in inline_styles {
+        let parsed = ae.css.Stylesheet.parse(text.clone())
+        collect_sheet_assets(parsed, doc_base, mut out)
+    }
+    out
+}
+
+priv fn collect_sheet_assets(
+    sheet: ae.css.Stylesheet,
+    base: ae.url.Url,
+    mut out: SheetSubresources,
+) {
+    for face in sheet.font_faces {
+        let descriptors = face.parse_descriptors()
+        if !descriptors.is_valid() {
+            continue
+        }
+        let first: Option<str> = .None
+        for src in descriptors.sources {
+            match src {
+                .Url { url, formats, .. } => {
+                    let supported = formats.is_empty()
+                    for fmt in formats {
+                        let lower = std.text.ascii_lower_str(fmt)
+                        if lower == "woff2" || lower == "woff" || lower == "truetype" || lower == "opentype" {
+                            supported = true
+                        }
+                    }
+                    if supported && first.is_none() {
+                        first = .Some(url.clone())
+                    }
+                }
+                .Local(_) => {}
+            }
+        }
+        match first {
+            .Some(url) => {
+                match resolve_reference(base, url) {
+                    .Ok(resolved) => out.fonts.push(resolved)
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    for rule in sheet.style_rules {
+        for decl in rule.declarations {
+            let name = std.text.ascii_lower_str(decl.name.clone())
+            if name != "background"
+                && name != "background-image"
+                && name != "mask"
+                && name != "mask-image"
+                && name != "list-style-image"
+            {
+                continue
+            }
+            collect_component_value_urls(decl.value.view_of(), base, mut out)
+        }
+    }
+}
+
+priv fn collect_component_value_urls(
+    values: [ae.css.ComponentValue],
+    base: ae.url.Url,
+    mut out: SheetSubresources,
+) {
+    let stack = Vec.new<Vec<ae.css.ComponentValue>>()
+    stack.push(values.to_vec())
+    while stack.try_pop() is .Some(slice) {
+        for cv in move slice {
+            match cv {
+                .PreservedToken(.Url(raw)) => {
+                    match resolve_reference(base, raw) {
+                        .Ok(resolved) => out.images.push(resolved)
+                        .Err(_) => {}
+                    }
+                }
+                .Function { name, value } => {
+                    if std.text.eq_ignore_ascii_case(name, "url") {
+                        for arg in value {
+                            match arg {
+                                .PreservedToken(.String(raw)) => {
+                                    match resolve_reference(base, raw) {
+                                        .Ok(resolved) => out.images.push(resolved)
+                                        .Err(_) => {}
+                                    }
+                                }
+                                .PreservedToken(.Url(raw)) => {
+                                    match resolve_reference(base, raw) {
+                                        .Ok(resolved) => out.images.push(resolved)
+                                        .Err(_) => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        stack.push(value.clone())
+                    }
+                }
+                .SimpleBlock { value, .. } => stack.push(value.clone()),
+                .PreservedToken(_) => {}
+            }
+        }
+    }
+}
