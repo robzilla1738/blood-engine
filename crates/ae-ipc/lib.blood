@@ -6,12 +6,20 @@ namespace ae.ipc
 // Blood equivalent of Rust's `UnixStream::pair`). Channels close explicitly via
 // `close` because Blood owns file descriptors linearly instead of relying on
 // `Drop`.
+//
+// A channel retains partial frame bytes across reads. Deadline reads use
+// non-blocking probing (`std.sys.Net.set_nonblocking` + `recv_upto` + `Clock`)
+// and restore blocking mode before returning, so `recv_within`/`try_recv` never
+// consume half a frame and a later call resumes at exactly the same place.
 
 /// Environment variable naming the inherited IPC socket descriptor in child processes.
 pub const INHERITED_IPC_ENV: str = "AE_IPC_FD"
 
 /// Fixed file descriptor index reserved for the child side of the kernel IPC channel.
 pub const INHERITED_IPC_FD: i32 = 3
+
+/// Read chunk size while accumulating a frame.
+priv const READ_CHUNK: u64 = 64 * 1024
 
 /// Errors returned by framed IPC channel operations.
 @derive(Eq)
@@ -22,6 +30,10 @@ pub enum IpcError {
     Wire(ae.ipc.schema.WireError)
     /// Inherited IPC environment variable was missing or invalid.
     InvalidInheritedFd
+    /// The deadline expired with no new bytes. Any partial frame is retained.
+    Timeout
+    /// The peer closed the channel during a bounded read.
+    Closed
 }
 
 impl std.Show for IpcError {
@@ -36,38 +48,99 @@ impl std.Show for IpcError {
                 out.push("$e")
             }
             .InvalidInheritedFd => out.push("missing or invalid inherited IPC descriptor")
+            .Timeout => out.push("IPC deadline expired")
+            .Closed => out.push("IPC peer closed the channel")
         }
     }
 }
 
+/// Framed socket transport plus its retained partial-frame buffer.
+priv struct Wire {
+    stream: std.os.Fd
+    buffered: Vec<u8>
+    consumed: u64
+}
+
 /// Kernel endpoint communicating with a single sandboxed renderer process.
 pub struct KernelChannel {
-    priv stream: std.os.Fd
+    priv wire: Wire
 }
 
 /// Renderer endpoint communicating with the trusted browser kernel.
 pub struct RendererChannel {
-    priv stream: std.os.Fd
+    priv wire: Wire
+}
+
+/// Write-only view of a [`RendererChannel`]'s socket for concurrent replies.
+///
+/// Blood 0.0.26 has no descriptor duplication on `std.sys.Net`, so this holds
+/// the channel's raw descriptor without owning it. It is valid only while the
+/// channel that produced it remains open; close the writer's use before closing
+/// the channel.
+@derive(Copy)
+pub struct RendererWriter {
+    priv raw: i32
 }
 
 /// Creates a connected `(KernelChannel, RendererChannel)` pair over a Unix socket pair.
 ///
 /// # Errors
-/// Returns [`IpcError::Io`] if the OS refuses to create a socket pair.
+/// Returns [`IpcError.Io`] if the OS refuses to create a socket pair.
 pub fn channel_pair() -> Result<(KernelChannel, RendererChannel), IpcError> needs { std.sys.Unix } {
     let pair = std.sys.Unix.pair() catch {
         e => return .Err(IpcError.Io(e))
     }
     let (kernel_stream, renderer_stream) = pair
     .Ok((
-        KernelChannel { stream: kernel_stream },
-        RendererChannel { stream: renderer_stream },
+        KernelChannel { wire: Wire {
+            stream: kernel_stream
+            buffered: Vec.new<u8>()
+            consumed: 0
+        } },
+        RendererChannel { wire: Wire {
+            stream: renderer_stream
+            buffered: Vec.new<u8>()
+            consumed: 0
+        } },
     ))
 }
 
 /// Wraps an already-connected Unix stream as the kernel side.
 pub fn KernelChannel.from_stream(move stream: std.os.Fd) -> KernelChannel {
-    KernelChannel { stream: stream }
+    KernelChannel { wire: Wire {
+        stream: stream
+        buffered: Vec.new<u8>()
+        consumed: 0
+    } }
+}
+
+/// Wraps an already-connected Unix stream as the renderer side.
+pub fn RendererChannel.from_stream(move stream: std.os.Fd) -> RendererChannel {
+    RendererChannel { wire: Wire {
+        stream: stream
+        buffered: Vec.new<u8>()
+        consumed: 0
+    } }
+}
+
+/// Adopts the inherited IPC socket descriptor specified by [`INHERITED_IPC_ENV`].
+///
+/// # Errors
+/// Returns [`IpcError.InvalidInheritedFd`] if the variable is missing or not
+/// equal to [`INHERITED_IPC_FD`].
+pub fn RendererChannel.from_inherited_env() -> Result<RendererChannel, IpcError> needs { std.sys.Env } {
+    let raw = match std.sys.Env.var(INHERITED_IPC_ENV) {
+        .Some(value) => value
+        .None => return .Err(IpcError.InvalidInheritedFd)
+    }
+    let fd = std.num.parse_i64(raw) catch {
+        _ => return .Err(IpcError.InvalidInheritedFd)
+    }
+    if fd != INHERITED_IPC_FD.to_i64() {
+        return .Err(IpcError.InvalidInheritedFd)
+    }
+    let stream = std.os.from_raw(INHERITED_IPC_FD)
+    .Ok(RendererChannel.from_stream(move stream))
 }
 
 /// Sends a typed [`KernelToRenderer`] message.
@@ -82,7 +155,7 @@ pub fn KernelChannel.send(
         .Ok(payload) => payload
         .Err(err) => return .Err(IpcError.Wire(err))
     }
-    write_frame(channel.stream, payload)
+    channel.write_payload_blocking(payload.view_of())
 }
 
 /// Receives and validates the next [`RendererToKernel`] message.
@@ -92,9 +165,45 @@ pub fn KernelChannel.send(
 pub fn KernelChannel.recv(
     mut channel: KernelChannel,
 ) -> Result<ae.ipc.schema.RendererToKernel, IpcError> needs { std.sys.Net } {
-    let payload = read_frame(channel.stream)?
+    let payload = channel.read_payload_blocking()?
     match ae.ipc.schema.decode_renderer_message(payload) {
         .Ok(msg) => .Ok(msg)
+        .Err(err) => .Err(IpcError.Wire(err))
+    }
+}
+
+/// Receives the next message, giving up after `deadline`; partial bytes stay buffered.
+///
+/// # Errors
+/// Returns [`IpcError.Timeout`] when the deadline expires, or [`IpcError`] on
+/// EOF or an oversized frame.
+pub fn KernelChannel.recv_within(
+    mut channel: KernelChannel,
+    deadline: std.time.Duration,
+) -> Result<ae.ipc.schema.RendererToKernel, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let payload = channel.read_payload_within(deadline)?
+    match ae.ipc.schema.decode_renderer_message(payload) {
+        .Ok(msg) => .Ok(msg)
+        .Err(err) => .Err(IpcError.Wire(err))
+    }
+}
+
+/// Receives the next message if one is already readable; never consumes half a frame.
+///
+/// # Errors
+/// Returns [`IpcError`] on EOF or a malformed frame.
+pub fn KernelChannel.try_recv(
+    mut channel: KernelChannel,
+) -> Result<Option<ae.ipc.schema.RendererToKernel>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let payload = match channel.read_payload_within(std.time.nanos(1000)) {
+        .Ok(payload) => payload
+        .Err(err) => match err {
+            .Timeout => return .Ok(.None)
+            other => return .Err(other)
+        }
+    }
+    match ae.ipc.schema.decode_renderer_message(payload) {
+        .Ok(msg) => .Ok(.Some(msg))
         .Err(err) => .Err(IpcError.Wire(err))
     }
 }
@@ -108,7 +217,7 @@ pub fn KernelChannel.send_raw(
     mut channel: KernelChannel,
     payload: [u8],
 ) -> Result<(), IpcError> needs { std.sys.Net } {
-    write_frame(channel.stream, payload)
+    channel.write_payload_blocking(payload)
 }
 
 /// Receives one raw framed payload without schema decoding.
@@ -118,7 +227,19 @@ pub fn KernelChannel.send_raw(
 pub fn KernelChannel.recv_raw(
     mut channel: KernelChannel,
 ) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
-    read_frame(channel.stream)
+    channel.read_payload_blocking()
+}
+
+/// Receives the next raw frame, giving up after `deadline`.
+///
+/// # Errors
+/// Returns [`IpcError.Timeout`] when the deadline expires, or [`IpcError`] on
+/// EOF or an oversized frame.
+pub fn KernelChannel.recv_raw_within(
+    mut channel: KernelChannel,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    channel.read_payload_within(deadline)
 }
 
 /// Sends a payload that may exceed one frame, chunked under `limit`.
@@ -131,7 +252,7 @@ pub fn KernelChannel.send_long(
     payload: [u8],
     limit: u64,
 ) -> Result<(), IpcError> needs { std.sys.Net } {
-    write_long(channel.stream, payload, limit)
+    channel.write_long_blocking(payload, limit)
 }
 
 /// Receives a chunked payload sent with [`KernelChannel.send_long`].
@@ -144,37 +265,86 @@ pub fn KernelChannel.recv_long(
     mut channel: KernelChannel,
     limit: u64,
 ) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
-    read_long(channel.stream, limit)
+    channel.read_long_blocking(limit)
+}
+
+/// [`KernelChannel.recv_long`] with a per-frame deadline.
+///
+/// # Errors
+/// Returns [`IpcError.Timeout`] when the deadline expires, or [`IpcError`] on
+/// EOF, a message past `limit`, or inconsistent frames.
+pub fn KernelChannel.recv_long_within(
+    mut channel: KernelChannel,
+    limit: u64,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    channel.read_long_within(limit, deadline)
+}
+
+/// Validates a caller deadline policy for use with the `*_within` methods.
+///
+/// Blood's `std.sys.Net` exposes no socket timeout setter, so deadlines are
+/// applied per call (`recv_within`, `recv_raw_within`, `recv_long_within`,
+/// `try_recv`); a zero or negative deadline is rejected with `Io.Invalid`.
+///
+/// # Errors
+/// Returns [`IpcError.Io`] for a zero or negative deadline.
+pub fn KernelChannel.set_deadline(
+    channel: KernelChannel,
+    deadline: Option<std.time.Duration>,
+) -> Result<(), IpcError> {
+    wire_validate_deadline(deadline)
+}
+
+/// Sends a full v6 `LegacyKernel` message through the generated codec.
+///
+/// # Errors
+/// Returns [`IpcError`] on encoding or socket write failure.
+pub fn KernelChannel.send_v6(
+    mut channel: KernelChannel,
+    move msg: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+) -> Result<(), IpcError> needs { std.sys.Net } {
+    let encoded = match ae.ipc.schema.generated.legacy_v5.encode_legacy_kernel(move msg) {
+        .Ok(encoded) => encoded
+        .Err(err) => return .Err(IpcError.Wire(err))
+    }
+    channel.write_payload_blocking(encoded.bytes.view_of())
+}
+
+/// Receives one v6 `LegacyKernel` message through the generated codec.
+///
+/// # Errors
+/// Returns [`IpcError`] on EOF, oversized frame, or malformed wire payload.
+pub fn KernelChannel.recv_v6(
+    mut channel: KernelChannel,
+) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyRenderer, IpcError> needs { std.sys.Net } {
+    let payload = channel.read_payload_blocking()?
+    let no_handles: [u64] = []
+    match ae.ipc.schema.generated.legacy_v5.decode_legacy_renderer(payload, no_handles) {
+        .Ok(msg) => .Ok(msg)
+        .Err(err) => .Err(IpcError.Wire(err))
+    }
+}
+
+/// Receives one v6 `LegacyKernel` message with a deadline.
+///
+/// # Errors
+/// Returns [`IpcError`] on timeout, EOF, oversized frame, or malformed payload.
+pub fn KernelChannel.recv_v6_within(
+    mut channel: KernelChannel,
+    deadline: std.time.Duration,
+) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyRenderer, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let payload = channel.read_payload_within(deadline)?
+    let no_handles: [u64] = []
+    match ae.ipc.schema.generated.legacy_v5.decode_legacy_renderer(payload, no_handles) {
+        .Ok(msg) => .Ok(msg)
+        .Err(err) => .Err(IpcError.Wire(err))
+    }
 }
 
 /// Closes the kernel side of the Unix stream.
 pub fn KernelChannel.close(move channel: KernelChannel) needs { std.sys.Net } {
-    std.sys.Net.close_quiet(move channel.stream)
-}
-
-/// Wraps an already-connected Unix stream as the renderer side.
-pub fn RendererChannel.from_stream(move stream: std.os.Fd) -> RendererChannel {
-    RendererChannel { stream: stream }
-}
-
-/// Adopts the inherited IPC socket descriptor specified by [`INHERITED_IPC_ENV`].
-///
-/// # Errors
-/// Returns [`IpcError::InvalidInheritedFd`] if the variable is missing or not
-/// equal to [`INHERITED_IPC_FD`].
-pub fn RendererChannel.from_inherited_env() -> Result<RendererChannel, IpcError> needs { std.sys.Env } {
-    let raw = match std.sys.Env.var(INHERITED_IPC_ENV) {
-        .Some(value) => value
-        .None => return .Err(IpcError.InvalidInheritedFd)
-    }
-    let fd = std.num.parse_i64(raw) catch {
-        _ => return .Err(IpcError.InvalidInheritedFd)
-    }
-    if fd != INHERITED_IPC_FD.to_i64() {
-        return .Err(IpcError.InvalidInheritedFd)
-    }
-    let stream = std.os.from_raw(INHERITED_IPC_FD)
-    .Ok(RendererChannel { stream: stream })
+    std.sys.Net.close_quiet(move channel.wire.stream)
 }
 
 /// Sends a typed [`RendererToKernel`] message.
@@ -189,7 +359,7 @@ pub fn RendererChannel.send(
         .Ok(payload) => payload
         .Err(err) => return .Err(IpcError.Wire(err))
     }
-    write_frame(channel.stream, payload)
+    channel.write_payload_blocking(payload.view_of())
 }
 
 /// Receives and validates the next [`KernelToRenderer`] message.
@@ -199,9 +369,45 @@ pub fn RendererChannel.send(
 pub fn RendererChannel.recv(
     mut channel: RendererChannel,
 ) -> Result<ae.ipc.schema.KernelToRenderer, IpcError> needs { std.sys.Net } {
-    let payload = read_frame(channel.stream)?
+    let payload = channel.read_payload_blocking()?
     match ae.ipc.schema.decode_kernel_message(payload) {
         .Ok(msg) => .Ok(msg)
+        .Err(err) => .Err(IpcError.Wire(err))
+    }
+}
+
+/// Receives the next message, giving up after `deadline`; partial bytes stay buffered.
+///
+/// # Errors
+/// Returns [`IpcError.Timeout`] when the deadline expires, or [`IpcError`] on
+/// EOF or an oversized frame.
+pub fn RendererChannel.recv_within(
+    mut channel: RendererChannel,
+    deadline: std.time.Duration,
+) -> Result<ae.ipc.schema.KernelToRenderer, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let payload = channel.read_payload_within(deadline)?
+    match ae.ipc.schema.decode_kernel_message(payload) {
+        .Ok(msg) => .Ok(msg)
+        .Err(err) => .Err(IpcError.Wire(err))
+    }
+}
+
+/// Receives the next message if one is already available; never consumes half a frame.
+///
+/// # Errors
+/// Returns [`IpcError`] on EOF or a malformed frame.
+pub fn RendererChannel.try_recv(
+    mut channel: RendererChannel,
+) -> Result<Option<ae.ipc.schema.KernelToRenderer>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let payload = match channel.read_payload_within(std.time.nanos(1000)) {
+        .Ok(payload) => payload
+        .Err(err) => match err {
+            .Timeout => return .Ok(.None)
+            other => return .Err(other)
+        }
+    }
+    match ae.ipc.schema.decode_kernel_message(payload) {
+        .Ok(msg) => .Ok(.Some(msg))
         .Err(err) => .Err(IpcError.Wire(err))
     }
 }
@@ -215,7 +421,7 @@ pub fn RendererChannel.send_raw(
     mut channel: RendererChannel,
     payload: [u8],
 ) -> Result<(), IpcError> needs { std.sys.Net } {
-    write_frame(channel.stream, payload)
+    channel.write_payload_blocking(payload)
 }
 
 /// Receives one raw framed payload without schema decoding.
@@ -225,7 +431,19 @@ pub fn RendererChannel.send_raw(
 pub fn RendererChannel.recv_raw(
     mut channel: RendererChannel,
 ) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
-    read_frame(channel.stream)
+    channel.read_payload_blocking()
+}
+
+/// Receives the next raw frame, giving up after `deadline`.
+///
+/// # Errors
+/// Returns [`IpcError.Timeout`] when the deadline expires, or [`IpcError`] on
+/// EOF or an oversized frame.
+pub fn RendererChannel.recv_raw_within(
+    mut channel: RendererChannel,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    channel.read_payload_within(deadline)
 }
 
 /// Sends a payload that may exceed one frame, chunked under `limit`.
@@ -238,7 +456,7 @@ pub fn RendererChannel.send_long(
     payload: [u8],
     limit: u64,
 ) -> Result<(), IpcError> needs { std.sys.Net } {
-    write_long(channel.stream, payload, limit)
+    channel.write_long_blocking(payload, limit)
 }
 
 /// Receives a chunked payload sent with [`RendererChannel.send_long`].
@@ -251,40 +469,223 @@ pub fn RendererChannel.recv_long(
     mut channel: RendererChannel,
     limit: u64,
 ) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
-    read_long(channel.stream, limit)
+    channel.read_long_blocking(limit)
+}
+
+/// [`RendererChannel.recv_long`] with a per-frame deadline.
+///
+/// # Errors
+/// Returns [`IpcError.Timeout`] when the deadline expires, or [`IpcError`] on
+/// EOF, a message past `limit`, or inconsistent frames.
+pub fn RendererChannel.recv_long_within(
+    mut channel: RendererChannel,
+    limit: u64,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    channel.read_long_within(limit, deadline)
+}
+
+/// Sends a full v6 `LegacyRenderer` message through the generated codec.
+///
+/// # Errors
+/// Returns [`IpcError`] on encoding or socket write failure.
+pub fn RendererChannel.send_v6(
+    mut channel: RendererChannel,
+    move msg: ae.ipc.schema.generated.legacy_v5.LegacyRenderer,
+) -> Result<(), IpcError> needs { std.sys.Net } {
+    let encoded = match ae.ipc.schema.generated.legacy_v5.encode_legacy_renderer(move msg) {
+        .Ok(encoded) => encoded
+        .Err(err) => return .Err(IpcError.Wire(err))
+    }
+    channel.write_payload_blocking(encoded.bytes.view_of())
+}
+
+/// Receives one v6 `LegacyRenderer` message through the generated codec.
+///
+/// # Errors
+/// Returns [`IpcError`] on EOF, oversized frame, or malformed wire payload.
+pub fn RendererChannel.recv_v6(
+    mut channel: RendererChannel,
+) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyKernel, IpcError> needs { std.sys.Net } {
+    let payload = channel.read_payload_blocking()?
+    let no_handles: [u64] = []
+    match ae.ipc.schema.generated.legacy_v5.decode_legacy_kernel(payload, no_handles) {
+        .Ok(msg) => .Ok(msg)
+        .Err(err) => .Err(IpcError.Wire(err))
+    }
+}
+
+/// Receives one v6 `LegacyRenderer` message with a deadline.
+///
+/// # Errors
+/// Returns [`IpcError`] on timeout, EOF, oversized frame, or malformed payload.
+pub fn RendererChannel.recv_v6_within(
+    mut channel: RendererChannel,
+    deadline: std.time.Duration,
+) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyKernel, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let payload = channel.read_payload_within(deadline)?
+    let no_handles: [u64] = []
+    match ae.ipc.schema.generated.legacy_v5.decode_legacy_kernel(payload, no_handles) {
+        .Ok(msg) => .Ok(msg)
+        .Err(err) => .Err(IpcError.Wire(err))
+    }
+}
+
+/// Receives one v6 renderer message if one is already readable (cancellation pump).
+///
+/// # Errors
+/// Returns [`IpcError`] on EOF or a malformed frame.
+pub fn RendererChannel.try_recv_v6(
+    mut channel: RendererChannel,
+) -> Result<Option<ae.ipc.schema.generated.legacy_v5.LegacyKernel>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let payload = match channel.read_payload_within(std.time.nanos(1000)) {
+        .Ok(payload) => payload
+        .Err(err) => match err {
+            .Timeout => return .Ok(.None)
+            other => return .Err(other)
+        }
+    }
+    let no_handles: [u64] = []
+    match ae.ipc.schema.generated.legacy_v5.decode_legacy_kernel(payload, no_handles) {
+        .Ok(msg) => .Ok(.Some(msg))
+        .Err(err) => .Err(IpcError.Wire(err))
+    }
+}
+
+/// Validates a caller deadline policy for use with the `*_within` methods.
+///
+/// # Errors
+/// Returns [`IpcError.Io`] for a zero or negative deadline.
+pub fn RendererChannel.set_deadline(
+    channel: RendererChannel,
+    deadline: Option<std.time.Duration>,
+) -> Result<(), IpcError> {
+    wire_validate_deadline(deadline)
+}
+
+/// Splits off a write-only handle over the same socket.
+///
+/// # Errors
+/// Never fails today; the result shape matches the Rust API.
+pub fn RendererChannel.split_writer(
+    channel: RendererChannel,
+) -> Result<RendererWriter, IpcError> {
+    let borrowed = std.os.Fd.borrow(channel.wire.stream)
+    .Ok(RendererWriter { raw: borrowed.raw_fd() })
+}
+
+/// Sends an already-encoded frame through a split writer.
+///
+/// # Errors
+/// Returns [`IpcError`] on socket write failure or an oversized payload.
+pub fn RendererWriter.send_raw(
+    mut writer: RendererWriter,
+    payload: [u8],
+) -> Result<(), IpcError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(writer.raw)
+    let outcome = write_frame_blocking(fd, payload)
+    let _raw = std.os.into_raw(move fd)
+    outcome
 }
 
 /// Closes the renderer side of the Unix stream.
 pub fn RendererChannel.close(move channel: RendererChannel) needs { std.sys.Net } {
-    std.sys.Net.close_quiet(move channel.stream)
+    std.sys.Net.close_quiet(move channel.wire.stream)
 }
 
-priv fn send_all(stream: std.os.Fd, bytes: [u8]) -> Result<(), IpcError> needs { std.sys.Net } {
-    std.sys.Net.send(stream, bytes) catch {
-        e => return .Err(IpcError.Io(e))
+/// Decodes a single ordinary kernel command carried in a sealed bulk payload.
+///
+/// # Errors
+/// Returns [`IpcError.Wire`] when the payload is malformed or nests another
+/// `BulkCommand`.
+pub fn decode_bulk_command_payload(
+    payload: [u8],
+) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyKernel, IpcError> {
+    let no_handles: [u64] = []
+    let msg = match ae.ipc.schema.generated.legacy_v5.decode_legacy_kernel(payload, no_handles) {
+        .Ok(msg) => msg
+        .Err(err) => return .Err(IpcError.Wire(err))
+    }
+    match msg {
+        .BulkCommand { .. } => .Err(IpcError.Wire(ae.ipc.schema.WireError.InvalidDomainValue))
+        other => .Ok(other)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private wire implementation.
+// ---------------------------------------------------------------------------
+
+priv fn invalid_input_error() -> std.sys.IoError {
+    std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "" }
+}
+
+priv fn set_blocking_quiet(fd: std.os.Fd) needs { std.sys.Net } {
+    match try std.sys.Net.set_nonblocking(fd, false) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn wire_validate_deadline(deadline: Option<std.time.Duration>) -> Result<(), IpcError> {
+    match deadline {
+        .Some(d) => {
+            if d.ns <= 0 {
+                return .Err(IpcError.Io(invalid_input_error()))
+            }
+        }
+        .None => {}
     }
     .Ok(())
 }
 
-priv fn write_frame(stream: std.os.Fd, payload: [u8]) -> Result<(), IpcError> needs { std.sys.Net } {
-    if payload.len() > ae.ipc.schema.MAX_MESSAGE_BYTES {
+priv fn wire_take_frame(mut wire: Wire) -> Result<Option<Vec<u8>>, IpcError> {
+    let available = wire.buffered.len() - wire.consumed
+    if available < 4 {
+        return .Ok(.None)
+    }
+    let len = wire.buffered[wire.consumed].to_u64()
+        | (wire.buffered[wire.consumed + 1].to_u64() << 8)
+        | (wire.buffered[wire.consumed + 2].to_u64() << 16)
+        | (wire.buffered[wire.consumed + 3].to_u64() << 24)
+    if len > ae.ipc.schema.MAX_MESSAGE_BYTES {
         return .Err(IpcError.Wire(ae.ipc.schema.WireError.FrameTooLarge))
     }
-    if payload.len() > std.u32.MAX.to_u64() {
-        return .Err(IpcError.Wire(ae.ipc.schema.WireError.FrameTooLarge))
+    if available < len + 4 {
+        return .Ok(.None)
     }
-    let len = payload.len().to_u32()
-    let header = std.bytes.Bytes.with_capacity(4)
-    header.push_u32_le(len)
-    send_all(stream, header.view_of())?
-    send_all(stream, payload)
+    let start = wire.consumed + 4
+    let end = start + len
+    let frame = wire.buffered.slice(start, end)
+    wire.consumed = end
+    if wire.consumed >= wire.buffered.len() {
+        wire.buffered.clear()
+        wire.consumed = 0
+    } else if wire.consumed >= 65536 {
+        let rest = wire.buffered.slice(wire.consumed, wire.buffered.len())
+        wire.buffered = rest
+        wire.consumed = 0
+    }
+    .Ok(.Some(frame))
 }
 
-priv fn read_exact(stream: std.os.Fd, len: u64) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
-    let payload = std.bytes.Bytes.with_capacity(len)
-    while payload.len() < len {
-        let remaining = len - payload.len()
-        let got = std.sys.Net.recv_upto(stream, mut payload, remaining) catch {
+priv fn wire_append(mut wire: Wire, bytes: [u8]) {
+    if !bytes.is_empty() {
+        std.Vec.push_bytes(mut wire.buffered, bytes)
+    }
+}
+
+priv fn read_frame_blocking(mut wire: Wire) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
+    loop {
+        match wire_take_frame(mut wire)? {
+            .Some(frame) => return .Ok(frame)
+            .None => {}
+        }
+        if wire.buffered.len() - wire.consumed > ae.ipc.schema.MAX_MESSAGE_BYTES + 4 {
+            return .Err(IpcError.Wire(ae.ipc.schema.WireError.FrameTooLarge))
+        }
+        let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK)
+        let got = std.sys.Net.recv_upto(wire.stream, mut chunk, READ_CHUNK) catch {
             e => return .Err(IpcError.Io(e))
         }
         if got == 0 {
@@ -294,24 +695,169 @@ priv fn read_exact(stream: std.os.Fd, len: u64) -> Result<Vec<u8>, IpcError> nee
             }
             return .Err(IpcError.Io(err))
         }
+        wire_append(mut wire, chunk.view_of())
     }
-    .Ok(payload.into_vec())
 }
 
-priv fn read_frame(stream: std.os.Fd) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
-    let header = read_exact(stream, 4)?
-    let len = header[0].to_u32()
-        | (header[1].to_u32() << 8)
-        | (header[2].to_u32() << 16)
-        | (header[3].to_u32() << 24)
-    if len.to_u64() > ae.ipc.schema.MAX_MESSAGE_BYTES {
+priv fn recv_chunk(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Result<u64, IpcError> needs { std.sys.Net } {
+    let got = std.sys.Net.recv_upto(fd, mut into, READ_CHUNK) catch {
+        e => {
+            if e.kind is .WouldBlock | .TimedOut {
+                return .Err(IpcError.Timeout)
+            }
+            if e.kind is .UnexpectedEof | .BrokenPipe {
+                return .Err(IpcError.Closed)
+            }
+            return .Err(IpcError.Io(e))
+        }
+    }
+    if got == 0 {
+        return .Err(IpcError.Closed)
+    }
+    .Ok(got)
+}
+
+priv fn read_frame_nonblocking(
+    mut wire: Wire,
+    budget_ns: u64,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let started = std.time.Timer.start()
+    loop {
+        match wire_take_frame(mut wire)? {
+            .Some(frame) => return .Ok(frame)
+            .None => {}
+        }
+        if wire.buffered.len() - wire.consumed > ae.ipc.schema.MAX_MESSAGE_BYTES + 4 {
+            return .Err(IpcError.Wire(ae.ipc.schema.WireError.FrameTooLarge))
+        }
+        let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK)
+        let got = match recv_chunk(wire.stream, mut chunk) {
+            .Ok(count) => count
+            .Err(.Timeout) => 0
+            .Err(err) => return .Err(err)
+        }
+        if got > 0 {
+            wire_append(mut wire, chunk.view_of())
+            continue
+        }
+        let elapsed = started.elapsed_ns()
+        if elapsed >= budget_ns {
+            return .Err(IpcError.Timeout)
+        }
+        let remaining = budget_ns - elapsed
+        std.time.sleep(std.time.nanos(std.num.min(remaining, 250_000)))
+    }
+}
+
+priv fn read_frame_within(
+    mut wire: Wire,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let budget_ns = if deadline.ns > 0 { deadline.ns.to_u64() } else { 0 }
+    match wire_take_frame(mut wire)? {
+        .Some(frame) => return .Ok(frame)
+        .None => {}
+    }
+    std.sys.Net.set_nonblocking(wire.stream, true) catch {
+        e => return .Err(IpcError.Io(e))
+    }
+    let outcome = read_frame_nonblocking(mut wire, budget_ns)
+    set_blocking_quiet(wire.stream)
+    outcome
+}
+
+priv fn frame_length_ok(payload: [u8]) -> Result<(), IpcError> {
+    if payload.len() > ae.ipc.schema.MAX_MESSAGE_BYTES
+        || payload.len() > std.u32.MAX.to_u64() {
         return .Err(IpcError.Wire(ae.ipc.schema.WireError.FrameTooLarge))
     }
-    read_exact(stream, len.to_u64())
+    .Ok(())
 }
 
-priv fn write_long(
-    stream: std.os.Fd,
+priv fn framed_bytes(payload: [u8]) -> std.bytes.Bytes {
+    let framed = std.bytes.Bytes.with_capacity(payload.len() + 4)
+    framed.push_u32_le(payload.len().to_u32())
+    framed.push_bytes(payload)
+    framed
+}
+
+priv fn write_frame_blocking(
+    fd: std.os.Fd,
+    payload: [u8],
+) -> Result<(), IpcError> needs { std.sys.Net } {
+    frame_length_ok(payload)?
+    let framed = framed_bytes(payload)
+    std.sys.Net.send(fd, framed.view_of()) catch {
+        e => return .Err(IpcError.Io(e))
+    }
+    .Ok(())
+}
+
+priv fn write_frame_within(
+    fd: std.os.Fd,
+    payload: [u8],
+    deadline: std.time.Duration,
+) -> Result<(), IpcError> needs { std.sys.Net, std.sys.Clock } {
+    frame_length_ok(payload)?
+    let framed = framed_bytes(payload)
+    let budget_ns = if deadline.ns > 0 { deadline.ns.to_u64() } else { 0 }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        e => return .Err(IpcError.Io(e))
+    }
+    let started = std.time.Timer.start()
+    let sent: u64 = 0
+    let failed_timeout = false
+    let failed_closed = false
+    let failed_io = false
+    let failed_kind: std.sys.IoKind = .Invalid
+    let failed_path: str = ""
+    while sent < framed.len() {
+        let wrote = try std.sys.Net.send_from(fd, framed, sent)
+        match wrote {
+            .Ok(0) => {
+                failed_closed = true
+                break
+            }
+            .Ok(count) => {
+                sent += count
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock | .TimedOut {
+                    let elapsed = started.elapsed_ns()
+                    if elapsed >= budget_ns {
+                        failed_timeout = true
+                        break
+                    }
+                    let remaining = budget_ns - elapsed
+                    std.time.sleep(std.time.nanos(std.num.min(remaining, 250_000)))
+                } else {
+                    if e.kind is .UnexpectedEof | .BrokenPipe {
+                        failed_closed = true
+                    } else {
+                        failed_io = true
+                        failed_kind = e.kind
+                        failed_path = e.path.clone()
+                    }
+                    break
+                }
+            }
+        }
+    }
+    set_blocking_quiet(fd)
+    if failed_timeout {
+        return .Err(IpcError.Timeout)
+    }
+    if failed_closed {
+        return .Err(IpcError.Closed)
+    }
+    if failed_io {
+        return .Err(IpcError.Io(std.sys.IoError { kind: failed_kind, path: failed_path }))
+    }
+    .Ok(())
+}
+
+priv fn write_long_blocking(
+    fd: std.os.Fd,
     payload: [u8],
     limit: u64,
 ) -> Result<(), IpcError> needs { std.sys.Net } {
@@ -324,23 +870,23 @@ priv fn write_long(
     let first = std.bytes.Bytes.with_capacity(4 + head_len)
     first.push_u32_le(total)
     first.push_bytes(payload[0..head_len])
-    write_frame(stream, first.view_of())?
+    write_frame_blocking(fd, first.view_of())?
     let sent = head_len
     while sent < payload.len() {
         let remaining = payload.len() - sent
         let chunk_len = std.num.min(remaining, ae.ipc.schema.MAX_MESSAGE_BYTES)
-        write_frame(stream, payload[sent..sent + chunk_len])?
+        write_frame_blocking(fd, payload[sent..sent + chunk_len])?
         sent += chunk_len
     }
     .Ok(())
 }
 
-priv fn read_long(
-    stream: std.os.Fd,
+priv fn read_long_blocking(
+    mut wire: Wire,
     limit: u64,
 ) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
     let bad = IpcError.Wire(ae.ipc.schema.WireError.FrameTooLarge)
-    let first = read_frame(stream)?
+    let first = read_frame_blocking(mut wire)?
     if first.len() < 4 {
         return .Err(bad)
     }
@@ -356,12 +902,130 @@ priv fn read_long(
     let payload = std.bytes.Bytes.with_capacity(total_len)
     payload.push_bytes(first[4..])
     while payload.len() < total_len {
-        let chunk = read_frame(stream)?
+        let chunk = read_frame_blocking(mut wire)?
         let remaining = total_len - payload.len()
         if chunk.len() == 0 || chunk.len() > remaining {
             return .Err(bad)
         }
-        payload.push_bytes(chunk)
+        payload.push_bytes(chunk.view_of())
     }
     .Ok(payload.into_vec())
+}
+
+priv fn read_long_within(
+    mut wire: Wire,
+    limit: u64,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    let bad = IpcError.Wire(ae.ipc.schema.WireError.FrameTooLarge)
+    let first = read_frame_within(mut wire, deadline)?
+    if first.len() < 4 {
+        return .Err(bad)
+    }
+    let total = first[0].to_u32()
+        | (first[1].to_u32() << 8)
+        | (first[2].to_u32() << 16)
+        | (first[3].to_u32() << 24)
+    let total_len = total.to_u64()
+    let head_len = first.len() - 4
+    if total_len > limit || head_len > total_len {
+        return .Err(bad)
+    }
+    let payload = std.bytes.Bytes.with_capacity(total_len)
+    payload.push_bytes(first[4..])
+    while payload.len() < total_len {
+        let chunk = read_frame_within(mut wire, deadline)?
+        let remaining = total_len - payload.len()
+        if chunk.len() == 0 || chunk.len() > remaining {
+            return .Err(bad)
+        }
+        payload.push_bytes(chunk.view_of())
+    }
+    .Ok(payload.into_vec())
+}
+
+priv fn KernelChannel.read_payload_blocking(
+    mut channel: KernelChannel,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
+    read_frame_blocking(mut channel.wire)
+}
+
+priv fn KernelChannel.read_payload_within(
+    mut channel: KernelChannel,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    read_frame_within(mut channel.wire, deadline)
+}
+
+priv fn KernelChannel.write_payload_blocking(
+    mut channel: KernelChannel,
+    payload: [u8],
+) -> Result<(), IpcError> needs { std.sys.Net } {
+    write_frame_blocking(channel.wire.stream, payload)
+}
+
+priv fn KernelChannel.write_long_blocking(
+    mut channel: KernelChannel,
+    payload: [u8],
+    limit: u64,
+) -> Result<(), IpcError> needs { std.sys.Net } {
+    write_long_blocking(channel.wire.stream, payload, limit)
+}
+
+priv fn KernelChannel.read_long_blocking(
+    mut channel: KernelChannel,
+    limit: u64,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
+    read_long_blocking(mut channel.wire, limit)
+}
+
+priv fn KernelChannel.read_long_within(
+    mut channel: KernelChannel,
+    limit: u64,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    read_long_within(mut channel.wire, limit, deadline)
+}
+
+priv fn RendererChannel.read_payload_blocking(
+    mut channel: RendererChannel,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
+    read_frame_blocking(mut channel.wire)
+}
+
+priv fn RendererChannel.read_payload_within(
+    mut channel: RendererChannel,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    read_frame_within(mut channel.wire, deadline)
+}
+
+priv fn RendererChannel.write_payload_blocking(
+    mut channel: RendererChannel,
+    payload: [u8],
+) -> Result<(), IpcError> needs { std.sys.Net } {
+    write_frame_blocking(channel.wire.stream, payload)
+}
+
+priv fn RendererChannel.write_long_blocking(
+    mut channel: RendererChannel,
+    payload: [u8],
+    limit: u64,
+) -> Result<(), IpcError> needs { std.sys.Net } {
+    write_long_blocking(channel.wire.stream, payload, limit)
+}
+
+priv fn RendererChannel.read_long_blocking(
+    mut channel: RendererChannel,
+    limit: u64,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net } {
+    read_long_blocking(mut channel.wire, limit)
+}
+
+priv fn RendererChannel.read_long_within(
+    mut channel: RendererChannel,
+    limit: u64,
+    deadline: std.time.Duration,
+) -> Result<Vec<u8>, IpcError> needs { std.sys.Net, std.sys.Clock } {
+    read_long_within(mut channel.wire, limit, deadline)
 }

@@ -1,0 +1,852 @@
+namespace ae.kernel
+
+// Browser-wide kernel shared across tabs and windows.
+//
+// Owns the canonical `(StoragePartitionId, Site/Origin) -> ProcessId` map,
+// tab/frame ownership records, memory pressure state, telemetry counters, and
+// a pre-warmed spare renderer pool sized by memory pressure. Blood owns values
+// linearly, so process sharing is single-owner: tabs reference a process id and
+// the kernel shuts a renderer down when its last frame reference is released.
+
+/// Opaque browser-wide tab identifier.
+@derive(Copy, Eq, Hash, Ord)
+pub struct TabId {
+    priv raw_value: u64
+}
+
+/// Creates a tab id from its raw value.
+pub fn TabId.new(raw: u64) -> TabId {
+    TabId { raw_value: raw }
+}
+
+/// Raw numeric identifier.
+pub fn TabId.raw(tab: TabId) -> u64 {
+    tab.raw_value
+}
+
+/// System memory pressure level controlling spare-pool sizing and tab discard.
+@derive(Copy, Eq)
+pub enum MemoryPressure {
+    /// Normal headroom: keep pre-warmed spare renderers ready.
+    Normal
+    /// Tight memory: trim idle spares to zero.
+    Moderate
+    /// Critical memory: trim idle spares and aggressively discard background tabs.
+    Critical
+}
+
+/// Target idle spare counts for each [`MemoryPressure`] level.
+@derive(Copy, Eq)
+pub struct SparePolicy {
+    /// Pre-warmed idle spares retained under `Normal`.
+    pub normal_spares: u64
+    /// Pre-warmed idle spares retained under `Moderate`.
+    pub moderate_spares: u64
+    /// Pre-warmed idle spares retained under `Critical`.
+    pub critical_spares: u64
+}
+
+impl std.Default for SparePolicy {
+    fn default() -> SparePolicy {
+        SparePolicy {
+            normal_spares: 1
+            moderate_spares: 0
+            critical_spares: 0
+        }
+    }
+}
+
+/// Desired spare count for `pressure`.
+pub fn SparePolicy.target_for(policy: SparePolicy, pressure: MemoryPressure) -> u64 {
+    match pressure {
+        .Normal => policy.normal_spares
+        .Moderate => policy.moderate_spares
+        .Critical => policy.critical_spares
+    }
+}
+
+/// Live snapshot of process sharing, spare pool, and discard counters.
+@derive(Eq)
+pub struct BrowserKernelStats {
+    /// Live renderer processes currently owned by the browser kernel.
+    pub live_renderers: u64
+    /// Verified idle spares currently parked in the spare pool.
+    pub idle_spares: u64
+    /// Total registered tabs (including discarded tabs).
+    pub tabs: u64
+    /// Currently discarded tabs whose renderer views were released.
+    pub discarded_tabs: u64
+    /// Process acquisitions satisfied by reusing an existing `(partition, site)` process.
+    pub site_reuses: u64
+    /// Process acquisitions satisfied from the global spare pool.
+    pub spare_hits: u64
+    /// Fallback synchronous renderer spawns when neither site reuse nor a spare was ready.
+    pub sync_spawns: u64
+    /// Idle spares trimmed due to memory pressure or policy updates.
+    pub spares_trimmed: u64
+    /// Total tab discards executed.
+    pub discards: u64
+}
+
+impl std.Default for BrowserKernelStats {
+    fn default() -> BrowserKernelStats {
+        BrowserKernelStats {
+            live_renderers: 0
+            idle_spares: 0
+            tabs: 0
+            discarded_tabs: 0
+            site_reuses: 0
+            spare_hits: 0
+            sync_spawns: 0
+            spares_trimmed: 0
+            discards: 0
+        }
+    }
+}
+
+/// Metadata retained for one registered tab (survives discard for fast restore).
+@derive(Eq)
+pub struct TabInfo {
+    /// Tab identifier.
+    pub id: TabId
+    /// Storage partition.
+    pub partition: ae.base.StoragePartitionId
+    /// Root frame identifier.
+    pub root_frame: ae.base.FrameId
+    /// Last URL.
+    pub url: str
+    /// Saved title while discarded (or last committed title).
+    pub title: str
+    /// Whether the tab's renderer view is currently discarded.
+    pub discarded: bool
+    /// Pinned tabs are exempt from automatic LRU discard.
+    pub pinned: bool
+}
+
+/// Result of registering a new tab inside [`BrowserKernel`].
+pub struct TabRegistration {
+    /// Newly assigned tab id.
+    pub tab_id: TabId
+    /// Globally unique root frame id.
+    pub root_frame: ae.base.FrameId
+    /// Globally unique initial view id.
+    pub view_id: ae.ipc.schema.generated.types.ViewId
+    /// Process owning `root_frame` (reused or acquired from spare pool).
+    pub process_id: ae.base.ProcessId
+    /// Site/origin cluster key assigned to `root_frame`.
+    pub cluster: AgentClusterKey
+}
+
+/// Shared services owned once by the browser-wide kernel.
+pub struct KernelServices {
+    /// Site-scoped storage partitions and cookie jars.
+    pub partitions: PartitionRegistry
+    /// Current memory pressure signal.
+    pub memory_pressure: MemoryPressure
+    /// Global spare-pool sizing policy.
+    pub spare_policy: SparePolicy
+    /// Process/spare/discard telemetry counters.
+    pub stats: BrowserKernelStats
+    priv next_tab: u64
+    priv next_frame: u64
+    priv next_view: u64
+    priv next_task: u64
+    priv next_request: u64
+}
+
+priv fn kernel_services_new(policy: SparePolicy) -> KernelServices {
+    KernelServices {
+        partitions: PartitionRegistry.default()
+        memory_pressure: MemoryPressure.Normal
+        spare_policy: policy
+        stats: BrowserKernelStats.default()
+        next_tab: 1
+        next_frame: 1
+        next_view: 1
+        next_task: 1
+        next_request: 1
+    }
+}
+
+/// Allocates a globally unique frame id.
+pub fn KernelServices.alloc_frame(mut services: KernelServices) -> ae.base.FrameId {
+    let raw = if services.next_frame > 1 { services.next_frame } else { 1 }
+    services.next_frame = raw.saturating_add(1)
+    ae.base.FrameId.new(raw)
+}
+
+/// Allocates a globally unique view id.
+pub fn KernelServices.alloc_view(
+    mut services: KernelServices,
+) -> Option<ae.ipc.schema.generated.types.ViewId> {
+    let raw = if services.next_view > 1 { services.next_view } else { 1 }
+    services.next_view = raw.saturating_add(1)
+    ae.ipc.schema.generated.types.ViewId.new(raw)
+}
+
+/// Allocates a globally unique navigation id.
+pub fn KernelServices.alloc_nav(
+    mut services: KernelServices,
+) -> ae.ipc.schema.generated.types.NavId {
+    let raw = if services.next_view > 1 { services.next_view } else { 1 }
+    services.next_view = raw.saturating_add(1)
+    ae.ipc.schema.generated.types.NavId.new(raw)
+}
+
+/// Allocates a globally unique task id.
+pub fn KernelServices.alloc_task(
+    mut services: KernelServices,
+) -> Option<ae.ipc.schema.generated.types.TaskId> {
+    let raw = if services.next_task > 1 { services.next_task } else { 1 }
+    services.next_task = raw.saturating_add(1)
+    ae.ipc.schema.generated.types.TaskId.new(raw)
+}
+
+/// Allocates a globally unique request id.
+pub fn KernelServices.alloc_request(mut services: KernelServices) -> u64 {
+    let raw = if services.next_request > 1 { services.next_request } else { 1 }
+    services.next_request = raw.saturating_add(1)
+    raw
+}
+
+priv struct ProcessSlot {
+    process_id: ae.base.ProcessId
+    handle: RendererHandle
+    refs: u64
+}
+
+priv struct TabSlot {
+    id: TabId
+    partition: ae.base.StoragePartitionId
+    root_frame: ae.base.FrameId
+    url: str
+    title: str
+    saved_html: Option<str>
+    last_active_ns: u64
+    discarded: bool
+    pinned: bool
+    process_id: ae.base.ProcessId
+    view_id: Option<ae.ipc.schema.generated.types.ViewId>
+}
+
+/// Browser-wide kernel owning tabs, shared site processes, and the spare pool.
+pub struct BrowserKernel {
+    priv services: KernelServices
+    priv pool: RendererPool
+    priv process_map: Map<AgentClusterKey, ae.base.ProcessId>
+    priv processes: Vec<ProcessSlot>
+    priv tabs: Vec<TabSlot>
+}
+
+/// Creates a new browser kernel spawning sandboxed children from `renderer_binary`.
+pub fn BrowserKernel.new(renderer_binary: str) -> BrowserKernel {
+    BrowserKernel {
+        services: kernel_services_new(SparePolicy.default())
+        pool: RendererPool.new(renderer_binary)
+        process_map: Map.new<AgentClusterKey, ae.base.ProcessId>()
+        processes: Vec.new_linear<ProcessSlot>()
+        tabs: Vec.new<TabSlot>()
+    }
+}
+
+/// Creates a browser kernel backed by in-process Unix-socket renderer workers.
+pub fn BrowserKernel.in_process_ipc() -> BrowserKernel {
+    BrowserKernel {
+        services: kernel_services_new(SparePolicy.default())
+        pool: RendererPool.in_process_ipc()
+        process_map: Map.new<AgentClusterKey, ae.base.ProcessId>()
+        processes: Vec.new_linear<ProcessSlot>()
+        tabs: Vec.new<TabSlot>()
+    }
+}
+
+/// Applies a new spare-pool sizing policy and trims excess idle spares.
+pub fn BrowserKernel.set_spare_policy(
+    mut kernel: BrowserKernel,
+    policy: SparePolicy,
+) -> u64 needs { std.sys.Net, std.sys.Process } {
+    kernel.services.spare_policy = policy
+    let target = policy.target_for(kernel.services.memory_pressure)
+    let trimmed = kernel.trim_spares_to(target)
+    kernel.services.stats.spares_trimmed = kernel.services.stats.spares_trimmed.saturating_add(trimmed)
+    trimmed
+}
+
+/// Updates the memory pressure level, trimming spares immediately when pressured.
+pub fn BrowserKernel.set_memory_pressure(
+    mut kernel: BrowserKernel,
+    pressure: MemoryPressure,
+) -> u64 needs { std.sys.Net, std.sys.Process } {
+    kernel.services.memory_pressure = pressure
+    let target = kernel.services.spare_policy.target_for(pressure)
+    let trimmed = kernel.trim_spares_to(target)
+    kernel.services.stats.spares_trimmed = kernel.services.stats.spares_trimmed.saturating_add(trimmed)
+    trimmed
+}
+
+priv fn BrowserKernel.trim_spares_to(
+    mut kernel: BrowserKernel,
+    target: u64,
+) -> u64 needs { std.sys.Net, std.sys.Process } {
+    if target == 0 && RendererPool.has_spare(kernel.pool) {
+        if RendererPool.trim_spare(mut kernel.pool) {
+            return 1
+        }
+    }
+    0
+}
+
+/// Waits up to `timeout` for the spare pool to finish warming one spare.
+pub fn BrowserKernel.wait_for_spare(
+    mut kernel: BrowserKernel,
+    timeout: std.time.Duration,
+) -> bool needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    if RendererPool.has_spare(kernel.pool) {
+        return true
+    }
+    if timeout.ns <= 0 {
+        return false
+    }
+    match kernel.pool.warm_spare() {
+        .Ok(_) => RendererPool.has_spare(kernel.pool)
+        .Err(_) => false
+    }
+}
+
+/// Snapshot of live renderer count, spare pool, reuse, and discard stats.
+pub fn BrowserKernel.stats(kernel: BrowserKernel) -> BrowserKernelStats {
+    let discarded: u64 = 0
+    for tab in kernel.tabs {
+        if tab.discarded {
+            discarded += 1
+        }
+    }
+    BrowserKernelStats {
+        live_renderers: kernel.processes.view_linear().len()
+        idle_spares: if RendererPool.has_spare(kernel.pool) { 1 } else { 0 }
+        tabs: kernel.tabs.len()
+        discarded_tabs: discarded
+        site_reuses: kernel.services.stats.site_reuses
+        spare_hits: kernel.services.stats.spare_hits
+        sync_spawns: kernel.services.stats.sync_spawns
+        spares_trimmed: kernel.services.stats.spares_trimmed
+        discards: kernel.services.stats.discards
+    }
+}
+
+/// Allocates a globally unique view id across all tabs sharing this kernel.
+pub fn BrowserKernel.alloc_view(
+    mut kernel: BrowserKernel,
+) -> Option<ae.ipc.schema.generated.types.ViewId> {
+    kernel.services.alloc_view()
+}
+
+/// Allocates a globally unique navigation id across all tabs sharing this kernel.
+pub fn BrowserKernel.alloc_nav(
+    mut kernel: BrowserKernel,
+) -> ae.ipc.schema.generated.types.NavId {
+    kernel.services.alloc_nav()
+}
+
+/// Allocates a globally unique task id across all tabs sharing this kernel.
+pub fn BrowserKernel.alloc_task(
+    mut kernel: BrowserKernel,
+) -> Option<ae.ipc.schema.generated.types.TaskId> {
+    kernel.services.alloc_task()
+}
+
+/// Allocates a globally unique request id across all tabs sharing this kernel.
+pub fn BrowserKernel.alloc_request(mut kernel: BrowserKernel) -> u64 {
+    kernel.services.alloc_request()
+}
+
+/// Registers a new tab and binds its root frame to `(partition, site) -> ProcessId`.
+///
+/// # Errors
+/// Returns [`KernelError`] if `url` is invalid or process assignment fails.
+pub fn BrowserKernel.open_tab(
+    mut kernel: BrowserKernel,
+    partition: ae.base.StoragePartitionId,
+    url: str,
+    mode: IsolationMode,
+    now_ns: u64,
+) -> Result<TabRegistration, KernelError> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    let parsed = match ae.url.Url.parse(url) {
+        .Ok(value) => value
+        .Err(err) => return .Err(KernelError.Url(err))
+    }
+    let cluster = match AgentClusterKey.from_url(partition, parsed, mode) {
+        .Ok(key) => key
+        .Err(err) => return .Err(KernelError.Isolation(err))
+    }
+    let route = match kernel.acquire_for_cluster(cluster) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let process_id = route.0
+    let tab_id = TabId.new(kernel.services.next_tab)
+    kernel.services.next_tab = kernel.services.next_tab.saturating_add(1)
+    let root_frame = kernel.services.alloc_frame()
+    let view_id = match kernel.services.alloc_view() {
+        .Some(view) => view
+        .None => return .Err(KernelError.MissingView)
+    }
+    kernel.add_process_ref(process_id)
+    kernel.tabs.push(TabSlot {
+        id: tab_id
+        partition: partition
+        root_frame: root_frame
+        url: url.clone()
+        title: ""
+        saved_html: .None
+        last_active_ns: now_ns
+        discarded: false
+        pinned: false
+        process_id: process_id
+        view_id: .Some(view_id)
+    })
+    .Ok(TabRegistration {
+        tab_id: tab_id
+        root_frame: root_frame
+        view_id: view_id
+        process_id: process_id
+        cluster: cluster
+    })
+}
+
+priv fn BrowserKernel.acquire_for_cluster(
+    mut kernel: BrowserKernel,
+    cluster: AgentClusterKey,
+) -> Result<(ae.base.ProcessId, bool), KernelError> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    match kernel.process_map.lookup(cluster.clone()) {
+        .Some(pid) => {
+            if process_index(kernel.processes, pid).is_some() {
+                kernel.services.stats.site_reuses = kernel.services.stats.site_reuses.saturating_add(1)
+                return .Ok((pid, true))
+            }
+            kernel.process_map.shift_remove(cluster.clone())
+        }
+        .None => {}
+    }
+    let site = match cluster_lock_site(cluster) {
+        .Ok(site) => site
+        .Err(err) => return .Err(KernelError.Isolation(err))
+    }
+    let partition = cluster.partition()
+    let had_spare = RendererPool.has_spare(kernel.pool)
+    let handle = match kernel.pool.acquire_for_site(partition, site) {
+        .Ok(handle) => handle
+        .Err(err) => return .Err(err)
+    }
+    if had_spare {
+        kernel.services.stats.spare_hits = kernel.services.stats.spare_hits.saturating_add(1)
+    } else {
+        kernel.services.stats.sync_spawns = kernel.services.stats.sync_spawns.saturating_add(1)
+    }
+    let pid = handle.process_id()
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: 0
+    })
+    kernel.process_map.insert(cluster.clone(), pid)
+    .Ok((pid, false))
+}
+
+priv fn process_index(
+    processes: Vec<ProcessSlot>,
+    pid: ae.base.ProcessId,
+) -> Option<u64> {
+    let slots = processes.view_linear()
+    for i in 0..slots.len() {
+        if slots[i].process_id == pid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn BrowserKernel.add_process_ref(mut kernel: BrowserKernel, pid: ae.base.ProcessId) {
+    let index = match process_index(kernel.processes, pid) {
+        .Some(value) => value
+        .None => return
+    }
+    let taken = std.Vec.try_remove(mut kernel.processes, index)
+    match taken {
+        .Some(slot) => {
+            let ProcessSlot { process_id, handle, refs } = slot
+            kernel.processes.push_linear(ProcessSlot {
+                process_id: process_id
+                handle: handle
+                refs: refs.saturating_add(1)
+            })
+        }
+        .None => {}
+    }
+}
+
+priv fn BrowserKernel.release_process_ref(
+    mut kernel: BrowserKernel,
+    pid: ae.base.ProcessId,
+) needs { std.sys.Net, std.sys.Process } {
+    let index = match process_index(kernel.processes, pid) {
+        .Some(value) => value
+        .None => return
+    }
+    let taken = std.Vec.try_remove(mut kernel.processes, index)
+    let slot = match taken {
+        .Some(value) => value
+        .None => return
+    }
+    if slot.refs > 1 {
+        kernel.processes.push_linear(ProcessSlot {
+            process_id: slot.process_id
+            handle: slot.handle
+            refs: slot.refs - 1
+        })
+        return
+    }
+    let keys = Vec.new<AgentClusterKey>()
+    for key in kernel.process_map.keys_view() {
+        match kernel.process_map.lookup(key.clone()) {
+            .Some(mapped) => {
+                if mapped == pid {
+                    keys.push(key.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    for key in keys {
+        let _ = kernel.process_map.shift_remove(key)
+    }
+    match slot.handle.shutdown() {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Closes `tab`, releasing all of its views and any idle renderer processes.
+pub fn BrowserKernel.close_tab(
+    mut kernel: BrowserKernel,
+    tab: TabId,
+) needs { std.sys.Net, std.sys.Process } {
+    let index = match tab_index(kernel.tabs, tab) {
+        .Some(value) => value
+        .None => return
+    }
+    let removed = std.Vec.try_remove(mut kernel.tabs, index)
+    match removed {
+        .Some(slot) => kernel.release_process_ref(slot.process_id)
+        .None => {}
+    }
+}
+
+/// Updates `tab`'s last-active timestamp.
+pub fn BrowserKernel.mark_tab_active(mut kernel: BrowserKernel, tab: TabId, now_ns: u64) {
+    let index = match tab_index(kernel.tabs, tab) {
+        .Some(value) => value
+        .None => return
+    }
+    kernel.tabs[index].last_active_ns = now_ns
+}
+
+/// Marks `tab` pinned or unpinned (pinned tabs are skipped by automatic discard).
+pub fn BrowserKernel.set_tab_pinned(mut kernel: BrowserKernel, tab: TabId, pinned: bool) {
+    let index = match tab_index(kernel.tabs, tab) {
+        .Some(value) => value
+        .None => return
+    }
+    kernel.tabs[index].pinned = pinned
+}
+
+/// Discards `tab`'s live renderer view while retaining URL, title, and HTML
+/// snapshot for fast restoration on switch-back.
+///
+/// # Errors
+/// Returns [`KernelError.MissingView`] when `tab` is unknown.
+pub fn BrowserKernel.discard_tab(
+    mut kernel: BrowserKernel,
+    tab: TabId,
+    saved_title: str,
+    saved_html: Option<str>,
+) -> Result<bool, KernelError> needs { std.sys.Net, std.sys.Process } {
+    let index = match tab_index(kernel.tabs, tab) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingView)
+    }
+    if kernel.tabs[index].discarded {
+        return .Ok(false)
+    }
+    kernel.tabs[index].title = saved_title.clone()
+    kernel.tabs[index].saved_html = saved_html.clone()
+    kernel.tabs[index].discarded = true
+    let pid = kernel.tabs[index].process_id
+    kernel.release_process_ref(pid)
+    kernel.services.stats.discards = kernel.services.stats.discards.saturating_add(1)
+    .Ok(true)
+}
+
+/// Discards up to `max_discard` least-recently-used non-active, non-pinned tabs
+/// idle for at least `min_idle_ns`.
+pub fn BrowserKernel.discard_lru_tabs(
+    mut kernel: BrowserKernel,
+    active_tab: TabId,
+    max_discard: u64,
+    min_idle_ns: u64,
+    now_ns: u64,
+) -> Vec<TabId> needs { std.sys.Net, std.sys.Process } {
+    let discarded = Vec.new<TabId>()
+    let picked: u64 = 0
+    while picked < max_discard {
+        let best_id: Option<TabId> = .None
+        let best_time: u64 = std.u64.MAX
+        for tab in kernel.tabs {
+            if tab.id == active_tab || tab.pinned || tab.discarded {
+                continue
+            }
+            if now_ns.saturating_sub(tab.last_active_ns) < min_idle_ns {
+                continue
+            }
+            if tab.last_active_ns < best_time {
+                best_time = tab.last_active_ns
+                best_id = .Some(tab.id)
+            }
+        }
+        let chosen = match best_id {
+            .Some(value) => value
+            .None => break
+        }
+        let title: str = ""
+        let html: Option<str> = .None
+        match tab_index(kernel.tabs, chosen) {
+            .Some(index) => {
+                title = kernel.tabs[index].title.clone()
+                html = match kernel.tabs[index].saved_html {
+                    .Some(value) => .Some(value.clone())
+                    .None => .None
+                }
+            }
+            .None => {}
+        }
+        match kernel.discard_tab(chosen, title, html) {
+            .Ok(true) => discarded.push(chosen)
+            _ => {}
+        }
+        picked += 1
+    }
+    discarded
+}
+
+/// Restores a previously discarded tab onto its `(partition, site)` process.
+///
+/// # Errors
+/// Returns [`KernelError`] if the tab is unknown or process acquisition fails.
+pub fn BrowserKernel.restore_tab(
+    mut kernel: BrowserKernel,
+    tab: TabId,
+    mode: IsolationMode,
+    now_ns: u64,
+) -> Result<ae.base.ProcessId, KernelError> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    let index = match tab_index(kernel.tabs, tab) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingView)
+    }
+    let partition = kernel.tabs[index].partition
+    let url = kernel.tabs[index].url.clone()
+    let parsed = match ae.url.Url.parse(url) {
+        .Ok(value) => value
+        .Err(err) => return .Err(KernelError.Url(err))
+    }
+    let cluster = match AgentClusterKey.from_url(partition, parsed, mode) {
+        .Ok(key) => key
+        .Err(err) => return .Err(KernelError.Isolation(err))
+    }
+    let route = match kernel.acquire_for_cluster(cluster) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let process_id = route.0
+    kernel.add_process_ref(process_id)
+    kernel.tabs[index].process_id = process_id
+    kernel.tabs[index].discarded = false
+    kernel.tabs[index].last_active_ns = now_ns
+    match kernel.services.alloc_view() {
+        .Some(view) => kernel.tabs[index].view_id = .Some(view)
+        .None => {}
+    }
+    .Ok(process_id)
+}
+
+/// Metadata snapshot for `tab`.
+pub fn BrowserKernel.tab_info(kernel: BrowserKernel, tab: TabId) -> Option<TabInfo> {
+    match tab_index(kernel.tabs, tab) {
+        .Some(index) => {
+            let entry = kernel.tabs[index]
+            .Some(TabInfo {
+                id: entry.id
+                partition: entry.partition
+                root_frame: entry.root_frame
+                url: entry.url.clone()
+                title: entry.title.clone()
+                discarded: entry.discarded
+                pinned: entry.pinned
+            })
+        }
+        .None => .None
+    }
+}
+
+/// Process currently mapped to `key`, if live.
+pub fn BrowserKernel.process_for_cluster(
+    kernel: BrowserKernel,
+    key: AgentClusterKey,
+) -> Option<ae.base.ProcessId> {
+    match kernel.process_map.lookup(key) {
+        .Some(pid) => {
+            match process_index(kernel.processes, pid) {
+                .Some(_) => .Some(pid)
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Shuts down all live renderers and the spare pool.
+pub fn BrowserKernel.shutdown(
+    move kernel: BrowserKernel,
+) needs { std.sys.Net, std.sys.Process } {
+    let BrowserKernel { processes, pool, .. } = move kernel
+    std.Vec.drain_with(move processes, { move slot =>
+        match slot.handle.shutdown() {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    })
+    RendererPool.close(move pool)
+}
+
+priv fn tab_index(tabs: Vec<TabSlot>, tab: TabId) -> Option<u64> {
+    for i in 0..tabs.len() {
+        match tabs.get_view(i) {
+            .Some(entry) => {
+                if entry.id == tab {
+                    return .Some(i)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn browser_test_shutdown_quiet(move kernel: BrowserKernel) needs {
+    std.sys.Net,
+    std.sys.Process,
+} {
+    kernel.shutdown()
+}
+
+test "twenty tabs on five sites share five renderers and reuse without sync spawn" {
+    provide { KernelSandbox.InProcess } {
+        provide { std.sys.Host, std.sys.Threads.Live } {
+            let kernel = BrowserKernel.in_process_ipc()
+            errdefer browser_test_shutdown_quiet(move kernel)
+            let policy = SparePolicy {
+                normal_spares: 1
+                moderate_spares: 0
+                critical_spares: 0
+            }
+            kernel.set_spare_policy(policy)
+            assert kernel.wait_for_spare(std.time.seconds(5))
+
+            let partition = ae.base.StoragePartitionId.new(1)
+            let sites: [str; 5] = [
+                "https://alpha.example/"
+                "https://beta.example/"
+                "https://gamma.example/"
+                "https://delta.example/"
+                "https://epsilon.example/"
+            ]
+            let opened = Vec.new<TabId>()
+            let now_ns = std.sys.Clock.now()
+            let idx: u64 = 0
+            while idx < 20 {
+                let site = sites[idx % 5]
+                let url = "${site}page-${idx}"
+                if idx < 5 {
+                    let _ = kernel.wait_for_spare(std.time.seconds(5))
+                }
+                let reg = kernel.open_tab(partition, url, IsolationMode.Site, now_ns)?
+                opened.push(reg.tab_id)
+                idx += 1
+            }
+
+            let stats = kernel.stats()
+            assert stats.tabs == 20
+            assert stats.live_renderers == 5
+            assert stats.idle_spares <= 1
+            assert stats.site_reuses == 15
+            assert stats.sync_spawns == 0
+
+            assert kernel.wait_for_spare(std.time.seconds(5))
+            let trimmed = kernel.set_memory_pressure(MemoryPressure.Moderate)
+            assert trimmed == 1
+            assert kernel.stats().idle_spares == 0
+
+            kernel.set_tab_pinned(opened[0], true)
+            let active = opened[1]
+            let discarded = kernel.discard_lru_tabs(
+                active,
+                10,
+                0,
+                now_ns + 1_000_000_000,
+            )
+            assert !discarded.contains(opened[0])
+            assert !discarded.contains(active)
+            assert discarded.len() == 10
+            assert kernel.stats().discarded_tabs == 10
+
+            let pid_before = kernel.stats().live_renderers
+            kernel.close_tab(opened[0])
+            assert kernel.stats().live_renderers <= pid_before
+
+            let restore_target = discarded[0]
+            let _ = kernel.restore_tab(
+                restore_target,
+                IsolationMode.Site,
+                now_ns + 2_000_000_000,
+            )?
+            match kernel.tab_info(restore_target) {
+                .Some(info) => assert !info.discarded
+                .None => assert false
+            }
+            kernel.shutdown()
+        }
+    }
+}
