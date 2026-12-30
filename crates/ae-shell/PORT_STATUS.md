@@ -15,9 +15,9 @@ expose the required behavior.
 | `src/live_replay.rs` | `live_replay.blood` | Complete: step verdicts, click/focus/a11y records, isolation/BFCache verdicts, frame statistics/percentile maths, RSS, human/JSON receipts, bounds delta; 7 tests ported |
 | `src/interactive/mod.rs` | `interactive/mod.blood` | Complete: `InteractiveBrowser`, process launcher, error display, recorder delegate, frame runtimes, history + BFCache, navigation (http/https/file/POST), focus/tab ring, typing/backspace, selection/copy, scrolling, ticking, resize, OOPIF stitching, a11y crossing paths, realm/partition isolation checks, crash/restart recovery, telemetry, telemetry-derived receipts; 2 tests ported |
 | `src/interactive/geometry.rs` | `interactive/geometry.blood` | Complete: `A11yBounds`, layout/paint/hit-test/a11y flattening, DOM serialization, display-list selection highlighting, non-background-pixel count |
-| `src/interactive/replay.rs` | `interactive/replay.blood` | Complete: canonical page constants, digest/telemetry/trace types, JSON/summary serializers, eight-step journey driver, cross-surface equivalence test ported |
+| `src/interactive/replay.rs` | `interactive/replay.blood` | Complete: canonical page constants, digest/telemetry/trace types, JSON/summary serializers, eight-step journey driver, cross-surface equivalence test ported (1 test) |
 | `src/window_ui.rs` | `window_ui.blood` | Complete: chrome composition, scrollbar overlay, document title, session/tab state, chrome/page click and key routing, address bar editing, navigation/reload, resize, live-window replay driver + receipt; 4 pure unit tests ported |
-| `src/main.rs` | `main.blood` | Complete CLI (`open`, `demo-tabs`, `eval`, `snapshot`, `window`, `replay`, default smoke report), tab strip, address-bar file resolution, replay surface parsing; 8 tests ported |
+| `src/main.rs` | `main.blood` | Complete CLI (`open`, `demo-tabs`, `eval`, `snapshot`, `window`, `replay`, default smoke report), tab strip, address-bar file resolution, replay surface parsing; 8 active tests ported (the Rust `window_refuses_honestly_off_macos` test is `cfg(not(all(target_os = "macos", target_arch = "aarch64")))` and is not ported) |
 | `tests/chrome_render.rs` | `chrome_render_tests.blood` | All 3 pixel-level chrome tests ported |
 | `tests/interactive_input.rs` | `interactive_input_tests.blood` | All 10 tests ported with scripted DOM listeners, trusted click coordinates, `preventDefault` cancellation, and timer/DOM-output synchronization |
 | `tests/cli.rs` | `cli_tests.blood` | 4 active tests ported by invoking `shell_run` directly; the two `#[ignore]` macOS WindowServer smoke tests are omitted like their upstream `ignore` |
@@ -75,10 +75,20 @@ expose the required behavior.
   `.to_owned()`; pointer-events checks use `std.text.eq_ignore_ascii_case`.
 - **CLI tests.** The Rust `tests/cli.rs` spawns the compiled binary; the Blood
   port calls `shell_run` directly (same arguments/exit text) because tests run
-  in-process. The two `#[ignore]` WindowServer tests are omitted.
+  in-process. The two `#[ignore]` WindowServer tests are omitted like upstream,
+  and the Rust `main.rs` test `window_refuses_honestly_off_macos` is
+  `cfg`-excluded on this macOS arm64 host and is not ported.
 
 ## Verification
 
 - `blood check crates/ae-shell` — ok
-- `blood test crates/ae-shell` — all ported tests pass
+- `blood test crates/ae-shell` — 46 picked / 46 passed / 0 failed / 0 skipped
+  (`window_chrome` 7, `live_replay` 7, `interactive/mod` 2,
+  `interactive/replay` 1, `window_ui` 4, `main` 8, `chrome_render_tests` 3,
+  `interactive_input_tests` 10, `cli_tests` 4; the Rust reference has 49 test
+  attributes: these 46 active cases plus 2 ignored WindowServer smoke tests and
+  the cfg-gated off-macOS test)
 - `blood check` (workspace) — ok
+- Remaining arena/script limits: layout-backed synchronous script geometry,
+  script `fetch()` host transport, and full WAAPI/custom-element upgrade
+  reactions; see `ae-js-vm/PORT_STATUS.md`.

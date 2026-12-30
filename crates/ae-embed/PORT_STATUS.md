@@ -61,12 +61,14 @@ evaluation, document scripts, timers, and host events:
   button) into realm listeners, honors `preventDefault`, and exports listener
   mutations.
 - Remaining gaps: shell render still uses `ae.runtime.WindowProxy` directly;
-  script `fetch()` in an `Embed` page needs the embedder to install a stateless
-  transport via `Realm.set_fetch_handler` (stateful `FetchHost` cannot cross the
-  trait-object boundary); layout-backed synchronous geometry/CSSOM cascade reads
-  inside script and full custom-element upgrade/WAAPI remain arena gaps; no
-  headed OS window; `Realm.heap_stats` reports the arena tier's fixed 32 GiB
-  reservation and zero collection counters, independent of `GcConfig`.
+  `Embed` does not wire the runtime's stateful `script_fetch` queue or install a
+  `FetchHost`, so script `fetch()` in an `Embed` page requires the embedder to
+  install a stateless transport via `Realm.set_fetch_handler` (or
+  `WindowProxy.set_fetch_handler_fn`); layout-backed synchronous geometry/CSSOM
+  cascade reads inside script and full custom-element upgrade/WAAPI remain
+  arena gaps; no headed OS window; `Realm.heap_stats` reports the arena tier's
+  fixed 32 GiB reservation and zero collection counters, independent of
+  `GcConfig`.
 
 Ported tests exercise the live tree through scripted pages, `Embed.with_document_mut`,
 `Embed.document`, and the CDP DOM bridge; the script/event tests assert real
@@ -76,6 +78,9 @@ style mutation.
 ## Verification
 
 - `blood check crates/ae-embed` — ok
-- `blood test crates/ae-embed` — 24 picked / 24 passed / 0 failed
+- `blood test crates/ae-embed` — 25 picked / 25 passed / 0 failed / 0 skipped
+  (20 local `ae.embed` tests: `lib.blood` 12, `sdk.blood` 6, `json.blood` 2;
+  plus 5 transitive dependency tests from `ae-embed-ffi` and `ae-shell` when
+  run through this package query)
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-embed/{lib,json,sdk}.blood` — exits 0 (advice-only notes)
