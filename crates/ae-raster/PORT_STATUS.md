@@ -11,8 +11,8 @@ Blood edition of the Rust crate `crates/ae-raster`, namespace `ae.raster`.
 | `src/geometry.rs` | `geometry.blood` | Complete: points, sizes, rectangles, affine transforms, conservative pixel bounds; no pixel-grid snapping |
 | `src/path.rs` | `path.blood` | Complete: deterministic line/quadratic/cubic flattening, control bounds, builder; binary64 exact midpoint matches Rust `f32::midpoint` |
 | `src/glyph.rs` | `glyph.blood` | Complete: glyph atlas, 8x8 outline coverage masks, bilinear fractional placement sampling |
-| `src/cpu.rs` | `cpu.blood` | Complete: deterministic CPU rasterizer with analytic fractional rectangle/clip coverage, 8x8 sampled paths, glyph runs, gradients, images, layers, blur/invert/grayscale filters |
-| `src/scene.rs` | `scene.blood` | Complete: display commands, validation, images, linear gradients, layer filters |
+| `src/cpu.rs` | `cpu.blood` | Complete for the ported tier: analytic fractional rectangle/clip coverage, 8x8 sampled paths and clip layers, glyph runs, gradients, images, opacity/filter/blend layers, blur/invert/grayscale/drop-shadow filters |
+| `src/scene.rs` | `scene.blood` | Complete for the ported tier: display commands, validation, images, linear gradients, layer filters, all 16 CSS blend modes, analytic clip layers, drop-shadow |
 | `src/gpu.rs` | `gpu.blood` | Complete: Tier A instanced rectangles/gradients and Tier B sparse-strip path compute over `ae-gpu`/`ae-shader`; live Metal parity tests |
 
 ## Parity notes
@@ -31,11 +31,35 @@ Blood edition of the Rust crate `crates/ae-raster`, namespace `ae.raster`.
   the CLI and the in-process renderer; `block.png` and `flex-grid.png` remain
   byte-exact.
 
+## R15 paint-completeness port (T169)
+
+- `color.blend_srgb` evaluates all 16 CSS Compositing and Blending Level 1
+  blend modes (separable and non-separable hue/saturation/color/luminosity
+  helpers) on sRGB triples; `BlendMode.from_css` parses every keyword.
+- `scene.blood` adds `BlendMode`, `DisplayCommand.EndBlendLayer`,
+  `DisplayCommand.BeginClipLayer`/`EndClipLayer`, and
+  `LayerFilter.DropShadow`, with nesting validation for effect/clip layers.
+- CPU `composite_top_layer` implements gamma-encoded sRGB general blend
+  compositing (`Cr = (1 - ab) * Cs + ab * B(Cb, Cs)`), `drop-shadow` (offset
+  tinted alpha silhouette, Gaussian blur, source-over originals), and
+  `composite_clip_layer` masks a layer by an 8x8-sampled path fill rule.
+- Hybrid GPU path returns explicit `RasterError.Unsupported` for blend and
+  clip layers (no offscreen blend/clip pipeline yet).
+
+### R15 remaining gaps
+
+- `BeginAlphaMask`/`EndAlphaMask` (CSS `mask-image` group masks) and
+  backdrop-filter layer composition are not ported.
+- Layer filter lists beyond invert/grayscale/blur/drop-shadow (sepia,
+  hue-rotate, brightness, contrast, saturate, opacity) are not ported.
+- Rounded clip layers, SVG filter primitives, fast tiled rasterizer, R16 3D
+  projected images, and R17 SVG work remain outside this pass.
+
 ## Verification
 
 - `blood check crates/ae-raster` — ok
-- `blood test crates/ae-raster` — 51 local test declarations (127 picked /
-  127 passed / 0 failed in the package graph query)
+- `blood test crates/ae-raster` — 146 picked / 146 passed / 0 failed
+  (134 before T169; 6 new R15 blend/drop-shadow/clip-layer test declarations)
 - `blood lint crates/ae-raster` — 0 findings
 - T141 x86_64 Ubuntu 24.04 + Mesa lavapipe verification ran `ae-raster` in the
   combined `ae-shader`/`ae-gpu`/`ae-paint`/`ae-raster` suite (199 picked / 199
