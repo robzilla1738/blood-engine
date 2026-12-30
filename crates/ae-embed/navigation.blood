@@ -1,0 +1,1945 @@
+namespace ae.embed
+
+//! Reliable, single-winner navigation coordination, typed failure
+//! classification, history preservation, and non-idempotent retry protection.
+//!
+//! Spec: WHATWG HTML §7.4.1 (session history), §7.4.2 (navigating across
+//! documents), RFC 9110 §9.2.2 (idempotent methods), and Aux Engine SPEC §21.
+//!
+//! Every tab owns one [`NavigationCoordinator`] keyed by a stable 1-based
+//! `tab_id`. Each started navigation mints a strictly increasing 1-based
+//! `navigation_generation` and `request_id` (`NavigationToken`). Late
+//! completions, errors, redirects, or paints from superseded, cancelled,
+//! moved-from, or closed navigations are rejected with [`StaleNavigation`],
+//! guaranteeing at most one winning commit per generation and zero late
+//! mutations from superseded loads.
+//!
+//! Blood adaptation: references and trait objects are replaced by owned
+//! values, views are cloned into records, and hook callbacks are generic over
+//! `NavigationErrorHook`. Timestamps come from `std.rt.monotonic_ns` at trace
+//! push time (the coordinator stores its origin timestamp).
+
+/// Redacts sensitive URL components for diagnostic traces and error logs.
+///
+/// Matches the `aux-engine/trace@1` redaction rules:
+/// - `http`/`https`: strips userinfo (`user:pass@`), replaces non-empty
+///   `?query` with `?[redacted]` and non-empty `#fragment` with `#[redacted]`.
+/// - `file`: emits `file://[redacted]/<basename>`.
+/// - `data`: emits `data:<mime>;[redacted]`.
+/// - `about`: preserves the internal page identifier without query/fragment.
+/// - Any other scheme: emits `<scheme>:[redacted]`.
+pub fn redact_url_for_trace(raw: str) -> str {
+    let trimmed = raw.trim()
+    if strip_scheme_ignore_ascii_case(trimmed, "data:") is .Some(rest) {
+        let end = first_of(rest, ";", ",")
+        let mime_raw = rest[0..end].trim()
+        let mime = if mime_raw.is_empty() { "text/plain" } else { mime_raw }
+        let out = "data:"
+        out.push(mime)
+        out.push(";[redacted]")
+        return out
+    }
+    if strip_scheme_ignore_ascii_case(trimmed, "about:") is .Some(rest) {
+        let end = first_of(rest, "?", "#")
+        let page = rest[0..end]
+        let out = "about:"
+        out.push(page)
+        return out
+    }
+    match ae.url.Url.parse(trimmed) {
+        .Ok(url) => {
+            let scheme = url.scheme()
+            if scheme == "http" || scheme == "https" {
+                // `Url.host` already includes any non-default `:port`.
+                let out = ""
+                out.push(scheme)
+                out.push("://")
+                out.push(url.host())
+                let path = url.serialize_path()
+                if path.is_empty() {
+                    out.push("/")
+                } else {
+                    out.push(path)
+                }
+                if url.query() is .Some(q) {
+                    if !q.is_empty() {
+                        out.push("?[redacted]")
+                    }
+                }
+                if url.fragment() is .Some(f) {
+                    if !f.is_empty() {
+                        out.push("#[redacted]")
+                    }
+                }
+                return out
+            }
+            if scheme == "file" {
+                let path = url.serialize_path()
+                let base = path_basename(path)
+                let out = "file://[redacted]/"
+                out.push(base)
+                return out
+            }
+            let out = ""
+            out.push(scheme)
+            out.push(":[redacted]")
+            return out
+        }
+        .Err(_) => {}
+    }
+    if text_find_byte(trimmed, ':') is .Some(colon) {
+        let scheme = trimmed[0..colon].clone()
+        if !scheme.is_empty() && scheme_is_valid(scheme) {
+            let out = ""
+            out.push(std.text.replace_ascii_byte(scheme, 65, 97))
+            out.push(":[redacted]")
+            return out
+        }
+    }
+    "[invalid-url]"
+}
+
+fn strip_scheme_ignore_ascii_case(input: str, prefix: str) -> Option<str> {
+    if input.len() < prefix.len() {
+        return .None
+    }
+    let head = input[0..prefix.len()]
+    if std.text.eq_ignore_ascii_case(head, prefix) {
+        return .Some(input[prefix.len()..input.len()].clone())
+    }
+    .None
+}
+
+fn first_of(input: str, a: str, b: str) -> u64 {
+    let end = input.len()
+    let first = (std.text.find(input, a) ?? end)
+    let second = (std.text.find(input, b) ?? end)
+    if first < second {
+        first
+    } else {
+        second
+    }
+}
+
+fn path_basename(path: str) -> str {
+    let best = ""
+    for segment in path.split("/") {
+        if !segment.is_empty() {
+            best = segment.clone()
+        }
+    }
+    if best.is_empty() {
+        return "file"
+    }
+    best
+}
+
+fn text_find_byte(text: str, byte: u8) -> Option<u64> {
+    for index in 0..text.len() {
+        if text.byte(index) == byte {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+fn scheme_is_valid(scheme: str) -> bool {
+    for index in 0..scheme.len() {
+        let b = scheme.byte(index)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        let extra = b == 43 || b == 45 || b == 46
+        if index == 0 {
+            if !alpha {
+                return false
+            }
+        } else if !(alpha || digit || extra) {
+            return false
+        }
+    }
+    true
+}
+
+/// ASCII-lowercase a string byte by byte (used for scheme labels).
+fn ascii_lower(text: str) -> str {
+    let out = ""
+    for character in text.chars() {
+        if character >= 65 && character <= 90 {
+            out.push_scalar(character + 32)
+        } else {
+            out.push_scalar(character)
+        }
+    }
+    out
+}
+
+/// HTTP method associated with a top-level document navigation.
+///
+/// Spec: RFC 9110 §9.2.1 (Safe Methods) & §9.2.2 (Idempotent Methods).
+@derive(Copy, Eq)
+pub enum NavigationMethod {
+    /// Safe and idempotent `GET`.
+    Get
+    /// Safe and idempotent `HEAD`.
+    Head
+    /// Non-idempotent `POST` (for example HTML form submission).
+    Post
+    /// Any other non-safe / non-idempotent method (`PUT`, `PATCH`, `DELETE`, ...).
+    Other
+}
+
+impl std.Default for NavigationMethod {
+    fn default() -> NavigationMethod {
+        NavigationMethod.Get
+    }
+}
+
+/// Parses an HTTP method token into a `NavigationMethod`.
+pub fn NavigationMethod.from_http_method(method: str) -> NavigationMethod {
+    if std.text.eq_ignore_ascii_case(method, "GET") {
+        NavigationMethod.Get
+    } else if std.text.eq_ignore_ascii_case(method, "HEAD") {
+        NavigationMethod.Head
+    } else if std.text.eq_ignore_ascii_case(method, "POST") {
+        NavigationMethod.Post
+    } else {
+        NavigationMethod.Other
+    }
+}
+
+/// Canonical uppercase HTTP method label.
+pub fn NavigationMethod.as_str(r#self: NavigationMethod) -> str {
+    match r#self {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Other => "OTHER"
+    }
+}
+
+/// Whether this navigation method is safe and idempotent (`GET` or `HEAD`).
+///
+/// Spec: RFC 9110 §9.2.1–§9.2.2. Only safe, idempotent methods may be
+/// reloaded or retried without explicit form-resubmission consent.
+pub fn NavigationMethod.is_safe_idempotent(r#self: NavigationMethod) -> bool {
+    match r#self {
+        .Get | .Head => true
+        .Post | .Other => false
+    }
+}
+
+/// Whether replaying this navigation requires explicit user confirmation.
+pub fn NavigationMethod.requires_resubmit_consent(r#self: NavigationMethod) -> bool {
+    !r#self.is_safe_idempotent()
+}
+
+/// Timeout stage reported by a network failure (mirrors
+/// `ae_net::client::TimeoutStage`).
+@derive(Copy, Eq)
+pub enum TimeoutStageKind {
+    /// TCP connect or TLS handshake timed out.
+    Connect
+    /// Reading response headers or body timed out.
+    Read
+    /// Writing request bytes timed out.
+    Write
+    /// Overall navigation budget (including redirects) expired.
+    Total
+}
+
+/// Short machine-readable stage name.
+pub fn TimeoutStageKind.as_str(r#self: TimeoutStageKind) -> str {
+    match r#self {
+        .Connect => "connect"
+        .Read => "read"
+        .Write => "write"
+        .Total => "total"
+    }
+}
+
+impl std.Show for TimeoutStageKind {
+    pub fn show(r#self: TimeoutStageKind, mut out: str) {
+        out.push(r#self.as_str())
+    }
+}
+
+/// Specific network-layer cause of a `NavigationFailure.Network`.
+@derive(Copy, Eq)
+pub enum NetworkFailureKind {
+    /// DNS resolution, TCP connect, host unreachable, or connection reset.
+    OfflineOrUnreachable
+    /// TLS certificate verification or handshake error (never relaxed).
+    Tls
+    /// A network budget expired.
+    Timeout(TimeoutStageKind)
+    /// Redirect count exceeded the WHATWG Fetch §4.4 limit (20).
+    RedirectLoop
+    /// Redirect refused because `RedirectMode.Error` was requested.
+    RedirectBlocked
+    /// Malformed URL or same-origin policy violation.
+    InvalidUrl
+    /// Non-HTTP(S) URL scheme (initial or redirect target).
+    UnsupportedScheme
+    /// Blocked by URL reputation verdict.
+    BlockedByReputation
+    /// Malformed HTTP/1.1 or HTTP/2 framing.
+    Protocol
+    /// Network worker thread/process exited before completing the fetch.
+    WorkerDisconnected
+    /// Any other network transport error.
+    Other
+}
+
+/// Short machine-readable label for trace events and error pages.
+pub fn NetworkFailureKind.as_str(r#self: NetworkFailureKind) -> str {
+    match r#self {
+        .OfflineOrUnreachable => "offline_or_unreachable"
+        .Tls => "tls"
+        .Timeout(.Connect) => "timeout_connect"
+        .Timeout(.Read) => "timeout_read"
+        .Timeout(.Write) => "timeout_write"
+        .Timeout(.Total) => "timeout_total"
+        .RedirectLoop => "redirect_loop"
+        .RedirectBlocked => "redirect_blocked"
+        .InvalidUrl => "invalid_url"
+        .UnsupportedScheme => "unsupported_scheme"
+        .BlockedByReputation => "blocked_by_reputation"
+        .Protocol => "protocol"
+        .WorkerDisconnected => "worker_disconnected"
+        .Other => "network_other"
+    }
+}
+
+/// Specific content-layer cause of a `NavigationFailure.Content`.
+@derive(Copy, Eq)
+pub enum ContentFailureKind {
+    /// `Content-Encoding` (`gzip`/`deflate`/`br`/unknown) failed to decode.
+    ContentDecoding
+    /// Main document `Content-Type` was missing or not HTML/XHTML.
+    UnsupportedMediaType
+    /// HTML document parsing or DOM installation failed.
+    ParseFailed
+}
+
+/// Short machine-readable label for trace events and error pages.
+pub fn ContentFailureKind.as_str(r#self: ContentFailureKind) -> str {
+    match r#self {
+        .ContentDecoding => "content_decoding"
+        .UnsupportedMediaType => "unsupported_media_type"
+        .ParseFailed => "parse_failed"
+    }
+}
+
+/// Coarse source category of a `NavigationFailure`.
+@derive(Copy, Eq)
+pub enum NavigationFailureCategory {
+    /// Network transport, TLS, redirect loop, timeout, or URL scheme error.
+    Network
+    /// Non-2xx HTTP response status (e.g. 404, 500, 503).
+    HttpErrorStatus
+    /// Response content-encoding, unsupported MIME type, or parse failure.
+    Content
+    /// Page script exception or execution budget failure during load.
+    PageScript
+    /// Layout, paint, or first-visible-paint rasterization failure.
+    Paint
+    /// Backing renderer process exited or IPC channel disconnected.
+    RendererLoss
+}
+
+/// Canonical lowercase category string matching `aux-engine/trace@1`.
+pub fn NavigationFailureCategory.as_str(r#self: NavigationFailureCategory) -> str {
+    match r#self {
+        .Network => "network"
+        .HttpErrorStatus => "http_error_status"
+        .Content => "content"
+        .PageScript => "page_script"
+        .Paint => "paint"
+        .RendererLoss => "renderer_loss"
+    }
+}
+
+/// Typed navigation failure constructed at the failure source — eliminates
+/// ambiguous string-matching (such as substring checks on `"renderer"` or
+/// `"channel"`) when routing error pages vs crash recovery pages.
+@derive(Eq)
+pub enum NavigationFailure {
+    /// Network transport, TLS, timeout, redirect loop, or URL/scheme failure.
+    Network {
+        /// Structured network failure kind.
+        kind: NetworkFailureKind
+        /// Requested or final URL where the failure occurred.
+        url: str
+        /// Human-readable diagnostic detail.
+        detail: str
+    }
+    /// Server responded with a non-2xx HTTP status code.
+    HttpErrorStatus {
+        /// Final URL after any redirects.
+        url: str
+        /// HTTP status code (e.g. 404, 500, 503).
+        status: u16
+        /// Response `Content-Type` header if present.
+        content_type: Option<str>
+        /// Decoded server error page HTML if the response carried HTML/XHTML.
+        error_body_html: Option<str>
+    }
+    /// Main-resource content decoding, MIME validation, or HTML parse failure.
+    Content {
+        /// Structured content failure kind.
+        kind: ContentFailureKind
+        /// Final URL after any redirects.
+        url: str
+        /// Human-readable diagnostic detail.
+        detail: str
+    }
+    /// Page script error during navigation or initial load.
+    PageScript {
+        /// Document URL.
+        url: str
+        /// Script exception or budget summary.
+        detail: str
+    }
+    /// Layout, paint, or first-visible-paint failure.
+    Paint {
+        /// Document URL.
+        url: str
+        /// Paint/raster diagnostic detail.
+        detail: str
+    }
+    /// Backing renderer process crashed, exited, or closed its IPC channel.
+    RendererLoss {
+        /// Document URL owned by the lost renderer.
+        url: str
+        /// Process exit or IPC disconnect detail.
+        detail: str
+    }
+}
+
+/// Returns the coarse `NavigationFailureCategory` for routing and tracing.
+pub fn NavigationFailure.category(r#self: NavigationFailure) -> NavigationFailureCategory {
+    match r#self {
+        .Network { .. } => NavigationFailureCategory.Network
+        .HttpErrorStatus { .. } => NavigationFailureCategory.HttpErrorStatus
+        .Content { .. } => NavigationFailureCategory.Content
+        .PageScript { .. } => NavigationFailureCategory.PageScript
+        .Paint { .. } => NavigationFailureCategory.Paint
+        .RendererLoss { .. } => NavigationFailureCategory.RendererLoss
+    }
+}
+
+/// Canonical lowercase category string matching `aux-engine/trace@1`.
+pub fn NavigationFailure.category_str(r#self: NavigationFailure) -> str {
+    r#self.category().as_str()
+}
+
+/// Whether this failure represents a lost/crashed renderer process.
+pub fn NavigationFailure.is_renderer_loss(r#self: NavigationFailure) -> bool {
+    match r#self {
+        .RendererLoss { .. } => true
+        _ => false
+    }
+}
+
+/// URL associated with this failure.
+pub fn NavigationFailure.url(r#self: NavigationFailure) -> str {
+    match r#self {
+        .Network { url, .. } => url.clone()
+        .HttpErrorStatus { url, .. } => url.clone()
+        .Content { url, .. } => url.clone()
+        .PageScript { url, .. } => url.clone()
+        .Paint { url, .. } => url.clone()
+        .RendererLoss { url, .. } => url.clone()
+    }
+}
+
+/// Redacted URL safe for trace logs and telemetry.
+pub fn NavigationFailure.redacted_url(r#self: NavigationFailure) -> str {
+    let url = r#self.url()
+    redact_url_for_trace(url)
+}
+
+/// Concise user-facing heading for error / crash recovery pages.
+pub fn NavigationFailure.user_heading(r#self: NavigationFailure) -> str {
+    match r#self {
+        .Network { kind, .. } => match kind {
+            .OfflineOrUnreachable => "Could not connect to server"
+            .Tls => "Secure connection failed"
+            .Timeout(_) => "The connection timed out"
+            .RedirectLoop => "Too many redirects"
+            .RedirectBlocked => "Redirect was blocked"
+            .InvalidUrl | .UnsupportedScheme => "Unsupported or invalid address"
+            .BlockedByReputation => "Navigation blocked for safety"
+            .Protocol => "Invalid server response"
+            .WorkerDisconnected | .Other => "This page could not be loaded"
+        }
+        .HttpErrorStatus { .. } => "Server returned an error"
+        .Content { kind, .. } => match kind {
+            .ContentDecoding => "Could not decode page content"
+            .UnsupportedMediaType => "Unsupported page content type"
+            .ParseFailed => "Could not parse page document"
+        }
+        .PageScript { .. } => "Page script failed during load"
+        .Paint { .. } => "Could not display this page"
+        .RendererLoss { .. } => "This tab encountered a problem"
+    }
+}
+
+/// Human-readable diagnostic summary without exposing raw secrets.
+pub fn NavigationFailure.detail_message(r#self: NavigationFailure) -> str {
+    match r#self {
+        .Network { detail, .. } => detail.clone()
+        .Content { detail, .. } => detail.clone()
+        .PageScript { detail, .. } => detail.clone()
+        .Paint { detail, .. } => detail.clone()
+        .RendererLoss { detail, .. } => detail.clone()
+        .HttpErrorStatus { status, content_type, .. } => {
+            let ct: Option<str> = match content_type {
+                .Some(value) => {
+                    if value.is_empty() {
+                        .None
+                    } else {
+                        .Some(value.clone())
+                    }
+                }
+                .None => .None
+            }
+            let out = "HTTP "
+            std.text.push_u64(mut out, status.to_u64())
+            match ct {
+                .Some(value) => {
+                    out.push(" (")
+                    out.push(value)
+                    out.push(")")
+                }
+                .None => {}
+            }
+            out
+        }
+    }
+}
+
+impl std.Show for NavigationFailure {
+    pub fn show(r#self: NavigationFailure, mut out: str) {
+        out.push(r#self.user_heading())
+        out.push(" (")
+        out.push(r#self.category_str())
+        out.push("): ")
+        out.push(r#self.detail_message())
+    }
+}
+
+/// Unique correlation handle minted by `NavigationCoordinator.begin`.
+///
+/// All IDs are 1-based monotonic `u64` values aligned with `aux-engine/trace@1`.
+@derive(Copy, Eq)
+pub struct NavigationToken {
+    /// Stable 1-based tab identifier (preserved across tab moves).
+    pub tab_id: u64
+    /// Strictly increasing 1-based navigation generation within this tab.
+    pub navigation_generation: u64
+    /// Strictly increasing 1-based network request identifier within this tab.
+    pub request_id: u64
+}
+
+/// Ordered lifecycle stages of a navigation for tracing and debugging.
+@derive(Eq)
+pub enum NavigationStage {
+    /// Main-resource fetch started.
+    FetchStarted {
+        /// HTTP method.
+        method: NavigationMethod
+    }
+    /// HTTP redirect followed (WHATWG Fetch §4.4).
+    Redirected {
+        /// Redacted previous URL.
+        from_redacted: str
+        /// Redacted target URL.
+        to_redacted: str
+        /// 1-based redirect hop number.
+        hop: u8
+    }
+    /// Response headers arrived.
+    ResponseReceived {
+        /// HTTP status code.
+        status: u16
+        /// Response `Content-Type` essence/value if present.
+        content_type: Option<str>
+    }
+    /// Response body content-encoding and charset decoded cleanly.
+    ContentDecoded {
+        /// Decoded HTML byte length.
+        bytes: u64
+    }
+    /// HTML document parsed into the live DOM tree.
+    Parsed
+    /// Navigation won and committed a new document.
+    Committed {
+        /// Newly minted 1-based document identifier.
+        document_id: u64
+    }
+    /// First visible frame painted for the committed document.
+    FirstVisiblePaint {
+        /// Presented frame identifier from the compositor/shell.
+        presented_frame_id: u64
+    }
+    /// In-flight navigation cancelled by stop, Back/Forward, fragment, or close.
+    Cancelled {
+        /// Short machine-readable cancellation reason.
+        reason: str
+    }
+    /// In-flight navigation superseded by a newer generation.
+    Superseded {
+        /// Generation number of the newer navigation that replaced this one.
+        by_generation: u64
+    }
+    /// Navigation terminated with a typed failure.
+    Failed {
+        /// Coarse failure category.
+        category: NavigationFailureCategory
+    }
+}
+
+/// Short machine-readable stage label for `aux-engine/trace@1`.
+pub fn NavigationStage.label(r#self: NavigationStage) -> str {
+    match r#self {
+        .FetchStarted { .. } => "fetch_started"
+        .Redirected { .. } => "redirected"
+        .ResponseReceived { .. } => "response_received"
+        .ContentDecoded { .. } => "content_decoded"
+        .Parsed => "parsed"
+        .Committed { .. } => "committed"
+        .FirstVisiblePaint { .. } => "first_visible_paint"
+        .Cancelled { .. } => "cancelled"
+        .Superseded { .. } => "superseded"
+        .Failed { .. } => "failed"
+    }
+}
+
+/// One monotonic, redacted navigation trace record emitted by
+/// `NavigationCoordinator`.
+@derive(Eq)
+pub struct NavigationTraceEvent {
+    /// Microseconds elapsed since the coordinator's monotonic origin.
+    pub ts_us: u64
+    /// Stable 1-based tab identifier.
+    pub tab_id: u64
+    /// 1-based navigation generation.
+    pub navigation_generation: u64
+    /// 1-based request identifier (`None` for local history / non-request events).
+    pub request_id: Option<u64>
+    /// 1-based committed document identifier (`None` before commit).
+    pub document_id: Option<u64>
+    /// Lifecycle stage.
+    pub stage: NavigationStage
+    /// Redacted URL (userinfo/query/fragment stripped).
+    pub url_redacted: str
+}
+
+/// Why a navigation update or completion was rejected as stale.
+@derive(Eq)
+pub enum StaleNavigation {
+    /// The owning tab has been closed.
+    TabClosed
+    /// The token belongs to a different tab ID.
+    TabMismatch {
+        /// Expected tab ID.
+        expected_tab_id: u64
+        /// Received token tab ID.
+        received_tab_id: u64
+    }
+    /// A newer navigation (or cancellation) superseded this generation.
+    Superseded {
+        /// Current active generation on the coordinator.
+        active_generation: u64
+        /// Stale generation carried by the token.
+        token_generation: u64
+    }
+    /// This generation has already committed (single-winner invariant).
+    AlreadyCommitted {
+        /// Generation that already committed.
+        generation: u64
+    }
+    /// This generation already terminated (failed or cancelled).
+    AlreadyTerminal {
+        /// Generation that already terminated.
+        generation: u64
+    }
+    /// The document ID does not match the currently committed document.
+    StaleDocument {
+        /// Currently committed document ID, if any.
+        active_document_id: Option<u64>
+        /// Stale document ID provided by caller.
+        received_document_id: u64
+    }
+}
+
+impl std.Show for StaleNavigation {
+    pub fn show(r#self: StaleNavigation, mut out: str) {
+        match r#self {
+            .TabClosed => out.push("navigation rejected: tab is closed")
+            .TabMismatch { expected_tab_id, received_tab_id } => {
+                out.push("navigation rejected: token tab_id ")
+                std.text.push_u64(mut out, received_tab_id)
+                out.push(" != ")
+                std.text.push_u64(mut out, expected_tab_id)
+            }
+            .Superseded { active_generation, token_generation } => {
+                out.push("navigation rejected: generation ")
+                std.text.push_u64(mut out, token_generation)
+                out.push(" superseded by ")
+                std.text.push_u64(mut out, active_generation)
+            }
+            .AlreadyCommitted { generation } => {
+                out.push("navigation rejected: generation ")
+                std.text.push_u64(mut out, generation)
+                out.push(" already committed")
+            }
+            .AlreadyTerminal { generation } => {
+                out.push("navigation rejected: generation ")
+                std.text.push_u64(mut out, generation)
+                out.push(" already finished")
+            }
+            .StaleDocument { active_document_id, received_document_id } => {
+                out.push("paint rejected: document ")
+                std.text.push_u64(mut out, received_document_id)
+                out.push(" != active ")
+                match active_document_id {
+                    .Some(id) => std.text.push_u64(mut out, id)
+                    .None => out.push("None")
+                }
+            }
+        }
+    }
+}
+
+/// Whether the user has explicitly confirmed replaying a non-idempotent request.
+@derive(Copy, Eq)
+pub enum RetryConsent {
+    /// Automatic retry or standard reload without explicit resubmit confirmation.
+    Implicit
+    /// User explicitly confirmed resubmission of a `POST`/non-idempotent request.
+    ConfirmedResubmit
+}
+
+/// Result of planning a reload or retry for the active or failed navigation.
+@derive(Eq)
+pub enum RetryPlan {
+    /// Safe to execute immediately (`GET`/`HEAD`, or `POST` with explicit consent).
+    Execute {
+        /// Target URL to request.
+        url: str
+        /// HTTP method to issue.
+        method: NavigationMethod
+        /// Whether this retry replaces a transient error/crash page rather than
+        /// pushing a new history entry.
+        replaces_error_page: bool
+    }
+    /// Must NOT replay automatically — prompt the user before re-sending.
+    RequiresResubmitConsent {
+        /// Target URL of the non-idempotent request.
+        url: str
+        /// Non-idempotent method (`POST`, etc.).
+        method: NavigationMethod
+    }
+}
+
+/// One preserved session history record inside `NavigationCoordinator`.
+@derive(Eq)
+pub struct HistoryEntryRecord {
+    /// Committed document URL.
+    pub url: str
+    /// HTTP method that produced this entry.
+    pub method: NavigationMethod
+    /// Committed document ID when this entry was loaded.
+    pub document_id: u64
+}
+
+/// Receipt returned when a navigation wins and commits.
+@derive(Eq)
+pub struct CommittedNavigation {
+    /// Winning correlation token.
+    pub token: NavigationToken
+    /// Newly minted 1-based document identifier.
+    pub document_id: u64
+    /// Final committed URL after any redirects.
+    pub final_url: str
+    /// HTTP status code (or `200` for local/internal documents).
+    pub status: u16
+    /// HTTP method of the committed navigation.
+    pub method: NavigationMethod
+    /// Current 0-based index into preserved session history.
+    pub history_index: u64
+    /// Trace event recorded for the commit.
+    pub trace_event: NavigationTraceEvent
+}
+
+/// Receipt returned when a navigation fails with a typed `NavigationFailure`.
+@derive(Eq)
+pub struct FailedNavigation {
+    /// Tab ID where the failure occurred.
+    pub tab_id: u64
+    /// Generation that failed.
+    pub navigation_generation: u64
+    /// Request ID if the failure came from a started request.
+    pub request_id: Option<u64>
+    /// Typed failure reason constructed at the source.
+    pub failure: NavigationFailure
+    /// Whether retrying this failed navigation requires explicit resubmit consent.
+    pub requires_resubmit_consent: bool
+    /// Trace event recorded for the failure.
+    pub trace_event: NavigationTraceEvent
+}
+
+/// Structured payload passed to embedder error-page UI hooks.
+@derive(Eq)
+pub struct NavigationErrorView {
+    /// Tab ID displaying the error or crash recovery page.
+    pub tab_id: u64
+    /// Failed navigation generation.
+    pub navigation_generation: u64
+    /// Typed failure reason.
+    pub failure: NavigationFailure
+    /// Whether the retry button must ask for resubmission consent.
+    pub requires_resubmit_consent: bool
+    /// Whether Back navigation is still available from preserved history.
+    pub can_go_back: bool
+}
+
+/// Structured payload when a reload/retry requires explicit form-resubmission consent.
+@derive(Eq)
+pub struct ResubmitPrompt {
+    /// Tab ID requesting confirmation.
+    pub tab_id: u64
+    /// Target URL that would be re-submitted.
+    pub url: str
+    /// Non-idempotent HTTP method.
+    pub method: NavigationMethod
+}
+
+/// Embedder UI hook interface for typed error/crash pages and resubmit prompts.
+///
+/// Spec: Aux Engine SPEC §21 — separates navigation state management in
+/// `ae-embed` from headed shell chrome rendering in `ae-shell`.
+///
+/// Blood adaptation: the Rust `&mut dyn` hook is a generic `H: NavigationErrorHook`
+/// parameter; payloads are owned values rather than borrowed views.
+pub trait NavigationErrorHook {
+    /// Presents a typed error or renderer-crash recovery page for `view`.
+    fn on_navigation_error(mut r#self: Self, view: NavigationErrorView)
+
+    /// Prompts the user before replaying a non-idempotent (`POST`, etc.) request.
+    fn on_resubmit_consent_required(mut r#self: Self, prompt: ResubmitPrompt)
+}
+
+@derive(Copy, Eq)
+priv enum ActiveState {
+    Idle
+    InFlight {
+        generation: u64
+        request_id: u64
+        method: NavigationMethod
+    }
+    Committed {
+        generation: u64
+        document_id: u64
+    }
+    Failed {
+        generation: u64
+    }
+}
+
+@derive(Eq)
+priv struct RetryTarget {
+    url: str
+    method: NavigationMethod
+    replaces_error_page: bool
+}
+
+priv const MAX_TRACE_EVENTS: u64 = 256
+
+/// Per-tab navigation coordinator enforcing single-winner commits, generation
+/// monotonicity, history preservation across errors/crashes, and non-idempotent
+/// retry protection.
+///
+/// Spec: WHATWG HTML §7.4.1–§7.4.2, RFC 9110 §9.2.2.
+pub struct NavigationCoordinator {
+    tab_id: u64
+    origin_us: u64
+    closed: bool
+    generation: u64
+    next_request_id: u64
+    next_document_id: u64
+    active_state: ActiveState
+    active_url: str
+    active_method: NavigationMethod
+    committed_document_id: Option<u64>
+    first_painted_document_id: Option<u64>
+    history: Vec<HistoryEntryRecord>
+    history_index: Option<u64>
+    pending_retry: Option<RetryTarget>
+    last_failure: Option<NavigationFailure>
+    in_renderer_loss: bool
+    trace_enabled: bool
+    trace_log: Vec<NavigationTraceEvent>
+}
+
+/// Creates a coordinator for a tab with a stable 1-based `tab_id`.
+///
+/// If `tab_id == 0`, it is clamped to `1` to uphold 1-based correlation IDs.
+pub fn NavigationCoordinator.new(tab_id: u64) -> NavigationCoordinator {
+    let clamped = if tab_id == 0 { 1 } else { tab_id }
+    NavigationCoordinator {
+        tab_id: clamped
+        origin_us: std.perf.now_ns() / 1000
+        closed: false
+        generation: 0
+        next_request_id: 0
+        next_document_id: 0
+        active_state: ActiveState.Idle
+        active_url: ""
+        active_method: NavigationMethod.Get
+        committed_document_id: .None
+        first_painted_document_id: .None
+        history: Vec.new<HistoryEntryRecord>()
+        history_index: .None
+        pending_retry: .None
+        last_failure: .None
+        in_renderer_loss: false
+        trace_enabled: false
+        trace_log: Vec.new<NavigationTraceEvent>()
+    }
+}
+
+/// Enables or disables in-memory `NavigationTraceEvent` retention
+/// (off by default to match opt-in tracing).
+pub fn NavigationCoordinator.set_trace_enabled(
+    mut r#self: NavigationCoordinator,
+    enabled: bool,
+) {
+    r#self.trace_enabled = enabled
+    if !enabled {
+        r#self.trace_log.clear()
+    }
+}
+
+/// Stable 1-based tab identifier (unchanged when moving a tab between windows).
+pub fn NavigationCoordinator.tab_id(r#self: NavigationCoordinator) -> u64 {
+    r#self.tab_id
+}
+
+/// Current monotonic navigation generation (`0` before the first navigation).
+pub fn NavigationCoordinator.navigation_generation(
+    r#self: NavigationCoordinator,
+) -> u64 {
+    r#self.generation
+}
+
+/// Currently committed 1-based document ID, if any.
+pub fn NavigationCoordinator.committed_document_id(
+    r#self: NavigationCoordinator,
+) -> Option<u64> {
+    r#self.committed_document_id
+}
+
+/// Whether the tab has been closed.
+pub fn NavigationCoordinator.is_closed(r#self: NavigationCoordinator) -> bool {
+    r#self.closed
+}
+
+/// Whether the tab is currently in renderer-loss recovery state.
+pub fn NavigationCoordinator.is_in_renderer_loss(
+    r#self: NavigationCoordinator,
+) -> bool {
+    r#self.in_renderer_loss
+}
+
+/// Last typed failure recorded on this tab (cleared upon a winning commit).
+pub fn NavigationCoordinator.last_failure(
+    r#self: NavigationCoordinator,
+) -> Option<NavigationFailure> {
+    r#self.last_failure.clone()
+}
+
+/// Preserved session history entries (never polluted by transient error/crash pages).
+pub fn NavigationCoordinator.history(
+    r#self: NavigationCoordinator,
+) -> Vec<HistoryEntryRecord> {
+    r#self.history.clone()
+}
+
+/// Current 0-based session history index.
+pub fn NavigationCoordinator.history_index(
+    r#self: NavigationCoordinator,
+) -> Option<u64> {
+    r#self.history_index
+}
+
+/// Whether Back traversal is available in preserved history.
+pub fn NavigationCoordinator.can_go_back(r#self: NavigationCoordinator) -> bool {
+    match r#self.history_index {
+        .Some(idx) => idx > 0
+        .None => false
+    }
+}
+
+/// Whether Forward traversal is available in preserved history.
+pub fn NavigationCoordinator.can_go_forward(r#self: NavigationCoordinator) -> bool {
+    match r#self.history_index {
+        .Some(idx) => idx + 1 < r#self.history.len()
+        .None => false
+    }
+}
+
+/// Retained redacted trace events (populated when `set_trace_enabled(true)`).
+pub fn NavigationCoordinator.trace_events(
+    r#self: NavigationCoordinator,
+) -> Vec<NavigationTraceEvent> {
+    r#self.trace_log.clone()
+}
+
+/// Begins a new navigation, superseding any previously in-flight navigation.
+///
+/// Spec: WHATWG HTML §7.4.2 — starting a new navigation aborts any ongoing
+/// navigation so delayed earlier responses can never commit late.
+pub fn NavigationCoordinator.begin(
+    mut r#self: NavigationCoordinator,
+    url: str,
+    method: NavigationMethod,
+) -> Result<NavigationToken, StaleNavigation> {
+    if r#self.closed {
+        return .Err(StaleNavigation.TabClosed)
+    }
+    let next_gen = r#self.generation.saturating_add(1)
+    match r#self.active_state {
+        .InFlight { generation: prev_gen, request_id: prev_req, .. } => {
+            let prev_url = r#self.active_url.clone()
+            let _ = r#self.push_trace(
+                prev_gen,
+                .Some(prev_req),
+                .None,
+                NavigationStage.Superseded { by_generation: next_gen },
+                prev_url,
+            )
+        }
+        _ => {}
+    }
+    r#self.generation = next_gen
+    r#self.next_request_id = r#self.next_request_id.saturating_add(1)
+    let request_id = r#self.next_request_id
+    r#self.active_state = ActiveState.InFlight {
+        generation: r#self.generation
+        request_id: request_id
+        method: method
+    }
+    r#self.active_url = url.clone()
+    r#self.active_method = method
+    let _ = r#self.push_trace(
+        r#self.generation,
+        .Some(request_id),
+        .None,
+        NavigationStage.FetchStarted { method: method },
+        url,
+    )
+    .Ok(NavigationToken {
+        tab_id: r#self.tab_id
+        navigation_generation: r#self.generation
+        request_id: request_id
+    })
+}
+
+/// Cancels any active in-flight navigation (Stop, Back/Forward, fragment nav).
+///
+/// Bumps `navigation_generation` so any racing async completion is guaranteed
+/// to be rejected as `StaleNavigation.Superseded`.
+pub fn NavigationCoordinator.cancel_active(
+    mut r#self: NavigationCoordinator,
+    reason: str,
+) {
+    if r#self.closed {
+        return
+    }
+    match r#self.active_state {
+        .InFlight { generation, request_id, .. } => {
+            let url = r#self.active_url.clone()
+            let _ = r#self.push_trace(
+                generation,
+                .Some(request_id),
+                .None,
+                NavigationStage.Cancelled { reason: reason.clone() },
+                url,
+            )
+            r#self.generation = r#self.generation.saturating_add(1)
+            r#self.active_state = ActiveState.Idle
+        }
+        _ => {}
+    }
+}
+
+/// Marks the tab closed, cancelling any in-flight navigation and rejecting
+/// all future commits, stage updates, failures, or paints.
+pub fn NavigationCoordinator.mark_tab_closed(
+    mut r#self: NavigationCoordinator,
+) {
+    if r#self.closed {
+        return
+    }
+    r#self.cancel_active("tab_closed")
+    r#self.closed = true
+    r#self.generation = r#self.generation.saturating_add(1)
+}
+
+/// Validates `token` and records an intermediate navigation stage
+/// (`Redirected`, `ResponseReceived`, `ContentDecoded`, `Parsed`).
+pub fn NavigationCoordinator.accept_stage(
+    mut r#self: NavigationCoordinator,
+    token: NavigationToken,
+    stage: NavigationStage,
+    url: str,
+) -> Result<NavigationTraceEvent, StaleNavigation> {
+    let _ = match r#self.validate_in_flight(token) {
+        .Ok(method) => method
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.push_trace(
+        token.navigation_generation,
+        .Some(token.request_id),
+        .None,
+        stage,
+        url,
+    ))
+}
+
+/// Atomically commits the winning navigation for `token`.
+///
+/// Enforces the single-winner invariant:
+/// - Rejects any superseded, cancelled, mismatched, or closed-tab token.
+/// - Rejects any duplicate commit attempt for the same generation.
+/// - Updates session history (truncating forward entries after the current
+///   index per WHATWG HTML §7.4.1, unless replacing an error/crash page for
+///   the same URL).
+pub fn NavigationCoordinator.commit(
+    mut r#self: NavigationCoordinator,
+    token: NavigationToken,
+    final_url: str,
+    status: u16,
+    method: NavigationMethod,
+) -> Result<CommittedNavigation, StaleNavigation> {
+    match r#self.validate_in_flight(token) {
+        .Ok(value) => {
+            let _ = value
+        }
+        .Err(error) => return .Err(error)
+    }
+    r#self.next_document_id = r#self.next_document_id.saturating_add(1)
+    let document_id = r#self.next_document_id
+    r#self.active_state = ActiveState.Committed {
+        generation: token.navigation_generation
+        document_id: document_id
+    }
+    r#self.committed_document_id = .Some(document_id)
+    r#self.first_painted_document_id = .None
+    r#self.last_failure = .None
+    r#self.in_renderer_loss = false
+    r#self.pending_retry = .None
+    r#self.active_url = final_url.clone()
+    r#self.active_method = method
+
+    let entry = HistoryEntryRecord {
+        url: final_url.clone()
+        method: method
+        document_id: document_id
+    }
+    let history_index: u64 = match r#self.history_index {
+        .Some(idx) => {
+            let same = match r#self.history.get_cloned(idx) {
+                .Some(current) => current.url == final_url
+                .None => false
+            }
+            if same {
+                r#self.history[idx] = entry
+                idx
+            } else {
+                r#self.history = r#self.history.slice(0, idx + 1)
+                r#self.history.push(entry)
+                idx + 1
+            }
+        }
+        .None => {
+            r#self.history.push(entry)
+            0
+        }
+    }
+    r#self.history_index = .Some(history_index)
+
+    let trace_event = r#self.push_trace(
+        token.navigation_generation,
+        .Some(token.request_id),
+        .Some(document_id),
+        NavigationStage.Committed { document_id: document_id },
+        final_url.clone(),
+    )
+    .Ok(CommittedNavigation {
+        token: token
+        document_id: document_id
+        final_url: final_url.clone()
+        status: status
+        method: method
+        history_index: history_index
+        trace_event: trace_event
+    })
+}
+
+/// Traverses preserved session history (Back `-1` or Forward `+1`),
+/// cancelling any in-flight navigation and committing the target entry
+/// without truncating history.
+pub fn NavigationCoordinator.traverse_history(
+    mut r#self: NavigationCoordinator,
+    delta: i64,
+) -> Result<Option<CommittedNavigation>, StaleNavigation> {
+    if r#self.closed {
+        return .Err(StaleNavigation.TabClosed)
+    }
+    let current = match r#self.history_index {
+        .Some(value) => value
+        .None => return .Ok(.None)
+    }
+    let target_index: u64 = if delta < 0 {
+        let back = (-delta).to_u64()
+        if current < back {
+            return .Ok(.None)
+        }
+        current - back
+    } else {
+        let forward = delta.to_u64()
+        let target = current + forward
+        if target >= r#self.history.len() {
+            return .Ok(.None)
+        }
+        target
+    }
+    if target_index >= r#self.history.len() {
+        return .Ok(.None)
+    }
+    r#self.cancel_active("history_traversal")
+    r#self.generation = r#self.generation.saturating_add(1)
+    r#self.next_request_id = r#self.next_request_id.saturating_add(1)
+    r#self.next_document_id = r#self.next_document_id.saturating_add(1)
+    let token = NavigationToken {
+        tab_id: r#self.tab_id
+        navigation_generation: r#self.generation
+        request_id: r#self.next_request_id
+    }
+    let document_id = r#self.next_document_id
+    let target = match r#self.history.get_cloned(target_index) {
+        .Some(value) => value
+        .None => return .Ok(.None)
+    }
+    let updated = target.clone()
+    updated.document_id = document_id
+    r#self.history[target_index] = updated
+    r#self.history_index = .Some(target_index)
+    r#self.active_state = ActiveState.Committed {
+        generation: token.navigation_generation
+        document_id: document_id
+    }
+    r#self.committed_document_id = .Some(document_id)
+    r#self.first_painted_document_id = .None
+    r#self.last_failure = .None
+    r#self.in_renderer_loss = false
+    r#self.pending_retry = .None
+    r#self.active_url = target.url.clone()
+    r#self.active_method = target.method
+
+    let trace_event = r#self.push_trace(
+        token.navigation_generation,
+        .Some(token.request_id),
+        .Some(document_id),
+        NavigationStage.Committed { document_id: document_id },
+        target.url.clone(),
+    )
+    .Ok(.Some(CommittedNavigation {
+        token: token
+        document_id: document_id
+        final_url: target.url.clone()
+        status: 200
+        method: target.method
+        history_index: target_index
+        trace_event: trace_event
+    }))
+}
+
+/// Records the first visible paint for `document_id`.
+///
+/// Rejects stale paints belonging to an older/superseded document or a
+/// closed tab.
+pub fn NavigationCoordinator.record_first_visible_paint(
+    mut r#self: NavigationCoordinator,
+    document_id: u64,
+    presented_frame_id: u64,
+) -> Result<NavigationTraceEvent, StaleNavigation> {
+    if r#self.closed {
+        return .Err(StaleNavigation.TabClosed)
+    }
+    if r#self.committed_document_id != .Some(document_id) {
+        return .Err(StaleNavigation.StaleDocument {
+            active_document_id: r#self.committed_document_id
+            received_document_id: document_id
+        })
+    }
+    r#self.first_painted_document_id = .Some(document_id)
+    let url = r#self.active_url.clone()
+    .Ok(r#self.push_trace(
+        r#self.generation,
+        .None,
+        .Some(document_id),
+        NavigationStage.FirstVisiblePaint {
+            presented_frame_id: presented_frame_id
+        },
+        url,
+    ))
+}
+
+/// Whether the currently committed document has recorded a first visible paint.
+pub fn NavigationCoordinator.has_first_visible_paint(
+    r#self: NavigationCoordinator,
+) -> bool {
+    r#self.committed_document_id.is_some()
+        && r#self.committed_document_id == r#self.first_painted_document_id
+}
+
+/// Records a typed `NavigationFailure` for an in-flight `token`.
+///
+/// Preserves the tab's existing session history stack untouched so Back
+/// continues to return to the last good document instead of an `about:error`
+/// entry. Also stores the retry target + method so non-idempotent requests
+/// require consent before replay.
+pub fn NavigationCoordinator.fail(
+    mut r#self: NavigationCoordinator,
+    token: NavigationToken,
+    failure: NavigationFailure,
+) -> Result<FailedNavigation, StaleNavigation> {
+    let method = match r#self.validate_in_flight(token) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    r#self.active_state = ActiveState.Failed {
+        generation: token.navigation_generation
+    }
+    let category = failure.category()
+    let failed_url = failure.url()
+    r#self.in_renderer_loss = failure.is_renderer_loss()
+    r#self.pending_retry = .Some(RetryTarget {
+        url: failed_url.clone()
+        method: method
+        replaces_error_page: true
+    })
+    r#self.last_failure = .Some(failure.clone())
+    let trace_event = r#self.push_trace(
+        token.navigation_generation,
+        .Some(token.request_id),
+        .None,
+        NavigationStage.Failed { category: category },
+        failed_url.clone(),
+    )
+    .Ok(FailedNavigation {
+        tab_id: r#self.tab_id
+        navigation_generation: token.navigation_generation
+        request_id: .Some(token.request_id)
+        failure: failure.clone()
+        requires_resubmit_consent: method.requires_resubmit_consent()
+        trace_event: trace_event
+    })
+}
+
+/// Records an asynchronous renderer process crash/exit outside of a fetch.
+///
+/// Cancels any in-flight navigation, preserves session history, enters
+/// renderer-loss recovery state, and records the last active URL + method
+/// for safe recovery via `plan_retry`.
+pub fn NavigationCoordinator.record_renderer_loss(
+    mut r#self: NavigationCoordinator,
+    url: str,
+    detail: str,
+) -> FailedNavigation {
+    r#self.cancel_active("renderer_loss")
+    r#self.generation = r#self.generation.saturating_add(1)
+    let target_url = if url.is_empty() {
+        r#self.active_url.clone()
+    } else {
+        url.clone()
+    }
+    let method = r#self.active_method
+    let failure = NavigationFailure.RendererLoss {
+        url: target_url.clone()
+        detail: detail.clone()
+    }
+    r#self.active_state = ActiveState.Failed {
+        generation: r#self.generation
+    }
+    r#self.in_renderer_loss = true
+    r#self.pending_retry = .Some(RetryTarget {
+        url: target_url.clone()
+        method: method
+        replaces_error_page: true
+    })
+    r#self.last_failure = .Some(failure.clone())
+    let trace_event = r#self.push_trace(
+        r#self.generation,
+        .None,
+        r#self.committed_document_id,
+        NavigationStage.Failed {
+            category: NavigationFailureCategory.RendererLoss
+        },
+        target_url.clone(),
+    )
+    FailedNavigation {
+        tab_id: r#self.tab_id
+        navigation_generation: r#self.generation
+        request_id: .None
+        failure: failure
+        requires_resubmit_consent: method.requires_resubmit_consent()
+        trace_event: trace_event
+    }
+}
+
+/// Computes a safe `RetryPlan` for Reload / Retry on this tab.
+///
+/// Spec: RFC 9110 §9.2.2 — non-idempotent requests (`POST`, etc.) return
+/// `RetryPlan.RequiresResubmitConsent` when `consent == RetryConsent.Implicit`,
+/// and only return `RetryPlan.Execute` once the caller supplies
+/// `RetryConsent.ConfirmedResubmit`.
+pub fn NavigationCoordinator.plan_retry(
+    r#self: NavigationCoordinator,
+    consent: RetryConsent,
+) -> Option<RetryPlan> {
+    if r#self.closed {
+        return .None
+    }
+    let target = match r#self.pending_retry {
+        .Some(retry) => retry.clone()
+        .None => {
+            match r#self.history_index {
+                .Some(index) => {
+                    match r#self.history.get_cloned(index) {
+                        .Some(entry) => RetryTarget {
+                            url: entry.url.clone()
+                            method: entry.method
+                            replaces_error_page: false
+                        }
+                        .None => {
+                            if r#self.active_url.is_empty() {
+                                return .None
+                            }
+                            RetryTarget {
+                                url: r#self.active_url.clone()
+                                method: r#self.active_method
+                                replaces_error_page: false
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    if r#self.active_url.is_empty() {
+                        return .None
+                    }
+                    RetryTarget {
+                        url: r#self.active_url.clone()
+                        method: r#self.active_method
+                        replaces_error_page: false
+                    }
+                }
+            }
+        }
+    }
+    if target.method.requires_resubmit_consent()
+        && consent != RetryConsent.ConfirmedResubmit
+    {
+        return .Some(RetryPlan.RequiresResubmitConsent {
+            url: target.url.clone()
+            method: target.method
+        })
+    }
+    .Some(RetryPlan.Execute {
+        url: target.url.clone()
+        method: target.method
+        replaces_error_page: target.replaces_error_page
+    })
+}
+
+/// Invokes `hook` for the current failure state, if any.
+pub fn NavigationCoordinator.notify_error_hook<H: NavigationErrorHook>(
+    r#self: NavigationCoordinator,
+    mut hook: H,
+) {
+    match r#self.last_failure {
+        .Some(failure) => {
+            let requires_resubmit_consent = match r#self.pending_retry {
+                .Some(retry) => retry.method.requires_resubmit_consent()
+                .None => false
+            }
+            hook.on_navigation_error(NavigationErrorView {
+                tab_id: r#self.tab_id
+                navigation_generation: r#self.generation
+                failure: failure.clone()
+                requires_resubmit_consent: requires_resubmit_consent
+                can_go_back: r#self.can_go_back()
+            })
+        }
+        .None => {}
+    }
+}
+
+/// Evaluates `plan_retry` and invokes `hook` when explicit resubmission
+/// consent is required.
+pub fn NavigationCoordinator.plan_retry_with_hook<H: NavigationErrorHook>(
+    r#self: NavigationCoordinator,
+    consent: RetryConsent,
+    mut hook: H,
+) -> Option<RetryPlan> {
+    let plan = match r#self.plan_retry(consent) {
+        .Some(value) => value
+        .None => return .None
+    }
+    match plan {
+        .RequiresResubmitConsent { url, method } => {
+            hook.on_resubmit_consent_required(ResubmitPrompt {
+                tab_id: r#self.tab_id
+                url: url.clone()
+                method: method
+            })
+        }
+        _ => {}
+    }
+    .Some(plan)
+}
+
+priv fn NavigationCoordinator.validate_in_flight(
+    r#self: NavigationCoordinator,
+    token: NavigationToken,
+) -> Result<NavigationMethod, StaleNavigation> {
+    if r#self.closed {
+        return .Err(StaleNavigation.TabClosed)
+    }
+    if token.tab_id != r#self.tab_id {
+        return .Err(StaleNavigation.TabMismatch {
+            expected_tab_id: r#self.tab_id
+            received_tab_id: token.tab_id
+        })
+    }
+    if token.navigation_generation != r#self.generation {
+        return .Err(StaleNavigation.Superseded {
+            active_generation: r#self.generation
+            token_generation: token.navigation_generation
+        })
+    }
+    match r#self.active_state {
+        .InFlight { generation, request_id, method } => {
+            if generation == token.navigation_generation
+                && request_id == token.request_id
+            {
+                return .Ok(method)
+            }
+        }
+        .Committed { generation, .. } => {
+            return .Err(StaleNavigation.AlreadyCommitted {
+                generation: generation
+            })
+        }
+        .Failed { generation } => {
+            return .Err(StaleNavigation.AlreadyTerminal {
+                generation: generation
+            })
+        }
+        .Idle => {}
+    }
+    .Err(StaleNavigation.Superseded {
+        active_generation: r#self.generation
+        token_generation: token.navigation_generation
+    })
+}
+
+priv fn NavigationCoordinator.push_trace(
+    mut r#self: NavigationCoordinator,
+    navigation_generation: u64,
+    request_id: Option<u64>,
+    document_id: Option<u64>,
+    stage: NavigationStage,
+    url: str,
+) -> NavigationTraceEvent {
+    let now = std.perf.now_ns() / 1000
+    let ts_us = if now >= r#self.origin_us {
+        now - r#self.origin_us
+    } else {
+        0
+    }
+    let event = NavigationTraceEvent {
+        ts_us: ts_us
+        tab_id: r#self.tab_id
+        navigation_generation: navigation_generation
+        request_id: request_id
+        document_id: document_id
+        stage: stage.clone()
+        url_redacted: redact_url_for_trace(url)
+    }
+    if r#self.trace_enabled {
+        if r#self.trace_log.len() >= MAX_TRACE_EVENTS {
+            let drop_count = r#self.trace_log.len() + 1 - MAX_TRACE_EVENTS
+            r#self.trace_log = r#self
+                .trace_log
+                .slice(drop_count, r#self.trace_log.len())
+        }
+        r#self.trace_log.push(event.clone())
+    }
+    event
+}
+
+// --- Ported unit tests from crates/ae-embed/src/navigation.rs -----------------
+
+priv struct RecordingHook {
+    errors: Vec<(str, bool, bool)>
+    prompts: Vec<(str, NavigationMethod)>
+}
+
+fn RecordingHook.new() -> RecordingHook {
+    RecordingHook {
+        errors: Vec.new<(str, bool, bool)>()
+        prompts: Vec.new<(str, NavigationMethod)>()
+    }
+}
+
+impl NavigationErrorHook for RecordingHook {
+    fn on_navigation_error(mut r#self: RecordingHook, view: NavigationErrorView) {
+        r#self.errors.push((
+            view.failure.category_str(),
+            view.requires_resubmit_consent,
+            view.can_go_back
+        ))
+    }
+
+    fn on_resubmit_consent_required(
+        mut r#self: RecordingHook,
+        prompt: ResubmitPrompt,
+    ) {
+        r#self.prompts.push((prompt.url.clone(), prompt.method))
+    }
+}
+
+test "delayed_a_followed_by_fast_b_guarantees_single_winner_and_rejects_late_a" {
+    let coord = NavigationCoordinator.new(1)
+    coord.set_trace_enabled(true)
+
+    let token_a = match coord.begin("https://slow.example/a?secret=1", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let token_b = match coord.begin("https://fast.example/b", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert token_b.navigation_generation == 2
+
+    // Fast B wins and commits cleanly.
+    let committed = match coord.commit(
+        token_b,
+        "https://fast.example/b",
+        200,
+        NavigationMethod.Get,
+    ) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert committed.document_id == 1
+
+    // Duplicate commit on B is rejected.
+    assert coord.commit(
+        token_b,
+        "https://fast.example/b",
+        200,
+        NavigationMethod.Get,
+    ) == .Err(StaleNavigation.AlreadyCommitted { generation: 2 })
+
+    // Delayed A arriving late (either succeeding or failing) is rejected.
+    assert coord.commit(
+        token_a,
+        "https://slow.example/a",
+        200,
+        NavigationMethod.Get,
+    ) == .Err(StaleNavigation.Superseded {
+        active_generation: 2
+        token_generation: 1
+    })
+    assert coord.fail(
+        token_a,
+        NavigationFailure.Network {
+            kind: NetworkFailureKind.Timeout(TimeoutStageKind.Total)
+            url: "https://slow.example/a"
+            detail: "timed out"
+        },
+    ) == .Err(StaleNavigation.Superseded {
+        active_generation: 2
+        token_generation: 1
+    })
+    assert coord.history().len() == 1
+    assert coord.history()[0].url == "https://fast.example/b"
+    assert coord.last_failure().is_none()
+
+    // Trace recorded supersession with redacted query.
+    let traces = coord.trace_events()
+    let found = false
+    for ev in traces {
+        match ev.stage {
+            .Superseded { by_generation } => {
+                if by_generation == 2
+                    && ev.url_redacted == "https://slow.example/a?[redacted]"
+                {
+                    found = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert found
+}
+
+test "non_idempotent_post_requires_consent_before_replay_and_preserves_history" {
+    let coord = NavigationCoordinator.new(2)
+    let t1 = match coord.begin("https://shop.example/cart", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert coord.commit(t1, "https://shop.example/cart", 200, NavigationMethod.Get).is_ok()
+
+    let t2 = match coord.begin("https://shop.example/checkout", NavigationMethod.Post) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let failed = match coord.fail(
+        t2,
+        NavigationFailure.Network {
+            kind: NetworkFailureKind.OfflineOrUnreachable
+            url: "https://shop.example/checkout"
+            detail: "connection reset"
+        },
+    ) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert failed.requires_resubmit_consent
+
+    // History still points cleanly at `/cart` (never polluted by `about:error`).
+    assert coord.history().len() == 1
+    assert coord.history()[0].url == "https://shop.example/cart"
+
+    let hook = RecordingHook.new()
+    coord.notify_error_hook(mut hook)
+    assert hook.errors.len() == 1
+    assert hook.errors[0].0 == "network"
+    assert hook.errors[0].1
+    assert !hook.errors[0].2
+
+    // Implicit reload MUST refuse auto-replay and trigger resubmit prompt.
+    let plan = coord.plan_retry_with_hook(RetryConsent.Implicit, mut hook)
+    assert plan == .Some(RetryPlan.RequiresResubmitConsent {
+        url: "https://shop.example/checkout"
+        method: NavigationMethod.Post
+    })
+    assert hook.prompts.len() == 1
+    assert hook.prompts[0].0 == "https://shop.example/checkout"
+    assert hook.prompts[0].1 == NavigationMethod.Post
+
+    // Explicit confirmation permits replay.
+    assert coord.plan_retry(RetryConsent.ConfirmedResubmit) == .Some(RetryPlan.Execute {
+        url: "https://shop.example/checkout"
+        method: NavigationMethod.Post
+        replaces_error_page: true
+    })
+}
+
+test "typed_failure_never_confuses_url_words_with_renderer_loss" {
+    // A network error on `https://kernel.org/renderer/channel` is strictly
+    // `Network`, NEVER `RendererLoss`.
+    let net_err = NavigationFailure.Network {
+        kind: NetworkFailureKind.OfflineOrUnreachable
+        url: "https://kernel.org/renderer/channel"
+        detail: "DNS failed for kernel.org/renderer/channel"
+    }
+    assert !net_err.is_renderer_loss()
+    assert net_err.category() == NavigationFailureCategory.Network
+    assert net_err.category_str() == "network"
+
+    let crash = NavigationFailure.RendererLoss {
+        url: "https://example.com/"
+        detail: "renderer pid=42 exited with status 11"
+    }
+    assert crash.is_renderer_loss()
+    assert crash.category() == NavigationFailureCategory.RendererLoss
+    assert crash.category_str() == "renderer_loss"
+
+    let decode = NavigationFailure.Content {
+        kind: ContentFailureKind.ContentDecoding
+        url: "https://example.com/bad.html"
+        detail: "gzip decode failed"
+    }
+    assert !decode.is_renderer_loss()
+    assert decode.category_str() == "content"
+}
+
+test "history_traversal_cancellation_and_tab_closure_block_late_updates" {
+    let coord = NavigationCoordinator.new(7)
+    let t1 = match coord.begin("https://example.com/1", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let c1 = match coord.commit(t1, "https://example.com/1", 200, NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert coord.record_first_visible_paint(c1.document_id, 10).is_ok()
+    assert coord.has_first_visible_paint()
+
+    let t2 = match coord.begin("https://example.com/2", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let c2 = match coord.commit(t2, "https://example.com/2", 200, NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    // Stale paint for document 1 is rejected once document 2 committed.
+    assert coord.record_first_visible_paint(c1.document_id, 11) == .Err(
+        StaleNavigation.StaleDocument {
+            active_document_id: .Some(c2.document_id)
+            received_document_id: c1.document_id
+        },
+    )
+
+    // Start a 3rd load, then press Back before it arrives.
+    let t3 = match coord.begin("https://example.com/3", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match coord.traverse_history(-1) {
+        .Ok(.Some(value)) => assert value.final_url == "https://example.com/1"
+        _ => assert false
+    }
+    assert coord.can_go_forward()
+    // Late response from t3 is rejected.
+    match coord.commit(t3, "https://example.com/3", 200, NavigationMethod.Get) {
+        .Err(StaleNavigation.Superseded { .. }) => {}
+        _ => assert false
+    }
+
+    // Closing the tab blocks any subsequent begin/commit/paint.
+    let t4 = match coord.begin("https://example.com/4", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    coord.mark_tab_closed()
+    assert coord.commit(t4, "https://example.com/4", 200, NavigationMethod.Get)
+        == .Err(StaleNavigation.TabClosed)
+    assert coord.begin("https://example.com/5", NavigationMethod.Get)
+        == .Err(StaleNavigation.TabClosed)
+}
+
+test "renderer_loss_preserves_history_and_recovers_cleanly" {
+    let coord = NavigationCoordinator.new(3)
+    let t1 = match coord.begin("https://example.com/a", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert coord.commit(t1, "https://example.com/a", 200, NavigationMethod.Get).is_ok()
+    let t2 = match coord.begin("https://example.com/b", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert coord.commit(t2, "https://example.com/b", 200, NavigationMethod.Get).is_ok()
+
+    let loss = coord.record_renderer_loss(
+        "https://example.com/b",
+        "renderer exited: SIGSEGV",
+    )
+    assert loss.failure.is_renderer_loss()
+    assert coord.is_in_renderer_loss()
+    assert coord.can_go_back()
+    assert coord.history().len() == 2
+
+    // Retry plan for GET executes immediately and replaces the crash page.
+    assert coord.plan_retry(RetryConsent.Implicit) == .Some(RetryPlan.Execute {
+        url: "https://example.com/b"
+        method: NavigationMethod.Get
+        replaces_error_page: true
+    })
+    let t_rec = match coord.begin("https://example.com/b", NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let recovered = match coord.commit(t_rec, "https://example.com/b", 200, NavigationMethod.Get) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert !coord.is_in_renderer_loss()
+    assert coord.last_failure().is_none()
+    assert recovered.final_url == "https://example.com/b"
+    assert coord.history().len() == 2
+}
+
+test "trace_url_redaction_strips_sensitive_components" {
+    assert redact_url_for_trace("https://alice:hunter2@example.com:8443/pay?token=abc#sec")
+        == "https://example.com:8443/pay?[redacted]#[redacted]"
+    assert redact_url_for_trace("https://example.com/docs")
+        == "https://example.com/docs"
+    assert redact_url_for_trace("file:///var/docs/private/report.html")
+        == "file://[redacted]/report.html"
+    assert redact_url_for_trace("data:text/html;base64,PHNjcmlwdD4=")
+        == "data:text/html;[redacted]"
+    assert redact_url_for_trace("about:newtab?foo=bar") == "about:newtab"
+}
