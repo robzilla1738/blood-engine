@@ -1,11 +1,15 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **342 tests** (342 passed in `blood test crates/ae-net`).
-T123 adds real HTTP proxy transport support to `HttpClient` (plain HTTP
-absolute-form forwarding and HTTPS CONNECT tunneling with Basic proxy auth,
-typed proxy errors, bypass rules, proxy-aware `ConnectionKey` identities, and
-`ResolverOptions.doh_proxy` DoH routing); see the T123 section below.
+coverage, and now runs **349 tests** (349 passed in `blood test crates/ae-net`).
+T127 adds SOCKS5 proxy transport support (RFC 1928/1929 no-auth and
+username/password auth over CONNECT tunnels for plain HTTP, HTTPS, and DoH),
+`socks5://`/`socks5h://` proxy URL parsing, and IPv4 CIDR / port-wildcard bypass
+rules; see the T127 section below. T123 adds real HTTP proxy transport support
+to `HttpClient` (plain HTTP absolute-form forwarding and HTTPS CONNECT tunneling
+with Basic proxy auth, typed proxy errors, bypass rules, proxy-aware
+`ConnectionKey` identities, and `ResolverOptions.doh_proxy` DoH routing); see
+the T123 section below.
 T119 adds OCSP request `requestorName` encoding, OCSP response nonce
 extraction/echo/freshness verification and verified fetch helpers, per-plan TLS
 config wiring (`X509RevocationRefreshPlan.with_client_config` and
@@ -678,6 +682,49 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   and bypass/PAC helper units; and DoH-over-proxy loopback resolution (two
   queries over two CONNECT tunnels with proxy auth). All loopback only.
 
+## Implemented in T127
+
+### SOCKS5 proxy transport and bypass refinements
+- `ProxySettings.from_url` now accepts `socks5://` and `socks5h://` URLs
+  (default port 1080, percent-decoded userinfo, IPv6 bracket support) in
+  addition to `http://`; `socks5h` and `socks5` both send the target hostname
+  to the proxy (remote resolution). Added `ProxySettings.socks5(host, port)`.
+  `ProxySettings.identity()` already produced `socks5://` identities including
+  endpoint, username, and hashed credentials; it is now used for pool keys and
+  redirects.
+- `HttpClient` now implements the client half of RFC 1928/1929 in
+  `connect_socks5_tunnel`: TCP connect to the proxy under the connect-stage
+  timeout; greeting offers no-auth plus username/password when credentials are
+  configured; validates the selected method (`0x00` no-auth, `0x02`
+  username/password, `0xFF` -> `SocksFailure(0xFF)`, unsupported methods ->
+  `SocksFailure(method)`); performs RFC 1929 auth and maps nonzero status to
+  `SocksFailure(status)`; sends CONNECT for the target hostname/IPv4/IPv6 and
+  port; parses the reply (`REP != 0` -> `SocksFailure(rep)`, truncated or
+  malformed replies -> `MalformedResponse`); all handshake reads/writes are
+  bounded by the connect budget and timeouts surface as `Timeout(Connect)`.
+  After the tunnel is established, plain HTTP uses origin-form request targets
+  with no `Proxy-Authorization` header, and HTTPS runs the existing TLS/HTTP
+  stack over the tunnel (ALPN `h3` filtered when a proxy is active).
+- Pool keys isolate SOCKS5 proxies by identity (endpoint + username + auth
+  digest), redirects recompute bypass/proxy selection per hop, and
+  `ResolverOptions.doh_proxy` accepts SOCKS5 settings so DoH resolves over
+  SOCKS5 CONNECT tunnels.
+- Bypass rules add IPv4 CIDR entries (`10.0.0.0/8`, prefix 0–32, IPv4 literal
+  hosts only) and port wildcards (`host:*`, leading-dot domain `:*`, and
+  `*:port`), in addition to exact host, `host:port`, domain suffix, and `*`.
+- Loopback tests (`proxy_tests.blood`, `proxy_test_server.blood`,
+  `dns_loopback_tests.blood`, `proxy.blood`) add a deterministic SOCKS5 test
+  server (relay, method rejection, CONNECT failure reply, malformed/truncated
+  method reply, stall) and cover: plain HTTP via SOCKS5 origin-form tunnel
+  with host/port/request assertions; HTTPS via SOCKS5 tunnel with userpass auth
+  to the pinned-coverage TLS fixture; auth failure (`SocksFailure(1)`), method
+  rejection (`SocksFailure(0xFF)`), CONNECT failure (`SocksFailure(5)`),
+  malformed reply (`MalformedResponse`), stalled handshake
+  (`Timeout(Connect)`); bypass direct fetch; per-hop redirect with bypass;
+  proxied/direct pool separation; `socks5://`/`socks5h://` URL/identity/PAC
+  units; CIDR/port-wildcard bypass units; and DoH over SOCKS5 (two queries
+  over two tunnels). All loopback only; no external network.
+
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
@@ -775,15 +822,20 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   loopback-tested GET and pinned-config POST over protected QUIC). T123 adds
   HTTP proxy support for `HttpClient` and opt-in `ResolverOptions.doh_proxy`
   DoH routing through `HttpClient` over CONNECT tunnels (loopback-tested with
-  Basic proxy auth); HTTP/3/QUIC through a proxy (MASQUE/CONNECT-UDP) is not
-  implemented and DoH with `doh_proxy` falls back to the TCP CONNECT path with
-  `h2`/`http/1.1`, bypassing the custom HTTP/1.1 DoH `doh_resume` path. Proxy
-  transport supports only HTTP proxies (`https://` proxy URLs rejected), only
-  Basic proxy auth (no Digest/NTLM/Negotiate), no PAC fetching or in-client
+  Basic proxy auth); T127 extends the same transport to SOCKS5 proxies
+  (`socks5://`/`socks5h://`, RFC 1928 no-auth and RFC 1929 userpass) for plain
+  HTTP, HTTPS, and DoH (loopback-tested), and adds IPv4 CIDR and
+  `host:*`/`*:port` bypass rules. HTTP/3/QUIC through a proxy
+  (MASQUE/CONNECT-UDP) is not implemented and DoH with `doh_proxy` still falls
+  back to the TCP CONNECT path with `h2`/`http/1.1`, bypassing the custom
+  HTTP/1.1 DoH `doh_resume` path. Proxy transport supports only HTTP (not
+  `https://`) proxy URLs, only HTTP Basic proxy auth for HTTP proxies (no
+  Digest/NTLM/Negotiate), and only SOCKS5 CONNECT with no-auth or
+  username/password auth (no GSSAPI, BIND, or UDP ASSOCIATE); CIDR bypass
+  supports IPv4 only (no IPv6 CIDR). There is no PAC fetching or in-client
   `PacEvaluator` invocation (only `ProxySettings.from_pac_result` parsing of a
-  host-provided result), no CIDR/port-wildcard bypass rules, and SOCKS5 config
-  returns typed `UnsupportedScheme("socks5")`. DoT, DoQ, and plaintext resolver
-  transports have no proxy option. Plain HTTP proxy 407 responses are returned
+  host-provided result). DoT, DoQ, and plaintext resolver transports have no
+  proxy option. Plain HTTP proxy 407 responses are returned
   as normal HTTP responses with status 407; only CONNECT non-2xx statuses are
   surfaced as `ClientError.Proxy(ProxyError.HttpStatus)`. The direct HTTP/1.1
   DoH path still opens a new TLS connection per query. DoH `Content-Encoding`
@@ -811,7 +863,7 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net` (uncached): 342 executed, 342 passed
+- `blood test crates/ae-net` (uncached): 349 executed, 349 passed
 - `blood lint crates/ae-net`: 0 warnings, 0 errors (advice findings only)
 - `blood check` workspace: clean
 - Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
