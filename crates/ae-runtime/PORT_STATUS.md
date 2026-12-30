@@ -24,7 +24,7 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 | `src/dom/replaced.rs` | `dom/replaced.blood` | Image sniff/decode, data URLs, intrinsic sizing and `ReplacedElement`; all 16 unit tests ported. |
 | `src/dom/selectors.rs` | `dom/selectors.blood` | Selector query adapter over `ae-style`/`ae-css`; unit tests ported. |
 | `src/dom/style_element.rs` | `dom/style_element.blood` | Live `ae.dom.Document` element projection onto `ae.style.Element`; unit tests ported. |
-| `src/dom/stylesheets.rs`, `src/dom/stylesheets/imports.rs` | `dom/stylesheets.blood`, `dom/stylesheets/imports.blood` | Stylesheet collection, loader abstraction, media, imports, color profiles; tests ported plus `color_profile_sources` and `apply_color_profiles_from_bytes` for capability-holding loaders. |
+| `src/dom/stylesheets.rs`, `src/dom/stylesheets/imports.rs` | `dom/stylesheets.blood`, `dom/stylesheets/imports.blood` | Stylesheet collection, loader abstraction, media, imports, color profiles; tests ported plus `color_profile_sources` and `apply_color_profiles_from_bytes` for capability-holding loaders (`@color-profile` ICC bytes are prefetched by `ae-shell-headless` and applied to `color(--name ...)` uses). |
 | `src/dom/svg.rs`, `src/dom/svg/effects.rs`, `src/dom/svg/text.rs` | `dom/svg.blood`, `dom/svg/effects.blood`, `dom/svg/text.blood` | SVG geometry attributes, viewports, paint/effects, text run placement. |
 | `tests/*.rs` | `*_tests.blood` | Layout tree integration suite ported directly; scripted DOM bridge/sync flow covered in `dom_sync_tests.blood` and `dynamic_scripts_tests.blood`; range/hit-test/client-rect/custom-element/focus/SPA/forms/shadow suites retain host-level assertions isolating runtime document algorithms while the JS wrappers are covered in `ae-js-vm/dom_tests.blood`. |
 
@@ -87,7 +87,10 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    sync/evaluation refreshes it); scripts using `Element.animate` /
    `listStyleImage` keep the VM animation fallback rather than the layout
    handler so paused animation sampling stays live; `FontCheck` is a family /
-   generic availability check rather than full glyph-coverage shaping; stateful
+   generic availability check rather than full glyph-coverage shaping;
+   pseudo-element CSSOM is not wired end-to-end (the runtime snapshot records
+   `::before`/`::after` style entries, but the VM `getComputedStyle` ignores
+   its `pseudoElt` argument); stateful
    `ConsoleHost`/`WebStorageHost` callbacks and transition/animation event
    dispatch into JS remain; see
    `ae-js-vm/PORT_STATUS.md` for the full platform gap list.
@@ -118,8 +121,8 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 
 - `blood check crates/ae-runtime` — ok
 - `blood test crates/ae-runtime` — 239 picked / 239 passed / 0 failed / 0
-  skipped (all 223 Rust reference test functions are represented; the
-  `zz_scratch::dump_run_in` debug helper is omitted, 10 added Blood tests
+  skipped (all 224 non-scratch Rust reference test functions are represented;
+  the `zz_scratch::dump_run_in` debug helper is omitted, 9 added Blood tests
   cover scripted DOM sync/bridge flows including nested-frame document access,
   and 6 layout handler tests cover synchronous scripted geometry, hit testing,
   CSSOM styles, viewport, closed-shadow retargeting, cross-evaluation DOM sync,

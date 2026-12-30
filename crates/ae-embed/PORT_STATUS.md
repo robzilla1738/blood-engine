@@ -69,11 +69,17 @@ evaluation, document scripts, timers, and host events:
   `NetLoader.fetch_for_script`). `ae-embed` itself stays transport-agnostic and
   does not bundle an HTTP client, so no syscall capability is imposed on
   embedders.
-- Remaining gaps: shell render still uses `ae.runtime.WindowProxy` directly;
-  layout-backed synchronous geometry/CSSOM cascade reads inside script and full
-  custom-element upgrade/WAAPI remain arena gaps; no headed OS window;
-  `Realm.heap_stats` reports the arena tier's fixed 32 GiB reservation and zero
-  collection counters, independent of `GcConfig`.
+- Remaining gaps: `Embed` syncs through `dom_host_sync_import` without binding
+  layout boxes or installing the runtime layout handler, so layout-backed
+  synchronous geometry/CSSOM reads (and pseudo-element CSSOM, which the VM does
+  not wire end-to-end) remain arena gaps in `Embed` pages; scripts using
+  `Element.animate` / `listStyleImage` keep the VM animation fallback and
+  `document.fonts.check` is family/generic availability rather than glyph
+  coverage; full custom-element upgrade/WAAPI and full child `Window` realms
+  remain arena gaps; the fetch bridge is deliberately transport-agnostic (the
+  embedder must supply a stateless handler or drain/settle the queue); no
+  headed OS window; `Realm.heap_stats` reports the arena tier's fixed 32 GiB
+  reservation and zero collection counters, independent of `GcConfig`.
 
 Ported tests exercise the live tree through scripted pages, `Embed.with_document_mut`,
 `Embed.document`, and the CDP DOM bridge; the script/event tests assert real
@@ -85,7 +91,7 @@ style mutation.
 - `blood check crates/ae-embed` — ok
 - `blood test crates/ae-embed` — 26 picked / 26 passed / 0 failed / 0 skipped
   (21 local `ae.embed` tests: `lib.blood` 13, `sdk.blood` 6, `json.blood` 2;
-  plus 5 transitive dependency tests from `ae-embed-ffi` and `ae-shell` when
-  run through this package query)
+  plus 5 transitive dependency tests from `ae-embed-ffi`, `ae-shell`, and
+  `ae-shell-headless` when run through this package query)
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-embed/{lib,json,sdk}.blood` — exits 0 (advice-only notes)

@@ -38,9 +38,15 @@ expose the required behavior.
   propagates real dispatch results into focus, checkbox/radio toggling, link
   navigation, and form submission. `Embed.tick` synchronizes timer/rAF DOM
   mutations (for example `textContent` writes) back to the host document.
-  Remaining arena limits (layout-backed script geometry, `fetch()` host
-  transport, full WAAPI/custom-element upgrade reactions) are listed in
-  `ae-js-vm/PORT_STATUS.md`.
+  Seeded HTTPS navigation and script loads are wired through
+  `ae.shell.headless.fetch_*_with_entropy` (see below), and the
+  headless-rendered native-window path uses the runtime's layout-query handler.
+  Remaining arena/script limits for the `InteractiveBrowser` path: it drives an
+  `Embed`-owned realm that syncs through `dom_host_sync_import` without
+  layout-box binding or the script `fetch()` bridge, so arbitrary layout-backed
+  script geometry/CSSOM reads and script `fetch()` remain gaps there;
+  pseudo-element CSSOM, full WAAPI/custom-element upgrade reactions, and full
+  child `Window` realms remain arena gaps listed in `ae-js-vm/PORT_STATUS.md`.
 - **GC heap telemetry.** The arena tier's `heap_stats` reports the fixed
   reservation with zero committed/collection counters. `MemorySnapshot`
   surfaces the real values; the replay test asserts committed `<=` reserved
@@ -97,6 +103,8 @@ expose the required behavior.
   attributes: these 46 active cases plus 2 ignored WindowServer smoke tests and
   the cfg-gated off-macOS test)
 - `blood check` (workspace) — ok
-- Remaining arena/script limits: layout-backed synchronous script geometry,
-  script `fetch()` host transport, and full WAAPI/custom-element upgrade
-  reactions; see `ae-js-vm/PORT_STATUS.md`.
+- Remaining arena/script limits: `InteractiveBrowser` uses the `Embed` realm
+  (no layout-query handler wiring or script `fetch()` bridge yet, so only the
+  headless-rendered native-window path has synchronous layout snapshots);
+  pseudo-element CSSOM, full WAAPI/custom-element upgrade reactions, and full
+  child `Window` realms remain arena gaps; see `ae-js-vm/PORT_STATUS.md`.

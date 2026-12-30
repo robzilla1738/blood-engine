@@ -31,7 +31,7 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 | `exec/text_codec.rs` | `exec/text_codec.blood` | `TextEncoder`/`TextDecoder` implemented over `ae.encoding` (labels, BOM, fatal errors, streaming replay, `encodeInto` into Uint8Array views); all 6 Rust tests ported and passing |
 | `exec/structured_clone.rs` | `exec/structured_clone.blood` | Arena `structuredClone` plus Date/RegExp/boxed primitives/Error/Map/Set/ArrayBuffer/typed-array/DataView cloning and ArrayBuffer transfer; 10 existing tests plus extended coverage pass |
 | `exec/web_url.rs` | `exec/web_url.blood` | `URL`/`URLSearchParams` implementation + all 9 ported tests pass over `ae.url`; `Symbol.iterator` key uses the well-known symbol |
-| `exec/transport*` (HTML Worker/WebSocket) | `exec/transport.blood` | Real `Worker`/`WebSocket` EventTarget subclasses with `MessageEvent`/`CloseEvent`/`ErrorEvent`, in-process isolated-realm Worker execution over `Realm.set_worker_script_loader`/`Realm.set_worker_handler`, cross-realm structured-clone message delivery, Blob URL resolution via `URL.createObjectURL`/`revokeObjectURL`, WebSocket state machine, host transport hook `Realm.set_websocket_handler` (`HostWebSocketRequest`/`HostWebSocketResponse`), and inbound event injection `Realm.websocket_*`; module workers and OS threads remain gaps; plus arena weak-GC root tracing for transport registries and wasm externref values; 8 tests pass |
+| `exec/transport*` (HTML Worker/WebSocket) | `exec/transport.blood` | Real `Worker`/`WebSocket` EventTarget subclasses with `MessageEvent`/`CloseEvent`/`ErrorEvent`, in-process isolated-realm Worker execution over `Realm.set_worker_script_loader`/`Realm.set_worker_handler`, cross-realm structured-clone message delivery, Blob URL resolution via `URL.createObjectURL`/`revokeObjectURL`, WebSocket state machine, stateless host transport hook `Realm.set_websocket_handler` (`HostWebSocketRequest`/`HostWebSocketResponse`), and inbound event injection `Realm.websocket_*`; module workers reject at start and `importScripts`/`WorkerLocation` are absent; OS threads remain gaps; the weak-reference pass marks transport registries and wasm externref values as strong roots; 8 tests pass |
 | `exec/web_storage.rs` | `exec/web_storage.blood` | UTF-16 key/value bridges, error mapping, generic `WebStorageHost` wrappers, `Storage` interface, and `install_web_storage` globals (`localStorage`/`sessionStorage`) backed by an arena property map; host persistence/quota/broadcast cannot be stored as a Blood trait object |
 | `exec/collections.rs` (Rust core collections) | `exec/collections.blood` | `Map`/`Set`/`WeakMap`/`WeakSet` constructors/methods, live insertion-order iterators, `getOrInsert`, `getOrInsertComputed`, weak-key validation with registered-symbol rejection, and live `forEach` semantics implemented and tested |
 | `exec/typed_array.rs`-class semantics | `exec/typed_array.blood` | `ArrayBuffer`/`SharedArrayBuffer`/11 typed arrays/`DataView`/`Atomics` operations, endianness, BigInt elements, resize/transfer, `Uint8Clamped` rounding, sort/map/reduce/find/index/copy/iterators implemented and tested |
@@ -208,13 +208,12 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 - **Module edge cases**: source-phase imports and dynamic `import.source`
   support `<module source>` plus JSON/text/bytes module records (dynamic
   source-phase infers the module type from the module data maps); ordinary
-  source-text modules reject source-phase imports; module data maps and
-  `prepare_graph_with_data` are exposed on `Realm` but the Rust `ae-testing`
-  test262 executor has not been rewired to call them (scope kept to
-  `ae-js-vm`); `eval('import.meta')` and `Function('import.meta')` throw
-  `SyntaxError`, matching the Script goal requirement (the `Function`
-  constructor now parses/compiles real dynamic bodies instead of returning a
-  placeholder).
+  source-text modules reject source-phase imports; the `ae-testing` test262
+  executor now preloads module graphs and injects them through the `Realm`
+  module data maps (T97; see `ae-testing/PORT_STATUS.md`);
+  `eval('import.meta')` and `Function('import.meta')` throw `SyntaxError`,
+  matching the Script goal requirement (the `Function` constructor now
+  parses/compiles real dynamic bodies instead of returning a placeholder).
 - **Proxy invariant checking**: invariants are enforced for the common traps;
   proxy-of-proxy forwarding and revoked-proxy `TypeError` paths are covered for
   the common operations, while some exotic target descriptor corner cases
@@ -235,8 +234,9 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   tags keep stable linked identities across calls. Externref globals/values
   and externref `Table` JS `get`/`set`/`grow`/defaults are bridged through a
   per-realm intern table and live table APIs (including exported-only table
-  writes); externrefs are still interned by value identity and not
-  traced/swept with the arena.
+  writes); externrefs are still interned by value identity. The weak-reference
+  pass now marks interned externref values (and transport registries) as
+  strong roots, but arena cells are still not swept/reclaimed.
 - **WebCrypto**: default per-realm CSPRNG is deterministically seeded from
   realm state because `std.sys.Random` capabilities cannot be propagated
   through `call_crypto_native`; embedders/tests can seed with
@@ -291,9 +291,18 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   `elementsFromPoint`, viewport size, computed-style declarations,
   `FontFaceSet.check`, and font-ready gating; without a handler, rect/offset
   reads keep host-bound geometry samples and other layout reads return empty
-  values, and `document.fonts.ready` settles during the rendering update);
+  values, and `document.fonts.ready` settles during the rendering update).
+  The handler is a stateless function pointer, so the runtime supplies one
+  host snapshot per evaluation: a mutation made and then read inside the same
+  script evaluation observes the pre-evaluation snapshot until the next sync.
+  Pseudo-element CSSOM is not wired end-to-end (`getComputedStyle(el,
+  pseudoElt)` ignores the pseudo argument even though `LayoutQuery.ComputedStyle`
+  and the runtime snapshot carry `::before`/`::after` entries), and
+  `FontFaceSet.check` is a family/generic availability query rather than full
+  glyph-coverage shaping;
   full shell animation cascade and transition/animation event dispatch into
-  JS; customized built-in elements (`extends` is supported along with
+  JS (scripts using `Element.animate`/`listStyleImage` keep the VM animation
+  fallback); customized built-in elements (`extends` is supported along with
   form-associated basics, `formAssociatedCallback`/`formDisabledCallback`,
   `FormData`, `requestSubmit`/`formdata` events, and ARIA string/element
   reference reflection on `Element`/`ElementInternals`; full form submission
@@ -306,7 +315,10 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   implement the CONNECTING/OPEN/CLOSING/CLOSED state machine, MessageEvent/
   CloseEvent/ErrorEvent, and a stateless host transport
   (`Realm.set_websocket_handler` plus `Realm.websocket_*` inbound injection);
-  module worker scripts and OS-thread isolation remain gaps;
+  no socket integration or stateful transport is retained, so the embedder must
+  drive WebSocket I/O through that stateless hook. Module worker scripts are
+  rejected at start (the `type: "module"` option is parsed/validated), and
+  `importScripts`, `WorkerLocation`, and OS-thread isolation remain gaps;
   stateful `DomHost`/`ConsoleHost`/`WebStorageHost` trait delivery (snapshot
   sync is used instead). `Blob`/`File` are implemented standalone. A
   DOM host trait-object bridge is not feasible without a larger API redesign.
@@ -385,3 +397,6 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   groups), core generators/async/Proxy/Reflect/module semantics
   (9 groups + T96 proxy follow-up), RegExp symbol methods,
   WeakRef/FinalizationRegistry, Blob/File, and ShadowRealm (4 groups).
+- Cross-crate WPT DOM verification (`ae-testing`, T145): the curated fixtures
+  now report 20 pass / 3 deliberate fail / 0 unsupported because
+  `unsupported-globals.html` exercises the real `Worker`/`WebSocket` constructors.

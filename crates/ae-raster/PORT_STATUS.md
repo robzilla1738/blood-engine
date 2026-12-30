@@ -29,12 +29,16 @@ Blood edition of the Rust crate `crates/ae-raster`, namespace `ae.raster`.
 - Rendering `crates/ae-shell-headless/testdata/pages/inline.html` at width 240
   against the committed `testdata/golden/inline.png` is byte-exact from both
   the CLI and the in-process renderer; `block.png` and `flex-grid.png` remain
-  byte-exact. (The shell-headless `PORT_STATUS.md` note describing the old
-  raster snapping difference is now stale.)
+  byte-exact.
 
 ## Verification
 
 - `blood check crates/ae-raster` — ok
-- `blood test crates/ae-raster` — 127 picked / 127 passed / 0 failed
+- `blood test crates/ae-raster` — 51 local test declarations (127 picked /
+  127 passed / 0 failed in the package graph query)
 - `blood lint crates/ae-raster` — 0 findings
+- T141 x86_64 Ubuntu 24.04 + Mesa lavapipe verification ran `ae-raster` in the
+  combined `ae-shader`/`ae-gpu`/`ae-paint`/`ae-raster` suite (199 picked / 199
+  passed / 0 failed) and `spirv-val --target-env vulkan1.2` accepted the Tier
+  A/Tier B shaders.
 - `blood check` (workspace) — ok

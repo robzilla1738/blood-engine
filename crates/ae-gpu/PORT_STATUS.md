@@ -83,6 +83,12 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 - `VulkanDevice.create_shader_library` validates the SPIR-V header words
   (`words.len() >= 5 && words[0] == SPIRV_MAGIC`) before calling the bridge,
   mirroring Rust `create_shader_module`.
+- **Contained loader probes (T141):** `VulkanFfi.loader_probe_path` /
+  `vulkan_native_loader_probe_path` probe an explicit loader path and map load
+  failure to typed `BackendUnavailable` without aborting the process; the
+  `vulkan loader failure is contained` test accepts a working real loader and
+  also probes a nonexistent path so failure containment is exercised on hosts
+  with `libvulkan.so.1` installed.
 - The portable `Device` routes `Device.new(BackendKind.Vulkan)` to
   `VulkanDevice.new()`, with no silent software fallback. On Linux it creates
   the native device (missing `libvulkan.so.1` maps to
@@ -173,7 +179,10 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 
 - `blood check crates/ae-gpu` — ok
 - `blood lint crates/ae-pdf crates/ae-gpu crates/ae-sandbox` — 0 findings
-- `blood test crates/ae-gpu` — 37 picked / 37 passed / 0 failed
+- `blood test crates/ae-gpu` — 38 source test declarations: 37 macOS-runnable
+  picked / 37 passed / 0 failed, with 1 `@target(os: "linux")` live Vulkan test
+  skipped on macOS (on Linux the 21 `@target(os: "macos")` tests are skipped
+  and the Linux live test runs, for 17 runnable)
 - `blood test crates/ae-pdf crates/ae-gpu crates/ae-sandbox` —
   picked=75 passed=75 failed=0 skipped=0 refused=0 (includes cached results)
 - **x86_64 Ubuntu 24.04 + Mesa lavapipe verification:** `blood test
@@ -214,6 +223,8 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
   `native device ok` / `vulkan live compute ok result=42 milestone-errors-ok`
   (exit 0); the portable `Device.new(BackendKind.Vulkan)` probe printed
   `device ok` on the same live lavapipe loader/device.
-- Verified limits: live Vulkan compute/milestone run is aarch64 lavapipe only;
-  no physical Vulkan GPU or native x86_64 Linux runtime was available on this
-  host.
+- Verified limits: live Vulkan compute/milestone evidence is lavapipe only
+  (aarch64 Docker probe and x86_64 Ubuntu 24.04 in-tree test); no physical
+  Vulkan GPU hardware was run, non-coherent memory flush/invalidate paths were
+  not forced on lavapipe, and GPU render graphics/texture/render-pass behavior
+  remains the intentional compile-time milestone rather than an implementation.

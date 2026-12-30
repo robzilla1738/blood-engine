@@ -76,8 +76,6 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
 - COLR v1 paint graphs (PaintSolid/Layers/gradients/transforms/clips) and CPAL
   palette/entry labels are not interpreted; color glyph layers are exposed from
   the v0 base glyph and layer records, and palettes from the CPAL color array.
-- GDEF ligature carets on CFF/CFF2 outlines still skip CaretValue format 2;
-  `random` remains deterministic per glyph.
 - CoreText live FFI tests require caller `allow_ffi: true` and
   `provide { CoreTextFfi }`; committed suite covers the pure record codec.
 - The Rust reference crate has no CFF implementation, so CFF behavior is

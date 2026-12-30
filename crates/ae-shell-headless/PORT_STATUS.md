@@ -13,7 +13,7 @@ behavior.
 | `src/lib.rs` | `lib.blood` | Marker `CRATE_NAME` exported; public items live in the flat `ae.shell.headless` namespace as in the other Blood ports. |
 | `src/main.rs` | `main.blood` | CLI `run`, `render_command`, `serve_command`/`serve_text`, report helpers, request/JSON escaping, `parse_size`, and all 7 unit tests ported; the two `tests/cli.rs` integration cases are ported through `serve_text` and the in-process CLI path. `main()` returns the process exit status. |
 | `src/page_loader.rs` | `page_loader.blood` | `ResourceFailure`, `ResourceFailureReason`, `SubdocumentLoad`, `FilePageLoader` ported. The Rust `PageLoader` trait becomes the concrete `OpenedLoader` enum in `render_resources.blood`; service-using file reads declare `needs { std.sys.Fs }`. |
-| `src/net_loader.rs` | `net_loader.blood` | `FetchedDocument`, `NetworkError`, `NetworkPolicy`, `NetLoader`, all fetch/document/script/resolve/MIME/decode helpers, `fetch_for_script`, and all 5 Rust unit tests ported plus four adaptation tests (`script_header_allowed`, bad-URL rejection without network, `system_tls_entropy_seeds` independence, and `open_with_seeds` entropy storage). `NetLoader.open`/`open_with_seeds` seed the ordered client, prefetch workers, script fetch, and subdocuments with OS TLS entropy drawn from `std.sys.Random`; `render_url` seeds `RenderOptions.tls_entropy_seeds` through `RenderOptions.with_system_entropy`. Network tests use `ae.net.ScriptedServer` for status, redirect, charset, and MIME checks. |
+| `src/net_loader.rs` | `net_loader.blood` | `FetchedDocument`, `NetworkError`, `NetworkPolicy`, `NetLoader`, all fetch/document/script/resolve/MIME/decode helpers, `fetch_for_script`, and all 5 Rust unit tests ported plus five adaptation tests (`script_header_allowed`, bad-URL rejection without network, `system_tls_entropy_seeds` independence, `open_with_seeds` entropy storage, and seeded POST/script fetch completion). `NetLoader.open`/`open_with_seeds` seed the ordered client, prefetch workers, script fetch, and subdocuments with OS TLS entropy drawn from `std.sys.Random`; `render_url` seeds `RenderOptions.tls_entropy_seeds` through `RenderOptions.with_system_entropy`. Network tests use `ae.net.ScriptedServer` for status, redirect, charset, and MIME checks. |
 | `src/render.rs` | `render.blood`, `render_resources.blood`, `render_layout.blood`, `png.blood` | Public options/types/errors/live frame, render entry points, stylesheet collection, fonts, images, layout, paint style keying, glyph text provider, selection, reftest wait, scroll clamping, nested-frame child rasterization, and the deterministic PNG encoder ported. Render uses the window's live `RuntimeDomHost` document after script execution, installs the host-driven `fetch()` queue, loads dynamically inserted external classic scripts through the active loader, fires trusted `DOMContentLoaded`/`load`, then pumps animation frames. Unit tests plus static fixture probes ported in `render_tests.blood` and `golden_tests.blood` (including XHTML script, inline rAF paint, opacity transition/reftest-wait, script-built list, decoration face offsets, and the 32-frame animation-loop single-cascade invariant); nested-frame and WPT reftest cases in `replaced_tests.blood` and `wpt_render_tests.blood`. |
 | `src/web_animation_paint.rs` | `web_animation_paint_tests.blood` | Test ported directly: paused property-indexed `backgroundColor` keyframes interpolate and resolve `currentColor` into inline style so script `getComputedStyle(ref).backgroundColor` copies the same pixels as `color-mix`. |
 | `package.blood` | — | Adds `ae-js-vm` as a direct dependency so host-side geometry/computed-style tests can call `ae.js.vm.DomHost` methods (`bounding_client_rect`, `client_rects`, `computed_property_value`) returned by `ae.runtime.RuntimeDomHost`. |
@@ -126,7 +126,9 @@ behavior.
     `Element.animate` / `listStyleImage` keep the VM animation fallback rather
     than the layout handler so paused animation sampling stays live; and
     `document.fonts.check` is a family/generic availability check, not full
-    glyph-coverage shaping.
+    glyph-coverage shaping. Pseudo-element CSSOM is also not wired end-to-end:
+    layout snapshots include `::before`/`::after` declarations, but the VM
+    `getComputedStyle(el, pseudoElt)` ignores its pseudo-element argument.
   - **Nested frame script bridge is a document-mutation bridge, not a full
     child realm.** Loaded `iframe`/`object` children (including `srcdoc`, file,
     and HTTP sources) expose script-visible `contentDocument` and
@@ -196,32 +198,35 @@ behavior.
 
 ## Tests
 
-`blood test crates/ae-shell-headless` runs **188 passing tests plus 1 skipped
-maintenance helper**. All 162 Rust reference `#[test]`/`#[ignore]` functions
-are represented here (some renamed or adapted as noted; `regenerate_goldens`
-matches upstream `#[ignore]` with an `@skip` helper). The higher Blood count
-comes from splitting the single 100-app top-sites test into 20 batches (+19),
-adding four `net_loader` adaptation tests, adding two `@color-profile` tests
-(file and network), adding one nested-frame `contentWindow`/load-event test,
-and keeping the maintenance helper as an `@skip` test.
+`blood test crates/ae-shell-headless` runs **189 passing tests plus 1 skipped
+maintenance helper** (190 declarations). All 162 Rust reference
+`#[test]`/`#[ignore]` functions are represented here (some renamed or adapted
+as noted; `regenerate_goldens` matches upstream `#[ignore]` with an `@skip`
+helper), so 161 active reference tests pass. The 28 additional passing Blood
+tests come from splitting the single 100-app top-sites test into 20 batches
+(+19), five `net_loader` adaptation tests, two `@color-profile` tests (file
+and network), one nested-frame `contentWindow`/load-event test, and one direct
+`font_ready` settlement test; the skipped maintenance helper is the 190th
+declaration.
 
 - 9 CLI tests (`main.blood`): the 7 `src/main.rs` unit tests plus the two
   active `tests/cli.rs` cases (serve JSON-RPC lines via `serve_text` and binary
   value/error output; the two `#[ignore]` macOS WindowServer tests are omitted
   like upstream), including unbound-identifier `ReferenceError` rejection.
-- 9 net-loader tests (`net_loader.blood`): all 5 Rust tests plus four
+- 10 net-loader tests (`net_loader.blood`): all 5 Rust tests plus five
   adaptation tests (`script_header_allowed`, bad-URL rejection without network,
-  `system_tls_entropy_seeds` independence, and `open_with_seeds` entropy
-  storage).
-- 30 render pipeline/static probe tests in `render_tests.blood`: the complete
-  `src/render.rs` suite plus the direct `font_ready` loaded/missing-face
+  `system_tls_entropy_seeds` independence, `open_with_seeds` entropy storage,
+  and seeded POST/script fetch completion).
+- 29 passing render pipeline/static probe tests in `render_tests.blood` plus
+  the skipped `regenerate_goldens` maintenance helper (30 declarations): the
+  complete `src/render.rs` suite plus the direct `font_ready` loaded/missing-face
   settlement and paint case (including the XHTML inline script, inline rAF
   paint, opacity transition/`transitionend`, script-built element list,
   decoration face offsets, `@color-profile` ICC rewriting, and 32-frame
-  animation-loop tests asserting one style build and final label/fade pixels), the exact committed-golden
-  comparison for block/inline/flex-grid, hello ink-column probes, family-list
-  layout/paint probes, and the skipped `regenerate_goldens` maintenance
-  helper.
+  animation-loop tests asserting one style build and final label/fade pixels),
+  the exact committed-golden comparison for block/inline/flex-grid, hello
+  ink-column probes, family-list layout/paint probes, and the skipped
+  maintenance helper.
 - 4 golden tests in `golden_tests.blood`: strict ink columns for Aux Sans/Aux
   Mono, deterministic byte-identical repeated renders, and CLI render output
   equality with the committed goldens (byte-exact, including `inline.png`).
