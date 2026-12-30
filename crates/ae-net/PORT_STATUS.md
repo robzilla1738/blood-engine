@@ -1,7 +1,7 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194 + T203 + T215)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194 + T203 + T215 + T228)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **487 tests** (487 passed in `blood test crates/ae-net`). T215 closes the T203 residual cache/service polish gaps: RFC 5861 §4 `stale-if-error` fallback on 5xx and network errors, bounded deterministic SWR refresh queue with per-attempt telemetry and `NetworkService.pump` auto-draining, per-entry SHA-256 digests in `index.bin`, and disk persistence/promotion of incomplete partial sets (see the T215 section below). T203 adds the two-tier disk cache, memory byte-budget LRU, deterministic stale-while-revalidate queue, cookie disk persistence, No-Vary-Search disk/partial lookup, and multipart 206 decomposition (see the T203 section below). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
+coverage, and now runs **489 tests** (489 passed in `blood test crates/ae-net`). T228 closes the `Content-Encoding: br` gap: `HttpClient` advertises `gzip, deflate, br`, decodes Brotli via `ae-codec.decompress_brotli` under the 256 MiB response cap, reports malformed/oversized/unsupported codings as typed `ClientError.ContentDecoding` (gzip/deflate/br), and the raw TLS DoH body decoder now also accepts `br` within the 65,535-byte DNS-message bound (see the T228 section below). T215 closes the T203 residual cache/service polish gaps: RFC 5861 §4 `stale-if-error` fallback on 5xx and network errors, bounded deterministic SWR refresh queue with per-attempt telemetry and `NetworkService.pump` auto-draining, per-entry SHA-256 digests in `index.bin`, and disk persistence/promotion of incomplete partial sets (see the T215 section below). T203 adds the two-tier disk cache, memory byte-budget LRU, deterministic stale-while-revalidate queue, cookie disk persistence, No-Vary-Search disk/partial lookup, and multipart 206 decomposition (see the T203 section below). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
 T151 makes certificate issuer verification the default on every product TLS
 path: `HttpClient.new`, `HttpClient.new_with_system_entropy`, encrypted DNS
 resolver defaults, HTTPS proxy defaults, and default CRL/OCSP revocation
@@ -82,6 +82,60 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 > remain gaps (see the T172 section below). TLS 1.3 has only the loopback
 > OpenSSL 3.6.3 CLI interop probes recorded in T135 below (not a full
 > interoperability suite); QUIC/HTTP3/DNS have no external interop evidence.
+
+## Implemented in T228 (Content-Encoding: br + typed decoding errors)
+
+T228 closes the remaining HTTP Brotli gap in Blood `ae-net` using the existing
+clean-room RFC 7932 decoder in `ae-codec` (`decompress_brotli`), with no new
+dependencies and no Rust-tree edits.
+
+- **Client decoding:** `DEFAULT_ACCEPT_ENCODING` is now `gzip, deflate, br`
+  (matching upstream `80d9660b`), and `decode_content_encoding` handles `br`
+  after gzip/deflate with the same reverse-order multi-coding loop. Decoding is
+  bounded by `MAX_DECODED_BODY_BYTES` = 256 MiB (aligned with upstream; a bomb
+  returns an error instead of exhausting memory). `content-encoding` and
+  `content-length` are stripped after successful decoding, and HEAD/empty bodies
+  are left undecoded as before.
+- **Typed errors:** `ClientError.ContentDecoding(str)` was added (matching
+  upstream variant naming/semantics); gzip, deflate, brotli, and unknown coding
+  failures now return `ClientError.ContentDecoding` with `"gzip decode: ..."`,
+  `"deflate decode: ..."`, `"brotli decode: ..."`, or
+  `"unsupported content-encoding ..."` messages instead of generic `Transport`.
+  Existing `ClientError` matches in other crates use wildcard arms; workspace
+  `blood check` remains clean.
+- **DoH raw TLS path:** `resolver_doh_decode_body` now handles `br` with the
+  65,535-byte `RESOLVER_MAX_DNS_MESSAGE` output cap and reports
+  `"DoH brotli decode failed: ..."` on malformed streams. The H2/H3 DoH paths
+  inherit `HttpClient` decoding. Loopback gzip/deflate coverage remains; a
+  focused unit test covers valid, malformed, and truncated `br` bodies.
+- **Tests:** +2 (489 total): the existing gzip/deflate client loopback test is
+  renamed and extended with a Brotli response (redirect-mode assertions kept;
+  no count change), plus 1 new typed content-decoding rejection client test and
+  1 new DoH body Brotli decode test. Upstream `crates/ae-net` at `80d9660b` has 296
+  unit/integration tests; Blood has 489 including pre-existing extra
+  loopback/security/cache/service coverage.
+
+### T228 remaining gaps (honest)
+- **No streaming Brotli decode:** response bodies are buffered and decoded as
+  one block after receipt; the 256 MiB cap is enforced by the decoder on the
+  final output, not incrementally staged to consumers.
+- **Other typed client variants not ported here:** upstream's
+  `ClientError.UnsupportedScheme` and `RedirectBlocked` remain represented by
+  Blood's existing `InvalidUrl`/`Transport` behavior (pre-existing tests pin
+  that), and `RedirectMode.Error` still returns `Transport`.
+- **No encoder:** `ae-codec` exposes only bounded Brotli decompression; no
+  Brotli compressor is implemented in Blood.
+
+### T228 verification
+- `blood check`: clean
+- `blood check crates/ae-text`/`ae-net`: clean
+- `blood test crates/ae-text crates/ae-codec crates/ae-net` (uncached,
+  `BLOOD_NO_VERDICT_CACHE=1`): 848 executed, 848 passed, 0 skipped (251 + 108 +
+  489; serial `BLOOD_JOBS=1` after two pre-existing loopback flakes in
+  proxy/service tests passed on isolated retry)
+- `blood lint crates/ae-text`/`ae-net`/`ae-codec`: 0 warnings, 0 errors; only
+  pre-existing baseline advice remains (new T228 lines add no advice)
+- `blood check` workspace: clean
 
 ## Implemented in T215 (stale-if-error, bounded SWR drain/telemetry, disk digests, partial persistence)
 
@@ -937,8 +991,8 @@ than a background reactor thread:
   HTTP/2-capable path through the existing `HttpClient`/HPACK connection pool
   (`resolve_doh_http2`, `ResolverOptions.doh_http2`; ALPN `h2` with
   `http/1.1` fallback, GET and POST request construction, redirect disabled).
-  HTTP/1.1 DoH now decodes gzip/deflate `Content-Encoding` bodies via
-  `ae.codec` (H2 path inherits `HttpClient` decoding).
+  HTTP/1.1 DoH now decodes gzip/deflate/br `Content-Encoding` bodies via
+  `ae.codec` (H2 path inherits `HttpClient` decoding; br added in T228).
 - DoT: `resolve_dot_reused`/`ResolverOptions.dot_reuse` reuses one TLS
   connection for A and AAAA queries (RFC 7858 connection reuse); default
   `resolve_with` still opens one connection per query.
