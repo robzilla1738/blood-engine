@@ -6,7 +6,7 @@ Blood edition of the Rust crate `crates/ae-embed`, namespace `ae.embed`.
 
 | Rust source | Blood source | Status |
 |---|---|---|
-| `src/lib.rs` | `lib.blood` | Complete: `ABI_VERSION`, `Embed`, `EmbedError`, `ScriptRunReport`, live-document CDP DOM bridge, script collection, `RuntimeDomHost`↔realm snapshot sync around evaluation/scripts/timers/host events, trusted script load/DOMContentLoaded/window load/click dispatch, canvas pixel transfer, accessibility helpers; all 12 unit tests ported |
+| `src/lib.rs` | `lib.blood` | Complete: `ABI_VERSION`, `Embed`, `EmbedError`, `ScriptRunReport`, live-document CDP DOM bridge, script collection, `RuntimeDomHost`↔realm snapshot sync around evaluation/scripts/timers/host events, trusted script load/DOMContentLoaded/window load/click dispatch, script `fetch()` host-handler/queue bridge (`set_fetch_handler`, `install_script_fetch_bridge`, `script_fetch_pending`, `settle_script_fetch`), canvas pixel transfer, accessibility helpers; all 12 ported unit tests plus 1 fetch-bridge test |
 | `src/json.rs` | `json.blood` | Complete: no-depth-cap RFC 8259 reader, string writer, and stringifier; both unit tests ported |
 | `src/sdk.rs` | `sdk.blood` | Complete: `HostSurface`, `EngineConfig`, `Engine`, `PartitionSpec`, `StoragePartition`, `ViewDelegate`, `AllowAllDelegate`, `WebView`, and agent accessors; all 6 unit tests ported |
 
@@ -60,15 +60,20 @@ evaluation, document scripts, timers, and host events:
 - `Embed.fire_mouse_event` dispatches a trusted `MouseEvent` (clientX/clientY/
   button) into realm listeners, honors `preventDefault`, and exports listener
   mutations.
+- Script `fetch()` hosts: `Embed.set_fetch_handler` installs a zero-capture
+  transport directly on the realm. For stateful or capability-carrying
+  transports, `Embed.install_script_fetch_bridge` installs the runtime's host
+  queue and `Embed.script_fetch_pending` / `Embed.settle_script_fetch` drain
+  and settle requests while synchronizing the live document around promise
+  reactions (the same bridge the headless renderer drives with its seeded
+  `NetLoader.fetch_for_script`). `ae-embed` itself stays transport-agnostic and
+  does not bundle an HTTP client, so no syscall capability is imposed on
+  embedders.
 - Remaining gaps: shell render still uses `ae.runtime.WindowProxy` directly;
-  `Embed` does not wire the runtime's stateful `script_fetch` queue or install a
-  `FetchHost`, so script `fetch()` in an `Embed` page requires the embedder to
-  install a stateless transport via `Realm.set_fetch_handler` (or
-  `WindowProxy.set_fetch_handler_fn`); layout-backed synchronous geometry/CSSOM
-  cascade reads inside script and full custom-element upgrade/WAAPI remain
-  arena gaps; no headed OS window; `Realm.heap_stats` reports the arena tier's
-  fixed 32 GiB reservation and zero collection counters, independent of
-  `GcConfig`.
+  layout-backed synchronous geometry/CSSOM cascade reads inside script and full
+  custom-element upgrade/WAAPI remain arena gaps; no headed OS window;
+  `Realm.heap_stats` reports the arena tier's fixed 32 GiB reservation and zero
+  collection counters, independent of `GcConfig`.
 
 Ported tests exercise the live tree through scripted pages, `Embed.with_document_mut`,
 `Embed.document`, and the CDP DOM bridge; the script/event tests assert real
@@ -78,8 +83,8 @@ style mutation.
 ## Verification
 
 - `blood check crates/ae-embed` — ok
-- `blood test crates/ae-embed` — 25 picked / 25 passed / 0 failed / 0 skipped
-  (20 local `ae.embed` tests: `lib.blood` 12, `sdk.blood` 6, `json.blood` 2;
+- `blood test crates/ae-embed` — 26 picked / 26 passed / 0 failed / 0 skipped
+  (21 local `ae.embed` tests: `lib.blood` 13, `sdk.blood` 6, `json.blood` 2;
   plus 5 transitive dependency tests from `ae-embed-ffi` and `ae-shell` when
   run through this package query)
 - `blood check` (workspace) — ok

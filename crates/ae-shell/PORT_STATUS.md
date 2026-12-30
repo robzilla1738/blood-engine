@@ -13,7 +13,7 @@ expose the required behavior.
 | `src/lib.rs` | `lib.blood` | `CRATE_NAME` marker plus shared private formatting/test helpers |
 | `src/window_chrome.rs` | `window_chrome.blood` | Complete: constants, `ChromeTab`/`ChromeState`/`ChromeHit`, tab/address geometry, scrollbar thumb/click maths, hit testing, HTML escaping/truncation, address parsing, chrome HTML builder; 7 tests ported |
 | `src/live_replay.rs` | `live_replay.blood` | Complete: step verdicts, click/focus/a11y records, isolation/BFCache verdicts, frame statistics/percentile maths, RSS, human/JSON receipts, bounds delta; 7 tests ported |
-| `src/interactive/mod.rs` | `interactive/mod.blood` | Complete: `InteractiveBrowser`, process launcher, error display, recorder delegate, frame runtimes, history + BFCache, navigation (http/https/file/POST), focus/tab ring, typing/backspace, selection/copy, scrolling, ticking, resize, OOPIF stitching, a11y crossing paths, realm/partition isolation checks, crash/restart recovery, telemetry, telemetry-derived receipts; 2 tests ported |
+| `src/interactive/mod.rs` | `interactive/mod.blood` | Complete: `InteractiveBrowser`, process launcher, error display, recorder delegate, frame runtimes, history + BFCache, navigation (http/https/file/POST) with OS TLS entropy for HTTPS document/POST/script loads, focus/tab ring, typing/backspace, selection/copy, scrolling, ticking, resize, OOPIF stitching, a11y crossing paths, realm/partition isolation checks, crash/restart recovery, telemetry, telemetry-derived receipts; 2 tests ported |
 | `src/interactive/geometry.rs` | `interactive/geometry.blood` | Complete: `A11yBounds`, layout/paint/hit-test/a11y flattening, DOM serialization, display-list selection highlighting, non-background-pixel count |
 | `src/interactive/replay.rs` | `interactive/replay.blood` | Complete: canonical page constants, digest/telemetry/trace types, JSON/summary serializers, eight-step journey driver, cross-surface equivalence test ported (1 test) |
 | `src/window_ui.rs` | `window_ui.blood` | Complete: chrome composition, scrollbar overlay, document title, session/tab state, chrome/page click and key routing, address bar editing, navigation/reload, resize, live-window replay driver + receipt; 4 pure unit tests ported |
@@ -78,6 +78,14 @@ expose the required behavior.
   in-process. The two `#[ignore]` WindowServer tests are omitted like upstream,
   and the Rust `main.rs` test `window_refuses_honestly_off_macos` is
   `cfg`-excluded on this macOS arm64 host and is not ported.
+- **Seeded HTTPS navigation.** `InteractiveBrowser.navigate_to_url`,
+  `InteractiveBrowser.navigate` (POST), external classic-script loads, and the
+  interactive/native-window/replay entry roots thread `std.sys.Random` so HTTPS
+  document, POST, and script fetches draw OS TLS entropy through
+  `fetch_document_with_entropy`, `fetch_document_post_with_entropy`, and
+  `fetch_script_with_entropy`. Tests and CLI roots provide `std.sys.Random`
+  through `std.sys.Host`/`main`; framework-free unseeded helpers remain
+  available for callers that cannot hold the capability.
 
 ## Verification
 
