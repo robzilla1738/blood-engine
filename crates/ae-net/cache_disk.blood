@@ -1,0 +1,1098 @@
+namespace ae.net
+
+// Persistent checksummed two-tier disk backing for the partitioned HTTP cache.
+//
+// Layout inside the cache directory:
+// - `index.bin`: atomic checksummed metadata index for fast startup and
+//   No-Vary-Search lookup without reading every entry body.
+// - `entries/<sha256-hex>.entry`: atomic checksummed entry files carrying
+//   key metadata, response headers, body bytes, and optional code-cache side
+//   entries.
+//
+// All disk bytes are treated as untrusted: readers enforce magic, version,
+// length caps, and SHA-256 checksums without panicking, and corrupt entries
+// are deleted cleanly. If `index.bin` is missing or corrupt, `DiskCache.open`
+// rebuilds it by scanning `entries/*.entry`.
+//
+// Spec: Aux Engine SPEC §6 (HTTP cache and HSTS persistence), RFC 9111.
+
+priv const DC_MAX_ENTRY_BYTES: u64 = 67_108_864
+priv const DC_MAX_INDEX_BYTES: u64 = 33_554_432
+priv const DC_MAX_RECORDS: u64 = 100_000
+priv const DC_MAX_HEADERS: u64 = 2_048
+priv const DC_MAX_VARY: u64 = 64
+priv const DC_MAX_CODE_ITEMS: u64 = 8
+priv const DC_FRAME_HEADER_LEN: u64 = 42
+
+/// Canonical cache key persisted with every disk entry so hash collisions or
+/// corrupt indexes can never serve the wrong partition, method, URI, or variant.
+@derive(Eq)
+pub struct DiskCacheKey {
+    /// Full network partition key.
+    pub partition: NetworkPartitionKey
+    /// HTTP method token.
+    pub method: str
+    /// Exact serialized request URI.
+    pub uri: str
+    /// Vary-selected secondary request header pairs.
+    pub vary_key: Vec<(str, str)>
+}
+
+/// Lightweight index record kept in memory and persisted in `index.bin`.
+@derive(Eq)
+pub struct DiskIndexRecord {
+    /// 64-char lowercase SHA-256 hex filename stem.
+    pub key_hash: str
+    /// Full canonical cache key.
+    pub key: DiskCacheKey
+    /// Request URI stripped of query and fragment for No-Vary-Search bucketing.
+    pub base_uri: str
+    /// Raw `No-Vary-Search` header value, if present.
+    pub no_vary_search_header: Option<str>
+    /// Receipt time (Unix seconds).
+    pub stored_at_unix: u64
+    /// Computed freshness lifetime (seconds).
+    pub freshness_lifetime_secs: u64
+    /// Parsed `Date` header (Unix seconds), if present.
+    pub date_unix: Option<u64>
+    /// Accounted size in bytes (body + headers + key + code-cache side entries).
+    pub byte_size: u64
+    /// Monotonic LRU sequence number.
+    pub lru_seq: u64
+}
+
+/// Complete entry payload persisted in `entries/<hash>.entry`.
+pub struct DiskEntryData {
+    /// Full canonical cache key.
+    pub key: DiskCacheKey
+    /// HTTP response status code.
+    pub status: u16
+    /// Stored response headers.
+    pub headers: Headers
+    /// Stored response body.
+    pub body: Vec<u8>
+    /// Receipt time (Unix seconds).
+    pub stored_at_unix: u64
+    /// Freshness lifetime (seconds).
+    pub freshness_lifetime_secs: u64
+    /// Parsed `Date` header (Unix seconds), if present.
+    pub date_unix: Option<u64>
+    /// Parsed `Age` header value at receipt (seconds).
+    pub age_secs: u64
+    /// Raw `No-Vary-Search` header value, if present.
+    pub no_vary_search_header: Option<str>
+    /// Optional compiled bytecode side entries tied to this HTTP resource.
+    pub code_cache: Vec<CodeCacheEntry>
+    /// Monotonic LRU sequence number.
+    pub lru_seq: u64
+}
+
+/// Estimated total byte size charged against disk budgets for one entry.
+pub fn disk_entry_byte_size(data: DiskEntryData) -> u64 {
+    let total = data.key.method.len() + data.key.uri.len() + data.body.len()
+    let headers = data.headers.iter()
+    for i in 0..headers.len() {
+        total += headers[i].0.as_str().len()
+        total += headers[i].1.as_bytes().len()
+    }
+    for i in 0..data.code_cache.len() {
+        total += data.code_cache[i].bytes.len()
+    }
+    total.saturating_add(data.key.vary_key.len())
+}
+
+/// Computes a safe 64-char lowercase SHA-256 hex key stem for `key`.
+///
+/// The filename never incorporates raw URL bytes, eliminating path traversal,
+/// separator injection, and filesystem length limits.
+pub fn disk_key_hash(key: DiskCacheKey) -> str {
+    let encoded = Vec.new<u8>()
+    dc_push_partition(mut encoded, key.partition)
+    dc_push_str(mut encoded, key.method)
+    dc_push_str(mut encoded, key.uri)
+    dc_push_vary(mut encoded, key.vary_key)
+    let sum = std.crypto.sha256(encoded.view_of())
+    dc_hex_encode(sum)
+}
+
+priv fn dc_hex_encode(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        std.text.push_hex_u64(mut out, bytes[i].to_u64(), 2)
+    }
+    out
+}
+
+priv fn dc_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    .None
+}
+
+priv fn dc_is_hash64(text: str) -> bool {
+    if text.len() != 64 {
+        return false
+    }
+    for i in 0..text.len() {
+        if dc_hex_digit(text.byte(i)).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+pub fn dc_push_u8(mut out: Vec<u8>, value: u8) {
+    out.push(value)
+}
+
+pub fn dc_push_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value & 0xFFu16).to_u8())
+    out.push(((value >> 8) & 0xFFu16).to_u8())
+}
+
+pub fn dc_push_u32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFFu32).to_u8())
+    out.push(((value >> 8) & 0xFFu32).to_u8())
+    out.push(((value >> 16) & 0xFFu32).to_u8())
+    out.push(((value >> 24) & 0xFFu32).to_u8())
+}
+
+pub fn dc_push_u64(mut out: Vec<u8>, value: u64) {
+    for i in 0..8 {
+        out.push(((value >> (i * 8)) & 0xFFu64).to_u8())
+    }
+}
+
+pub fn dc_push_str(mut out: Vec<u8>, text: str) {
+    let bytes = std.bytes.of_str(text)
+    dc_push_bytes(mut out, bytes.view_of())
+}
+
+pub fn dc_push_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    dc_push_u32(mut out, bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+pub fn dc_push_opt_str(mut out: Vec<u8>, value: Option<str>) {
+    match value {
+        .Some(text) => {
+            out.push(1u8)
+            dc_push_str(mut out, text)
+        }
+        .None => out.push(0u8)
+    }
+}
+
+pub fn dc_push_opt_u64(mut out: Vec<u8>, value: Option<u64>) {
+    match value {
+        .Some(number) => {
+            out.push(1u8)
+            dc_push_u64(mut out, number)
+        }
+        .None => out.push(0u8)
+    }
+}
+
+pub fn dc_read_u8(mut pos: u64, bytes: [u8]) -> Option<u8> {
+    if pos + 1 > bytes.len() {
+        return .None
+    }
+    let value = bytes[pos]
+    pos += 1
+    .Some(value)
+}
+
+pub fn dc_read_u16(mut pos: u64, bytes: [u8]) -> Option<u16> {
+    if pos + 2 > bytes.len() {
+        return .None
+    }
+    let lo = bytes[pos].to_u16()
+    let hi = bytes[pos + 1].to_u16()
+    pos += 2
+    .Some(lo | (hi << 8))
+}
+
+pub fn dc_read_u32(mut pos: u64, bytes: [u8]) -> Option<u32> {
+    if pos + 4 > bytes.len() {
+        return .None
+    }
+    let b0 = bytes[pos].to_u32()
+    let b1 = bytes[pos + 1].to_u32()
+    let b2 = bytes[pos + 2].to_u32()
+    let b3 = bytes[pos + 3].to_u32()
+    pos += 4
+    .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+pub fn dc_read_u64(mut pos: u64, bytes: [u8]) -> Option<u64> {
+    if pos + 8 > bytes.len() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..8 {
+        value = value | (bytes[pos + i].to_u64() << (i * 8))
+    }
+    pos += 8
+    .Some(value)
+}
+
+pub fn dc_read_bytes(mut pos: u64, bytes: [u8]) -> Option<Vec<u8>> {
+    let len = match dc_read_u32(mut pos, bytes) {
+        .Some(value) => value.to_u64()
+        .None => return .None
+    }
+    if pos + len > bytes.len() {
+        return .None
+    }
+    let out = Vec.new<u8>()
+    out.push_bytes(bytes[pos..pos + len])
+    pos += len
+    .Some(out)
+}
+
+pub fn dc_read_str(mut pos: u64, bytes: [u8]) -> Option<str> {
+    let len = match dc_read_u32(mut pos, bytes) {
+        .Some(value) => value.to_u64()
+        .None => return .None
+    }
+    if pos + len > bytes.len() {
+        return .None
+    }
+    let text = match try std.text.from_utf8_slice(bytes[pos..pos + len]) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    pos += len
+    .Some(text)
+}
+
+pub fn dc_read_opt_str(mut pos: u64, bytes: [u8]) -> Option<Option<str>> {
+    let flag = match dc_read_u8(mut pos, bytes) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if flag == 0 {
+        return .Some(.None)
+    }
+    if flag != 1 {
+        return .None
+    }
+    let text = dc_read_str(mut pos, bytes)?
+    .Some(.Some(text))
+}
+
+pub fn dc_read_opt_u64(mut pos: u64, bytes: [u8]) -> Option<Option<u64>> {
+    let flag = match dc_read_u8(mut pos, bytes) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if flag == 0 {
+        return .Some(.None)
+    }
+    if flag != 1 {
+        return .None
+    }
+    let number = dc_read_u64(mut pos, bytes)?
+    .Some(.Some(number))
+}
+
+priv fn dc_push_partition(mut out: Vec<u8>, partition: NetworkPartitionKey) {
+    dc_push_u64(mut out, ae.base.StoragePartitionId.raw(partition.storage_partition))
+    dc_push_str(mut out, partition.top_level_site.scheme().to_owned())
+    dc_push_str(mut out, partition.top_level_site.host().to_owned())
+    dc_push_str(mut out, partition.frame_site.scheme().to_owned())
+    dc_push_str(mut out, partition.frame_site.host().to_owned())
+    dc_push_str(mut out, partition.origin.serialize())
+}
+
+priv fn dc_read_partition(mut pos: u64, bytes: [u8]) -> Option<NetworkPartitionKey> {
+    let raw = match dc_read_u64(mut pos, bytes) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let top_scheme = dc_read_str(mut pos, bytes)?
+    let top_host = dc_read_str(mut pos, bytes)?
+    let frame_scheme = dc_read_str(mut pos, bytes)?
+    let frame_host = dc_read_str(mut pos, bytes)?
+    let origin_text = dc_read_str(mut pos, bytes)?
+    let top = match ae.base.SiteKey.new(top_scheme, top_host) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    let frame = match ae.base.SiteKey.new(frame_scheme, frame_host) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    let origin_url = match ae.url.Url.parse(origin_text) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    .Some(NetworkPartitionKey.new(
+        ae.base.StoragePartitionId.new(raw),
+        top,
+        frame,
+        origin_url.origin(),
+    ))
+}
+
+priv fn dc_push_vary(mut out: Vec<u8>, vary: Vec<(str, str)>) {
+    let count = if vary.len() > DC_MAX_VARY { DC_MAX_VARY } else { vary.len() }
+    dc_push_u32(mut out, count.to_u32())
+    for i in 0..count {
+        dc_push_str(mut out, vary[i].0.clone())
+        dc_push_str(mut out, vary[i].1.clone())
+    }
+}
+
+priv fn dc_read_vary(mut pos: u64, bytes: [u8]) -> Option<Vec<(str, str)>> {
+    let count = match dc_read_u32(mut pos, bytes) {
+        .Some(value) => value.to_u64()
+        .None => return .None
+    }
+    if count > DC_MAX_VARY {
+        return .None
+    }
+    let out = Vec.new<(str, str)>()
+    for _ in 0..count {
+        let name = dc_read_str(mut pos, bytes)?
+        let value = dc_read_str(mut pos, bytes)?
+        out.push((name, value))
+    }
+    .Some(out)
+}
+
+priv fn dc_push_key(mut out: Vec<u8>, key: DiskCacheKey) {
+    dc_push_partition(mut out, key.partition)
+    dc_push_str(mut out, key.method)
+    dc_push_str(mut out, key.uri)
+    dc_push_vary(mut out, key.vary_key)
+}
+
+priv fn dc_read_key(mut pos: u64, bytes: [u8]) -> Option<DiskCacheKey> {
+    let partition = dc_read_partition(mut pos, bytes)?
+    let method = dc_read_str(mut pos, bytes)?
+    let uri = dc_read_str(mut pos, bytes)?
+    let vary_key = dc_read_vary(mut pos, bytes)?
+    .Some(DiskCacheKey {
+        partition: partition
+        method: method
+        uri: uri
+        vary_key: vary_key
+    })
+}
+
+pub fn dc_wrap_checksummed(m0: u8, m1: u8, m2: u8, m3: u8, payload: Vec<u8>) -> Vec<u8> {
+    let sum = std.crypto.sha256(payload.view_of())
+    let out = Vec.new<u8>()
+    out.push(m0)
+    out.push(m1)
+    out.push(m2)
+    out.push(m3)
+    dc_push_u16(mut out, 1u16)
+    dc_push_u32(mut out, payload.len().to_u32())
+    for i in 0..32 {
+        out.push(sum[i])
+    }
+    out.push_bytes(payload.view_of())
+    out
+}
+
+pub fn dc_verify_checksummed(
+    m0: u8,
+    m1: u8,
+    m2: u8,
+    m3: u8,
+    raw: [u8],
+    max_payload: u64,
+) -> Option<u64> {
+    if raw.len() < DC_FRAME_HEADER_LEN {
+        return .None
+    }
+    if raw[0] != m0 || raw[1] != m1 || raw[2] != m2 || raw[3] != m3 {
+        return .None
+    }
+    let pos: u64 = 4
+    let version = dc_read_u16(mut pos, raw)?
+    if version != 1 {
+        return .None
+    }
+    let payload_len = match dc_read_u32(mut pos, raw) {
+        .Some(value) => value.to_u64()
+        .None => return .None
+    }
+    if payload_len > max_payload || DC_FRAME_HEADER_LEN + payload_len != raw.len() {
+        return .None
+    }
+    let expected = raw[10..42]
+    let payload = raw[42..raw.len()]
+    let actual = std.crypto.sha256(payload)
+    for i in 0..32 {
+        if actual[i] != expected[i] {
+            return .None
+        }
+    }
+    .Some(DC_FRAME_HEADER_LEN)
+}
+
+priv fn dc_encode_entry(data: DiskEntryData) -> Vec<u8> {
+    let w = Vec.new<u8>()
+    dc_push_key(mut w, data.key)
+    dc_push_u16(mut w, data.status)
+    dc_push_u64(mut w, data.stored_at_unix)
+    dc_push_u64(mut w, data.freshness_lifetime_secs)
+    dc_push_opt_u64(mut w, data.date_unix)
+    dc_push_u64(mut w, data.age_secs)
+    dc_push_u64(mut w, data.lru_seq)
+    dc_push_opt_str(mut w, data.no_vary_search_header)
+    let fields = data.headers.iter()
+    let header_count = if fields.len() > DC_MAX_HEADERS {
+        DC_MAX_HEADERS
+    } else {
+        fields.len()
+    }
+    dc_push_u32(mut w, header_count.to_u32())
+    for i in 0..header_count {
+        let name_text: str = ""
+        name_text.push(fields[i].0.as_str())
+        dc_push_str(mut w, name_text)
+        dc_push_bytes(mut w, fields[i].1.as_bytes())
+    }
+    dc_push_bytes(mut w, data.body.view_of())
+    let side_count = if data.code_cache.len() > DC_MAX_CODE_ITEMS {
+        DC_MAX_CODE_ITEMS
+    } else {
+        data.code_cache.len()
+    }
+    dc_push_u32(mut w, side_count.to_u32())
+    for i in 0..side_count {
+        dc_push_u8(mut w, dc_code_kind_byte(data.code_cache[i].kind))
+        dc_push_u64(mut w, data.code_cache[i].tag)
+        dc_push_bytes(mut w, data.code_cache[i].bytes.view_of())
+    }
+    dc_wrap_checksummed(0x41u8, 0x45u8, 0x44u8, 0x43u8, w)
+}
+
+priv fn dc_decode_entry(raw: [u8]) -> Option<DiskEntryData> {
+    let offset = dc_verify_checksummed(0x41u8, 0x45u8, 0x44u8, 0x43u8, raw, DC_MAX_ENTRY_BYTES)?
+    let payload = raw[offset..raw.len()]
+    let pos: u64 = 0
+    let key = dc_read_key(mut pos, payload)?
+    let status = dc_read_u16(mut pos, payload)?
+    let stored_at_unix = dc_read_u64(mut pos, payload)?
+    let freshness_lifetime_secs = dc_read_u64(mut pos, payload)?
+    let date_unix = dc_read_opt_u64(mut pos, payload)?
+    let age_secs = dc_read_u64(mut pos, payload)?
+    let lru_seq = dc_read_u64(mut pos, payload)?
+    let no_vary_search_header = dc_read_opt_str(mut pos, payload)?
+    let header_count = match dc_read_u32(mut pos, payload) {
+        .Some(value) => value.to_u64()
+        .None => return .None
+    }
+    if header_count > DC_MAX_HEADERS {
+        return .None
+    }
+    let headers = Headers.new()
+    for _ in 0..header_count {
+        let name = dc_read_str(mut pos, payload)?
+        let value = dc_read_bytes(mut pos, payload)?
+        let header_name = match HeaderName.new(name) {
+            .Ok(value) => value
+            .Err(_) => return .None
+        }
+        let header_value = match HeaderValue.from_bytes(value.view_of()) {
+            .Ok(value) => value
+            .Err(_) => return .None
+        }
+        headers.append(header_name, header_value)
+    }
+    let body = dc_read_bytes(mut pos, payload)?
+    let side_count = match dc_read_u32(mut pos, payload) {
+        .Some(value) => value.to_u64()
+        .None => return .None
+    }
+    if side_count > DC_MAX_CODE_ITEMS {
+        return .None
+    }
+    let code_cache = Vec.new<CodeCacheEntry>()
+    for _ in 0..side_count {
+        let kind_byte = dc_read_u8(mut pos, payload)?
+        let kind = match dc_code_kind_from_byte(kind_byte) {
+            .Some(value) => value
+            .None => return .None
+        }
+        let tag = dc_read_u64(mut pos, payload)?
+        let bytes = dc_read_bytes(mut pos, payload)?
+        code_cache.push(CodeCacheEntry { kind: kind, tag: tag, bytes: bytes })
+    }
+    if pos != payload.len() {
+        return .None
+    }
+    .Some(DiskEntryData {
+        key: key
+        status: status
+        headers: headers
+        body: body
+        stored_at_unix: stored_at_unix
+        freshness_lifetime_secs: freshness_lifetime_secs
+        date_unix: date_unix
+        age_secs: age_secs
+        no_vary_search_header: no_vary_search_header
+        code_cache: code_cache
+        lru_seq: lru_seq
+    })
+}
+
+priv fn dc_encode_index(records: Vec<DiskIndexRecord>, next_lru: u64) -> Vec<u8> {
+    let w = Vec.new<u8>()
+    dc_push_u64(mut w, next_lru)
+    let count = if records.len() > DC_MAX_RECORDS {
+        DC_MAX_RECORDS
+    } else {
+        records.len()
+    }
+    dc_push_u32(mut w, count.to_u32())
+    for i in 0..count {
+        let rec = records[i].clone()
+        dc_push_str(mut w, rec.key_hash)
+        dc_push_key(mut w, rec.key)
+        dc_push_str(mut w, rec.base_uri)
+        dc_push_opt_str(mut w, rec.no_vary_search_header)
+        dc_push_u64(mut w, rec.stored_at_unix)
+        dc_push_u64(mut w, rec.freshness_lifetime_secs)
+        dc_push_opt_u64(mut w, rec.date_unix)
+        dc_push_u64(mut w, rec.byte_size)
+        dc_push_u64(mut w, rec.lru_seq)
+    }
+    dc_wrap_checksummed(0x41u8, 0x45u8, 0x44u8, 0x49u8, w)
+}
+
+priv fn dc_decode_index(raw: [u8]) -> Option<(Vec<DiskIndexRecord>, u64)> {
+    let offset = dc_verify_checksummed(0x41u8, 0x45u8, 0x44u8, 0x49u8, raw, DC_MAX_INDEX_BYTES)?
+    let payload = raw[offset..raw.len()]
+    let pos: u64 = 0
+    let next_lru = dc_read_u64(mut pos, payload)?
+    let count = match dc_read_u32(mut pos, payload) {
+        .Some(value) => value.to_u64()
+        .None => return .None
+    }
+    if count > DC_MAX_RECORDS {
+        return .None
+    }
+    let out = Vec.new<DiskIndexRecord>()
+    for _ in 0..count {
+        let key_hash = dc_read_str(mut pos, payload)?
+        if !dc_is_hash64(key_hash) {
+            return .None
+        }
+        let key = dc_read_key(mut pos, payload)?
+        let base_uri = dc_read_str(mut pos, payload)?
+        let no_vary_search_header = dc_read_opt_str(mut pos, payload)?
+        let stored_at_unix = dc_read_u64(mut pos, payload)?
+        let freshness_lifetime_secs = dc_read_u64(mut pos, payload)?
+        let date_unix = dc_read_opt_u64(mut pos, payload)?
+        let byte_size = dc_read_u64(mut pos, payload)?
+        let lru_seq = dc_read_u64(mut pos, payload)?
+        out.push(DiskIndexRecord {
+            key_hash: key_hash
+            key: key
+            base_uri: base_uri
+            no_vary_search_header: no_vary_search_header
+            stored_at_unix: stored_at_unix
+            freshness_lifetime_secs: freshness_lifetime_secs
+            date_unix: date_unix
+            byte_size: byte_size
+            lru_seq: lru_seq
+        })
+    }
+    if pos != payload.len() {
+        return .None
+    }
+    .Some((out, next_lru))
+}
+
+
+priv fn dc_code_kind_byte(kind: CodeCacheKind) -> u8 {
+    match kind {
+        .JsBytecode => 1u8
+        .WasmModule => 2u8
+        .Other => 3u8
+    }
+}
+
+priv fn dc_code_kind_from_byte(raw: u8) -> Option<CodeCacheKind> {
+    match raw {
+        1u8 => .Some(.JsBytecode)
+        2u8 => .Some(.WasmModule)
+        3u8 => .Some(.Other)
+        _ => .None
+    }
+}
+
+/// Persistent LRU-bounded disk store backing [`HttpCache`].
+pub struct DiskCache {
+    priv dir: str
+    priv entries_dir: str
+    priv max_bytes: u64
+    priv total_bytes: u64
+    priv next_lru: u64
+    priv records: Map<str, DiskIndexRecord>
+    priv index_dirty: bool
+}
+
+pub fn DiskCache.open(dir: str, max_bytes: u64) -> Result<DiskCache, str> needs { std.sys.Fs } {
+    let entries_dir = std.path.join(dir, "entries")
+    let made = try std.sys.Fs.make_dir_all(entries_dir)
+    match made {
+        .Ok(_) => {}
+        .Err(e) => return .Err("$e")
+    }
+    let cache = DiskCache {
+        dir: dir.clone()
+        entries_dir: entries_dir
+        max_bytes: max_bytes
+        total_bytes: 0
+        next_lru: 1
+        records: Map.new<str, DiskIndexRecord>()
+        index_dirty: false
+    }
+    if !cache.try_load_index() {
+        cache.rebuild_index()
+        let _ = cache.flush_index()
+    }
+    cache.evict_to_fit(0)
+    if cache.index_dirty {
+        let _ = cache.flush_index()
+    }
+    .Ok(cache)
+}
+
+pub fn DiskCache.dir(cache: DiskCache) -> str {
+    cache.dir.clone()
+}
+
+pub fn DiskCache.total_bytes(cache: DiskCache) -> u64 {
+    cache.total_bytes
+}
+
+pub fn DiskCache.max_bytes(cache: DiskCache) -> u64 {
+    cache.max_bytes
+}
+
+pub fn DiskCache.len(cache: DiskCache) -> u64 {
+    cache.records.len()
+}
+
+pub fn DiskCache.is_empty(cache: DiskCache) -> bool {
+    cache.records.is_empty()
+}
+
+pub fn DiskCache.index_records(cache: DiskCache) -> Vec<DiskIndexRecord> {
+    let out = Vec.new<DiskIndexRecord>()
+    let keys = cache.records.keys_view()
+    for i in 0..keys.len() {
+        match cache.records.lookup(keys[i].clone()) {
+            .Some(value) => out.push(value.clone())
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Writes `data` atomically to disk, evicting LRU entries to respect `max_bytes`.
+pub fn DiskCache.put_entry(
+    mut cache: DiskCache,
+    data: DiskEntryData,
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let byte_size = disk_entry_byte_size(data)
+    if cache.max_bytes == 0 || byte_size > cache.max_bytes || byte_size > DC_MAX_ENTRY_BYTES {
+        return .Ok(.None)
+    }
+    let key_hash = disk_key_hash(data.key)
+    let lru_seq = cache.bump_lru(data.lru_seq)
+    let owned = data.clone()
+    owned.lru_seq = lru_seq
+    let encoded = dc_encode_entry(owned)
+    if encoded.len() > DC_MAX_ENTRY_BYTES + DC_FRAME_HEADER_LEN {
+        return .Ok(.None)
+    }
+    match cache.records.lookup(key_hash.clone()) {
+        .Some(prev) => {
+            cache.total_bytes = cache.total_bytes.saturating_sub(prev.byte_size)
+            let _ = cache.records.remove(key_hash.clone())
+        }
+        .None => {}
+    }
+    cache.evict_to_fit(byte_size)
+    let entry_path = std.path.join(cache.entries_dir, "${key_hash}.entry")
+    match tls12_write_atomic_private(entry_path, encoded.view_of()) {
+        .Ok(_) => {}
+        .Err(msg) => return .Err(msg)
+    }
+    let record = DiskIndexRecord {
+        key_hash: key_hash.clone()
+        key: data.key.clone()
+        base_uri: uri_without_query_or_fragment(data.key.uri)
+        no_vary_search_header: data.no_vary_search_header.clone()
+        stored_at_unix: data.stored_at_unix
+        freshness_lifetime_secs: data.freshness_lifetime_secs
+        date_unix: data.date_unix
+        byte_size: byte_size
+        lru_seq: lru_seq
+    }
+    cache.records.insert(key_hash.clone(), record)
+    cache.total_bytes = cache.total_bytes.saturating_add(byte_size)
+    cache.index_dirty = true
+    match cache.flush_index() {
+        .Ok(_) => {}
+        .Err(msg) => return .Err(msg)
+    }
+    .Ok(.Some(key_hash))
+}
+
+/// Reads and checksum-verifies the entry stored under `key_hash`.
+/// Corrupt or missing files are removed from both disk and index.
+pub fn DiskCache.get_entry(
+    mut cache: DiskCache,
+    key_hash: str,
+) -> Option<DiskEntryData> needs { std.sys.Fs } {
+    let present = match cache.records.lookup(key_hash.clone()) {
+        .Some(_) => true
+        .None => false
+    }
+    if !present {
+        return .None
+    }
+    let path = std.path.join(cache.entries_dir, "${key_hash}.entry")
+    let stat_out = try std.sys.Fs.stat(path)
+    let stat = match stat_out {
+        .Ok(value) => value
+        .Err(_) => return cache.drop_record(key_hash)
+    }
+    if stat.kind != std.sys.FileKind.File
+        || stat.len > DC_MAX_ENTRY_BYTES + DC_FRAME_HEADER_LEN
+    {
+        return cache.drop_record(key_hash)
+    }
+    let read_out = try std.sys.Fs.read(path)
+    let raw = match read_out {
+        .Ok(value) => value
+        .Err(_) => return cache.drop_record(key_hash)
+    }
+    let decoded = dc_decode_entry(raw.view_of())
+    let data = match decoded {
+        .Some(value) => value
+        .None => return cache.drop_record(key_hash)
+    }
+    if disk_key_hash(data.key) != key_hash {
+        return cache.drop_record(key_hash)
+    }
+    let lru = cache.bump_lru(data.lru_seq)
+    match cache.records.lookup(key_hash.clone()) {
+        .Some(record) => {
+            record.lru_seq = lru
+            cache.records.insert(key_hash.clone(), record)
+            cache.index_dirty = true
+        }
+        .None => {}
+    }
+    data.lru_seq = lru
+    .Some(data)
+}
+
+priv fn DiskCache.drop_record(
+    mut cache: DiskCache,
+    key_hash: str,
+) -> Option<DiskEntryData> needs { std.sys.Fs } {
+    let path = std.path.join(cache.entries_dir, "${key_hash}.entry")
+    let removed = try std.sys.Fs.remove(path)
+    match removed {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    match cache.records.lookup(key_hash.clone()) {
+        .Some(prev) => {
+            cache.total_bytes = cache.total_bytes.saturating_sub(prev.byte_size)
+            let _ = cache.records.remove(key_hash.clone())
+            cache.index_dirty = true
+            let _ = cache.flush_index()
+        }
+        .None => {}
+    }
+    .None
+}
+
+pub fn DiskCache.remove(
+    mut cache: DiskCache,
+    key_hash: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match cache.records.lookup(key_hash.clone()) {
+        .Some(removed) => {
+            cache.total_bytes = cache.total_bytes.saturating_sub(removed.byte_size)
+            let _ = cache.records.remove(key_hash.clone())
+            let path = std.path.join(cache.entries_dir, "${key_hash}.entry")
+            let rm = try std.sys.Fs.remove(path)
+            match rm {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            cache.index_dirty = true
+            cache.flush_index()
+        }
+        .None => .Ok(())
+    }
+}
+
+pub fn DiskCache.clear_partition(
+    mut cache: DiskCache,
+    partition: NetworkPartitionKey,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let to_remove = Vec.new<str>()
+    let keys = cache.records.keys_view()
+    for i in 0..keys.len() {
+        match cache.records.lookup(keys[i].clone()) {
+            .Some(rec) => {
+                if rec.key.partition == partition {
+                    to_remove.push(keys[i].clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..to_remove.len() {
+        cache.remove(to_remove[i].clone())?
+    }
+    .Ok(())
+}
+
+pub fn DiskCache.clear_all(mut cache: DiskCache) -> Result<(), str> needs { std.sys.Fs } {
+    let keys = cache.records.keys_view()
+    let to_remove = Vec.new<str>()
+    for i in 0..keys.len() {
+        to_remove.push(keys[i].clone())
+    }
+    for i in 0..to_remove.len() {
+        cache.remove(to_remove[i].clone())?
+    }
+    .Ok(())
+}
+
+pub fn DiskCache.flush_index(mut cache: DiskCache) -> Result<(), str> needs { std.sys.Fs } {
+    let index_path = std.path.join(cache.dir, "index.bin")
+    if !cache.index_dirty {
+        let exists = try std.sys.Fs.exists(index_path)
+        match exists {
+            .Ok(present) => {
+                if present {
+                    return .Ok(())
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let encoded = dc_encode_index(cache.index_records(), cache.next_lru)
+    match tls12_write_atomic_private(index_path, encoded.view_of()) {
+        .Ok(_) => {
+            cache.index_dirty = false
+            .Ok(())
+        }
+        .Err(msg) => .Err(msg)
+    }
+}
+
+priv fn DiskCache.evict_to_fit(mut cache: DiskCache, incoming_bytes: u64) needs { std.sys.Fs } {
+    while cache.total_bytes.saturating_add(incoming_bytes) > cache.max_bytes {
+        let victim: Option<str> = .None
+        let best: u64 = 0
+        let keys = cache.records.keys_view()
+        for i in 0..keys.len() {
+            match cache.records.lookup(keys[i].clone()) {
+                .Some(rec) => {
+                    if victim.is_none() || rec.lru_seq < best {
+                        victim = .Some(keys[i].clone())
+                        best = rec.lru_seq
+                    }
+                }
+                .None => {}
+            }
+        }
+        match victim {
+            .Some(hash) => {
+                match cache.records.lookup(hash.clone()) {
+                    .Some(removed) => {
+                        cache.total_bytes = cache.total_bytes.saturating_sub(removed.byte_size)
+                        let _ = cache.records.remove(hash.clone())
+                        let path = std.path.join(cache.entries_dir, "${hash}.entry")
+                        let rm = try std.sys.Fs.remove(path)
+                        match rm {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        cache.index_dirty = true
+                    }
+                    .None => {}
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn DiskCache.bump_lru(mut cache: DiskCache, observed: u64) -> u64 {
+    let next = cache.next_lru
+    let floor = observed.saturating_add(1)
+    if floor > next {
+        next = floor
+    }
+    cache.next_lru = next.saturating_add(1)
+    next
+}
+
+priv fn DiskCache.try_load_index(mut cache: DiskCache) -> bool needs { std.sys.Fs } {
+    let index_path = std.path.join(cache.dir, "index.bin")
+    let stat_out = try std.sys.Fs.stat(index_path)
+    let stat = match stat_out {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    if stat.len > DC_MAX_INDEX_BYTES + DC_FRAME_HEADER_LEN {
+        return false
+    }
+    let read_out = try std.sys.Fs.read(index_path)
+    let raw = match read_out {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    let decoded = dc_decode_index(raw.view_of())
+    let pair = match decoded {
+        .Some(value) => value
+        .None => return false
+    }
+    let records = pair.0
+    let next_lru = pair.1
+    let total: u64 = 0
+    let mut_lru: u64 = next_lru
+    let map = Map.new<str, DiskIndexRecord>()
+    let entries_dir = cache.entries_dir.clone()
+    for i in 0..records.len() {
+        let rec = records[i].clone()
+        if !dc_is_hash64(rec.key_hash) {
+            continue
+        }
+        let entry_path = std.path.join(entries_dir, "${rec.key_hash}.entry")
+        let exists = try std.sys.Fs.stat(entry_path)
+        let present = match exists {
+            .Ok(st) => st.kind == std.sys.FileKind.File
+            .Err(_) => false
+        }
+        if !present {
+            continue
+        }
+        if rec.lru_seq.saturating_add(1) > mut_lru {
+            mut_lru = rec.lru_seq.saturating_add(1)
+        }
+        match map.lookup(rec.key_hash.clone()) {
+            .Some(prev) => total = total.saturating_sub(prev.byte_size)
+            .None => {}
+        }
+        total = total.saturating_add(rec.byte_size)
+        map.insert(rec.key_hash.clone(), rec)
+    }
+    cache.records = map
+    cache.total_bytes = total
+    cache.next_lru = if mut_lru < 1 { 1 } else { mut_lru }
+    cache.index_dirty = false
+    true
+}
+
+priv fn DiskCache.rebuild_index(mut cache: DiskCache) needs { std.sys.Fs } {
+    cache.records = Map.new<str, DiskIndexRecord>()
+    cache.total_bytes = 0
+    cache.next_lru = 1
+    let listed_out = try std.sys.Fs.list(cache.entries_dir)
+    let listed = match listed_out {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    for i in 0..listed.len() {
+        let entry = listed[i].clone()
+        if entry.kind != std.sys.FileKind.File {
+            continue
+        }
+        let name = entry.name.clone()
+        if !name.ends_with(".entry") || name.len() <= 6 {
+            continue
+        }
+        let stem = name[0..name.len() - 6].clone()
+        if !dc_is_hash64(stem) {
+            continue
+        }
+        let path = std.path.join(cache.entries_dir, name)
+        let stat_out = try std.sys.Fs.stat(path)
+        let stat = match stat_out {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        if stat.len > DC_MAX_ENTRY_BYTES + DC_FRAME_HEADER_LEN {
+            let rm = try std.sys.Fs.remove(path)
+            match rm {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            continue
+        }
+        let read_out = try std.sys.Fs.read(path)
+        let raw = match read_out {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        let decoded = dc_decode_entry(raw.view_of())
+        let data = match decoded {
+            .Some(value) => value
+            .None => {
+                let rm = try std.sys.Fs.remove(path)
+                match rm {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+                continue
+            }
+        }
+        let key_hash = disk_key_hash(data.key)
+        if key_hash != stem {
+            let rm = try std.sys.Fs.remove(path)
+            match rm {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            continue
+        }
+        let byte_size = disk_entry_byte_size(data)
+        let lru = data.lru_seq
+        if lru.saturating_add(1) > cache.next_lru {
+            cache.next_lru = lru.saturating_add(1)
+        }
+        cache.total_bytes = cache.total_bytes.saturating_add(byte_size)
+        cache.records.insert(
+            key_hash.clone(),
+            DiskIndexRecord {
+                key_hash: key_hash
+                key: data.key.clone()
+                base_uri: uri_without_query_or_fragment(data.key.uri)
+                no_vary_search_header: data.no_vary_search_header.clone()
+                stored_at_unix: data.stored_at_unix
+                freshness_lifetime_secs: data.freshness_lifetime_secs
+                date_unix: data.date_unix
+                byte_size: byte_size
+                lru_seq: lru
+            },
+        )
+    }
+    cache.index_dirty = true
+}

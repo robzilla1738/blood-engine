@@ -543,6 +543,16 @@ pub fn ConnectionPool.clear_partition(
     }
 }
 
+priv struct BackgroundRefresh {
+    partition: NetworkPartitionKey
+    method: str
+    uri: str
+    vary_key: Vec<(str, str)>
+    expected_etag: Option<str>
+    expected_last_modified: Option<str>
+    request: FetchRequest
+}
+
 /// The embedder-facing blocking HTTP client.
 pub struct HttpClient {
     /// Partitioned connection pool.
@@ -623,6 +633,10 @@ pub struct HttpClient {
     priv proxy_tls_override: Option<ClientConfig>
     /// Leaf peer certificate DER observed on the most recent TLS connection.
     pub last_peer_certificate: Option<Vec<u8>>
+    /// Whether stale-while-revalidate hits serve stale and queue a refresh.
+    pub background_revalidate: bool
+    /// Deterministic queue of in-flight stale-while-revalidate refreshes.
+    priv pending_refreshes: Vec<BackgroundRefresh>
 }
 
 /// Builds a client with platform-verified TLS advertising h2 + http/1.1.
@@ -687,6 +701,8 @@ pub fn HttpClient.with_tls_config(user_agent: UserAgent, tls_config: ClientConfi
         proxy: .None
         proxy_tls_override: .None
         last_peer_certificate: .None
+        background_revalidate: true
+        pending_refreshes: Vec.new<BackgroundRefresh>()
     }
 }
 
@@ -1178,6 +1194,239 @@ pub fn HttpClient.client_tls_config(client: HttpClient) -> ClientConfig {
     client.tls_config.clone()
 }
 
+/// Enables or disables immediate stale serving with queued background
+/// revalidation for RFC 5861 `stale-while-revalidate` responses.
+pub fn HttpClient.with_background_revalidate(move client: HttpClient, enabled: bool) -> HttpClient {
+    client.background_revalidate = enabled
+    client
+}
+
+/// Number of queued stale-while-revalidate refreshes awaiting processing.
+pub fn HttpClient.pending_background_refreshes(client: HttpClient) -> u64 {
+    client.pending_refreshes.len()
+}
+
+/// Processes every queued stale-while-revalidate refresh synchronously in the
+/// deterministic Blood model and applies 304/200 updates to the cache and
+/// cookie jar. Returns the number of refreshes applied.
+pub fn HttpClient.poll_background_refreshes(
+    mut client: HttpClient,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let pending = std.mem.take(mut client.pending_refreshes)
+    let applied: u64 = 0
+    for i in 0..pending.len() {
+        let refresh = pending[i].clone()
+        if client.apply_background_refresh(refresh) {
+            applied += 1
+        }
+    }
+    applied
+}
+
+/// Waits for and applies all queued background refreshes. In Blood's
+/// synchronous model this is equivalent to `poll_background_refreshes`.
+pub fn HttpClient.wait_for_background_refreshes(
+    mut client: HttpClient,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    client.poll_background_refreshes()
+}
+
+priv fn client_request_cache_control(headers: Headers) -> Option<str> {
+    let values = headers.get_all("cache-control")
+    let parts = Vec.new<str>()
+    for i in 0..values.len() {
+        match values[i].as_str() {
+            .Some(text) => parts.push(text)
+            .None => {}
+        }
+    }
+    if parts.len() == 0 {
+        return .None
+    }
+    let joined: str = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            joined.push(", ")
+        }
+        joined.push(parts[i])
+    }
+    .Some(joined)
+}
+
+priv fn HttpClient.schedule_background_refresh(
+    mut client: HttpClient,
+    request: FetchRequest,
+    uri: str,
+    entry: CacheEntry,
+) -> bool {
+    for i in 0..client.pending_refreshes.len() {
+        let existing = client.pending_refreshes[i].clone()
+        if existing.partition == request.partition && existing.method == request.method
+            && existing.uri == uri
+        {
+            return true
+        }
+    }
+    let expected_etag: Option<str> = match entry.headers.get("etag") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => .Some(text.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let expected_lm: Option<str> = match entry.headers.get("last-modified") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => .Some(text.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    client.pending_refreshes.push(BackgroundRefresh {
+        partition: request.partition.clone()
+        method: request.method.clone()
+        uri: uri.clone()
+        vary_key: entry.vary_key.clone()
+        expected_etag: expected_etag
+        expected_last_modified: expected_lm
+        request: request.clone()
+    })
+    true
+}
+
+priv fn HttpClient.apply_background_refresh(
+    mut client: HttpClient,
+    refresh: BackgroundRefresh,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let worker = HttpClient.with_tls_config(client.user_agent, client.tls_config)
+    worker.timeouts = client.timeouts
+    worker.max_redirects = client.max_redirects
+    worker.cookies = client.cookies.clone()
+    worker.hsts = client.hsts.clone()
+    worker.proxy = client.proxy.clone()
+    worker.proxy_tls_override = client.proxy_tls_override.clone()
+    worker.background_revalidate = false
+    let request = refresh.request.clone()
+    client_strip_header(mut request.headers, "range")
+    client_strip_header(mut request.headers, "if-range")
+    match refresh.expected_etag.clone() {
+        .Some(etag) => {
+            if !request.headers.contains("if-none-match") {
+                match request.headers.append_str("if-none-match", etag) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+        }
+        .None => {
+            match refresh.expected_last_modified.clone() {
+                .Some(lm) => {
+                    if !request.headers.contains("if-modified-since") {
+                        match request.headers.append_str("if-modified-since", lm) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let outcome = worker.fetch(request)
+    let response = match outcome {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    if response.redirected || response.url != refresh.uri {
+        return false
+    }
+    match ae.url.Url.parse(refresh.uri) {
+        .Ok(url) => {
+            let host = url.hostname()
+            let mut_target = url.serialize_path()
+            if mut_target.is_empty() {
+                mut_target = "/"
+            }
+            match url.query() {
+                .Some(query) => {
+                    mut_target.push("?")
+                    mut_target.push(query)
+                }
+                .None => {}
+            }
+            let secure = url.scheme() == "https"
+            client.process_response_cookies(
+                refresh.request,
+                host,
+                mut_target,
+                secure,
+                response.headers,
+            )
+        }
+        .Err(_) => {}
+    }
+    let now = client_now_unix()
+    if response.status == 304 {
+        return client.cache.freshen_validated_memory(
+            refresh.partition,
+            refresh.method,
+            refresh.uri,
+            refresh.vary_key,
+            refresh.expected_etag,
+            refresh.expected_last_modified,
+            response.headers,
+            refresh.request.headers,
+            now,
+        ).is_some()
+    }
+    let request_cc = client_request_cache_control(refresh.request.headers)
+    if !is_storable(
+        refresh.method,
+        response.status,
+        request_cc,
+        response.headers,
+    ) {
+        return false
+    }
+    let lifetime = freshness_lifetime(response.headers, response.status, now)
+    if lifetime == 0 {
+        return false
+    }
+    let vary_key = HttpCache.vary_key_for(response.headers, refresh.request.headers)
+    let date_unix: Option<u64> = match response.headers.get("date") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => parse_http_date(text)
+            .None => .None
+        }
+        .None => .None
+    }
+    let age_secs: u64 = match response.headers.get("age") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => match client_parse_u64(text) {
+                .Some(parsed) => parsed
+                .None => 0
+            }
+            .None => 0
+        }
+        .None => 0
+    }
+    client.cache.store(
+        refresh.partition,
+        CacheEntry {
+            status: response.status
+            headers: response.headers.clone()
+            body: response.body.clone()
+            stored_at_unix: now
+            freshness_lifetime_secs: lifetime
+            method: refresh.method.clone()
+            uri: refresh.uri.clone()
+            vary_key: vary_key
+            date_unix: date_unix
+            age_secs: age_secs
+        },
+    )
+    true
+}
+
 /// Atomically persists the client's HSTS host cache to `path`.
 pub fn HttpClient.save_hsts(
     client: HttpClient,
@@ -1216,6 +1465,31 @@ pub fn HttpClient.load_cache(mut client: HttpClient, path: str) -> Result<(), st
     match HttpCache.load_from_path(path) {
         .Ok(cache) => {
             client.cache = cache
+            .Ok(())
+        }
+        .Err(msg) => .Err(msg)
+    }
+}
+
+/// Atomically persists the client's partitioned cookie jar to `path`.
+pub fn HttpClient.save_cookies(
+    client: HttpClient,
+    path: str,
+    now_unix: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    client.cookies.save_to_path(path, now_unix)
+}
+
+/// Loads persisted cookies from `path`, replacing the current cookie jar.
+/// Missing files leave the jar empty; corrupt files return an error.
+pub fn HttpClient.load_cookies(
+    mut client: HttpClient,
+    path: str,
+    now_unix: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match CookieStore.load_from_path(path, now_unix) {
+        .Ok(store) => {
+            client.cookies = store
             .Ok(())
         }
         .Err(msg) => .Err(msg)
@@ -1662,6 +1936,22 @@ priv fn client_apply_range_to_partial(
     }
 }
 
+priv fn client_is_multipart_byteranges(headers: Headers) -> bool {
+    let content_type = match headers.get("content-type") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text
+            .None => return false
+        }
+        .None => return false
+    }
+    let mime = match MimeType.parse(content_type) {
+        .Some(value) => value
+        .None => return false
+    }
+    mime.type_name == "multipart"
+        && (mime.subtype == "byteranges" || mime.subtype == "x-byteranges")
+}
+
 priv fn HttpClient.fetch_once(
     mut client: HttpClient,
     mut request: FetchRequest,
@@ -1732,7 +2022,7 @@ priv fn HttpClient.fetch_once(
     let mut_revalidation_entry: Option<CacheEntry> = .None
     if request.method == "GET" || request.method == "HEAD" {
         let serialized_url = mut_url.serialize(true)
-        let outcome = client.cache.lookup(
+        let outcome = client.cache.lookup_touch(
             request.partition,
             request.method,
             serialized_url,
@@ -1766,6 +2056,46 @@ priv fn HttpClient.fetch_once(
                         from_cache: true
                         redirected: false
                     })
+                }
+                .None => {}
+            }
+        } else if outcome.0 == CacheDecision.StaleWhileRevalidate {
+            match outcome.1.clone() {
+                .Some(entry) => {
+                    if client.background_revalidate {
+                        let _ = client.schedule_background_refresh(
+                            request,
+                            mut_url.serialize(true),
+                            entry,
+                        )
+                        match range_request_opt.clone() {
+                            .Some(range_request) => {
+                                match client_apply_range_to_entry(
+                                    mut_url.serialize(true),
+                                    entry,
+                                    range_request,
+                                    true,
+                                ) {
+                                    .Some(range_response) => return .Ok(range_response)
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                        return .Ok(FetchResponse {
+                            url: mut_url.serialize(true)
+                            status: entry.status
+                            status_text: ""
+                            headers: entry.headers.clone()
+                            body: entry.body.clone()
+                            protocol: NegotiatedProtocol.Http11
+                            from_cache: true
+                            redirected: false
+                        })
+                    }
+                    if range_request_opt.is_none() {
+                        mut_revalidation_entry = .Some(entry.clone())
+                    }
                 }
                 .None => {}
             }
@@ -1920,24 +2250,64 @@ priv fn HttpClient.fetch_once(
         }
     }
     let mut_revalidated = false
+    let mut_revalidation_done = false
     if response.status == 304 {
         let entry_opt = mut_revalidation_entry.clone()
         match entry_opt {
             .Some(entry) => {
-                response.status = entry.status
-                response.status_text = ""
-                response.headers = client_merge_revalidation_headers(
-                    entry.headers,
+                let expected_etag: Option<str> = match entry.headers.get("etag") {
+                    .Some(value) => match value.as_str() {
+                        .Some(text) => .Some(text.clone())
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                let expected_lm: Option<str> = match entry.headers.get("last-modified") {
+                    .Some(value) => match value.as_str() {
+                        .Some(text) => .Some(text.clone())
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                let updated = client.cache.freshen_validated_memory(
+                    request.partition,
+                    request.method,
+                    mut_url.serialize(true),
+                    entry.vary_key,
+                    expected_etag,
+                    expected_lm,
                     response.headers,
+                    request.headers,
+                    now,
                 )
-                response.body = entry.body.clone()
-                mut_revalidated = true
+                match updated {
+                    .Some(new_entry) => {
+                        response.status = new_entry.status
+                        response.status_text = ""
+                        response.headers = new_entry.headers.clone()
+                        response.body = new_entry.body.clone()
+                        mut_revalidated = true
+                        mut_revalidation_done = true
+                    }
+                    .None => {
+                        response.status = entry.status
+                        response.status_text = ""
+                        response.headers = client_merge_revalidation_headers(
+                            entry.headers,
+                            response.headers,
+                        )
+                        response.body = entry.body.clone()
+                        mut_revalidated = true
+                    }
+                }
             }
             .None => {}
         }
     }
     let response_headers_clone = response.headers.clone()
-    if is_storable(request.method, response.status, request_cc_combined, response_headers_clone) {
+    if !mut_revalidation_done
+        && is_storable(request.method, response.status, request_cc_combined, response_headers_clone)
+    {
         let lifetime = freshness_lifetime(response_headers_clone, response.status, now)
         if lifetime > 0 || client_headers_have_validator(response_headers_clone) {
             let vary_key = HttpCache.vary_key_for(response.headers, request.headers)
@@ -1973,6 +2343,108 @@ priv fn HttpClient.fetch_once(
                     age_secs: age_secs
                 },
             )
+        }
+    }
+    if request.method == "GET" && response.status == 206
+        && client_is_multipart_byteranges(response.headers)
+    {
+        let allowed = partial_response_store_allowed(
+            request.method,
+            response.status,
+            request_cc_combined,
+            response.headers,
+        )
+        if allowed {
+            let content_type = match response.headers.get("content-type") {
+                .Some(value) => match value.as_str() {
+                    .Some(text) => text
+                    .None => ""
+                }
+                .None => ""
+            }
+            match parse_multipart_byteranges(content_type, response.body.view_of()) {
+                .Some(parts) => {
+                    if parts.len() > 0 {
+                        let first_len: Option<u64> = parts[0].complete_length
+                        let valid = first_len.is_some()
+                            && for i in 0..parts.len() {
+                                let part = parts[i].clone()
+                                let ok = part.complete_length == first_len
+                                    && part.complete_length.is_some()
+                                    && part.body.len() == part.range.len()
+                                    && match first_len {
+                                        .Some(total) => total > part.range.last
+                                        .None => false
+                                    }
+                                if !ok {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                        if valid {
+                            let total = match first_len {
+                                .Some(value) => value
+                                .None => 0
+                            }
+                            let vary_key = HttpCache.vary_key_for(response.headers, request.headers)
+                            for i in 0..parts.len() {
+                                let part = parts[i].clone()
+                                let headers = response.headers.clone()
+                                client_strip_header(mut headers, "content-range")
+                                client_strip_header(mut headers, "content-length")
+                                client_strip_header(mut headers, "content-type")
+                                match part.content_type.clone() {
+                                    .Some(part_type) => {
+                                        match headers.set_str("content-type", part_type) {
+                                            .Ok(_) => {}
+                                            .Err(_) => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                let cr = format_content_range(part.range, total)
+                                match headers.set_str("content-range", cr) {
+                                    .Ok(_) => {}
+                                    .Err(_) => {}
+                                }
+                                let lifetime = freshness_lifetime(headers, 206, now)
+                                let _ = client.cache.store_partial(
+                                    request.partition,
+                                    CacheEntry {
+                                        status: 206
+                                        headers: headers
+                                        body: part.body
+                                        stored_at_unix: now
+                                        freshness_lifetime_secs: lifetime
+                                        method: "GET"
+                                        uri: mut_url.serialize(true)
+                                        vary_key: vary_key.clone()
+                                        date_unix: match response.headers.get("date") {
+                                            .Some(value) => match value.as_str() {
+                                                .Some(text) => parse_http_date(text)
+                                                .None => .None
+                                            }
+                                            .None => .None
+                                        }
+                                        age_secs: match response.headers.get("age") {
+                                            .Some(value) => match value.as_str() {
+                                                .Some(text) => match client_parse_u64(text) {
+                                                    .Some(parsed) => parsed
+                                                    .None => 0
+                                                }
+                                                .None => 0
+                                            }
+                                            .None => 0
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
         }
     }
     if is_partial_storable(
@@ -6068,4 +6540,291 @@ test "client interleave socket addrs alternates ipv6 and ipv4" {
     let ordered2 = client_interleave_socket_addrs(second)
     assert ordered2.len() == 3
     assert ordered2[0] == v4a && ordered2[1] == v6a && ordered2[2] == v4b
+}
+
+test "client stale while revalidate serves stale and background refresh updates" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"old")
+                .header("cache-control", "max-age=1, stale-while-revalidate=60")
+                .header("etag", "\"v1\"")
+                .header("age", "10"),
+        )
+        responses.push(
+            ScriptedResponse.ok(b"new")
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v2\""),
+        )
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/swr-async")
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(first) => {
+                assert first.status == 200
+                assert std.slice.eq(first.body.view_of(), b"old")
+                assert !first.from_cache
+            }
+            .Err(_) => assert false
+        }
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(stale) => {
+                assert stale.status == 200
+                assert std.slice.eq(stale.body.view_of(), b"old")
+                assert stale.from_cache
+            }
+            .Err(_) => assert false
+        }
+        assert http.pending_background_refreshes() == 1
+        assert http.wait_for_background_refreshes() == 1
+        assert http.pending_background_refreshes() == 0
+        let requests = server.finish()
+        assert requests.len() == 2
+        assert requests[1].header("if-none-match") == .Some("\"v1\"")
+        assert requests[1].header("range").is_none()
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(fresh) => {
+                assert fresh.status == 200
+                assert std.slice.eq(fresh.body.view_of(), b"new")
+                assert fresh.from_cache
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "client stale while revalidate background 304 merges headers" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"body")
+                .header("cache-control", "max-age=1, stale-while-revalidate=60")
+                .header("etag", "\"v1\"")
+                .header("x-version", "one")
+                .header("age", "10"),
+        )
+        responses.push(
+            ScriptedResponse.with_status(304, b"")
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\"")
+                .header("x-version", "two"),
+        )
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/swr-304")
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(stale) => {
+                assert std.slice.eq(stale.body.view_of(), b"body")
+                assert stale.from_cache
+            }
+            .Err(_) => assert false
+        }
+        assert http.wait_for_background_refreshes() == 1
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(refreshed) => {
+                assert std.slice.eq(refreshed.body.view_of(), b"body")
+                assert refreshed.from_cache
+                match refreshed.headers.get("x-version") {
+                    .Some(value) => match value.as_str() {
+                        .Some(text) => assert text == "two"
+                        .None => assert false
+                    }
+                    .None => assert false
+                }
+                match refreshed.headers.get("cache-control") {
+                    .Some(value) => match value.as_str() {
+                        .Some(text) => assert text == "max-age=300"
+                        .None => assert false
+                    }
+                    .None => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+        let requests = server.finish()
+        assert requests.len() == 2
+    }
+}
+
+test "client stale while revalidate coalesces refresh and supports sync fallback" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"old")
+                .header("cache-control", "max-age=1, stale-while-revalidate=60")
+                .header("etag", "\"v1\"")
+                .header("age", "10"),
+        )
+        responses.push(
+            ScriptedResponse.ok(b"new")
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v2\""),
+        )
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/swr-coalesce")
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(first_stale) => assert std.slice.eq(first_stale.body.view_of(), b"old")
+            .Err(_) => assert false
+        }
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(second_stale) => {
+                assert std.slice.eq(second_stale.body.view_of(), b"old")
+                assert second_stale.from_cache
+            }
+            .Err(_) => assert false
+        }
+        assert http.pending_background_refreshes() == 1
+        assert http.wait_for_background_refreshes() == 1
+        let recorded = server.finish()
+        assert recorded.len() == 2
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(fresh) => assert std.slice.eq(fresh.body.view_of(), b"new")
+            .Err(_) => assert false
+        }
+
+        let sync_http = client_test_new()?
+        sync_http.background_revalidate = false
+        let sync_responses = Vec.new<ScriptedResponse>()
+        sync_responses.push(
+            ScriptedResponse.ok(b"old")
+                .header("cache-control", "max-age=1, stale-while-revalidate=60")
+                .header("etag", "\"s1\"")
+                .header("age", "10"),
+        )
+        sync_responses.push(
+            ScriptedResponse.ok(b"new").header("cache-control", "max-age=300"),
+        )
+        let sync_server = match ScriptedServer.start(sync_responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let sync_url = sync_server.url("/swr-sync")
+        match sync_http.fetch(FetchRequest.get(sync_url, p)) {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        match sync_http.fetch(FetchRequest.get(sync_url, p)) {
+            .Ok(second) => {
+                assert second.status == 200
+                assert std.slice.eq(second.body.view_of(), b"new")
+                assert !second.from_cache
+            }
+            .Err(_) => assert false
+        }
+        assert sync_http.pending_background_refreshes() == 0
+        match sync_http.fetch(FetchRequest.get(sync_url, p)) {
+            .Ok(third) => {
+                assert std.slice.eq(third.body.view_of(), b"new")
+                assert third.from_cache
+            }
+            .Err(_) => assert false
+        }
+        assert sync_server.finish().len() == 2
+    }
+}
+
+test "client stores multipart 206 parts and combines them to complete" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let hello = Vec.new<u8>()
+        hello.push_bytes(b"Hello")
+        let world = Vec.new<u8>()
+        world.push_bytes(b"World")
+        let r1 = match ByteRange.new(0, 4) {
+            .Some(value) => value
+            .None => {
+                assert false
+                return
+            }
+        }
+        let r2 = match ByteRange.new(5, 9) {
+            .Some(value) => value
+            .None => {
+                assert false
+                return
+            }
+        }
+        let parts = Vec.new<ByteRangePart>()
+        parts.push(ByteRangePart { range: r1, content_type: .Some("text/plain"), body: hello })
+        parts.push(ByteRangePart { range: r2, content_type: .Some("text/plain"), body: world })
+        let body = serialize_multipart_byteranges("b", 10, parts.view_of())
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.with_status(206, body.view_of())
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"v1\"")
+                .header("content-type", "multipart/byteranges; boundary=b"),
+        )
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/multipart")
+        let request = FetchRequest.get(url, p)
+        match request.headers.append_str("range", "bytes=0-4,5-9") {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        match http.fetch(request) {
+            .Ok(first) => {
+                assert first.status == 206
+                assert first.headers.get("content-range").is_none()
+            }
+            .Err(_) => assert false
+        }
+        assert http.cache.partial_count() == 0
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(full) => {
+                assert full.status == 200
+                assert std.slice.eq(full.body.view_of(), b"HelloWorld")
+                assert full.from_cache
+                match full.headers.get("content-type") {
+                    .Some(value) => match value.as_str() {
+                        .Some(text) => assert text == "text/plain"
+                        .None => assert false
+                    }
+                    .None => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+        assert server.finish().len() == 1
+    }
 }
