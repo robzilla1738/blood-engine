@@ -125,6 +125,11 @@ pub struct ResolverOptions {
     /// Optional HTTP proxy for DoH (routed through the in-crate `HttpClient`
     /// over a CONNECT tunnel, using HTTP/2 with HTTP/1.1 fallback).
     pub doh_proxy: Option<ProxySettings>
+    /// Optional proxy for DoT (`http://`, `https://`, or `socks5://` CONNECT
+    /// tunnel established before the TLS handshake to the resolver endpoint).
+    /// Applies to one-shot, reused (`dot_reuse`), and resumed (`dot_resume`)
+    /// DoT queries. DoQ and plaintext DNS do not use this option.
+    pub dot_proxy: Option<ProxySettings>
 }
 
 /// Default options: HTTP/1.1 POST DoH, one DoT connection per query, no
@@ -141,6 +146,7 @@ pub fn ResolverOptions.new() -> ResolverOptions {
         edns_do_bit: false
         retry: ResolverRetryPolicy.none()
         doh_proxy: .None
+        dot_proxy: .None
     }
 }
 
@@ -920,6 +926,7 @@ priv struct ResolverDohEndpoint {
 priv struct ResolverTlsConn {
     conn: ClientConnection
     raw: i32
+    outer: Option<ClientTlsStream>
 }
 
 /// Resolves `host` through `transport` at `resolver_endpoint`, returning
@@ -1474,6 +1481,7 @@ priv fn resolve_once_seed(
                     query.view_of(),
                     deadline,
                     mut_conn_config,
+                    options.dot_proxy,
                 )?
                 let response = exchange.0
                 if options.dot_resume {
@@ -1856,15 +1864,270 @@ priv fn resolver_raw_send_blocking(
     }
 }
 
+priv fn resolver_proxy_tunnel(
+    host: str,
+    port: u16,
+    deadline: u64,
+    config: ClientConfig,
+    settings: ProxySettings,
+) -> Result<(i32, Option<ClientTlsStream>), ResolveError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        return .Err(.Timeout)
+    }
+    let remaining = std.time.Duration { ns: (deadline - now).to_i64() }
+    let outer_config = config.clone().with_entropy_nonce(config.entropy_nonce_value() + 1)
+    let client = HttpClient.with_tls_config(
+        UserAgent.chromium_compatible(Platform.Linux, 131),
+        outer_config,
+    )
+    client.timeouts = Timeouts {
+        connect: remaining
+        read: remaining
+        write: remaining
+        total: .Some(remaining)
+    }
+    let tunnel = match client.open_proxy_tunnel(host, port, settings, .Some(deadline)) {
+        .Ok(value) => value
+        .Err(ClientError.Timeout(_)) => return .Err(.Timeout),
+        .Err(ClientError.Tls(e)) => return .Err(.Tls(std.text.show(e))),
+        .Err(e) => return .Err(.Transport(std.text.show(e))),
+    }
+    .Ok((tunnel.raw, tunnel.outer))
+}
+
+priv fn resolver_session_send_raw(
+    mut session: ResolverTlsConn,
+    bytes: [u8],
+) -> Result<(), ResolveError> needs { std.sys.Net } {
+    let outer_opt = std.mem.take(mut session.outer)
+    match outer_opt {
+        .None => {
+            match resolver_raw_send_blocking(session.raw, bytes) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(.Io(e))
+            }
+        }
+        .Some(outer) => {
+            let pending = outer.take_pending()
+            if pending.len() > 0 {
+                match resolver_raw_send_blocking(session.raw, pending.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        session.outer = .Some(outer)
+                        return .Err(.Io(e))
+                    }
+                }
+            }
+            let sealed = match outer.seal_application_data(bytes) {
+                .Ok(value) => value
+                .Err(e) => {
+                    session.outer = .Some(outer)
+                    return .Err(.Tls(e.message))
+                }
+            }
+            if sealed.len() > 0 {
+                match resolver_raw_send_blocking(session.raw, sealed.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        session.outer = .Some(outer)
+                        return .Err(.Io(e))
+                    }
+                }
+            }
+            session.outer = .Some(outer)
+        }
+    }
+    .Ok(())
+}
+
+priv fn resolver_session_write(
+    mut session: ResolverTlsConn,
+    data: [u8],
+    deadline: u64,
+) -> Result<(), ResolveError> needs { std.sys.Net, std.sys.Clock } {
+    if resolver_now_after(deadline) {
+        return .Err(.Timeout)
+    }
+    let pending = session.conn.take_pending()
+    if pending.len() > 0 {
+        resolver_session_send_raw(mut session, pending.view_of())?
+    }
+    let sealed = match session.conn.seal_application_data(data) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Tls(e.message))
+    }
+    if sealed.len() > 0 {
+        resolver_session_send_raw(mut session, sealed.view_of())?
+    }
+    .Ok(())
+}
+
+priv fn resolver_session_recv(
+    mut session: ResolverTlsConn,
+    max: u64,
+    deadline: u64,
+) -> Result<Vec<u8>, ResolveError> needs { std.sys.Net, std.sys.Clock } {
+    if session.outer.is_none() {
+        return resolver_recv_raw(session.raw, max, deadline)
+    }
+    loop {
+        if resolver_now_after(deadline) {
+            return .Err(.Timeout)
+        }
+        let outer_opt = std.mem.take(mut session.outer)
+        let outer = match outer_opt {
+            .Some(value) => value
+            .None => return resolver_recv_raw(session.raw, max, deadline)
+        }
+        if outer.has_plaintext() {
+            let chunk = outer.take_plaintext(max)
+            session.outer = .Some(outer)
+            if chunk.len() > 0 {
+                return .Ok(chunk)
+            }
+            continue
+        }
+        if outer.peer_closed() {
+            session.outer = .Some(outer)
+            return .Ok(Vec.new<u8>())
+        }
+        session.outer = .Some(outer)
+        let raw_chunk = resolver_recv_raw(session.raw, RESOLVER_READ_CHUNK, deadline)?
+        if raw_chunk.len() == 0 {
+            return .Ok(Vec.new<u8>())
+        }
+        let outer2_opt = std.mem.take(mut session.outer)
+        let outer2 = match outer2_opt {
+            .Some(value) => value
+            .None => return .Err(.Transport("missing proxy outer TLS stream"))
+        }
+        match outer2.receive_ciphertext(raw_chunk.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let pending = outer2.take_pending()
+                if pending.len() > 0 {
+                    let _ = resolver_raw_send_blocking(session.raw, pending.view_of())
+                }
+                session.outer = .Some(outer2)
+                return .Err(.Tls(e.message))
+            }
+        }
+        let outgoing = outer2.take_pending()
+        if outgoing.len() > 0 {
+            match resolver_raw_send_blocking(session.raw, outgoing.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    session.outer = .Some(outer2)
+                    return .Err(.Io(e))
+                }
+            }
+        }
+        session.outer = .Some(outer2)
+    }
+}
+
+priv fn resolver_session_read_chunk(
+    mut session: ResolverTlsConn,
+    want: u64,
+    deadline: u64,
+) -> Result<Vec<u8>, ResolveError> needs { std.sys.Net, std.sys.Clock } {
+    if want == 0 {
+        return .Ok(Vec.new<u8>())
+    }
+    loop {
+        if session.conn.has_plaintext() {
+            return .Ok(session.conn.take_plaintext(want))
+        }
+        if session.conn.peer_closed() {
+            return .Ok(Vec.new<u8>())
+        }
+        let chunk = resolver_session_recv(mut session, RESOLVER_READ_CHUNK, deadline)?
+        if chunk.len() == 0 {
+            return .Ok(Vec.new<u8>())
+        }
+        match session.conn.receive_ciphertext(chunk.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let pending = session.conn.take_pending()
+                if pending.len() > 0 {
+                    let _ = resolver_session_send_raw(mut session, pending.view_of())
+                }
+                return .Err(.Tls(e.message))
+            }
+        }
+        let pending = session.conn.take_pending()
+        if pending.len() > 0 {
+            resolver_session_send_raw(mut session, pending.view_of())?
+        }
+    }
+}
+
+priv fn resolver_session_read_exact(
+    mut session: ResolverTlsConn,
+    want: u64,
+    deadline: u64,
+) -> Result<Vec<u8>, ResolveError> needs { std.sys.Net, std.sys.Clock } {
+    let out = Vec.with_capacity(want)
+    while out.len() < want {
+        let remaining = want - out.len()
+        let chunk = resolver_session_read_chunk(mut session, remaining, deadline)?
+        if chunk.len() == 0 {
+            return .Err(.Wire(.Malformed))
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    .Ok(out)
+}
+
+priv fn resolver_session_send_close(mut session: ResolverTlsConn) needs { std.sys.Net } {
+    let inner = match session.conn.seal_close_notify() {
+        .Ok(value) => value
+        .Err(_) => Vec.new<u8>()
+    }
+    if inner.len() > 0 {
+        let _ = resolver_session_send_raw(mut session, inner.view_of())
+    }
+    let outer_opt = std.mem.take(mut session.outer)
+    match outer_opt {
+        .Some(outer) => {
+            let pending = outer.take_pending()
+            if pending.len() > 0 {
+                let _ = resolver_raw_send_blocking(session.raw, pending.view_of())
+            }
+            match outer.seal_close_notify() {
+                .Ok(record) => {
+                    if record.len() > 0 {
+                        let _ = resolver_raw_send_blocking(session.raw, record.view_of())
+                    }
+                }
+                .Err(_) => {}
+            }
+            session.outer = .Some(outer)
+        }
+        .None => {}
+    }
+}
+
 priv fn resolver_tls_open(
     host: str,
     port: u16,
     config: ClientConfig,
     alpn: str,
     deadline: u64,
+    proxy: Option<ProxySettings>,
 ) -> Result<ResolverTlsConn, ResolveError>
     needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
-    let raw = resolver_tcp_connect(host, port, deadline)?
+    let tunneled: (i32, Option<ClientTlsStream>) = match proxy.clone() {
+        .Some(settings) => resolver_proxy_tunnel(host, port, deadline, config, settings)?
+        .None => {
+            let raw = resolver_tcp_connect(host, port, deadline)?
+            (raw, .None)
+        }
+    }
+    let raw = tunneled.0
+    let mut_outer: Option<ClientTlsStream> = tunneled.1
     let name = match server_name(host) {
         .Ok(value) => value
         .Err(_) => {
@@ -1880,7 +2143,21 @@ priv fn resolver_tls_open(
         }
     }
     let fd = std.os.from_raw(raw)
-    let outcome = ClientConnection.complete_io(mut conn, fd)
+    let outcome: Result<u64, TlsError> = match std.mem.take(mut mut_outer) {
+        .Some(outer) => {
+            match ClientConnection.complete_io_nested(mut conn, outer, fd) {
+                .Ok(outer_back) => {
+                    mut_outer = .Some(outer_back)
+                    .Ok(0u64)
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        .None => match ClientConnection.complete_io(mut conn, fd) {
+            .Ok(_) => .Ok(0u64)
+            .Err(e) => .Err(e)
+        }
+    }
     let _ = std.os.into_raw(fd)
     match outcome {
         .Ok(_) => {}
@@ -1889,16 +2166,10 @@ priv fn resolver_tls_open(
             return .Err(.Tls(e.message))
         }
     }
-    let negotiated = conn.alpn_token()
+    let session = ResolverTlsConn { conn: conn, raw: raw, outer: mut_outer }
+    let negotiated = session.conn.alpn_token()
     if negotiated != alpn {
-        match conn.seal_close_notify() {
-            .Ok(record) => {
-                if record.len() > 0 {
-                    let _ = resolver_raw_send_blocking(raw, record.view_of())
-                }
-            }
-            .Err(_) => {}
-        }
+        resolver_session_send_close(mut session)
         resolver_close_raw(raw)
         return .Err(.Tls("resolver ALPN mismatch"))
     }
@@ -1909,7 +2180,7 @@ priv fn resolver_tls_open(
             return .Err(.Io(e))
         }
     }
-    .Ok(ResolverTlsConn { conn: conn, raw: raw })
+    .Ok(session)
 }
 
 priv fn resolver_tls_send_close(mut conn: ClientConnection, raw: i32) needs { std.sys.Net } {
@@ -2077,19 +2348,18 @@ priv fn resolver_take_length_prefixed(
 // ---------------------------------------------------------------------------
 
 priv fn resolver_dot_exchange_on_session(
-    mut conn: ClientConnection,
-    raw: i32,
+    mut session: ResolverTlsConn,
     query: [u8],
     deadline: u64,
 ) -> Result<Vec<u8>, ResolveError> needs { std.sys.Net, std.sys.Clock } {
     let framed = resolver_length_prefix(query)?
-    resolver_tls_write(mut conn, raw, framed.view_of(), deadline)?
-    let prefix = resolver_tls_read_exact(mut conn, raw, 2, deadline)?
+    resolver_session_write(mut session, framed.view_of(), deadline)?
+    let prefix = resolver_session_read_exact(mut session, 2, deadline)?
     let response_len = (prefix[0].to_u16() << 8) | prefix[1].to_u16()
     if response_len == 0 {
         return .Err(.Wire(.Malformed))
     }
-    resolver_tls_read_exact(mut conn, raw, response_len.to_u64(), deadline)
+    resolver_session_read_exact(mut session, response_len.to_u64(), deadline)
 }
 
 priv fn resolver_dot_exchange(
@@ -2106,6 +2376,7 @@ priv fn resolver_dot_exchange(
         query,
         deadline,
         config,
+        .None,
     )?
     .Ok(pair.0)
 }
@@ -2116,14 +2387,14 @@ priv fn resolver_dot_exchange_with_ticket(
     query: [u8],
     deadline: u64,
     config: ClientConfig,
+    proxy: Option<ProxySettings>,
 ) -> Result<(Vec<u8>, Option<TlsSessionTicket>), ResolveError>
     needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
-    let session = resolver_tls_open(host, port, config, "dot", deadline)?
+    let session = resolver_tls_open(host, port, config, "dot", deadline, proxy)?
     let raw = session.raw
     defer resolver_close_raw(raw)
     let response = resolver_dot_exchange_on_session(
-        mut session.conn,
-        raw,
+        mut session,
         query,
         deadline,
     )?
@@ -2132,7 +2403,7 @@ priv fn resolver_dot_exchange_with_ticket(
     if tickets.len() > 0 {
         ticket = .Some(tickets[tickets.len() - 1].clone())
     }
-    resolver_tls_send_close(mut session.conn, raw)
+    resolver_session_send_close(mut session)
     .Ok((response, ticket))
 }
 
@@ -2146,7 +2417,14 @@ priv fn resolver_dot_resolve_reused(
     options: ResolverOptions,
 ) -> Result<Vec<std.sys.IpAddr>, ResolveError>
     needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
-    let session = resolver_tls_open(host, port, config, "dot", deadline)?
+    let session = resolver_tls_open(
+        host,
+        port,
+        config,
+        "dot",
+        deadline,
+        options.dot_proxy,
+    )?
     let raw = session.raw
     defer resolver_close_raw(raw)
     let answers = Vec.new<std.sys.IpAddr>()
@@ -2156,8 +2434,7 @@ priv fn resolver_dot_resolve_reused(
         let id = random_id()?
         let query = resolver_build_query(id, query_host, qtype, options)?
         let response = resolver_dot_exchange_on_session(
-            mut session.conn,
-            raw,
+            mut session,
             query.view_of(),
             deadline,
         )?
@@ -2170,7 +2447,7 @@ priv fn resolver_dot_resolve_reused(
         )?
         resolver_push_answers(parsed, mut answers)
     }
-    resolver_tls_send_close(mut session.conn, raw)
+    resolver_session_send_close(mut session)
     resolver_finish_answers(answers)
 }
 
@@ -2487,7 +2764,7 @@ priv fn resolver_doh_exchange_with_ticket(
 ) -> Result<(Vec<u8>, Option<TlsSessionTicket>), ResolveError>
     needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let request = resolver_doh_build_request(authority, target, query, method)?
-    let session = resolver_tls_open(host, port, config, "http/1.1", deadline)?
+    let session = resolver_tls_open(host, port, config, "http/1.1", deadline, .None)?
     let raw = session.raw
     defer resolver_close_raw(raw)
     resolver_tls_write(mut session.conn, raw, request.view_of(), deadline)?
