@@ -5,9 +5,10 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
 
 ## Status
 
-- **Tests:** 193 passing tests in `blood test crates/ae-text` (T94 baseline
+- **Tests:** 194 passing tests in `blood test crates/ae-text` (T94 baseline
   had 178; T101 adds fixed-point arithmetic/encoding/caret/FeatureLookups
-  coverage, Khmer/Burmese dictionary tests, and a UTF-8 fuzz regression test).
+  coverage, Khmer/Burmese dictionary tests, and a UTF-8 fuzz regression test;
+  T121 adds a handcrafted outline fixture for GDEF CaretValue format 2).
 - **CFF / CFF2 outlines:** path construction, hints, local/global subroutines,
   FDSelect formats 0/3/4, CID fonts, CFF2 `blend`/`vsindex` variation, legacy
   `seac` composition (rejected in CID-keyed fonts per spec), charsets 0-2 and
@@ -32,7 +33,8 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   ppem-aware GPOS Device formats 1-3 and VariationIndex tables; GDEF classes,
   mark sets, ItemVariationStore, and ligature carets
   (`Font.ligature_carets` / `Face.ligature_carets`) with CaretValue formats
-  1 and 3 including ppem Device and VariationIndex adjustments.
+  1-3 including ppem Device and VariationIndex adjustments and `glyf`
+  outline-point format 2 carets.
 - **UAX #14 / UAX #29:** line breaking with CSS tailoring, grapheme clusters,
   and SA dictionary segmentation for Thai (185 words), Lao (161 words), Khmer
   (62 words), and Burmese (67 words). SA runs are restricted to raw-SA
@@ -50,8 +52,10 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   CFF2 has no glyph names by format.
 - CFF `random` is deterministic per glyph rather than a mutable per-face PRNG
   that advances across sequential glyph loads.
-- GDEF CaretValue format 2 (outline point index) is skipped because the
-  crate's outline model does not expose glyph point numbering.
+- GDEF CaretValue format 2 (outline point index) resolves `glyf` glyph points
+  (including variations and composite flattened points); CFF/CFF2 outlines have
+  no point numbering in this model, so format 2 carets on CFF outlines are
+  skipped.
 - Feature variations v1.1 condition evaluation inherits the existing condition
   formats 1-5 implementation; newer/unknown condition formats fail closed.
 - UAX #14 SA dictionaries remain small curated lexicons, not full ICU/CLDR

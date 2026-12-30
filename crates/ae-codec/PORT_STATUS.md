@@ -13,8 +13,16 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   are applied in `decode_png`/`decode_image` (1-8, with or without a leading
   `Exif\0\0` prefix). `iCCP` profiles are inflated by `extract_icc_profile` and
   feed `parse_icc_profile`. Unknown critical chunks remain typed errors;
-  other ancillary chunks are CRC-checked and ignored. APNG frames and non-tag
-  Exif payloads are not decoded.
+  other ancillary chunks are CRC-checked and ignored. Non-tag Exif payloads are
+  not decoded. Animated PNG is exposed through `png_decode_animation`
+  returning `PngAnimation` with `next_frame`/`frame_at`/`reset`, per-frame
+  `PngFrame` metadata (`frame_x`/`frame_y`/`frame_width`/`frame_height`,
+  `delay_num`/`delay_den`/`delay_ms`, `dispose_op`, `blend_op`), animation
+  metadata (`width`, `height`, `canvas_width`, `canvas_height`, `frame_count`,
+  `loop_count`, `orientation`, `is_animated`), `acTL`/`fcTL`/`fdAT` sequence
+  validation, default-image participation, source/over blending,
+  none/background/previous disposal, and still PNGs as one-frame animations;
+  `decode_png`/`decode_image` continue to return the default image.
 - **JPEG:** baseline, progressive, and lossless Huffman 8/12-bit frames, Exif
   orientation 1-8, APP2 `ICC_PROFILE` reassembly, and public
   `extract_exif_orientation` / `exif_orientation_inverse`. CMYK/YCCK,
@@ -52,12 +60,15 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
 
 ## Tests
 
-- 57 tests: all 32 Rust reference tests plus generated-fixture coverage for
+- 61 tests: all 32 Rust reference tests plus generated-fixture coverage for
   animated WebP blending/disposal/iteration and optional ANIM background fill,
   lossy animation frames, WebP ICCP and Exif orientation, Exif metadata/inverse
   helpers, PNG 16-bit samples and `tRNS`, sub-byte grayscale, Adam7 8-bit/16-bit
   decoding, PNG eXIf orientation application/extraction, PNG iCCP extraction
-  with `parse_icc_profile`, and programmatically generated GIF animation
+  with `parse_icc_profile`, PNG unknown ancillary/critical chunk handling,
+  programmatically generated APNG fixtures covering default-image participation,
+  offset frames, delays/loops, blend/dispose operations, still PNGs, and
+  malformed/truncated APNG streams, and programmatically generated GIF animation
   fixtures covering two-frame compositing, loop metadata, inter-frame
   transparency, local/global palettes, disposal methods, still GIFs, and
   truncated/malformed streams.
