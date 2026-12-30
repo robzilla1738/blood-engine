@@ -20,7 +20,7 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    API gains an FFI `needs` row (as `ae-gpu`'s portable `Device` did with
    `MetalFfi` and later `VulkanFfi`), also propagate `allow_ffi: true` to every
    workspace consumer and provide the services in their test/`main` roots. The
-   current tree has 978 `.blood` files (753,395 lines) across 54 crate packages
+   current tree has 1,003 `.blood` files (767,290 lines) across 54 crate packages
    and five ancillary packages (`xtask`, `bindings`, `devtools-ui`, `fuzz`, and
    `cli`).
 3. **Preserve public API and semantics.** Keep public type, constant, error
@@ -218,12 +218,12 @@ the full current diagnostic list.
 ## Fuzz targets and parity corpora
 
 The `fuzz` package is a workspace member (`blood-engine/fuzz/`, namespace
-`fuzz`) with 76 tests and 20 seeded targets: the seven original Rust-mirrored
+`fuzz`) with 101 tests and 26 seeded targets: the seven original Rust-mirrored
 fuzz targets (`css_parse`, `html_parse`, `ipc_schema_decode`, `js_parse`,
-`url_parse`, `wasm_decode`, `jit_diff`) plus 13 extended Blood-only parser/
+`url_parse`, `wasm_decode`, `jit_diff`) plus 19 extended Blood-only parser/
 codec/network targets. It runs as part of the whole workspace suite and
-supports Blood's tape/fuzz mode (`blood test fuzz --fuzz 8` runs the 20 seeded
-targets and skips 56 non-seeded tests). See
+supports Blood's tape/fuzz mode (`blood test fuzz --fuzz 8` runs the 26 seeded
+targets and skips 75 non-seeded tests). See
 [`../fuzz/README.md`](../fuzz/README.md) for the Rust-target-to-Blood mapping
 and [TESTING.md](TESTING.md#fuzz-targets) for commands.
 

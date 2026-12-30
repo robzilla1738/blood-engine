@@ -41,9 +41,8 @@ the `xtask status` numeric-claim audit checks.
 
 ### Recorded verification snapshot (2026-12-30)
 
-Taken in a fresh `blood-engine/` worktree (`sg/T133`, from current `main` after
-T118, T119, T121–T131, including T129 headless-shell parity and T130 HTTPS
-proxy transport) on macOS arm64 with Blood 0.0.26:
+Taken in a fresh `blood-engine/` worktree (`sg/T147`, from current `main`
+including T134–T146) on macOS arm64 with Blood 0.0.26:
 
 ```text
 $ blood check
@@ -51,24 +50,34 @@ ok: check
 
 $ blood test
 ...
-ok listed=0 picked=4470 executed=4470 passed=4470 failed=0 skipped=4 refused=0
+ok listed=0 picked=4574 executed=4574 passed=4574 failed=0 skipped=5 refused=0
 
 $ blood test fuzz --fuzz 8   # abridged
 fuzz.codec_image_decode taped totality ...
   pass cases=8 corpus=4 edges=371 milestones=0
-... 19 more seeded targets pass cases=8 ...
-ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0
+... 25 more seeded targets pass cases=8 ...
+ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=75 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":70,"errors":0,"warnings":40,"advice":30,...}
+{"schema_version":1,"count":76,"errors":0,"warnings":46,"advice":30,...}
 (exit status 1 because warnings/advice exist)
 ```
+
+A separate live x86_64 Ubuntu 24.04 full `blood test` on the latest merged tree
+(before the final lint-only T146 and layout `for-else` commits) reported
+4,542 passed / 0 failed / 37 macOS-only skips / 0 refused. The Linux-only
+`ae.gpu.live linux vulkan portable device computes via wgsl spirv` test passed
+there on lavapipe. T138 cross-target Blood builds for x86_64/aarch64 Linux via
+zig `BLOOD_CC` wrappers succeeded (`cli`, `ae-shell` with C bridges, sandbox
+probe), with live aarch64 Docker lavapipe Vulkan compute and seccomp/Landlock
+probes. T142's associated Linux verification recorded 96 passed / 1 skipped,
+with the macOS-only `ae-appkit` test gated.
 
 If the test verdict store is warm, `executed` is smaller and a `cached` count is
 reported; picked/passed/failed/skipped are the tracked numbers. The current
 snapshot numbers are also in [STATUS.md](STATUS.md).
 
-### Intentional skips (4)
+### Intentional skips (5)
 
 | Fully qualified test | Reason |
 | --- | --- |
@@ -76,28 +85,33 @@ snapshot numbers are also in [STATUS.md](STATUS.md).
 | `ae.render.tree.timing resolve cost grid full` | `full 100/1k/10k × 5/20/50 grid; run with --release for reportable ns/node` |
 | `ae.style.wpt_cascade wpt_scope_specificity_relative_selector_adds_no_specificity` | `relative scoped selectors gain :scope specificity in ae-css desugaring` |
 | `ae.shell.headless.golden_pages regenerate_goldens` | `writes testdata/golden; run manually to regenerate` |
+| `ae.gpu.live linux vulkan portable device computes via wgsl spirv` | `target os mismatch (requires linux)` |
 
 The first two mirror Rust `#[ignore]` manual timing harnesses. The third keeps
 a known upstream residual visible as a skipped row instead of deleting the
 expectation. The fourth preserves the upstream `#[ignore]` golden-regeneration
-maintenance helper as an explicit skipped row. `ae-shell` omits the two Rust
-`#[ignore]` macOS WindowServer CLI smoke tests entirely (see
-`crates/ae-shell/PORT_STATUS.md`), so they do not appear in the skip count. All
-four skips are excluded from the picked/passed counts.
+maintenance helper as an explicit skipped row. The fifth is the Linux-only live
+Vulkan compute test, skipped on macOS by its `@target(os: "linux")` gate and
+passed on the x86_64 Linux run. `ae-shell` omits the two Rust `#[ignore]`
+macOS WindowServer CLI smoke tests entirely (see `crates/ae-shell/PORT_STATUS.md`),
+so they do not appear in the skip count. All five skips are excluded from the
+picked/passed counts.
 
 ## Fuzz targets
 
 The `fuzz` package (`blood-engine/fuzz/`, workspace member `fuzz`) ports the
 seven original Rust-mirrored targets (`css_parse`, `html_parse`,
 `ipc_schema_decode`, `js_parse`, `url_parse`, `wasm_decode`, and the `jit_diff`
-differential harness) and adds 13 extended Blood-only parser/codec/network
-targets (`codec_image_decode`, `text_font_linebreak`, `encoding_decode`,
+differential harness) and adds 19 extended Blood-only parser/codec/network
+targets: `codec_image_decode`, `text_font_linebreak`, `encoding_decode`,
 `xml_parse`, `regex_parse`, `shader_parse`, `net_tls_x509_decode`,
 `net_quic_h3_decode`, `css_selector_match`, `net_http1_h2_decode`,
-`net_mime_cookie_decode`, `pdf_extract`, `webidl_parse`). It contains 76 tests
-total: 20 seed-parameterized/fuzz targets (19 `(seed: u64, mut t: std.Tape)`
-total-decoder targets plus `jit_diff`'s tape-driven expression generator) and
-56 deterministic non-seeded tests. See
+`net_mime_cookie_decode`, `pdf_extract`, `webidl_parse`, plus T140's
+`codec_exif_meta`, `text_color_tables`, `net_proxy_decode`, `net_dns_decode`,
+`net_ocsp_crl_decode`, and `pdf_filter_chain`. It contains 101 tests total: 26
+seed-parameterized/fuzz targets (25 `(seed: u64, mut t: std.Tape)` total-decoder
+targets plus `jit_diff`'s tape-driven expression generator) and 75
+deterministic non-seeded tests. See
 [`../fuzz/README.md`](../fuzz/README.md) for the target-to-entry-point table
 and URL structural invariants.
 
@@ -111,7 +125,7 @@ blood test fuzz -k "css_parse taped totality" --fuzz 8
 `--fuzz N|Ns` runs a VM candidate search (`N`) or timed search (`Ns`) over tests
 that take a seed/tape; it requires the VM engine (the default). The workspace
 suite (`blood test`) includes the deterministic `fuzz` tests; the explicit
-`--fuzz` run exercises all 20 seeded targets for 8 cases each and skips the 56
+`--fuzz` run exercises all 26 seeded targets for 8 cases each and skips the 75
 non-seeded tests. The `fuzz` manifest keeps `ae-testing` in `test_deps` and
 places `ipc_schema_decode.blood` in its `Test` batch so `ae-testing`'s
 program-root capability rules stay satisfied while the IPC target still calls
@@ -190,7 +204,7 @@ checkout (which worktrees do not have); corpus slices are either embedded in
 | --- | --- |
 | `ae-style` | `crates/ae-style/testdata/wpt/css/css-cascade/` and `crates/ae-style/testdata/wpt/css/selectors/` (WPT cascade and selector cases) |
 | `ae-testing` | `testdata/wpt-dom/`, `testdata/wpt-dom-external/`, `testdata/wpt-wasm/`, `testdata/wpt/css/selectors/`, `testdata/idlharness/` (curated DOM/WASM/selector/idlharness fixtures) |
-| `ae-shell-headless` | `testdata/pages/` HTML fixtures, `testdata/golden/` PNG goldens, `testdata/codec/` image samples, `testdata/fonts/` Ahem-metric face + CSS, and `testdata/wpt/` vendored selection/filters reftest fixtures and common scripts |
+| `ae-shell-headless` | `testdata/pages/` HTML fixtures, `testdata/golden/` PNG goldens, `testdata/codec/` image samples, `testdata/fonts/` Ahem-metric face + CSS, `testdata/color-profile/swap.icc` synthetic ICC fixture, and `testdata/wpt/` vendored selection/filters reftest fixtures and common scripts |
 | `ae-css` | `testdata/css-syntax/` WPT CSS Syntax slices |
 | `ae-encoding` | `testdata/encoding/` html5lib encoding slices; regenerated tables and vectors from `encoding_rs` 0.8.44 |
 | `ae-net` | `testdata/wpt/mimesniff/mime-types/` MIME type slice |
@@ -242,22 +256,24 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint` currently reports **0 errors** and **70 findings**: 40 warnings
+`blood lint` currently reports **0 errors** and **76 findings**: 46 warnings
 and 30 advice entries on current main at this snapshot. Behavior-neutral
-cleanup passes T110/T111/T112/T115/T116/T126/T132 removed all mechanical debt
-(`needless_clone`, `clone_in_loop`, `shadowed_param`, `unused_needs`,
+cleanup passes T110/T111/T112/T115/T116/T126/T132/T146 removed all mechanical
+debt (`needless_clone`, `clone_in_loop`, `shadowed_param`, `unused_needs`,
 `unused_fails`, `silent_catch`, `while_push_grow`, etc.; `ae-pdf` is at 0,
-`ae-net` at 12 advice-only, `ae-js-vm` at 6 advice). All 70 remaining findings
-are intentional and left to avoid API/interface churn: `unwired_export` (40:
-21 public fuzz target entry points, 17 `ae-testing` public harness/utility
-exports, 2 `ae-shell-headless` public wrappers) and public-API advice
-(`bool_param_flag` 19, `swappable_str_params` 5, `unmarked_copy` 3,
-`large_copy_struct` 3). By tier: correctness 40, style 27, perf 3. By package:
-`fuzz` 21, `ae-testing` 17, `ae-net` 12, `ae-js-vm` 6, `ae-js-bytecode` 3,
-`ae-layout` 2, `ae-shell-headless` 2, with single advice findings in
-`ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`, `ae-runtime`, `ae-storage`,
-and `ae-wasm`; `ae-pdf`, `ae-gpu`, `ae-text`, `ae-codec`, and most others are
-at 0. Exit status is 1 because findings exist.
+`ae-net` at 12 advice-only, `ae-js-vm` at 6 advice). T146 reduced 95 findings
+to 76 (`Interp.transport_tasks` as a `VecDeque`, private
+`dom_make_event_instance`) with no lint config disables. All 76 remaining
+findings are intentional and left to avoid API/interface churn:
+`unwired_export` (46: 27 public fuzz target entry points, 17 `ae-testing`
+public harness/utility exports, 2 `ae-shell-headless` public wrappers) and
+public-API advice (`bool_param_flag` 19, `swappable_str_params` 5,
+`unmarked_copy` 3, `large_copy_struct` 3). By tier: correctness 46, style 27,
+perf 3. By package: `fuzz` 27, `ae-testing` 17, `ae-net` 12, `ae-js-vm` 6,
+`ae-js-bytecode` 3, `ae-layout` 2, `ae-shell-headless` 2, with single advice
+findings in `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`, `ae-runtime`,
+`ae-storage`, and `ae-wasm`; `ae-pdf`, `ae-gpu`, `ae-text`, `ae-codec`, and
+most others are at 0. Exit status is 1 because findings exist.
 
 Notes:
 
@@ -278,15 +294,15 @@ Notes:
 Release checks verify that every relative Markdown link and heading anchor in
 `blood-engine/README.md`, `blood-engine/CHANGELOG.md`,
 `blood-engine/fuzz/README.md`, and `blood-engine/docs/*.md` resolves; the
-current tree has 190+ Markdown links (including relative links, anchor links,
-and absolute links to the upstream Aux Engine repository) and all local
+current tree has 207 Markdown links (including 28 anchor links, relative
+links, and absolute links to the upstream Aux Engine repository) and all local
 relative links and anchors resolve.
 The link checker is a small local/temporary script and is not committed; run
 it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 4,470
+claims against non-skipped source `test "..."` declarations (currently 4,574
 local declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 59
 entries: 54 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and `cli`. The
 upstream Aux Engine repository's

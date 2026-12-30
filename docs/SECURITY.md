@@ -17,10 +17,13 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (4,470 passed, 0 failed, 4 skipped at the
-  recorded snapshot) verify the ported API surface and ported test suite.
-  `blood test fuzz --fuzz 8` runs 20 seeded fuzz targets for 8 cases each and
-  skips 56 non-seeded tests; it is a local determinism/totality check, not a
+- `blood check` and `blood test` (4,574 passed, 0 failed, 5 skipped at the
+  recorded macOS snapshot) verify the ported API surface and ported test suite.
+  A separate live x86_64 Ubuntu 24.04 full run on the latest merged tree
+  (before the final lint-only T146 and layout `for-else` commits) reported
+  4,542 passed / 0 failed / 37 macOS-only skips / 0 refused. `blood test fuzz
+  --fuzz 8` runs 26 seeded fuzz targets for 8 cases each and skips 75
+  non-seeded tests; it is a local determinism/totality check, not a
   coverage-guided fuzzing campaign. None of these are a security audit or full
   conformance run. Test fixtures are curated slices and embedded corpora, not
   complete WPT/Test262 runs.
@@ -53,9 +56,16 @@ architecture, not a certified implementation.
   freshness verification, T119 per-plan TLS configuration and verified
   fetch/refresh helpers, explicit `ServerConfig` refresh helpers, and an opt-in
   macOS `KeychainFfi` bridge (`keychain_bridge.c`) providing keychain-backed
-  PEM bundle adapters were added. However the crypto/TLS stack is
-  **unaudited**, has no external interoperability tests, and has the specific
-  gaps in [PARITY.md](PARITY.md#networking-ae-net): default `client_config` is
+  PEM bundle adapters were added. T135 adds dedicated proxy TLS trust
+  configuration, IPv6 CIDR bypass, and DoT resolver proxy over HTTP/HTTPS/
+  SOCKS5 CONNECT, and ran standalone loopback interop probes against OpenSSL
+  3.6.3 (Blood client ↔ `openssl s_server` TLS 1.3 ALPN `http/1.1`/pinned TLS
+  GET/wrong-pin rejection/TLS 1.2 fail-closed; `openssl s_client` ↔ Blood
+  server Verification OK/TLS 1.3/AES-128-GCM/rsa_pss/ALPN/HTTP 200). However
+  the crypto/TLS stack is **unaudited**, external interop evidence is limited
+  to those loopback TLS 1.3/HTTP/1.1 probes (no external QUIC/HTTP/3/DNS
+  interop), and it has the specific gaps in
+  [PARITY.md](PARITY.md#networking-ae-net): default `client_config` is
   structural-only (not trust-anchor authentication), the default login-keychain
   path is live-unverified and non-macOS keychains are stubs returning
   `Unavailable`, revocation remains snapshot-based with explicit refresh
@@ -93,23 +103,27 @@ architecture, not a certified implementation.
   DoH (HTTP/1.1 POST/GET, gzip/deflate `Content-Encoding`, opt-in HTTP/2 via
   `HttpClient`, and opt-in HTTP/3 over protected QUIC with loopback GET and
   pinned-config POST, PSK resumption, and per-transport proxy routing), DoT
-  (connection-reuse helper plus PSK resumption), and DoQ (protected QUIC with
-  address failover) are implemented with EDNS(0) OPT helpers and automatic
+  (connection-reuse helper, PSK resumption, and T135 HTTP/HTTPS/SOCKS5 CONNECT
+  proxy with reuse), and DoQ (protected QUIC with address failover) are
+  implemented with EDNS(0) OPT helpers and automatic
   `ResolverOptions.edns`/`edns_do_bit` OPT attachment plus an opt-in retry
   policy. HTTP proxy (`CONNECT`/absolute-form, Basic auth, bypass rules
-  including IPv4 CIDR/port wildcards, pool isolation, redirects),
+  including IPv4 and T135 IPv6 CIDR/port wildcards, pool isolation, redirects),
   SOCKS5 (`socks5://`/`socks5h://`, no-auth/userpass, CONNECT host/IP),
-  HTTPS proxy URLs (TLS-to-proxy CONNECT with nested TLS target), and
-  DoH-over-proxy are implemented and loopback-tested. Remaining gaps: no
-  system-resolver integration, DNSSEC, TSIG, or EDNS COOKIE/ECS policy;
-  default `resolve_with` remains single-attempt with a new connection per
-  query for HTTP/1.1 DoH and default DoT; DoQ has no 0-RTT/resumption or retry
-  tokens; retry is same-transport only; no PAC fetching or in-client PAC
-  evaluation, no Digest/NTLM/Negotiate proxy auth, no IPv6 CIDR bypass, no
-  proxy option for DoT/DoQ/plaintext resolvers, no MASQUE/CONNECT-UDP or
-  HTTP/3-over-proxy (ALPN `h3` is filtered when a proxy is active), and no
-  separate proxy TLS trust configuration; only loopback tests against the
-  in-crate stacks exist. No external DNS/TLS/QUIC endpoint was contacted.
+  HTTPS proxy URLs (TLS-to-proxy CONNECT with nested TLS target and T135
+  dedicated proxy TLS trust config), and DoH-over-proxy are implemented and
+  loopback-tested. Remaining gaps: no system-resolver integration, DNSSEC,
+  TSIG, or EDNS COOKIE/ECS policy; default `resolve_with` remains
+  single-attempt with a new connection per query for HTTP/1.1 DoH and default
+  DoT; DoQ has no 0-RTT/resumption or retry tokens; retry is same-transport
+  only; no PAC fetching or in-client PAC evaluation, proxy auth is Basic only
+  for HTTP/HTTPS and SOCKS5 supports no-auth/userpass only, no
+  Digest/NTLM/Negotiate proxy auth, no DoQ/plaintext resolver proxy, no
+  MASQUE/CONNECT-UDP or HTTP/3-over-proxy (ALPN `h3` is filtered when a proxy
+  is active), and no proxy TLS resumption/0-RTT; proxy tests are loopback
+  only, with OpenSSL 3.6.3 TLS 1.3/HTTP/1.1 loopback probes as the only
+  external-process interop evidence. No external DNS/TLS/QUIC endpoint was
+  contacted.
 - **HTTP/2 and HTTP/3 wire codecs are clean-room ports** with validation and
   limits, but have not been audited against hostile peers; the same applies to
   TLS, X.509, QUIC, and the encrypted DNS transports. Client timeouts exist to
@@ -118,7 +132,8 @@ architecture, not a certified implementation.
   bounded by the socket timeout.
 - **Test servers are loopback/scripted.** `ScriptedServer`, TLS/QUIC loopback
   tests, and DNS/revocation loopback fixtures bind loopback sockets or use
-  in-memory fixtures; they do not exercise live internet peers.
+  in-memory fixtures; T135's OpenSSL 3.6.3 probes were loopback local CLI
+  processes outside the default suite and do not exercise live internet peers.
 
 ## Cryptography
 
@@ -184,9 +199,12 @@ architecture, not a certified implementation.
   applies `.NoFilesystem` or `.PartitionReadWrite` `PATH_BENEATH` rules via raw
   syscalls; `apply_linux_kernel_sandbox` runs Landlock then seccomp. The C shim
   was cross-compiled cleanly for Linux x86_64/aarch64 and its macOS stub path
-  is linked/tested, but **no live Linux kernel run was performed**: filter
-  installation/allow-baseline, Landlock enforcement/ABI probing, and
-  `ENOSYS`/`EOPNOTSUPP` handling on a Linux host are unverified. The seccomp
+  is linked/tested. T138 live probes on native aarch64 Docker (LinuxKit
+  6.12.76) confirmed seccomp installation with a following `socket` returning
+  `EPERM` and Landlock `.NoFilesystem`/`.PartitionReadWrite` apply; x86_64
+  seccomp was only exercised under Docker qemu emulation, and kernel-side
+  `ENOSYS`/`EOPNOTSUPP` handling remains verified by policy/error-mapping
+  tests only. The seccomp
   filter is a documented deny-list (NetworkBroker does not filter socket
   domain/address by argument; DisplayBroker only restricts socket/socketpair to
   `AF_UNIX`); Landlock network/scoping rules (ABI 4+) are not installed;
@@ -232,14 +250,18 @@ Blood source has no `unsafe`, but native calls and C code exist:
   Linux and returns `BackendUnavailable` off Linux/missing `libvulkan.so.1`.
   When enabled these add native driver/buffer lifetime risk
   (explicit release required); Metal live tests run on this macOS arm64 host
-  only and the Vulkan runtime remains live-unverified on Linux.
+  only, while T141 live Vulkan compute is verified on lavapipe (x86_64 Ubuntu
+  24.04 in-tree test returning `[7, 11, 17, 27]`; native aarch64 Docker probe
+  returning 42), with no physical GPU and non-coherent paths untested.
 - **`ae-gpu` native Vulkan:** `vulkan_bridge.c` (2,235 lines) loads
   `libvulkan.so.1` via `dlopen`/`dlsym` and declares Vulkan 1.3 ABI structs/
   functions directly, behind the safe `VulkanFfi` service and `VulkanDevice`
   API. It was cross-compiled cleanly for Linux x86_64/aarch64 and its macOS
-  stub symbols link and are tested, but no live Linux Vulkan loader/driver
-  creation, shader/pipeline compilation, mapping, submission, or teardown was
-  exercised. It adds native descriptor/buffer lifetime risk and requires
+  stub symbols link and are tested; T141 exercised live lavapipe loader/device
+  creation, SPIR-V module/pipeline compilation, buffer mapping, compute
+  submission, and readback on x86_64/aarch64 Linux (no physical GPU,
+  non-coherent paths untested, many live Linux features unverified). It adds
+  native descriptor/buffer lifetime risk and requires
   explicit release; graphics pipeline/texture/render-pass operations return
   typed milestone errors. T118 wires portable `Device` Vulkan to native
   `VulkanDevice`/`VulkanFfi` on every host with no silent software fallback:
@@ -281,7 +303,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (203 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (220 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
@@ -303,34 +325,42 @@ Blood source has no `unsafe`, but native calls and C code exist:
   form-associated `ElementInternals` with ARIA reflection and
   `formAssociatedCallback`/`formDisabledCallback`, TreeWalker/NodeIterator/
   NodeFilter/DOMRect, `Element.animate` style sampling, named window props),
-  `Blob`/`File`, streams
+  `Blob`/`File` and Blob URLs, streams
   with byte/BYOB readers and writable backpressure, `Headers`/`Request`/
   `Response`/`fetch` objects, Web Animations basics, `EventTarget`,
   `window`/`self`/`frames` aliases, explicit WeakRef/FinalizationRegistry
   sweeps, and ShadowRealm with a separate intrinsic set, realm switching, and
-  JSON/text/bytes `importValue` module data.
-  Remaining gaps include layout-backed synchronous geometry/cascade
-  (`getBoundingClientRect` and `offset*` reflect host-bound geometry only
-  during font settlement, `getClientRects` empty, `getComputedStyle` inline/UA
-  plus the `listStyleImage` author/animation cascade, `elementFromPoint`
-  null), full shell animation cascade/transition-animation events into JS
-  (animation keyframe/easing sampling and CSS transition/`transitionend`
-  dispatch are implemented; `document.fonts` keeps a per-document
-  `FontFaceSet` whose `ready` settles after layout), full form submission
-  encodings/`formStateRestoreCallback`, scoped
-  registries and full custom-element reaction timing,
-  stateful host trait objects not retained (snapshot sync used instead; fetch
-  is a stateless function pointer), some exotic stream edges, WebAssembly start
-  functions calling an imported JavaScript function during instantiation
-  (unsupported), multi-value callback results read as indexed object
-  properties rather than full `CreateListFromArrayLike`, and externref intern
-  tables not GC traced/swept, deterministic per-realm crypto randomness and
-  storage-limited RSA key parameters, deterministic English/Western
-  Intl/Temporal subset with legacy accessor leniency, weak sweeps not
-  reclaiming arena cells, metadata-only JIT/GC hooks, `eval('import.meta')`
-  parser SyntaxError, and ShadowRealm host `$262` source-phase hooks outside
-  `importValue`. Do not rely on incomplete features
-  for isolation or correctness.
+  JSON/text/bytes `importValue` module data. T134 adds the
+  `LayoutQuery`/`Realm.set_layout_handler` protocol (rects/client rects/
+  offsets/client/scroll/hit testing/viewport/computed styles/font check/
+  font-ready gating), a real `Function` constructor with Script-goal
+  `import.meta` `SyntaxError`, WebAssembly start functions calling imported JS
+  through a hidden resumable export, multi-value `CreateListFromArrayLike`
+  arity, ShadowRealm source-phase/non-source dependency resolution,
+  `FormData`/`requestSubmit`/`formdata` events, and ARIA string/element
+  reference reflection. T145 adds Worker/WebSocket interfaces (isolated
+  in-process arena-realm Workers with structured-clone messages/Blob URLs,
+  WebSocket state machine/events/host transport hooks) and weak-GC root
+  tracing for transport payloads/WebSocket/Blob URL registries/wasm externref
+  intern seeds; curated WPT DOM fixtures report 20 PASS / 3 deliberate FAIL /
+  0 UNSUPPORTED (deliberate failure-reporting fixtures).
+  Remaining gaps include: without a handler, layout reads keep host-bound
+  samples or empty defaults; same-evaluation mutation-then-layout reads observe
+  the pre-evaluation snapshot; `Element.animate`/`listStyleImage` animated
+  computed styles keep the VM fallback; `document.fonts.check` lacks
+  glyph-coverage shaping; pseudo-element CSSOM only `::before`/`::after`;
+  Workers are single-threaded cooperative in-process realms (no module worker
+  scripts/`importScripts`/`WorkerLocation`); WebSocket transport is host-driven
+  with no bundled TCP client; externref tracing is not sweeping; full form
+  submission encodings/`formStateRestoreCallback`, scoped registries and full
+  custom-element reaction timing; XHTML non-streaming; stateful host trait
+  objects not retained (snapshot sync used instead; fetch is a stateless
+  function pointer), some exotic stream edges, deterministic per-realm crypto
+  randomness and storage-limited RSA key parameters, deterministic
+  English/Western Intl/Temporal subset with legacy accessor leniency, weak
+  sweeps not reclaiming arena cells, metadata-only JIT/GC hooks, and
+  ShadowRealm host `$262` source-phase hooks outside `importValue`. Do not rely
+  on incomplete features for isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
   treated as executing trusted/controlled test scripts. There is no moving-GC/
   JIT deopt security model, and missing host retention is not a security
@@ -343,8 +373,9 @@ Blood source has no `unsafe`, but native calls and C code exist:
   `ae-shell-headless`) synchronize the live host document into/from the arena
   DOM via `ae.runtime.dom_sync`. Snapshot import/export is a functional
   adaptation, not an isolation boundary; scripts run with the host's full
-  document tree and can mutate it, and arbitrary host layout/cascade-backed
-  reads are still unavailable synchronously.
+  document tree and can mutate it; script-time layout reads use a host layout
+  snapshot taken before each evaluation (no re-entrant host callback), and
+  same-evaluation mutation-then-layout reads observe that earlier snapshot.
 - T129's public render entry points (`render_html`, `render_xhtml`,
   `render_url`, `render_live_document*`) require `std.sys.Threads` because
   bounded prefetch spawns worker threads through `std.sys.Threads.Live`
@@ -360,9 +391,9 @@ Blood source has no `unsafe`, but native calls and C code exist:
   `allow_ffi: true` root, and routes portable `Device` Vulkan to the native
   Vulkan 1.3 driver through `VulkanFfi`/`VulkanDevice` on every host with no
   silent software fallback (typed `BackendUnavailable` off Linux/missing
-  `libvulkan.so.1`). The native Vulkan bridge
-  (`vulkan_bridge.c`/`VulkanFfi`) has only been cross-compiled and stub-tested,
-  not run against a live Linux Vulkan driver; graphics/texture/render-pass
+  `libvulkan.so.1`). T141 live lavapipe compute probes passed on x86_64
+  Ubuntu 24.04 and native aarch64 Docker (no physical GPU, non-coherent paths
+  untested, many live Linux features unverified); graphics/texture/render-pass
   operations return typed milestone errors matching Rust. The pure-Blood
   `software.blood` core is retained only as a helper module.
 - Clean-room parsers/codecs (`ae-html`, `ae-css`, `ae-xml`, `ae-url`,
@@ -370,8 +401,9 @@ Blood source has no `unsafe`, but native calls and C code exist:
   written to be total and bounds-checked with explicit size limits (for example
   `MAX_IMAGE_BYTES` 64 MiB, `MAX_PDF_BYTES` 8 MiB, decompressed stream caps,
   HTML/XML nesting limits), and `fuzz` mirrors totality/invariant checks across
-  20 seeded targets (including codec/text/encoding/XML/regex/shader/TLS-X.509/
-  QUIC-H3/selector/HTTP1-H2/MIME-PDF-WebIDL coverage). They have not been
+  26 seeded targets (including codec/text/encoding/XML/regex/shader/TLS-X.509/
+  QUIC-H3/selector/HTTP1-H2/MIME-PDF-WebIDL/Exif/COLR-CPAL/proxy/DNS/OCSP-CRL/
+  PDF-filter-chain coverage). They have not been
   independently audited and the Blood `fuzz` package is not a coverage-guided
   fuzzing campaign. Malformed input is processed at your own risk.
 - `ae-codegen`/`ae-jit`/`ae-wasm` do not map executable pages in Blood; leaves

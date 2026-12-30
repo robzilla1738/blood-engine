@@ -36,14 +36,20 @@ Run the full sequence and record exact outputs:
 - [ ] `blood check` — must report `ok: check`.
 - [ ] `blood test` — record `picked`, `executed`, `passed`, `failed`, `skipped`,
       and `refused`; expected failed/refused are 0 and the only skips are the
-      four intentional skips listed in [TESTING.md](TESTING.md#intentional-skips-4).
-- [ ] `blood test fuzz --fuzz 8` — 20 seeded targets × 8 cases with 56
+      five intentional skips listed in [TESTING.md](TESTING.md#intentional-skips-5).
+- [ ] `blood test fuzz --fuzz 8` — 26 seeded targets × 8 cases with 75
       non-seeded tests skipped in fuzz mode; see
       [`../fuzz/README.md`](../fuzz/README.md) and
       [TESTING.md](TESTING.md#fuzz-targets).
 - [ ] `blood lint --json` — record `count`, `errors`, `warnings`, and `advice`.
-      Exit status 1 with `errors=0` is the current expected state (deferred
-      warning/advice debt); any lint error blocks release.
+      Exit status 1 with `errors=0` is the current expected state (current
+      snapshot: 76 intentional findings — 46 warnings, 30 advice; T146 removed
+      all non-intentional findings without lint config disables); any lint
+      error blocks release.
+- [ ] Record the current Linux evidence (live x86_64 Ubuntu 24.04 full suite,
+      lavapipe Vulkan compute, and aarch64 seccomp/Landlock probes) alongside
+      any new Linux run, and keep macOS-only skips explicit (including the
+      Linux-only Vulkan test).
 - [ ] For any changed package, also run the scoped check/test/lint commands in
       [TESTING.md](TESTING.md#verification-checklist).
 
