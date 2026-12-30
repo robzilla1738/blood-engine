@@ -17,7 +17,7 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (4,409 passed, 0 failed, 3 skipped at the
+- `blood check` and `blood test` (4,466 passed, 0 failed, 4 skipped at the
   recorded snapshot) verify the ported API surface and ported test suite.
   `blood test fuzz --fuzz 8` runs 20 seeded fuzz targets for 8 cases each and
   skips 56 non-seeded tests; it is a local determinism/totality check, not a
@@ -49,7 +49,9 @@ architecture, not a certified implementation.
   bounds. Explicit loopback OCSP/CRL fetch helpers, T114 `_with_config`
   fetch/plan helpers accepting a caller `ClientConfig` (pinned verifier or
   explicit trust roots, loopback accept/reject tested), an OCSP request nonce
-  extension encoding, explicit `ServerConfig` refresh helpers, and an opt-in
+  extension encoding, OCSP `requestorName` encoding plus response nonce echo/
+  freshness verification, T119 per-plan TLS configuration and verified
+  fetch/refresh helpers, explicit `ServerConfig` refresh helpers, and an opt-in
   macOS `KeychainFfi` bridge (`keychain_bridge.c`) providing keychain-backed
   PEM bundle adapters were added. However the crypto/TLS stack is
   **unaudited**, has no external interoperability tests, and has the specific
@@ -58,10 +60,8 @@ architecture, not a certified implementation.
   path is live-unverified and non-macOS keychains are stubs returning
   `Unavailable`, revocation remains snapshot-based with explicit refresh
   helpers (no in-handshake fetch, background scheduler, or arbitrary
-  function-pointer callbacks; the refresh plan lacks a per-plan TLS config
-  field; default fetch helpers still use structural TLS checks; OCSP requests
-  encode a nonce but have no `requestorName` and do not verify response nonce
-  echo/freshness), HTTP/2 0-RTT is not attempted, and key material is not
+  function-pointer callbacks; default fetch helpers still use structural TLS
+  checks), HTTP/2 0-RTT is not attempted, and key material is not
   automatically zeroized (explicit helpers only). Do not send secrets over an
   `https://` fetch in Blood Engine or rely on its transport for confidentiality
   or integrity.
@@ -89,17 +89,26 @@ architecture, not a certified implementation.
   heuristics remain compact, pushed `:path` extraction decodes static-QPACK
   PUSH_PROMISE blocks only, and there are no external interop tests. Treat them
   as unaudited experimental code.
-- **Encrypted DNS transports are loopback-tested experimental code.** DoH
-  (HTTP/1.1 POST/GET, gzip/deflate `Content-Encoding`, opt-in HTTP/2 via
+- **Encrypted DNS transports and proxies are loopback-tested experimental code.**
+  DoH (HTTP/1.1 POST/GET, gzip/deflate `Content-Encoding`, opt-in HTTP/2 via
   `HttpClient`, and opt-in HTTP/3 over protected QUIC with loopback GET and
-  pinned-config POST), DoT (with a connection-reuse helper), and DoQ (protected
-  QUIC with address failover) are implemented with EDNS(0) OPT helpers and an
-  opt-in retry policy, but EDNS(0) OPT helpers remain manual, there is no
-  system-resolver integration, no DNSSEC or TSIG, no EDNS COOKIE/ECS policy,
-  and no proxy support; default `resolve_with` remains single-attempt with a
-  new connection per query for HTTP/1.1 DoH and default DoT, DoT reuse is
-  opt-in with no session-resumption test, DoQ has no 0-RTT/resumption or retry
-  tokens, retry is same-transport only, and only loopback tests against the
+  pinned-config POST, PSK resumption, and per-transport proxy routing), DoT
+  (connection-reuse helper plus PSK resumption), and DoQ (protected QUIC with
+  address failover) are implemented with EDNS(0) OPT helpers and automatic
+  `ResolverOptions.edns`/`edns_do_bit` OPT attachment plus an opt-in retry
+  policy. HTTP proxy (`CONNECT`/absolute-form, Basic auth, bypass rules
+  including IPv4 CIDR/port wildcards, pool isolation, redirects),
+  SOCKS5 (`socks5://`/`socks5h://`, no-auth/userpass, CONNECT host/IP),
+  HTTPS proxy URLs (TLS-to-proxy CONNECT with nested TLS target), and
+  DoH-over-proxy are implemented and loopback-tested. Remaining gaps: no
+  system-resolver integration, DNSSEC, TSIG, or EDNS COOKIE/ECS policy;
+  default `resolve_with` remains single-attempt with a new connection per
+  query for HTTP/1.1 DoH and default DoT; DoQ has no 0-RTT/resumption or retry
+  tokens; retry is same-transport only; no PAC fetching or in-client PAC
+  evaluation, no Digest/NTLM/Negotiate proxy auth, no IPv6 CIDR bypass, no
+  proxy option for DoT/DoQ/plaintext resolvers, no MASQUE/CONNECT-UDP or
+  HTTP/3-over-proxy (ALPN `h3` is filtered when a proxy is active), and no
+  separate proxy TLS trust configuration; only loopback tests against the
   in-crate stacks exist. No external DNS/TLS/QUIC endpoint was contacted.
 - **HTTP/2 and HTTP/3 wire codecs are clean-room ports** with validation and
   limits, but have not been audited against hostile peers; the same applies to
@@ -216,12 +225,15 @@ Blood source has no `unsafe`, but native calls and C code exist:
   Workspace manifests grant `Dep { allow_ffi: true }` on `ae-gpu` in
   `ae-raster`, `ae-compositor`, `ae-webgpu`, and `ae-paint`, and `ae-shell`
   grants `allow_ffi: true` on `ae-gpu`, `ae-raster`, `ae-compositor`, and
-  `ae-paint`; their tests/`main` roots provide `ae.gpu.MetalFfi`. Off Apple
-  platforms the shim compiles to stubs and `BackendKind.Metal` returns
-  `BackendUnavailable`. When enabled it adds native driver/buffer lifetime risk
-  (explicit release required), and its live tests run on this macOS arm64 host
-  only.
-- **`ae-gpu` opt-in Vulkan:** `vulkan_bridge.c` (2,235 lines) loads
+  `ae-paint`; their tests/`main` roots provide `ae.gpu.MetalFfi` and
+  `ae.gpu.VulkanFfi`. Off Apple
+  platforms the Metal shim compiles to stubs and `BackendKind.Metal` returns
+  `BackendUnavailable`; portable Vulkan routes to native `VulkanDevice` on
+  Linux and returns `BackendUnavailable` off Linux/missing `libvulkan.so.1`.
+  When enabled these add native driver/buffer lifetime risk
+  (explicit release required); Metal live tests run on this macOS arm64 host
+  only and the Vulkan runtime remains live-unverified on Linux.
+- **`ae-gpu` native Vulkan:** `vulkan_bridge.c` (2,235 lines) loads
   `libvulkan.so.1` via `dlopen`/`dlsym` and declares Vulkan 1.3 ABI structs/
   functions directly, behind the safe `VulkanFfi` service and `VulkanDevice`
   API. It was cross-compiled cleanly for Linux x86_64/aarch64 and its macOS
@@ -229,9 +241,13 @@ Blood source has no `unsafe`, but native calls and C code exist:
   creation, shader/pipeline compilation, mapping, submission, or teardown was
   exercised. It adds native descriptor/buffer lifetime risk and requires
   explicit release; graphics pipeline/texture/render-pass operations return
-  typed milestone errors. Portable `Device` on Vulkan still uses pure-Blood
-  `software.blood`; off Linux/support, native Vulkan entry points return
-  `BackendUnavailable`.
+  typed milestone errors. T118 wires portable `Device` Vulkan to native
+  `VulkanDevice`/`VulkanFfi` on every host with no silent software fallback:
+  off Linux or without `libvulkan.so.1`, native Vulkan entry points return
+  typed `BackendUnavailable`; `Metal`/`Device.new_preferred()` remain on the
+  native Metal path. `VulkanFfi` is propagated alongside `MetalFfi` through
+  `ae-raster`/`ae-compositor`/`ae-webgpu`/`ae-paint`/`ae-shell` roots.
+  `software.blood` is retained only as a helper module.
 - **`ae-sandbox`:** imports `sandbox_init`, `sandbox_free_error`, `prctl`,
   `strlen`, `memcpy`, `dup2`, `fcntl`, and `close` through `OsSandbox`, plus
   opt-in Linux seccomp/Landlock helpers in `sandbox_bridge.c` (833 lines)
@@ -265,44 +281,51 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (197 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (203 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
   import/deferred namespaces, source-phase imports and `import.source` for
   `<module source>` plus JSON/text/bytes module source objects, data maps,
   `import.meta.resolve`, a WebAssembly JS API with `WebAssembly.Tag` tag
-  imports/exports, externref globals/values, externref `Table` JS
-  `get`/`set`/`grow` and imported table bridging, broad WebCrypto (including
+  imports/exports and stable linked identities, `WebAssembly.Exception`
+  construction/materialization, imported JavaScript function callbacks via
+  resumable host-call steps, persistent live instances with start-once state,
+  exported-only externref table writes, externref globals/values and `Table`
+  JS `get`/`set`/`grow`, broad WebCrypto (including
   AES-GCM/CBC/CTR/RSA-OAEP and AES-KW wrapping and secret/public/private JWK
   export metadata), Intl/Temporal with named-zone DST rules and
   DurationFormat/RelativeTimeFormat `formatToParts` and extended Segmenter
-  rules, the T87/T109 arena DOM platform (nodes, selectors, events, observers,
-  forms, canvas 2D, CSSOM inline/sheets, Range/Selection, DOMParser/
-  XMLSerializer, FileReader shell, shadow roots, customElements lifecycle
-  including customized built-in `extends`/parser `is` and form-associated
-  `ElementInternals` basics, TreeWalker/NodeIterator/NodeFilter/DOMRect,
-  `Element.animate` style sampling, named window props), `Blob`/`File`, streams
+  rules, the T87/T109/T124 arena DOM platform (nodes, selectors, events,
+  observers, forms, canvas 2D, CSSOM inline/sheets, Range/Selection,
+  DOMParser/XMLSerializer, FileReader shell, shadow roots, customElements
+  lifecycle including customized built-in `extends`/parser `is` and
+  form-associated `ElementInternals` with ARIA reflection and
+  `formAssociatedCallback`/`formDisabledCallback`, TreeWalker/NodeIterator/
+  NodeFilter/DOMRect, `Element.animate` style sampling, named window props),
+  `Blob`/`File`, streams
   with byte/BYOB readers and writable backpressure, `Headers`/`Request`/
   `Response`/`fetch` objects, Web Animations basics, `EventTarget`,
   `window`/`self`/`frames` aliases, explicit WeakRef/FinalizationRegistry
-  sweeps, and ShadowRealm with a separate intrinsic set and realm switching.
+  sweeps, and ShadowRealm with a separate intrinsic set, realm switching, and
+  JSON/text/bytes `importValue` module data.
   Remaining gaps include layout-backed synchronous geometry/cascade
   (`getBoundingClientRect` zero rect, `getClientRects`/`offset*`/`client*`
   zero/empty, `getComputedStyle` inline/UA only, `elementFromPoint` null,
   `document.fonts` immediate), shell animation cascade/transition events into
-  JS, full form submission/state callbacks, `ElementInternals` ARIA
-  reflection, scoped registries and full custom-element reaction timing,
+  JS, full form submission encodings/`formStateRestoreCallback`, scoped
+  registries and full custom-element reaction timing,
   stateful host trait objects not retained (snapshot sync used instead; fetch
-  is a stateless function pointer), some exotic stream edges, WebAssembly
-  imported JS callbacks rejected and per-call instance replay without
-  persistent unexported state/start replay/module-defined tag identity replay
-  (`WebAssembly.Exception` absent; exported-only externref table writes cannot
-  be injected), deterministic per-realm crypto randomness and storage-limited
-  RSA key parameters, deterministic English/Western Intl/Temporal subset with
-  legacy accessor leniency, weak sweeps not reclaiming arena cells,
-  metadata-only JIT/GC hooks, `eval('import.meta')` parser SyntaxError, and
-  limited ShadowRealm `importValue` breadth. Do not rely on incomplete features
+  is a stateless function pointer), some exotic stream edges, WebAssembly start
+  functions calling an imported JavaScript function during instantiation
+  (unsupported), multi-value callback results read as indexed object
+  properties rather than full `CreateListFromArrayLike`, and externref intern
+  tables not GC traced/swept, deterministic per-realm crypto randomness and
+  storage-limited RSA key parameters, deterministic English/Western
+  Intl/Temporal subset with legacy accessor leniency, weak sweeps not
+  reclaiming arena cells, metadata-only JIT/GC hooks, `eval('import.meta')`
+  parser SyntaxError, and ShadowRealm host `$262` source-phase hooks outside
+  `importValue`. Do not rely on incomplete features
   for isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
   treated as executing trusted/controlled test scripts. There is no moving-GC/
@@ -323,11 +346,14 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 - `ae-gpu` routes its portable `Device` Metal backend to the native Metal
   driver on macOS arm64 when the `MetalFfi` capability is provided by an
-  `allow_ffi: true` root; the pure-Blood software core over `ae-shader` IR backs
-  the Vulkan portability path and helper tests. An opt-in native Vulkan 1.3
-  bridge (`vulkan_bridge.c`/`VulkanFfi`/`VulkanDevice`) exists but has only
-  been cross-compiled and stub-tested, not run against a live Linux Vulkan
-  driver; the default portable `Device` does not invoke it.
+  `allow_ffi: true` root, and routes portable `Device` Vulkan to the native
+  Vulkan 1.3 driver through `VulkanFfi`/`VulkanDevice` on every host with no
+  silent software fallback (typed `BackendUnavailable` off Linux/missing
+  `libvulkan.so.1`). The native Vulkan bridge
+  (`vulkan_bridge.c`/`VulkanFfi`) has only been cross-compiled and stub-tested,
+  not run against a live Linux Vulkan driver; graphics/texture/render-pass
+  operations return typed milestone errors matching Rust. The pure-Blood
+  `software.blood` core is retained only as a helper module.
 - Clean-room parsers/codecs (`ae-html`, `ae-css`, `ae-xml`, `ae-url`,
   `ae-encoding`, `ae-codec`, `ae-pdf`, `ae-shader`, `ae-wasm`, `ae-js-vm`) are
   written to be total and bounds-checked with explicit size limits (for example

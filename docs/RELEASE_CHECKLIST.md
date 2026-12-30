@@ -18,11 +18,11 @@ cd blood-engine
 
 - [ ] `blood --version` reports `blood 0.0.26`.
 - [ ] [`workspace.blood`](../workspace.blood) lists members `crates/*`,
-      `devtools-ui`, `xtask`, `bindings`, and `fuzz`, and pins `0.0.26`.
+      `devtools-ui`, `xtask`, `bindings`, `fuzz`, and `cli`, and pins `0.0.26`.
 - [ ] All Blood package manifests are version `0.1.0`:
       `crates/*/package.blood`, `xtask/package.blood`,
-      `bindings/package.blood`, `devtools-ui/package.blood`, and
-      `fuzz/package.blood`.
+      `bindings/package.blood`, `devtools-ui/package.blood`,
+      `fuzz/package.blood`, and `cli/package.blood`.
 - [ ] The Rust reference tree in the upstream Aux Engine repository
       (`crates/`, `xtask/`, `bindings/`, `devtools-ui/`) is untouched by Blood
       Engine changes.
@@ -36,7 +36,7 @@ Run the full sequence and record exact outputs:
 - [ ] `blood check` — must report `ok: check`.
 - [ ] `blood test` — record `picked`, `executed`, `passed`, `failed`, `skipped`,
       and `refused`; expected failed/refused are 0 and the only skips are the
-      three intentional skips listed in [TESTING.md](TESTING.md#intentional-skips-3).
+      four intentional skips listed in [TESTING.md](TESTING.md#intentional-skips-4).
 - [ ] `blood test fuzz --fuzz 8` — 20 seeded targets × 8 cases with 56
       non-seeded tests skipped in fuzz mode; see
       [`../fuzz/README.md`](../fuzz/README.md) and
@@ -46,6 +46,24 @@ Run the full sequence and record exact outputs:
       warning/advice debt); any lint error blocks release.
 - [ ] For any changed package, also run the scoped check/test/lint commands in
       [TESTING.md](TESTING.md#verification-checklist).
+
+### Buildable entry-point checks (verified/optional)
+
+Verified on 2026-12-30 under Blood 0.0.26 (see
+[BUILDING.md](BUILDING.md#buildable-entry-points-and-ffi-artifacts)); include
+these when changing CLI/entry/FFI surfaces or publishing binaries:
+
+- [ ] `blood build cli.headless.main -o ae-shell-headless` succeeds; running
+      `./ae-shell-headless "1+2"` prints `3`, `render` produces a PNG, and
+      `serve` answers JSON-RPC lines.
+- [ ] `blood build ae.shell.main -o ae-shell` succeeds; `./ae-shell eval "1+2"`
+      prints `3` and `./ae-shell replay --surface headless --ipc-worker` runs.
+- [ ] `blood build ae.embed.ffi --emit cdylib --emit-header <header> -o <out>`
+      and `blood build ae.embed.ffi --emit staticlib -o <out>` succeed and
+      export `aux_engine_abi_version`/`aux_engine_eval`.
+- [ ] Confirm `blood build ae.shell.headless.main` is still rejected by the
+      Blood 0.0.26 non-root `needs` binary-entry restriction and that
+      `cli.headless.main` remains the supported headless CLI path.
 
 ## 3. Update documentation and status
 
@@ -57,7 +75,7 @@ Run the full sequence and record exact outputs:
       [CRATE_MAP.md](CRATE_MAP.md) and [PARITY.md](PARITY.md) when behavior or
       gaps changed.
 - [ ] Confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 54 crates plus `xtask`,
-      `bindings`, `devtools-ui`, and `fuzz`.
+      `bindings`, `devtools-ui`, `fuzz`, and `cli` (59 entries).
 - [ ] Confirm no documentation links point at the retired directory name or old paths.
 - [ ] Run the markdown link/anchor checker described in
       [TESTING.md](TESTING.md#documentation-links); all relative links and

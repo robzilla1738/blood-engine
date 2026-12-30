@@ -18,10 +18,11 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    `allow_ffi: true` only when the FFI design justifies it (see
    [CONVENTIONS.md](CONVENTIONS.md#ffi-and-c-abi-conventions)). When a public
    API gains an FFI `needs` row (as `ae-gpu`'s portable `Device` did with
-   `MetalFfi`), also propagate `allow_ffi: true` to every workspace consumer
-   and provide the service in their test/`main` roots. The current tree has
-   971 `.blood` files (741,590 lines) across 54 crate packages and four
-   ancillary packages.
+   `MetalFfi` and later `VulkanFfi`), also propagate `allow_ffi: true` to every
+   workspace consumer and provide the services in their test/`main` roots. The
+   current tree has 978 `.blood` files (751,945 lines) across 54 crate packages
+   and five ancillary packages (`xtask`, `bindings`, `devtools-ui`, `fuzz`, and
+   `cli`).
 3. **Preserve public API and semantics.** Keep public type, constant, error
    variant, and function names. Map Rust constructs to Blood equivalents
    (`std.Show` for `Display`, `Result`/`fails` for errors/panics, `u64` for
@@ -37,11 +38,12 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
 6. **Status must remain honest.** Update `PORT_STATUS.md`, [STATUS.md](STATUS.md),
    [PARITY.md](PARITY.md), [CRATE_MAP.md](CRATE_MAP.md), `README.md` counts,
    [CHANGELOG.md](../CHANGELOG.md), and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)
-   when behavior or gaps change. 18 packages currently carry `PORT_STATUS.md`
-   (`ae-audio`, `ae-codec`, `ae-devtools`, `ae-embed`, `ae-embed-ffi`, `ae-gpu`,
-   `ae-jit`, `ae-js-vm`, `ae-net`, `ae-pdf`, `ae-raster`, `ae-runtime`,
-   `ae-sandbox`, `ae-shell`, `ae-shell-headless`, `ae-testing`, `ae-text`,
-   `ae-workers`); packages without one record limits in source comments and
+   when behavior or gaps change. 20 packages currently carry `PORT_STATUS.md`
+   (`ae-a11y`, `ae-agent`, `ae-audio`, `ae-codec`, `ae-devtools`, `ae-embed`,
+   `ae-embed-ffi`, `ae-gpu`, `ae-jit`, `ae-js-vm`, `ae-net`, `ae-pdf`,
+   `ae-raster`, `ae-runtime`, `ae-sandbox`, `ae-shell`, `ae-shell-headless`,
+   `ae-testing`, `ae-text`, `ae-workers`); packages without one record limits
+   in source comments and
    this documentation set. When a `PORT_STATUS.md` module map still describes a
    closed gap or an older test count, refresh that file alongside the docs
    rather than copying its stale snapshot forward.
@@ -84,12 +86,17 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
 - **Unsafe FFI:** only through `package.blood`'s `ffi: Ffi` block, `extern
   service`, `@export`, and `allow_ffi` edges; see the FFI section in
   [CONVENTIONS.md](CONVENTIONS.md#ffi-and-c-abi-conventions). Prefer a C shim
-  (like `ae-appkit/appkit_bridge.c` or `ae-gpu/metal_bridge.c`) over complex
-  Blood ABI declarations. Native Metal in `ae-gpu` is now reached by both the
-  portable `Device` Metal backend and the explicit `MetalDevice` API; keep
-  `allow_ffi: true` grants and `provide { ae.gpu.MetalFfi }` roots in sync when
-  adding a caller, and keep the pure-Blood `software.blood` core for the Vulkan
-  portability path rather than introducing unverified native bindings.
+  (like `ae-appkit/appkit_bridge.c` or `ae-gpu/metal_bridge.c`,
+  `ae-gpu/vulkan_bridge.c`) over complex
+  Blood ABI declarations. Native Metal and Vulkan in `ae-gpu` are reached by
+  both the portable `Device` backends and the explicit `MetalDevice`/
+  `VulkanDevice` APIs; keep
+  `allow_ffi: true` grants and `provide { ae.gpu.MetalFfi, ae.gpu.VulkanFfi }`
+  roots in sync when
+  adding a caller, and treat `software.blood` as a helper module only rather
+  than a silent fallback. `cli` exists as a root package because Blood 0.0.26
+  rejects a non-root `main` carrying `needs` as a binary entry; keep
+  `ae-shell-headless`'s CLI entry reachable through `cli.headless.main`.
 
 ### 3. Port the code and tests
 
