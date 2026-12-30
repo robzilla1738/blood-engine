@@ -41,12 +41,12 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 | `exec/promise.rs` | `native_promise.blood`, `exec/generators.blood` | Promise constructor/resolve/reject/then/catch/finally/all/race/allSettled/any with thenable adoption, resolver/finally native callbacks, and pending-input combinator reactions; microtask drain; Promise job callbacks fixed |
 | `exec/generators/async` (promise.rs + exec_ops parts) | `exec/generators.blood`, `native_promise.blood`, `exec.blood` | Sync/async generators (`GeneratorStart`, `Yield`, `Yield*` sync delegation, `next`/`return`/`throw`, iterator/asyncIterator protocols), async functions with `Await` suspension/promise continuations, async generators, async-from-sync iterators, and `for await` `GetAsyncIterator`/`Await` stepping; async-generator `yield*` acquires async iterators, awaits delegated next/return/throw results and yielded values, forwards return/throw, and catches delegated rejection; `IterClose` calls iterator `return()` and awaits async-iterator `return()` promises before unwinding, and try/finally unwinding routes through finally records (`unwind_to`); Promise `@@species` getter and species-derived `.then`/`.catch`/`.finally` plus constructor-prototype derived promises and `class extends Promise` subclass prototypes (`SuperCall` native prototype fix); static combinators use the receiver constructor prototype; uncaught microtask/job throws are reported without stopping later queued microtasks |
 | `exec/module_runtime.rs`-style linkage | `exec/modules.blood`, `module_rec.blood` | Module graph prepare/compile/link/evaluate, per-module environments and `import.meta` (null-prototype, identity per module, `import.meta.resolve`), live import binding cells, namespace objects (sorted keys, null proto, live accessors), top-level await and dependency ordering, cycle TDZ, JSON/text/bytes module defaults, dynamic `import()` graph extension through loaders/data maps, `with { type }` attributes; `import defer * as ns` and dynamic `import.defer()` create cached `[object Deferred Module]` namespaces that evaluate lazily on get/has/descriptor access (tag and `then` access stay non-evaluating), re-export/deferred namespace chains, shared evaluation errors, and source-phase imports of `<module source>` and JSON/text/bytes module records returning cached `%AbstractModuleSource%` instances (host `$262.AbstractModuleSource` preferred, internal `[object ModuleSource]` fallback); ordinary source-text modules reject source-phase imports |
-| `exec/wasm_api.rs` | `exec/wasm_api.blood` | `WebAssembly.validate/compile/instantiate`, `Module` (exports/imports/customSections), `Instance` (exports getter, persistent live `ae.wasm.Instance` per wrapper so start functions run once and unexported module state persists, exported functions with JS/wasm conversions), imported JavaScript function callbacks bridged through resumable host-call steps (argument/result conversion, JS exception propagation, reentrant wasm calls), `Memory` (buffer/grow sync), `Table`, `Global`, `Tag` (`type()`, declared-type validation, stable linked identities for imported and module-defined exported tags), `WebAssembly.Exception` (`new`, `is`, `getArg`, `stack`) plus uncaught wasm exception materialization with payload conversion, non-null `externref` globals/values through a per-realm intern table, externref `Table` JS `get`/`set`/`grow`/default values with live engine table synchronization including exported-only externref table writes, live-intern mark/sweep during `Realm.collect_minor`/`collect_major` pruning overwritten table/global entries, `CompileError`/`LinkError`/`RuntimeError`, promises; 9 base test groups plus T96/T109/T124/T149 follow-up coverage pass |
+| `exec/wasm_api.rs` | `exec/wasm_api.blood` | `WebAssembly.validate/compile/instantiate`, `Module` (exports/imports/customSections), `Instance` (exports getter, persistent live `ae.wasm.Instance` per wrapper so start functions run once and unexported module state persists, exported functions with JS/wasm conversions), imported JavaScript function callbacks bridged through resumable host-call steps (argument/result conversion, JS exception propagation, reentrant wasm calls), `Memory` (buffer/grow sync), `Table`, `Global`, `Tag` (`type()`, declared-type validation, stable linked identities for imported and module-defined exported tags), `WebAssembly.Exception` (`new`, `is`, `getArg`, `stack`) plus uncaught wasm exception materialization with payload conversion, non-null `externref` globals/values through a per-realm intern table, externref `Table` JS `get`/`set`/`grow`/default values with live engine table synchronization including exported-only externref table writes, live-intern mark/sweep during `Realm.collect_minor`/`collect_major` pruning overwritten table/global entries, GC root tracing of live externrefs, memory buffers, cached table wrappers, imported JS callbacks, and each isolated realm's wasm state, `CompileError`/`LinkError`/`RuntimeError`, promises; 9 base test groups plus T96/T109/T124/T149/T153 follow-up coverage pass |
 | `exec/exec_eval/proxy_reflect` (Rust VM) | `exec/proxy.blood` | `Proxy` (get/set/has/deleteProperty/ownKeys/getOwnPropertyDescriptor/defineProperty/getPrototypeOf/setPrototypeOf/isExtensible/preventExtensions/apply/construct, revocable, callable/constructable proxy flags retained after revoke) and `Reflect` namespace wired into core object operations; fundamental invariants enforced for non-configurable data/accessor properties, target extensibility, ownKeys completeness, descriptor compatibility, prototype invariants and trap extensibility agreement; proxy-of-proxy forwarding and revoked-proxy `TypeError` paths covered for get/has/keys/descriptors/define/setPrototypeOf/preventExtensions/spread/for-in/JSON |
 | `exec/perf_api.rs` | `exec/perf_api.blood` | `performance.now`/`timeOrigin` and `queueMicrotask` in `native.blood`/`exec.blood`; host clock injection uses a `fn() -> f64` pointer because closures cannot be stored capturing in Blood |
 | `exec/animation_frame.rs` | `exec/animation_frame.blood` | `requestAnimationFrame`/`cancelAnimationFrame` registry + `Realm.run_animation_frames`/`run_rendering_update` + 9 ported tests pass; layout observer settlement is an arena gap |
 | `exec/exec_eval/regexp` symbols | `exec/regexp_symbols.blood` | `RegExp.prototype[Symbol.match/matchAll/replace/search/split]` installed and `String.prototype` methods dispatch through `Symbol.match/matchAll/replace/search/split`; 1 test group passes |
-| `buffer`/Blob analog (`exec/streams_blob.rs` partial) | `exec/extra_objects.blood` | `Array[Symbol.species]` getter, `WeakRef`, `FinalizationRegistry` (`register`/`unregister`), `Blob` (`size`/`type`/`slice`/`text`/`arrayBuffer`/`bytes`), `File`, and `ShadowRealm` (`evaluate` with persistent inner global, separate per-realm intrinsic prototype/constructor set created by a fresh builtin bootstrap and switched on evaluate/wrapped calls, shared well-known/registered symbols, wrapped callable boundary, `importValue` over host loader, `Realm.set_module_source_data`, and JSON/text/bytes module data maps with boundary wrapping and default-export enforcement, plus host `$262` forwarding into isolated realms for source-phase hooks); arena weak sweep on `Realm.collect_minor`/`collect_major` clears unreachable WeakRef targets and runs FinalizationRegistry cleanup callbacks; 5 test groups pass |
+| `buffer`/Blob analog (`exec/streams_blob.rs` partial) | `exec/extra_objects.blood` | `Array[Symbol.species]` getter, `WeakRef`, `FinalizationRegistry` (`register`/`unregister`), `Blob` (`size`/`type`/`slice`/`text`/`arrayBuffer`/`bytes`), `File`, and `ShadowRealm` (`evaluate` with persistent inner global, separate per-realm intrinsic prototype/constructor set created by a fresh builtin bootstrap and switched on evaluate/wrapped calls, shared well-known/registered symbols, wrapped callable boundary, `importValue` over host loader, `Realm.set_module_source_data`, and JSON/text/bytes module data maps with boundary wrapping and default-export enforcement, plus host `$262` forwarding into isolated realms for source-phase hooks); arena mark-and-sweep on `Realm.collect_minor`/`collect_major` clears unreachable WeakRef targets, runs FinalizationRegistry cleanup callbacks, resolves weak collections ephemerally, and reclaims unreachable objects and interned strings into reuse free lists; 5 test groups pass |
 | `intl/digits.rs` | `intl/digits.blood` | Complete, 4 ported tests pass |
 | `intl/tag.rs` | `intl/tag.blood` | BCP 47 validation/canonicalization + 3 ported tests pass (own lightweight `Locale` in place of ICU4X) |
 | `intl/cldr49/data.rs` | `intl/cldr49/data.blood` | Generated CLDR 49 tables and plural rules translated |
@@ -234,13 +234,16 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   tags keep stable linked identities across calls. Externref globals/values
   and externref `Table` JS `get`/`set`/`grow`/defaults are bridged through a
   per-realm intern table and live table APIs (including exported-only table
-  writes); externrefs are still interned by value identity. The weak-reference
-  pass now derives the live externref set from wrapped wasm globals, tables,
-  and exceptions, prunes stale intern entries on `collect_minor`/`collect_major`
-  so overwritten entries become collectable, and marks only the live values
-  (plus transport registries) as strong roots. Arena cells are still not
-  reclaimed; module-internal unexported wasm globals/tables and isolated-realm
-  wasm states are not visible to the per-realm sweep.
+  writes); externrefs are still interned by value identity. The GC mark phase
+  derives the live externref set from wrapped wasm globals, tables, and
+  exceptions per realm, prunes stale intern entries on
+  `collect_minor`/`collect_major` so overwritten entries become collectable,
+  and traces live externrefs, memory buffer objects, cached table wrappers,
+  imported JS callbacks, and wasm states of the host, ShadowRealm, and Worker
+  realms as strong roots. Module-internal unexported wasm globals/tables are
+  still outside JS visibility and only reachable through their live instance
+  records; wasm host-callback tokens are never pruned when their wrapper dies,
+  so dead imported callbacks remain rooted until realm disposal.
 - **WebCrypto**: default per-realm CSPRNG is deterministically seeded from
   realm state because `std.sys.Random` capabilities cannot be propagated
   through `call_crypto_native`; embedders/tests can seed with
@@ -271,11 +274,25 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   `Realm.take_console_records`; `ConsoleHost` trait-object delivery is not
   possible, and `console.dir`/`table`/`group`/preview cycle formatting are
   partial.
-- **WeakRef/FinalizationRegistry**: `Realm.collect_minor`/`collect_major`
-  perform an explicit mark/sweep weak-reference pass that clears unreachable
-  WeakRef targets and invokes FinalizationRegistry cleanup callbacks, but arena
-  object cells are not reclaimed and collection is not automatic on allocation
-  pressure.
+- **WeakRef/FinalizationRegistry and arena GC**: `Realm.collect_minor`/
+  `collect_major` perform an explicit stop-the-world mark-and-sweep of arena
+  object and string cells. Marking traces globals/intrinsics/environments and
+  frames, microtasks, active timers, promise reaction graphs, module
+  environments/frames/namespaces/import.meta, DOM nodes/wrappers/observers/
+  custom elements, ShadowRealm and Worker realm intrinsics, transport tasks and
+  WebSocket/Blob URL registries, and per-realm wasm states; WeakRef targets,
+  FinalizationRegistry targets/tokens, and WeakMap/WeakSet keys are weak,
+  with ephemeron value marking, dead-entry purging before slot reuse, and
+  cleanup callbacks run after the sweep. Unreachable objects and strings are
+  cleared, pushed onto `free_objects`/`free_strings` reuse lists, removed from
+  the string intern table, and counted in `heap_stats`/`live_cell_count`;
+  `Realm.free_cell_count` exposes reusable slots. Collection is explicit (no
+  allocation-pressure automatic GC), minor and major are both full sweeps that
+  only differ in the counter advanced, and environments, functions, BigInts,
+  symbols, and isolated-realm registry entries are not themselves reclaimed
+  (shadow/worker realms and their markers stay rooted once created, and
+  finalization cleanup runs synchronously after sweep rather than as a queued
+  host job).
 - **Streams/DOM/platform**: streams are pure-arena with byte/BYOB readers and
   BYOBRequest respond paths plus writable `size`-based backpressure; some
   exotic byte-stream/tee/pipe/autoAllocateChunkSize edge cases remain
@@ -346,9 +363,12 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   `splice`/`concat`/`flat`/`flatMap`; `toSpliced`/`toSorted`/`copyWithin`/
   `toReversed`/`with` exist with generic array-like handling; extended-length
   and exotic descriptor corner cases remain simplified.
-- **JIT/GC**: tiering hooks remain metadata-only; `Realm.collect_*` now sweep
-  weak references but do not reclaim arena cells, and the Rust crate's
-  moving-GC/safepoint/deopt tests are not ported.
+- **JIT/GC**: tiering hooks remain metadata-only; `Realm.collect_*` now run a
+  real arena mark-and-sweep that reclaims unreachable objects and strings into
+  free lists, but collection is explicit rather than allocation-triggered and
+  the object-id/slot model has no compaction or generation tags (correctness
+  relies on the audited root set and pre-reuse purging of weak side tables),
+  and the Rust crate's moving-GC/safepoint/deopt tests are not ported.
 - **ShadowRealm**: each realm now bootstraps a separate intrinsic prototype and
   constructor set (with shared well-known/registered symbols) and switches it on
   evaluate and wrapped calls; module `importValue` supports source modules over
@@ -374,8 +394,11 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 - Trait objects (`Box<dyn Host>`) are not available in Blood 0.0.26; host
   installers accept generic `H: Host` bounds and record capability installation
   or use in-memory arena state rather than storing a dynamic sink.
-- `ae.gc.GcHeapStats` reports arena counts for `live_cells`; collection
-  counters are zero because the arena tier has no moving collector.
+- `ae.gc.GcHeapStats` reports live arena object+string cells in `live_cells`,
+  actual minor/major collection counters, reclaimed/reused cell totals in the
+  Immix telemetry fields, and `Realm.free_cell_count()` exposes reusable free
+  slots; there is no moving collector or nursery, so heap byte fields remain
+  fixed/zero.
 - Check-time fixes for current Blood pattern guards were applied in
   `exec/text_codec.blood` and `exec/typed_array.blood` (pure-read guard rewrite).
 - T96 WebCrypto test adaptations: the AES-KW JWK wrap roundtrip now uses
@@ -390,7 +413,7 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 ## Verification snapshot
 
 - `blood check crates/ae-js-vm` — ok
-- `blood test crates/ae-js-vm` — 229 picked / 229 passed / 0 failed (new T149 coverage: 4 transport tests for module-worker import graphs, `importScripts`, `WorkerLocation`, and realm-switched worker timers; 3 DOM tests for urlencoded/multipart/text-plain form submission payloads, form state restoration, and scoped custom element registries; 1 externref intern-sweep test; 1 ShadowRealm host `$262` `importValue` source-phase hook test; plus prior 220 tests)
+- `blood test crates/ae-js-vm` — 235 picked / 235 passed / 0 failed (new T153 coverage: 6 tests for arena object/string reclamation and free-list reuse, weak/finalization and WeakMap ephemeron cleanup, timer/microtask/promise/module/wasm roots, DOM/ShadowRealm/Worker/WebSocket transport roots, per-realm wasm state tracing, and snapshot/restore after collection; prior T149 coverage: 4 transport tests for module-worker import graphs, `importScripts`, `WorkerLocation`, and realm-switched worker timers; 3 DOM tests for urlencoded/multipart/text-plain form submission payloads, form state restoration, and scoped custom element registries; 1 externref intern-sweep test; 1 ShadowRealm host `$262` `importValue` source-phase hook test; plus prior 220 tests)
 - New arena DOM coverage: 11 tests in `dom_tests.blood` (wrappers/tree/selectors/
   innerHTML/events/observers/forms/CSSOM/canvas/parser/range-selection-shadow-
   customElements/snapshot binding); T96 adds `followup_tests.blood` (13 tests
