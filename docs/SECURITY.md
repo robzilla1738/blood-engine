@@ -17,13 +17,13 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (4,118 passed, 0 failed, 3 skipped
-  at the recorded snapshot) verify the ported API surface and ported test
-  suite. `blood test fuzz --fuzz 8` runs 7 seeded fuzz targets for 8 cases each;
-  it is a local determinism/totality check, not a coverage-guided fuzzing
-  campaign. None of these are a security audit or full conformance run. Test
-  fixtures are curated slices and embedded corpora, not complete WPT/Test262
-  runs.
+- `blood check` and `blood test` (4,361 passed, 0 failed, 3 skipped at the
+  recorded snapshot) verify the ported API surface and ported test suite.
+  `blood test fuzz --fuzz 8` runs 20 seeded fuzz targets for 8 cases each and
+  skips 56 non-seeded tests; it is a local determinism/totality check, not a
+  coverage-guided fuzzing campaign. None of these are a security audit or full
+  conformance run. Test fixtures are curated slices and embedded corpora, not
+  complete WPT/Test262 runs.
 - The Rust reference's proof artifacts (Verus/Kani models, SMT checks, Miri
   runs, fuzzing) did not certify Blood Engine. `ae-gc` and `ae-url` mirror some
   Kani/Verus proof obligations as ordinary Blood tests over concrete witnesses
@@ -42,47 +42,68 @@ architecture, not a certified implementation.
   ChaCha20-Poly1305), X.509 PEM/DER validation with roots, name constraints,
   EKU, CRL/OCSP material and revocation hooks, OCSP responder signature
   verification, client authentication (Ed25519, RSA-PSS, and seeded
-  deterministic ECDSA P-256/P-384; P-521), live PSK resumption/session-ticket
-  storage and a 0-RTT early-data key schedule with TCP ticket APIs, IDNA host
-  matching, RSA-PSS inference/SPKI, and exact civil-time validity bounds.
-  However the crypto/TLS stack is **unaudited**, has no external
-  interoperability tests, and has the specific gaps in
+  deterministic ECDSA P-256/P-384/P-521; P-521), live PSK
+  resumption/session-ticket storage and a 0-RTT early-data key schedule with
+  TCP ticket APIs and HTTP/1.1 early request retry fallback, IDNA/punycode host
+  matching, RSA-PSS inference/SPKI restrictions, and exact civil-time validity
+  bounds. Explicit loopback OCSP/CRL fetch helpers and explicit `ServerConfig`
+  refresh helpers were added, and an opt-in macOS `KeychainFfi` bridge
+  (`keychain_bridge.c`) provides keychain-backed PEM bundle adapters. However
+  the crypto/TLS stack is **unaudited**, has no external interoperability
+  tests, and has the specific gaps in
   [PARITY.md](PARITY.md#networking-ae-net): default `client_config` is
-  structural-only (not trust-anchor authentication), there is no native
-  keychain, no live OCSP/CRL fetcher or arbitrary revocation callbacks, seeded
-  P-521 signing still requires randomness, TCP wrappers do not emit 0-RTT
-  application records before handshake completion, and key material is not
-  automatically zeroized (explicit `tls_zeroize_*`/ticket helpers only). Do not
-  send secrets over an `https://` fetch in Blood Engine or rely on its transport
-  for confidentiality or integrity.
+  structural-only (not trust-anchor authentication), the default login-keychain
+  path is live-unverified and non-macOS keychains are stubs returning
+  `Unavailable`, revocation remains snapshot-based with explicit refresh
+  helpers (no in-handshake fetch, background scheduler, or arbitrary
+  function-pointer callbacks; OCSP requests carry no nonce/requestorName; the
+  revocation fetch loopback tests are cleartext HTTP using the default
+  structural verifier), HTTP/2 0-RTT is not attempted, and key material is not
+  automatically zeroized (explicit helpers only). Do not send secrets over an
+  `https://` fetch in Blood Engine or rely on its transport for confidentiality
+  or integrity.
 - **QUIC and HTTP/3 have protected, compact state machines.** `quic_protection`,
-  `quic_state`, `quic_udp`, `quic_recovery`, `h3_protected`, `h3_client`, and
-  `qpack_dyn` provide packet/header protection, key update, Retry/version
-  negotiation/coalescing, a protected connection state machine with 0-RTT
-  packet transmission and rejection fallback, ECN marking/ACK_ECN response,
-  PATH_CHALLENGE migration with per-path anti-amplification, NEW_TOKEN,
-  stateless reset, active-limit CID rotation, key rotation, RFC 9002 congestion
-  response, a frame-metadata retransmission ledger, loopback UDP transport, and
-  HTTP/3 over protected QUIC with control streams (SETTINGS/GOAWAY/MAX_PUSH_ID/
-  CANCEL_PUSH), server push basics and push cancellation, an explicit
+  `quic_state`, `quic_params`, `quic_udp`, `quic_recovery`, `h3_protected`,
+  `h3_client`, and `qpack_dyn` provide packet/header protection, key update,
+  Retry/version negotiation/coalescing, a protected connection state machine
+  with 0-RTT packet transmission and rejection fallback, automatic TLS
+  `quic_transport_parameters` extension 0x0039 exchange with negotiated flow/
+  stream/CID/idle-timeout limits, connection close/draining and idle-timeout
+  states, ECN marking/ACK_ECN response, PATH_CHALLENGE migration with per-path
+  anti-amplification, NEW_TOKEN, stateless reset, active-limit CID rotation,
+  key-phase update, NewReno congestion plus advisory pacing, a frame-metadata
+  retransmission ledger, loopback UDP transport, and HTTP/3 over protected QUIC
+  with control streams (SETTINGS/GOAWAY/MAX_PUSH_ID/CANCEL_PUSH), server push,
+  push cancellation, push-to-cache (RFC 9111 storability), an explicit
   stream-state table, dynamic QPACK sessions with blocked-stream/capacity
-  backpressure, and opt-in `HttpClient.with_http3(true)` persistent loopback
-  sessions with GOAWAY drain and reconnect. They are not full RFC 9000/9001/
-  9002/9114 implementations: the QUIC state machine is compact (no full
-  RFC 9002 per-frame priority/in-flight epoch weighting; stream/CID transport
-  limits are explicit API configuration), the `HttpClient` path does not
-  integrate dynamic QPACK or consume server push, HTTP/3 is opt-in rather than
-  Alt-Svc-driven, and there are no external interop tests. Treat them as
-  unaudited experimental code.
-- **Encrypted DNS transports (DoH/DoT/DoQ) are absent.** Only plaintext DNS
-  resolution exists; `ResolverTransport` deliberately omits the encrypted
-  variants.
+  backpressure, RFC 7838 Alt-Svc auto-upgrade/fallback, and
+  `HttpClient.with_http3(true)` persistent loopback sessions with GOAWAY drain
+  and reconnect. They are not full RFC 9000/9001/9002/9114 implementations: the
+  QUIC state machine is compact (no full RFC 9002 frame packing or enforced
+  pacing scheduler; 0-RTT uses conservative pre-peer-parameter defaults;
+  automatic key rotation is count-based; closing before 1-RTT keys omits a
+  long-header close frame), HTTP/3 dynamic QPACK encoder acknowledgment
+  heuristics remain compact, pushed `:path` extraction decodes static-QPACK
+  PUSH_PROMISE blocks only, and there are no external interop tests. Treat them
+  as unaudited experimental code.
+- **Encrypted DNS transports are loopback-tested experimental code.** DoH
+  (HTTP/1.1 POST/GET, gzip/deflate `Content-Encoding`, opt-in HTTP/2 via
+  `HttpClient`), DoT (with a connection-reuse helper), and DoQ (protected QUIC
+  with address failover) are implemented with EDNS(0) OPT helpers and an
+  opt-in retry policy, but have no system-resolver integration, no DNSSEC or
+  TSIG, no EDNS COOKIE/ECS policy, no HTTP/3 DoH or proxy support, default
+  `resolve_with` remains single-attempt with a new connection per query for
+  HTTP/1.1 DoH and DoT, and only loopback tests against the in-crate stacks
+  exist. No external DNS/TLS/QUIC endpoint was contacted.
 - **HTTP/2 and HTTP/3 wire codecs are clean-room ports** with validation and
-  limits, but have not been fuzzed or audited against hostile peers; the same
-  applies to TLS, X.509, and QUIC. Client timeouts exist to bound blocking
-  fetches, not to make hostile servers safe.
-- **Test servers are loopback/scripted.** `ScriptedServer` and TLS/QUIC loopback
-  tests bind loopback sockets; they do not exercise live internet peers.
+  limits, but have not been audited against hostile peers; the same applies to
+  TLS, X.509, QUIC, and the encrypted DNS transports. Client timeouts exist to
+  bound blocking fetches, not to make hostile servers safe; the in-crate TLS
+  handshake after TCP connect still uses blocking record reads not individually
+  bounded by the socket timeout.
+- **Test servers are loopback/scripted.** `ScriptedServer`, TLS/QUIC loopback
+  tests, and DNS/revocation loopback fixtures bind loopback sockets or use
+  in-memory fixtures; they do not exercise live internet peers.
 
 ## Cryptography
 
@@ -93,17 +114,29 @@ architecture, not a certified implementation.
   side-channel resistance, have no automatic key zeroization, and have no FIPS
   or hardware-backed key storage claims. Assume no production-grade security.
 - **JS WebCrypto is broad but not secure randomness by default.** The
-  `ae-js-vm` `crypto.subtle` bridge now covers digest/HMAC, AES-GCM/CBC/CTR/KW,
+  `ae-js-vm` `crypto.subtle` bridge covers digest/HMAC, AES-GCM/CBC/CTR/KW,
   HKDF/PBKDF2, ECDSA/ECDH, RSA-OAEP/PSS/PKCS1-v1_5, Ed25519, X25519,
   import/export (raw/JWK/SPKI/PKCS8), derive/sign/verify/encrypt/decrypt/
   wrap/unwrap (AES-KW, AES-GCM, AES-CBC, AES-CTR, RSA-OAEP), `getRandomValues`,
   and `randomUUID`, with JWK metadata validation (`kty`/`alg`/`use`/`key_ops`/
-  `ext`) and secret-key JWK export metadata. Its default per-realm
-  CSPRNG is deterministically seeded from realm state because `std.sys.Random`
-  capabilities cannot be propagated through the native call path; tests can
-  seed with `Interp.seed_crypto_random()`. Do not rely on `getRandomValues` or
-  `randomUUID` for secrecy in this port. Public/private RSA/EC JWK export
-  metadata is omitted.
+  `ext`), cross-algorithm mismatch rejection, and JWK export metadata
+  (`alg`/`ext`/`key_ops`) for secret and public/private RSA/EC/OKP keys. Its
+  default per-realm CSPRNG is deterministically seeded from realm state because
+  `std.sys.Random` capabilities cannot be propagated through the native call
+  path; tests can seed with `Interp.seed_crypto_random()`. Do not rely on
+  `getRandomValues` or `randomUUID` for secrecy in this port.
+- **Deterministic signers are unaudited.** Seeded deterministic ECDSA
+  P-256/P-384/P-521 (`tls_ecdsa_det.blood`, RFC 6979-style HMAC-DRBG nonces
+  mixed with client entropy) and seeded RSA-PSS EMSA-PSS derivation are
+  implemented for random-free client authentication/testing; their side-channel
+  and edge-case behavior has not been audited.
+- **Native Keychain access is opt-in and narrow.** `ae-net`'s
+  `keychain_bridge.c`/`KeychainFfi` exposes macOS generic-password
+  `SecItem*` calls and explicit-password isolated keychain helpers with no UI
+  prompts. Only the isolated temporary-keychain fixture path was live-verified
+  on macOS in a standalone copy outside the repository; the default
+  login-keychain path is unverified, non-macOS builds are stubs, and the
+  workspace does not grant `allow_ffi` on `ae-net` edges by default.
 - **WebAuthn is a software test authenticator.** It is an in-process ceremony
   state machine with P-256 ES256 signatures; it does not open a platform
   dialog, speak CTAP, or emit a CBOR attestation object, and must not be treated
@@ -124,9 +157,29 @@ architecture, not a certified implementation.
   `ae-renderer` verifies that `/etc/hosts` reads are denied. The profile limits
   filesystem, network, Mach lookup, and exec access. It is only as strong as
   Seatbelt and the audited FFI symbols in `ae-sandbox/package.blood`.
-- **Linux:** only `prctl(PR_SET_NO_NEW_PRIVS)` is enforced. **seccomp-BPF and
-  Landlock are policy models, not kernel-enforced filters.** `ae-renderer`'s
+- **Linux default path:** `apply_current_process_sandbox`/`spawn_sandboxed_child`
+  still enforce only `prctl(PR_SET_NO_NEW_PRIVS)`. `ae-renderer`'s
   forbidden-read check returns true on non-macOS without testing anything.
+  seccomp-BPF and Landlock remain **policy models** on this default path.
+- **Opt-in Linux kernel enforcement (`LinuxSandboxFfi`):** T103 added
+  `sandbox_bridge.c` (833 lines) behind the `LinuxSandboxFfi` extern service.
+  `apply_linux_seccomp` installs a seccomp-BPF deny-list filter (audit
+  architecture x86_64/aarch64, x32 range blocked, forbidden categories return
+  `EPERM`, allow baseline); `apply_linux_landlock` probes Landlock ABI and
+  applies `.NoFilesystem` or `.PartitionReadWrite` `PATH_BENEATH` rules via raw
+  syscalls; `apply_linux_kernel_sandbox` runs Landlock then seccomp. The C shim
+  was cross-compiled cleanly for Linux x86_64/aarch64 and its macOS stub path
+  is linked/tested, but **no live Linux kernel run was performed**: filter
+  installation/allow-baseline, Landlock enforcement/ABI probing, and
+  `ENOSYS`/`EOPNOTSUPP` handling on a Linux host are unverified. The seccomp
+  filter is a documented deny-list (NetworkBroker does not filter socket
+  domain/address by argument; DisplayBroker only restricts socket/socketpair to
+  `AF_UNIX`); Landlock network/scoping rules (ABI 4+) are not installed;
+  storage partition paths are caller-supplied; namespace isolation
+  (`CLONE_NEW*`) remains a policy model only; callers must opt into
+  `apply_linux_kernel_sandbox` to enforce it. Opt-in callers need
+  `allow_ffi: true`, the two Linux bridge symbols in their root's
+  `Ffi.symbols`, and `provide { LinuxSandboxFfi }`.
 - **Descriptor inheritance:** Blood has no `pre_exec` hook, so
   `ae-sandbox.spawn_sandboxed_child` temporarily binds the child socket end to
   fd 3 in the parent around the spawn and restores any prior descriptor. This
@@ -161,14 +214,35 @@ Blood source has no `unsafe`, but native calls and C code exist:
   platforms the shim compiles to stubs and `BackendKind.Metal` returns
   `BackendUnavailable`. When enabled it adds native driver/buffer lifetime risk
   (explicit release required), and its live tests run on this macOS arm64 host
-  only. The pure-Blood `software.blood` core remains the no-FFI path for the
-  Vulkan portability surface and helper tests; native Vulkan is absent and
-  `vulkan/mod.blood` preserves typed-error/software behavior.
+  only.
+- **`ae-gpu` opt-in Vulkan:** `vulkan_bridge.c` (2,235 lines) loads
+  `libvulkan.so.1` via `dlopen`/`dlsym` and declares Vulkan 1.3 ABI structs/
+  functions directly, behind the safe `VulkanFfi` service and `VulkanDevice`
+  API. It was cross-compiled cleanly for Linux x86_64/aarch64 and its macOS
+  stub symbols link and are tested, but no live Linux Vulkan loader/driver
+  creation, shader/pipeline compilation, mapping, submission, or teardown was
+  exercised. It adds native descriptor/buffer lifetime risk and requires
+  explicit release; graphics pipeline/texture/render-pass operations return
+  typed milestone errors. Portable `Device` on Vulkan still uses pure-Blood
+  `software.blood`; off Linux/support, native Vulkan entry points return
+  `BackendUnavailable`.
 - **`ae-sandbox`:** imports `sandbox_init`, `sandbox_free_error`, `prctl`,
-  `strlen`, `memcpy`, `dup2`, `fcntl`, and `close` through the safe
-  `OsSandbox` extern service. Wrong profile strings/arguments, fd races, or
-  caller misuse can weaken or break isolation; treat it as a minimal audited
-  surface, not a hardened sandbox stack.
+  `strlen`, `memcpy`, `dup2`, `fcntl`, and `close` through `OsSandbox`, plus
+  opt-in Linux seccomp/Landlock helpers in `sandbox_bridge.c` (833 lines)
+  through `LinuxSandboxFfi`. Wrong profile strings/arguments, fd races, or
+  caller misuse can weaken or break isolation; treat both as minimal audited
+  surfaces, not a hardened sandbox stack.
+- **`ae-net` Keychain:** `keychain_bridge.c` (683 lines) calls
+  `SecItemCopyMatching`/`SecItemAdd`/`SecItemUpdate`/`SecItemDelete` and
+  isolated `SecKeychain*` helpers through `KeychainFfi`; raw buffers and
+  explicit status codes (no heap returns or JSON). Only opt-in entry points
+  carry `needs { KeychainFfi }`; non-Apple builds are stubs. Scope limitation:
+  generic-password items and isolated keychains only, no ACL/biometric policy,
+  no default trust-store auto-integration.
+- **`ae-text` CoreText:** `coretext_bridge.c` (365 lines) enumerates font
+  descriptors through `CoreTextFfi` (`scan` callback into caller buffers);
+  non-Apple builds are stubs. Committed tests exercise the pure record codec,
+  not a live CoreText call; callers must opt in with `allow_ffi`/`provide`.
 - **`ae-embed-ffi`:** exports `aux_engine_abi_version` and `aux_engine_eval` as
   C ABI. Every call checks pointers, UTF-8, and lengths and reports failures as
   status codes; each eval builds a fresh realm (no handle survives across
@@ -185,24 +259,35 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (166 tests). It now
-  implements generators/async (including async-generator `yield*` awaiting),
-  Promise species, Proxy/Reflect with common trap invariants, module linking/
-  TLA/dynamic import/deferred and source-phase modules/data maps,
-  `import.meta.resolve`, a WebAssembly JS API, broad WebCrypto (including
-  AES-GCM/CBC/CTR/RSA-OAEP and AES-KW wrapping), Intl/Temporal, `Blob`/`File`,
-  streams, `Headers`/`Request`/`Response`/`fetch` objects, Web Animations
-  basics, `EventTarget`, `window`/`self`/`frames` aliases, explicit WeakRef/
-  FinalizationRegistry sweeps, and ShadowRealm, but retains the gaps in
-  [PARITY.md](PARITY.md#ae-js-vm-the-partial-crate): native DOM/window/document
-  wrappers and CSSOM/selection/shadow DOM/canvas/forms/navigation are absent
-  (with no CSS animation sampling), exotic Proxy invariants remain partial,
-  WebAssembly rejects imported JS functions and replays instances per call,
-  crypto defaults to deterministic per-realm randomness with omitted
-  public/private JWK export metadata, Intl/Temporal is a deterministic
-  English/Western subset, host trait objects are not retained, weak sweeps do
-  not reclaim arena cells, and there is no moving-GC/JIT deopt security model.
-  Do not rely on incomplete features for isolation or correctness.
+- `ae-js-vm` is still a **partial** arena interpreter (190 tests). It now
+  implements generators/async (including async-iterator `return()` awaiting and
+  async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
+  proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
+  import/deferred and source-phase modules/data maps, `import.meta.resolve`, a
+  WebAssembly JS API with externref globals/values, broad WebCrypto (including
+  AES-GCM/CBC/CTR/RSA-OAEP and AES-KW wrapping and secret/public/private JWK
+  export metadata), Intl/Temporal with named-zone DST rules and
+  DurationFormat/RelativeTimeFormat `formatToParts` and extended Segmenter
+  rules, the T87 arena DOM platform (nodes, selectors, events, observers,
+  forms, canvas 2D, CSSOM inline/sheets, Range/Selection, DOMParser/
+  XMLSerializer, FileReader shell, shadow roots, customElements lifecycle,
+  TreeWalker/NodeIterator/NodeFilter/DOMRect, `Element.animate` style sampling,
+  named window props), `Blob`/`File`, streams with byte/BYOB readers and
+  writable backpressure, `Headers`/`Request`/`Response`/`fetch` objects, Web
+  Animations basics, `EventTarget`, `window`/`self`/`frames` aliases, explicit
+  WeakRef/FinalizationRegistry sweeps, and ShadowRealm. Remaining gaps include
+  layout-backed synchronous geometry/cascade (`getBoundingClientRect` zero
+  rect, `getClientRects`/`offset*`/`client*` zero/empty, `getComputedStyle`
+  inline/UA only, `elementFromPoint` null, `document.fonts` immediate), shell
+  animation cascade/transition events into JS, customized built-in elements,
+  stateful host trait objects not retained (snapshot sync used instead; fetch
+  is a stateless function pointer), some exotic stream edges, WebAssembly
+  imported JS callbacks rejected and per-call instance replay without
+  persistent unexported state (externref table values and tags not bridged),
+  deterministic per-realm crypto randomness, deterministic English/Western
+  Intl/Temporal subset with legacy accessor leniency, weak sweeps not
+  reclaiming arena cells, metadata-only JIT/GC hooks, and shared-intrinsics
+  ShadowRealm. Do not rely on incomplete features for isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
   treated as executing trusted/controlled test scripts. There is no moving-GC/
   JIT deopt security model, and missing host retention is not a security
@@ -211,27 +296,31 @@ Blood source has no `unsafe`, but native calls and C code exist:
   `heap_budget_exceeded`, `buffer_copy_budget_exceeded`) and the crate uses
   bounds checks, but resource-exhaustion resistance under adversarial pages is
   not established.
-- Native DOM/CSSOM web platform globals (`document`, native DOM wrappers, DOM
-  events, CSSOM) remain absent from the arena VM, as does renderer-driven CSS
-  animation sampling; streams, fetch objects, `EventTarget`, Web Animations
-  basics, and `window`/`self`/`frames` aliases exist. Host surfaces
-  (`RuntimeDomHost`, `ae-embed`, `ae-devtools`) are driven directly in tests.
+- Host surfaces (`RuntimeDomHost`, `ae-embed`, `ae-devtools`, `ae-shell`,
+  `ae-shell-headless`) synchronize the live host document into/from the arena
+  DOM via `ae.runtime.dom_sync`. Snapshot import/export is a functional
+  adaptation, not an isolation boundary; scripts run with the host's full
+  document tree and can mutate it, and host layout/cascade-backed reads are
+  still unavailable synchronously.
 
 ## Graphics, codecs, and parsers
 
 - `ae-gpu` routes its portable `Device` Metal backend to the native Metal
   driver on macOS arm64 when the `MetalFfi` capability is provided by an
   `allow_ffi: true` root; the pure-Blood software core over `ae-shader` IR backs
-  the Vulkan portability path and helper tests. No native Vulkan driver is
-  linked.
+  the Vulkan portability path and helper tests. An opt-in native Vulkan 1.3
+  bridge (`vulkan_bridge.c`/`VulkanFfi`/`VulkanDevice`) exists but has only
+  been cross-compiled and stub-tested, not run against a live Linux Vulkan
+  driver; the default portable `Device` does not invoke it.
 - Clean-room parsers/codecs (`ae-html`, `ae-css`, `ae-xml`, `ae-url`,
   `ae-encoding`, `ae-codec`, `ae-pdf`, `ae-shader`, `ae-wasm`, `ae-js-vm`) are
   written to be total and bounds-checked with explicit size limits (for example
   `MAX_IMAGE_BYTES` 64 MiB, `MAX_PDF_BYTES` 8 MiB, decompressed stream caps,
-  HTML/XML nesting limits), and `fuzz` mirrors totality/invariant checks for
-  several decoders. They have not been independently audited and the Blood
-  `fuzz` package is not a coverage-guided fuzzing campaign. Malformed input is
-  processed at your own risk.
+  HTML/XML nesting limits), and `fuzz` mirrors totality/invariant checks across
+  20 seeded targets (including codec/text/encoding/XML/regex/shader/TLS-X.509/
+  QUIC-H3/selector/HTTP1-H2/MIME-PDF-WebIDL coverage). They have not been
+  independently audited and the Blood `fuzz` package is not a coverage-guided
+  fuzzing campaign. Malformed input is processed at your own risk.
 - `ae-codegen`/`ae-jit`/`ae-wasm` do not map executable pages in Blood; leaves
   execute through safe byte-stream emulators. This avoids native W^X risks but
   is not equivalent to the Rust JIT's performance or verified execution model.
@@ -255,7 +344,7 @@ Follow the Rust reference [security policy](../../SECURITY.md):
 
 - [PARITY.md](PARITY.md) — full gap and adaptation detail.
 - [STATUS.md](STATUS.md) — verification snapshot and coverage.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — arena VM, GPU/native Metal, FFI bridges.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — arena VM, GPU/native Metal/Vulkan, FFI bridges.
 - [`../../SECURITY.md`](../../SECURITY.md) — Rust reference security policy.
 - [`../../docs/STATUS.md`](../../docs/STATUS.md) — Rust reference status.
 - [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — release verification flow.
