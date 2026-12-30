@@ -2,10 +2,9 @@
 
 Blood 0.0.26 edition of `crates/ae-dom` (namespace `ae.dom`), synced to the
 Rust parity target `80d9660b` for the `47e5ce48..80d9660b` delta. All 163
-existing Blood tests are preserved; **194 Blood tests pass** (188 executed /
-6 cached in the latest run, 0 failures), against **196 Rust reference tests**
-at `80d9660b` (163 old + 33 new). **29 of the 33 new Rust tests are ported**,
-plus 2 extra Blood API/index tests.
+existing Blood tests are preserved; **198 Blood tests pass** against **196 Rust
+reference tests** at `80d9660b` (163 old + 33 new). **All 33 new Rust tests are
+ported**, plus 2 extra Blood API/index tests.
 
 ## Ported in this delta
 
@@ -23,28 +22,25 @@ plus 2 extra Blood API/index tests.
 | `src/tables.rs` table/caption/section/row/cell DOM APIs | `tables.blood`, `tables_tests.blood` | All `table_*` APIs (caption/head/foot/body creation, deletion, assignment, row insertion/deletion, section rows, cell insertion/deletion/index, row/section indices). All 4 tests ported. |
 | `src/editing/mod.rs`, `src/editing/range.rs` range adoption APIs | `editing/mod.blood`, `editing/range.blood`, `editing_api_tests.blood` | Public `PointOrder`, `set_selection_range`, `validate_boundary_point`, `compare_boundary_points`, `range_set_start_collapsing`, `range_set_end_collapsing`, `range_create_contextual_fragment`; `html.blood` `create_contextual_fragment`. 1 Blood API test added. |
 | `src/name.rs` XML character checks + pseudo-attributes | `name.blood` | `valid_xml_char_value`, `parse_pseudo_attributes`, `serialize_pseudo_attributes`. |
+| `src/canvas.rs` path fill/stroke, blends, line caps/joins, canvas blits, per-slot revisions | `canvas.blood` | `CanvasBlendMode`, `CanvasLineCap`, `CanvasLineJoin`, `CanvasPathCommand`, `CanvasPathPaint`, `CanvasStrokeStyle`, `CanvasDrawImage`; `Document.canvas_revision`, `canvas_slot_revision`, revision bumps on fill/stroke/blit/put/clear (`clear` only when a bitmap existed); `fill_canvas_path` (none-zero/even-odd scanline fill, quadratic/cubic flattening, alpha compositing), `stroke_canvas_path` (distance mask, butt/round/square caps, miter/round/bevel joins), `draw_canvas_from_canvas` with self-blit snapshot, cross-slot blit, untouched-source `copy` clearing, and axis-aligned fast path matching exact general compositing across blends. All 4 upstream canvas tests ported. |
 | Template / shadow namespace updates | existing `document.blood`, `html.blood`, `on_inserted` paths | Baseline already carried template contents, arbitrary namespace elements/attributes, and shadow namespace/options handling; all existing template/shadow tests remain green and the new `DomDelta` replay covers shadow attach + slot assignment. |
 
 ## Remaining gaps (exact)
 
-- **Canvas DOM delta (4 new Rust tests + new public canvas APIs).** Upstream
-  `canvas.rs` grew by ~1.4k lines adding `CanvasBlendMode`, `CanvasLineCap`,
-  `CanvasLineJoin`, `CanvasPathCommand`, `CanvasPathPaint`, `CanvasStrokeStyle`,
-  `CanvasDrawImage`, `canvas_slot_revision`, `fill_canvas_path`,
-  `stroke_canvas_path`, `draw_canvas_from_canvas`, and 4 tests
-  (`path_fill_and_stroke_render_pixels`,
-  `canvas_blit_renders_cross_and_self_transforms`,
-  `canvas_revision_tracks_per_slot_mutations`,
-  `axis_aligned_blit_matches_exact_compositing_across_blends`). These are not
-  present in `canvas.blood`; the existing `CanvasBitmap`/`CanvasFill`/
-  `CanvasPutPixels` surface and its 1 test are preserved. This accounts for
-  4 of the 33 new Rust tests (29 ported).
 - **Shared attribute store wiring.** `attrs.blood` implements the bounded
   deduplicating immutable attribute list store (with a ported sharing test),
-  but `Document` still keeps its existing append-only flat `attrs` span storage
-  plus the new live indexes. Element attribute reads/writes are not yet routed
-  through `AttrStore` handles, so cross-element attribute list sharing is not
-  observable through `Document` itself.
+  but `Document` still keeps its existing append-only flat `attrs: Vec<Attr>`
+  span storage (`columns.attr_start` / `columns.attr_count`) plus the live
+  indexes. `set_attribute`, `remove_attribute`, `write_attribute_ns_raw`,
+  `attribute_at`, `attribute_ns_at`, `attribute_pairs*`, and cloning all read or
+  mutate the flat span storage directly, including in-place value rewrites and
+  span compaction on removal. Routing these through `AttrStore` handles would
+  require a per-node attr-list handle column, handle lifetime/release on node
+  clone/remove/document close, and preserving the existing in-place mutation and
+  removal positions; that integration was evaluated as too invasive for this
+  delta without risking the 194 pre-existing tests, so it remains the exact
+  remaining structural gap. Behavior and the standalone store test are
+  unchanged.
 - **DOM-06 `NodeIterator`/`TreeWalker`.** Not present in the Rust `80d9660b`
   target either (`crates/ae-dom/src/lib.rs` still lists node iterators as not
   implemented); no oracle APIs/tests exist to port. The upstream range-adoption
@@ -77,8 +73,9 @@ plus 2 extra Blood API/index tests.
 
 ## Verification
 
-- `blood test crates/ae-dom` — **194 passed / 0 failed**.
-- `blood lint crates/ae-dom` — 0 errors, 0 warnings (1 preexisting advice).
+- `blood test crates/ae-dom` — **198 passed / 0 failed** (196 upstream-equivalent + 2 extra Blood API/index tests).
+- `blood check` (workspace) — ok.
+- `blood lint crates/ae-dom` — 0 errors / 0 warnings; only the preexisting `find_text` bool-param advice remains.
 - `blood check` (full workspace) — **ok**. No files outside
   `blood-engine/crates/ae-dom/**` were changed; no `ae-js-vm`/`ae-runtime`
   test adaptation was required.
