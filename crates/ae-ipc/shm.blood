@@ -59,7 +59,7 @@ pub fn encode_shm_header(meta: FrameMeta) -> Vec<u8> {
     out.push_u32_le(SHM_MAGIC)
     out.push_u32_le(SHM_VERSION)
     out.push_u32_le(meta.stride)
-    out.push_u32_le(std.num.min(meta.damage.len(), SHM_MAX_DAMAGE).to_u32())
+    out.push_u32_le(if meta.damage.len() > std.u32.MAX.to_u64() { std.u32.MAX } else { meta.damage.len().to_u32() })
     out.push_u64_le(meta.frame)
     out.push_u64_le(meta.nav)
     out.push_u32_le(meta.copied)
@@ -223,4 +223,617 @@ pub fn publish_damage(
         index += 1
     }
     .Ok(copied)
+}
+
+// ---------------------------------------------------------------------------
+// Pure in-memory ring state, descriptor handoff, and document slot models.
+//
+// Blood 0.0.26 has no POSIX mapping/`SCM_RIGHTS` surface, so these types keep
+// the exact header/publish validation and one-shot descriptor ownership rules
+// of the Rust `Ring`/`Lent`/`from_fd`/`send_fd`/`recv_fd` paths over owned
+// byte buffers. The live OS mapping remains a documented FFI gap.
+// ---------------------------------------------------------------------------
+
+priv fn shm_invalid() -> IpcError {
+    IpcError.Wire(ae.ipc.schema.WireError.InvalidDomainValue)
+}
+
+priv fn shm_denied() -> IpcError {
+    IpcError.Io(std.sys.IoError { kind: std.sys.IoKind.Denied, path: "" })
+}
+
+/// Descriptor access mode for a shared-memory handoff.
+@derive(Copy, Eq)
+pub enum DescriptorAccess {
+    /// Kernel-created writable ring adopted by the renderer.
+    Writable
+    /// Sealed read-only ring (brokered fonts or document bytes).
+    ReadOnly
+}
+
+/// Lifecycle of a shared-memory descriptor in the kernel table.
+@derive(Copy, Eq)
+pub enum DescriptorState {
+    /// Owned by the kernel and not currently on the wire.
+    Available
+    /// Lent to a renderer through a one-shot grant.
+    Lent
+    /// Adopted by the renderer.
+    Adopted
+    /// Closed or released; never reusable.
+    Closed
+}
+
+priv struct DescriptorRecord {
+    id: u64
+    name: str
+    slot_bytes: u64
+    access: DescriptorAccess
+    state: DescriptorState
+    grant_token: u64
+}
+
+/// One-shot descriptor grant handed across the channel (the pure model of a
+/// `SCM_RIGHTS` descriptor attached to one IPC frame).
+@derive(Copy, Eq)
+pub struct DescriptorGrant {
+    /// Descriptor identifier the grant refers to.
+    pub descriptor_id: u64
+    /// Slot byte capacity carried alongside the descriptor.
+    pub slot_bytes: u64
+    /// Access mode the receiver must adopt with.
+    pub access: DescriptorAccess
+    /// Kernel-issued grant token; mismatched or replayed grants fail closed.
+    pub token: u64
+}
+
+/// Descriptor adopted by the receiver after the one-shot grant is consumed.
+@derive(Copy, Eq)
+pub struct AdoptedDescriptor {
+    /// Descriptor identifier now owned by the receiver.
+    pub descriptor_id: u64
+    /// Slot byte capacity.
+    pub slot_bytes: u64
+    /// Access mode.
+    pub access: DescriptorAccess
+}
+
+/// Kernel-side descriptor table enforcing one-shot lend/adopt/close handoff.
+pub struct ShmDescriptorTable {
+    priv next_id: u64
+    priv next_token: u64
+    priv records: Vec<DescriptorRecord>
+}
+
+/// Creates an empty descriptor table.
+pub fn ShmDescriptorTable.new() -> ShmDescriptorTable {
+    ShmDescriptorTable {
+        next_id: 1
+        next_token: 1
+        records: Vec.new<DescriptorRecord>()
+    }
+}
+
+/// Creates a descriptor with a non-zero slot capacity.
+///
+/// # Errors
+/// Returns [`IpcError.Io`] `Invalid` when `slot_bytes` is zero or the id space
+/// is exhausted.
+pub fn ShmDescriptorTable.create(
+    mut table: ShmDescriptorTable,
+    name: str,
+    slot_bytes: u64,
+    access: DescriptorAccess,
+) -> Result<u64, IpcError> {
+    if slot_bytes == 0 {
+        return .Err(shm_denied())
+    }
+    let next_id = std.u64.checked_add(table.next_id, 1) catch {
+        std.Overflow { .. } => return .Err(shm_denied())
+    }
+    let id = table.next_id
+    table.next_id = next_id
+    table.records.push(DescriptorRecord {
+        id: id
+        name: name.clone()
+        slot_bytes: slot_bytes
+        access: access
+        state: DescriptorState.Available
+        grant_token: 0
+    })
+    .Ok(id)
+}
+
+/// Lends a descriptor to a receiver, returning the one-shot grant. The record
+/// must be `Available`; a descriptor already lent, adopted, or closed fails
+/// closed.
+///
+/// # Errors
+/// Returns [`IpcError.Wire`] `InvalidDomainValue` for unknown or non-available
+/// descriptors.
+pub fn ShmDescriptorTable.lend(
+    mut table: ShmDescriptorTable,
+    descriptor_id: u64,
+) -> Result<DescriptorGrant, IpcError> {
+    let index: Option<u64> = .None
+    let i: u64 = 0
+    while i < table.records.len() {
+        match table.records.get_view(i) {
+            .Some(record) => {
+                if record.id == descriptor_id {
+                    index = .Some(i)
+                    break
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let found = match index {
+        .Some(value) => value
+        .None => return .Err(shm_invalid()),
+    }
+    let record = match table.records.get_view(found) {
+        .Some(value) => value
+        .None => return .Err(shm_invalid()),
+    }
+    if !(record.state is DescriptorState.Available) {
+        return .Err(shm_invalid())
+    }
+    let token = table.next_token
+    let next_token = std.u64.checked_add(token, 1) catch {
+        std.Overflow { .. } => return .Err(shm_invalid())
+    }
+    let grant = DescriptorGrant {
+        descriptor_id: record.id
+        slot_bytes: record.slot_bytes
+        access: record.access
+        token: token
+    }
+    let replacement = DescriptorRecord {
+        id: record.id
+        name: record.name.clone()
+        slot_bytes: record.slot_bytes
+        access: record.access
+        state: DescriptorState.Lent
+        grant_token: token
+    }
+    match try std.Vec.replace(mut table.records, found, move replacement) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(shm_invalid()),
+    }
+    table.next_token = next_token
+    .Ok(grant)
+}
+
+/// Adopts a lent descriptor after validating its token, capacity, and access.
+///
+/// # Errors
+/// Returns [`IpcError.Wire`] `InvalidDomainValue` when the descriptor is not
+/// lent, the token does not match, or the grant fields disagree.
+pub fn ShmDescriptorTable.adopt(
+    mut table: ShmDescriptorTable,
+    grant: DescriptorGrant,
+) -> Result<AdoptedDescriptor, IpcError> {
+    if grant.token == 0 || grant.descriptor_id == 0 {
+        return .Err(shm_invalid())
+    }
+    let index: Option<u64> = .None
+    let i: u64 = 0
+    while i < table.records.len() {
+        match table.records.get_view(i) {
+            .Some(record) => {
+                if record.id == grant.descriptor_id {
+                    index = .Some(i)
+                    break
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let found = match index {
+        .Some(value) => value
+        .None => return .Err(shm_invalid()),
+    }
+    let record = match table.records.get_view(found) {
+        .Some(value) => value
+        .None => return .Err(shm_invalid()),
+    }
+    if !(record.state is DescriptorState.Lent)
+        || record.grant_token != grant.token
+        || record.slot_bytes != grant.slot_bytes
+        || record.access != grant.access {
+        return .Err(shm_invalid())
+    }
+    let adopted = AdoptedDescriptor {
+        descriptor_id: record.id
+        slot_bytes: record.slot_bytes
+        access: record.access
+    }
+    let replacement = DescriptorRecord {
+        id: record.id
+        name: record.name.clone()
+        slot_bytes: record.slot_bytes
+        access: record.access
+        state: DescriptorState.Adopted
+        grant_token: 0
+    }
+    match try std.Vec.replace(mut table.records, found, move replacement) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(shm_invalid()),
+    }
+    .Ok(adopted)
+}
+
+/// Releases an adopted descriptor, closing it permanently.
+///
+/// # Errors
+/// Returns [`IpcError.Wire`] `InvalidDomainValue` when the descriptor was not
+/// adopted or is unknown.
+pub fn ShmDescriptorTable.release(
+    mut table: ShmDescriptorTable,
+    adopted: AdoptedDescriptor,
+) -> Result<(), IpcError> {
+    let index: Option<u64> = .None
+    let i: u64 = 0
+    while i < table.records.len() {
+        match table.records.get_view(i) {
+            .Some(record) => {
+                if record.id == adopted.descriptor_id {
+                    index = .Some(i)
+                    break
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let found = match index {
+        .Some(value) => value
+        .None => return .Err(shm_invalid()),
+    }
+    let record = match table.records.get_view(found) {
+        .Some(value) => value
+        .None => return .Err(shm_invalid()),
+    }
+    if !(record.state is DescriptorState.Adopted) {
+        return .Err(shm_invalid())
+    }
+    let replacement = DescriptorRecord {
+        id: record.id
+        name: record.name.clone()
+        slot_bytes: record.slot_bytes
+        access: record.access
+        state: DescriptorState.Closed
+        grant_token: 0
+    }
+    match try std.Vec.replace(mut table.records, found, move replacement) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(shm_invalid()),
+    }
+    .Ok(())
+}
+
+/// Current state of a descriptor, or `None` when unknown.
+pub fn ShmDescriptorTable.state(
+    table: ShmDescriptorTable,
+    descriptor_id: u64,
+) -> Option<DescriptorState> {
+    for record in table.records {
+        if record.id == descriptor_id {
+            return .Some(record.state)
+        }
+    }
+    .None
+}
+
+/// Descriptor count in the table.
+pub fn ShmDescriptorTable.len(table: ShmDescriptorTable) -> u64 {
+    table.records.len()
+}
+
+/// Header plus pixel slot held in process memory (pure model of `Ring`).
+///
+/// The layout and validation match the Rust mapping exactly: [`SHM_HEADER_BYTES`]
+/// header bytes followed by `slot_bytes` pixel bytes.
+pub struct ShmRing {
+    priv buffer: Vec<u8>
+    priv slot_bytes: u64
+    priv writable: bool
+    priv released: bool
+}
+
+/// Creates a writable ring with an initialized zeroed header.
+///
+/// # Errors
+/// Returns [`IpcError.Wire`] `InvalidDomainValue` when the header+slot size
+/// overflows or `slot_bytes` exceeds the header stride field.
+pub fn ShmRing.create(slot_bytes: u64) -> Result<ShmRing, IpcError> {
+    let total = std.u64.checked_add(SHM_HEADER_BYTES, slot_bytes) catch {
+        std.Overflow { .. } => return .Err(shm_invalid())
+    }
+    if total > std.u64.MAX || slot_bytes > std.u32.MAX.to_u64() {
+        return .Err(shm_invalid())
+    }
+    let buffer = Vec.filled<u8>(total, 0)
+    let ring = ShmRing {
+        buffer: buffer
+        slot_bytes: slot_bytes
+        writable: true
+        released: false
+    }
+    write_ring_header(mut ring, FrameMeta {
+        frame: 0
+        nav: 0
+        copied: 0
+        damage: Vec.new<Rect>()
+        stride: slot_bytes.to_u32()
+        width: 0
+        height: 0
+    })
+    .Ok(ring)
+}
+
+/// Creates a read-only ring populated with `payload` (model of
+/// `Ring::create_readonly`).
+///
+/// # Errors
+/// Returns [`IpcError.Wire`] `InvalidDomainValue` when the ring cannot be
+/// created.
+pub fn ShmRing.create_readonly(payload: [u8]) -> Result<ShmRing, IpcError> {
+    let total = std.u64.checked_add(SHM_HEADER_BYTES, payload.len()) catch {
+        std.Overflow { .. } => return .Err(shm_invalid())
+    }
+    if total > std.u64.MAX || payload.len() > std.u32.MAX.to_u64() {
+        return .Err(shm_invalid())
+    }
+    let buffer = Vec.filled<u8>(total, 0)
+    let ring = ShmRing {
+        buffer: buffer
+        slot_bytes: payload.len()
+        writable: false
+        released: false
+    }
+    write_ring_header(mut ring, FrameMeta {
+        frame: 0
+        nav: 0
+        copied: 0
+        damage: Vec.new<Rect>()
+        stride: payload.len().to_u32()
+        width: 0
+        height: 0
+    })
+    let i: u64 = 0
+    while i < payload.len() {
+        ring.buffer[SHM_HEADER_BYTES + i] = payload[i]
+        i += 1
+    }
+    .Ok(ring)
+}
+
+priv fn write_ring_header(mut ring: ShmRing, meta: FrameMeta) {
+    let header = encode_shm_header(meta)
+    let i: u64 = 0
+    while i < SHM_HEADER_BYTES && i < header.len() {
+        ring.buffer[i] = header[i]
+        i += 1
+    }
+}
+
+/// Slot capacity in bytes, excluding the header.
+pub fn ShmRing.slot_bytes(ring: ShmRing) -> u64 {
+    ring.slot_bytes
+}
+
+/// Total mapped length (header + slot).
+pub fn ShmRing.len(ring: ShmRing) -> u64 {
+    ring.buffer.len()
+}
+
+/// Whether this ring was created writable.
+pub fn ShmRing.is_writable(ring: ShmRing) -> bool {
+    ring.writable && !ring.released
+}
+
+/// Maps the readable view of the descriptor outside the grant, matching
+/// Rust's `slot_mut` permission check for mutation.
+pub fn ShmRing.check_writable(ring: ShmRing) -> Result<(), IpcError> {
+    if ring.writable && !ring.released {
+        .Ok(())
+    } else {
+        .Err(shm_denied())
+    }
+}
+
+/// Whether the ring magic and version prefix match.
+pub fn ShmRing.check_magic(ring: ShmRing) -> Result<(), IpcError> {
+    if ring.released || ring.buffer.len() < 8 {
+        return .Err(shm_invalid())
+    }
+    if shm_word(ring.buffer.view_of(), 0) != SHM_MAGIC
+        || shm_word(ring.buffer.view_of(), 4) != SHM_VERSION {
+        return .Err(shm_invalid())
+    }
+    .Ok(())
+}
+
+/// Writes frame metadata into the header without validating it (Rust
+/// `write_header`); callers reading it back get validated metadata.
+pub fn ShmRing.write_header(mut ring: ShmRing, meta: FrameMeta) {
+    write_ring_header(mut ring, meta)
+}
+
+/// Reads and validates the header against the slot capacity.
+///
+/// # Errors
+/// Returns [`IpcError.Wire`] `InvalidDomainValue` for invalid fields.
+pub fn ShmRing.read_header(ring: ShmRing) -> Result<FrameMeta, IpcError> {
+    if ring.released {
+        return .Err(shm_invalid())
+    }
+    decode_shm_header(ring.buffer.view_of(), ring.slot_bytes)
+}
+
+/// Copies one slot byte.
+pub fn ShmRing.slot_byte(ring: ShmRing, index: u64) -> Option<u8> {
+    if index >= ring.slot_bytes {
+        return .None
+    }
+    .Some(ring.buffer[SHM_HEADER_BYTES + index])
+}
+
+/// Returns a copy of the slot bytes.
+pub fn ShmRing.slot_copy(ring: ShmRing) -> Vec<u8> {
+    ring.buffer.slice(SHM_HEADER_BYTES, ring.buffer.len())
+}
+
+/// Copies only `damage` rows of `pixels` into the slot and publishes the
+/// header, matching Rust `Ring::publish`.
+///
+/// # Errors
+/// Returns [`IpcError.Io`] `Denied` on a read-only/released ring or
+/// [`IpcError.Wire`] `InvalidDomainValue` for out-of-bounds rectangles or short
+/// source/destination ranges.
+pub fn ShmRing.publish(
+    mut ring: ShmRing,
+    pixels: [u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    frame: u64,
+    nav: u64,
+    damage: [Rect],
+) -> Result<u32, IpcError> {
+    if !ring.writable || ring.released {
+        return .Err(shm_denied())
+    }
+    let row = stride.to_u64()
+    let copied: u32 = 0
+    let index: u64 = 0
+    for rect in damage {
+        if index >= SHM_MAX_DAMAGE {
+            break
+        }
+        if rect.x.saturating_add(rect.width) > width
+            || rect.y.saturating_add(rect.height) > height {
+            return .Err(shm_invalid())
+        }
+        let x0 = rect.x.to_u64() * 4
+        let x1 = rect.x.saturating_add(rect.width).to_u64() * 4
+        let y = rect.y
+        while y < rect.y.saturating_add(rect.height) {
+            let at = y.to_u64() * row
+            if at + x1 > pixels.len()
+                || at + x1 > ring.slot_bytes
+                || at + x0 > pixels.len() {
+                return .Err(shm_invalid())
+            }
+            let src_at = at + x0
+            let dst_at = SHM_HEADER_BYTES + at + x0
+            let count = x1 - x0
+            let k: u64 = 0
+            while k < count {
+                ring.buffer[dst_at + k] = pixels[src_at + k]
+                k += 1
+            }
+            y += 1
+        }
+        let rect_pixels = rect.width.to_u64() * rect.height.to_u64()
+        let row_bytes = rect_pixels * 4
+        copied = std.u32.checked_add(copied, row_bytes.to_u32()) catch {
+            std.Overflow { .. } => return .Err(shm_invalid())
+        }
+        index += 1
+    }
+    let stored_damage = Vec.new<Rect>()
+    let i: u64 = 0
+    for rect in damage {
+        if i >= SHM_MAX_DAMAGE {
+            break
+        }
+        stored_damage.push(rect)
+        i += 1
+    }
+    write_ring_header(mut ring, FrameMeta {
+        frame: frame
+        nav: nav
+        copied: copied
+        damage: stored_damage
+        stride: stride
+        width: width
+        height: height
+    })
+    .Ok(copied)
+}
+
+/// Model of `Ring::lend`: the sender maps nothing and can release the pages
+/// when the lent handle drops.
+pub struct LentRing {
+    priv buffer: Vec<u8>
+    priv slot_bytes: u64
+    priv released: bool
+}
+
+/// Releases the local mapping and yields the lent handle (Linux `ftruncate`
+/// on drop is modelled by [`LentRing.release_pages`]).
+pub fn ShmRing.lend(move ring: ShmRing) -> LentRing {
+    LentRing {
+        buffer: ring.buffer
+        slot_bytes: ring.slot_bytes
+        released: false
+    }
+}
+
+/// Slot capacity carried by the lent descriptor.
+pub fn LentRing.slot_bytes(lent: LentRing) -> u64 {
+    lent.slot_bytes
+}
+
+/// Whether the pages were released.
+pub fn LentRing.is_released(lent: LentRing) -> bool {
+    lent.released
+}
+
+/// Releases the shared pages (Linux model; on macOS this is a no-op in Rust).
+pub fn LentRing.release_pages(mut lent: LentRing) {
+    lent.released = true
+    lent.buffer.clear()
+    lent.slot_bytes = 0
+}
+
+/// Decoded document payload carried by `LoadDocumentShm`.
+pub struct DocumentSlot {
+    /// Document URL.
+    pub url: str
+    /// Document HTML.
+    pub html: str
+}
+
+/// Splits and UTF-8 validates a `LoadDocumentShm` payload of
+/// `url_bytes + html_bytes` bytes, matching Rust `DocumentSlot::texts`.
+///
+/// # Errors
+/// Returns [`IpcError.Wire`] `InvalidDomainValue` when lengths overflow,
+/// exceed the payload, or are not valid UTF-8.
+pub fn decode_document_slot(
+    bytes: [u8],
+    url_bytes: u32,
+    html_bytes: u32,
+) -> Result<DocumentSlot, IpcError> {
+    let url_len = url_bytes.to_u64()
+    let html_len = html_bytes.to_u64()
+    let total = std.u64.checked_add(url_len, html_len) catch {
+        std.Overflow { .. } => return .Err(shm_invalid())
+    }
+    if total > bytes.len() || url_len > total {
+        return .Err(shm_invalid())
+    }
+    let url_text = std.text.from_utf8(bytes[0..url_len].to_vec()) catch {
+        std.Malformed { .. } => return .Err(shm_invalid())
+    }
+    let html_text = std.text.from_utf8(bytes[url_len..total].to_vec()) catch {
+        std.Malformed { .. } => return .Err(shm_invalid())
+    }
+    .Ok(DocumentSlot { url: url_text, html: html_text })
 }

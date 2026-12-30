@@ -1,0 +1,2287 @@
+namespace ae.renderer
+
+// Renderer v6 page command routing (`State`/`Page` in Rust `main.rs` and
+// `page.rs`).
+//
+// Each view owns a real `ae-runtime.WindowProxy` realm over the parsed
+// document plus its real `ae-page` layout/paint pipeline. `CreateView` creates
+// the geometry, `LoadDocument` runs the document's classic scripts and paints
+// the first frame, `Eval`/`Tick`/`Scroll`/`Resize` mutate or advance that same
+// realm and repaint through `render_live_document_view`, and `AttachRing`
+// publishes frames through the validated `ae.ipc` shared-memory ring model.
+// Commands whose transport descriptor is unavailable over Blood's plain Unix
+// socket (SHM document/font payloads) fail closed with a typed protocol error.
+
+/// Geometry a view was created with.
+@derive(Copy, Eq)
+pub struct ViewExtent {
+    /// Device pixel width.
+    pub width: u32
+    /// Device pixel height.
+    pub height: u32
+    /// Device scale in thousandths.
+    pub scale_milli: u32
+}
+
+priv struct ViewPage {
+    view: ae.ipc.schema.generated.types.ViewId
+    nav: ae.ipc.schema.generated.types.NavId
+    extent: ViewExtent
+    window: ae.runtime.WindowProxy
+    frame_seq: u64
+    scroll_x: i32
+    scroll_y: i32
+    script_errors: u16
+    previous: Option<Vec<u8>>
+}
+
+priv struct RingSlot {
+    view: ae.ipc.schema.generated.types.ViewId
+    slot_bytes: u64
+    ring: ae.ipc.ShmRing
+}
+
+/// Per-renderer view registry and page command router.
+pub struct RendererState {
+    priv locked_site: Option<ae.base.SiteKey>
+    priv views: Vec<ViewPage>
+    priv rings: Vec<RingSlot>
+}
+
+/// Creates an empty renderer state.
+pub fn RendererState.new() -> RendererState {
+    RendererState {
+        locked_site: Option.None
+        views: Vec.new<ViewPage>()
+        rings: Vec.new<RingSlot>()
+    }
+}
+
+/// Locks this renderer to a single site, rejecting a second assignment.
+pub fn RendererState.assign_site(
+    mut state: RendererState,
+    scheme: str,
+    host: str,
+) -> Result<(), RendererError> {
+    if state.locked_site is .Some(_) {
+        return .Err(RendererError.Protocol("renderer already locked to a site"))
+    }
+    match ae.base.SiteKey.new(scheme, host) {
+        .Ok(site) => {
+            state.locked_site = Option.Some(site)
+            .Ok(())
+        }
+        .Err(_) => .Err(RendererError.Protocol("invalid AssignSite key")),
+    }
+}
+
+
+/// Number of live views.
+priv fn RendererState.view_count(state: RendererState) -> u64 {
+    state.views.len()
+}
+
+/// Number of attached frame rings.
+priv fn RendererState.ring_count(state: RendererState) -> u64 {
+    state.rings.len()
+}
+
+
+/// Attaches an in-memory frame ring to a live view (the pure model used when a
+/// descriptor is adopted in-process or in tests; the socket `AttachRing`
+/// command still requires the SHM descriptor Blood cannot pass).
+///
+/// # Errors
+/// Returns [`RendererError.Protocol`] when the view does not exist or already
+/// has a ring.
+priv fn RendererState.attach_ring_model(
+    mut state: RendererState,
+    view: ae.ipc.schema.generated.types.ViewId,
+    slot_bytes: u64,
+) -> Result<(), RendererError> {
+    if find_view(state, view) is .None {
+        return .Err(RendererError.Protocol("attach ring to unknown view"))
+    }
+    if find_ring(state, view) is .Some(_) {
+        return .Err(RendererError.Protocol("view already has a ring"))
+    }
+    let ring = match ae.ipc.ShmRing.create(slot_bytes) {
+        .Ok(value) => value
+        .Err(_) => return .Err(RendererError.Protocol("invalid ring capacity"))
+    }
+    state.rings.push(RingSlot {
+        view: view
+        slot_bytes: slot_bytes
+        ring: ring
+    })
+    .Ok(())
+}
+
+/// Reads the latest validated header of a view's ring model, if attached.
+priv fn RendererState.ring_header(
+    state: RendererState,
+    view: ae.ipc.schema.generated.types.ViewId,
+) -> Option<ae.ipc.FrameMeta> {
+    match find_ring(state, view) {
+        .Some(index) => match state.rings.get_view(index) {
+            .Some(slot) => match slot.ring.read_header() {
+                .Ok(meta) => Option.Some(meta)
+                .Err(_) => Option.None
+            }
+            .None => Option.None
+        }
+        .None => Option.None,
+    }
+}
+
+/// Reads one frame slot byte of a view's ring model, if attached.
+priv fn RendererState.ring_slot_byte(
+    state: RendererState,
+    view: ae.ipc.schema.generated.types.ViewId,
+    index: u64,
+) -> Option<u8> {
+    match find_ring(state, view) {
+        .Some(at) => match state.rings.get_view(at) {
+            .Some(slot) => slot.ring.slot_byte(index)
+            .None => Option.None
+        }
+        .None => Option.None
+    }
+}
+
+
+priv fn find_view(
+    state: RendererState,
+    view: ae.ipc.schema.generated.types.ViewId,
+) -> Option<u64> {
+    let i: u64 = 0
+    while i < state.views.len() {
+        match state.views.get_view(i) {
+            .Some(entry) => {
+                if entry.view == view {
+                    return Option.Some(i)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn find_ring(
+    state: RendererState,
+    view: ae.ipc.schema.generated.types.ViewId,
+) -> Option<u64> {
+    let i: u64 = 0
+    while i < state.rings.len() {
+        match state.rings.get_view(i) {
+            .Some(entry) => {
+                if entry.view == view {
+                    return Option.Some(i)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn str_bytes(value: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        out.push(value.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn page_error(
+    code: ae.ipc.schema.generated.legacy_v5.LegacyErrorCode,
+    request: u64,
+    detail: str,
+) -> ae.ipc.schema.generated.legacy_v5.LegacyRenderer {
+    ae.ipc.schema.generated.legacy_v5.LegacyRenderer.Error {
+        code: code
+        request: request
+        detail: detail.clone()
+    }
+}
+
+priv fn page_options(extent: ViewExtent) -> ae.page.RenderOptions {
+    let scale = if extent.scale_milli == 0 {
+        1.0
+    } else {
+        extent.scale_milli.to_f64() / 1000.0
+    }
+    let css_width = extent.width.to_f64() / scale
+    let css_height = extent.height.to_f64() / scale
+    let options = ae.page.RenderOptions.new(css_width)
+    options.viewport_width = css_width
+    options.viewport_height = css_height
+    options.background = ae.raster.LinearColor.TRANSPARENT
+    options.document_dir = Option.None
+    options.document_url = Option.None
+    options.server_root = Option.None
+    options.system_fonts = false
+    options.canvas_covers_viewport = false
+    options.device_scale = scale
+    options
+}
+
+priv fn document_snapshot_html(mut window: ae.runtime.WindowProxy) -> str {
+    let outcome = window.dom.with_primary_document { document =>
+        document.outer_html(document.root())
+    }
+    match outcome {
+        .Ok(html) => html
+        .Err(_) => ""
+    }
+}
+
+priv fn realm_adopted_sheets(
+    mut window: ae.runtime.WindowProxy,
+) -> Option<ae.runtime.AdoptedSheetMap> {
+    let script = "(function(){try{var a=document.adoptedStyleSheets;if(!a||a.length===0)return '';var o=[];for(var i=0;i<a.length;i++){o.push(String(a[i].cssText||''));}return o.join('@@AE_SHEET@@');}catch(e){return '';}})()"
+    let outcome = match window.eval(script) {
+        .Ok(value) => value
+        .Err(_) => return Option.None
+    }
+    if outcome.value.is_empty() {
+        return Option.None
+    }
+    let sheets = Vec.new<ae.css.Stylesheet>()
+    for part in outcome.value.split("@@AE_SHEET@@") {
+        if !part.trim().is_empty() {
+            sheets.push(ae.css.Stylesheet.parse(part))
+        }
+    }
+    let map = ae.runtime.AdoptedSheetMap.new()
+    let key: Option<ae.base.NodeSlot> = Option.None
+    map.insert(key, sheets)
+    Option.Some(map)
+}
+
+priv struct PageImage {
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+    scroll_x: i32
+    scroll_y: i32
+}
+
+priv fn render_window_image(
+    mut window: ae.runtime.WindowProxy,
+    extent: ViewExtent,
+    scroll_x: i32,
+    scroll_y: i32,
+) -> Result<PageImage, str> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+} {
+    let cloned = window.dom.with_primary_document { document =>
+        document.clone_document(true)
+    }
+    let document = match cloned {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    let options = page_options(extent)
+    document.set_scroll_offset(scroll_x, scroll_y)
+    let cssom = window.dom.primary_cssom_state()
+    options.cssom_overrides = cssom.0
+    options.adopted_sheets = cssom.1
+    match realm_adopted_sheets(mut window) {
+        .Some(adopted) => {
+            options.adopted_sheets = adopted
+        }
+        .None => {}
+    }
+    let rendered = ae.page.render_live_document_view(mut document, options)
+    match rendered {
+        .Ok(live) => {
+            let image = live.image
+            .Ok(PageImage {
+                width: image.width
+                height: image.height
+                pixels: image.pixels
+                scroll_x: live.scroll.0
+                scroll_y: live.scroll.1
+            })
+        }
+        .Err(error) => .Err(std.text.show(error)),
+    }
+}
+
+priv fn setup_window(
+    html: str,
+    url: str,
+    extent: ViewExtent,
+) -> Result<(ae.runtime.WindowProxy, u32, u16), str> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+} {
+    let options = page_options(extent)
+    let window = match ae.runtime.WindowProxy.new() {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
+    match window.install_dom_with_view(ae.page.runtime_view_for(options)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            ae.runtime.WindowProxy.release(move window)
+            return .Err(std.text.show(error))
+        }
+    }
+    if ae.url.Url.parse(url).is_ok() {
+        let _ = window.set_url_base(url)
+    }
+    match window.set_document_html(html) {
+        .Ok(_) => {}
+        .Err(error) => {
+            ae.runtime.WindowProxy.release(move window)
+            return .Err(std.text.show(error))
+        }
+    }
+    let before = document_snapshot_html(mut window)
+    match window.install_script_fetch_bridge() {
+        .Ok(_) => {}
+        .Err(error) => {
+            ae.runtime.WindowProxy.release(move window)
+            return .Err(std.text.show(error))
+        }
+    }
+    let loader = match ae.page.open_loader(options) {
+        .Ok(value) => value
+        .Err(error) => {
+            ae.runtime.WindowProxy.release(move window)
+            return .Err(std.text.show(error))
+        }
+    }
+    let preload = Map.new<str, ae.runtime.ClassicScriptLoad>()
+    let outcome = match ae.page.run_window_scripts(
+        mut window,
+        options,
+        mut preload,
+        mut loader,
+    ) {
+        .Ok(value) => value
+        .Err(error) => {
+            ae.runtime.WindowProxy.release(move window)
+            return .Err(std.text.show(error))
+        }
+    }
+    let after = document_snapshot_html(mut window)
+    let mutated: u32 = if before == after { 0 } else { 1 }
+    let errors = if outcome.errors.len() > 65535 {
+        65535u16
+    } else {
+        outcome.errors.len().to_u16()
+    }
+    .Ok((window, mutated, errors))
+}
+
+priv fn load_view_page(
+    view: ae.ipc.schema.generated.types.ViewId,
+    nav: ae.ipc.schema.generated.types.NavId,
+    url: str,
+    html: str,
+    extent: ViewExtent,
+    scroll_x: i32,
+    scroll_y: i32,
+    first_frame: u64,
+) -> Result<(ViewPage, u32, PageImage, u64), str> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+} {
+    let started = std.sys.Clock.now()
+    let (window, mutated, errors) = setup_window(html, url, extent)?
+    let image = match render_window_image(mut window, extent, scroll_x, scroll_y) {
+        .Ok(value) => value
+        .Err(error) => {
+            ae.runtime.WindowProxy.release(move window)
+            return .Err(error)
+        }
+    }
+    let finished = std.sys.Clock.now()
+    let elapsed = if finished > started { finished - started } else { 1 }
+    let page = ViewPage {
+        view: view
+        nav: nav
+        extent: extent
+        window: window
+        frame_seq: if first_frame == 0 { 1 } else { first_frame }
+        scroll_x: image.scroll_x
+        scroll_y: image.scroll_y
+        script_errors: errors
+        previous: Option.None
+    }
+    .Ok((page, mutated, image, elapsed / 1000))
+}
+
+priv fn damage_between(
+    previous: [u8],
+    current: [u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Vec<ae.ipc.Rect> {
+    let rects = Vec.new<ae.ipc.Rect>()
+    let row = width.to_u64() * 4
+    let stride_u = stride.to_u64()
+    let y: u32 = 0
+    while y < height {
+        let at = y.to_u64() * stride_u
+        if at + row > previous.len() || at + row > current.len() {
+            break
+        }
+        let first: Option<u64> = Option.None
+        let last: Option<u64> = Option.None
+        let x: u64 = 0
+        while x < row {
+            if previous[at + x] != current[at + x] {
+                if first is .None {
+                    first = Option.Some(x)
+                }
+                last = Option.Some(x)
+            }
+            x += 1
+        }
+        match first {
+            .Some(start) => match last {
+                .Some(end) => {
+                    let left = start / 4
+                    let w = end / 4 - left + 1
+                    let merged = false
+                    if rects.len() > 0 {
+                        let last_index = rects.len() - 1
+                        let last: Option<ae.ipc.Rect> = rects.get_cloned(last_index)
+                        match last {
+                            .Some(band) => {
+                                if band.x.to_u64() == left
+                                    && band.width.to_u64() == w
+                                    && band.y.to_u64() + band.height.to_u64() == y.to_u64() {
+                                    let bumped = ae.ipc.Rect {
+                                        x: band.x
+                                        y: band.y
+                                        width: band.width
+                                        height: band.height + 1
+                                    }
+                                    match try std.Vec.replace(mut rects, last_index, move bumped) {
+                                        .Ok(_) => {}
+                                        .Err(_) => {}
+                                    }
+                                    merged = true
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    if !merged {
+                        rects.push(ae.ipc.Rect {
+                            x: left.to_u32()
+                            y: y
+                            width: w.to_u32()
+                            height: 1
+                        })
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        y += 1
+    }
+    if rects.len() > ae.ipc.SHM_MAX_DAMAGE {
+        return damage_union(rects)
+    }
+    rects
+}
+
+/// Computes bounded damage rectangles between two RGBA frames, merging
+/// vertically adjacent equal-width bands and falling back to their union when
+/// more than [`ae.ipc.SHM_MAX_DAMAGE`] bands would result.
+priv fn frame_damage_between(
+    previous: [u8],
+    current: [u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Vec<ae.ipc.Rect> {
+    damage_between(previous, current, width, height, stride)
+}
+
+priv fn damage_union(rects: Vec<ae.ipc.Rect>) -> Vec<ae.ipc.Rect> {
+    let out = Vec.new<ae.ipc.Rect>()
+    if rects.len() == 0 {
+        return out
+    }
+    let left = std.u32.MAX
+    let top = std.u32.MAX
+    let right: u32 = 0
+    let bottom: u32 = 0
+    for rect in rects {
+        left = std.num.min(left, rect.x)
+        top = std.num.min(top, rect.y)
+        right = std.num.max(right, rect.x.saturating_add(rect.width))
+        bottom = std.num.max(bottom, rect.y.saturating_add(rect.height))
+    }
+    out.push(ae.ipc.Rect {
+        x: left
+        y: top
+        width: right.saturating_sub(left)
+        height: bottom.saturating_sub(top)
+    })
+    out
+}
+
+priv fn frame_messages(
+    view: ae.ipc.schema.generated.types.ViewId,
+    nav: ae.ipc.schema.generated.types.NavId,
+    frame_raw: u64,
+    width: u32,
+    height: u32,
+    pixels: [u8],
+) -> Result<(Vec<ae.ipc.schema.generated.legacy_v5.LegacyRenderer>, Option<Vec<u8>>), ae.ipc.schema.generated.legacy_v5.LegacyErrorCode> {
+    let frame = match ae.ipc.schema.generated.types.FrameSeq.new(frame_raw) {
+        .Some(value) => value
+        .None => return .Err(ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.SequenceMismatch),
+    }
+    let stride = width.saturating_mul(4)
+    let replies = Vec.new<ae.ipc.schema.generated.legacy_v5.LegacyRenderer>()
+    let next_previous = Option.Some(pixels.to_vec())
+    let total = pixels.len()
+    if total > std.u32.MAX.to_u64() || stride == 0 {
+        return .Err(ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.PayloadTooLarge)
+    }
+    let expected = stride.to_u64() * height.to_u64()
+    if expected != total {
+        return .Err(ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed)
+    }
+    let chunk_bytes = ae.ipc.schema.MAX_CHUNK_BYTES
+    let chunks = (total + chunk_bytes - 1) / chunk_bytes
+    if chunks > 65535 {
+        return .Err(ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.TooManyChunks)
+    }
+    let full = ae.ipc.schema.generated.legacy_v5.RawRect {
+        x: 0
+        y: 0
+        width: width
+        height: height
+    }
+    replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.FrameHeader {
+        view: view
+        nav: nav
+        frame: frame
+        width: width
+        height: height
+        stride: stride
+        format: ae.ipc.schema.generated.legacy_v5.LegacyPixelFormat.Rgba8
+        total_bytes: total.to_u32()
+        chunks: chunks.to_u16()
+        damage: full
+        paint_kind: 1
+    })
+    let offset: u64 = 0
+    let index: u64 = 0
+    while offset < total {
+        let take = std.num.min(chunk_bytes, total - offset)
+        let chunk = pixels[offset..offset + take].to_vec()
+        replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.FrameChunk {
+            view: view
+            frame: frame
+            index: index.to_u16()
+            bytes: chunk
+        })
+        offset += take
+        index += 1
+    }
+    .Ok((replies, next_previous))
+}
+
+priv fn emit_frame(
+    mut state: RendererState,
+    view: ae.ipc.schema.generated.types.ViewId,
+    nav: ae.ipc.schema.generated.types.NavId,
+    frame_raw: u64,
+    move image: PageImage,
+    move previous: Option<Vec<u8>>,
+) -> (Vec<ae.ipc.schema.generated.legacy_v5.LegacyRenderer>, Option<Vec<u8>>) {
+    let replies = Vec.new<ae.ipc.schema.generated.legacy_v5.LegacyRenderer>()
+    let stride = image.width.saturating_mul(4)
+    let frame = match ae.ipc.schema.generated.types.FrameSeq.new(frame_raw) {
+        .Some(value) => value
+        .None => {
+            replies.push(page_error(
+                ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.SequenceMismatch,
+                0,
+                "frame sequence 0",
+            ))
+            return (replies, previous)
+        }
+    }
+    let ring_index: Option<u64> = match find_ring(state, view) {
+        .Some(index) => Option.Some(index)
+        .None => Option.None
+    }
+    match ring_index {
+        .Some(index) => {
+            let slot = match std.Vec.try_remove(mut state.rings, index) {
+                .Some(value) => value
+                .None => return (replies, previous)
+            }
+            let damage = match previous.clone() {
+                .Some(prev) if prev.len() == image.pixels.len() => {
+                    damage_between(prev.view_of(), image.pixels.view_of(), image.width, image.height, stride)
+                }
+                _ => {
+                    let full = Vec.new<ae.ipc.Rect>()
+                    full.push(ae.ipc.Rect { x: 0, y: 0, width: image.width, height: image.height })
+                    full
+                }
+            }
+            let published = slot.ring.publish(
+                image.pixels.view_of(),
+                image.width,
+                image.height,
+                stride,
+                frame_raw,
+                nav.raw(),
+                damage,
+            )
+            match published {
+                .Ok(copied) => {
+                    let meta = match slot.ring.read_header() {
+                        .Ok(value) => value
+                        .Err(_) => {
+                            state.rings.push(slot)
+                            match frame_messages(
+                                view,
+                                nav,
+                                frame_raw,
+                                image.width,
+                                image.height,
+                                image.pixels.view_of(),
+                            ) {
+                                .Ok((messages, prev)) => {
+                                    for msg in messages {
+                                        replies.push(msg.clone())
+                                    }
+                                    return (replies, prev)
+                                }
+                                .Err(_) => return (replies, Option.None)
+                            }
+                        }
+                    }
+                    let raw = Vec.new<ae.ipc.schema.generated.legacy_v5.RawRect>()
+                    for rect in meta.damage {
+                        raw.push(ae.ipc.schema.generated.legacy_v5.RawRect {
+                            x: rect.x
+                            y: rect.y
+                            width: rect.width
+                            height: rect.height
+                        })
+                    }
+                    state.rings.push(slot)
+                    replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.FrameReady {
+                        view: view
+                        nav: nav
+                        frame: frame
+                        copied: copied
+                        damage: raw
+                    })
+                    return (replies, Option.Some(image.pixels))
+                }
+                .Err(_) => {
+                    // A slot that cannot take this frame is not fatal: drop it
+                    // and carry the frame through the chunk path.
+                }
+            }
+        }
+        .None => {}
+    }
+    match frame_messages(
+        view,
+        nav,
+        frame_raw,
+        image.width,
+        image.height,
+        image.pixels.view_of(),
+    ) {
+        .Ok((messages, prev)) => {
+            for msg in messages {
+                replies.push(msg.clone())
+            }
+            (replies, prev)
+        }
+        .Err(code) => {
+            replies.push(page_error(code, 0, "frame encoding failed"))
+            (replies, Option.None)
+        }
+    }
+}
+
+
+priv fn parse_f64_default(value: str) -> f32 {
+    let parsed = std.num.parse_f64(value) catch {
+        std.Malformed { .. } => return 0.0
+    }
+    parsed.to_f32()
+}
+
+priv fn parse_u64_default(value: str) -> u64 {
+    std.num.parse_u64(value) catch {
+        std.Malformed { .. } => return 0
+        std.Overflow { .. } => return 0
+    }
+}
+
+priv fn parse_i64_default(value: str) -> i64 {
+    std.num.parse_i64(value) catch {
+        std.Malformed { .. } => return 0
+        std.Overflow { .. } => return 0
+    }
+}
+
+priv fn split_fields(value: str, separator: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in value.split(separator) {
+        out.push(part.clone())
+    }
+    out
+}
+
+priv fn js_escape(value: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 39 || b == 92 {
+            out.push("\\")
+        }
+        out.push(value[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn eval_value(mut window: ae.runtime.WindowProxy, script: str) -> Result<str, str> {
+    match window.eval(script) {
+        .Ok(outcome) => .Ok(outcome.value)
+        .Err(error) => .Err(std.text.show(error))
+    }
+}
+
+priv fn element_handle_at_index(
+    mut window: ae.runtime.WindowProxy,
+    index: u64,
+) -> u64 {
+    let found = window.dom.with_primary_document { document =>
+        let nodes = document.preorder(document.root())
+        let seen: u64 = 0
+        let slot: Option<ae.base.NodeSlot> = Option.None
+        for node in nodes {
+            match document.node_type(node) {
+                .Ok(kind) => {
+                    if kind == 1 {
+                        if seen == index {
+                            slot = Option.Some(node)
+                        }
+                        seen += 1
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        slot
+    }
+    match found {
+        .Some(slot) => ae.runtime.node_handle(slot)
+        .None => 0
+    }
+}
+
+priv fn visible_text_script() -> str {
+    "(function(){var b=document.body;if(!b)return '';var c=b.cloneNode(true);var drop=c.querySelectorAll('script,style,noscript,template,title,[hidden]');for(var i=0;i<drop.length;i++){drop[i].remove();}return c.innerText||c.textContent||'';})()"
+}
+
+priv fn hit_test_reply(
+    mut page: ViewPage,
+    request: u64,
+    x: f32,
+    y: f32,
+) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyRenderer, str> {
+    let sx = page.scroll_x
+    let sy = page.scroll_y
+    let cx = x + sx.to_f32()
+    let cy = y + sy.to_f32()
+    let script = "(function(){function p(a,b){var e=document.elementFromPoint(a,b);if(!e||e===document.documentElement||e===document.body){var v=document.elementFromPoint(${x},${y});if(v)e=v;}return e;}var e=p(${cx},${cy});if(!e)return '';var a=e.closest('a');if(!a&&document.querySelectorAll){var ls=document.querySelectorAll('a[href],area[href]');for(var i=0;i<ls.length;i++){var q=ls[i].getBoundingClientRect();if(${x}>=q.left&&${x}<=q.right&&${y}>=q.top&&${y}<=q.bottom){a=ls[i];break;}}}var t=a||e;var r=t.getBoundingClientRect();var all=document.querySelectorAll('*'),idx=-1;for(var ii=0;ii<all.length;ii++){if(all[ii]===t){idx=ii;break;}}return t.tagName.toLowerCase()+'\t'+(t.id||'')+'\t'+((a&&a.href)||'')+'\t'+idx+'\t'+r.left+'\t'+r.top+'\t'+r.width+'\t'+r.height;})()"
+    let raw = eval_value(mut page.window, script)?
+    if raw.is_empty() {
+        return Result.Ok(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.HitTestDone {
+            view: page.view
+            nav: page.nav
+            request: request
+            found: false
+            tag: ""
+            dom_id: ""
+            handle: 0
+            href: ""
+            x: 0.0
+            y: 0.0
+            width: 0.0
+            height: 0.0
+        })
+    }
+    let fields = split_fields(raw, "\t")
+    if fields.len() < 8 {
+        return .Err("hit test reply malformed")
+    }
+    let idx = parse_u64_default(fields[3])
+    let handle = if idx > 0 || fields[3] == "0" {
+        element_handle_at_index(mut page.window, idx)
+    } else {
+        0
+    }
+    Result.Ok(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.HitTestDone {
+        view: page.view
+        nav: page.nav
+        request: request
+        found: true
+        tag: fields[0].clone()
+        dom_id: fields[1].clone()
+        handle: handle
+        href: fields[2].clone()
+        x: parse_f64_default(fields[4])
+        y: parse_f64_default(fields[5])
+        width: parse_f64_default(fields[6])
+        height: parse_f64_default(fields[7])
+    })
+}
+
+priv fn focusables_reply(
+    mut page: ViewPage,
+    request: u64,
+) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyRenderer, str> {
+    let script = r"(function(){var sel='a[href],area[href],button,input,select,textarea,iframe,object,embed,[tabindex],[contenteditable]';var els=document.querySelectorAll(sel);var seq=[],pos=[];for(var i=0;i<els.length;i++){var e=els[i];if(e.disabled)continue;if(e.hasAttribute('hidden'))continue;if(e.getAttribute('aria-hidden')==='true')continue;var ti=e.getAttribute('tabindex');var t=NaN;if(ti!==null){t=parseInt(ti,10);if(isNaN(t))t=NaN;}if(!isNaN(t)&&t<0)continue;var r=e.getBoundingClientRect();if(r.width<=0&&r.height<=0)continue;var all=document.querySelectorAll('*'),idx=-1;for(var j=0;j<all.length;j++){if(all[j]===e){idx=j;break;}}var tag=e.tagName.toLowerCase(),id=e.id||'';var entry=tag+'\t'+id+'\t'+idx+'\t'+(tag+'#'+id);if(!isNaN(t)&&t>0){pos.push({t:t,s:entry});}else{seq.push(entry);}}pos.sort(function(a,b){return a.t-b.t;});var out=[];for(var k=0;k<pos.length;k++)out.push(pos[k].s);for(var k2=0;k2<seq.length;k2++)out.push(seq[k2]);return out.slice(0,256).join('\n');})()"
+    let raw = eval_value(mut page.window, script)?
+    let stops = Vec.new<ae.ipc.schema.generated.legacy_v5.LegacyFocusStop>()
+    if !raw.is_empty() {
+        let lines = split_fields(raw, "\n")
+        let local: u64 = 0
+        for line in lines {
+            if local >= 256 {
+                break
+            }
+            let fields2 = split_fields(line, "\t")
+            if fields2.len() >= 4 {
+                let idx = parse_u64_default(fields2[2])
+                let handle = element_handle_at_index(mut page.window, idx)
+                let id_u32 = if local + 1 > std.u32.MAX.to_u64() { std.u32.MAX } else { (local + 1).to_u32() }
+                stops.push(ae.ipc.schema.generated.legacy_v5.LegacyFocusStop {
+                    id: id_u32
+                    handle: handle
+                    label: fields2[3].clone()
+                })
+                local += 1
+            }
+        }
+    }
+    Result.Ok(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.FocusablesDone {
+        view: page.view
+        nav: page.nav
+        request: request
+        stops: stops
+    })
+}
+
+priv fn accessibility_reply(
+    mut page: ViewPage,
+    request: u64,
+) -> Result<ae.ipc.schema.generated.legacy_v5.LegacyRenderer, str> {
+    let script = r"(function(){function roleOf(e){var r=e.getAttribute('role');if(r)return r;var t=e.tagName.toLowerCase();if(t.length===2&&t.charAt(0)==='h'&&t.charAt(1)>='1'&&t.charAt(1)<='6')return 'heading';if(t==='a')return 'link';if(t==='button')return 'button';if(t==='img')return 'img';if(t==='input'){var ty=(e.type||'text').toLowerCase();if(ty==='submit'||ty==='button'||ty==='reset')return 'button';if(ty==='checkbox')return 'checkbox';if(ty==='radio')return 'radio';return 'textbox';}if(t==='textarea')return 'textbox';if(t==='select')return 'combobox';if(t==='nav')return 'navigation';if(t==='main')return 'main';if(t==='section')return 'region';return '';}function clean(s){return String(s||'').replace(/[ \t]+/g,' ').trim().slice(0,256);}var els=document.querySelectorAll('*');var all=els;var out=[];for(var i=0;i<els.length;i++){var e=els[i];var role=roleOf(e);if(!role)continue;var tag=e.tagName.toLowerCase();var level=0;if(role==='heading'&&tag.length===2&&tag.charAt(0)==='h')level=parseInt(tag.charAt(1),10);var name=e.getAttribute('aria-label')||e.getAttribute('alt')||((role==='heading'||role==='button'||role==='link')?clean(e.textContent):'');var desc=e.getAttribute('aria-description')||e.getAttribute('title')||'';var r=e.getBoundingClientRect();out.push(role+'\t'+level+'\t'+clean(name)+'\t'+clean(desc)+'\t'+(e.id||'')+'\t'+i+'\t'+(document.activeElement===e?1:0)+'\t'+r.left+'\t'+r.top+'\t'+r.width+'\t'+r.height);if(out.length>=512)break;}return out.join('\n');})()"
+    let raw = eval_value(mut page.window, script)?
+    let nodes = Vec.new<ae.ipc.schema.generated.legacy_v5.LegacyA11yNode>()
+    if !raw.is_empty() {
+        let lines = split_fields(raw, "\n")
+        let local: u64 = 0
+        for line in lines {
+            if local >= 512 {
+                break
+            }
+            let fields2 = split_fields(line, "\t")
+            if fields2.len() >= 11 {
+                let idx = parse_u64_default(fields2[5])
+                let handle = element_handle_at_index(mut page.window, idx)
+                let level_i = parse_u64_default(fields2[1])
+                let level: u8 = if level_i > 255 { 255 } else { level_i.to_u8() }
+                let id_u32 = if local + 1 > std.u32.MAX.to_u64() { std.u32.MAX } else { (local + 1).to_u32() }
+                let node = ae.ipc.schema.generated.legacy_v5.LegacyA11yNode {
+                    id: id_u32
+                    role: fields2[0].clone()
+                    level: level
+                    name: str_bytes(fields2[2])
+                    description: str_bytes(fields2[3])
+                    dom_id: fields2[4].clone()
+                    handle: handle
+                    focused: fields2[6] == "1"
+                    x: parse_f64_default(fields2[7])
+                    y: parse_f64_default(fields2[8])
+                    width: parse_f64_default(fields2[9])
+                    height: parse_f64_default(fields2[10])
+                }
+                nodes.push(node)
+                local += 1
+            }
+        }
+    }
+    Result.Ok(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.AccessibilityDone {
+        view: page.view
+        nav: page.nav
+        request: request
+        nodes: nodes
+    })
+}
+
+/// Dispatches one v6 command that is not handled by the lifecycle loop,
+/// returning the ordered replies to send.
+pub fn RendererState.dispatch(
+    mut state: RendererState,
+    command: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+) -> Vec<ae.ipc.schema.generated.legacy_v5.LegacyRenderer> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+} {
+    let replies = Vec.new<ae.ipc.schema.generated.legacy_v5.LegacyRenderer>()
+    match command {
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.CreateView {
+            view
+            width
+            height
+            scale_milli
+        } => {
+            if state.locked_site is .None {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnexpectedMessage,
+                    0,
+                    "CreateView before AssignSite",
+                ))
+                return replies
+            }
+            let created_window = match ae.runtime.WindowProxy.new() {
+                .Ok(value) => value
+                .Err(error) => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        0,
+                        std.text.show(error),
+                    ))
+                    return replies
+                }
+            }
+            match find_view(state, view) {
+                .Some(index) => {
+                    match std.Vec.try_remove(mut state.views, index) {
+                        .Some(old) => ae.runtime.WindowProxy.release(move old.window)
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            state.views.push(ViewPage {
+                view: view
+                nav: ae.ipc.schema.generated.types.NavId.new(0)
+                extent: ViewExtent { width: width, height: height, scale_milli: scale_milli }
+                window: created_window
+                frame_seq: 1
+                scroll_x: 0
+                scroll_y: 0
+                script_errors: 0
+                previous: Option.None
+            })
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.LoadDocument {
+            view
+            nav
+            task
+            request
+            url
+            html
+            scroll_x
+            scroll_y
+            first_frame
+        } => {
+            let _ = task
+            let blank_index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let blank = match std.Vec.try_remove(mut state.views, blank_index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            let extent = blank.extent
+            ae.runtime.WindowProxy.release(move blank.window)
+            let html_text = std.text.from_utf8(html) catch {
+                std.Malformed { .. } => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        "document HTML is not valid UTF-8",
+                    ))
+                    return replies
+                }
+            }
+            let loaded = load_view_page(
+                view,
+                nav,
+                url,
+                html_text,
+                extent,
+                scroll_x,
+                scroll_y,
+                first_frame,
+            )
+            match loaded {
+                .Ok(pair) => {
+                    let page = pair.0
+                    let mutated = pair.1
+                    let image = pair.2
+                    let elapsed_us = pair.3
+                    let frame_raw = page.frame_seq
+                    let previous = page.previous.clone()
+                    let errors = page.script_errors
+                    let page = page
+                    page.frame_seq = frame_raw.saturating_add(1)
+                    page.previous = previous.clone()
+                    replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.DocLoaded {
+                        view: view
+                        nav: nav
+                        request: request
+                        dom_mutations: mutated
+                        script_errors: errors
+                        elapsed_us: elapsed_us
+                    })
+                    let (added, prev) = emit_frame(
+                        mut state,
+                        view,
+                        nav,
+                        frame_raw,
+                        move image,
+                        move previous,
+                        )
+                    for msg in move added {
+                        replies.push(msg)
+                    }
+                    page.previous = prev
+                    state.views.push(page)
+                }
+                .Err(detail) => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        detail,
+                    ))
+                }
+            }
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.LoadDocumentShm {
+            request
+            ..
+        } => {
+            replies.push(page_error(
+                ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnexpectedMessage,
+                request,
+                "LoadDocumentShm missing SHM descriptor",
+            ))
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.AttachFonts { bytes } => {
+            let _ = bytes
+            replies.push(page_error(
+                ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnexpectedMessage,
+                0,
+                "AttachFonts missing SHM descriptor",
+            ))
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Eval {
+            view
+            nav
+            task
+            request
+            expr
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            let expression = std.text.from_utf8(expr) catch {
+                std.Malformed { .. } => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        "eval expression is not valid UTF-8",
+                    ))
+                    state.views.push(page)
+                    return replies
+                }
+            }
+            let before = document_snapshot_html(mut page.window)
+            let outcome = page.window.eval(expression)
+            let evaluated = match outcome {
+                .Ok(value) => value
+                .Err(error) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        std.text.show(error),
+                    ))
+                    return replies
+                }
+            }
+            let after = document_snapshot_html(mut page.window)
+            let mutations: u32 = if before == after { 0 } else { 1 }
+            let painted = mutations > 0
+            let extent = page.extent
+            let scroll_x = page.scroll_x
+            let scroll_y = page.scroll_y
+            let image_result: Result<PageImage, str> = if painted {
+                render_window_image(mut page.window, extent, scroll_x, scroll_y)
+            } else {
+                Result.Ok(PageImage {
+                    width: 0
+                    height: 0
+                    pixels: Vec.new<u8>()
+                    scroll_x: scroll_x
+                    scroll_y: scroll_y
+                })
+            }
+            let rendered = match image_result {
+                .Ok(value) => value
+                .Err(detail) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        detail,
+                    ))
+                    return replies
+                }
+            }
+            let rendered_scroll_x = rendered.scroll_x
+            let rendered_scroll_y = rendered.scroll_y
+            let frame_raw = page.frame_seq
+            let previous = page.previous.clone()
+            if painted {
+                page.frame_seq = frame_raw.saturating_add(1)
+            }
+            replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.EvalDone {
+                view: view
+                nav: nav
+                task: task
+                request: request
+                dom_mutations: mutations
+                painted: painted
+                value: str_bytes(evaluated.value),
+            })
+            if painted {
+                let (added, prev) = emit_frame(
+                    mut state,
+                    view,
+                    nav,
+                    frame_raw,
+                    move rendered,
+                    move previous,
+                )
+                for msg in move added {
+                    replies.push(msg)
+                }
+                page.previous = prev
+                page.scroll_x = rendered_scroll_x
+                page.scroll_y = rendered_scroll_y
+            }
+            state.views.push(page)
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Tick {
+            view
+            nav
+            task
+            request
+            now_ms
+            advance_clock_only
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            if advance_clock_only {
+                page.window.set_console_time_ms(now_ms.to_f64())
+                let active = page.window.has_pending_rendering_work()
+                state.views.push(page)
+                replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.TickDone {
+                    view: view
+                    nav: nav
+                    task: task
+                    request: request
+                    dom_mutations: 0
+                    painted: false
+                    callbacks_ran: false
+                    active_dom_animations: active
+                })
+                return replies
+            }
+            let before = document_snapshot_html(mut page.window)
+            let now = if now_ms > std.i64.MAX.to_u64() { std.i64.MAX } else { now_ms.to_i64() }
+            page.window.set_console_time_ms(now_ms.to_f64())
+            let timing = match page.window.run_due_timers(now) {
+                .Ok(value) => value
+                .Err(error) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        std.text.show(error),
+                    ))
+                    return replies
+                }
+            }
+            let animation_frames = match page.window.pump_animation_frames() {
+                .Ok(value) => value
+                .Err(error) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        std.text.show(error),
+                    ))
+                    return replies
+                }
+            }
+            let callbacks_ran = timing.fired > 0 || animation_frames > 0
+            let after = document_snapshot_html(mut page.window)
+            let mutations: u32 = if before == after { 0 } else { 1 }
+            let active = page.window.has_pending_rendering_work()
+            let painted = mutations > 0
+            let extent = page.extent
+            let scroll_x = page.scroll_x
+            let scroll_y = page.scroll_y
+            let rendered: Option<PageImage> = if painted {
+                match render_window_image(mut page.window, extent, scroll_x, scroll_y) {
+                    .Ok(value) => Option.Some(value)
+                    .Err(detail) => {
+                        state.views.push(page)
+                        replies.push(page_error(
+                            ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                            request,
+                            detail,
+                        ))
+                        return replies
+                    }
+                }
+            } else {
+                Option.None
+            }
+            let frame_raw = page.frame_seq
+            let previous = page.previous.clone()
+            if painted {
+                page.frame_seq = frame_raw.saturating_add(1)
+            }
+            replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.TickDone {
+                view: view
+                nav: nav
+                task: task
+                request: request
+                dom_mutations: mutations
+                painted: painted
+                callbacks_ran: callbacks_ran
+                active_dom_animations: active
+            })
+            match rendered {
+                .Some(image) => {
+                    let (added, prev) = emit_frame(
+                        mut state,
+                        view,
+                        nav,
+                        frame_raw,
+                        move image,
+                        move previous,
+                    )
+                    for msg in move added {
+                        replies.push(msg)
+                    }
+                    page.previous = prev
+                }
+                .None => {}
+            }
+            state.views.push(page)
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Scroll {
+            view
+            request
+            x
+            y
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            let extent = page.extent
+            match render_window_image(mut page.window, extent, x, y) {
+                .Ok(image) => {
+                    let frame_raw = page.frame_seq
+                    let previous = page.previous.clone()
+                    page.frame_seq = frame_raw.saturating_add(1)
+                    page.scroll_x = image.scroll_x
+                    page.scroll_y = image.scroll_y
+                    let (added, prev) = emit_frame(
+                        mut state,
+                        view,
+                        page.nav,
+                        frame_raw,
+                        move image,
+                        move previous,
+                    )
+                    for msg in move added {
+                        replies.push(msg)
+                    }
+                    page.previous = prev
+                    state.views.push(page)
+                }
+                .Err(detail) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        detail,
+                    ))
+                }
+            }
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Resize {
+            view
+            width
+            height
+            scale_milli
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            page.extent = ViewExtent { width: width, height: height, scale_milli: scale_milli }
+            let extent = page.extent
+            let scroll_x = page.scroll_x
+            let scroll_y = page.scroll_y
+            match render_window_image(mut page.window, extent, scroll_x, scroll_y) {
+                .Ok(image) => {
+                    let frame_raw = page.frame_seq
+                    let previous = page.previous.clone()
+                    page.frame_seq = frame_raw.saturating_add(1)
+                    let (added, prev) = emit_frame(
+                        mut state,
+                        view,
+                        page.nav,
+                        frame_raw,
+                        move image,
+                        move previous,
+                    )
+                    for msg in move added {
+                        replies.push(msg)
+                    }
+                    page.previous = prev
+                    state.views.push(page)
+                }
+                .Err(detail) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        0,
+                        detail,
+                    ))
+                }
+            }
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.DestroyView { view, keep_ring } => {
+            match find_view(state, view) {
+                .Some(index) => {
+                    match std.Vec.try_remove(mut state.views, index) {
+                        .Some(page) => ae.runtime.WindowProxy.release(move page.window)
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            if !keep_ring {
+                match find_ring(state, view) {
+                    .Some(at) => {
+                        match std.Vec.try_remove(mut state.rings, at) {
+                            .Some(_) => {}
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.AttachRing { view, .. } => {
+            if find_view(state, view) is .None {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                    0,
+                    "view does not exist",
+                ))
+                return replies
+            }
+            replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.RingFailed {
+                view: view
+                detail: "no descriptor"
+            })
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.FrameRelease { .. } => {}
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.BulkCommand { .. } => {
+            replies.push(page_error(
+                ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnexpectedMessage,
+                0,
+                "bulk command without its shared memory",
+            ))
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.VisibleText {
+            view
+            nav
+            request
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            let script = visible_text_script()
+            match eval_value(mut page.window, script) {
+                .Ok(text) => {
+                    state.views.push(page)
+                    replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.VisibleTextDone {
+                        view: view
+                        nav: nav
+                        request: request
+                        text: str_bytes(text)
+                    })
+                }
+                .Err(detail) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        detail,
+                    ))
+                }
+            }
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.HitTest {
+            view
+            nav
+            request
+            x
+            y
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            let outcome = hit_test_reply(mut page, request, x, y)
+            state.views.push(page)
+            match outcome {
+                .Ok(reply) => replies.push(reply)
+                .Err(detail) => replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                    request,
+                    detail,
+                ))
+            }
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Focusables {
+            view
+            nav
+            request
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            let outcome = focusables_reply(mut page, request)
+            state.views.push(page)
+            match outcome {
+                .Ok(reply) => replies.push(reply)
+                .Err(detail) => replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                    request,
+                    detail,
+                ))
+            }
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Accessibility {
+            view
+            nav
+            request
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            let outcome = accessibility_reply(mut page, request)
+            state.views.push(page)
+            match outcome {
+                .Ok(reply) => replies.push(reply)
+                .Err(detail) => replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                    request,
+                    detail,
+                ))
+            }
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Pointer {
+            view
+            nav
+            request
+            pointer
+            x
+            y
+            dx
+            dy
+            button
+            click_count
+            modifiers
+        } => {
+            let _ = modifiers
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            let action = match pointer {
+                .Down => "if(e.focus)e.focus();f('pointerdown');ok=f('mousedown');"
+                .Up => if click_count >= 1 {
+                    "f('pointerup');f('mouseup');ok=f('click');"
+                } else {
+                    "f('pointerup');f('mouseup');ok=true;"
+                }
+                .Move => "f('pointermove');f('mousemove');"
+                .Wheel => "f('wheel');"
+            }
+            let shift = dx + dy
+            let _ = shift
+            let script = "(function(){var e=document.elementFromPoint(${x},${y});if(!e)return '0\t1';var before=document.activeElement;var ok=true;function f(t){try{return e.dispatchEvent(new MouseEvent(t,{clientX:${x},clientY:${y},button:${button},bubbles:true,cancelable:true}));}catch(err){return false;}}${action}return (document.activeElement!==before?'2':'1')+'\t'+(ok?1:0);})()"
+            let before = document_snapshot_html(mut page.window)
+            let raw = match eval_value(mut page.window, script) {
+                .Ok(value) => value
+                .Err(detail) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        detail,
+                    ))
+                    return replies
+                }
+            }
+            let fields = split_fields(raw, "\t")
+            let focus_moved = fields.len() > 0 && fields[0] == "2"
+            let allowed = !(fields.len() > 1 && fields[1] == "0")
+            let after = document_snapshot_html(mut page.window)
+            let mutations: u32 = if before == after { 0 } else { 1 }
+            let changed = mutations > 0 || focus_moved
+            let painted = changed
+            let mut_frame_raw = page.frame_seq
+            let mut_previous = page.previous.clone()
+            if painted {
+                page.frame_seq = mut_frame_raw.saturating_add(1)
+            }
+            replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.InputDone {
+                view: view
+                nav: nav
+                request: request
+                changed: changed
+                painted: painted
+                allowed: allowed
+                hover_changed: false
+            })
+            if painted {
+                let extent = page.extent
+                let sx = page.scroll_x
+                let sy = page.scroll_y
+                match render_window_image(mut page.window, extent, sx, sy) {
+                    .Ok(image) => {
+                        let (added, prev) = emit_frame(
+                            mut state,
+                            view,
+                            nav,
+                            mut_frame_raw,
+                            move image,
+                            move mut_previous,
+                        )
+                        for msg in move added {
+                            replies.push(msg)
+                        }
+                        page.previous = prev
+                    }
+                    .Err(detail) => {
+                        replies.push(page_error(
+                            ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                            request,
+                            detail,
+                        ))
+                    }
+                }
+            }
+            state.views.push(page)
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Key {
+            view
+            nav
+            request
+            key
+            name
+            code
+            repeat
+            ..
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            let event_type = match key {
+                .Down => "keydown"
+                .Up => "keyup"
+            }
+            let repeat_text = if repeat { "true" } else { "false" }
+            let script = "(function(){var e=document.activeElement||document.body;if(!e)return '0';function f(t){try{return e.dispatchEvent(new KeyboardEvent(t,{key:'${js_escape(name)}',code:'${js_escape(code)}',bubbles:true,cancelable:true,repeat:${repeat_text}}));}catch(err){return false;}}return f('${event_type}')?'1':'0';})()"
+            let before = document_snapshot_html(mut page.window)
+            let raw = match eval_value(mut page.window, script) {
+                .Ok(value) => value
+                .Err(detail) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        detail,
+                    ))
+                    return replies
+                }
+            }
+            let allowed = raw == "1"
+            let after = document_snapshot_html(mut page.window)
+            let changed = before != after
+            let painted = changed
+            let frame_raw = page.frame_seq
+            let previous = page.previous.clone()
+            if painted {
+                page.frame_seq = frame_raw.saturating_add(1)
+            }
+            replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.InputDone {
+                view: view
+                nav: nav
+                request: request
+                changed: changed
+                painted: painted
+                allowed: allowed
+                hover_changed: false
+            })
+            if painted {
+                let extent = page.extent
+                let sx = page.scroll_x
+                let sy = page.scroll_y
+                match render_window_image(mut page.window, extent, sx, sy) {
+                    .Ok(image) => {
+                        let (added, prev) = emit_frame(
+                            mut state,
+                            view,
+                            nav,
+                            frame_raw,
+                            move image,
+                            move previous,
+                        )
+                        for msg in move added {
+                            replies.push(msg)
+                        }
+                        page.previous = prev
+                    }
+                    .Err(detail) => {
+                        replies.push(page_error(
+                            ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                            request,
+                            detail,
+                        ))
+                    }
+                }
+            }
+            state.views.push(page)
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Ime {
+            view
+            nav
+            request
+            ime
+            text
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            let ime_action = match ime {
+                .Preedit => "f('compositionupdate');"
+                .Commit => "if(typeof e.value==='string'){e.value=e.value+'${js_escape(text)}';}f('compositionend');f('input');"
+                .Cancel => "f('compositionend');"
+            }
+            let script = "(function(){var e=document.activeElement;if(!e)return '0';function f(t){try{return e.dispatchEvent(new Event(t,{bubbles:true,cancelable:true}));}catch(err){return false;}}${ime_action}return '1';})()"
+            let before = document_snapshot_html(mut page.window)
+            let raw = match eval_value(mut page.window, script) {
+                .Ok(value) => value
+                .Err(detail) => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                        request,
+                        detail,
+                    ))
+                    return replies
+                }
+            }
+            let allowed = raw == "1"
+            let after = document_snapshot_html(mut page.window)
+            let mutation = before != after
+            let commit_changed = match ime {
+                .Commit => !text.is_empty()
+                _ => false
+            }
+            let changed = mutation || commit_changed
+            let painted = changed
+            let frame_raw = page.frame_seq
+            let previous = page.previous.clone()
+            if painted {
+                page.frame_seq = frame_raw.saturating_add(1)
+            }
+            replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.InputDone {
+                view: view
+                nav: nav
+                request: request
+                changed: changed
+                painted: painted
+                allowed: allowed
+                hover_changed: false
+            })
+            if painted {
+                let extent = page.extent
+                let sx = page.scroll_x
+                let sy = page.scroll_y
+                match render_window_image(mut page.window, extent, sx, sy) {
+                    .Ok(image) => {
+                        let (added, prev) = emit_frame(
+                            mut state,
+                            view,
+                            nav,
+                            frame_raw,
+                            move image,
+                            move previous,
+                        )
+                        for msg in move added {
+                            replies.push(msg)
+                        }
+                        page.previous = prev
+                    }
+                    .Err(detail) => {
+                        replies.push(page_error(
+                            ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                            request,
+                            detail,
+                        ))
+                    }
+                }
+            }
+            state.views.push(page)
+        }
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Dom {
+            view
+            nav
+            request
+            op
+        } => {
+            let index = match find_view(state, view) {
+                .Some(value) => value
+                .None => {
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnknownView,
+                        0,
+                        "view does not exist",
+                    ))
+                    return replies
+                }
+            }
+            let page = match std.Vec.try_remove(mut state.views, index) {
+                .Some(value) => value
+                .None => return replies
+            }
+            if page.nav != nav {
+                replies.push(page_error(
+                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.StaleGeneration,
+                    request,
+                    "view is at another navigation generation",
+                ))
+                state.views.push(page)
+                return replies
+            }
+            match op {
+                ae.ipc.schema.generated.legacy_v5.LegacyDomOp.ReadText(_) => {
+                    let script = visible_text_script()
+                    match eval_value(mut page.window, script) {
+                        .Ok(text) => {
+                            state.views.push(page)
+                            replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.DomDone {
+                                view: view
+                                nav: nav
+                                request: request
+                                result: ae.ipc.schema.generated.legacy_v5.LegacyDomResult.Text(str_bytes(text))
+                            })
+                        }
+                        .Err(detail) => {
+                            state.views.push(page)
+                            replies.push(page_error(
+                                ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                                request,
+                                detail,
+                            ))
+                        }
+                    }
+                }
+                ae.ipc.schema.generated.legacy_v5.LegacyDomOp.TakeNavigation => {
+                    state.views.push(page)
+                    replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.DomDone {
+                        view: view
+                        nav: nav
+                        request: request
+                        result: ae.ipc.schema.generated.legacy_v5.LegacyDomResult.Navigation(Option.None)
+                    })
+                }
+                ae.ipc.schema.generated.legacy_v5.LegacyDomOp.State(_) => {
+                    let script = r"(function(){var a=document.activeElement;var f=a&&a!==document.body?a:null;var sel=null;try{sel=window.getSelection?window.getSelection():null;}catch(e){}var idx=-1;if(f){var all=document.querySelectorAll('*');for(var i=0;i<all.length;i++){if(all[i]===f){idx=i;break;}}}var tag=f?f.tagName.toLowerCase():'';var id=f?(f.id||''):'';var ty=f?(f.type||''):'';var hasLink=f?!!f.closest('a'):false;var pw=f?(String(ty).toLowerCase()==='password'):false;var tt=['text','search','url','tel','email','password','number'];var entry=f?(tt.indexOf(String(ty||'text').toLowerCase())>=0):false;var editable=f?(f.isContentEditable||['input','textarea','select'].indexOf(f.tagName.toLowerCase())>=0):false;var hasSel=false;try{if(sel&&sel.toString)hasSel=String(sel).length>0;}catch(e){}return (window.scrollX||0)+'	'+(window.scrollY||0)+'	'+idx+'	'+tag+'	'+id+'	'+ty+'	'+(hasLink?1:0)+'	'+(pw?1:0)+'	'+(entry?1:0)+'	'+(editable?1:0)+'	'+(hasSel?1:0)+'	'+(document.title||'');})()"
+                    match eval_value(mut page.window, script) {
+                        .Ok(raw) => {
+                            let fields = split_fields(raw, "\t")
+                            if fields.len() < 12 {
+                                state.views.push(page)
+                                replies.push(page_error(
+                                    ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                                    request,
+                                    "document state reply malformed",
+                                ))
+                            } else {
+                                let idx = parse_i64_default(fields[2])
+                                let focused_handle: Option<u64> = if idx >= 0 {
+                                    Option.Some(element_handle_at_index(mut page.window, idx.to_u64()))
+                                } else {
+                                    Option.None
+                                }
+                                let active = page.window.has_pending_rendering_work()
+                                let state_reply = ae.ipc.schema.generated.legacy_v5.LegacyDocumentState {
+                                    scroll_x: page.scroll_x
+                                    scroll_y: page.scroll_y
+                                    focused_handle: focused_handle
+                                    focused_id: fields[4].clone()
+                                    focused_tag: fields[3].clone()
+                                    focused_input_type: fields[5].clone()
+                                    focused_has_link: fields[6] == "1"
+                                    focused_is_password: fields[7] == "1"
+                                    focused_is_text_entry: fields[8] == "1"
+                                    focused_is_editable: fields[9] == "1"
+                                    has_selected_text: fields[10] == "1"
+                                    selected_fragments: 0
+                                    hovered_handle: Option.None
+                                    active_transitions: active
+                                    pending_animation_events: false
+                                    next_wake_deadline_ms: Option.None
+                                    title: fields[11].clone()
+                                }
+                                state.views.push(page)
+                                replies.push(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.DomDone {
+                                    view: view
+                                    nav: nav
+                                    request: request
+                                    result: ae.ipc.schema.generated.legacy_v5.LegacyDomResult.State(state_reply)
+                                })
+                            }
+                        }
+                        .Err(detail) => {
+                            state.views.push(page)
+                            replies.push(page_error(
+                                ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.RenderFailed,
+                                request,
+                                detail,
+                            ))
+                        }
+                    }
+                }
+                _ => {
+                    state.views.push(page)
+                    replies.push(page_error(
+                        ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnexpectedMessage,
+                        request,
+                        "unsupported Dom operation",
+                    ))
+                }
+            }
+        }
+        other => {
+            let request = kernel_request(other)
+            replies.push(page_error(
+                ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnexpectedMessage,
+                request,
+                "unsupported v6 command",
+            ))
+        }
+    }
+    replies
+}
+
+test "renderer ring model publishes damage frames and keeps rings until view closes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let state = ae.renderer.RendererState.new()
+        state.assign_site("https", "example.com")?
+        let view = renderer_view(1)?
+        let task = renderer_task(1)?
+        assert state.dispatch(
+            ae.ipc.schema.generated.legacy_v5.LegacyKernel.CreateView {
+                view: view
+                width: 16
+                height: 12
+                scale_milli: 1000
+            },
+        ).is_empty()
+        state.attach_ring_model(view, 16 * 12 * 4)?
+        assert state.ring_count() == 1
+        let loaded = state.dispatch(
+            ae.ipc.schema.generated.legacy_v5.LegacyKernel.LoadDocument {
+                view: view
+                nav: renderer_nav(1)
+                task: task
+                request: 1
+                url: "https://example.com/"
+                html: renderer_bytes("<!doctype html><body style=\"margin:0;background:red\">hi</body>")
+                scroll_x: 0
+                scroll_y: 0
+                first_frame: 1
+            },
+        )
+        assert loaded.len() == 2
+        match loaded[0] {
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.DocLoaded { request, .. } => {
+                assert request == 1
+            }
+            _ => assert false
+        }
+        match loaded[1] {
+            ae.ipc.schema.generated.legacy_v5.LegacyRenderer.FrameReady {
+                frame
+                copied
+                damage
+                ..
+            } => {
+                assert frame.raw() == 1
+                assert copied == 16 * 12 * 4
+                assert damage.len() == 1
+                assert damage[0].x == 0 && damage[0].y == 0
+                assert damage[0].width == 16 && damage[0].height == 12
+            }
+            _ => assert false,
+        }
+        let header = match state.ring_header(view) {
+            .Some(value) => value
+            .None => assert false
+        }
+        assert header.frame == 1
+        assert header.copied == 16 * 12 * 4
+        assert (state.ring_slot_byte(view, 0) ?? 0) > 0
+        assert (state.ring_slot_byte(view, 3) ?? 0) == 255
+        // Keeping the ring across DestroyView carries it to the next document.
+        state.dispatch(
+            ae.ipc.schema.generated.legacy_v5.LegacyKernel.DestroyView {
+                view: view
+                keep_ring: true
+            },
+        )
+        assert state.ring_count() == 1
+        assert state.dispatch(
+            ae.ipc.schema.generated.legacy_v5.LegacyKernel.CreateView {
+                view: view
+                width: 16
+                height: 12
+                scale_milli: 1000
+            },
+        ).is_empty()
+        // Closing the view gives its ring up.
+        state.dispatch(
+            ae.ipc.schema.generated.legacy_v5.LegacyKernel.DestroyView {
+                view: view
+                keep_ring: false
+            },
+        )
+        assert state.ring_count() == 0
+    }
+}
+
+
+test "renderer frame damage covers every changed row and stays bounded" {
+    let width: u32 = 8
+    let height: u32 = 64
+    let stride: u32 = 32
+    let before = Vec.filled<u8>(stride.to_u64() * 64, 0)
+    let after = Vec.filled<u8>(stride.to_u64() * 64, 0)
+    let row: u64 = 0
+    while row < 20 {
+        let at = row * 3 * stride.to_u64() + (row % 5) * 4
+        after[at] = 1
+        row += 1
+    }
+    let damage = ae.renderer.frame_damage_between(
+        before.view_of(),
+        after.view_of(),
+        width,
+        height,
+        stride,
+    )
+    assert damage.len() <= ae.ipc.SHM_MAX_DAMAGE
+    let at: u64 = 0
+    while at < before.len() {
+        if before[at] != after[at] {
+            let x = (at % stride.to_u64()) / 4
+            let y = at / stride.to_u64()
+            let covered = false
+            for rect in damage {
+                if x >= rect.x.to_u64() && x < rect.x.to_u64() + rect.width.to_u64()
+                    && y >= rect.y.to_u64() && y < rect.y.to_u64() + rect.height.to_u64() {
+                    covered = true
+                }
+            }
+            assert covered
+        }
+        at += 1
+    }
+}
+

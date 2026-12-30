@@ -33,14 +33,24 @@ model.
   `SHM_HEADER_BYTES`, `SHM_MAX_DAMAGE`, `Rect`, `FrameMeta`,
   `encode_shm_header`, `decode_shm_header` with full geometry/damage
   validation, and `publish_damage` damage-row copy/validation without a live
-  mapping).
+  mapping). Added the pure in-memory ring model matching Rust `Ring`:
+  `ShmRing.create`/`create_readonly`, `write_header`/`read_header`,
+  `check_magic`/`check_writable`, `publish` (bounded damage-row copy and
+  header publication), `slot_copy`/`slot_byte`, `lend`/`LentRing.release_pages`,
+  and `decode_document_slot` for `LoadDocumentShm` URL+HTML payload splitting
+  and UTF-8 validation. Added `ShmDescriptorTable` one-shot
+  lend/adopt/release state with grant tokens, access modes, capacity checks,
+  and fail-closed replay/mismatch handling.
 - `handles.blood`: `SurfaceHandleKind`, `SurfaceHandleMeta` 24-byte
   little-endian encode/decode and padding/domain validation,
   `validate_surface_handle_meta`, `TimelinePoint`, and metadata constructors
   for IO surface, dmabuf, shared-memory surface, and D3D12 handles.
-- 21 tests: the 10 original framed/long/raw tests, 8 added deadline, partial
+- 28 tests: the 10 original framed/long/raw tests, 8 added deadline, partial
   frame, try_recv, split-writer, v6 handshake, bulk-payload and long-deadline
-  tests, plus 3 shm/handles metadata tests.
+  tests, 3 shm/handles metadata tests, and 7 ring-model/descriptor/lent/
+  document-slot tests (including the ported Rust `publishes_only_the_damaged_rows`,
+  `rejects_a_damage_rect_outside_the_frame`, `read_header_rejects_corrupted_fields`
+  and readonly-slot-mutation behaviours).
 
 ## Verification
 
@@ -49,10 +59,10 @@ model.
 
 ## Remaining gaps
 
-- No POSIX shared-memory mapping (`Ring`/`Lent`/`mmap`/`memfd_create`/seals):
-  `shm.blood` ports the wire header contract and damage-copy validation only;
-  the real ring mapping and descriptor transport remain unported because
-  `ae-ipc` cannot add FFI grants without propagating `allow_ffi` into
+- No POSIX shared-memory mapping (`mmap`/`memfd_create`/seals/macOS `shm_open`):
+  `shm.blood` ports the header contract and a pure in-memory ring model with
+  identical validation; real OS mapping remains unported because `ae-ipc`
+  cannot add FFI grants without propagating `allow_ffi` into
   `ae-sandbox`/`ae-testing`.
 - No `SCM_RIGHTS` descriptor passing (`send_with_fd`, `send_raw_with_fd`,
   `recv_raw_with_fd`, `take_fd`, `seal_bulk_command`, `open_bulk_command`);

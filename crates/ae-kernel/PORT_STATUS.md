@@ -54,14 +54,24 @@ on top of the v6 generated protocol.
   `inspect_font_bytes`, and `DecoderService` over the real `ae-codec`/`ae-pdf`
   codecs with spawn/restart/crash/request/failure counters, output-slot growth
   accounting, and typed `InvalidInput`/`UnsupportedFormat`/`LimitExceeded`
-  errors. `simulate_crash` drives deterministic crash/restart recovery because
-  Blood has no descriptor-passing SHM/child-process surface here.
-- 28 tests total (assign 2, frame 2, history 3, partition 1, session 1,
-  kernel security 5, view 1, inbound 3, bulk 5, trace 2, browser 1, decoder 2).
+  errors. `warm` now round-trips the frozen `Ready` handshake through the
+  codecs and fails closed with `SandboxNotEnforced` when the modelled child
+  does not confirm its OS sandbox (`with_sandbox_enforced`); `simulate_crash`
+  drives deterministic crash/restart recovery because Blood has no
+  descriptor-passing SHM/child-process surface here.
+- `ring.blood`: kernel frame ring book over `ae.ipc.ShmRing` with single-slot
+  per-view rings, bounded publish/damage validation, one-frame leases
+  (`FrameLease`/`release_frame`), `keep_ring` lifecycle, and `ViewBook`
+  acceptance integration rejecting stale view/navigation/sequence frames
+  (`RingError.Stale`). Ports the renderer `only_a_closing_view_gives_up_its_ring`
+  ring retention behaviour on the kernel side.
+- 32 tests total (assign 2, frame 2, history 3, partition 1, session 1,
+  kernel security 5, view 1, inbound 3, bulk 5, trace 2, browser 1, decoder 4,
+  ring 2).
 
 ## Verification
 
-`blood check crates/ae-kernel`, `blood test crates/ae-kernel` (28/28),
+`blood check crates/ae-kernel`, `blood test crates/ae-kernel` (32/32),
 `blood lint crates/ae-kernel` (0 errors/warnings; existing baseline advice only),
 workspace `blood check`.
 
@@ -81,12 +91,17 @@ on unported SHM mapping, descriptor passing, async spare workers, and the
 - `BulkLedger` accounts shared bytes but does not hold `Ring`/`Lent` memory
   objects (no SHM mapping); protocol violations return errors without killing
   the renderer; no peer integration harness/`peer_tests.rs`.
-- No kernel-owned POSIX SHM rings, view frame rings (`RingState`), view book
-  wiring to renderer frames, or `append_frame`/ring damage presentation.
-- `DecoderService` runs an in-process decoder model with the real codecs and
-  the frozen wire codecs/crash counters; there is no OS-sandboxed
-  `ae-decoder` child, kernel-allocated POSIX SHM ring mapping, or
-  `SCM_RIGHTS` descriptor transport. `ae-gpu-proc`/`ae-storage-proc` services,
+- Kernel frame rings are a pure in-memory `ae.ipc.ShmRing` model (`ring.blood`)
+  integrated with `ViewBook`; there is still no kernel-owned POSIX SHM
+  mapping/lending over `SCM_RIGHTS`, no `FrameReady` demux into live renderer
+  frames, and no `append_frame`/ring damage presentation to hosts. Kernel v6
+  page commands still route through the T207 in-process frame model rather
+  than a live renderer child (the renderer package now implements v6 page
+  command routing over its own real `ae-page`/`ae-runtime` pipeline).
+- `DecoderService` runs an in-process decoder model with the real codecs, the
+  modelled `Ready` sandbox handshake, and the frozen wire codecs/crash
+  counters; there is no OS-sandboxed `ae-decoder` child, kernel-allocated
+  POSIX SHM ring mapping, or `SCM_RIGHTS` descriptor transport. `ae-gpu-proc`/`ae-storage-proc` services,
   GPU surface contract 3, IOSurface/MTLSharedEvent, IndexedDB broker, and
   storage process/session plumbing remain absent.
 - Frame rendering goes through the deterministic in-process `ae-page`/
@@ -107,3 +122,6 @@ on unported SHM mapping, descriptor passing, async spare workers, and the
   the page tests use the in-process frame model rather than child IPC.
 - `kernel-demo`, `gpu_surface_harness`, `renderer_interrupt`,
   `storage_process`, and peer integration tests are not ported.
+- `RendererHandle` still exposes only lifecycle `assign_site`/`ping`/`shutdown`;
+  it has no page-command send/attach-ring/attach-font/database-broker methods
+  or reply demux yet.
