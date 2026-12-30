@@ -1,7 +1,7 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **436 tests** (436 passed in `blood test crates/ae-net`). T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
+coverage, and now runs **463 tests** (463 passed in `blood test crates/ae-net`). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
 T151 makes certificate issuer verification the default on every product TLS
 path: `HttpClient.new`, `HttpClient.new_with_system_entropy`, encrypted DNS
 resolver defaults, HTTPS proxy defaults, and default CRL/OCSP revocation
@@ -82,6 +82,152 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 > remain gaps (see the T172 section below). TLS 1.3 has only the loopback
 > OpenSSL 3.6.3 CLI interop probes recorded in T135 below (not a full
 > interoperability suite); QUIC/HTTP3/DNS have no external interop evidence.
+
+## Implemented in T194 (polled `NetworkService`/pool/resolver/cookie/disk core)
+
+T194 ports the feasible upstream `crates/ae-net/src/service/**` behavior from
+`80d9660b` into Blood `ae-net` with real implementations and **27 new tests**
+(463 total). The Rust tree is untouched. Because Blood is synchronous with no
+`mio`, `NetworkService` is a deterministic queue/pump service over the existing
+`HttpClient`, resolver, `HttpCache`, and partitioned cookie/HSTS stores rather
+than a background reactor thread:
+
+- **Service core (`service.blood`):** `NetworkService` (`new`,
+  `with_tls_config`, `with_platform_tls`, `with_limits`, `with_resolver_config`,
+  `with_configs`, `with_disk_cache`), `LoadId`, `RequestPriority` (RFC 9218
+  clamping), `RequestDescriptor`/`get`, `ServiceResponseHead` (renamed for the
+  Blood flat namespace conflict with `http1.ResponseHead`), `LoadError`
+  (`Cancelled`/`Client(ClientError)`), `LoadEvent`
+  (`Redirect`/`Head`/`Data`/`End`/`Failed`), `LoadCommand`
+  (`Cancel`/`SetPriority`/`Credit`/`Pause`), `start`/`send`/`pump`/
+  `next_event`/`drain_events`, `cancel`/`credit`/`pause`/`set_priority`,
+  `active_loads`/`poll_iterations`, `pool_stats`, `resolver_stats`,
+  `select_cookies`/`store_cookie`, `clear_partition`, `resolve_host`, and
+  `persist`. `pump` dispatches queued loads in RFC 9218 urgency/FIFO order,
+  follows redirects while emitting `Redirect` events (stripping
+  authorization/cookie cross-origin, rewriting method/body on 303/301/302 POST,
+  stripping conditional validators per hop, honoring `RedirectMode` (`Error`/`Manual`) and `max_redirects`), enforces total deadlines
+  across hops, attaches the `Priority` header when non-default, handles
+  `Clear-Site-Data` via the client, and delivers body bytes in `Data` chunks
+  strictly within caller credit (`Pause` stops delivery, `Credit > 0`
+  unpauses, `Cancel` emits `Failed(Cancelled)` and drops buffered data).
+  Service partitions keep per-`StoragePartitionId` cookie/HSTS state and swap
+  it around client fetches so cookies/HSTS never cross storage partitions.
+- **Shared cookie loader (`service.blood`):** `CookieSelection`,
+  `is_same_site_for_cookies` (RFC 6265bis §5.2 client origin/top-level/frame/
+  ancestor chain), `select_cookie_header`, and `store_response_cookies` are the
+  single implementation; `HttpClient.attach_cookies` and
+  `process_response_cookies` now delegate to them (no duplicate parsing).
+- **HTTP/2 pool (`service_pool.blood`):** `PoolLimits`/`PoolStats`, `PoolKey`
+  (partition/scheme/port/credentials/proxy isolation), `PriorityQueue`
+  (urgency then FIFO), `PooledH2Connection`, `H2Pool` with
+  `register_h2_connection` (per-host/total limits, LRU idle eviction),
+  `find_established_match`/`find_pending_match`, SHA/CN-fallback-free SAN
+  matching (`cert_matches_host` parse of X.509 SAN dNSName/iPAddress via
+  `x509_parse_certificate`, `dns_name_matches` RFC 6125 single-label
+  wildcards), `can_coalesce_host`/`disallow_host`, stream open/close/reuse/
+  coalesce stats, `enqueue_waiter`/`take_best_waiter`, `mark_goaway`,
+  `record_retry` (`RetryKind` GoAway/RefusedStream/Misdirected/StaleReuse),
+  `should_retry_misdirected`, `is_idempotent_method`, PING liveness
+  (`service_liveness` sends/acks probes, times out unresponsive connections,
+  evicts idle lifetime, `next_liveness_deadline_ns`), `snapshot_stats`, and
+  `clear_partition`. The service wires H2Pool to real `HttpClient` H2
+  responses: exact-authority reuse increments `streams_reused`, cross-host SAN
+  matches mark `streams_coalesced`, `421` on a coalesced load disallows the
+  host and retries uncoalesced (`streams_retried_misdirected`), H2 connections
+  capture the peer leaf DER through the new `HttpClient.last_peer_certificate`
+  (`ClientTlsStream.peer_cert_der`), and `pump` runs liveness maintenance.
+  Live loopback H2 tests verify single-connection pooling/reuse and a 421
+  retry; `H2Pool` unit tests verify SAN coalescing/isolation, priority queue,
+  liveness timeout, eviction, and retry counters.
+- **Resolver coalescing (`service_resolver.blood`):** `ResolverConfig`
+  (endpoint/transport/timeout/attempt_delay), `ResolverStats`,
+  `InitialTransport`/`select_initial_transport` (HTTPS `h3` before TCP
+  fallback), `ResolveDispatch` (`Ready`/`CachedNegative`/`Pending`),
+  `ResolverCoalescer` with partition-isolated TTL `DnsCache`, IP-literal and
+  `localhost` fast paths, in-flight singleflight waiter coalescing,
+  `complete_lookup`/`fail_lookup` fan-out, positive/negative caching, and
+  cache/coalescing stats. `NetworkService.resolve_host` uses the coalescer and
+  runs configured transports (`resolve_with_config_options`) or the system
+  resolver (`std.sys.Dns.resolve`) synchronously on miss.
+- **Disk cache hooks:** `NetworkService.with_disk_cache` loads the T185
+  checksummed `HttpCache` snapshot (`<dir>/cache.bin`), creates/loads
+  per-partition HSTS files (`<dir>/hsts/<StoragePartitionId>.bin`), and
+  auto-saves cache/HSTS after each completed response plus explicit `persist`.
+  `max_disk_bytes` is enforced on encoded cache snapshot size. This pairs with
+  T185 `HttpClient.save_cache/load_cache/save_hsts/load_hsts` persistence.
+- **Client/T185 304 revalidation closed as part of warm reload:** `HttpClient`
+  now stores staler responses when they carry a validator (`ETag`/`Last-Modified`)
+  even with zero freshness lifetime, attaches `If-None-Match`/
+  `If-Modified-Since` from a `Revalidate` cache decision, merges 304 headers
+  with the cached entry and serves the cached body with `from_cache = true`,
+  strips conditional validators across redirect hops, and exposes
+  `client_tls_config`/`clear_partition` (`CookieStore.clear_all` added for
+  per-storage-partition clearing). Warm-reload, redirect-validator, clear-site-
+  data, fragment-cache/invalidation, credit/pause/cancel, priority, cookie
+  isolation, and H2 loopback tests cover these paths.
+
+### T194 remaining gaps (honest)
+- **No mio reactor thread / async socket state machine:** there is no
+  `ReactorHandle`/`ReactorMsg`, cross-thread channels, `reactor_thread_id`, or
+  `ae_base::phase_trace` integration. `NetworkService.pump` is explicit and
+  synchronous; idle work is zero only because callers do not pump. Cancelling a
+  load that has already entered a blocking `HttpClient.fetch` cannot interrupt
+  the in-progress socket read within 5 ms, and body credit/pause applies to
+  buffered delivery after the response is fetched rather than withholding
+  socket reads or H2 `WINDOW_UPDATE` frames (the client's sync H2 loop releases
+  flow-control credit as it reads). `credit_backpressure_and_pause_control_delivery`
+  and `cancel_*` are adapted to deterministic delivery/queued-cancel semantics.
+- **Transport-level SAN coalescing not shared on one socket:** `H2Pool` models
+  RFC 9113 §9.1.1 coalescing and the service uses it for logical metrics/421
+  retry, but the blocking `HttpClient` connection pool keys connections per
+  authority host, so requests to a coalesced SAN host still open their own TLS
+  socket (though the retry/stat behavior works and same-authority H2 reuse is
+  real). Actual socket-level liveness `PING` frames are likewise not sent on
+  live pooled transport sockets; `H2Pool.service_liveness` is a deterministic
+  model called by `pump` and tested directly.
+- **Resolver worker/racing gaps:** `ResolverCoalescer` is caller-pumped rather
+  than backed by an `ae-net-dns` worker thread and `mio::Waker`; `attempt_delay`
+  is stored but there is no `HappyEyeballsRacer` TCP racing in the service
+  (the client has synchronous IPv6/IPv4 interleaving). `ResolverConfig` is
+  endpoint-based and lacks upstream split-horizon fallback wiring;
+  `resolve_host` on the system resolver synthesizes a 60 s TTL and cannot
+  distinguish NXDOMAIN from empty answers. Per-request `tls_config` override
+  and proxy configuration on `NetworkService` constructors are not exposed.
+  `resolve_host` effects are `{Random, Net, Clock, Dns}`.
+- **Service API shape differences:** Blood flat namespace required
+  `ServiceResponseHead` (upstream `ResponseHead` collides with `http1`).
+  `LoadId`/credits/limits use `u64` instead of `usize`. `LoadError` implements
+  `std.Show` (no Rust `std::error::Error` analogue); pool/disk failures map to
+  `ClientError.Transport` strings. There is no per-load `phase_trace` or
+  `RequestTrace`, and `RequestDescriptor` has no `tls_config` field.
+- **Priority active-stream updates:** queued loads are dispatched in urgency
+  order and the initial `Priority` header is sent, but `SetPriority` on an
+  already-sent H2 stream cannot emit a live `PRIORITY_UPDATE` frame (the
+  request completes synchronously); `H2Connection.send_priority_update` and
+  `H2Pool` waiter ordering provide the tested frame/queue primitives.
+- **Disk cache limits:** still one atomic T185 checksummed snapshot rather than
+  two-tier hash-named entry files; `max_memory_bytes` is stored but not
+  enforced (no in-memory byte-budget LRU eviction), no disk-only 304 promotion,
+  cookies are not persisted to disk, and background stale-while-revalidate
+  refresh remains absent. 304 revalidation is wired into the blocking client
+  but full Freshening of cache headers/partials edge cases beyond the warm
+  reload tests is limited.
+- **Service tests count comparison:** upstream `crates/ae-net` at `80d9660b` has
+  285 `#[test]` in `src` (27 in `service/**`: 19 integration-style service
+  tests + 4 pool + 4 resolver) plus 11 integration tests in `tests/` (296
+  total). Blood now runs **463** tests (436 pre-existing + 27 new service/
+  pool/resolver/cookie/disk/H2 tests), with adapted deterministic semantics for
+  reactor-timing tests noted above.
+
+### T194 verification
+- `blood check crates/ae-net`: clean
+- `blood test crates/ae-net` (uncached): 463 executed, 463 passed, 0 skipped
+  (436 pre-existing + 27 new T194 tests)
+- `blood lint crates/ae-net`: 0 warnings, 0 errors, 15 advice (13 pre-existing
+  baseline + 2 new: `store_response_cookies` bool parameters and `PoolStats`
+  `Copy` size advice)
+- `blood check` workspace: clean
 
 ## Implemented in T85 (in addition to T81/T76/earlier work)
 

@@ -1,0 +1,360 @@
+namespace ae.net
+
+// Deterministic DNS coalescing and Happy Eyeballs v3 selection for the Blood
+// `NetworkService`. Blood has no background reactor thread, so in-flight
+// lookups are tracked explicitly: callers enqueue via `lookup_or_enqueue`,
+// perform the actual resolver transport query, and publish the result with
+// `complete_lookup`/`fail_lookup`, which resolves every coalesced waiter and
+// populates the partition-isolated TTL cache.
+//
+// Spec: RFC 1035, RFC 9460, RFC 8305 / Happy Eyeballs v3.
+
+/// Observable resolver counters for diagnostics and tests.
+@derive(Copy, Eq)
+pub struct ResolverStats {
+    /// Cache hits served synchronously.
+    pub cache_hits: u64
+    /// Cache misses dispatched for resolution.
+    pub cache_misses: u64
+    /// Concurrent requests coalesced onto an in-flight lookup.
+    pub coalesced: u64
+    /// Total resolver queries completed.
+    pub worker_queries: u64
+}
+
+pub fn ResolverStats.new() -> ResolverStats {
+    ResolverStats {
+        cache_hits: 0
+        cache_misses: 0
+        coalesced: 0
+        worker_queries: 0
+    }
+}
+
+impl std.Default for ResolverStats {
+    fn default() -> ResolverStats {
+        ResolverStats.new()
+    }
+}
+
+/// Initial transport selected from Happy Eyeballs v3 + RFC 9460 HTTPS candidates.
+pub enum InitialTransport {
+    /// Target advertised usable `HTTPS` `h3` service binding.
+    Http3(ConnectionCandidate)
+    /// Standard TCP/TLS connection race candidates.
+    Tcp(Vec<ConnectionCandidate>)
+}
+
+/// Selects HTTP/3 directly when the top HTTPS candidate advertises `h3`.
+pub fn select_initial_transport(candidates: [ConnectionCandidate]) -> Option<InitialTransport> {
+    if candidates.len() == 0 {
+        return .None
+    }
+    let first = candidates[0]
+    if first.prefer_h3 {
+        return .Some(.Http3(first.clone()))
+    }
+    let list = Vec.with_capacity(candidates.len())
+    for i in 0..candidates.len() {
+        list.push(candidates[i].clone())
+    }
+    .Some(.Tcp(list))
+}
+
+/// DNS resolver transport configuration for Blood `NetworkService`.
+///
+/// Rust's `ResolverConfig` carries system/enum transports; the Blood edition
+/// uses the existing endpoint-based resolver transports directly.
+pub struct ResolverConfig {
+    pub transport: ResolverTransport
+    pub endpoint: str
+    pub timeout: std.time.Duration
+    /// Happy Eyeballs v3 connection attempt pacing (stored for callers).
+    pub attempt_delay: std.time.Duration
+}
+
+pub fn ResolverConfig.plaintext(endpoint: str) -> ResolverConfig {
+    ResolverConfig {
+        transport: ResolverTransport.Plaintext
+        endpoint: endpoint.clone()
+        timeout: std.time.millis(2_000)
+        attempt_delay: std.time.millis(250)
+    }
+}
+
+pub fn ResolverConfig.with_timeout(
+    config: ResolverConfig,
+    timeout: std.time.Duration,
+) -> ResolverConfig {
+    ResolverConfig {
+        transport: config.transport
+        endpoint: config.endpoint.clone()
+        timeout: timeout
+        attempt_delay: config.attempt_delay
+    }
+}
+
+/// Waiting load attached to an in-flight DNS lookup.
+pub struct PendingLookup {
+    pub load_id: LoadId
+    pub port: u16
+    pub scheme: str
+}
+
+/// Completed lookup result delivered to one coalesced waiter.
+pub struct CompletedLookup {
+    pub load_id: LoadId
+    pub port: u16
+    pub scheme: str
+    pub candidates: Vec<ConnectionCandidate>
+}
+
+/// Synchronous fast-path outcome from [`ResolverCoalescer::lookup_or_enqueue`].
+pub enum ResolveDispatch {
+    /// Resolved immediately (IP literal, localhost, or cache hit).
+    Ready(Vec<ConnectionCandidate>)
+    /// Negative cache hit (`NXDOMAIN`).
+    CachedNegative
+    /// Dispatched to (or coalesced onto) an in-flight lookup.
+    Pending
+}
+
+pub struct ResolverCoalescer {
+    pub cache: DnsCache
+    pub stats: ResolverStats
+    priv in_flight: Map<str, Vec<PendingLookup>>
+}
+
+pub fn ResolverCoalescer.new() -> ResolverCoalescer {
+    ResolverCoalescer {
+        cache: DnsCache.default()
+        stats: ResolverStats.new()
+        in_flight: Map.new<str, Vec<PendingLookup>>()
+    }
+}
+
+impl std.Default for ResolverCoalescer {
+    fn default() -> ResolverCoalescer {
+        ResolverCoalescer.new()
+    }
+}
+
+priv fn svc_resolver_key(partition: ae.base.StoragePartitionId, host: str) -> str {
+    let key: str = ""
+    std.text.push_u64(mut key, ae.base.StoragePartitionId.raw(partition))
+    key.push("|")
+    key.push(std.text.ascii_lower_str(host))
+    key
+}
+
+priv fn svc_resolver_candidates(
+    response: DnsResponse,
+    port: u16,
+    scheme: str,
+) -> Vec<ConnectionCandidate> {
+    happy_eyeballs_v3_candidates(response, port, scheme)
+}
+
+priv fn svc_resolver_bare_host(host: str) -> str {
+    if host.len() >= 2 && host.starts_with("[") && host.ends_with("]") {
+        return host[1..host.len() - 1].clone()
+    }
+    host.clone()
+}
+
+/// Resolves immediately for IP literals/localhost/cache hits; otherwise
+/// enqueues (or coalesces) onto the in-flight table and returns `Pending`.
+pub fn ResolverCoalescer.lookup_or_enqueue(
+    mut coalescer: ResolverCoalescer,
+    load_id: LoadId,
+    partition: ae.base.StoragePartitionId,
+    host: str,
+    port: u16,
+    scheme: str,
+    now_ns: u64,
+) -> Result<ResolveDispatch, ClientError> {
+    let bare = svc_resolver_bare_host(host)
+    match try std.sys.IpAddr.parse(bare) {
+        .Ok(ip) => {
+            let list = Vec.new<ConnectionCandidate>()
+            list.push(ConnectionCandidate {
+                addr: std.sys.SocketAddr.from_ip(ip, port)
+                prefer_h3: false
+                alpn: Vec.new<str>()
+                ech: .None
+            })
+            return .Ok(.Ready(list))
+        }
+        .Err(_) => {}
+    }
+    if std.text.eq_ignore_ascii_case(bare, "localhost") {
+        let list = Vec.new<ConnectionCandidate>()
+        list.push(ConnectionCandidate {
+            addr: std.sys.SocketAddr.v4(
+                std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
+                port,
+            )
+            prefer_h3: false
+            alpn: Vec.new<str>()
+            ech: .None
+        })
+        let v6 = std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        list.push(ConnectionCandidate {
+            addr: std.sys.SocketAddr.from_ip(std.sys.IpAddr.V6(v6), port)
+            prefer_h3: false
+            alpn: Vec.new<str>()
+            ech: .None
+        })
+        return .Ok(.Ready(list))
+    }
+    let norm = std.text.ascii_lower_str(bare)
+    let hit = coalescer.cache.get(partition, norm, now_ns)
+    match hit {
+        .Some(value) => {
+            match value {
+                .Ok(resp) => {
+                    coalescer.stats.cache_hits = coalescer.stats.cache_hits.saturating_add(1)
+                    let candidates = happy_eyeballs_v3_candidates(resp, port, scheme)
+                    if candidates.len() == 0 {
+                        return .Ok(.CachedNegative)
+                    }
+                    return .Ok(.Ready(candidates))
+                }
+                .Err(_) => {
+                    coalescer.stats.cache_hits = coalescer.stats.cache_hits.saturating_add(1)
+                    return .Ok(.CachedNegative)
+                }
+            }
+        }
+        .None => {}
+    }
+    let key = svc_resolver_key(partition, norm)
+    match coalescer.in_flight.lookup(key.clone()) {
+        .Some(waiters) => {
+            coalescer.stats.coalesced = coalescer.stats.coalesced.saturating_add(1)
+            let updated = waiters.clone()
+            updated.push(PendingLookup {
+                load_id: load_id
+                port: port
+                scheme: scheme.clone()
+            })
+            coalescer.in_flight.insert(key, updated)
+            return .Ok(.Pending)
+        }
+        .None => {}
+    }
+    coalescer.stats.cache_misses = coalescer.stats.cache_misses.saturating_add(1)
+    let waiters = Vec.new<PendingLookup>()
+    waiters.push(PendingLookup { load_id: load_id, port: port, scheme: scheme.clone() })
+    coalescer.in_flight.insert(key, waiters.clone())
+    .Ok(.Pending)
+}
+
+/// Publishes a positive or negative resolver outcome, waking every coalesced
+/// waiter and populating the TTL cache.
+pub fn ResolverCoalescer.complete_lookup(
+    mut coalescer: ResolverCoalescer,
+    partition: ae.base.StoragePartitionId,
+    host: str,
+    response: Option<DnsResponse>,
+    now_ns: u64,
+) -> Vec<CompletedLookup> {
+    let bare = svc_resolver_bare_host(host)
+    let norm = std.text.ascii_lower_str(bare)
+    let key = svc_resolver_key(partition, norm)
+    let waiters = match coalescer.in_flight.lookup(key.clone()) {
+        .Some(value) => value
+        .None => return Vec.new<CompletedLookup>()
+    }
+    let _ = coalescer.in_flight.remove(key)
+    coalescer.stats.worker_queries = coalescer.stats.worker_queries.saturating_add(1)
+    let out = Vec.new<CompletedLookup>()
+    match response {
+        .Some(resp) => {
+            let resp_for_cache = resp.clone()
+            coalescer.cache.insert(partition, norm, resp_for_cache, now_ns)
+            for i in 0..waiters.len() {
+                let waiter = waiters[i].clone()
+                let candidates = svc_resolver_candidates(
+                    resp,
+                    waiter.port,
+                    waiter.scheme,
+                )
+                out.push(CompletedLookup {
+                    load_id: waiter.load_id
+                    port: waiter.port
+                    scheme: waiter.scheme
+                    candidates: candidates
+                })
+            }
+        }
+        .None => {
+            coalescer.cache.insert_negative(partition, norm, now_ns)
+            for i in 0..waiters.len() {
+                let waiter = waiters[i].clone()
+                out.push(CompletedLookup {
+                    load_id: waiter.load_id
+                    port: waiter.port
+                    scheme: waiter.scheme.clone()
+                    candidates: Vec.new<ConnectionCandidate>()
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Publishes a resolver transport failure to every coalesced waiter without
+/// poisoning the cache with a negative entry.
+pub fn ResolverCoalescer.fail_lookup(
+    mut coalescer: ResolverCoalescer,
+    partition: ae.base.StoragePartitionId,
+    host: str,
+) -> Vec<CompletedLookup> {
+    let bare = svc_resolver_bare_host(host)
+    let norm = std.text.ascii_lower_str(bare)
+    let key = svc_resolver_key(partition, norm)
+    let waiters = match coalescer.in_flight.lookup(key.clone()) {
+        .Some(value) => value
+        .None => return Vec.new<CompletedLookup>()
+    }
+    let _ = coalescer.in_flight.remove(key)
+    coalescer.stats.worker_queries = coalescer.stats.worker_queries.saturating_add(1)
+    let out = Vec.new<CompletedLookup>()
+    for i in 0..waiters.len() {
+        let waiter = waiters[i].clone()
+        out.push(CompletedLookup {
+            load_id: waiter.load_id
+            port: waiter.port
+            scheme: waiter.scheme.clone()
+            candidates: Vec.new<ConnectionCandidate>()
+        })
+    }
+    out
+}
+
+pub fn ResolverCoalescer.cache_len(coalescer: ResolverCoalescer) -> u64 {
+    coalescer.cache.len()
+}
+
+pub fn ResolverCoalescer.in_flight_count(coalescer: ResolverCoalescer) -> u64 {
+    coalescer.in_flight.len()
+}
+
+pub fn ResolverCoalescer.waiter_count(
+    coalescer: ResolverCoalescer,
+    partition: ae.base.StoragePartitionId,
+    host: str,
+) -> u64 {
+    let bare = svc_resolver_bare_host(host)
+    let key = svc_resolver_key(partition, std.text.ascii_lower_str(bare))
+    match coalescer.in_flight.lookup(key) {
+        .Some(waiters) => waiters.len()
+        .None => 0
+    }
+}
+
+pub fn ResolverCoalescer.clear(mut coalescer: ResolverCoalescer) {
+    coalescer.cache.clear()
+    coalescer.in_flight.clear()
+}

@@ -1,0 +1,1520 @@
+namespace ae.net
+
+// Polled single-service `NetworkService` core for the Blood edition.
+//
+// Upstream runs a single-threaded mio reactor with non-blocking sockets. Blood
+// has no mio crate and `ae-net`'s transport is synchronous/blocking, so this
+// edition provides a deterministic queue/pump service over the existing
+// `HttpClient`, `ResolverCoalescer`, `HttpCache`, and partitioned cookie/HSTS
+// stores:
+//
+// * `start` enqueues a load; `pump` dispatches queued loads in RFC 9218
+//   priority order and delivers body bytes within the caller's credit budget.
+// * `credit`, `pause`, `cancel`, and `set_priority` control bytes / ordering.
+// * Shared cookie selection lives in this file and is reused by `HttpClient`.
+// * `with_disk_cache` loads/saves the T185 checksummed cache snapshot and
+//   per-partition HSTS snapshots.
+//
+// Spec: Aux Engine SPEC §6 (Networking, Security Policies, and Speculative
+// Loading), RFC 9110/9112/9113, RFC 9218, RFC 6265bis.
+
+/// Default per-load flow-control credit (256 KiB).
+pub const DEFAULT_INITIAL_CREDIT: u64 = 256 * 1024
+
+/// Default maximum redirects followed (Fetch uses 20).
+pub const DEFAULT_MAX_REDIRECTS: u8 = 20
+
+/// Opaque unique identifier for one active or completed load.
+@derive(Copy, Eq)
+pub struct LoadId {
+    priv raw: u64
+}
+
+pub fn LoadId.from_raw(raw: u64) -> LoadId {
+    LoadId { raw: raw }
+}
+
+pub fn LoadId.raw(id: LoadId) -> u64 {
+    id.raw
+}
+
+/// RFC 9218 Extensible Priority parameters for one load.
+@derive(Copy, Eq)
+pub struct RequestPriority {
+    /// Urgency `0..=7` (`0` = highest, `3` = default, `7` = lowest).
+    pub urgency: u8
+    /// Whether the response can be processed incrementally.
+    pub incremental: bool
+}
+
+pub fn RequestPriority.new(urgency: u8, incremental: bool) -> RequestPriority {
+    RequestPriority {
+        urgency: if urgency > 7 { 7 } else { urgency }
+        incremental: incremental
+    }
+}
+
+impl std.Default for RequestPriority {
+    fn default() -> RequestPriority {
+        RequestPriority { urgency: 3, incremental: false }
+    }
+}
+
+/// Description of one request submitted to [`NetworkService::start`].
+pub struct RequestDescriptor {
+    /// Absolute `http://` or `https://` URL.
+    pub url: str
+    /// HTTP method token.
+    pub method: str
+    /// Caller request headers.
+    pub headers: Headers
+    /// Request body bytes.
+    pub body: Vec<u8>
+    /// SPEC §6 partition key.
+    pub partition: NetworkPartitionKey
+    /// Whether credentials (cookies) are included and stored.
+    pub include_credentials: bool
+    /// Top-level-navigation flag for `SameSite=Lax`.
+    pub is_top_level_navigation: bool
+    /// Initiating client origin for RFC 6265bis §5.2 same-site evaluation.
+    pub client_origin: Option<ae.url.Origin>
+    /// Ancestor frame sites for RFC 6265bis §5.2.1 evaluation.
+    pub ancestor_frame_sites: Vec<ae.base.SiteKey>
+    /// Redirect mode (`Follow`, `Error`, `Manual`).
+    pub redirect_mode: RedirectMode
+    /// RFC 9218 request priority.
+    pub priority: RequestPriority
+    /// Initial body credit granted to the load (`0` holds bytes until a
+    /// [`LoadCommand::Credit`] arrives).
+    pub initial_credit: u64
+    /// Maximum redirects followed.
+    pub max_redirects: u8
+    /// Per-load timeout budgets.
+    pub timeouts: Timeouts
+}
+
+/// Minimal `GET` descriptor with default credit, priority, and redirects.
+pub fn RequestDescriptor.get(url: str, partition: NetworkPartitionKey) -> RequestDescriptor {
+    RequestDescriptor {
+        url: url.clone()
+        method: "GET"
+        headers: Headers.new()
+        body: Vec.new<u8>()
+        partition: partition.clone()
+        include_credentials: true
+        is_top_level_navigation: false
+        client_origin: .None
+        ancestor_frame_sites: Vec.new<ae.base.SiteKey>()
+        redirect_mode: RedirectMode.Follow
+        priority: RequestPriority.default()
+        initial_credit: DEFAULT_INITIAL_CREDIT
+        max_redirects: DEFAULT_MAX_REDIRECTS
+        timeouts: Timeouts.default()
+    }
+}
+
+/// Response status line and headers delivered before body chunks.
+pub struct ServiceResponseHead {
+    /// Final URL for this response hop.
+    pub url: str
+    /// HTTP status code.
+    pub status: u16
+    /// Reason phrase (empty on HTTP/2).
+    pub status_text: str
+    /// Response headers.
+    pub headers: Headers
+    /// Protocol negotiated for this response.
+    pub protocol: NegotiatedProtocol
+    /// Whether this response came from the partitioned HTTP cache.
+    pub from_cache: bool
+}
+
+/// Terminal error for a load managed by [`NetworkService`].
+pub enum LoadError {
+    /// Cancelled via [`LoadCommand::Cancel`].
+    Cancelled
+    /// Protocol, TLS, URL, policy, timeout, transport, or disk error.
+    Client(ClientError)
+}
+
+impl std.Show for LoadError {
+    pub fn show(err: LoadError, mut out: str) {
+        match err {
+            .Cancelled => out.push("load cancelled")
+            .Client(client_err) => out.push(std.text.show(client_err))
+        }
+    }
+}
+
+/// Events streamed for one [`LoadId`].
+pub enum LoadEvent {
+    /// A redirect hop is being followed under the same `LoadId`.
+    Redirect {
+        id: LoadId
+        status: u16
+        location: str
+        next_url: str
+    }
+    /// Response headers arrived.
+    Head {
+        id: LoadId
+        head: ServiceResponseHead
+    }
+    /// Body bytes delivered within the caller's credit budget.
+    Data {
+        id: LoadId
+        chunk: Vec<u8>
+    }
+    /// Load completed cleanly.
+    End {
+        id: LoadId
+    }
+    /// Load failed or was cancelled.
+    Failed {
+        id: LoadId
+        error: LoadError
+    }
+}
+
+/// Control commands accepted by [`NetworkService::send`].
+@derive(Copy, Eq)
+pub enum LoadCommand {
+    /// Abort immediately and emit `Failed(Cancelled)`.
+    Cancel(LoadId)
+    /// Update the load's RFC 9218 priority.
+    SetPriority(LoadId, RequestPriority)
+    /// Grant body delivery credit (unpausing when bytes > 0).
+    Credit(LoadId, u64)
+    /// Stop delivering body bytes without discarding banked credit.
+    Pause(LoadId)
+}
+
+/// Shared state owned for one [`StoragePartitionId`].
+pub struct PartitionState {
+    /// Partitioned cookie jar (CHIPS-aware).
+    pub cookies: CookieStore
+    /// HSTS host policy cache.
+    pub hsts: HstsStore
+}
+
+pub fn PartitionState.new() -> PartitionState {
+    PartitionState { cookies: CookieStore.default(), hsts: HstsStore.default() }
+}
+
+impl std.Default for PartitionState {
+    fn default() -> PartitionState {
+        PartitionState.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared cookie loader (`loader.rs` parity, single implementation for
+// NetworkService and HttpClient).
+// ---------------------------------------------------------------------------
+
+/// Inputs to the single cookie-selection implementation in `ae-net`.
+pub struct CookieSelection {
+    /// Whether credentials (cookies) are included on this request.
+    pub include_credentials: bool
+    /// Whether this request is a top-level navigation (`SameSite=Lax`).
+    pub is_top_level_navigation: bool
+    /// HTTP method token.
+    pub method: str
+    /// Target host (without port).
+    pub host: str
+    /// Request target path (and optional query string).
+    pub target: str
+    /// Whether the target scheme is secure (`https`).
+    pub secure: bool
+    /// Computed RFC 6265bis §5.2 same-site relationship.
+    pub same_site_for_cookies: bool
+    /// Current Unix timestamp in seconds.
+    pub now_unix: u64
+}
+
+/// Computes RFC 6265bis §5.2 same-site state from the request's client origin,
+/// top-level site, frame site, and ancestor frame chain. Missing or opaque
+/// context defaults to cross-site.
+pub fn is_same_site_for_cookies(
+    partition: NetworkPartitionKey,
+    client_origin: Option<ae.url.Origin>,
+    ancestor_frame_sites: Vec<ae.base.SiteKey>,
+    target: ae.url.Url,
+) -> bool {
+    let target_site = match target.as_site_key() {
+        .Some(value) => value
+        .None => return false
+    }
+    let client_site = match client_origin {
+        .Some(origin) => match origin.to_site_key() {
+            .Some(value) => value
+            .None => return false
+        }
+        .None => return false
+    }
+    if target_site != partition.top_level_site || target_site != partition.frame_site {
+        return false
+    }
+    if target_site != client_site {
+        return false
+    }
+    for i in 0..ancestor_frame_sites.len() {
+        if ancestor_frame_sites[i] != target_site {
+            return false
+        }
+    }
+    true
+}
+
+priv fn svc_chips_partition_key(partition: NetworkPartitionKey) -> str {
+    let key: str = partition.top_level_site.scheme().to_owned()
+    key.push("://")
+    key.push(partition.top_level_site.host().to_owned())
+    key
+}
+
+priv fn svc_target_path(target: str) -> str {
+    for i in 0..target.len() {
+        if target.byte(i) == '?' {
+            return target[0..i].clone()
+        }
+    }
+    target.clone()
+}
+
+/// Single cookie-selection implementation for `ae-net`.
+///
+/// Spec: RFC 6265bis §5.5 (retrieval) and §5.6 (CHIPS partition keying).
+pub fn select_cookie_header(
+    store: CookieStore,
+    partition: NetworkPartitionKey,
+    query: CookieSelection,
+) -> Option<str> {
+    if !query.include_credentials {
+        return .None
+    }
+    let partition_key = svc_chips_partition_key(partition)
+    let method = query.method
+    let safe_method = method == "GET" || method == "HEAD"
+        || method == "OPTIONS" || method == "TRACE"
+    let ctx = CookieRequest {
+        host: query.host.clone()
+        path: svc_target_path(query.target)
+        secure_scheme: query.secure
+        same_site_for_cookies: query.same_site_for_cookies
+        is_top_level_navigation: query.is_top_level_navigation
+        safe_method: safe_method
+        partition: .Some(partition_key)
+        has_storage_access: false
+        now_unix: query.now_unix
+    }
+    let cookies = store.cookies_for(ctx)
+    if cookies.len() == 0 {
+        .None
+    } else {
+        .Some(CookieStore.cookie_header(cookies.view_of()))
+    }
+}
+
+priv fn svc_store_one_cookie(
+    mut store: CookieStore,
+    partition_key: str,
+    host: str,
+    request_path: str,
+    secure: bool,
+    text: str,
+    now_unix: u64,
+) {
+    match parse_set_cookie(text, host, request_path, secure, now_unix) {
+        .Ok(cookie) => {
+            store.store(cookie, .Some(partition_key.clone()), now_unix, secure)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Single `Set-Cookie` ingestion implementation for `ae-net`.
+///
+/// Spec: RFC 6265bis §5.6 (storage model).
+pub fn store_response_cookies(
+    mut store: CookieStore,
+    partition: NetworkPartitionKey,
+    include_credentials: bool,
+    host: str,
+    target: str,
+    secure: bool,
+    headers: Headers,
+    now_unix: u64,
+) {
+    if !include_credentials {
+        return
+    }
+    let partition_key = svc_chips_partition_key(partition)
+    let request_path = svc_target_path(target)
+    let values = headers.get_all("set-cookie")
+    for i in 0..values.len() {
+        match values[i].as_str() {
+            .Some(text) => {
+                svc_store_one_cookie(
+                    mut store,
+                    partition_key,
+                    host,
+                    request_path,
+                    secure,
+                    text,
+                    now_unix,
+                )
+            }
+            .None => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service load bookkeeping and disk settings.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum LoadPhase {
+    Queued
+    Active
+    Delivering
+    Done
+    Failed
+    Cancelled
+}
+
+priv struct LoadRecord {
+    id: LoadId
+    desc: RequestDescriptor
+    priority: RequestPriority
+    seq: u64
+    credit: u64
+    paused: bool
+    phase: LoadPhase
+    events: Vec<LoadEvent>
+    pending_body: Vec<u8>
+    body_offset: u64
+}
+
+priv struct DiskSettings {
+    dir: str
+    cache_path: str
+    hsts_dir: str
+    max_memory_bytes: u64
+    max_disk_bytes: u64
+}
+
+/// Polled single-service in-process networking core.
+pub struct NetworkService {
+    priv client: HttpClient
+    priv tls_config: ClientConfig
+    priv pool: H2Pool
+    priv resolver: ResolverCoalescer
+    priv resolver_config: Option<ResolverConfig>
+    priv partitions: Map<u64, PartitionState>
+    priv loads: Map<u64, LoadRecord>
+    priv queue: PriorityQueue
+    priv next_id: u64
+    priv next_seq: u64
+    priv disk: Option<DiskSettings>
+    priv poll_iterations: u64
+}
+
+priv fn svc_create_service(
+    client: HttpClient,
+    tls_config: ClientConfig,
+    resolver_config: Option<ResolverConfig>,
+    limits: PoolLimits,
+    disk: Option<DiskSettings>,
+) -> NetworkService {
+    NetworkService {
+        client: client.clone()
+        tls_config: tls_config.clone()
+        pool: H2Pool.new(limits)
+        resolver: ResolverCoalescer.new()
+        resolver_config: resolver_config.clone()
+        partitions: Map.new<u64, PartitionState>()
+        loads: Map.new<u64, LoadRecord>()
+        queue: PriorityQueue.new()
+        next_id: 1
+        next_seq: 1
+        disk: disk.clone()
+        poll_iterations: 0
+    }
+}
+
+pub fn NetworkService.with_tls_config(
+    user_agent: UserAgent,
+    tls_config: ClientConfig,
+) -> NetworkService {
+    let client = HttpClient.with_tls_config(user_agent, tls_config)
+    svc_create_service(client, tls_config, .None, PoolLimits.default(), .None)
+}
+
+pub fn NetworkService.new(
+    user_agent: UserAgent,
+    tls_config: ClientConfig,
+) -> Result<NetworkService, ClientError> {
+    .Ok(NetworkService.with_tls_config(user_agent, tls_config))
+}
+
+pub fn NetworkService.with_platform_tls(
+    user_agent: UserAgent,
+) -> Result<NetworkService, ClientError> needs { std.sys.Fs } {
+    let client = match HttpClient.new(user_agent) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    let tls = client.client_tls_config()
+    .Ok(svc_create_service(client, tls, .None, PoolLimits.default(), .None))
+}
+
+pub fn NetworkService.with_limits(
+    user_agent: UserAgent,
+    tls_config: ClientConfig,
+    limits: PoolLimits,
+) -> Result<NetworkService, ClientError> {
+    let client = HttpClient.with_tls_config(user_agent, tls_config)
+    .Ok(svc_create_service(client, tls_config, .None, limits, .None))
+}
+
+pub fn NetworkService.with_resolver_config(
+    user_agent: UserAgent,
+    tls_config: ClientConfig,
+    resolver_config: ResolverConfig,
+) -> Result<NetworkService, ClientError> {
+    let client = HttpClient.with_tls_config(user_agent, tls_config)
+    .Ok(svc_create_service(
+        client,
+        tls_config,
+        .Some(resolver_config.clone()),
+        PoolLimits.default(),
+        .None,
+    ))
+}
+
+pub fn NetworkService.with_configs(
+    user_agent: UserAgent,
+    tls_config: ClientConfig,
+    resolver_config: ResolverConfig,
+    limits: PoolLimits,
+) -> Result<NetworkService, ClientError> {
+    let client = HttpClient.with_tls_config(user_agent, tls_config)
+    .Ok(svc_create_service(
+        client,
+        tls_config,
+        .Some(resolver_config.clone()),
+        limits,
+        .None,
+    ))
+}
+
+pub fn NetworkService.with_disk_cache(
+    user_agent: UserAgent,
+    tls_config: ClientConfig,
+    dir: str,
+    max_memory_bytes: u64,
+    max_disk_bytes: u64,
+) -> Result<NetworkService, ClientError> needs { std.sys.Fs } {
+    let cache_path = std.path.join(dir, "cache.bin")
+    let hsts_dir = std.path.join(dir, "hsts")
+    let client = HttpClient.with_tls_config(user_agent, tls_config)
+    match HttpCache.load_from_path(cache_path) {
+        .Ok(cache) => {
+            client.cache = cache
+        }
+        .Err(msg) => {
+            let text: str = "load disk cache: "
+            text.push(msg)
+            return .Err(.Transport(text))
+        }
+    }
+    let mk_result = try std.sys.Fs.make_dir_all(hsts_dir)
+    match mk_result {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.Exists {
+                let text: str = "create disk cache directory: "
+                text.push(e.kind.message())
+                return .Err(.Transport(text))
+            }
+        }
+    }
+    let disk = DiskSettings {
+        dir: dir.clone()
+        cache_path: cache_path
+        hsts_dir: hsts_dir
+        max_memory_bytes: max_memory_bytes
+        max_disk_bytes: max_disk_bytes
+    }
+    .Ok(svc_create_service(
+        client,
+        tls_config,
+        .None,
+        PoolLimits.default(),
+        .Some(disk),
+    ))
+}
+
+pub fn NetworkService.disk_cache_dir(service: NetworkService) -> Option<str> {
+    match service.disk {
+        .Some(disk) => .Some(disk.dir.clone())
+        .None => .None
+    }
+}
+
+priv fn svc_hsts_partition_path(disk: DiskSettings, partition_raw: u64) -> str {
+    let name: str = ""
+    std.text.push_u64(mut name, partition_raw)
+    name.push(".bin")
+    std.path.join(disk.hsts_dir, name)
+}
+
+priv fn svc_now_unix() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 {
+        return 0
+    }
+    ns.to_u64() / 1_000_000_000
+}
+
+pub fn NetworkService.start(
+    mut service: NetworkService,
+    desc: RequestDescriptor,
+) -> Result<LoadId, ClientError> {
+    let id = LoadId.from_raw(service.next_id)
+    service.next_id = service.next_id.saturating_add(1)
+    let seq = service.next_seq
+    service.next_seq = service.next_seq.saturating_add(1)
+    let record = LoadRecord {
+        id: id
+        desc: desc.clone()
+        priority: desc.priority
+        seq: seq
+        credit: desc.initial_credit
+        paused: false
+        phase: LoadPhase.Queued
+        events: Vec.new<LoadEvent>()
+        pending_body: Vec.new<u8>()
+        body_offset: 0
+    }
+    service.loads.insert(id.raw, record)
+    service.queue.push(id, desc.priority, seq)
+    .Ok(id)
+}
+
+pub fn NetworkService.send(
+    mut service: NetworkService,
+    cmd: LoadCommand,
+) -> Result<(), ClientError> {
+    match cmd {
+        .Cancel(id) => service.cancel(id)
+        .SetPriority(id, priority) => service.set_priority(id, priority)
+        .Credit(id, bytes) => service.credit(id, bytes)
+        .Pause(id) => service.pause(id)
+    }
+}
+
+pub fn NetworkService.cancel(
+    mut service: NetworkService,
+    id: LoadId,
+) -> Result<(), ClientError> {
+    let record = match service.loads.lookup(id.raw) {
+        .Some(value) => value
+        .None => return .Err(.Transport("unknown load id"))
+    }
+    match record.phase {
+        .Done => return .Ok(()),
+        .Failed => return .Ok(()),
+        .Cancelled => return .Ok(()),
+        _ => {}
+    }
+    let _ = service.queue.remove(id)
+    record.phase = LoadPhase.Cancelled
+    record.pending_body = Vec.new<u8>()
+    record.body_offset = 0
+    record.events.push(LoadEvent.Failed { id: id, error: LoadError.Cancelled })
+    service.loads.insert(id.raw, record)
+    .Ok(())
+}
+
+pub fn NetworkService.set_priority(
+    mut service: NetworkService,
+    id: LoadId,
+    priority: RequestPriority,
+) -> Result<(), ClientError> {
+    let record = match service.loads.lookup(id.raw) {
+        .Some(value) => value
+        .None => return .Err(.Transport("unknown load id"))
+    }
+    record.priority = priority
+    record.desc.priority = priority
+    match record.phase {
+        .Queued => {
+            let _ = service.queue.update_priority(id, priority)
+        }
+        _ => {}
+    }
+    service.loads.insert(id.raw, record)
+    .Ok(())
+}
+
+pub fn NetworkService.credit(
+    mut service: NetworkService,
+    id: LoadId,
+    bytes: u64,
+) -> Result<(), ClientError> {
+    let record = match service.loads.lookup(id.raw) {
+        .Some(value) => value
+        .None => return .Err(.Transport("unknown load id"))
+    }
+    match record.phase {
+        .Done => return .Ok(()),
+        .Failed => return .Ok(()),
+        .Cancelled => return .Ok(()),
+        _ => {}
+    }
+    record.credit = record.credit.saturating_add(bytes)
+    if bytes > 0 {
+        record.paused = false
+    }
+    service.loads.insert(id.raw, record)
+    .Ok(())
+}
+
+pub fn NetworkService.pause(
+    mut service: NetworkService,
+    id: LoadId,
+) -> Result<(), ClientError> {
+    let record = match service.loads.lookup(id.raw) {
+        .Some(value) => value
+        .None => return .Err(.Transport("unknown load id"))
+    }
+    match record.phase {
+        .Done => return .Ok(()),
+        .Failed => return .Ok(()),
+        .Cancelled => return .Ok(()),
+        _ => {}
+    }
+    record.paused = true
+    service.loads.insert(id.raw, record)
+    .Ok(())
+}
+
+pub fn NetworkService.next_event(
+    mut service: NetworkService,
+    id: LoadId,
+) -> Option<LoadEvent> {
+    let record = match service.loads.lookup(id.raw) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if record.events.len() == 0 {
+        return .None
+    }
+    let first = record.events[0].clone()
+    let rest = Vec.new<LoadEvent>()
+    for i in 1..record.events.len() {
+        rest.push(record.events[i].clone())
+    }
+    let updated = record
+    updated.events = rest
+    service.loads.insert(id.raw, updated)
+    .Some(first)
+}
+
+pub fn NetworkService.drain_events(
+    mut service: NetworkService,
+    id: LoadId,
+) -> Vec<LoadEvent> {
+    let record = match service.loads.lookup(id.raw) {
+        .Some(value) => value
+        .None => return Vec.new<LoadEvent>()
+    }
+    let events = record.events.clone()
+    let updated = record
+    updated.events = Vec.new<LoadEvent>()
+    service.loads.insert(id.raw, updated)
+    events
+}
+
+pub fn NetworkService.active_loads(service: NetworkService) -> u64 {
+    let ids = service.loads.keys_view().to_vec()
+    let count: u64 = 0
+    for i in 0..ids.len() {
+        match service.loads.lookup(ids[i]) {
+            .Some(record) => {
+                match record.phase {
+                    .Queued => count += 1
+                    .Active => count += 1
+                    .Delivering => count += 1
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    count
+}
+
+pub fn NetworkService.poll_iterations(service: NetworkService) -> u64 {
+    service.poll_iterations
+}
+
+pub fn NetworkService.pool_stats(service: NetworkService) -> Result<PoolStats, ClientError> {
+    .Ok(service.pool.snapshot_stats())
+}
+
+pub fn NetworkService.resolver_stats(
+    service: NetworkService,
+) -> Result<(ResolverStats, u64), ClientError> {
+    .Ok((service.resolver.stats, service.resolver.cache_len()))
+}
+
+pub fn NetworkService.store_cookie(
+    mut service: NetworkService,
+    partition: ae.base.StoragePartitionId,
+    cookie: Cookie,
+    top_level_partition: Option<str>,
+    now_unix: u64,
+    from_secure_scheme: bool,
+) -> Result<(), ClientError> {
+    let raw = ae.base.StoragePartitionId.raw(partition)
+    let state = match service.partitions.lookup(raw) {
+        .Some(value) => value
+        .None => PartitionState.new()
+    }
+    state.cookies.store(cookie, top_level_partition, now_unix, from_secure_scheme)
+    service.partitions.insert(raw, state)
+    .Ok(())
+}
+
+pub fn NetworkService.select_cookies(
+    service: NetworkService,
+    partition: NetworkPartitionKey,
+    url: str,
+    client_origin: Option<ae.url.Origin>,
+    ancestor_frame_sites: Vec<ae.base.SiteKey>,
+    is_top_level_navigation: bool,
+    method: str,
+    now_unix: u64,
+) -> Result<Option<str>, ClientError> {
+    let parsed = match ae.url.Url.parse(url) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.InvalidUrl(std.text.show(e)))
+    }
+    let raw = ae.base.StoragePartitionId.raw(partition.storage_partition)
+    let store = match service.partitions.lookup(raw) {
+        .Some(state) => state.cookies
+        .None => CookieStore.default()
+    }
+    let secure = parsed.scheme() == "https"
+    let same_site = is_same_site_for_cookies(
+        partition,
+        client_origin,
+        ancestor_frame_sites,
+        parsed,
+    )
+    let target = svc_url_target(parsed)
+    let selection = CookieSelection {
+        include_credentials: true
+        is_top_level_navigation: is_top_level_navigation
+        method: method.clone()
+        host: parsed.hostname()
+        target: target
+        secure: secure
+        same_site_for_cookies: same_site
+        now_unix: now_unix
+    }
+    .Ok(select_cookie_header(store, partition, selection))
+}
+
+pub fn NetworkService.clear_partition(
+    mut service: NetworkService,
+    partition: NetworkPartitionKey,
+) -> Result<(), ClientError> {
+    let raw = ae.base.StoragePartitionId.raw(partition.storage_partition)
+    let state = match service.partitions.lookup(raw) {
+        .Some(value) => value
+        .None => PartitionState.new()
+    }
+    state.cookies.clear_all()
+    state.hsts = HstsStore.new()
+    service.partitions.insert(raw, state)
+    service.client.cache.clear_partition(partition)
+    let _ = service.pool.clear_partition(partition)
+    .Ok(())
+}
+
+pub fn NetworkService.persist(
+    mut service: NetworkService,
+    now_unix: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match service.disk {
+        .None => .Ok(())
+        .Some(_) => {
+            service.svc_save_cache_str()?
+            let ids = service.partitions.keys_view().to_vec()
+            for i in 0..ids.len() {
+                service.svc_persist_partition_str(ids[i], now_unix)?
+            }
+            .Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pump / dispatch / delivery.
+// ---------------------------------------------------------------------------
+
+pub fn NetworkService.pump(
+    mut service: NetworkService,
+) -> Result<u64, ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
+    let work: u64 = 0
+    let now_ns = std.sys.Clock.now()
+    service.pool.service_liveness(now_ns)
+    loop {
+        let next_id = match service.queue.pop_best() {
+            .Some(value) => value
+            .None => break
+        }
+        let record = match service.loads.lookup(next_id.raw) {
+            .Some(value) => value
+            .None => continue
+        }
+        if record.phase != LoadPhase.Queued {
+            continue
+        }
+        let desc = record.desc.clone()
+        let priority = record.priority
+        let result = service.svc_execute_load(next_id, desc, priority)
+        match result {
+            .Ok(pair) => {
+                let head = pair.0
+                let body = pair.1
+                let updated = match service.loads.lookup(next_id.raw) {
+                    .Some(value) => value
+                    .None => continue
+                }
+                updated.phase = LoadPhase.Delivering
+                updated.pending_body = body
+                updated.body_offset = 0
+                updated.events.push(LoadEvent.Head { id: next_id, head: head })
+                service.loads.insert(next_id.raw, updated)
+                work = work.saturating_add(1)
+            }
+            .Err(err) => {
+                let updated = match service.loads.lookup(next_id.raw) {
+                    .Some(value) => value
+                    .None => continue
+                }
+                updated.phase = LoadPhase.Failed
+                updated.events.push(LoadEvent.Failed {
+                    id: next_id
+                    error: LoadError.Client(err)
+                })
+                service.loads.insert(next_id.raw, updated)
+                work = work.saturating_add(1)
+            }
+        }
+    }
+    let delivered = service.svc_deliver_all()
+    work = work.saturating_add(delivered)
+    if work > 0 {
+        service.poll_iterations = service.poll_iterations.saturating_add(1)
+    }
+    .Ok(work)
+}
+
+priv fn NetworkService.svc_deliver_all(mut service: NetworkService) -> u64 {
+    let delivered: u64 = 0
+    let ids = service.loads.keys_view().to_vec()
+    ids.sort_by { a, b => a.cmp(b) }
+    for i in 0..ids.len() {
+        let record = match service.loads.lookup(ids[i]) {
+            .Some(value) => value
+            .None => continue
+        }
+        if record.phase != LoadPhase.Delivering || record.paused {
+            continue
+        }
+        let current = record
+        let changed = false
+        loop {
+            if current.phase != LoadPhase.Delivering || current.paused {
+                break
+            }
+            if current.body_offset >= current.pending_body.len() {
+                current.events.push(LoadEvent.End { id: current.id })
+                current.phase = LoadPhase.Done
+                current.pending_body = Vec.new<u8>()
+                delivered = delivered.saturating_add(1)
+                changed = true
+                break
+            }
+            if current.credit == 0 {
+                break
+            }
+            let remaining = current.pending_body.len() - current.body_offset
+            let take = remaining
+            if take > current.credit {
+                take = current.credit
+            }
+            if take > 65_536 {
+                take = 65_536
+            }
+            if take == 0 {
+                break
+            }
+            let chunk = current.pending_body.slice(
+                current.body_offset,
+                current.body_offset + take,
+            )
+            current.events.push(LoadEvent.Data { id: current.id, chunk: chunk })
+            current.body_offset += take
+            current.credit -= take
+            delivered = delivered.saturating_add(1)
+            changed = true
+        }
+        if changed {
+            service.loads.insert(ids[i], current)
+        }
+    }
+    delivered
+}
+
+priv fn svc_copy_partition(partition: NetworkPartitionKey) -> NetworkPartitionKey {
+    partition.clone()
+}
+
+priv fn svc_sat_add(a: u64, b: u64) -> u64 {
+    let max = 18_446_744_073_709_551_615
+    if a > max - b {
+        max
+    } else {
+        a + b
+    }
+}
+
+priv fn svc_url_target(url: ae.url.Url) -> str {
+    let mut_target = url.serialize_path()
+    if mut_target.is_empty() {
+        mut_target = "/"
+    }
+    match url.query() {
+        .Some(query) => {
+            mut_target.push("?")
+            mut_target.push(query)
+        }
+        .None => {}
+    }
+    mut_target
+}
+
+priv fn svc_strip_header(mut headers: Headers, name: str) {
+    match HeaderName.new(name) {
+        .Ok(value) => headers.remove(value)
+        .Err(_) => {}
+    }
+}
+
+priv fn svc_host_ips(host: str, port: u16) -> Vec<std.sys.IpAddr> {
+    let out = Vec.new<std.sys.IpAddr>()
+    let bare = host.clone()
+    if bare.len() >= 2 && bare.starts_with("[") && bare.ends_with("]") {
+        bare = bare[1..bare.len() - 1].clone()
+    }
+    match try std.sys.IpAddr.parse(bare) {
+        .Ok(ip) => {
+            out.push(ip)
+            return out
+        }
+        .Err(_) => {}
+    }
+    if std.text.eq_ignore_ascii_case(bare, "localhost") {
+        out.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])))
+        let v6 = std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        out.push(std.sys.IpAddr.V6(v6))
+    }
+    let _ = port
+    out
+}
+
+priv fn svc_hop_timeouts(
+    base: Timeouts,
+    deadline: Option<u64>,
+    now_ns: u64,
+) -> Timeouts {
+    match deadline {
+        .None => Timeouts {
+            connect: base.connect
+            read: base.read
+            write: base.write
+            total: base.total
+        }
+        .Some(value) => {
+            let remaining = if value <= now_ns { 1_000_000 } else { value - now_ns }
+            Timeouts {
+                connect: base.connect
+                read: base.read
+                write: base.write
+                total: .Some(std.time.Duration { ns: remaining.to_i64() })
+            }
+        }
+    }
+}
+
+priv fn NetworkService.svc_push_event(
+    mut service: NetworkService,
+    id: LoadId,
+    event: LoadEvent,
+) {
+    match service.loads.lookup(id.raw) {
+        .Some(record) => {
+            let updated = record
+            updated.events.push(event.clone())
+            service.loads.insert(id.raw, updated)
+        }
+        .None => {}
+    }
+}
+
+priv fn NetworkService.svc_ensure_partition(
+    mut service: NetworkService,
+    part_raw: u64,
+    now_unix: u64,
+) -> Result<(), ClientError> needs { std.sys.Fs } {
+    if service.partitions.lookup(part_raw).is_some() {
+        return .Ok(())
+    }
+    let state = PartitionState.new()
+    match service.disk.clone() {
+        .Some(disk) => {
+            let path = svc_hsts_partition_path(disk, part_raw)
+            match HstsStore.load_from_path(path, now_unix) {
+                .Ok(loaded) => state.hsts = loaded
+                .Err(msg) => {
+                    let text: str = "load disk HSTS: "
+                    text.push(msg)
+                    return .Err(.Transport(text))
+                }
+            }
+        }
+        .None => {}
+    }
+    service.partitions.insert(part_raw, state)
+    .Ok(())
+}
+
+priv fn NetworkService.svc_persist_partition_str(
+    service: NetworkService,
+    part_raw: u64,
+    now_unix: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match service.disk.clone() {
+        .None => .Ok(())
+        .Some(disk) => {
+            let state = match service.partitions.lookup(part_raw) {
+                .Some(value) => value
+                .None => return .Ok(())
+            }
+            let path = svc_hsts_partition_path(disk, part_raw)
+            state.hsts.save_to_path(path, now_unix)
+        }
+    }
+}
+
+priv fn NetworkService.svc_persist_partition(
+    service: NetworkService,
+    part_raw: u64,
+    now_unix: u64,
+) -> Result<(), ClientError> needs { std.sys.Fs } {
+    match service.svc_persist_partition_str(part_raw, now_unix) {
+        .Ok(_) => .Ok(())
+        .Err(msg) => {
+            let text: str = "save disk HSTS: "
+            text.push(msg)
+            .Err(.Transport(text))
+        }
+    }
+}
+
+priv fn NetworkService.svc_save_cache_str(
+    service: NetworkService,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match service.disk.clone() {
+        .None => .Ok(())
+        .Some(disk) => {
+            let cache = service.client.cache
+            let bytes = cache.encode()
+            if bytes.len() > disk.max_disk_bytes {
+                return .Err("disk cache budget exceeded")
+            }
+            cache.save_to_path(disk.cache_path)
+        }
+    }
+}
+
+priv fn NetworkService.svc_save_cache(
+    service: NetworkService,
+) -> Result<(), ClientError> needs { std.sys.Fs } {
+    match service.svc_save_cache_str() {
+        .Ok(_) => .Ok(())
+        .Err(msg) => {
+            let text: str = "save disk cache: "
+            text.push(msg)
+            .Err(.Transport(text))
+        }
+    }
+}
+
+priv fn NetworkService.svc_execute_load(
+    mut service: NetworkService,
+    id: LoadId,
+    desc: RequestDescriptor,
+    priority: RequestPriority,
+) -> Result<(ServiceResponseHead, Vec<u8>), ClientError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
+    let current_url = desc.url.clone()
+    let method = desc.method.clone()
+    let headers = desc.headers.clone()
+    let body = desc.body.clone()
+    let redirects: u8 = 0
+    let retries: u8 = 0
+    let disallow_coalescing = false
+    // RFC 9218: attach the Priority header unless the caller set one.
+    if priority != RequestPriority.default() && !headers.contains("priority") {
+        match ExtensiblePriority.new(priority.urgency, priority.incremental) {
+            .Some(parsed_priority) => {
+                let value = parsed_priority.serialize()
+                match headers.append_str("priority", value) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let deadline: Option<u64> = match desc.timeouts.total {
+        .Some(total) => {
+            let ns: u64 = if total.ns <= 0 { 0 } else { total.ns.to_u64() }
+            .Some(svc_sat_add(std.sys.Clock.now(), ns))
+        }
+        .None => .None
+    }
+    loop {
+        let now_ns = std.sys.Clock.now()
+        match deadline {
+            .Some(value) => {
+                if now_ns >= value {
+                    return .Err(.Timeout(TimeoutStage.Total))
+                }
+            }
+            .None => {}
+        }
+        let parsed_url = match ae.url.Url.parse(current_url) {
+            .Ok(value) => value
+            .Err(e) => return .Err(.InvalidUrl(std.text.show(e)))
+        }
+        let scheme: str = parsed_url.scheme().to_owned()
+        if scheme != "http" && scheme != "https" {
+            let msg: str = "unsupported scheme "
+            msg.push(scheme)
+            return .Err(.InvalidUrl(msg))
+        }
+        let host = parsed_url.hostname()
+        let port = match parsed_url.port_or_known_default() {
+            .Some(value) => value
+            .None => return .Err(.InvalidUrl("no port"))
+        }
+        let same_site = is_same_site_for_cookies(
+            desc.partition,
+            desc.client_origin,
+            desc.ancestor_frame_sites,
+            parsed_url,
+        )
+        let req = FetchRequest {
+            url: current_url.clone()
+            method: method.clone()
+            headers: headers.clone()
+            body: body.clone()
+            partition: svc_copy_partition(desc.partition)
+            include_credentials: desc.include_credentials
+            is_top_level_navigation: desc.is_top_level_navigation
+            same_site_for_cookies: same_site
+            redirect_mode: RedirectMode.Manual
+        }
+        let part_raw = ae.base.StoragePartitionId.raw(desc.partition.storage_partition)
+        let now_unix = svc_now_unix()
+        service.svc_ensure_partition(part_raw, now_unix)?
+        let state = match service.partitions.lookup(part_raw) {
+            .Some(value) => value
+            .None => PartitionState.new()
+        }
+        service.client.cookies = state.cookies.clone()
+        service.client.hsts = state.hsts.clone()
+        service.client.max_redirects = desc.max_redirects
+        service.client.timeouts = svc_hop_timeouts(desc.timeouts, deadline, now_ns)
+        let resolved_ips = svc_host_ips(host, port)
+        let key = PoolKey.new(
+            desc.partition,
+            scheme,
+            port,
+            desc.include_credentials,
+            .None,
+        )
+        let match_opt = service.pool.find_established_match(
+            key,
+            host,
+            resolved_ips.view_of(),
+            disallow_coalescing,
+        )
+        let fetch_result = service.client.fetch(req)
+        state.cookies = service.client.cookies.clone()
+        state.hsts = service.client.hsts.clone()
+        service.partitions.insert(part_raw, state)
+        let response = match fetch_result {
+            .Ok(value) => value
+            .Err(e) => return .Err(e)
+        }
+        let coalesced = match match_opt {
+            .Some(pair) => pair.1
+            .None => false
+        }
+        if should_retry_misdirected(
+            coalesced,
+            response.status,
+            retries,
+            service.pool.limits.max_stream_retries,
+        ) {
+            match match_opt {
+                .Some(pair) => {
+                    let _ = service.pool.disallow_host(pair.0, host)
+                }
+                .None => {}
+            }
+            service.pool.record_retry(RetryKind.Misdirected)
+            retries += 1
+            disallow_coalescing = true
+            continue
+        }
+        if response.protocol == NegotiatedProtocol.Http2 {
+            match match_opt {
+                .Some(pair) => {
+                    let _ = service.pool.open_stream(pair.0, pair.1, now_ns)?
+                    let _ = service.pool.close_stream(pair.0, now_ns)?
+                }
+                .None => {
+                    let cert = match service.client.last_peer_certificate.clone() {
+                        .Some(value) => value
+                        .None => Vec.new<u8>()
+                    }
+                    let conn_id = service.pool.register_h2_connection(
+                        key,
+                        host,
+                        resolved_ips,
+                        cert,
+                        now_ns,
+                    )?
+                    let _ = service.pool.open_stream(conn_id, false, now_ns)?
+                    let _ = service.pool.close_stream(conn_id, now_ns)?
+                }
+            }
+        } else {
+            service.pool.note_handshake_attempt()
+        }
+        if (response.status == 301 || response.status == 302 || response.status == 303
+            || response.status == 307 || response.status == 308)
+        {
+            let location_opt: Option<str> = match response.headers.get("location") {
+                .Some(value) => value.as_str()
+                .None => .None
+            }
+            match location_opt {
+                .Some(location) => {
+                    match desc.redirect_mode {
+                        .Error => {
+                            return .Err(.Transport(
+                                "redirect blocked by redirect mode 'error'",
+                            ))
+                        }
+                        .Manual => {
+                            // Return the raw redirect response without following.
+                        }
+                        .Follow => {
+                            if redirects >= desc.max_redirects {
+                                return .Err(.RedirectLimit)
+                            }
+                            let next = match ae.url.Url.parse_with_base(
+                                location,
+                                .Some(parsed_url.clone()),
+                            ) {
+                                .Ok(value) => value
+                                .Err(e) => return .Err(.InvalidUrl(std.text.show(e)))
+                            }
+                            let next_scheme: str = next.scheme().to_owned()
+                            if next_scheme != "http" && next_scheme != "https" {
+                                let msg: str = "unsupported redirect scheme "
+                                msg.push(next_scheme)
+                                return .Err(.InvalidUrl(msg))
+                            }
+                            let next_clean = next.serialize(true)
+                            service.svc_push_event(id, LoadEvent.Redirect {
+                                id: id
+                                status: response.status
+                                location: location
+                                next_url: next_clean.clone()
+                            })
+                            if parsed_url.origin() != next.origin() {
+                                svc_strip_header(mut headers, "authorization")
+                                svc_strip_header(mut headers, "proxy-authorization")
+                                svc_strip_header(mut headers, "cookie")
+                            }
+                            svc_strip_header(mut headers, "if-none-match")
+                            svc_strip_header(mut headers, "if-modified-since")
+                            let rewrite = (response.status == 303
+                                && !(method == "GET" || method == "HEAD"))
+                                || ((response.status == 301 || response.status == 302)
+                                    && method == "POST")
+                            if rewrite {
+                                method = "GET"
+                                body = Vec.new<u8>()
+                                svc_strip_header(mut headers, "content-encoding")
+                                svc_strip_header(mut headers, "content-language")
+                                svc_strip_header(mut headers, "content-location")
+                                svc_strip_header(mut headers, "content-type")
+                                svc_strip_header(mut headers, "content-length")
+                            }
+                            redirects += 1
+                            current_url = next_clean
+                            continue
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        if service.disk.is_some() {
+            service.svc_persist_partition(part_raw, now_unix)?
+            service.svc_save_cache()?
+        }
+        let head = ServiceResponseHead {
+            url: response.url.clone()
+            status: response.status
+            status_text: response.status_text.clone()
+            headers: response.headers.clone()
+            protocol: response.protocol
+            from_cache: response.from_cache
+        }
+        return .Ok((head, response.body.clone()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resolver host API.
+// ---------------------------------------------------------------------------
+
+pub fn NetworkService.resolve_host(
+    mut service: NetworkService,
+    partition: ae.base.StoragePartitionId,
+    host: str,
+    port: u16,
+    scheme: str,
+) -> Result<Vec<ConnectionCandidate>, ClientError>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let now_ns = std.sys.Clock.now()
+    let probe_id = LoadId.from_raw(0)
+    let dispatch = service.resolver.lookup_or_enqueue(
+        probe_id,
+        partition,
+        host,
+        port,
+        scheme,
+        now_ns,
+    )?
+    match dispatch {
+        .Ready(candidates) => return .Ok(candidates),
+        .CachedNegative => return .Err(.Transport("DNS lookup returned no addresses")),
+        .Pending => {}
+    }
+    let response_opt: Option<DnsResponse> = match service.resolver_config.clone() {
+        .Some(config) => {
+            match resolve_with_config_options(
+                config.transport,
+                config.endpoint,
+                host,
+                config.timeout,
+                service.tls_config.clone(),
+                ResolverOptions.new(),
+            ) {
+                .Ok(addresses) => {
+                    let resp = DnsResponse.empty()
+                    resp.min_ttl = 60
+                    for i in 0..addresses.len() {
+                        match addresses[i] {
+                            .V4(addr) => resp.ipv4.push(addr)
+                            .V6(addr) => resp.ipv6.push(addr)
+                        }
+                    }
+                    if resp.ipv4.len() == 0 && resp.ipv6.len() == 0 {
+                        .None
+                    } else {
+                        .Some(resp)
+                    }
+                }
+                .Err(e) => {
+                    let _ = service.resolver.fail_lookup(partition, host)
+                    return .Err(.Transport(std.text.show(e)))
+                }
+            }
+        }
+        .None => {
+            let texts = std.sys.Dns.resolve(host) catch {
+                e => {
+                    let msg: str = "resolve "
+                    msg.push(host)
+                    msg.push(": ")
+                    msg.push(std.text.show(e))
+                    return .Err(.Transport(msg))
+                }
+            }
+            let resp = DnsResponse.empty()
+            resp.min_ttl = 60
+            for i in 0..texts.len() {
+                match try std.sys.IpAddr.parse(texts[i]) {
+                    .Ok(ip) => {
+                        match ip {
+                            .V4(addr) => resp.ipv4.push(addr)
+                            .V6(addr) => resp.ipv6.push(addr)
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            if resp.ipv4.len() == 0 && resp.ipv6.len() == 0 {
+                .None
+            } else {
+                .Some(resp)
+            }
+        }
+    }
+    let completed = service.resolver.complete_lookup(
+        partition,
+        host,
+        response_opt,
+        now_ns,
+    )
+    for i in 0..completed.len() {
+        if completed[i].load_id == probe_id
+            && completed[i].port == port
+            && completed[i].scheme == scheme
+        {
+            if completed[i].candidates.len() == 0 {
+                return .Err(.Transport("DNS lookup returned no addresses"))
+            }
+            return .Ok(completed[i].candidates.clone())
+        }
+    }
+    .Err(.Transport("DNS lookup did not complete"))
+}
