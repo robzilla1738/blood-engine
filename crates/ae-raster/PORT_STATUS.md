@@ -143,3 +143,91 @@ Added `svg.blood` (namespace `ae.raster`) with bounded premultiplied sRGB
   and turbulence/convolve locally).
 - The fast tiled rasterizer/analytic AA SVG path coverage from upstream
   `cpu/analytic.rs`/`tile.rs` is not wired to SVG surfaces.
+
+## R19 fast CPU rasterizer + R20a shader corpus (T220)
+
+Ported the feasible pure/deterministic R19 and R20a deltas from Rust
+`80d9660b` without touching the Rust tree or `ae-testing`:
+
+- `format.blood`: `PixelFormat` (`Rgba8` 4 B/px, `RgbaF16` 8 B/px,
+  `RgbaF32` 16 B/px) with `bytes_per_pixel`/`name`, `RgbaF16`/`Rgba8Premul`
+  pack/unpack, IEEE 754 binary16 conversions (`f32_to_f16`/`f16_to_f32` via
+  `std.f32.to_f16`/`std.f16`), and `CompactSurface` backed by real
+  compact byte storage with `byte_len`, `write_span`, and `to_rgba8_image`.
+- `analytic.blood`: fixed-point 1/1024 signed-area scanline edge integrator
+  ported from `cpu/analytic.rs` — `FixedPath` (origin-relative snap + flatten),
+  `pixel_bounds`, `AnalyticScratch`, `analytic_rows`,
+  `visit_analytic_rows`, and `analytic_coverage_at`, with non-zero and
+  even-odd fill rules and fractional clip handling.
+- `simd.blood`: `SimdBackend` (`Scalar`/`Neon`/`Sse42`/`Avx2`) with
+  `name`/`uses_wide_lanes`, deterministic `detect()` (Blood exposes no CPUID
+  service, so `Scalar` is selected), and scalar/4-pixel-chunk-equivalent
+  `blend_uniform_srgb_row` / `blend_uniform_srgb_cov_row` loops that are
+  bit-identical across profiles.
+- `fast.blood`: `FastRasterOptions` (`tile_size` 16..=512 validation,
+  `threads`, `format`, `simd`, `analytic_aa`), `FastCpuRasterizer`
+  (`new`/`with_options`/`options`), `rasterize`, `rasterize_compact`,
+  `rasterize_sprite_surface`, and `SrgbSpriteSurface`
+  (`from_premul`/`approx_bytes`/`crop`). Tiles bound the conversion work and
+  the deterministic worker model processes at most `threads` tiles per batch
+  without spawning OS threads or using unsafe code, so output is byte-identical
+  across thread counts, tile cuts, and SIMD profiles.
+- `cpu.blood`: factored `rasterize_scene_premul(scene, analytic_aa)` and
+  `quantize_premul_to_rgba8`; `analytic_aa = true` routes `FillPath`,
+  `LinearGradientPath`, and `EndClipLayer` through exact analytic coverage
+  while every other command keeps the canonical 8×8 oracle path.
+- `gpu_shaders.blood`: ported all 12 closed-list R20a WGSL shader sources from
+  `gpu.rs` (`TIER_A_WGSL`, `STRIP_RENDER_WGSL`, `WGSL_SRGB_HELPERS`, and the ten
+  `CS_*_BODY` compute bodies with `with_helpers`). The `ae-shader` Blood
+  frontends parse all 12 to MSL and SPIR-V and self-validate the SPIR-V.
+
+Tests added (14 new raster tests; `ae-raster` now 86 tests):
+`f16_roundtrip_handles_specials_and_normals`,
+`compact surface reports format byte length and quantizes`,
+`analytic_aa_is_strictly_closer_to_exact_than_8x8_oracle`,
+`analytic_handles_even_odd_fractional_clip_and_invariance`,
+`simd_backend_names_and_bulk_blend_match_scalar`,
+`fast_matches_oracle_within_1_lsb_across_formats_and_tiles`,
+`fast_is_byte_identical_across_threads_and_simd_backends`,
+`analytic_handles_even_odd_fractional_clip_and_alpha_mask`,
+`cross_tile_blur_and_backdrop_filter_match_oracle_exactly`,
+`a_blur_elsewhere_leaves_other_edges_unchanged`,
+`coverage_is_invariant_under_whole_pixel_moves_and_tile_cuts`,
+`sprite_surface_quantizes_to_the_rasterized_image`,
+`fast_rejects_invalid_tile_size`, and
+`all_closed_list_wgsl_shaders_compile_to_msl_and_spirv`.
+Rust `80d9660b` has 70 `#[test]` attributes in `crates/ae-raster`
+(`src/cpu/tests.rs` 28, `src/cpu/tests_fast.rs` 10, `src/cpu/tests_lines.rs` 4,
+`src/gpu.rs` 4, `tests/gpu_diff.rs` 4, `tests/projected_image.rs` 4,
+`src/glyph.rs` 11, `src/color.rs` 4, `src/geometry.rs` 3, `src/path.rs` 1,
+`src/cpu/projected.rs` 1); Blood `ae-raster` now runs 86 test declarations
+including its R15/R16/R17/R19 suites.
+
+### R19/R20a remaining gaps (exact)
+
+- **True tile-local execution/culling:** `FastCpuRasterizer` rasterizes the
+  scene through the reference/analytic premultiplied pipeline and then runs a
+  bounded tile conversion schedule; upstream's `PreparedScene` per-tile command
+  bins, opaque `Occlusion` plane skipping, tile-local layer bounds, and
+  single-surface effect fallback (`has_cross_tile_effect` + `render_whole`) are
+  not ported.
+- **OS thread parallelism:** no `std::thread`/`std.tasks` worker pool is used;
+  the worker count only bounds deterministic tile batches. `threads = 0`
+  resolves to one worker instead of `available_parallelism()`.
+- **Hardware SIMD/CPUID:** `SimdBackend.detect()` returns `Scalar`; NEON/SSE/AVX
+  intrinsics and runtime feature detection are not exposed in Blood. Wide
+  profiles run equivalent 4-pixel Blood loops.
+- **Decoration line command tests:** upstream `cpu/tests_lines.rs` exercises
+  `Decoration`/`LineSet`/`TextLines`, which the Blood `scene.blood` display
+  command model does not have; not ported.
+- **R20a GPU raster core:** the shader corpus now parses and emits MSL/SPIR-V,
+  but the upstream `HybridRasterizer` retained `GpuTarget`, AOT pipeline
+  creation for all 12 pipelines, instanced strip render pass, GPU glyph atlas,
+  compute strip/gradient-path/glyph/image/layer/filter/blur passes, retained
+  target readback, and `live_metal_all_display_commands_match_cpu_within_one_lsb`
+  live Metal parity test are not ported. Blood `HybridRasterizer` remains the
+  older Tier A/Tier B path.
+- **Bench configurations:** `raster_bench` configuration additions were not
+  placed in `ae-testing` (owned by T214); compact-format/SIMD/tile options are
+  exposed through `FastRasterOptions` in `ae-raster` for future bench wiring.
+- **GPU projected images / SVG fast paths** remain as described above.

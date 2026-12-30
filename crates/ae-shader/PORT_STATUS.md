@@ -46,3 +46,26 @@ Blood 0.0.26 edition of the Rust crate `crates/ae-shader`
   (`ae-shader`/`ae-gpu`/`ae-paint`/`ae-raster`) passed 199/199 picked tests;
   generated WGSL compute/render and GLSL vertex/fragment SPIR-V validated with
   `spirv-val --target-env vulkan1.2`.
+
+## T220 upstream 80d9660b emission fixes
+
+- `msl.blood`: helper parameter names that shadow module globals are now
+  excluded from the global-reference scan (`visible_globals`), so the MSL
+  emitter no longer appends duplicate shadowed global parameters. Test:
+  `helper_param_shadowing_global_is_not_duplicated`.
+- `spirv.blood`: immutable struct `let` bindings are stored as SSA values
+  (`LocalSlot.ssa_value`) instead of creating `OpVariable Function` entries
+  that violate VUID-StandaloneSpirv-None-10684; `For`/`While` conditions are
+  evaluated in a dedicated check block after `OpLoopMerge` so the merge
+  instruction immediately precedes the branch even for short-circuit
+  conditions; GLSL extended-instruction scalar operands are coerced/splatted
+  to vector result shapes. Tests:
+  `spirv_struct_let_avoids_function_variable_and_loop_merges_precede_branch`,
+  `spirv_scalar_ext_operands_splat_to_vector_result`.
+- Test status: `ae-shader` now 19 tests (14 Rust reference tests + 2 T141
+  regressions + 3 T220 regressions), all passing; `blood lint crates/ae-shader`
+  has no findings in edited files.
+- Remaining gaps unchanged: MSL is not compiled/executed inside `ae-shader`,
+  SPIR-V execution is only exercised through `ae-gpu`, GLSL remains ES 3.00
+  vertex/fragment only, and `validate_spirv` is an in-tree structural validator
+  rather than full `spirv-val`.
