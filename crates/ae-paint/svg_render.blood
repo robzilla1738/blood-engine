@@ -1,0 +1,1364 @@
+namespace ae.paint
+
+// Software SVG draw rasterizer for the R17 single geometry pipeline.
+//
+// Spec: SVG 2 §§9–14, CSS Masking 1 §§2, 5, and 7, and Filter Effects 1 §§5
+// and 8–10. New `Path`, `Image`, and `Group` draws are evaluated into a
+// bounded premultiplied surface shared with `ae.raster`'s SVG filter
+// primitives, then emitted as one clipped image item.
+
+/// Maximum aggregate SVG software surface pixels per display-list build.
+priv const SVG_RENDER_MAX_PIXELS: u64 = 16 * 1024 * 1024
+
+/// One flattened subpath in device (surface-local) coordinates.
+priv struct SvgRenderSubpath {
+    priv points: Vec<(f64, f64)>
+    priv closed: bool
+}
+
+priv fn svg_render_limit() -> u64 {
+    SVG_RENDER_MAX_PIXELS
+}
+
+priv fn svg_render_rgba(color: ae.css.Rgba, opacity: f64) -> [f32; 4] {
+    [
+        color.r
+        color.g
+        color.b
+        (color.a.to_f64() * opacity).clamp(0.0, 1.0).to_f32()
+    ]
+}
+
+priv fn svg_render_decode_channel(u: f32, linear: bool) -> f64 {
+    if linear {
+        ae.css.srgb_to_linear(u.to_f64())
+    } else {
+        u.to_f64()
+    }
+}
+
+priv fn svg_render_encode_channel(value: f64, linear: bool) -> f32 {
+    let encoded = if linear { ae.css.linear_to_srgb(value) } else { value }
+    encoded.to_f32()
+}
+
+priv fn svg_render_gradient_stops(
+    stops: Vec<(f64, ae.css.Rgba)>,
+    t: f64,
+    linear: bool,
+) -> [f32; 4] {
+    if stops.len() == 0 {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let end: u64 = 0
+    while end < stops.len() && stops[end].0 <= t {
+        end += 1
+    }
+    if end >= stops.len() {
+        let c = stops[stops.len() - 1].1
+        return [c.r, c.g, c.b, c.a]
+    }
+    if end == 0 {
+        let c = stops[0].1
+        return [c.r, c.g, c.b, c.a]
+    }
+    let from = stops[end - 1].0
+    let to = stops[end].0
+    let f = if to > from { (t - from) / (to - from) } else { 1.0 }
+    let a = stops[end - 1].1
+    let b = stops[end].1
+    let r = svg_render_encode_channel(
+        svg_render_decode_channel(a.r, linear) * (1.0 - f)
+            + svg_render_decode_channel(b.r, linear) * f,
+        linear,
+    )
+    let g = svg_render_encode_channel(
+        svg_render_decode_channel(a.g, linear) * (1.0 - f)
+            + svg_render_decode_channel(b.g, linear) * f,
+        linear,
+    )
+    let bl = svg_render_encode_channel(
+        svg_render_decode_channel(a.b, linear) * (1.0 - f)
+            + svg_render_decode_channel(b.b, linear) * f,
+        linear,
+    )
+    [r, g, bl, (a.a.to_f64() + (b.a.to_f64() - a.a.to_f64()) * f).to_f32()]
+}
+
+priv fn svg_render_spread(t: f64, spread: ae.layout.SvgSpread) -> f64 {
+    match spread {
+        .Pad => std.f64.clamp(t, 0.0, 1.0)
+        .Repeat => std.f64.rem_euclid(t, 1.0)
+        .Reflect => 1.0 - std.f64.abs(std.f64.rem_euclid(t, 2.0) - 1.0)
+    }
+}
+
+priv fn svg_render_linear_color(grad: ae.layout.SvgLinearGradient, x: f64, y: f64) -> [f32; 4] {
+    let u = grad.units
+    if u.scale_x == 0.0 || u.scale_y == 0.0 {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let gx = (x - u.translate_x) / u.scale_x
+    let gy = (y - u.translate_y) / u.scale_y
+    let dx = grad.end[0] - grad.start[0]
+    let dy = grad.end[1] - grad.start[1]
+    let len_sq = dx * dx + dy * dy
+    if len_sq == 0.0 {
+        return svg_render_gradient_stops(grad.stops, 0.0, grad.linear_rgb)
+    }
+    let raw = ((gx - grad.start[0]) * dx + (gy - grad.start[1]) * dy) / len_sq
+    let t = svg_render_spread(raw, grad.spread)
+    svg_render_gradient_stops(grad.stops, t, grad.linear_rgb)
+}
+
+priv fn svg_render_radial_color(
+    grad: ae.layout.SvgRadialGradient,
+    x: f64,
+    y: f64,
+) -> [f32; 4] {
+    if grad.rx == 0.0 || grad.ry == 0.0 {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let dx = (x - grad.cx) / grad.rx
+    let dy = (y - grad.cy) / grad.ry
+    let raw = std.f64.hypot(dx, dy)
+    let t = svg_render_spread(raw, grad.spread)
+    svg_render_gradient_stops(grad.stops, t, grad.linear_rgb)
+}
+
+priv fn svg_render_sample_paint(paint: ae.layout.SvgPaint, x: f64, y: f64) -> [f32; 4] {
+    match paint {
+        .Solid(color) => [color.r, color.g, color.b, color.a]
+        .Linear(grad) => svg_render_linear_color(grad, x, y)
+    }
+}
+
+priv fn svg_render_sample(
+    fill: Option<(ae.layout.SvgPaint, ae.layout.SvgFillRule, f64)>,
+    radial: Option<(ae.layout.SvgRadialGradient, ae.layout.SvgFillRule, f64)>,
+    x: f64,
+    y: f64,
+) -> [f32; 4] {
+    match fill {
+        .Some(pack) => {
+            let c = svg_render_sample_paint(pack.0, x, y)
+            [c[0], c[1], c[2], (c[3].to_f64() * pack.2).clamp(0.0, 1.0).to_f32()]
+        }
+        .None => match radial {
+            .Some(pack) => {
+                let c = svg_render_radial_color(pack.0, x, y)
+                [c[0], c[1], c[2], (c[3].to_f64() * pack.2).clamp(0.0, 1.0).to_f32()]
+            }
+            .None => [0.0, 0.0, 0.0, 0.0]
+        }
+    }
+}
+
+priv fn svg_render_map_point(p: [f64; 2], tx: [f64; 6]) -> (f64, f64) {
+    (tx[0] * p[0] + tx[2] * p[1] + tx[4], tx[1] * p[0] + tx[3] * p[1] + tx[5])
+}
+
+priv fn svg_render_flatten_subpaths(
+    ops: Vec<ae.layout.SvgPathOp>,
+    tx: [f64; 6],
+) -> Vec<SvgRenderSubpath> {
+    let subpaths: Vec<SvgRenderSubpath> = []
+    let current: Vec<(f64, f64)> = []
+    let cur: (f64, f64) = (0.0, 0.0)
+    let start: (f64, f64) = (0.0, 0.0)
+    let open = false
+    for op in ops {
+        match op {
+            .MoveTo(p) => {
+                if open && current.len() > 0 {
+                    subpaths.push(SvgRenderSubpath { points: std.mem.take(mut current), closed: false })
+                }
+                let q = svg_render_map_point(p, tx)
+                current.push(q)
+                cur = q
+                start = q
+                open = true
+            }
+            .LineTo(p) => {
+                if !open {
+                    continue
+                }
+                let q = svg_render_map_point(p, tx)
+                current.push(q)
+                cur = q
+            }
+            .QuadTo { c, end } => {
+                if !open {
+                    continue
+                }
+                let ctrl = svg_render_map_point(c, tx)
+                let q = svg_render_map_point(end, tx)
+                let steps: u64 = 16
+                for i in 1..=steps {
+                    let t = i.to_f64() / steps.to_f64()
+                    let mt = 1.0 - t
+                    let x = mt * mt * cur.0 + 2.0 * mt * t * ctrl.0 + t * t * q.0
+                    let y = mt * mt * cur.1 + 2.0 * mt * t * ctrl.1 + t * t * q.1
+                    current.push((x, y))
+                }
+                cur = q
+            }
+            .CubicTo { c1, c2, end } => {
+                if !open {
+                    continue
+                }
+                let a = svg_render_map_point(c1, tx)
+                let b = svg_render_map_point(c2, tx)
+                let q = svg_render_map_point(end, tx)
+                let steps: u64 = 24
+                for i in 1..=steps {
+                    let t = i.to_f64() / steps.to_f64()
+                    let mt = 1.0 - t
+                    let x = mt * mt * mt * cur.0
+                        + 3.0 * mt * mt * t * a.0
+                        + 3.0 * mt * t * t * b.0
+                        + t * t * t * q.0
+                    let y = mt * mt * mt * cur.1
+                        + 3.0 * mt * mt * t * a.1
+                        + 3.0 * mt * t * t * b.1
+                        + t * t * t * q.1
+                    current.push((x, y))
+                }
+                cur = q
+            }
+            .Close => {
+                if open && current.len() > 0 {
+                    current.push(start)
+                    subpaths.push(SvgRenderSubpath { points: std.mem.take(mut current), closed: true })
+                    cur = start
+                    open = false
+                }
+            }
+        }
+    }
+    if open && current.len() > 0 {
+        subpaths.push(SvgRenderSubpath { points: current, closed: false })
+    }
+    subpaths
+}
+
+priv fn svg_render_subpath_bounds(
+    subpaths: Vec<SvgRenderSubpath>,
+) -> Option<(f64, f64, f64, f64)> {
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = 0.0 - std.f64.INFINITY
+    let max_y = 0.0 - std.f64.INFINITY
+    let any = false
+    for sub in subpaths {
+        for p in sub.points {
+            min_x = std.f64.min(min_x, p.0)
+            min_y = std.f64.min(min_y, p.1)
+            max_x = std.f64.max(max_x, p.0)
+            max_y = std.f64.max(max_y, p.1)
+            any = true
+        }
+    }
+    if any && std.f64.is_finite(min_x) && std.f64.is_finite(max_x) {
+        Option.Some((min_x, min_y, max_x, max_y))
+    } else {
+        Option.None
+    }
+}
+
+priv fn svg_render_path_object(subpaths: Vec<SvgRenderSubpath>) -> Option<ae.raster.Path> {
+    let builder = ae.raster.Path.builder()
+    for sub in subpaths {
+        if sub.points.len() == 0 {
+            continue
+        }
+        let first = sub.points[0]
+        match builder.move_to(first.0.to_f32(), first.1.to_f32()) {
+            .Ok(_) => {}
+            .Err(_) => return Option.None
+        }
+        for i in 1..sub.points.len() {
+            let p = sub.points[i]
+            match builder.line_to(p.0.to_f32(), p.1.to_f32()) {
+                .Ok(_) => {}
+                .Err(_) => return Option.None
+            }
+        }
+        if sub.closed {
+            builder.close()
+        }
+    }
+    Option.Some(builder.finish())
+}
+
+priv fn svg_render_fill_path(
+    mut surface: ae.raster.SvgSurface,
+    draw: ae.layout.SvgPathDraw,
+    subpaths: Vec<SvgRenderSubpath>,
+) {
+    let fill_rule = match draw.fill {
+        .Some(pack) => pack.1
+        .None => match draw.radial_fill {
+            .Some(pack) => pack.1
+            .None => return
+        }
+    }
+    let .Some(bounds) = svg_render_subpath_bounds(subpaths) else { return }
+    let x0 = std.f64.max(std.f64.floor(bounds.0), 0.0).to_u64()
+    let y0 = std.f64.max(std.f64.floor(bounds.1), 0.0).to_u64()
+    let x1 = std.f64.min(std.f64.ceil(bounds.2), surface.width.to_f64()).to_u64()
+    let y1 = std.f64.min(std.f64.ceil(bounds.3), surface.height.to_f64()).to_u64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let path_opt = svg_render_path_object(subpaths)
+    let .Some(path) = path_opt else { return }
+    let segments_opt: Option<Vec<ae.raster.LineSegment>> = match path.flatten(0.25f32) {
+        .Ok(value) => Option.Some(value)
+        .Err(_) => Option.None
+    }
+    let .Some(segments) = segments_opt else { return }
+    let rule = if fill_rule == ae.layout.SvgFillRule.EvenOdd {
+        ae.raster.FillRule.EvenOdd
+    } else {
+        ae.raster.FillRule.NonZero
+    }
+    for row in y0..y1 {
+        let y = row.to_f64() + 0.5
+        for col in x0..x1 {
+            let x = col.to_f64() + 0.5
+            if ae.raster.sample_is_filled(x.to_f32(), y.to_f32(), segments, rule) {
+                let color = svg_render_sample(draw.fill, draw.radial_fill, x, y)
+                if color[3] > 0.0 {
+                    ae.raster.svg_surface_over_pixel(mut surface, col.to_u32(), row.to_u32(), color)
+                }
+            }
+        }
+    }
+}
+
+priv fn svg_render_point_segment_distance(
+    px: f64,
+    py: f64,
+    a: (f64, f64),
+    b: (f64, f64),
+) -> f64 {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-12 {
+        return std.f64.hypot(px - a.0, py - a.1)
+    }
+    let t = std.f64.clamp(((px - a.0) * dx + (py - a.1) * dy) / len_sq, 0.0, 1.0)
+    std.f64.hypot(px - (a.0 + dx * t), py - (a.1 + dy * t))
+}
+
+priv fn svg_render_polyline_length(points: Vec<(f64, f64)>) -> f64 {
+    let total = 0.0
+    for i in 1..points.len() {
+        total += std.f64.hypot(points[i].0 - points[i - 1].0, points[i].1 - points[i - 1].1)
+    }
+    total
+}
+
+priv fn svg_render_dash_runs(
+    points: Vec<(f64, f64)>,
+    dashes: Vec<f64>,
+    offset: f64,
+    length_scale: f64,
+) -> Vec<(f64, f64)> {
+    let runs: Vec<(f64, f64)> = []
+    if points.len() < 2 {
+        return runs
+    }
+    if dashes.len() == 0 {
+        for i in 1..points.len() {
+            runs.push((points[i - 1].0, points[i - 1].1))
+            runs.push((points[i].0, points[i].1))
+        }
+        return runs
+    }
+    let pattern: Vec<f64> = []
+    for d in dashes {
+        pattern.push(d * length_scale)
+    }
+    let pattern_sum = 0.0
+    for d in pattern {
+        pattern_sum += d
+    }
+    if pattern_sum <= 0.0 {
+        return runs
+    }
+    let phase = std.f64.rem_euclid(offset * length_scale, pattern_sum)
+    let index: u64 = 0
+    let remaining = pattern[0]
+    while phase > 0.0 {
+        if phase >= remaining {
+            phase -= remaining
+            index = (index + 1) % pattern.len()
+            remaining = pattern[index]
+        } else {
+            remaining -= phase
+            phase = 0.0
+        }
+    }
+    let drawing = index % 2 == 0
+    let pattern_index = index
+    for i in 1..points.len() {
+        let a = points[i - 1]
+        let b = points[i]
+        let seg_len = std.f64.hypot(b.0 - a.0, b.1 - a.1)
+        if seg_len <= 1e-9 {
+            continue
+        }
+        let consumed = 0.0
+        while consumed < seg_len {
+            let step = std.f64.min(remaining, seg_len - consumed)
+            let t0 = consumed / seg_len
+            let t1 = (consumed + step) / seg_len
+            if drawing {
+                runs.push((
+                    a.0 + (b.0 - a.0) * t0,
+                    a.1 + (b.1 - a.1) * t0,
+                ))
+                runs.push((
+                    a.0 + (b.0 - a.0) * t1,
+                    a.1 + (b.1 - a.1) * t1,
+                ))
+            }
+            consumed += step
+            remaining -= step
+            if remaining <= 1e-9 {
+                pattern_index = (pattern_index + 1) % pattern.len()
+                drawing = pattern_index % 2 == 0
+                remaining = pattern[pattern_index]
+            }
+        }
+    }
+    runs
+}
+
+priv fn svg_render_stroke_path(
+    mut surface: ae.raster.SvgSurface,
+    draw: ae.layout.SvgPathDraw,
+    subpaths: Vec<SvgRenderSubpath>,
+) {
+    let .Some(stroke) = draw.stroke else { return }
+    if stroke.width <= 0.0 {
+        return
+    }
+    let tx = draw.transform
+    let scale = if stroke.non_scaling {
+        1.0
+    } else {
+        std.f64.max(
+            std.f64.hypot(tx[0], tx[1]),
+            std.f64.hypot(tx[2], tx[3]),
+        )
+    }
+    let stroke_width = stroke.width * scale
+    if stroke_width <= 0.0 {
+        return
+    }
+    let half = stroke_width * 0.5
+    let join_reach = if stroke.line_join == ae.layout.SvgLineJoin.Miter {
+        half * stroke.miter_limit
+    } else {
+        half
+    }
+    let bounds_opt = svg_render_subpath_bounds(subpaths)
+    let .Some(bounds) = bounds_opt else { return }
+    let reach = std.f64.max(join_reach, half)
+    let x0 = std.f64.max(std.f64.floor(bounds.0 - reach), 0.0).to_u64()
+    let y0 = std.f64.max(std.f64.floor(bounds.1 - reach), 0.0).to_u64()
+    let x1 = std.f64.min(std.f64.ceil(bounds.2 + reach), surface.width.to_f64()).to_u64()
+    let y1 = std.f64.min(std.f64.ceil(bounds.3 + reach), surface.height.to_f64()).to_u64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let length_scale: f64 = 1.0
+    match stroke.path_length {
+        .Some(author_length) => {
+            if author_length > 0.0 {
+                let computed = 0.0
+                for sub in subpaths.clone() {
+                    let sub_len = svg_render_polyline_length(sub.points) * scale
+                    computed += sub_len
+                }
+                if computed > 0.0 {
+                    length_scale = computed / author_length
+                }
+            }
+        }
+        .None => {}
+    }
+    let runs: Vec<(f64, f64)> = []
+    for sub in subpaths {
+        let scaled_points: Vec<(f64, f64)> = sub.points
+        let piece = svg_render_dash_runs(
+            scaled_points
+            ,
+            stroke.dash_array,
+            stroke.dash_offset,
+            length_scale * scale,
+        )
+        for pair in piece {
+            runs.push(pair)
+        }
+    }
+    if runs.len() < 2 {
+        return
+    }
+    let cap = stroke.line_cap
+    let join = stroke.line_join
+    let color_base: Option<ae.layout.SvgRadialGradient> = match stroke.radial {
+        .Some(radial) => Option.Some(radial.clone())
+        .None => Option.None
+    }
+    for row in y0..y1 {
+        let y = row.to_f64() + 0.5
+        for col in x0..x1 {
+            let x = col.to_f64() + 0.5
+            let inside = for i in 0..runs.len() / 2 {
+                let a = (runs[i * 2].0, runs[i * 2].1)
+                let b = (runs[i * 2 + 1].0, runs[i * 2 + 1].1)
+                let dx = b.0 - a.0
+                let dy = b.1 - a.1
+                let len_sq = dx * dx + dy * dy
+                if len_sq <= 1e-12 {
+                    continue
+                }
+                let t = ((x - a.0) * dx + (y - a.1) * dy) / len_sq
+                let perp = std.f64.abs(-(x - a.0) * dy + (y - a.1) * dx) / std.f64.sqrt(len_sq)
+                if t >= 0.0 && t <= 1.0 && perp <= half {
+                    break true
+                }
+                if cap == ae.layout.SvgLineCap.Round {
+                    if std.f64.hypot(x - a.0, y - a.1) <= half
+                        || std.f64.hypot(x - b.0, y - b.1) <= half {
+                    break true
+                    }
+                } else if cap == ae.layout.SvgLineCap.Square {
+                    let len = std.f64.sqrt(len_sq)
+                    let ux = dx / len
+                    let uy = dy / len
+                    let along_a = (x - a.0) * ux + (y - a.1) * uy
+                    let along_b = (x - b.0) * ux + (y - b.1) * uy
+                    let perp_a = std.f64.abs(-(x - a.0) * uy + (y - a.1) * ux)
+                    let perp_b = std.f64.abs(-(x - b.0) * uy + (y - b.1) * ux)
+                    if (perp_a <= half && along_a >= -half && along_a <= 0.0)
+                        || (perp_b <= half && along_b >= 0.0 && along_b <= half) {
+                    break true
+                    }
+                }
+                if join == ae.layout.SvgLineJoin.Round {
+                    if i + 1 < runs.len() / 2 {
+                        let c = (runs[(i + 1) * 2].0, runs[(i + 1) * 2].1)
+                        if std.f64.hypot(x - c.0, y - c.1) <= half {
+                    break true
+                        }
+                    }
+                }
+            } else {
+                false
+            }
+            if !inside {
+                continue
+            }
+            let color = match color_base {
+                .Some(radial) => {
+                    let c = svg_render_radial_color(radial, x, y)
+                    [c[0], c[1], c[2], (c[3].to_f64() * stroke.opacity).clamp(0.0, 1.0).to_f32()]
+                }
+                .None => {
+                    let c = match stroke.paint {
+                        .Solid(value) => [value.r, value.g, value.b, value.a]
+                        .Linear(grad) => svg_render_linear_color(grad, x, y)
+                    }
+                    [c[0], c[1], c[2], (c[3].to_f64() * stroke.opacity).clamp(0.0, 1.0).to_f32()]
+                }
+            }
+            if color[3] > 0.0 {
+                ae.raster.svg_surface_over_pixel(mut surface, col.to_u32(), row.to_u32(), color)
+            }
+        }
+    }
+}
+
+priv fn svg_render_paint_path(
+    mut surface: ae.raster.SvgSurface,
+    path_box: Box<ae.layout.SvgPathDraw>,
+) {
+    let draw = path_box.view().to_owned()
+    let subpaths = svg_render_flatten_subpaths(draw.ops, draw.transform)
+    if draw.fill.is_some() || draw.radial_fill.is_some() {
+        svg_render_fill_path(mut surface, draw, subpaths)
+    }
+    if draw.stroke.is_some() {
+        svg_render_stroke_path(mut surface, draw, subpaths)
+    }
+}
+
+priv fn svg_render_image_draw(
+    mut surface: ae.raster.SvgSurface,
+    draw: ae.layout.SvgImageDraw,
+    images: Option<ImagePaintStore>,
+) {
+    let .Some(width) = draw.width else { return }
+    let .Some(height) = draw.height else { return }
+    if width <= 0.0 || height <= 0.0 {
+        return
+    }
+    let .Some(store) = images else { return }
+    let key = match store.resolve_url {
+        .Some(resolver) => match resolver(draw.href.clone()) {
+            .Some(value) => value
+            .None => draw.href.clone()
+        }
+        .None => draw.href.clone()
+    }
+    let .Some(image) = store.by_url.get_view(key) else { return }
+    let inverse = match ae.layout.svg_path_invert_affine(draw.transform) {
+        .Some(value) => value
+        .None => return
+    }
+    // Fit the image's natural size into the destination under preserveAspectRatio.
+    let dest = [
+        draw.x
+        draw.y
+        width
+        height
+    ]
+    let natural_w = image.width.to_f64()
+    let natural_h = image.height.to_f64()
+    if natural_w <= 0.0 || natural_h <= 0.0 {
+        return
+    }
+    let fit_box = match draw.preserve.align {
+        .None => dest
+        .Aligned { .. } => {
+            let sx = width / natural_w
+            let sy = height / natural_h
+            let uniform = match draw.preserve.meet_or_slice {
+                .Meet => std.f64.min(sx, sy)
+                .Slice => std.f64.max(sx, sy)
+            }
+            let fit_w = natural_w * uniform
+            let fit_h = natural_h * uniform
+            let slack_x = width - fit_w
+            let slack_y = height - fit_h
+            let align_x = match draw.preserve.align {
+                .Aligned { x, .. } => match x {
+                    .Min => 0.0
+                    .Mid => slack_x * 0.5
+                    .Max => slack_x
+                }
+                .None => 0.0
+            }
+            let align_y = match draw.preserve.align {
+                .Aligned { y, .. } => match y {
+                    .Min => 0.0
+                    .Mid => slack_y * 0.5
+                    .Max => slack_y
+                }
+                .None => 0.0
+            }
+            [draw.x + align_x, draw.y + align_y, fit_w, fit_h]
+        }
+    }
+    let corners: [(f64, f64); 4] = [
+        (fit_box[0], fit_box[1])
+        (fit_box[0] + fit_box[2], fit_box[1])
+        (fit_box[0], fit_box[1] + fit_box[3])
+        (fit_box[0] + fit_box[2], fit_box[1] + fit_box[3])
+    ]
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = 0.0 - std.f64.INFINITY
+    let max_y = 0.0 - std.f64.INFINITY
+    for corner in corners {
+        let p = ae.layout.svg_path_apply_affine(draw.transform, corner.0, corner.1)
+        min_x = std.f64.min(min_x, p[0])
+        min_y = std.f64.min(min_y, p[1])
+        max_x = std.f64.max(max_x, p[0])
+        max_y = std.f64.max(max_y, p[1])
+    }
+    let x0 = std.f64.max(std.f64.floor(min_x), 0.0).to_u64()
+    let y0 = std.f64.max(std.f64.floor(min_y), 0.0).to_u64()
+    let x1 = std.f64.min(std.f64.ceil(max_x), surface.width.to_f64()).to_u64()
+    let y1 = std.f64.min(std.f64.ceil(max_y), surface.height.to_f64()).to_u64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    for row in y0..y1 {
+        let py = row.to_f64() + 0.5
+        for col in x0..x1 {
+            let px = col.to_f64() + 0.5
+            let local = ae.layout.svg_path_apply_affine(inverse, px, py)
+            let u = (local[0] - fit_box[0]) / fit_box[2]
+            let v = (local[1] - fit_box[1]) / fit_box[3]
+            if u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0 {
+                continue
+            }
+            let sx = u * natural_w
+            let sy = v * natural_h
+            let ix_raw = std.f64.floor(sx)
+            let iy_raw = std.f64.floor(sy)
+            let ix = if ix_raw < 0.0 { 0u64 } else if ix_raw >= image.width.to_f64() { image.width.to_u64() - 1 } else { ix_raw.to_u64() }
+            let iy = if iy_raw < 0.0 { 0u64 } else if iy_raw >= image.height.to_f64() { image.height.to_u64() - 1 } else { iy_raw.to_u64() }
+            let .Some(px4) = image.pixel(ix.to_u32(), iy.to_u32()) else { continue }
+            let a = px4[3].to_f32() / 255.0
+            let alpha = (a.to_f64() * draw.opacity).clamp(0.0, 1.0).to_f32()
+            let color: [f32; 4] = [
+                px4[0].to_f32() / 255.0
+                px4[1].to_f32() / 255.0
+                px4[2].to_f32() / 255.0
+                alpha
+            ]
+            ae.raster.svg_surface_over_pixel(mut surface, col.to_u32(), row.to_u32(), color)
+        }
+    }
+}
+
+priv fn svg_render_clip_rect(
+    surface: ae.raster.SvgSurface,
+    rect: [f64; 4],
+) -> ae.raster.SvgSurface {
+    let out = ae.raster.svg_surface_clone(surface)
+    let x0 = std.f64.floor(rect[0]).to_i64()
+    let y0 = std.f64.floor(rect[1]).to_i64()
+    let x1 = std.f64.ceil(rect[0] + rect[2]).to_i64()
+    let y1 = std.f64.ceil(rect[1] + rect[3]).to_i64()
+    for y in 0..surface.height {
+        for x in 0..surface.width {
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            if xi < x0 || yi < y0 || xi >= x1 || yi >= y1 {
+                ae.raster.svg_surface_set(mut out, x, y, [0.0, 0.0, 0.0, 0.0])
+            }
+        }
+    }
+    out
+}
+
+priv fn svg_render_source_alpha(source: ae.raster.SvgSurface) -> ae.raster.SvgSurface {
+    let out = ae.raster.svg_surface_new(source.width, source.height)
+    let .Some(alpha) = out else { return ae.raster.svg_surface_clone(source) }
+    for y in 0..source.height {
+        for x in 0..source.width {
+            let p = ae.raster.svg_surface_get(source, x, y)
+            ae.raster.svg_surface_set(mut alpha, x, y, [0.0, 0.0, 0.0, p[3]])
+        }
+    }
+    alpha
+}
+
+priv fn svg_render_filter_transparent(width: u32, height: u32) -> ae.raster.SvgSurface {
+    match ae.raster.svg_surface_new(width, height) {
+        .Some(value) => value
+        .None => ae.raster.SvgSurface { width: 1, height: 1, pixels: [] }
+    }
+}
+
+priv fn svg_render_transfer(fn_in: ae.layout.SvgTransferFn) -> ae.raster.SvgChannelFn {
+    match fn_in {
+        .Identity => ae.raster.SvgChannelFn.Identity
+        .Table(values) => ae.raster.SvgChannelFn.Table(values.clone())
+        .Discrete(values) => ae.raster.SvgChannelFn.Discrete(values.clone())
+        .Linear { slope, intercept } => ae.raster.SvgChannelFn.Linear { slope: slope, intercept: intercept }
+        .Gamma { amplitude, exponent, offset } => ae.raster.SvgChannelFn.Gamma {
+            amplitude: amplitude
+            exponent: exponent
+            offset: offset
+        }
+    }
+}
+
+priv fn svg_render_filter_input(
+    input: ae.layout.SvgFilterInput,
+    source: ae.raster.SvgSurface,
+    source_alpha: ae.raster.SvgSurface,
+    results: Vec<ae.raster.SvgSurface>,
+) -> ae.raster.SvgSurface {
+    match input {
+        .SourceGraphic => ae.raster.svg_surface_clone(source)
+        .SourceAlpha => ae.raster.svg_surface_clone(source_alpha)
+        .Primitive(index) => {
+            if index < results.len() {
+                ae.raster.svg_surface_clone(results[index])
+            } else {
+                svg_render_filter_transparent(source.width, source.height)
+            }
+        }
+    }
+}
+
+priv fn svg_render_alpha_at(input: ae.raster.SvgSurface, cx: f64, cy: f64) -> f64 {
+    let ix = std.f64.floor(cx).to_i64()
+    let iy = std.f64.floor(cy).to_i64()
+    if ix < 0 || iy < 0 || ix >= input.width.to_i64() || iy >= input.height.to_i64() {
+        return 0.0
+    }
+    ae.raster.svg_surface_get(input, ix.to_u32(), iy.to_u32())[3].to_f64()
+}
+
+priv fn svg_render_filter_light(
+    mut output: ae.raster.SvgSurface,
+    input: ae.raster.SvgSurface,
+    kind: ae.layout.SvgLightSource,
+    color: ae.css.Rgba,
+    surface_scale: f64,
+    constant: f64,
+    specular: bool,
+    exponent: f64,
+    rect: [f64; 4],
+) {
+    let x0 = std.f64.max(std.f64.floor(rect[0]), 0.0).to_u64()
+    let y0 = std.f64.max(std.f64.floor(rect[1]), 0.0).to_u64()
+    let x1 = std.f64.min(std.f64.ceil(rect[0] + rect[2]), input.width.to_f64()).to_u64()
+    let y1 = std.f64.min(std.f64.ceil(rect[1] + rect[3]), input.height.to_f64()).to_u64()
+    for y in y0..y1 {
+        let fy = y.to_f64() + 0.5
+        for x in x0..x1 {
+            let fx = x.to_f64() + 0.5
+            let left = svg_render_alpha_at(input, fx - 1.0, fy)
+            let right = svg_render_alpha_at(input, fx + 1.0, fy)
+            let up = svg_render_alpha_at(input, fx, fy - 1.0)
+            let down = svg_render_alpha_at(input, fx, fy + 1.0)
+            let nx = (left - right) * surface_scale * 0.5
+            let ny = (up - down) * surface_scale * 0.5
+            let nz = 1.0
+            let inv_len = 1.0 / std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            let nnx = nx * inv_len
+            let nny = ny * inv_len
+            let nnz = nz * inv_len
+            let center_h = svg_render_alpha_at(input, fx, fy)
+            let lx: f64 = 0.0
+            let ly: f64 = 0.0
+            let lz: f64 = 0.0
+            match kind {
+                .Point { position } => {
+                    lx = position[0] - fx
+                    ly = position[1] - fy
+                    lz = position[2] - center_h * surface_scale
+                }
+                .Distant { azimuth, elevation } => {
+                    let az = azimuth * (std.f64.PI / 180.0)
+                    let el = elevation * (std.f64.PI / 180.0)
+                    lx = std.f64.cos(el) * std.f64.cos(az)
+                    ly = std.f64.cos(el) * std.f64.sin(az)
+                    lz = std.f64.sin(el)
+                }
+                .Spot { position, .. } => {
+                    lx = position[0] - fx
+                    ly = position[1] - fy
+                    lz = position[2] - center_h * surface_scale
+                }
+            }
+            let len = std.f64.sqrt(lx * lx + ly * ly + lz * lz)
+            let dot = if len > 1e-9 {
+                (nnx * lx + nny * ly + nnz * lz) / len
+            } else {
+                0.0
+            }
+            let intensity = if specular {
+                let half_x = lx
+                let half_y = ly
+                let half_z = lz + 1.0
+                let hl = std.f64.sqrt(half_x * half_x + half_y * half_y + half_z * half_z)
+                let nh = if hl > 1e-9 {
+                    (nnx * half_x + nny * half_y + nnz * half_z) / hl
+                } else {
+                    0.0
+                }
+                constant * std.f64.pow(std.f64.max(nh, 0.0), exponent)
+            } else {
+                constant * std.f64.max(dot, 0.0)
+            }
+            let a: f64 = 1.0
+            let c: [f32; 4] = [
+                (color.r.to_f64() * intensity).clamp(0.0, 1.0).to_f32()
+                (color.g.to_f64() * intensity).clamp(0.0, 1.0).to_f32()
+                (color.b.to_f64() * intensity).clamp(0.0, 1.0).to_f32()
+                a.to_f32()
+            ]
+            ae.raster.svg_surface_over_pixel(mut output, x.to_u32(), y.to_u32(), c)
+        }
+    }
+}
+
+priv fn svg_render_turbulence(
+    width: u32,
+    height: u32,
+    rect: [f64; 4],
+    base_frequency: [f64; 2],
+    octaves: u32,
+    seed: i32,
+    fractal: bool,
+) -> Option<ae.raster.SvgSurface> {
+    let out = ae.raster.svg_surface_new(width, height)
+    let .Some(surface) = out else { return Option.None }
+    let x0 = std.f64.max(std.f64.floor(rect[0]), 0.0).to_u64()
+    let y0 = std.f64.max(std.f64.floor(rect[1]), 0.0).to_u64()
+    let x1 = std.f64.min(std.f64.ceil(rect[0] + rect[2]), width.to_f64()).to_u64()
+    let y1 = std.f64.min(std.f64.ceil(rect[1] + rect[3]), height.to_f64()).to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let sum_r = 0.0
+            let sum_g = 0.0
+            let sum_b = 0.0
+            let sum_a: f64 = 0.0
+            let amplitude = 1.0
+            let frequency_x = base_frequency[0]
+            let frequency_y = base_frequency[1]
+            let total = 0.0
+            let count = if octaves == 0 { 1 } else { octaves }
+            for octave in 0..count {
+                let px = (x.to_f64() + 0.5) * frequency_x + seed.to_f64() * 17.0 + octave.to_f64() * 31.0
+                let py = (y.to_f64() + 0.5) * frequency_y + seed.to_f64() * 29.0 + octave.to_f64() * 13.0
+                let n0 = svg_render_lattice(px, py, seed)
+                let n1 = svg_render_lattice(px + 1.0, py, seed)
+                let n2 = svg_render_lattice(px, py + 1.0, seed)
+                let n3 = svg_render_lattice(px + 1.0, py + 1.0, seed)
+                let tx = px - std.f64.floor(px)
+                let ty = py - std.f64.floor(py)
+                let top = n0 * (1.0 - tx) + n1 * tx
+                let bottom = n2 * (1.0 - tx) + n3 * tx
+                let value = top * (1.0 - ty) + bottom * ty
+                let sign = if value >= 0.5 { 1.0 } else { -1.0 }
+                let contrib = if fractal {
+                    (value - 0.5) * amplitude * 2.0
+                } else {
+                    std.f64.abs(value - 0.5) * amplitude * 2.0 * sign
+                }
+                sum_r += contrib * 0.8
+                sum_g += contrib
+                sum_b += contrib * 1.1
+                sum_a += 1.0
+                total += amplitude
+                amplitude *= 0.5
+                frequency_x *= 2.0
+                frequency_y *= 2.0
+            }
+            let norm = if total > 0.0 { 1.0 / total } else { 1.0 }
+            let r = std.f64.clamp(0.5 + sum_r * norm * 0.5, 0.0, 1.0).to_f32()
+            let g = std.f64.clamp(0.5 + sum_g * norm * 0.5, 0.0, 1.0).to_f32()
+            let b = std.f64.clamp(0.5 + sum_b * norm * 0.5, 0.0, 1.0).to_f32()
+            let a = std.f64.clamp(sum_a * norm, 0.0, 1.0).to_f32()
+            ae.raster.svg_surface_set(mut surface, x.to_u32(), y.to_u32(), [r, g, b, a])
+        }
+    }
+    Option.Some(surface)
+}
+
+priv fn svg_render_lattice(x: f64, y: f64, seed: i32) -> f64 {
+    let ix = std.f64.floor(x).to_i64()
+    let iy = std.f64.floor(y).to_i64()
+    let h = ix.wrapping_mul(374761393)
+        .wrapping_add(iy.wrapping_mul(668265263))
+        .wrapping_add(seed.to_i64().wrapping_mul(1442695041))
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177)
+    h = h ^ (h >> 16)
+    (h & 0xffff).to_f64() / 65535.0
+}
+
+priv fn svg_render_displacement(
+    input: ae.raster.SvgSurface,
+    map: ae.raster.SvgSurface,
+    scale: f64,
+    x_channel: u64,
+    y_channel: u64,
+) -> ae.raster.SvgSurface {
+    let out = ae.raster.svg_surface_new(input.width, input.height)
+    let .Some(result) = out else { return ae.raster.svg_surface_clone(input) }
+    if map.width != input.width || map.height != input.height {
+        return result
+    }
+    for y in 0..input.height {
+        for x in 0..input.width {
+            let m = ae.raster.svg_surface_get(map, x, y)
+            let ma = std.f32.max(m[3], 1e-6)
+            let dx_raw = match x_channel {
+                0 => m[0] / ma
+                1 => m[1] / ma
+                2 => m[2] / ma
+                _ => m[3]
+            }
+            let dy_raw = match y_channel {
+                0 => m[0] / ma
+                1 => m[1] / ma
+                2 => m[2] / ma
+                _ => m[3]
+            }
+            let sx = x.to_f64() + 0.5 + (dx_raw.to_f64() - 0.5) * scale
+            let sy = y.to_f64() + 0.5 + (dy_raw.to_f64() - 0.5) * scale
+            let sample = ae.raster.svg_surface_sample(input, sx, sy)
+            ae.raster.svg_surface_set(mut result, x, y, sample)
+        }
+    }
+    result
+}
+
+priv fn svg_render_convolve(
+    input: ae.raster.SvgSurface,
+    order_x: u64,
+    order_y: u64,
+    kernel: Vec<f64>,
+    divisor: f64,
+    bias: f64,
+    preserve_alpha: bool,
+) -> ae.raster.SvgSurface {
+    let out = ae.raster.svg_surface_new(input.width, input.height)
+    let .Some(result) = out else { return ae.raster.svg_surface_clone(input) }
+    let target_x = order_x / 2
+    let target_y = order_y / 2
+    for y in 0..input.height {
+        for x in 0..input.width {
+            let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            for ky in 0..order_y {
+                for kx in 0..order_x {
+                    let sx = x.to_i64() + kx.to_i64() - target_x.to_i64()
+                    let sy = y.to_i64() + ky.to_i64() - target_y.to_i64()
+                    let p: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                    if sx >= 0 && sy >= 0 && sx < input.width.to_i64() && sy < input.height.to_i64() {
+                        p = ae.raster.svg_surface_get(input, sx.to_u32(), sy.to_u32())
+                    }
+                    let k = kernel[ky * order_x + kx]
+                    sum[0] += p[0].to_f64() * k
+                    sum[1] += p[1].to_f64() * k
+                    sum[2] += p[2].to_f64() * k
+                    sum[3] += p[3].to_f64() * k
+                }
+            }
+            let source = ae.raster.svg_surface_get(input, x, y)
+            let value: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            let d = if divisor != 0.0 { divisor } else { 1.0 }
+            for c in 0..4 {
+                let raw = sum[c] / d + bias
+                value[c] = std.f64.clamp(raw, 0.0, 1.0).to_f32()
+            }
+            if preserve_alpha {
+                value[3] = source[3]
+            }
+            ae.raster.svg_surface_set(mut result, x, y, value)
+        }
+    }
+    result
+}
+
+priv fn svg_render_filter_mode(mode: ae.layout.SvgBlendMode) -> ae.raster.BlendMode {
+    match mode {
+        .Normal => ae.raster.BlendMode.Normal
+        .Multiply => ae.raster.BlendMode.Multiply
+        .Screen => ae.raster.BlendMode.Screen
+        .Darken => ae.raster.BlendMode.Darken
+        .Lighten => ae.raster.BlendMode.Lighten
+    }
+}
+
+priv fn svg_render_composite_kind(op: ae.layout.SvgCompositeOp) -> ae.raster.SvgCompositeKind {
+    match op {
+        .Over => ae.raster.SvgCompositeKind.Over
+        .In => ae.raster.SvgCompositeKind.In
+        .Out => ae.raster.SvgCompositeKind.Out
+        .Atop => ae.raster.SvgCompositeKind.Atop
+        .Xor => ae.raster.SvgCompositeKind.Xor
+        .Arithmetic => ae.raster.SvgCompositeKind.Arithmetic
+    }
+}
+
+priv fn svg_render_filter_graph(
+    source: ae.raster.SvgSurface,
+    graph: ae.layout.SvgFilterGraph,
+    images: Option<ImagePaintStore>,
+) -> Option<ae.raster.SvgSurface> {
+    let width = source.width
+    let height = source.height
+    let source_alpha = svg_render_source_alpha(source)
+    let results: Vec<ae.raster.SvgSurface> = []
+    for primitive in graph.primitives {
+        let sub_rect: [f64; 4] = match primitive.subregion {
+            .Some(rect) => rect
+            .None => graph.r#region
+        }
+        let kind = primitive.kind
+        let result: ae.raster.SvgSurface = match kind {
+            .Flood { color } => {
+                let flooded = match ae.raster.svg_surface_flood(width, height, [color.r, color.g, color.b, color.a]) {
+                    .Some(value) => value
+                    .None => return Option.None
+                }
+                svg_render_clip_rect(flooded, sub_rect)
+            }
+            .Image { content } => {
+                let rendered = svg_render_draw_list(width, height, content.draws, images)?
+                svg_render_clip_rect(rendered, sub_rect)
+            }
+            .GaussianBlur { std_x, std_y } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let blurred = ae.raster.svg_surface_blur(input, std_x, std_y)
+                svg_render_clip_rect(blurred, sub_rect)
+            }
+            .Offset { dx, dy } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let moved = ae.raster.svg_surface_offset(input, dx, dy)
+                svg_render_clip_rect(moved, sub_rect)
+            }
+            .Merge { inputs } => {
+                let layers: Vec<ae.raster.SvgSurface> = []
+                for item in inputs {
+                    layers.push(svg_render_filter_input(item, source, source_alpha, results))
+                }
+                let merged = ae.raster.svg_surface_merge(layers)
+                svg_render_clip_rect(merged, sub_rect)
+            }
+            .Composite { op, k } => {
+                let a = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let b = svg_render_filter_input(primitive.input2, source, source_alpha, results)
+                let composed = ae.raster.svg_surface_composite(a, b, svg_render_composite_kind(op), k)
+                svg_render_clip_rect(composed, sub_rect)
+            }
+            .ColorMatrix { matrix } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let converted = ae.raster.svg_surface_color_matrix(input, matrix, graph.linear_rgb)
+                svg_render_clip_rect(converted, sub_rect)
+            }
+            .Blend { mode } => {
+                let in2 = svg_render_filter_input(primitive.input2, source, source_alpha, results)
+                let in1 = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let blended = ae.raster.svg_surface_blend(in2, in1, svg_render_filter_mode(mode))
+                svg_render_clip_rect(blended, sub_rect)
+            }
+            .DropShadow { dx, dy, std_x, std_y, color } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let shadow_base = ae.raster.svg_surface_new(width, height)
+                let .Some(shadow) = shadow_base else { return Option.None }
+                for y in 0..height {
+                    for x in 0..width {
+                        let p = ae.raster.svg_surface_get(input, x, y)
+                        let a = p[3] * color.a
+                        ae.raster.svg_surface_set(mut shadow, x, y, [color.r * a, color.g * a, color.b * a, a])
+                    }
+                }
+                let moved = ae.raster.svg_surface_offset(shadow, dx, dy)
+                let blurred = ae.raster.svg_surface_blur(moved, std_x, std_y)
+                let combined = ae.raster.svg_surface_over(blurred, input)
+                svg_render_clip_rect(combined, sub_rect)
+            }
+            .Tile => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                svg_render_clip_rect(ae.raster.svg_surface_tile(input), sub_rect)
+            }
+            .ComponentTransfer { functions } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let mapped: [ae.raster.SvgChannelFn; 4] = [
+                    svg_render_transfer(functions[0].clone())
+                    svg_render_transfer(functions[1].clone())
+                    svg_render_transfer(functions[2].clone())
+                    svg_render_transfer(functions[3].clone())
+                ]
+                let converted = ae.raster.svg_surface_component_transfer(input, mapped, graph.linear_rgb)
+                svg_render_clip_rect(converted, sub_rect)
+            }
+            .Morphology { dilate, radius_x, radius_y } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let morphed = ae.raster.svg_surface_morphology(input, dilate, radius_x, radius_y)
+                svg_render_clip_rect(morphed, sub_rect)
+            }
+            .DiffuseLighting { surface_scale, diffuse_constant, color, light } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let out = svg_render_filter_transparent(width, height)
+                svg_render_filter_light(
+                    mut out,
+                    input,
+                    light,
+                    color,
+                    surface_scale,
+                    diffuse_constant,
+                    false,
+                    1.0,
+                    sub_rect,
+                )
+                out
+            }
+            .SpecularLighting { surface_scale, specular_constant, specular_exponent, color, light } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let out = svg_render_filter_transparent(width, height)
+                svg_render_filter_light(
+                    mut out,
+                    input,
+                    light,
+                    color,
+                    surface_scale,
+                    specular_constant,
+                    true,
+                    specular_exponent,
+                    sub_rect,
+                )
+                out
+            }
+            .Turbulence { base_frequency, octaves, seed, fractal_noise } => {
+                let surface_opt = svg_render_turbulence(
+                    width,
+                    height,
+                    sub_rect,
+                    base_frequency,
+                    octaves,
+                    seed,
+                    fractal_noise,
+                )
+                let .Some(value) = surface_opt else { return Option.None }
+                value
+            }
+            .DisplacementMap { scale, x_channel, y_channel } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let map = svg_render_filter_input(primitive.input2, source, source_alpha, results)
+                let displaced = svg_render_displacement(input, map, scale, x_channel, y_channel)
+                svg_render_clip_rect(displaced, sub_rect)
+            }
+            .ConvolveMatrix { order_x, order_y, kernel, divisor, bias, preserve_alpha } => {
+                let input = svg_render_filter_input(primitive.input, source, source_alpha, results)
+                let convolved = svg_render_convolve(
+                    input,
+                    order_x,
+                    order_y,
+                    kernel,
+                    divisor,
+                    bias,
+                    preserve_alpha,
+                )
+                svg_render_clip_rect(convolved, sub_rect)
+            }
+        }
+        results.push(result)
+    }
+    let final_surface = if results.len() == 0 {
+        source
+    } else {
+        ae.raster.svg_surface_merge(results)
+    }
+    .Some(svg_render_clip_rect(final_surface, graph.r#region))
+}
+
+priv fn svg_render_draw_list(
+    width: u32,
+    height: u32,
+    draws: Vec<ae.layout.SvgDraw>,
+    images: Option<ImagePaintStore>,
+) -> Option<ae.raster.SvgSurface> {
+    let surface_opt = ae.raster.svg_surface_new(width, height)
+    let .Some(mut_surface) = surface_opt else { return Option.None }
+    let surface = mut_surface
+    for draw in draws {
+        match draw {
+            .Path(path_box) => svg_render_paint_path(mut surface, path_box)
+            .Image(image_box) => {
+                let image = image_box.view().to_owned()
+                svg_render_image_draw(mut surface, image, images)
+            }
+            .Group(group_box) => {
+                let group = group_box.view().to_owned()
+                let inner_opt = svg_render_draw_list(width, height, group.draws, images)
+                let .Some(inner_start) = inner_opt else { continue }
+                let inner = inner_start
+                let content = inner
+                let masked = content
+                for mask_draws in group.masks {
+                    match svg_render_draw_list(width, height, mask_draws, images) {
+                        .Some(mask_surface) => {
+                            masked = ae.raster.svg_surface_mask(masked, mask_surface, false)
+                        }
+                        .None => {}
+                    }
+                }
+                let filtered = masked
+                for graph in group.filter {
+                    match svg_render_filter_graph(filtered, graph, images) {
+                        .Some(value) => filtered = value
+                        .None => return Option.None
+                    }
+                }
+                let faded = ae.raster.svg_surface_opacity(filtered, group.opacity)
+                let combined = ae.raster.svg_surface_over(surface, faded)
+                surface.pixels = combined.pixels
+            }
+            .Fill(_) | .Text(_) => {}
+        }
+    }
+    Option.Some(surface)
+}
+
+/// Rasterizes a list of SVG draws into straight-alpha RGBA8 pixels of size
+/// `width × height`, returning `None` on budget or resource refusal.
+pub fn svg_render_draws_to_surface(
+    width: u32,
+    height: u32,
+    draws: Vec<ae.layout.SvgDraw>,
+    images: Option<ImagePaintStore>,
+) -> Option<ae.raster.SvgSurface> {
+    if width == 0 || height == 0 {
+        return Option.None
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > SVG_RENDER_MAX_PIXELS {
+        return Option.None
+    }
+    svg_render_draw_list(width, height, draws, images)
+}
+
+/// Rasterizes one SVG draw into a clipped display image item over `viewport`.
+pub fn box_emit_svg_draw_surface(
+    viewport: BoxRect,
+    draw: ae.layout.SvgDraw,
+    slot: ae.base.NodeSlot,
+    images: Option<ImagePaintStore>,
+    mut diagnostics: BuildDiagnostics,
+    mut items: Vec<DisplayItem>,
+) {
+    let width_raw = std.f64.ceil(viewport.x1 - viewport.x0)
+    let height_raw = std.f64.ceil(viewport.y1 - viewport.y0)
+    if !(width_raw > 0.0 && height_raw > 0.0) {
+        return
+    }
+    let width = width_raw.to_u32()
+    let height = height_raw.to_u32()
+    let pixels = match ae.raster.pixel_byte_len(width, height) {
+        .Ok(value) => value / 4
+        .Err(_) => return
+    }
+    if diagnostics.svg_surface_pixels > std.u64.MAX - pixels {
+        diagnostics.unsupported_svg_surfaces += 1
+        return
+    }
+    let total = diagnostics.svg_surface_pixels + pixels
+    if total > SVG_RENDER_MAX_PIXELS {
+        diagnostics.unsupported_svg_surfaces += 1
+        return
+    }
+    let draws: Vec<ae.layout.SvgDraw> = []
+    draws.push(draw.clone())
+    let surface_opt = svg_render_draws_to_surface(width, height, draws, images)
+    let .Some(surface) = surface_opt else {
+        diagnostics.unsupported_svg_surfaces += 1
+        return
+    }
+    let rgba = ae.raster.svg_surface_to_rgba8(surface)
+    let image = match ae.raster.Image.new(width, height, rgba) {
+        .Ok(value) => value
+        .Err(_) => {
+            diagnostics.unsupported_svg_surfaces += 1
+            return
+        }
+    }
+    let .Some(dest) = viewport.raster() else { return }
+    diagnostics.svg_surface_pixels = total
+    diagnostics.image_items += 1
+    items.push(DisplayItem {
+        node: slot
+        kind: DisplayItemKind.Image(ImageTile { rect: dest, image: image })
+        transform: TransformNodeId.ROOT
+        clip: Option.None
+        effect: EffectNodeId.ROOT
+        scroll: ScrollNodeId.ROOT
+    })
+}

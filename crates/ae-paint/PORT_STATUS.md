@@ -179,3 +179,56 @@ Ported the feasible R16 3D transform core from Rust `80d9660b`
   item kinds** in Blood paint; those upstream item kinds are not present to
   lower in 3D. Blood's existing `BackdropFilter`/`LinearGradientRect`/
   `RepeatedImage`/`Image` kinds are lowered.
+
+## R17 SVG software rasterization (T200)
+
+Ported the R17 SVG software draw lowering slice from upstream
+`crates/ae-paint/src/builder/box_decoration/{svg.rs, svg_filter.rs, svg_dash.rs}`
+and the `SvgDraw.Path/Image/Group` variants:
+
+- `svg_render.blood`: bounded (`SVG_RENDER_MAX_PIXELS = 16 MiB`-pixel aggregate
+  budget) premultiplied software renderer for the new layout draws:
+  - Path fills (nonzero/evenodd via `ae.raster.Path.flatten` +
+    `sample_is_filled`), solid/linear/radial gradients with pad/repeat/reflect
+    spread and linearRGB interpolation, opaque/fill opacity.
+  - Strokes with width scaling, non-scaling-stroke, `stroke-dasharray` and
+    `stroke-dashoffset`, `pathLength` scaling, butt/round/square caps and
+    round/approximated miter/bevel joins.
+  - Groups: masks (alpha/luminance as produced by layout), filter graphs in
+    application order, and group opacity.
+  - Images from `ImagePaintStore` with URL resolver and preserveAspectRatio
+    fit/alignment, opacity, and nearest-neighbour sampling.
+  - Filter evaluation over `ae.raster` surfaces: feImage (URL images), feFlood,
+    feGaussianBlur, feOffset, feMerge, feComposite (all operators), feColorMatrix
+    (all types), feBlend, feDropShadow, feTile, feComponentTransfer, feMorphology,
+    feDiffuseLighting/feSpecularLighting (point/distant/spot), feTurbulence,
+    feDisplacementMap and feConvolveMatrix, with per-primitive subregion and
+    filter-region clipping.
+- `builder/box_decoration.blood`: `box_emit_svg` now handles `Path`, `Image`
+  and `Group` draws by rasterizing one clipped display image per draw and
+  counting `svg_surface_pixels`/`image_items`/`unsupported_svg_surfaces` within
+  the build diagnostics budget. Legacy `Fill`/`Text` paths are unchanged.
+- Tests: `svg_r17_tests.blood` (9 tests) covering fill/evenodd, dashed strokes,
+  opacity, linear/radial gradients, clip/mask groups, flood/offset/blur/color
+  matrix filters, image store resolution and surface budget refusal. `ae-paint`
+  total is 153 tests (baseline 144, +9), all passing.
+
+### R17 remaining gaps (exact)
+
+- Software SVG surfaces sample pixel centers without analytic antialiasing;
+  upstream's tiled/analytic path rasterizer and fast raster tier are not used
+  for SVG surfaces. Stroke joins are approximate (miter/bevel rendered with the
+  round-join distance test), and fractional filter offsets/regions are
+  approximated by clipping to integer-floor/ceil rectangles.
+- `feTile` is a pass-through copy (no tiling over the primitive subregion);
+  `feImage` local `#element` references are not instantiated in paint;
+  turbulence noise is deterministic value noise rather than the upstream
+  Perlin lattice; lighting is simplified to alpha-derived slopes.
+- SVG `<text>` glyph outlines are not rasterized by the new surface renderer;
+  layout does not yet emit text through this collector.
+- GPU-rasterized SVG surfaces and the upstream filter tile cache/work-area
+  partitioning (`CachedTiles`, `FilteredContent`, cost budgeting) are not ported;
+  every SVG draw allocates a full viewport surface.
+- `ae-page` renders through `ae-runtime`'s legacy rect-only SVG collector, so
+  the skipped ae-page SVG effect tests remain skipped until runtime integration
+  (T192) lands.

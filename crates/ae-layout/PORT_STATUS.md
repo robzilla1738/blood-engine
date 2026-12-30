@@ -95,3 +95,78 @@ Ported the CSS transform value parser from Rust `crates/ae-layout/src/transform.
   `backface-visibility`, and individual `translate`/`rotate`/`scale` are not yet
   registered by the style cascade (T182), so tests inject computed values
   directly. `ae-paint` already consumes those computed properties when present.
+
+## R17 SVG pipeline (T200)
+
+Ported the R17 single SVG geometry and effect-graph slice from upstream
+`crates/ae-layout/src/{svg.rs, svg_filter.rs, svg_path.rs, svg_path/transform.rs,
+svg_path/walk.rs}` at commit `80d9660b`:
+
+- `svg_path.blood`: one geometry parser for `d` path data (all absolute/relative
+  M/L/H/V/C/S/Q/T/A/Z commands, elliptical arcs converted to cubic Béziers),
+  `parse_svg_transform`, affine helpers, `rect`/`circle`/`ellipse`/`line`/
+  `polyline`/`polygon` path conversion, `SampledSvgPath`, `stroke-dasharray`/
+  `stroke-dashoffset` parsing (percentages, `calc()`, odd-list doubling),
+  local `url(#id)` fragment extraction with percent decoding and rejection of
+  non-fragment URLs, SVG color/currentColor resolution, and gradient stop parsing.
+- `svg_path/transform.blood`: SVG `transform` attribute parsing plus CSS
+  `transform`/`translate`/`rotate`/`scale`/`transform-origin`/`transform-box`
+  properties passed under the `css ` prefix, including transform-origin rotation.
+- `svg_filter.blood`: parses `<filter>` elements into `SvgFilterGraph` with
+  region/primitiveUnits, ordered primitives, `in`/`in2`/`result` resolution and
+  dead-primitive elimination; supports feFlood, feGaussianBlur, feOffset, feMerge,
+  feComposite, feColorMatrix (matrix/saturate/hueRotate/luminanceToAlpha),
+  feBlend, feDropShadow, feTile, feComponentTransfer, feMorphology,
+  feDiffuseLighting, feSpecularLighting, feTurbulence, feDisplacementMap,
+  feConvolveMatrix and feImage; `mapped()` scaling, `luminance_mask_graph()` and
+  CSS filter shorthand graphs (`filter_function_graph`).
+- `svg_path/walk.blood`: iterative stack-based collector (`collect_svg_node_draws`,
+  `collect_svg_node_draws_with_stats`) over a flattened node arena. Emits
+  `SvgDraw.Path`/`Image`/`Group` with paint inheritance (fill, fill-rule,
+  fill-opacity, stroke, stroke-width, linecap/join/miterlimit, stroke-opacity,
+  element opacity, visibility, image-orientation, vector-effect, colors,
+  font-size), `<g>`/`<a>`/`<svg>`/`<use>`/`<symbol>`/`<switch>`, nested viewport
+  clipping and viewBox/preserveAspectRatio transforms, linear/radial gradients
+  with `href`/`xlink:href` template inheritance and `currentColor` stop colors,
+  `<clipPath>` union with objectBoundingBox units and clip-rule, `<mask>`
+  luminance/alpha resolution and region clipping, `<image>` placement with
+  natural-size auto dimensions and aspect preservation, and filter application.
+  Reference cycles are rejected; expansions (1<<20), instantiated path commands
+  (1<<25) and open groups (8192) are bounded.
+- Tests: `svg_r17_tests.blood` (23 tests). `ae-layout` total is 563 tests
+  (baseline 540, +23), all passing.
+
+### R17 remaining gaps (exact)
+
+- **SMIL timeline/events**: no SVG animation (`<animate>`, `<set>`,
+  `<animateTransform>`, `<animateMotion>`) sampling is implemented in ae-layout;
+  upstream `ae-shell-headless/tests/svg_smil.rs` (14 tests) has no Blood layout
+  equivalent.
+- **Text/textPath wiring**: `SampledSvgPath` is ported and tested, but the
+  collector does not emit `SvgDraw.Text` for `<text>`/`<tspan>`/`<textPath>`;
+  `SvgTextRun.measure_clusters`, `shape_along_path`, `rotation`, and
+  `outline_path` are not ported because `ae-text` exposes no glyph-outline sink
+  and the collector is not wired to fonts.
+- **Markers**: `<marker>`/`marker-start`/`marker-mid`/`marker-end` orientation
+  and instantiation are not ported; marker elements are skipped.
+- **CSS cascade into SVG presentation attributes**: only attributes and
+  `style="..."` are read; the `css `-prefixed caller properties are supported in
+  `svg_local_transform`, but routing of computed CSS properties (inheritance,
+  `var()`, `!important`, shadow-tree scoping) into `SvgNode.attributes` remains
+  the caller's responsibility.
+- **`feImage` local element references**: URL images produce an `SvgDraw.Image`;
+  `href="#element"` local references currently draw empty content instead of
+  instantiating the referenced element (upstream `filter_image` walk).
+- **Transform `fill-box`/`paint-box` measurement**: shape bounding boxes are
+  used for transform-box; arbitrary group content measurement/caching
+  (`measure`, `MAX_OPEN_MEASURES`) and `SVG_NATURAL_SIZE` caller injection are
+  approximated/simplified.
+- **Pattern paint servers** and `<marker>`/`<pattern>` resources are not
+  resolved.
+- **Blood runtime integration**: `ae-runtime/dom/svg*.blood` still collects its
+  own legacy `SvgDraw.Fill`/`Text` rect-only draws and does not call
+  `collect_svg_node_draws`; the ae-page checks
+  `inline_svg_paths_shapes_use_and_linear_gradient_paint` and
+  `svg_img_decodes_and_paints_vector_pixels` remain skipped until the active
+  ae-runtime SVG task (T192) wires the new collector. `ae-page` was not modified
+  by T200.

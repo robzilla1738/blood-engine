@@ -117,3 +117,29 @@ Ported the R16 projected-image scene/raster core from Rust `80d9660b`
   gradient-path pipeline exists yet.
 - **SVG filter primitives / fast tile rasterizer** from the same upstream file
   tree remain outside this R16 pass.
+
+## R17 SVG filter/mask surface primitives (T200)
+
+Added `svg.blood` (namespace `ae.raster`) with bounded premultiplied sRGB
+`SvgSurface` helpers used by `ae-paint`'s SVG renderer:
+
+- Surface allocation (`svg_surface_new`, 16M pixel cap), flood, pixel get/set,
+  source-over, opacity, RGBA8 conversion both ways, bilinear sampling.
+- Operations corresponding to SVG filter primitives: Gaussian blur (separable
+  kernel), offset (bilinear), color matrix (sRGB or linearRGB), component
+  transfer (identity/table/discrete/linear/gamma), composite (over/in/out/atop/
+  xor/arithmetic), blend via all existing `BlendMode`s, merge, alpha/luminance
+  mask multiplication, morphology dilate/erode, and tile clone.
+- Tests: `svg_tests.blood` (6 tests). `ae-raster` total is 72 tests (baseline
+  66, +6), all passing.
+
+### R17 remaining gaps (exact)
+
+- No SIMD or GPU implementation of the SVG filter/mask surface primitives; all
+  operations are scalar CPU loops, and no tiled filter cache or work-area
+  partitioning exists.
+- `svg_surface_tile` is a pass-through clone rather than true subregion tiling;
+  lighting convolution has no reusable surface helper (paint evaluates lighting
+  and turbulence/convolve locally).
+- The fast tiled rasterizer/analytic AA SVG path coverage from upstream
+  `cpu/analytic.rs`/`tile.rs` is not wired to SVG surfaces.
