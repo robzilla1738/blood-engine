@@ -177,3 +177,57 @@ Blood (no trait objects/unsafe/stubs):
   only findings remain from the new helper modules)
 - `blood test crates/ae-shell crates/ae-appkit crates/ae-page crates/ae-testing`
   — see final task report for the exact pass counts on the committed tree.
+
+## T196 upstream deltas (80d9660b)
+
+Ported the next feasible pure/model slice from upstream `ae-shell` into Blood
+(no Rust tree changes, no unsafe/stubs/trait objects):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| `chrome_icons.rs` (1 test) | `chrome_icons.blood` | All 14 vector `IconKind` paths (navigation, reload, lock, info, search, chevrons, AuxMark), `srgb_to_linear`, pixel-exact `draw_icon`, rounded pill, spinner arc, alpha-compositing blit; 1 test ported (all icons paint ink at 2x). |
+| Internal pages/find/context menu (`window_chrome.rs` deltas) | `chrome_pages.blood` | Redesigned `new_tab_html`, `error_page_html`, `crash_page_html`, `about_page_html` both themes; `SecurityKind.from_url`; `FindBarRects`/`find_bar_rects`; `ContextMenuAction`/`ContextMenuItem`/`ContextMenuState` clamping/hit testing/HTML rendering; `composite_overlay`; 2 tests ported (internal pages/security; context menu clamp/hit/render/composite). |
+| `host_page.rs` + `tests/host_page.rs` (6 tests) | `host_page.blood` | Full `HostPage` lifecycle over `ae.embed.host.Host`: partition/open, surface bind/resize/suspend/reattach/detach, navigate/back/forward/reload/evaluate/tick/run_scripts, pointer/IME/text/key input, frame submit/release/present/retire with lease accounting, replace/close/revocation; 6 upstream tests ported and passing (frame cycle, stale surface, replace/close revocation, numeric named properties, keyboard/IME, owner-thread affinity). |
+| `window_journey.rs` (3 tests) | `window_journey.blood` | Complete line-oriented native input journey script parser: every `JourneyStep`, shortcuts/modifiers/key codes, positive numbers/ranges/CSV lists, assertion directives, screenshot/open_tab/close_tab/crash/resize/attach_cycles/assert_host_clean; 3 upstream tests ported. `load_script` uses `std.sys.Fs`. |
+| `interactive/a11y.rs` (1 test) | `interactive/a11y.blood` | `role_from_wire` decoding all 87 `ae.a11y.Role` names plus heading-level clamping; 1 upstream round-trip test ported. |
+| `viewport_renderer.rs` exact rounded-rect decomposition (2 tests) | `viewport_renderer.blood` | `optimize_command`: strict axis-aligned solid rounded-rect and two-contour hollow border recognition, disjoint integer-snapped `SolidRect` + corner-clipped `FillPath` emission, clip intersection; 2 upstream tests ported using Blood `CpuRasterizer` pixel-equality. |
+
+### Test count after T196
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes; Blood `ae-shell`:
+  **88** active tests, all passing (73 preserved + 15 new: icons 1, pages/menu 2,
+  host_page 6, journey 3, a11y 1, rounded decomposition 2).
+- Rust `ae-appkit`: 15 tests; Blood `ae-appkit`: **16** passing (15 preserved + 1
+  surface descriptor test).
+
+### Remaining gaps after T196
+
+- **Live wiring**: `HostPage`, `chrome_icons`, `chrome_pages`/context menu/find
+  bar, `window_journey::load_script`, and the rounded-rect optimizer are
+  implemented and tested as package-private models but not yet wired into
+  `window_ui`'s production session/pump; the live chrome still uses the older
+  `window_chrome` compositor and no `--script` CLI entry is connected yet.
+- **AppKit rich pump/surface lifecycle in shell**: the `ae-appkit` surface
+  lifecycle, BGRA/patch presents, and `run_rich_with_schedule`/`run_rich_with_idle`
+  now exist and compile in `ae-appkit`, but `window_ui` still drives the older
+  `WindowEvent` pump and RGBA present path; `SurfaceDescriptor` binding, patch
+  presentation, appearance/visibility changes, and StartWindowDrag/PerformZoom
+  dispositions are not yet exercised by the live shell session.
+- **Interactive split modules beyond `a11y`/`input_edit`**: `broker.rs`
+  (document brokering/network subresource rewriting), `input.rs` (full input
+  mapping), `navigation.rs`, `query.rs`, `scripts.rs`, `self_check.rs`,
+  `tab.rs`, and `interactive/tests.rs` remain unported.
+- **`perf_lab_cmd.rs`**: the `perf-lab` kernel harness still needs the shell
+  `--script` integration and live kernel/renderer plumbing; not ported.
+- **`browser_kernel_sharing.rs`**: the 20-tab/5-site shared-kernel integration
+  test depends on spawning the sandboxed renderer binary and kernel spare pool;
+  not ported in this slice.
+- **WebDriver Classic/BiDi shell adapter**: server lives in T193 `ae-devtools`;
+  shell-side endpoint/adapter hooks remain deferred until the T193 server API is
+  exposed.
+- **Incremental `ViewportRenderer`**: rounded-rect decomposition and existing
+  scroll-strip/dirty-coalescing helpers are in place, but the retained
+  scene cache, command-level scene diffing, sprite/backdrop incremental
+  compositor, hit-test scene cache, and `PresentBuffer` sublayer patch state
+  machine remain unported.
+- **Live WindowServer tests / Linux Wayland/headless changes**: not ported.

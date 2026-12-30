@@ -165,6 +165,22 @@ void ae_appkit_send_void1_bool(uint64_t receiver, uint64_t selector, uint8_t arg
     ((void (*)(id, SEL, uint8_t))objc_msgSend)(ae_obj(receiver), ae_sel(selector), arg);
 }
 
+void ae_appkit_send_void1_rect(
+    uint64_t receiver,
+    uint64_t selector,
+    double x,
+    double y,
+    double width,
+    double height
+) {
+    ae_rect rect;
+    rect.origin.x = x;
+    rect.origin.y = y;
+    rect.size.width = width;
+    rect.size.height = height;
+    ((void (*)(id, SEL, ae_rect))objc_msgSend)(ae_obj(receiver), ae_sel(selector), rect);
+}
+
 uint8_t ae_appkit_send_bool0(uint64_t receiver, uint64_t selector) {
     return (uint8_t)(((uint8_t (*)(id, SEL))objc_msgSend)(ae_obj(receiver), ae_sel(selector)) != 0);
 }
@@ -425,6 +441,14 @@ void ae_appkit_send_void1_usize(uint64_t r, uint64_t s, uint64_t a) {
 void ae_appkit_send_void1_bool(uint64_t r, uint64_t s, uint8_t a) {
     (void)r; (void)s; (void)a;
 }
+void ae_appkit_send_void1_rect(
+    uint64_t r,
+    uint64_t s,
+    double x,
+    double y,
+    double w,
+    double h
+) { (void)r; (void)s; (void)x; (void)y; (void)w; (void)h; }
 uint8_t ae_appkit_send_bool0(uint64_t r, uint64_t s) { (void)r; (void)s; return 0; }
 void ae_appkit_send_rect0(
     uint64_t r,

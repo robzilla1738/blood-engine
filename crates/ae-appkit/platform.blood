@@ -13,10 +13,16 @@ namespace ae.appkit
 /// `kCGBitmapByteOrder32Big | kCGImageAlphaLastNonPremult`: interprets
 /// tightly packed bytes as straight (non-premultiplied) R, G, B, A.
 priv const RGBA_BITMAP_INFO: u32 = 0x4003
+/// `kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst`: native macOS
+/// opaque B, G, R, X backing format that skips `vImage` premultiplication
+/// and channel-order conversion during Core Animation commits.
+priv const BGRA_OPAQUE_BITMAP_INFO: u32 = 0x2006
 /// `NSUTF8StringEncoding`.
 priv const NS_UTF8_STRING_ENCODING: u64 = 4
-/// `NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable`.
-priv const WINDOW_STYLE_MASK: u64 = 1 | 2 | 4
+/// `NSWindowStyleMaskTitled | Closable | Miniaturizable | Resizable | FullSizeContentView`.
+priv const WINDOW_STYLE_MASK: u64 = 1 | 2 | 4 | 8 | (1 << 15)
+/// `NSWindowTitleHidden`.
+priv const WINDOW_TITLE_HIDDEN: u64 = 1
 /// `NSBackingStoreBuffered`.
 priv const WINDOW_BACKING_BUFFERED: i64 = 2
 /// `NSApplicationActivationPolicyRegular`.
@@ -24,6 +30,9 @@ priv const ACTIVATION_POLICY_REGULAR: u64 = 0
 /// Event pump slice: each `nextEventMatchingMask:` call waits at most this
 /// long so timeouts and close detection stay responsive.
 priv const PUMP_SLICE_NS: u64 = 16_000_000
+/// Maximum queued `NSEvent`s drained in one rich burst before invoking the
+/// schedule callback.
+priv const MAX_EVENT_BURST: u64 = 64
 
 /// Owned native window state. `window` is our `alloc`/`init` (+1)
 /// reference, released once by [`Window.release`]. `app` is the borrowed
@@ -42,11 +51,26 @@ priv struct PlatformWindow {
     last_seen_size: (f64, f64)
 }
 
+/// Identity of one installed surface layer: owning view, generation, layer id,
+/// descriptor, and awake state. Linear list mirrors the Rust `BTreeMap` keyed
+/// by `(view, generation)` without requiring ordered map keys.
+@derive(Eq)
+priv struct SurfaceEntry {
+    view: SurfaceView
+    generation: ae.embed.host.SurfaceGeneration
+    layer: u64
+    descriptor: ae.embed.host.SurfaceDescriptor
+    awake: bool
+}
+
 /// Shared window state protected by the handle's mutex.
-@derive(Copy, Eq)
 priv struct WindowState {
     window: PlatformWindow
     frames_presented: u64
+    patch_layer: u64
+    current_patch_image: u64
+    surfaces: Vec<SurfaceEntry>
+    stale_surface_frames: u64
 }
 
 /// Copies of the owned/borrowed native ids the pump needs. Ids are opaque
@@ -418,6 +442,14 @@ priv fn open_platform(width: u32, height: u32, title: str) -> Result<PlatformWin
 priv fn build_window(app: u64, window: u64, title: str) -> Result<PlatformWindow, AppKitError> needs { AppKitFfi } {
     let released_sel = required_selector(c"setReleasedWhenClosed:", "setReleasedWhenClosed:")?
     send_void1_bool(window, released_sel, false)
+    let transparent_sel = required_selector(c"setTitlebarAppearsTransparent:", "setTitlebarAppearsTransparent:")?
+    send_void1_bool(window, transparent_sel, true)
+    let hidden_title_sel = required_selector(c"setTitleVisibility:", "setTitleVisibility:")?
+    send_void1_usize(window, hidden_title_sel, WINDOW_TITLE_HIDDEN)
+    let movable_sel = required_selector(c"setMovableByWindowBackground:", "setMovableByWindowBackground:")?
+    send_void1_bool(window, movable_sel, false)
+    let mouse_moved_sel = required_selector(c"setAcceptsMouseMovedEvents:", "setAcceptsMouseMovedEvents:")?
+    send_void1_bool(window, mouse_moved_sel, true)
 
     let string_class = required_class(c"NSString", "NSString")?
     let alloc_sel = required_selector(c"alloc", "alloc")?
@@ -464,23 +496,43 @@ priv fn build_window(app: u64, window: u64, title: str) -> Result<PlatformWindow
     })
 }
 
-/// Uploads one RGBA8 frame to the content layer and updates the last
-/// presented size. A `mut` copy is updated even when the final
-/// `content_size` lookup fails, matching the Rust guard's persistent state.
-priv fn present_platform_window(
-    mut platform: PlatformWindow,
+/// Creates a `CGImage` over a copy of `pixels` using either the window's
+/// display colour space or the device RGB colour space.
+priv fn create_window_cg_image(
+    window: u64,
     pixels: [u8],
     width: u32,
     height: u32,
-) -> Result<(), AppKitError> needs { AppKitFfi } {
+    bitmap_info: u32,
+    use_window_color_space: bool,
+) -> Result<u64, AppKitError> needs { AppKitFfi } {
     let width_u64: u64 = width.to_u64()
     let height_u64: u64 = height.to_u64()
     let bytes_per_row = std.u64.checked_mul(width_u64, 4) catch {
         _ => return .Err(AppKitError.InvalidDimensions { width: width, height: height })
     }
 
-    // Copy the caller's bytes: CGImageCreate does not copy pixel data,
-    // and the layer may retain the image past this call.
+    let cg_cs_sel = required_selector(c"CGColorSpace", "CGColorSpace")?
+    let color_space: u64 = 0
+    if use_window_color_space {
+        let color_sel = required_selector(c"colorSpace", "colorSpace")?
+        let ns_cs = send_id0(window, color_sel)
+        if ns_cs != 0 {
+            color_space = send_id0(ns_cs, cg_cs_sel)
+        }
+    }
+    if color_space == 0 {
+        let ns_cs_cls = required_class(c"NSColorSpace", "NSColorSpace")?
+        let device_sel = required_selector(c"deviceRGBColorSpace", "deviceRGBColorSpace")?
+        let device_ns_cs = send_id0(ns_cs_cls, device_sel)
+        if device_ns_cs != 0 {
+            color_space = send_id0(device_ns_cs, cg_cs_sel)
+        }
+        if color_space == 0 {
+            return .Err(AppKitError.NullReturn("NSColorSpace deviceRGBColorSpace"))
+        }
+    }
+
     let data = cf_data_create(pixels)
     if data == 0 {
         return .Err(AppKitError.NullReturn("CFDataCreate"))
@@ -490,42 +542,200 @@ priv fn present_platform_window(
         cf_release(data)
         return .Err(AppKitError.NullReturn("CGDataProviderCreateWithCFData"))
     }
-    let color_space = cg_color_space_create_device_rgb()
-    if color_space == 0 {
-        cf_release(provider)
-        cf_release(data)
-        return .Err(AppKitError.NullReturn("CGColorSpaceCreateDeviceRGB"))
-    }
     let image = cg_image_create(
         width_u64,
         height_u64,
         bytes_per_row,
         color_space,
-        RGBA_BITMAP_INFO,
+        bitmap_info,
         provider,
     )
-    // The CGImage retains the provider and color space; drop our refs.
+    // The CGImage retains the provider; drop our refs. The color space from
+    // NSWindow/NSColorSpace is autoreleased/borrowed and not released here.
     cf_release(provider)
-    cf_release(color_space)
     cf_release(data)
     if image == 0 {
         return .Err(AppKitError.NullReturn("CGImageCreate"))
     }
+    .Ok(image)
+}
 
-    let contents_sel = required_selector(c"setContents:", "setContents:")?
-    send_void1_id(platform.layer, contents_sel, image)
+/// Optional `CATransaction` disabling implicit layer actions for one commit.
+priv fn ca_actions_begin() -> Option<(u64, u64)> needs { AppKitFfi } {
+    let tx = match ffi_class(c"CATransaction") {
+        .Some(found) => found
+        .None => return .None
+    }
+    let begin_sel = match ffi_selector(c"begin") {
+        .Some(found) => found
+        .None => return .None
+    }
+    let disable_sel = match ffi_selector(c"setDisableActions:") {
+        .Some(found) => found
+        .None => return .None
+    }
+    let commit_sel = match ffi_selector(c"commit") {
+        .Some(found) => found
+        .None => return .None
+    }
+    send_void0(tx, begin_sel)
+    send_void1_bool(tx, disable_sel, true)
+    .Some((tx, commit_sel))
+}
+
+priv fn ca_actions_end(token: Option<(u64, u64)>) needs { AppKitFfi } {
+    match token {
+        .Some(pair) => {
+            let (tx, commit_sel) = pair
+            send_void0(tx, commit_sel)
+        }
+        .None => {}
+    }
+}
+
+/// Uploads one full-window frame to `target_layer` (the content layer or an
+/// installed surface layer), hiding any active patch sublayer.
+priv fn present_frame_into_locked(
+    mut state: WindowState,
+    target_layer: u64,
+    pixels: [u8],
+    width: u32,
+    height: u32,
+    bitmap_info: u32,
+    use_window_color_space: bool,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let set_contents_sel = required_selector(c"setContents:", "setContents:")?
+    let set_hidden_sel = required_selector(c"setHidden:", "setHidden:")?
+    let image = create_window_cg_image(
+        state.window.window,
+        pixels,
+        width,
+        height,
+        bitmap_info,
+        use_window_color_space,
+    )?
+    let token = ca_actions_begin()
+    send_void1_id(target_layer, set_contents_sel, image)
+    if state.patch_layer != 0 {
+        send_void1_bool(state.patch_layer, set_hidden_sel, true)
+        send_void1_id(state.patch_layer, set_contents_sel, 0)
+    }
+    ca_actions_end(token)
+    if state.current_patch_image != 0 {
+        cf_release(state.current_patch_image)
+        state.current_patch_image = 0
+    }
     // The layer retained the new image; release the previous frame's
     // owning reference (the layer still holds its own if shown).
-    if platform.current_image != 0 {
-        cf_release(platform.current_image)
+    if state.window.current_image != 0 {
+        cf_release(state.window.current_image)
     }
-    platform.current_image = image
-    platform.last_seen_size = content_size(platform.window)?
+    state.window.current_image = image
+    state.window.last_seen_size = content_size(state.window.window)?
     .Ok(())
 }
 
-/// Presents one frame through the shared window handle, mapping a re-entrant
-/// borrow to [`AppKitError.WindowBusy`] and counting the successful present.
+/// Presents one opaque BGRA8 dirty-rect patch onto a native `CALayer`
+/// sublayer covering `rect_px` inside the full backing surface.
+priv fn present_patch_into_locked(
+    mut state: WindowState,
+    target: u64,
+    pixels: [u8],
+    rect_px: (u32, u32, u32, u32),
+    full_width: u32,
+    full_height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let (rx, ry, rw, rh) = rect_px
+    let set_frame_sel = required_selector(c"setFrame:", "setFrame:")?
+    let set_contents_sel = required_selector(c"setContents:", "setContents:")?
+    let set_hidden_sel = required_selector(c"setHidden:", "setHidden:")?
+    let bounds_sel = required_selector(c"bounds", "bounds")?
+    let flipped_sel = required_selector(c"isGeometryFlipped", "isGeometryFlipped")?
+    let image = create_window_cg_image(
+        state.window.window,
+        pixels,
+        rw,
+        rh,
+        BGRA_OPAQUE_BITMAP_INFO,
+        true,
+    )?
+    let pool = match AutoreleasePool.new() {
+        .Ok(pool) => pool
+        .Err(error) => {
+            cf_release(image)
+            return .Err(error)
+        }
+    }
+    defer AutoreleasePool.drain(pool)
+    let patch_layer: u64 = if state.patch_layer == 0 {
+        let cls = match required_class(c"CALayer", "CALayer") {
+            .Ok(cls) => cls
+            .Err(error) => {
+                cf_release(image)
+                return .Err(error)
+            }
+        }
+        let layer_sel = match required_selector(c"layer", "layer") {
+            .Ok(sel) => sel
+            .Err(error) => {
+                cf_release(image)
+                return .Err(error)
+            }
+        }
+        let sub = send_id0(cls, layer_sel)
+        if sub == 0 {
+            cf_release(image)
+            return .Err(AppKitError.NullReturn("CALayer layer"))
+        }
+        let set_opaque_sel = match required_selector(c"setOpaque:", "setOpaque:") {
+            .Ok(sel) => sel
+            .Err(error) => {
+                cf_release(image)
+                return .Err(error)
+            }
+        }
+        let add_sublayer_sel = match required_selector(c"addSublayer:", "addSublayer:") {
+            .Ok(sel) => sel
+            .Err(error) => {
+                cf_release(image)
+                return .Err(error)
+            }
+        }
+        send_void1_bool(sub, set_opaque_sel, true)
+        send_void1_id(target, add_sublayer_sel, sub)
+        state.patch_layer = sub
+        sub
+    } else {
+        state.patch_layer
+    }
+    let bounds = send_rect0(target, bounds_sel)
+    let is_flipped = send_bool0(target, flipped_sel)
+    let sx = bounds.width / full_width.to_u64().to_f64()
+    let sy = bounds.height / full_height.to_u64().to_f64()
+    let y_pos = if is_flipped {
+        ry.to_u64().to_f64() * sy
+    } else {
+        bounds.height - std.u32.saturating_add(ry, rh).to_u64().to_f64() * sy
+    }
+    let frame = NsRect {
+        x: rx.to_u64().to_f64() * sx
+        y: y_pos
+        width: rw.to_u64().to_f64() * sx
+        height: rh.to_u64().to_f64() * sy
+    }
+    let token = ca_actions_begin()
+    send_void1_rect(patch_layer, set_frame_sel, frame)
+    send_void1_id(patch_layer, set_contents_sel, image)
+    send_void1_bool(patch_layer, set_hidden_sel, false)
+    ca_actions_end(token)
+    if state.current_patch_image != 0 {
+        cf_release(state.current_patch_image)
+    }
+    state.current_patch_image = image
+    .Ok(())
+}
+
+/// Presents one RGBA frame through the shared window handle.
 priv fn present_platform(
     state: std.sync.Shared<std.sync.Mutex<WindowState>>,
     pixels: [u8],
@@ -536,20 +746,60 @@ priv fn present_platform(
         return .Err(AppKitError.UnsupportedPlatform)
     }
     let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
-        present_locked(mut saw, pixels, width, height)
+        present_locked(mut saw, pixels, width, height, RGBA_BITMAP_INFO, false)
     }
     finish_borrow(move outcome)
 }
 
-priv fn present_locked(
-    mut state: WindowState,
+/// Presents one opaque BGRA frame through the shared window handle.
+priv fn present_platform_bgra_opaque(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
     pixels: [u8],
     width: u32,
     height: u32,
 ) -> Result<(), AppKitError> needs { AppKitFfi } {
-    let platform = state.window
-    let result = present_platform_window(mut platform, pixels, width, height)
-    state.window = platform
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        present_locked(mut saw, pixels, width, height, BGRA_OPAQUE_BITMAP_INFO, true)
+    }
+    finish_borrow(move outcome)
+}
+
+/// Presents one opaque BGRA dirty-rect patch through the shared handle.
+priv fn present_platform_bgra_opaque_patch(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    pixels: [u8],
+    rect_px: (u32, u32, u32, u32),
+    full_width: u32,
+    full_height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        present_patch_locked(mut saw, pixels, rect_px, full_width, full_height)
+    }
+    finish_borrow(move outcome)
+}
+
+priv fn present_patch_locked(
+    mut state: WindowState,
+    pixels: [u8],
+    rect_px: (u32, u32, u32, u32),
+    full_width: u32,
+    full_height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let target = state.window.layer
+    let result = present_patch_into_locked(
+        mut state,
+        target,
+        pixels,
+        rect_px,
+        full_width,
+        full_height,
+    )
     match result {
         .Ok(()) => {
             state.frames_presented = std.u64.saturating_add(state.frames_presented, 1)
@@ -557,6 +807,547 @@ priv fn present_locked(
         }
         .Err(err) => .Err(err)
     }
+}
+
+priv fn present_locked(
+    mut state: WindowState,
+    pixels: [u8],
+    width: u32,
+    height: u32,
+    bitmap_info: u32,
+    use_window_color_space: bool,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let target = state.window.layer
+    let result = present_frame_into_locked(
+        mut state,
+        target,
+        pixels,
+        width,
+        height,
+        bitmap_info,
+        use_window_color_space,
+    )
+    match result {
+        .Ok(()) => {
+            state.frames_presented = std.u64.saturating_add(state.frames_presented, 1)
+            .Ok(())
+        }
+        .Err(err) => .Err(err)
+    }
+}
+
+// ---- surface lifecycle ----------------------------------------------------
+
+/// Finds an installed surface entry by `(view, generation)`.
+priv fn surface_index(
+    surfaces: Vec<SurfaceEntry>,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+) -> Option<u64> {
+    let index: u64 = 0
+    let target_raw = ae.embed.host.SurfaceGeneration.raw(generation)
+    while index < surfaces.len() {
+        let entry = surfaces[index].clone()
+        if entry.view == view
+            && ae.embed.host.SurfaceGeneration.raw(entry.generation) == target_raw
+        {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Content-view bounds in points, as the surface geometry origin.
+priv fn surface_bounds_layer(layer: u64) -> Result<NsRect, AppKitError> needs { AppKitFfi } {
+    let bounds_sel = required_selector(c"bounds", "bounds")?
+    let bounds = send_rect0(layer, bounds_sel)
+    if !std.f64.is_finite(bounds.width)
+        || !std.f64.is_finite(bounds.height)
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+    {
+        return .Err(AppKitError.Surface(
+            "content view has no positive bounds (${bounds.width}x${bounds.height})",
+        ))
+    }
+    .Ok(bounds)
+}
+
+/// Builds the binding descriptor from live geometry and backing scale.
+priv fn surface_descriptor_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    colour_space: ae.embed.host.ColourSpace,
+    visible: bool,
+) -> Result<ae.embed.host.SurfaceDescriptor, AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<ae.embed.host.SurfaceDescriptor, AppKitError>> =
+        std.sync.Shared.try_with_mutex(state) { saw =>
+            let bounds = surface_bounds_layer(saw.window.layer)?
+            let scale = send_f64_0(
+                saw.window.window,
+                required_selector(c"backingScaleFactor", "backingScaleFactor")?,
+            )
+            if !std.f64.is_finite(scale) || scale <= 0.0 {
+                return .Err(AppKitError.Surface("backing scale ${scale} is not usable"))
+            }
+            let viewport = ae.embed.host.ViewportPoints.new(bounds.width, bounds.height)
+            let pixels = ae.embed.host.ViewportPoints.to_pixels(viewport, scale)
+            Result.Ok(ae.embed.host.SurfaceDescriptor.new(
+                scale,
+                viewport,
+                ae.embed.host.PixelExtent.new(pixels.0, pixels.1),
+                colour_space,
+                visible,
+            ))
+        }
+    finish_borrow(move outcome)
+}
+
+/// Layer frame for `descriptor`: the live content view when it has bounds,
+/// otherwise the viewport the descriptor states.
+priv fn surface_frame_for(
+    platform: PlatformWindow,
+    descriptor: ae.embed.host.SurfaceDescriptor,
+) -> NsRect needs { AppKitFfi } {
+    match surface_bounds_layer(platform.layer) {
+        .Ok(bounds) => bounds
+        .Err(_) => NsRect {
+            x: 0.0
+            y: 0.0
+            width: descriptor.viewport.width
+            height: descriptor.viewport.height
+        }
+    }
+}
+
+/// Checks that `descriptor` still describes the live view.
+priv fn check_surface_descriptor(
+    platform: PlatformWindow,
+    descriptor: ae.embed.host.SurfaceDescriptor,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    match ae.embed.host.SurfaceDescriptor.validate(descriptor) {
+        .Ok(()) => {}
+        .Err(reject) => return .Err(AppKitError.Surface(std.text.show(reject)))
+    }
+    let bounds = match surface_bounds_layer(platform.layer) {
+        .Ok(found) => found
+        .Err(_) => return .Ok(())
+    }
+    if bounds.width <= 2.0 && bounds.height <= 2.0 {
+        return .Ok(())
+    }
+    let scale = send_f64_0(
+        platform.window,
+        required_selector(c"backingScaleFactor", "backingScaleFactor")?,
+    )
+    let live = ae.embed.host.SurfaceDescriptor.new(
+        scale,
+        ae.embed.host.ViewportPoints.new(bounds.width, bounds.height),
+        descriptor.pixel_extent,
+        descriptor.colour_space,
+        descriptor.visible,
+    )
+    match ae.embed.host.SurfaceDescriptor.validate(live) {
+        .Ok(()) => .Ok(())
+        .Err(reject) => .Err(AppKitError.Surface(std.text.show(reject)))
+    }
+}
+
+priv fn install_surface_locked(
+    mut state: WindowState,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+    descriptor: ae.embed.host.SurfaceDescriptor,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if surface_index(state.surfaces, view, generation).is_some() {
+        return .Err(AppKitError.Surface(
+            "surface generation ${ae.embed.host.SurfaceGeneration.raw(generation)} is already installed",
+        ))
+    }
+    check_surface_descriptor(state.window, descriptor)?
+    let bounds = surface_frame_for(state.window, descriptor)
+    let pool = AutoreleasePool.new()?
+    defer AutoreleasePool.drain(pool)
+    let cls = required_class(c"CALayer", "CALayer")?
+    let layer = send_id0(cls, required_selector(c"layer", "layer")?)
+    if layer == 0 {
+        return .Err(AppKitError.NullReturn("CALayer layer"))
+    }
+    send_void1_bool(layer, required_selector(c"setOpaque:", "setOpaque:")?, true)
+    send_void1_rect(layer, required_selector(c"setFrame:", "setFrame:")?, bounds)
+    send_void1_bool(
+        layer,
+        required_selector(c"setHidden:", "setHidden:")?,
+        !descriptor.visible,
+    )
+    let superlayer = state.window.layer
+    send_void1_id(
+        superlayer,
+        required_selector(c"addSublayer:", "addSublayer:")?,
+        layer,
+    )
+    state.surfaces.push(SurfaceEntry {
+        view: view
+        generation: generation
+        layer: layer
+        descriptor: descriptor
+        awake: descriptor.visible
+    })
+    .Ok(())
+}
+
+priv fn install_surface_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+    descriptor: ae.embed.host.SurfaceDescriptor,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        install_surface_locked(mut saw, view, generation, descriptor)
+    }
+    finish_borrow(move outcome)
+}
+
+/// Re-keys `from` as `to` for a resize, reattach, or replacement.
+priv fn rekey_surface_locked(
+    mut state: WindowState,
+    view: SurfaceView,
+    from: ae.embed.host.SurfaceGeneration,
+    to: ae.embed.host.SurfaceGeneration,
+    descriptor: ae.embed.host.SurfaceDescriptor,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if surface_index(state.surfaces, view, to).is_some() {
+        return .Err(AppKitError.Surface(
+            "surface generation ${ae.embed.host.SurfaceGeneration.raw(to)} is already installed",
+        ))
+    }
+    let found = match surface_index(state.surfaces, view, from) {
+        .Some(found) => found
+        .None => return .Err(AppKitError.Surface(
+            "surface generation ${ae.embed.host.SurfaceGeneration.raw(from)} is not installed",
+        ))
+    }
+    check_surface_descriptor(state.window, descriptor)?
+    let bounds = surface_frame_for(state.window, descriptor)
+    let previous = state.surfaces[found].clone()
+    send_void1_rect(
+        previous.layer,
+        required_selector(c"setFrame:", "setFrame:")?,
+        bounds,
+    )
+    send_void1_bool(
+        previous.layer,
+        required_selector(c"setHidden:", "setHidden:")?,
+        !descriptor.visible,
+    )
+    let kept: Vec<SurfaceEntry> = Vec.new<SurfaceEntry>()
+    let index: u64 = 0
+    while index < state.surfaces.len() {
+        if index != found {
+            kept.push(state.surfaces[index].clone())
+        }
+        index += 1
+    }
+    kept.push(SurfaceEntry {
+        view: view
+        generation: to
+        layer: previous.layer
+        descriptor: descriptor
+        awake: descriptor.visible
+    })
+    state.surfaces = kept
+    .Ok(())
+}
+
+priv fn rekey_surface_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    view: SurfaceView,
+    from: ae.embed.host.SurfaceGeneration,
+    to: ae.embed.host.SurfaceGeneration,
+    descriptor: ae.embed.host.SurfaceDescriptor,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        rekey_surface_locked(mut saw, view, from, to, descriptor)
+    }
+    finish_borrow(move outcome)
+}
+
+priv fn suspend_surface_locked(
+    mut state: WindowState,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let found = match surface_index(state.surfaces, view, generation) {
+        .Some(found) => found
+        .None => return .Err(AppKitError.Surface(
+            "surface generation ${ae.embed.host.SurfaceGeneration.raw(generation)} is not installed",
+        ))
+    }
+    let entry = state.surfaces[found].clone()
+    if !entry.awake {
+        return .Err(AppKitError.Surface("surface already suspended"))
+    }
+    let layer = entry.layer
+    state.surfaces[found].awake = false
+    send_void1_bool(layer, required_selector(c"setHidden:", "setHidden:")?, true)
+    .Ok(())
+}
+
+priv fn suspend_surface_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        suspend_surface_locked(mut saw, view, generation)
+    }
+    finish_borrow(move outcome)
+}
+
+priv fn detach_surface_locked(
+    mut state: WindowState,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let found = match surface_index(state.surfaces, view, generation) {
+        .Some(found) => found
+        .None => return .Err(AppKitError.Surface(
+            "surface generation ${ae.embed.host.SurfaceGeneration.raw(generation)} is not installed",
+        ))
+    }
+    let entry = state.surfaces[found].clone()
+    send_void0(entry.layer, required_selector(c"removeFromSuperlayer", "removeFromSuperlayer")?)
+    let kept: Vec<SurfaceEntry> = Vec.new<SurfaceEntry>()
+    let index: u64 = 0
+    while index < state.surfaces.len() {
+        if index != found {
+            kept.push(state.surfaces[index].clone())
+        }
+        index += 1
+    }
+    state.surfaces = kept
+    .Ok(())
+}
+
+priv fn detach_surface_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        detach_surface_locked(mut saw, view, generation)
+    }
+    finish_borrow(move outcome)
+}
+
+/// Removes every installed layer of `view`, whatever generations it holds.
+priv fn detach_view_surfaces_locked(
+    mut state: WindowState,
+    view: SurfaceView,
+) -> Result<u64, AppKitError> needs { AppKitFfi } {
+    let remove_sel = required_selector(c"removeFromSuperlayer", "removeFromSuperlayer")?
+    let kept: Vec<SurfaceEntry> = Vec.new<SurfaceEntry>()
+    let removed: u64 = 0
+    let index: u64 = 0
+    while index < state.surfaces.len() {
+        let entry = state.surfaces[index].clone()
+        if entry.view == view {
+            send_void0(entry.layer, remove_sel)
+            removed = std.u64.saturating_add(removed, 1)
+        } else {
+            kept.push(entry.clone())
+        }
+        index += 1
+    }
+    state.surfaces = kept
+    .Ok(removed)
+}
+
+priv fn detach_view_surfaces_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    view: SurfaceView,
+) -> Result<u64, AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<u64, AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        detach_view_surfaces_locked(mut saw, view)
+    }
+    finish_borrow(move outcome)
+}
+
+priv fn surface_counters_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+) -> Result<(u64, u64), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(u64, u64), AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok((saw.surfaces.len(), saw.stale_surface_frames))
+    }
+    finish_borrow(move outcome)
+}
+
+priv fn present_surface_frame_locked(
+    mut state: WindowState,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+    pixels: [u8],
+    width: u32,
+    height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let target = state.window.layer
+    let descriptor: Option<ae.embed.host.SurfaceDescriptor> = .None
+    match surface_index(state.surfaces, view, generation) {
+        .Some(found) => {
+            let entry = state.surfaces[found].clone()
+            target = entry.layer
+            descriptor = .Some(entry.descriptor)
+        }
+        .None => {
+            state.stale_surface_frames = std.u64.saturating_add(state.stale_surface_frames, 1)
+        }
+    }
+    match descriptor {
+        .Some(desc) => {
+            if width > desc.pixel_extent.width || height > desc.pixel_extent.height {
+                return .Err(AppKitError.Surface(
+                    "frame ${width}x${height} outside surface ${desc.pixel_extent.width}x${desc.pixel_extent.height}",
+                ))
+            }
+        }
+        .None => {}
+    }
+    present_frame_into_locked(
+        mut state,
+        target,
+        pixels,
+        width,
+        height,
+        BGRA_OPAQUE_BITMAP_INFO,
+        true,
+    )?
+    state.frames_presented = std.u64.saturating_add(state.frames_presented, 1)
+    .Ok(())
+}
+
+priv fn present_surface_frame_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+    pixels: [u8],
+    width: u32,
+    height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        present_surface_frame_locked(mut saw, view, generation, pixels, width, height)
+    }
+    finish_borrow(move outcome)
+}
+
+priv fn present_surface_patch_locked(
+    mut state: WindowState,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+    pixels: [u8],
+    rect_px: (u32, u32, u32, u32),
+    full_width: u32,
+    full_height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    let target = state.window.layer
+    let descriptor: Option<ae.embed.host.SurfaceDescriptor> = .None
+    match surface_index(state.surfaces, view, generation) {
+        .Some(found) => {
+            let entry = state.surfaces[found].clone()
+            target = entry.layer
+            descriptor = .Some(entry.descriptor)
+        }
+        .None => {
+            state.stale_surface_frames = std.u64.saturating_add(state.stale_surface_frames, 1)
+        }
+    }
+    match descriptor {
+        .Some(desc) => {
+            if full_width > desc.pixel_extent.width || full_height > desc.pixel_extent.height {
+                return .Err(AppKitError.Surface(
+                    "patch surface ${full_width}x${full_height} outside ${desc.pixel_extent.width}x${desc.pixel_extent.height}",
+                ))
+            }
+        }
+        .None => {}
+    }
+    present_patch_into_locked(mut state, target, pixels, rect_px, full_width, full_height)?
+    state.frames_presented = std.u64.saturating_add(state.frames_presented, 1)
+    .Ok(())
+}
+
+priv fn present_surface_patch_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    view: SurfaceView,
+    generation: ae.embed.host.SurfaceGeneration,
+    pixels: [u8],
+    rect_px: (u32, u32, u32, u32),
+    full_width: u32,
+    full_height: u32,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+        present_surface_patch_locked(
+            mut saw,
+            view,
+            generation,
+            pixels,
+            rect_px,
+            full_width,
+            full_height,
+        )
+    }
+    finish_borrow(move outcome)
+}
+
+/// Sizes the window content view to `width` x `height` points.
+priv fn set_content_size_platform(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    width: f64,
+    height: f64,
+) -> Result<(), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let ids_outcome: Option<Result<WindowIds, AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok(WindowIds {
+            app: saw.window.app
+            window: saw.window.window
+            layer: saw.window.layer
+        })
+    }
+    let ids = finish_borrow(move ids_outcome)?
+    send_void1_rect(
+        ids.window,
+        required_selector(c"setContentSize:", "setContentSize:")?,
+        NsRect { x: 0.0, y: 0.0, width: width, height: height },
+    )
+    .Ok(())
 }
 
 priv fn backing_scale_locked(window: PlatformWindow) -> Result<f64, AppKitError> needs { AppKitFfi } {
@@ -660,14 +1451,20 @@ priv fn poll_resize(
     let resized = WindowEvent.Resized { content_pts: resized_to }
     current.record(resized)
     handler(resized)
-    let snapshot_outcome: Option<Result<(u64, (f64, f64)), AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
-        Result.Ok((saw.window.current_image, saw.window.last_seen_size))
+    let snapshot_outcome: Option<Result<(u64, u64, (f64, f64)), AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok((saw.window.current_image, saw.patch_layer, saw.window.last_seen_size))
     }
     let snapshot = finish_borrow(move snapshot_outcome)?
-    let (current_image, still_seen) = snapshot
+    let (current_image, patch_layer, still_seen) = snapshot
     if still_seen != resized_to && current_image != 0 {
         let contents_sel = required_selector(c"setContents:", "setContents:")?
+        let hidden_sel = required_selector(c"setHidden:", "setHidden:")?
+        let token = ca_actions_begin()
         send_void1_id(ids.layer, contents_sel, current_image)
+        if patch_layer != 0 {
+            send_void1_bool(patch_layer, hidden_sel, true)
+        }
+        ca_actions_end(token)
         let update_outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
             saw.window.last_seen_size = resized_to
             saw.frames_presented = std.u64.saturating_add(saw.frames_presented, 1)
@@ -801,6 +1598,406 @@ priv fn run_platform_with(
             .Continue => idle()
             .Closed => return .Ok((CloseReason.UserClosed, counts))
             .TimedOut => return .Ok((CloseReason.Timeout, counts))
+        }
+    }
+}
+
+/// Pulls rich-event fields out of one dequeued `NSEvent`.
+priv fn extract_rich_raw_event(event: u64, event_type: u64) -> Result<RichRawEvent, AppKitError> needs { AppKitFfi } {
+    let raw = RichRawEvent.new(event_type)
+    raw.timestamp = send_f64_0(event, required_selector(c"timestamp", "timestamp")?)
+    raw.modifier_flags = send_usize0(event, required_selector(c"modifierFlags", "modifierFlags")?)
+    if event_type == EVENT_TYPE_LEFT_MOUSE_DOWN
+        || event_type == EVENT_TYPE_LEFT_MOUSE_UP
+        || event_type == EVENT_TYPE_RIGHT_MOUSE_DOWN
+        || event_type == EVENT_TYPE_RIGHT_MOUSE_UP
+        || event_type == EVENT_TYPE_MOUSE_MOVED
+        || event_type == EVENT_TYPE_LEFT_MOUSE_DRAGGED
+        || event_type == EVENT_TYPE_SCROLL_WHEEL
+    {
+        let point = send_point0(event, required_selector(c"locationInWindow", "locationInWindow")?)
+        raw.point = ContentPoint { x: point.x, y: point.y }
+    } else if event_type == EVENT_TYPE_KEY_DOWN {
+        raw.text = characters_text(event)?
+        let unmodified = send_id0(
+            event,
+            required_selector(
+                c"charactersIgnoringModifiers",
+                "charactersIgnoringModifiers",
+            )?,
+        )
+        raw.unmodified = nsstring_to_rust(unmodified)?
+    }
+    if event_type == EVENT_TYPE_LEFT_MOUSE_DOWN || event_type == EVENT_TYPE_RIGHT_MOUSE_DOWN {
+        let clicks = send_usize0(event, required_selector(c"clickCount", "clickCount")?)
+        raw.click_count = if clicks < 1 { 1 } else { clicks }
+    }
+    if event_type == EVENT_TYPE_SCROLL_WHEEL {
+        raw.delta_x = send_f64_0(event, required_selector(c"scrollingDeltaX", "scrollingDeltaX")?)
+        raw.delta_y = send_f64_0(event, required_selector(c"scrollingDeltaY", "scrollingDeltaY")?)
+    }
+    .Ok(raw)
+}
+
+/// Dispatches one rich event through the composer and handler, applying the
+/// returned disposition to `AppKit`.
+priv fn dispatch_rich_event(
+    ids: WindowIds,
+    event: u64,
+    content: (f64, f64),
+    mut composer: DeadKeyComposer,
+    mut counts: EventCounts,
+    handler: RichEvent -> EventDisposition,
+) -> (DeadKeyComposer, EventCounts, Result<(), AppKitError>) needs { AppKitFfi } {
+    let event_type = match required_selector(c"type", "type") {
+        .Ok(sel) => send_usize0(event, sel)
+        .Err(error) => return (composer, counts, .Err(error))
+    }
+    let raw = match extract_rich_raw_event(event, event_type) {
+        .Ok(value) => value
+        .Err(error) => return (composer, counts, .Err(error))
+    }
+    let disposition: EventDisposition = EventDisposition.ForwardToAppKit
+    match classify_rich_raw_event(raw.clone()) {
+        .Some(classified) => {
+            let composed = composer.process(classified)
+            let inside = match composed {
+                .MouseDown { point, .. } => content_point_inside(point, content)
+                .MouseUp { point, .. } => content_point_inside(point, content)
+                .MouseMoved { point } => content_point_inside(point, content)
+                .MouseDragged { point, .. } => content_point_inside(point, content)
+                .ScrollWheel { point, .. } => content_point_inside(point, content)
+                .KeyDown { .. }
+                | .ImePreedit { .. }
+                | .ImeCommit { .. }
+                | .ImeCancel
+                | .Resized { .. }
+                | .AppearanceChanged { .. }
+                | .VisibilityChanged { .. } => true
+            }
+            if inside {
+                disposition = handler(composed)
+                let forwarded = match disposition {
+                    .ForwardToAppKit => true
+                    _ => false
+                }
+                if !forwarded {
+                    counts.events_handled = std.u64.saturating_add(counts.events_handled, 1)
+                    if raw.event_type == EVENT_TYPE_LEFT_MOUSE_DOWN
+                        || raw.event_type == EVENT_TYPE_RIGHT_MOUSE_DOWN
+                    {
+                        counts.clicks = std.u64.saturating_add(counts.clicks, 1)
+                    } else if raw.event_type == EVENT_TYPE_KEY_DOWN {
+                        counts.keys = std.u64.saturating_add(counts.keys, 1)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let result: Result<(), AppKitError> = match disposition {
+        .Handled => .Ok(())
+        .ForwardToAppKit => match required_selector(c"sendEvent:", "sendEvent:") {
+            .Ok(sel) => {
+                send_void1_id(ids.app, sel, event)
+                .Ok(())
+            }
+            .Err(error) => .Err(error)
+        }
+        .StartWindowDrag => match required_selector(
+            c"performWindowDragWithEvent:",
+            "performWindowDragWithEvent:",
+        ) {
+            .Ok(sel) => {
+                send_void1_id(ids.window, sel, event)
+                .Ok(())
+            }
+            .Err(error) => .Err(error)
+        }
+        .PerformZoom => match required_selector(c"performZoom:", "performZoom:") {
+            .Ok(sel) => {
+                send_void1_id(ids.window, sel, 0)
+                .Ok(())
+            }
+            .Err(error) => .Err(error)
+        }
+    }
+    (composer, counts, result)
+}
+
+priv fn make_wait_date(wait: Option<std.time.Duration>) -> Result<u64, AppKitError> needs { AppKitFfi } {
+    let date_class = required_class(c"NSDate", "NSDate")?
+    let until: u64 = match wait {
+        .None => send_id0(date_class, required_selector(c"distantFuture", "distantFuture")?)
+        .Some(dur) => {
+            if dur.ns <= 0 {
+                send_id0(date_class, required_selector(c"distantPast", "distantPast")?)
+            } else {
+                let secs = dur.ns.to_f64() / 1_000_000_000.0
+                send_id1_f64(
+                    date_class,
+                    required_selector(
+                        c"dateWithTimeIntervalSinceNow:",
+                        "dateWithTimeIntervalSinceNow:",
+                    )?,
+                    secs,
+                )
+            }
+        }
+    }
+    if until == 0 {
+        return .Err(AppKitError.NullReturn("NSDate wait date"))
+    }
+    .Ok(until)
+}
+
+priv fn drain_rich_event_burst(
+    ids: WindowIds,
+    first_event: u64,
+    next_event_sel: u64,
+    date_class: u64,
+    distant_past_sel: u64,
+    mut composer: DeadKeyComposer,
+    mut counts: EventCounts,
+    handler: RichEvent -> EventDisposition,
+) -> (DeadKeyComposer, EventCounts, u64, Result<(), AppKitError>) needs { AppKitFfi } {
+    if first_event == 0 {
+        return (composer, counts, 0, .Ok(()))
+    }
+    let content = match content_size(ids.window) {
+        .Ok(size) => size
+        .Err(error) => return (composer, counts, 0, .Err(error))
+    }
+    let (next_composer, next_counts, result) = dispatch_rich_event(
+        ids,
+        first_event,
+        content,
+        mut composer,
+        mut counts,
+        handler,
+    )
+    composer = next_composer
+    counts = next_counts
+    match result {
+        .Ok(()) => {}
+        .Err(error) => return (composer, counts, 1, .Err(error))
+    }
+    let events_drained: u64 = 1
+    let past = send_id0(date_class, distant_past_sel)
+    if past != 0 {
+        while events_drained < MAX_EVENT_BURST {
+            let next_event = send_id_next_event(
+                ids.app,
+                next_event_sel,
+                std.u64.MAX,
+                past,
+                ns_default_run_loop_mode(),
+                true,
+            )
+            if next_event == 0 {
+                break
+            }
+            let content = match content_size(ids.window) {
+                .Ok(size) => size
+                .Err(error) => return (composer, counts, events_drained, .Err(error))
+            }
+            let (c2, n2, result2) = dispatch_rich_event(
+                ids,
+                next_event,
+                content,
+                mut composer,
+                mut counts,
+                handler,
+            )
+            composer = c2
+            counts = n2
+            match result2 {
+                .Ok(()) => {}
+                .Err(error) => return (composer, counts, events_drained, .Err(error))
+            }
+            events_drained = std.u64.saturating_add(events_drained, 1)
+        }
+    }
+    (composer, counts, events_drained, .Ok(()))
+}
+
+priv fn poll_resize_rich(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    ids: WindowIds,
+    mut counts: EventCounts,
+    handler: RichEvent -> EventDisposition,
+) -> Result<EventCounts, AppKitError> needs { AppKitFfi } {
+    let resized_to = content_size(ids.window)?
+    let seen_outcome: Option<Result<(f64, f64), AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok(saw.window.last_seen_size)
+    }
+    let last_seen = finish_borrow(move seen_outcome)?
+    if resized_to == last_seen {
+        return .Ok(counts)
+    }
+    let resized = WindowEvent.Resized { content_pts: resized_to }
+    counts.record(resized)
+    let _ = handler(RichEvent.Resized { content_pts: resized_to })
+    let snapshot_outcome: Option<Result<(u64, u64, (f64, f64)), AppKitError>> = std.sync.Shared.try_with_mutex(state) { saw =>
+        Result.Ok((saw.window.current_image, saw.patch_layer, saw.window.last_seen_size))
+    }
+    let snapshot = finish_borrow(move snapshot_outcome)?
+    let (current_image, patch_layer, still_seen) = snapshot
+    if still_seen != resized_to && current_image != 0 {
+        let contents_sel = required_selector(c"setContents:", "setContents:")?
+        let hidden_sel = required_selector(c"setHidden:", "setHidden:")?
+        let token = ca_actions_begin()
+        send_void1_id(ids.layer, contents_sel, current_image)
+        if patch_layer != 0 {
+            send_void1_bool(patch_layer, hidden_sel, true)
+        }
+        ca_actions_end(token)
+        let update_outcome: Option<Result<(), AppKitError>> = std.sync.Shared.try_with_mutex(state) { mut saw =>
+            saw.window.last_seen_size = resized_to
+            saw.frames_presented = std.u64.saturating_add(saw.frames_presented, 1)
+            Result.Ok(())
+        }
+        finish_borrow(move update_outcome)?
+    }
+    .Ok(counts)
+}
+
+priv fn run_rich_platform_with_schedule(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+    timeout: Option<std.time.Duration>,
+    handler: RichEvent -> EventDisposition,
+    schedule: PumpWake -> Option<std.time.Duration>,
+) -> Result<(CloseReason, EventCounts), AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let deadline_ns: Option<u64> = match timeout {
+        .Some(span) => {
+            let now = std.perf.now_ns()
+            if span.ns <= 0 {
+                .Some(now)
+            } else {
+                .Some(std.u64.saturating_add(now, span.ns.to_u64()))
+            }
+        }
+        .None => .None
+    }
+    let counts = EventCounts.default()
+    let composer = DeadKeyComposer.default()
+    let initial_ids = window_ids(state)?
+    let last_appearance = appearance_of(initial_ids.window)?
+    let initial_visibility = visibility_of(initial_ids.window)?
+    let last_visibility: Visibility = match initial_visibility {
+        .Some(found) => found
+        .None => Visibility.Visible
+    }
+    let next_wake: Option<std.time.Duration> = .Some(std.time.Duration { ns: 0 })
+    let next_event_sel = required_selector(
+        c"nextEventMatchingMask:untilDate:inMode:dequeue:",
+        "nextEventMatchingMask:untilDate:inMode:dequeue:",
+    )?
+    let display_if_needed_sel = required_selector(c"displayIfNeeded", "displayIfNeeded")?
+    let distant_past_sel = required_selector(c"distantPast", "distantPast")?
+    let date_class = required_class(c"NSDate", "NSDate")?
+
+    loop {
+        let pool = AutoreleasePool.new()?
+        defer AutoreleasePool.drain(pool)
+
+        let ids = window_ids(state)?
+        let current_visibility = match visibility_of(ids.window)? {
+            .Some(found) => found
+            .None => return .Ok((CloseReason.UserClosed, counts))
+        }
+        let vis_changed = match current_visibility {
+            .Visible => !(last_visibility is .Visible)
+            .Occluded => !(last_visibility is .Occluded)
+            .Minimized => !(last_visibility is .Minimized)
+        }
+        if vis_changed {
+            last_visibility = current_visibility
+            let _ = handler(RichEvent.VisibilityChanged { visibility: current_visibility })
+        }
+        let current_appearance = appearance_of(ids.window)?
+        let appearance_changed = match current_appearance {
+            .Light => !(last_appearance is .Light)
+            .Dark => !(last_appearance is .Dark)
+        }
+        if appearance_changed {
+            last_appearance = current_appearance
+            let _ = handler(RichEvent.AppearanceChanged { appearance: current_appearance })
+        }
+        let remaining_timeout: Option<std.time.Duration> = match deadline_ns {
+            .Some(end) => {
+                let now = std.perf.now_ns()
+                if now >= end {
+                    return .Ok((CloseReason.Timeout, counts))
+                }
+                .Some(std.time.Duration { ns: std.u64.saturating_sub(end, now).to_i64() })
+            }
+            .None => .None
+        }
+        let wait = compute_wait_duration(next_wake, remaining_timeout)
+        let until = make_wait_date(wait)?
+        let first_event = send_id_next_event(
+            ids.app,
+            next_event_sel,
+            std.u64.MAX,
+            until,
+            ns_default_run_loop_mode(),
+            true,
+        )
+        let (next_composer, next_counts, events_drained, dispatch_result) =
+            drain_rich_event_burst(
+                ids,
+                first_event,
+                next_event_sel,
+                date_class,
+                distant_past_sel,
+                mut composer,
+                mut counts,
+                handler,
+            )
+        composer = next_composer
+        counts = next_counts
+        dispatch_result?
+
+        let post_event_visibility = match visibility_of(ids.window)? {
+            .Some(found) => found
+            .None => return .Ok((CloseReason.UserClosed, counts))
+        }
+        let post_changed = match post_event_visibility {
+            .Visible => !(last_visibility is .Visible)
+            .Occluded => !(last_visibility is .Occluded)
+            .Minimized => !(last_visibility is .Minimized)
+        }
+        if post_changed {
+            last_visibility = post_event_visibility
+            let _ = handler(RichEvent.VisibilityChanged {
+                visibility: post_event_visibility
+            })
+        }
+        if post_event_visibility.should_paint() {
+            if events_drained > 0 {
+                send_void0(ids.window, display_if_needed_sel)
+            }
+            counts = poll_resize_rich(state, ids, mut counts, handler)?
+        }
+        next_wake = schedule(PumpWake {
+            visibility: post_event_visibility
+            events_drained: events_drained
+        })
+        // Re-check close state after `schedule` so programmatic close exits
+        // immediately instead of blocking on `[NSDate distantFuture]`.
+        let closed_after = match visibility_of(ids.window)? {
+            .None => true
+            .Some(_) => false
+        }
+        if closed_after {
+            return .Ok((CloseReason.UserClosed, counts))
+        }
+        if post_event_visibility.should_paint() {
+            send_void0(ids.window, display_if_needed_sel)
         }
     }
 }
@@ -988,6 +2185,16 @@ priv fn main_display_scale_platform() -> Result<f64, AppKitError> needs { AppKit
     .Ok(send_f64_0(screen, scale_sel))
 }
 
+priv fn visibility_of(window: u64) -> Result<Option<Visibility>, AppKitError> needs { AppKitFfi } {
+    let vis_sel = required_selector(c"isVisible", "isVisible")?
+    let is_visible = send_bool0(window, vis_sel)
+    let mini_sel = required_selector(c"isMiniaturized", "isMiniaturized")?
+    let is_miniaturized = send_bool0(window, mini_sel)
+    let occ_sel = required_selector(c"occlusionState", "occlusionState")?
+    let occlusion = send_usize0(window, occ_sel)
+    .Ok(classify_window_visibility(is_visible, is_miniaturized, occlusion))
+}
+
 priv fn window_visibility(
     state: std.sync.Shared<std.sync.Mutex<WindowState>>,
 ) -> Result<Option<Visibility>, AppKitError> needs { AppKitFfi } {
@@ -995,13 +2202,7 @@ priv fn window_visibility(
         return .Err(AppKitError.UnsupportedPlatform)
     }
     let ids = window_ids(state)?
-    let vis_sel = required_selector(c"isVisible", "isVisible")?
-    let is_visible = send_bool0(ids.window, vis_sel)
-    let mini_sel = required_selector(c"isMiniaturized", "isMiniaturized")?
-    let is_miniaturized = send_bool0(ids.window, mini_sel)
-    let occ_sel = required_selector(c"occlusionState", "occlusionState")?
-    let occlusion = send_usize0(ids.window, occ_sel)
-    .Ok(classify_window_visibility(is_visible, is_miniaturized, occlusion))
+    visibility_of(ids.window)
 }
 
 priv fn nsstring_to_rust(ns_string: u64) -> Result<str, AppKitError> needs { AppKitFfi } {
@@ -1018,15 +2219,9 @@ priv fn nsstring_to_rust(ns_string: u64) -> Result<str, AppKitError> needs { App
     .Ok(std.utf16.utf16_to_utf8_lossy(units.view_of()))
 }
 
-priv fn window_appearance(
-    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
-) -> Result<Appearance, AppKitError> needs { AppKitFfi } {
-    if !running_on_macos() {
-        return .Err(AppKitError.UnsupportedPlatform)
-    }
-    let ids = window_ids(state)?
+priv fn appearance_of(window: u64) -> Result<Appearance, AppKitError> needs { AppKitFfi } {
     let appearance_sel = required_selector(c"effectiveAppearance", "effectiveAppearance")?
-    let appearance = send_id0(ids.window, appearance_sel)
+    let appearance = send_id0(window, appearance_sel)
     if appearance == 0 {
         return .Ok(Appearance.Light)
     }
@@ -1034,6 +2229,16 @@ priv fn window_appearance(
     let name_id = send_id0(appearance, name_sel)
     let name = nsstring_to_rust(name_id)?
     .Ok(Appearance.from_name(name))
+}
+
+priv fn window_appearance(
+    state: std.sync.Shared<std.sync.Mutex<WindowState>>,
+) -> Result<Appearance, AppKitError> needs { AppKitFfi } {
+    if !running_on_macos() {
+        return .Err(AppKitError.UnsupportedPlatform)
+    }
+    let ids = window_ids(state)?
+    appearance_of(ids.window)
 }
 
 priv fn set_window_title(
@@ -1123,7 +2328,11 @@ priv fn release_platform_window(window: PlatformWindow) needs { AppKitFfi } {
 }
 
 priv fn release_window_state(state: std.sync.Shared<std.sync.Mutex<WindowState>>) needs { AppKitFfi } {
-    std.sync.Shared.with_mutex(state) { saw =>
+    std.sync.Shared.with_mutex(state) { mut saw =>
+        if saw.current_patch_image != 0 {
+            cf_release(saw.current_patch_image)
+            saw.current_patch_image = 0
+        }
         release_platform_window(saw.window)
     }
 }
