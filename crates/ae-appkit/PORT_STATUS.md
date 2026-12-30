@@ -94,3 +94,53 @@ Ported from the Rust `ae-appkit` changes at `80d9660b`:
   remain out of band. `validate_patch_rect` accepts RGBA8 sizes while the
   upstream doc mentions BGRA8 for the future patch path; byte-length
   validation is identical.
+
+## T196 upstream deltas (80d9660b)
+
+Ported the remaining AppKit window surface and rich pump surfaces from Rust
+`80d9660b` into Blood:
+
+- **Dependency**: `ae-appkit/package.blood` now depends on `ae-embed` and uses
+  `ae.embed.host` `ColourSpace`, `ViewportPoints`, `PixelExtent`,
+  `SurfaceDescriptor`, and `SurfaceGeneration` directly, matching upstream's
+  `ae_embed::host` types.
+- **Surface lifecycle** in `lib.blood` / `platform.blood`:
+  `Window.surface_descriptor`, `install_surface`, `resize_surface`,
+  `suspend_surface`, `reattach_surface`, `detach_view`, `detach_surface`,
+  `present_surface_frame`, `present_surface_patch`, `surface_counters`,
+  `surface_descriptor_for`, and `set_content_size`. Layers are keyed by
+  `(SurfaceView, SurfaceGeneration)` (so two views can both bind generation 1),
+  descriptor validation maps `SurfaceReject` into typed
+  `AppKitError.Surface(str)`, stale-generation frames are counted and presented
+  against the content layer, and descriptor geometry is validated against live
+  bounds/scale.
+- **Native presentation** in `platform.blood` / `appkit_bridge.c`:
+  `Window.present_bgra_opaque` and `Window.present_bgra_opaque_patch` use the
+  opaque BGRA bitmap info (`0x2006`) and the window/display color space, with a
+  retained `CALayer` sublayer translated/scaled for dirty-rect patches and
+  `CATransaction` disabled actions for atomic commits. Added the
+  `ae_appkit_send_void1_rect` C bridge/FFI shape for `setFrame:` and
+  `setContentSize:` on both Apple and non-Apple builds.
+- **Rich event pump** in `platform.blood` / `lib.blood`:
+  `extract_rich_raw_event` (modifier flags, click count, timestamp, key
+  characters/unmodified, scroll deltas, mouse-moved/dragged), MOD-16 burst
+  draining, dead-key composition before handler delivery, appearance and
+  visibility change events, window resize polling, `EventDisposition`
+  dispatch (`Handled`, `ForwardToAppKit`, `StartWindowDrag`, `PerformZoom`), and
+  `Window.run_rich_with_schedule` / `Window.run_rich_with_idle` with
+  `PumpWake`/`compute_wait_duration` demand-driven sleeps.
+- **Window setup** now matches upstream: full-size content view style mask,
+  transparent titlebar/hidden title, mouse-moved events enabled, and optional
+  patch sublayer cleanup on full-frame/resize fallback.
+- **Tests**: 15 upstream tests preserved plus 1 Blood test for typed
+  `AppKitError.Surface` display and `Window.surface_descriptor_for` geometry
+  (16 total passing on macOS).
+
+### Remaining gaps after T196
+
+- The new rich pump and surface lifecycle compile and are unit-tested at the
+  model level, but the shell's live `window_ui` pump still uses the older
+  `WindowEvent`/RGBA present path; no live WindowServer smoke test is committed.
+- Metal `CAMetalLayer`/`IOSurface` zero-copy presentation remains out of scope
+  as in Rust; CPU BGRA opaque full/patch uploads are now available.
+- The non-macOS bridge remains typed stubs returning `UnsupportedPlatform`.
