@@ -45,7 +45,19 @@ behavior.
 4. **PNG encoder.** Exact port of the fixed-Huffman DEFLATE stream, CRC-32,
    Adler-32, chunk writer, and RGBA validation; output is byte-identical with
    the committed goldens, including the fractional-coverage `inline.png`.
-5. **Arena DOM platform and snapshot bridge.** `ae.js.vm` installs arena DOM
+
+5. **Deterministic render idle and hot-box lifecycle.** `render.blood` now
+   drains pending realm timers (bounded by `RENDER_TIMER_STEPS`) during the
+   animation-frame pump so `setTimeout(..., 0)` reftest steps run before the
+   `reftest-wait` check, and `TESTDRIVER_VENDOR_HOOKS` overrides
+   `test_driver.click` directly so WPT `bless()` actions do not reject newly
+   created elements against a stale layout snapshot. Each render closes its
+   temporary script-src document, live document, and `WindowProxy` hot boxes;
+   `ae.dom.Document.close`, `ae.runtime.RuntimeDomHost.release_hot_boxes`/
+   `close`, and `WindowProxy.release` prevent process-wide `std.hot` slot
+   exhaustion across sequential reftests. `hot_box_lifecycle_tests.blood` adds
+   sequential css-color-like lifecycle and zero-delay-timer reftest regressions.
+6. **Arena DOM platform and snapshot bridge.** `ae.js.vm` installs arena DOM
    platform wrappers (`document`, nodes/elements, selectors, events, forms,
    CSSOM inline styles and sheet lists, canvas 2D, DOMParser/XMLSerializer,
    Range/Selection, MutationObserver, shadow roots, named window access, and a

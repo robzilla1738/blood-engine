@@ -409,6 +409,11 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   per WebCrypto.
 - T96 microtask drain reports uncaught job/callback throws without aborting
   remaining queued microtasks, matching host report-exception semantics.
+- Window-bound `addEventListener`/`removeEventListener`/`dispatchEvent` use
+  distinct global native ids that default a nullish receiver to the global
+  window object (bare `addEventListener(...)` calls in classic scripts), and
+  `Realm.dom_focused_host_handle`/`dom_set_focused_host_handle` expose the
+  realm focused node handle for host sync without firing duplicate events.
 
 ## Verification snapshot
 
