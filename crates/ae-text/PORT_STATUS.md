@@ -5,10 +5,11 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
 
 ## Status
 
-- **Tests:** 194 passing tests in `blood test crates/ae-text` (T94 baseline
+- **Tests:** 199 passing tests in `blood test crates/ae-text` (T94 baseline
   had 178; T101 adds fixed-point arithmetic/encoding/caret/FeatureLookups
   coverage, Khmer/Burmese dictionary tests, and a UTF-8 fuzz regression test;
-  T121 adds a handcrafted outline fixture for GDEF CaretValue format 2).
+  T121 adds a handcrafted outline fixture for GDEF CaretValue format 2; T136
+  adds COLR v0/v1 layer and CPAL palette coverage).
 - **CFF / CFF2 outlines:** path construction, hints, local/global subroutines,
   FDSelect formats 0/3/4, CID fonts, CFF2 `blend`/`vsindex` variation, legacy
   `seac` composition (rejected in CID-keyed fonts per spec), charsets 0-2 and
@@ -35,6 +36,12 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   (`Font.ligature_carets` / `Face.ligature_carets`) with CaretValue formats
   1-3 including ppem Device and VariationIndex adjustments and `glyf`
   outline-point format 2 carets.
+- **Color fonts:** `Face`/`Font` expose `colr_version`, `color_layers`
+  (`ColorLayer { glyph_id, palette_index }`), `is_color_glyph`, and CPAL
+  `cpal_palette_count`/`cpal_palette_entries`/`cpal_palette` converting CPAL
+  BGRA records to RGBA. COLR v0 base glyph and layer records are parsed for
+  version 0 and version 1 tables (v1 retains the v0 record fields); malformed
+  tables fail closed to empty/None results.
 - **UAX #14 / UAX #29:** line breaking with CSS tailoring, grapheme clusters,
   and SA dictionary segmentation for Thai (185 words), Lao (161 words), Khmer
   (62 words), and Burmese (67 words). SA runs are restricted to raw-SA
@@ -66,6 +73,11 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   accept an explicit `ppem`.
 - Device/VariationIndex handling covers GPOS value records/anchors and GDEF
   ligature carets, not every possible legacy table (e.g. BASE/JSTF/MATH).
+- COLR v1 paint graphs (PaintSolid/Layers/gradients/transforms/clips) and CPAL
+  palette/entry labels are not interpreted; color glyph layers are exposed from
+  the v0 base glyph and layer records, and palettes from the CPAL color array.
+- GDEF ligature carets on CFF/CFF2 outlines still skip CaretValue format 2;
+  `random` remains deterministic per glyph.
 - CoreText live FFI tests require caller `allow_ffi: true` and
   `provide { CoreTextFfi }`; committed suite covers the pure record codec.
 - The Rust reference crate has no CFF implementation, so CFF behavior is
