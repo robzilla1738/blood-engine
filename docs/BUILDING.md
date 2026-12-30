@@ -11,10 +11,14 @@ Rust build instructions separate.
 
 - **Blood 0.0.26** (pinned in [`../workspace.blood`](../workspace.blood) as
   `toolchain: "0.0.26"`).
-- A POSIX shell and macOS or Linux host. The recorded verification snapshot is
-  from **macOS arm64** (Darwin); Linux native verification of Blood Engine is
-  not claimed by that snapshot. The `ae-appkit` live window path and the native
-  `ae-gpu` Metal backend are macOS-only.
+- A POSIX shell and macOS or Linux host. The primary recorded verification
+  snapshot is from **macOS arm64** (Darwin); a separate live **x86_64 Ubuntu
+  24.04** run of the full suite recorded 4,542 passed / 0 failed / 37
+  macOS-only skips / 0 refused (before the final lint-only T146 and layout
+  `for-else` commits), with live lavapipe Vulkan compute and aarch64
+  seccomp/Landlock probes. Many live Linux features remain unverified. The
+  `ae-appkit` live window path and the native `ae-gpu` Metal backend are
+  macOS-only.
 - No network access or corpus provisioning is needed for the Blood workspace:
   test fixtures are committed under package `testdata/` directories or embedded
   in `.blood` files (including the full embedded URL/IDNA corpora).
@@ -77,12 +81,17 @@ Expected results for the recorded 0.0.26 snapshot:
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test` | `4,470 passed, 0 failed, 0 refused, 4 skipped` (`picked=4470 executed=4470 passed=4470 failed=0 skipped=4 refused=0`) |
-| `blood test fuzz --fuzz 8` | picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0 — 20 seeded targets × 8 cases; 56 non-seeded tests skipped in fuzz mode |
-| `blood lint` | Exit 1 with 0 errors, 40 warnings, 30 advice (70 intentional findings; not a build failure) |
+| `blood test` | `4,574 passed, 0 failed, 0 refused, 5 skipped` (`picked=4574 executed=4574 passed=4574 failed=0 skipped=5 refused=0`) |
+| `blood test fuzz --fuzz 8` | picked=26 executed=26 passed=26 failed=0 skipped=75 refused=0 — 26 seeded targets × 8 cases; 75 non-seeded tests skipped in fuzz mode |
+| `blood lint` | Exit 1 with 0 errors, 46 warnings, 30 advice (76 intentional findings; not a build failure) |
 
-See [TESTING.md](TESTING.md) for scoped commands, fuzz details, and the lint
-policy, and [STATUS.md](STATUS.md) for the full snapshot.
+The five macOS skips are the two render-tree timing harnesses, the style WPT
+relative-specificity residual, the shell-headless `regenerate_goldens`
+maintenance helper, and the Linux-only live Vulkan test
+(`ae.gpu.live linux vulkan portable device computes via wgsl spirv`) skipped on
+macOS because it requires Linux. See [TESTING.md](TESTING.md) for scoped
+commands, fuzz details, and the lint policy, and [STATUS.md](STATUS.md) for the
+full snapshot.
 
 ## Workspace and package layout
 
@@ -93,7 +102,7 @@ blood-engine/
 ├── crates/<ae-*>/*.blood
 ├── crates/<ae-*>/testdata/       # where a package vendors fixtures
 ├── crates/<ae-*>/PORT_STATUS.md  # 20 packages with adaptation notes
-├── fuzz/package.blood            # 20 seeded targets, 76 tests
+├── fuzz/package.blood            # 26 seeded targets, 101 tests
 ├── xtask/package.blood
 ├── bindings/package.blood
 ├── devtools-ui/package.blood
@@ -121,7 +130,8 @@ blood-engine/
     `ae.gpu.MetalFfi` and `ae.gpu.VulkanFfi`. Portable `Device` Vulkan routes to
     native `VulkanDevice` on every host with no silent software fallback (typed
     `BackendUnavailable` off Linux/missing `libvulkan.so.1`); the native
-    Vulkan bridge is cross-compiled and stub-tested, not live-verified on Linux.
+    Vulkan bridge is cross-compiled and stub-tested, with live lavapipe compute
+    verified on Linux x86_64/aarch64 (no physical GPU; non-coherent paths untested).
     `ae-raster`,
     `ae-compositor`, `ae-webgpu`, and `ae-paint` grant `allow_ffi: true` on
     `ae-gpu`; `ae-shell` grants it on `ae-gpu`, `ae-raster`, `ae-compositor`,
@@ -132,11 +142,15 @@ blood-engine/
     `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell`; their test/`main`
     roots provide both services. The pure-Blood `software.blood` core is
     retained only as a helper module. Native Vulkan graphics/texture/render-pass
-    entries remain typed milestone errors matching Rust, and no live Linux
-    Vulkan runtime was verified.
+    entries remain typed milestone errors matching Rust. T141 live Linux
+    verification passed on x86_64 Ubuntu 24.04 lavapipe (in-tree test returns
+    `[7, 11, 17, 27]`) and native aarch64 Docker lavapipe compute (returns 42);
+    no physical GPU was exercised and non-coherent paths were not forced.
   - `ae-sandbox`: keeps `OsSandbox` and adds opt-in `LinuxSandboxFfi` over
     `sandbox_bridge.c` for seccomp-BPF/Landlock (requires caller
-    `allow_ffi: true`, bridge symbols, and `provide { LinuxSandboxFfi }`).
+    `allow_ffi: true`, bridge symbols, and `provide { LinuxSandboxFfi }`;
+    T138 live aarch64 Docker probes verified seccomp `EPERM` and Landlock
+    apply, while x86_64 seccomp was only exercised under qemu emulation).
   - `ae-net`: adds opt-in macOS `KeychainFfi` over `keychain_bridge.c`
     (`Security`/`CoreFoundation` frameworks; no workspace `allow_ffi` grant on
     `ae-net` edges).
@@ -258,7 +272,7 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
-  70 intentional findings (40 warnings, 30 advice) measured on current main;
+  76 intentional findings (46 warnings, 30 advice) measured on current main;
   exit 1 on findings is Blood's lint behavior; see
   [TESTING.md](TESTING.md#lint-status). Tests and checks are not blocked by
   this.
@@ -278,18 +292,25 @@ the Blood Engine verification runner and does not build Blood packages. Use
   `BackendUnavailable`.
 - **Native Vulkan on Linux** — `ae-gpu` ships `VulkanDevice`/`VulkanFfi`
   over `vulkan_bridge.c` (`libvulkan.so.1` dlopen/dlsym). It is cross-compiled
-  for Linux x86_64/aarch64 but not live-verified; callers provide
-  `ae.gpu.VulkanFfi` at the root and grant `allow_ffi: true`. Portable `Device`
-  on Vulkan routes to native `VulkanDevice` on every host with no silent
-  software fallback: Linux creates the native device (missing `libvulkan.so.1`
-  maps to typed `BackendUnavailable`) and non-Linux hosts return typed
-  `BackendUnavailable`. `Metal` and `Device.new_preferred()` remain on the
-  native Metal path. The pure-Blood `software.blood` core is retained only as a
-  helper module.
+  for Linux x86_64/aarch64 and live-verified for compute on lavapipe (x86_64
+  Ubuntu 24.04 in-tree test returning `[7, 11, 17, 27]`; native aarch64 Docker
+  probe returning 42). No physical GPU was exercised, non-coherent memory paths
+  were not forced, many live Linux features remain unverified, and
+  graphics/texture/render-pass entries remain typed milestone errors. Callers
+  provide `ae.gpu.VulkanFfi` at the root and grant `allow_ffi: true`. Portable
+  `Device` on Vulkan routes to native `VulkanDevice` on every host with no
+  silent software fallback: Linux creates the native device (missing
+  `libvulkan.so.1` maps to typed `BackendUnavailable`) and non-Linux hosts
+  return typed `BackendUnavailable`. `Metal` and `Device.new_preferred()` remain
+  on the native Metal path. The pure-Blood `software.blood` core is retained
+  only as a helper module. Cross-target Blood builds for x86_64/aarch64 Linux
+  via zig `BLOOD_CC` wrappers were verified in T138 for `cli`, `ae-shell` with
+  C bridges, and a sandbox probe.
 - **Opt-in sandbox/keychain/CoreText bridges** — `ae-sandbox`
-  (`LinuxSandboxFfi`, seccomp/Landlock), `ae-net` (`KeychainFfi`, macOS), and
-  `ae-text` (`CoreTextFfi`, macOS) require caller capability/provide rows and
-  FFI symbol lists; only the stub/pure paths run in the committed workspace
+  (`LinuxSandboxFfi`, seccomp/Landlock; live aarch64 Docker probes verified
+  seccomp `EPERM` and Landlock apply in T138), `ae-net` (`KeychainFfi`, macOS),
+  and `ae-text` (`CoreTextFfi`, macOS) require caller capability/provide rows
+  and FFI symbol lists; only the stub/pure paths run in the committed workspace
   tests. See [SECURITY.md](SECURITY.md).
 - **Do not add `Cargo.toml`/Rust code to this tree.** Rust files belong to the
   reference workspace in the upstream Aux Engine repository; Blood Engine changes stay in

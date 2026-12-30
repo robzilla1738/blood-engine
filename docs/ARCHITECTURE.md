@@ -55,8 +55,8 @@ when `MetalFfi` is available, `ValidatedOnly` otherwise). `ae-specgen` and
 `ae-webidl` generate and validate spec-derived tables and IDL descriptors at the
 library level. The `fuzz` package mirrors the seven original Rust fuzz harnesses
 (`css_parse`, `html_parse`, `ipc_schema_decode`, `js_parse`, `url_parse`,
-`wasm_decode`, `jit_diff`) and adds 13 extended parser/codec/network targets
-(20 seeded targets total, 76 tests) for local totality/invariant/differential
+`wasm_decode`, `jit_diff`) and adds 19 extended parser/codec/network targets
+(26 seeded targets total, 101 tests) for local totality/invariant/differential
 checks.
 
 ## Package dependency layers
@@ -98,7 +98,7 @@ Linux runtime unverified); `ae-sandbox` ships opt-in `LinuxSandboxFfi`;
 ### Arena JavaScript VM (`ae-js-vm`)
 
 The Rust VM uses NaN-boxed values, GC cells, trait-object host sinks, and a
-four-tier JIT pipeline. The Blood port (`ae.js.vm`, 203 tests) uses a safe arena
+four-tier JIT pipeline. The Blood port (`ae.js.vm`, 220 tests) uses a safe arena
 and has grown well beyond the initial core:
 
 - Values are a typed `JsValue` enum; objects, strings, environments, and
@@ -163,26 +163,34 @@ and has grown well beyond the initial core:
   `WebAssembly.Exception`/tag identity, exported-only externref table writes,
   ShadowRealm `importValue` for JSON/text/bytes module data, and
   `ElementInternals` ARIA reflection with `formAssociatedCallback`/
-  `formDisabledCallback`.
-- Remaining gaps are honest: layout-backed synchronous reads inside script
-  (`getBoundingClientRect` and `offset*` reflect host-bound geometry only during
-  font settlement, `getClientRects` returns empty, `client*`/`scroll*` reflect
-  only bound metrics, `getComputedStyle` covers inline/UA declarations plus the
-  `listStyleImage` author/animation cascade, `elementFromPoint` returns
-  `null`); full shell animation cascade and transition/animation events into JS
-  (animation keyframe/easing sampling for `listStyleImage`/`display` and CSS
-  transition/`transitionend` dispatch are implemented; `document.fonts` keeps
-  one stable `FontFaceSet` per document whose `ready` settles after layout);
-  full form submission encodings and
-  `formStateRestoreCallback` settlement, scoped registries, and full
+  `formDisabledCallback`. T134 adds the `LayoutQuery`/`Realm.set_layout_handler`
+  protocol (`getBoundingClientRect`/`getClientRects`/`offset*`/`client*`/
+  `scroll*`, `elementFromPoint`/`elementsFromPoint`, viewport,
+  `getComputedStyle`, font check/font-ready gating), a real `Function`
+  constructor with Script-goal `import.meta` `SyntaxError`, WebAssembly start
+  functions calling JS imports via a hidden resumable export, multi-value
+  `CreateListFromArrayLike` arity, ShadowRealm source-phase/non-source
+  dependency resolution, `FormData`/`requestSubmit`/`formdata` events, and ARIA
+  string/element-reference reflection. T145 adds real Worker and WebSocket
+  interfaces (isolated in-process arena-realm Workers with loader/handler hooks,
+  structured-clone messages, async errors/terminate, Blob URLs; WebSocket state
+  machine/constants/events/host transport hooks/`MessageEvent`/`CloseEvent`/
+  `ErrorEvent`) and weak-GC root tracing for transport payloads, WebSocket and
+  Blob URL registries, and wasm externref intern seeds.
+- Remaining gaps are honest: without a layout handler, layout-backed reads keep
+  host-bound samples or empty defaults; a same-evaluation mutation then layout
+  read observes the pre-evaluation host snapshot (no re-entrant host callback);
+  `Element.animate`/`listStyleImage` animated computed styles keep the VM
+  fallback; `document.fonts.check` lacks glyph-coverage shaping; pseudo-element
+  CSSOM covers only `::before`/`::after`; Workers are single-threaded
+  cooperative in-process realms (no module worker scripts, `importScripts`, or
+  `WorkerLocation`); WebSocket transport is host-driven with no bundled TCP
+  client; externref tracing is not sweeping; full form submission encodings
+  and `formStateRestoreCallback` settlement, scoped registries, and full
   custom-element reaction timing; stateful `DomHost`/`ConsoleHost`/
   `WebStorageHost` trait delivery (snapshot sync is used instead); a stateless
   function-pointer `fetch()` handler; some exotic byte-stream/tee/pipe/
-  autoAllocateChunkSize edges; `eval('import.meta')` parser SyntaxError;
-  WebAssembly start functions that call an imported JS function during
-  instantiation (unsupported), multi-value host-callback results read as
-  indexed object properties rather than full `CreateListFromArrayLike`, and
-  externref intern tables not GC traced/swept; default crypto CSPRNG is
+  autoAllocateChunkSize edges; XHTML non-streaming; default crypto CSPRNG is
   deterministic per realm and deterministic signers are unaudited (RSA key
   sizes/exponents follow storage limits); Intl/Temporal is a deterministic
   English/Western subset with simplified DST gap/overlap disambiguation and
@@ -230,8 +238,8 @@ and has grown well beyond the initial core:
   a deterministic fallback blinding key. T124 added resumable host-call
   suspension (`HostStep`/`HostFunc.suspend`/`invoke_step`/`resume_step`/
   `cancel_step`) and persistent live instances for the JS WebAssembly bridge;
-  start functions that call an imported JS function during instantiation still
-  cannot suspend and fail with `RuntimeError`.
+  T134 adds hidden resumable start-export handling so start functions calling
+  imported JS suspend/resume correctly.
 - `ae-jit-masm` keeps the Rust crate's scope: an arm64 threaded-interpreter
   dispatch skeleton assembler that never maps or executes bytes; there is no
   x86-64 backend.
@@ -261,11 +269,19 @@ and has grown well beyond the initial core:
   host-visible buffer create/write/read, compute dispatch, explicit release,
   and the Rust typed milestone errors for graphics pipeline/texture/render-pass.
   The bridge compiles cleanly for Linux x86_64/aarch64 (`zig cc`) and macOS
-  (stub symbols link and are tested), but no live Linux Vulkan loader/driver
-  run was exercised; no live Vulkan behavior is claimed. T118 wired portable
-  `Device` Vulkan to this bridge and propagated `VulkanFfi` alongside
-  `MetalFfi` through `ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`,
-  and `ae-shell`; their test/`main` roots provide both services.
+  (stub symbols link and are tested). T141 emits valid SPIR-V 1.5 interface
+  variables (all statically-used globals including helper-call closure),
+  rejects missing interface variables/misplaced merge instructions, and fixes
+  `FragCoord`/matrix decorations/scalar `mix`; the Linux-only in-tree test
+  `ae.gpu.live linux vulkan portable device computes via wgsl spirv` passes on
+  x86_64 Ubuntu 24.04 lavapipe (returns `[7, 11, 17, 27]`), and native aarch64
+  Docker lavapipe compute probes pass (returns 42), with `spirv-val
+  --target-env vulkan1.2` rc=0. No physical GPU was exercised, non-coherent
+  paths were not forced, many live Linux features remain unverified, and
+  graphics/texture/render-pass entries remain typed milestone errors. T118
+  wired portable `Device` Vulkan to this bridge and propagated `VulkanFfi`
+  alongside `MetalFfi` through `ae-raster`, `ae-compositor`, `ae-webgpu`,
+  `ae-paint`, and `ae-shell`; their test/`main` roots provide both services.
 - The pure-Blood `software.blood` core over the clean-room `ae-shader` IR is
   retained only as a standalone helper module (SPIR-V validation, host-visible
   buffer state, software compute dispatch, and typed milestone errors for
@@ -293,12 +309,14 @@ and has grown well beyond the initial core:
   (device lifecycle, compute/buffer roundtrip, triangle render/texture
   roundtrip, stage-in draw, typed error paths, WGSL differential corpus) is
   verified in tree on this macOS arm64 host. `VulkanFfi` is propagated alongside
-  `MetalFfi` through portable `Device` consumers; live Linux Vulkan runtime
-  behavior remains unverified.
+  `MetalFfi` through portable `Device` consumers; live Vulkan compute is
+  verified on lavapipe x86_64/aarch64 (no physical GPU, non-coherent paths
+  untested, many live features unverified).
 - `ae-raster` has the CPU scanline/sample rasterizer and a hybrid GPU pipeline
   (`HybridRasterizer`) that builds WGSL shaders and submits through the
   preferred `ae-gpu` backend (native Metal on macOS with `MetalFfi`; Vulkan
-  execution is Linux-only and untested here). T95 removed whole-pixel rectangle
+  execution is Linux-only, with lavapipe compute verified in T141; GPU paint
+  test gated per Rust cfg). T95 removed whole-pixel rectangle
   snapping so fractional rectangle/clip/gradient/path/glyph coverage matches
   Rust (`inline.png`, `block.png`, and `flex-grid.png` are byte-exact).
 - `ae-compositor` implements tiling, transforms, animation clock, frame
@@ -317,9 +335,9 @@ blocks, `extern service` declarations, and `allow_ffi: true` dependency edges.
 | Package | FFI mechanism | Scope and limits |
 | --- | --- | --- |
 | `ae-appkit` | `appkit_bridge.c` (486-line C shim) reached through the safe `AppKitFfi` service; links `objc`, `AppKit`, `Foundation`, `CoreGraphics`, `CoreFoundation` on macOS | Live macOS window display/events (CPU RGBA frames uploaded as `CGImage`), main-thread checks, explicit `Window.release`. `CAMetalLayer`, `IOSurface`, and `CVDisplayLink` pacing are out of scope. |
-| `ae-sandbox` | `OsSandbox` extern service plus opt-in `LinuxSandboxFfi` over `sandbox_bridge.c` (833 lines): `sandbox_init`/`sandbox_free_error` (macOS), `prctl`, `strlen`, `memcpy`, `dup2`, `fcntl`, `close`; Linux `prctl`, `landlock_*` syscalls, libc socket/exec policy helpers | macOS applies a strict Seatbelt profile (`(deny default) (allow sysctl-read)`). Default Linux `apply_current_process_sandbox` still applies `PR_SET_NO_NEW_PRIVS` only; the opt-in `apply_linux_seccomp`/`apply_linux_landlock`/`apply_linux_kernel_sandbox` install real seccomp-BPF deny-lists and Landlock rulesets behind `LinuxSandboxFfi` (cross-compiled for Linux x86_64/aarch64; live kernel enforcement unverified; non-Linux stubs return `Unavailable`). Namespace isolation remains a policy model. Child fd inheritance binds fd 3 around spawn (no `pre_exec` hook). |
+| `ae-sandbox` | `OsSandbox` extern service plus opt-in `LinuxSandboxFfi` over `sandbox_bridge.c` (833 lines): `sandbox_init`/`sandbox_free_error` (macOS), `prctl`, `strlen`, `memcpy`, `dup2`, `fcntl`, `close`; Linux `prctl`, `landlock_*` syscalls, libc socket/exec policy helpers | macOS applies a strict Seatbelt profile (`(deny default) (allow sysctl-read)`). Default Linux `apply_current_process_sandbox` still applies `PR_SET_NO_NEW_PRIVS` only; the opt-in `apply_linux_seccomp`/`apply_linux_landlock`/`apply_linux_kernel_sandbox` install real seccomp-BPF deny-lists and Landlock rulesets behind `LinuxSandboxFfi` (cross-compiled for Linux x86_64/aarch64; T138 live aarch64 Docker probes verified seccomp `EPERM` and Landlock apply; x86_64 seccomp only under qemu emulation; non-Linux stubs return `Unavailable`). Namespace isolation remains a policy model. Child fd inheritance binds fd 3 around spawn (no `pre_exec` hook). |
 | `ae-embed-ffi` | Package exports `aux_engine_abi_version` and `aux_engine_eval`; tests add `malloc`/`free` | Validates null pointers, UTF-8, and lengths; reports truncation; each eval creates a fresh realm. `out_len` is `*mut u64` (ABI-compatible with `size_t *` on 64-bit targets; header spells `uint64_t *`). |
-| `ae-gpu` | `metal_bridge.c` (1,724-line C shim) behind `MetalFfi`; `vulkan_bridge.c` (2,235-line C shim) behind `VulkanFfi`; `ffi.symbols` lists bridge symbols; links `objc`, `Metal`, `Foundation` on macOS and `dl` on Linux; off-target builds stubs | Native macOS arm64 Metal device/queue, MSL library compilation, compute/render pipelines with stage-in reflection, shared buffers/textures, CPU transfer, compute dispatch, one-draw render pass, explicit release. Portable `Device`'s Metal and Vulkan backends route here; requires `Dep { allow_ffi: true }` + `provide { MetalFfi, VulkanFfi }` at roots (granted by `ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`, `ae-shell`). Native Vulkan implements compute over real `libvulkan.so.1` dlopen/dlsym (cross-compiled; live Linux driver run unverified) and preserves Rust typed milestone errors for graphics/texture/render-pass; portable `Device` Vulkan routes to it on every host with typed `BackendUnavailable` off Linux/missing library (no silent software fallback); `software.blood` is retained as a helper module only. |
+| `ae-gpu` | `metal_bridge.c` (1,724-line C shim) behind `MetalFfi`; `vulkan_bridge.c` (2,235-line C shim) behind `VulkanFfi`; `ffi.symbols` lists bridge symbols; links `objc`, `Metal`, `Foundation` on macOS and `dl` on Linux; off-target builds stubs | Native macOS arm64 Metal device/queue, MSL library compilation, compute/render pipelines with stage-in reflection, shared buffers/textures, CPU transfer, compute dispatch, one-draw render pass, explicit release. Portable `Device`'s Metal and Vulkan backends route here; requires `Dep { allow_ffi: true }` + `provide { MetalFfi, VulkanFfi }` at roots (granted by `ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`, `ae-shell`). Native Vulkan implements compute over real `libvulkan.so.1` dlopen/dlsym (cross-compiled; live lavapipe compute verified on x86_64/aarch64, no physical GPU, non-coherent paths untested) and preserves Rust typed milestone errors for graphics/texture/render-pass; portable `Device` Vulkan routes to it on every host with typed `BackendUnavailable` off Linux/missing library (no silent software fallback); `software.blood` is retained as a helper module only. |
 | `ae-net` | Opt-in macOS `KeychainFfi` over `keychain_bridge.c` (683 lines): `SecItem*` and isolated `SecKeychain*` calls; links `Security`/`CoreFoundation` on macOS; stubs elsewhere | Safe `keychain_*` and `KeychainProvider`/PEM bundle adapters; `needs { KeychainFfi }` only on opt-in entry points. Existing tests need no `allow_ffi` grant; no in-tree test touches an OS keychain (7 pure validation/in-memory tests). Isolated-keychain live verification ran in a standalone fixture copy on macOS; default login-keychain path, ACL prompts, and non-macOS backends are unverified (`Unavailable`). |
 | `ae-text` | Opt-in macOS `CoreTextFfi` over `coretext_bridge.c` (365 lines); links `CoreFoundation`/`CoreText` on macOS; non-Apple stubs | Font-descriptor enumeration through safe `CoreTextFfi`; `needs { CoreTextFfi }` only on opt-in entry points. Committed tests cover the pure record codec; live FFI tests require caller `allow_ffi`/`provide`. Existing filesystem discovery remains pure Blood. |
 | `ae-kernel` | `KernelSandbox` service with `KernelSandbox.Live` and `KernelSandbox.InProcess` layers | Isolates the FFI-bearing child launcher from the kernel package. `ae-kernel` and `ae-renderer` declare `ae-sandbox` with `allow_ffi: true`; `ae-shell` enables `ae-appkit` with `allow_ffi: true` and grants `allow_ffi: true` to `ae-gpu`/`ae-raster`/`ae-compositor`/`ae-paint`. |
@@ -339,11 +357,11 @@ implementations:
 | Encoding (`ae-encoding`) | Full WHATWG label resolution, BOM sniffing, HTML meta prescan, encoding-change algorithm, streaming encoders/decoders; UTF-8/UTF-16, all single-byte encodings, Shift_JIS, EUC-JP, Big5, GBK, gb18030 (two/four-byte ranges, GB18030-2022 overrides), EUC-KR, and ISO-2022-JP; tables and vectors from `encoding_rs` 0.8.44 | No known WHATWG encoding decoder gap; clean-room implementation is not externally audited |
 | URL (`ae-url`) | WHATWG parser/setters, host/IP/IPv6, IDNA/UTS46, Punycode, PSL, origins, `URLSearchParams`; Unicode 18.0 IDNA/NFC tables and latest PSL (10,637 rules); embedded full WPT corpora (2,675 IdnaTestV2 rows, 976 urltestdata rows, percent-encoding rows, 93 toascii rows) | Corpus slices are embedded snapshots; URL test suite is not a live WPT corpus run |
 | Regex (`ae-regex`) | ECMA-262 parser, prioritized NFA, backtracker, class sets, Unicode 17 property tables | Unicode 17 deltas over ICU4X 2.4 data |
-| Text (`ae-text`) | Face parser (cmap 4/12/14, metrics, simple and composite `glyf`, `gvar` outline interpolation and phantom metrics, `fvar`/`hvar`/`mvar` deltas, CFF/CFF2 charstrings with INDEX/DICT/FDSelect/subroutines/CFF2 blends, fixed-point Type 2 arithmetic, legacy `seac`, charsets/encodings), bidi UAX #9, line breaking UAX #14 (Unicode 16 default LB rules with CSS `line-break`/`word-break`), grapheme clusters, GSUB types 1–6/8 + extension 7, GPOS types 1–8 + extension 9 (reverse chaining, cursive, mark-to-ligature/mark, contextual/chaining, FeatureVariations 1.1, ppem VariationIndex/device adjustments, lookup flags), GDEF classes/mark sets/ligature carets with Device/VariationIndex and CaretValue format 2 `glyf` outline point indices, Thai/Lao/Khmer/Burmese dictionaries, builtin fonts, filesystem font discovery, opt-in macOS CoreText FFI | No AAT/color-font tables (COLR/CPAL/SVG, `morx`/`kerx`); CFF `random` is deterministic per glyph; CFF/CFF2 outlines have no format 2 caret point numbering; SA dictionaries are small curated lexicons; `shape_text*` defaults `ppem = 0`; Device handling covers GPOS/GDEF carets, not every legacy table; CoreText live FFI is opt-in and unverified in committed suite |
-| Codecs (`ae-codec`) | Bounded inflate; PNG 1/2/4/8/16-bit grayscale/RGB/indexed/gray+alpha/RGBA including Adam7, `tRNS`, `eXIf` orientation extraction/application, `iCCP` extraction, and animated PNG API (`png_decode_animation`/`PngAnimation`/`PngFrame`, `acTL`/`fcTL`/`fdAT`, disposal/blend/delays/loops/orientation); baseline/progressive 8/12-bit JPEG plus lossless Huffman (predictors 1–7, point transforms), Exif orientation and ICC APP2; GIF first-frame decode plus animated GIF API (compositing/disposal/loop metadata); WebP VP8 lossy with loop filter and bilinear chroma upsampling, VP8L lossless, extended/ALPH filtering, ICCP extraction, Exif orientation, and animated WebP API (blending/disposal, optional ANIM background fill); ICC matrix RGB display profiles | Non-tag Exif payloads are not decoded; default `decode_image` decodes only the default/first frame while animation APIs expose all frames; JPEG rejects CMYK/YCCK, arithmetic-coded, and hierarchical frames; WebP ANIM background fill is opt-in; PNG unknown critical chunks remain typed errors; ICC supports only matrix RGB display profiles |
+| Text (`ae-text`) | Face parser (cmap 4/12/14, metrics, simple and composite `glyf`, `gvar` outline interpolation and phantom metrics, `fvar`/`hvar`/`mvar` deltas, CFF/CFF2 charstrings with INDEX/DICT/FDSelect/subroutines/CFF2 blends, fixed-point Type 2 arithmetic, legacy `seac`, charsets/encodings), bidi UAX #9, line breaking UAX #14 (Unicode 16 default LB rules with CSS `line-break`/`word-break`), grapheme clusters, GSUB types 1–6/8 + extension 7, GPOS types 1–8 + extension 9 (reverse chaining, cursive, mark-to-ligature/mark, contextual/chaining, FeatureVariations 1.1, ppem VariationIndex/device adjustments, lookup flags), GDEF classes/mark sets/ligature carets with Device/VariationIndex and CaretValue format 2 `glyf` outline point indices, Thai/Lao/Khmer/Burmese dictionaries, builtin fonts, filesystem font discovery, T136 COLR v0 layers + CPAL v0/v1 palettes (malformed fail-closed), opt-in macOS CoreText FFI | No AAT tables or SVG/bitmap color fonts; COLR v1 paint graphs/CPAL labels not interpreted; CFF `random` is deterministic per glyph; CFF/CFF2 outlines have no format 2 caret point numbering; SA dictionaries are small curated lexicons; `shape_text*` defaults `ppem = 0`; Device handling covers GPOS/GDEF carets, not every legacy table; CoreText live FFI is opt-in and unverified in committed suite |
+| Codecs (`ae-codec`) | Bounded inflate; PNG 1/2/4/8/16-bit grayscale/RGB/indexed/gray+alpha/RGBA including Adam7, `tRNS`, `eXIf` orientation extraction/application, `iCCP` extraction, and animated PNG API (`png_decode_animation`/`PngAnimation`/`PngFrame`, `acTL`/`fcTL`/`fdAT`, disposal/blend/delays/loops/orientation); baseline/progressive 8/12-bit JPEG plus lossless Huffman (predictors 1–7, point transforms), Exif orientation and ICC APP2; GIF first-frame decode plus animated GIF API (compositing/disposal/loop metadata); WebP VP8 lossy with loop filter and bilinear chroma upsampling, VP8L lossless, extended/ALPH filtering, ICCP extraction, Exif orientation, and animated WebP API (blending/disposal, optional ANIM background fill); ICC matrix RGB display profiles; T136 full Exif/TIFF metadata extraction (JPEG/PNG `eXIf`/WebP EXIF; IFD0/Exif/GPS/Interop; all standard TIFF value types; caps/loop protection) | IFD1/thumbnail Exif not traversed and unknown TIFF types skipped; default `decode_image` decodes only the default/first frame while animation APIs expose all frames; JPEG rejects CMYK/YCCK, arithmetic-coded, and hierarchical frames; WebP ANIM background fill is opt-in; PNG unknown critical chunks remain typed errors; ICC supports only matrix RGB display profiles |
 | Storage crypto (`ae-storage`) | Pure-Blood SHA/HMAC/HKDF/PBKDF2, AES-GCM/CBC/CTR/KW, Ed25519, X25519, ECDSA P-256/P-384/P-521, RSA-OAEP/PSS/PKCS1; WebAuthn software authenticator; FedCM mediation | Crypto primitives are unaudited; JS `crypto.subtle` in `ae-js-vm` bridges the broad surface (including AES-GCM/CBC/CTR/RSA-OAEP and AES-KW wrapping), emits JWK export metadata for secret/public/private RSA/EC/OKP keys, and defaults to a deterministic per-realm CSPRNG; service-level algorithm normalization/JWK/JS exception mapping stays outside `ae.storage.crypto` |
-| PDF (`ae-pdf`) | Classic xref tables, incremental `/Prev`, xref streams/object streams/hybrid `/XRefStm`, indirect xref `/Length`, Flate/LZW/ASCIIHex/ASCII85/RunLength filters with TIFF/PNG predictors, bounded content-stream text extraction with safe inline-image (`BI`/`ID`/`EI`) skipping, StandardEncoding/MacRomanEncoding tables and indirect `/Encoding` dictionaries, `ToUnicode`/`Differences` fonts, direct `/ActualText` replacement, and Form XObjects (matrix ignored) | Inline-image pixels and image XObjects not decoded; no rendering, encryption, linearization, or DCT/JPX/CCITT/JBIG2/Crypt filters; named `/Properties` `/ActualText` not resolved; Type0 without `ToUnicode` lacks CID/CFF maps; simple fonts without `/Encoding` fall back to WinAnsi; caps `MAX_PDF_BYTES` 8 MiB and decompressed streams |
-| Shaders (`ae-shader`) | WGSL/GLSL parser, validator, MSL 3.x and SPIR-V 1.5 emitters | Compilation/validation only; execution runs through the `ae-gpu` portable Device (native Metal on macOS when `MetalFfi` is provided; native Vulkan via `VulkanDevice`/`VulkanFfi`; `software.blood` retained only as a helper module) |
+| PDF (`ae-pdf`) | Classic xref tables, incremental `/Prev`, xref streams/object streams/hybrid `/XRefStm`, indirect xref `/Length`, Flate/LZW/ASCIIHex/ASCII85/RunLength filters with TIFF/PNG predictors plus T138 `DCTDecode` JPEG via `ae-codec` canonical RGBA8, bounded content-stream text extraction with safe inline-image (`BI`/`ID`/`EI`) skipping and text over DCT image XObjects, StandardEncoding/MacRomanEncoding tables and indirect `/Encoding` dictionaries, `ToUnicode`/`Differences` fonts, direct and T138 named `/Properties` `/ActualText` replacement (page and Form), and Form XObjects (matrix ignored) | Inline-image pixels and image XObjects not decoded for text extraction; DCT returns canonical RGBA8 rather than ColorSpace-specific samples; no rendering, encryption, linearization, or JPX/CCITT/JBIG2/Crypt filters; Type0 without `ToUnicode` lacks CID/CFF maps; simple fonts without `/Encoding` fall back to WinAnsi; caps `MAX_PDF_BYTES` 8 MiB and decompressed streams |
+| Shaders (`ae-shader`) | WGSL/GLSL parser, validator, MSL 3.x and SPIR-V 1.5 emitters; T141 valid interface variables (statically-used globals incl. helper-call closure), merge placement/interface validation, `FragCoord`/matrix/scalar-`mix` fixes, `spirv-val vulkan1.2` clean samples | Compilation/validation only; execution runs through the `ae-gpu` portable Device (native Metal on macOS when `MetalFfi` is provided; native Vulkan via `VulkanDevice`/`VulkanFfi`; `software.blood` retained only as a helper module) |
 
 ### Ownership, resources, and services
 
@@ -389,7 +407,7 @@ the headless shell, with trusted `DOMContentLoaded`/`load` dispatch, canvas
 pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
 [PARITY.md](PARITY.md#ae-js-vm-the-partial-crate).
 
-- `ae-runtime` (232 tests) owns the live `ae.dom.Document` through
+- `ae-runtime` (239 tests) owns the live `ae.dom.Document` through
   `RuntimeDomHost` and drives style, layout, storage, timers, animation frames,
   and script preparation from `WindowProxy`. `DomHost` is implemented in full.
   T97 added the host-driven `script_fetch.blood` queue wired through the
@@ -401,19 +419,27 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
   layout metric binding during settlement, animation keyframe/easing and
   `listStyleImage`/`display` cascade sampling exported onto the host document,
   hit-testing/dom-sync exports, and `std.sys.Threads` propagation through the
-  public render entry points and their callers. Scripts can observe and mutate
-  the DOM through the arena wrappers; remaining gaps are arbitrary synchronous
-  layout/cascade-backed geometry (`getComputedStyle` over the full shell
-  cascade, arbitrary script-time offset/rect, `elementFromPoint`), full shell
-  animation timeline/cascade and animation-event dispatch, stateful
-  `ConsoleHost`/`WebStorageHost` callbacks, and frame
-  `contentWindow`/`contentDocument` cross-realm access (a stateless
-  function-pointer fetch handler also remains available).
-- `ae-embed` (20 local tests) owns `RuntimeDomHost` directly and answers CDP
+  public render entry points and their callers. T137/T144 add the synchronous
+  layout-query handler (`layout_host.blood`, 6 tests) over one host layout
+  snapshot per evaluation (scripted rects/client rects/offsets/styles/viewport/
+  closed-shadow hit retargeting/font checks/font-ready), nested-frame
+  `contentDocument`/`contentWindow.document` mutation helpers, and
+  `@color-profile` ICC collection/application. Scripts can observe and mutate
+  the DOM through the arena wrappers; remaining gaps are same-evaluation
+  mutation-then-layout reads, `Element.animate`/`listStyleImage` VM fallback,
+  FontCheck without glyph-coverage shaping, pseudo-element CSSOM only
+  `::before`/`::after`, full shell animation timeline/cascade and animation-event
+  dispatch, stateful `ConsoleHost`/`WebStorageHost` callbacks, and nested
+  `contentWindow` exposing only `{document}` (no full child Window realm or
+  cross-origin isolation; a stateless function-pointer fetch handler also
+  remains available).
+- `ae-embed` (21 local tests) owns `RuntimeDomHost` directly and answers CDP
   `DOM.*` commands from the live tree; `ae-devtools` (11 tests) carries the
   optional `DocumentBridge` as a type parameter (`Session<NoDocument>` or
   `Session<C>`) and installs the arena DOM platform via `Session.install_dom`.
-- `ae-shell-headless` renders static and host-driven pages (183 tests plus 1
+  `ae-embed` exposes T143 script fetch host-handler/queue bridge hooks and stays
+  transport-agnostic.
+- `ae-shell-headless` renders static and host-driven pages (189 tests plus 1
   skipped manual `regenerate_goldens` helper; 162/162 active Rust test
   functions represented; T87
   unblocked 10 scripted DOM tests and T97 wired script `fetch()` through
@@ -427,28 +453,33 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
   closed `document.fonts` settlement with host font injection and layout
   metric binding, animation keyframe/easing and `listStyleImage` cascade
   sampling, and bounded worker-thread prefetch with `std.sys.Threads`
-  propagation through the public render entry points and callers). The root
+  propagation through the public render entry points and callers; T137/T143/
+  T144 add seeded HTTPS subresources/prefetch/script/document fetches, shell
+  interactive HTTPS GET/POST/script loading, nested-frame
+  `contentWindow`/`contentDocument` mutation and parent `onload` bridging,
+  `@color-profile` ICC prefetch/parse/application, the synchronous layout-query
+  handler with host snapshots, and embed fetch bridge hooks). The root
   `cli` package exposes the buildable `cli.headless.main` entry that wraps
   `ae.shell.headless.run(args)` and needs `std.sys.Random` plus
   `std.sys.Threads`; `ae-shell` declares
   `entry: "ae.shell.main"` and runs interactive flows with host-side focus/
   toggling/navigation and the AppKit window pump, with JS trusted-click
   listeners and `preventDefault` cancellation observable through the snapshot
-  bridge. Remaining scripted gaps (scripted
-  `contentWindow`/`contentDocument` mutation and parent frame `onload`
-  dispatch crossing realms, synchronous layout-backed `elementFromPoint` and
-  arbitrary script-time geometry/cascade reads, unseeded subresource HTTPS
-  entropy for `NetLoader.open` until callers provide `std.sys.Random`, the
-  skipped golden-regenerate helper, and `@color-profile`) are documented in
-  the relevant `PORT_STATUS.md` and
+  bridge. Remaining scripted gaps (same-evaluation mutation-then-layout reads,
+  `Element.animate`/`listStyleImage` VM fallback, FontCheck without
+  glyph-coverage shaping, pseudo-element CSSOM only `::before`/`::after`,
+  nested `contentWindow` exposing only `{document}` with no child Window
+  realm/cross-origin isolation, XHTML non-streaming, the skipped
+  golden-regenerate helper, and transport-agnostic embedding) are documented
+  in the relevant `PORT_STATUS.md` and
   [`../crates/ae-shell-headless/PORT_STATUS.md`](../crates/ae-shell-headless/PORT_STATUS.md).
 - `ae-testing` runners execute real scripts against the arena VM and report
   honest `ERROR`/`UNSUPPORTED` rows instead of fabricating passes. Curated WPT
-  DOM fixtures report 18 PASS / 3 FAIL / 2 UNSUPPORTED (only Worker/WebSocket
-  absent); T97 closed the test262 module data-map wiring (bytes/text/JSON
-  modules preload through the host loader) and added cooperative
-  agent-execution/Atomics fallbacks.
-- The `fuzz` package exercises parser/decoder totality across 20 seeded targets
+  DOM fixtures report 20 PASS / 3 deliberate FAIL / 0 UNSUPPORTED (the three
+  FAIL rows are deliberate failure-reporting fixtures); T97 closed the test262
+  module data-map wiring (bytes/text/JSON modules preload through the host
+  loader) and added cooperative agent-execution/Atomics fallbacks.
+- The `fuzz` package exercises parser/decoder totality across 26 seeded targets
   and the JIT differential harness locally; it complements, not replaces, the
   Rust libFuzzer workspace.
 
