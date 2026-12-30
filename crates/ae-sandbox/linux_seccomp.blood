@@ -1,0 +1,636 @@
+namespace ae.sandbox
+
+// Pure classic BPF seccomp filter builders for Linux x86-64 and ARM64.
+//
+// Port of `crates/ae-sandbox/src/linux/seccomp.rs`. Zero unsafe code:
+// constructs validated classic BPF (`struct sock_filter`) programs matching
+// the Linux kernel ABI for both `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64`.
+// Portable unit tests evaluate compiled programs against synthetic syscalls
+// without needing a matching kernel.
+//
+// Spec: Aux Engine SPEC §4 (OS sandboxes; Linux seccomp-BPF allowlist).
+
+/// Classic BPF instruction (`struct sock_filter`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SockFilter {
+    /// BPF opcode (`BPF_LD`, `BPF_JMP`, `BPF_RET`, ...).
+    pub code: u16
+    /// Jump offset when condition is true.
+    pub jt: u8
+    /// Jump offset when condition is false.
+    pub jf: u8
+    /// Immediate operand.
+    pub k: u32
+}
+
+priv const BPF_LD: u16 = 0x00
+priv const BPF_ALU: u16 = 0x04
+priv const BPF_JMP: u16 = 0x05
+priv const BPF_RET: u16 = 0x06
+priv const BPF_W: u16 = 0x00
+priv const BPF_ABS: u16 = 0x20
+priv const BPF_AND: u16 = 0x50
+priv const BPF_JEQ: u16 = 0x10
+priv const BPF_JSET: u16 = 0x40
+priv const BPF_K: u16 = 0x00
+
+/// Linux `seccomp_data` offsets.
+priv const OFFSET_NR: u32 = 0
+priv const OFFSET_ARCH: u32 = 4
+/// Offset of `args[0]` low 32 bits (little-endian: `flags` for `clone`).
+priv const OFFSET_ARG0_LO: u32 = 16
+/// Offset of `args[0]` high 32 bits (little-endian).
+priv const OFFSET_ARG0_HI: u32 = OFFSET_ARG0_LO + 4
+/// Offset of `args[2]` low 32 bits (little-endian: `prot` for `mmap` and `mprotect`).
+priv const OFFSET_ARG2_LO: u32 = 16 + 2 * 8
+/// Offset of `args[2]` high 32 bits (little-endian).
+priv const OFFSET_ARG2_HI: u32 = OFFSET_ARG2_LO + 4
+
+/// `AUDIT_ARCH_X86_64` (`EM_X86_64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`).
+pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E
+/// `AUDIT_ARCH_AARCH64` (`EM_AARCH64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`).
+pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7
+
+/// Return action: allow syscall.
+pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000
+/// Return action: fail syscall with errno in low 16 bits.
+pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000
+/// Return action: kill the offending process immediately.
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000
+
+/// `EPERM` on Linux (x86-64 and ARM64).
+pub const ERRNO_EPERM: u32 = 1
+/// `EACCES` on Linux (x86-64 and ARM64).
+pub const ERRNO_EACCES: u32 = 13
+/// `ENOSYS` on Linux (x86-64 and ARM64); makes glibc fall back from `clone3` to `clone`.
+pub const ERRNO_ENOSYS: u32 = 38
+/// `PROT_EXEC` bit for `mmap` / `mprotect` `prot` flags.
+pub const PROT_EXEC: u32 = 0x4
+/// `AF_UNIX` socket domain, the only family the display broker may create.
+pub const AF_UNIX: u32 = 1
+/// `clone(2)` flags required for in-process threads (e.g., GC marker threads).
+pub const CLONE_VM: u32 = 0x0000_0100
+pub const CLONE_THREAD: u32 = 0x0001_0000
+/// `clone(2)` namespace flags forbidden inside a sandboxed process (incl. `CLONE_NEWTIME`).
+pub const FORBIDDEN_CLONE_FLAGS: u32 = 0x7E02_0080
+
+/// Maximum classic BPF program length accepted by Linux (`BPF_MAXINSNS`).
+pub const MAX_BPF_INSNS: u64 = 4096
+
+/// Target Linux CPU architecture for syscall numbering.
+@derive(Copy, Eq, Show)
+pub enum LinuxArch {
+    /// Linux x86-64 (`AUDIT_ARCH_X86_64`).
+    X86_64
+    /// Linux ARM64 (`AUDIT_ARCH_AARCH64`).
+    Aarch64
+}
+
+/// Returns the compile-time host architecture when it is a supported Linux arch.
+pub fn LinuxArch.current() -> LinuxArch {
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => .X86_64
+        .Some(.Aarch64) => .Aarch64
+        .None => .Aarch64
+    }
+}
+
+/// Returns the `AUDIT_ARCH_*` constant matching this architecture.
+pub fn LinuxArch.audit_arch(arch: LinuxArch) -> u32 {
+    match arch {
+        .X86_64 => AUDIT_ARCH_X86_64
+        .Aarch64 => AUDIT_ARCH_AARCH64
+    }
+}
+
+priv struct SyscallTable {
+    allow_always: Vec<u32>
+    allow_network: Vec<u32>
+    allow_fs: Vec<u32>
+    allow_display: Vec<u32>
+    deny_eacces: Vec<u32>
+    deny_eperm: Vec<u32>
+    mmap: u32
+    mprotect: u32
+    clone: u32
+    clone3: u32
+    socket: u32
+    socketpair: u32
+}
+
+priv fn u32_vec(values: [u32]) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for value in values {
+        out.push(value)
+    }
+    out
+}
+
+/// Verified Linux x86-64 ABI syscall numbers (`arch/x86/entry/syscalls/syscall_64.tbl`).
+priv fn x86_64_table() -> SyscallTable {
+    SyscallTable {
+        allow_always: u32_vec([
+            0,   // read
+            1,   // write
+            3,   // close
+            5,   // fstat
+            7,   // poll
+            8,   // lseek
+            11,  // munmap
+            12,  // brk
+            13,  // rt_sigaction
+            14,  // rt_sigprocmask
+            15,  // rt_sigreturn
+            16,  // ioctl
+            17,  // pread64
+            18,  // pwrite64
+            19,  // readv
+            20,  // writev
+            23,  // select
+            24,  // sched_yield
+            25,  // mremap
+            28,  // madvise
+            32,  // dup
+            33,  // dup2
+            35,  // nanosleep
+            39,  // getpid
+            44,  // sendto
+            45,  // recvfrom
+            46,  // sendmsg
+            47,  // recvmsg
+            51,  // getsockname
+            52,  // getpeername
+            54,  // setsockopt
+            55,  // getsockopt
+            60,  // exit
+            63,  // uname
+            72,  // fcntl
+            73,  // flock
+            74,  // fsync
+            75,  // fdatasync
+            77,  // ftruncate
+            96,  // gettimeofday
+            99,  // sysinfo
+            102, // getuid
+            104, // getgid
+            107, // geteuid
+            108, // getegid
+            110, // getppid
+            131, // sigaltstack
+            157, // prctl
+            158, // arch_prctl
+            186, // gettid
+            202, // futex
+            203, // sched_setaffinity
+            204, // sched_getaffinity
+            213, // epoll_create
+            217, // getdents64
+            218, // set_tid_address
+            228, // clock_gettime
+            229, // clock_getres
+            230, // clock_nanosleep
+            231, // exit_group
+            232, // epoll_wait
+            233, // epoll_ctl
+            234, // tgkill
+            270, // pselect6
+            271, // ppoll
+            273, // set_robust_list
+            274, // get_robust_list
+            281, // epoll_pwait
+            290, // eventfd2
+            291, // epoll_create1
+            292, // dup3
+            293, // pipe2
+            302, // prlimit64
+            318, // getrandom
+            319, // memfd_create
+            332, // statx
+            334, // rseq
+            449, // futex_waitv
+        ])
+        allow_network: u32_vec([
+            41,  // socket
+            42,  // connect
+            43,  // accept
+            48,  // shutdown
+            49,  // bind
+            50,  // listen
+            53,  // socketpair
+            288, // accept4
+        ])
+        allow_fs: u32_vec([
+            2,   // open
+            4,   // stat
+            6,   // lstat
+            21,  // access
+            78,  // getdents
+            79,  // getcwd
+            82,  // rename
+            83,  // mkdir
+            84,  // rmdir
+            87,  // unlink
+            89,  // readlink
+            257, // openat
+            258, // mkdirat
+            262, // newfstatat
+            263, // unlinkat
+            264, // renameat
+            267, // readlinkat
+            269, // faccessat
+            316, // renameat2
+            437, // openat2
+            439, // faccessat2
+        ])
+        allow_display: u32_vec([
+            42, // connect
+            48, // shutdown
+        ])
+        deny_eacces: u32_vec([
+            2,   // open
+            4,   // stat
+            6,   // lstat
+            21,  // access
+            79,  // getcwd
+            82,  // rename
+            83,  // mkdir
+            84,  // rmdir
+            87,  // unlink
+            89,  // readlink
+            257, // openat
+            258, // mkdirat
+            262, // newfstatat
+            263, // unlinkat
+            264, // renameat
+            267, // readlinkat
+            269, // faccessat
+            316, // renameat2
+            437, // openat2
+            439, // faccessat2
+        ])
+        deny_eperm: u32_vec([
+            41,  // socket
+            42,  // connect
+            43,  // accept
+            49,  // bind
+            50,  // listen
+            53,  // socketpair
+            57,  // fork
+            58,  // vfork
+            59,  // execve
+            101, // ptrace
+            272, // unshare
+            288, // accept4
+            308, // setns
+            310, // process_vm_readv
+            311, // process_vm_writev
+            322, // execveat
+        ])
+        mmap: 9
+        mprotect: 10
+        clone: 56
+        clone3: 435
+        socket: 41
+        socketpair: 53
+    }
+}
+
+/// Verified Linux ARM64 ABI syscall numbers (`include/uapi/asm-generic/unistd.h`).
+priv fn aarch64_table() -> SyscallTable {
+    SyscallTable {
+        allow_always: u32_vec([
+            19,  // eventfd2
+            20,  // epoll_create1
+            21,  // epoll_ctl
+            22,  // epoll_pwait
+            23,  // dup
+            24,  // dup3
+            25,  // fcntl
+            29,  // ioctl
+            32,  // flock
+            46,  // ftruncate
+            57,  // close
+            59,  // pipe2
+            61,  // getdents64
+            62,  // lseek
+            63,  // read
+            64,  // write
+            65,  // readv
+            66,  // writev
+            67,  // pread64
+            68,  // pwrite64
+            72,  // pselect6
+            73,  // ppoll
+            80,  // fstat
+            82,  // fsync
+            83,  // fdatasync
+            93,  // exit
+            94,  // exit_group
+            96,  // set_tid_address
+            98,  // futex
+            99,  // set_robust_list
+            100, // get_robust_list
+            101, // nanosleep
+            113, // clock_gettime
+            114, // clock_getres
+            115, // clock_nanosleep
+            122, // sched_setaffinity
+            123, // sched_getaffinity
+            124, // sched_yield
+            131, // tgkill
+            132, // sigaltstack
+            134, // rt_sigaction
+            135, // rt_sigprocmask
+            139, // rt_sigreturn
+            160, // uname
+            167, // prctl
+            169, // gettimeofday
+            172, // getpid
+            173, // getppid
+            174, // getuid
+            175, // geteuid
+            176, // getgid
+            177, // getegid
+            178, // gettid
+            179, // sysinfo
+            204, // getsockname
+            205, // getpeername
+            206, // sendto
+            207, // recvfrom
+            208, // setsockopt
+            209, // getsockopt
+            211, // sendmsg
+            212, // recvmsg
+            214, // brk
+            215, // munmap
+            216, // mremap
+            233, // madvise
+            261, // prlimit64
+            278, // getrandom
+            279, // memfd_create
+            291, // statx
+            293, // rseq
+            449, // futex_waitv
+        ])
+        allow_network: u32_vec([
+            198, // socket
+            199, // socketpair
+            200, // bind
+            201, // listen
+            202, // accept
+            203, // connect
+            210, // shutdown
+            242, // accept4
+        ])
+        allow_fs: u32_vec([
+            17,  // getcwd
+            34,  // mkdirat
+            35,  // unlinkat
+            38,  // renameat
+            48,  // faccessat
+            56,  // openat
+            78,  // readlinkat
+            79,  // newfstatat
+            276, // renameat2
+            437, // openat2
+            439, // faccessat2
+        ])
+        allow_display: u32_vec([
+            203, // connect
+            210, // shutdown
+        ])
+        deny_eacces: u32_vec([
+            17,  // getcwd
+            34,  // mkdirat
+            35,  // unlinkat
+            38,  // renameat
+            48,  // faccessat
+            56,  // openat
+            78,  // readlinkat
+            79,  // newfstatat
+            276, // renameat2
+            437, // openat2
+            439, // faccessat2
+        ])
+        deny_eperm: u32_vec([
+            97,  // unshare
+            117, // ptrace
+            198, // socket
+            199, // socketpair
+            200, // bind
+            201, // listen
+            202, // accept
+            203, // connect
+            221, // execve
+            242, // accept4
+            268, // setns
+            270, // process_vm_readv
+            271, // process_vm_writev
+            281, // execveat
+        ])
+        mmap: 222
+        mprotect: 226
+        clone: 220
+        clone3: 435
+        socket: 198
+        socketpair: 199
+    }
+}
+
+priv fn table_for(arch: LinuxArch) -> SyscallTable {
+    match arch {
+        .X86_64 => x86_64_table()
+        .Aarch64 => aarch64_table()
+    }
+}
+
+priv fn stmt(code: u16, k: u32) -> SockFilter {
+    SockFilter { code: code, jt: 0, jf: 0, k: k }
+}
+
+priv fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
+    SockFilter { code: code, jt: jt, jf: jf, k: k }
+}
+
+/// Builds the seccomp-BPF allowlist program for `(arch, filter, allow_fs)`.
+///
+/// The generated program:
+/// 1. Verifies `seccomp_data.arch` matches `arch` (killing on mismatch).
+/// 2. Rejects `mmap`/`mprotect` with `PROT_EXEC` set (`EPERM`).
+/// 3. Denies forbidden filesystem syscalls (`EACCES`) when `!allow_fs`.
+/// 4. Denies `socket`/`connect`/`bind`/`fork`/`vfork`/`clone`/`clone3`/`execve`/`execveat`/`ptrace`/`unshare`/`setns` (`EPERM`) unless explicitly permitted by `filter`.
+/// 5. Permits `socket`/`socketpair` for [`SeccompFilter.DisplayBroker`] only when `domain == AF_UNIX` (`EPERM` otherwise).
+/// 6. Allows only the enumerated safe baseline syscalls (plus role-specific network/display/fs sets).
+/// 7. Kills the process on any unlisted syscall (`SECCOMP_RET_KILL_PROCESS`).
+pub fn build_filter(arch: LinuxArch, filter: SeccompFilter, allow_fs: bool) -> Vec<SockFilter> {
+    let table = table_for(arch)
+    let allowed = Vec.new<u32>()
+    for nr in table.allow_always.clone() {
+        if !allow_fs && table.deny_eacces.contains(nr) {
+            continue
+        }
+        if !allowed.contains(nr) {
+            allowed.push(nr)
+        }
+    }
+    if allow_fs {
+        for nr in table.allow_fs.clone() {
+            if !allowed.contains(nr) {
+                allowed.push(nr)
+            }
+        }
+    }
+    let extra_role = match filter {
+        .Strict => Vec.new<u32>()
+        .NetworkBroker => table.allow_network.clone()
+        .DisplayBroker => table.allow_display.clone()
+    }
+    for nr in extra_role {
+        if !allowed.contains(nr) {
+            allowed.push(nr)
+        }
+    }
+    allowed.sort()
+
+    let prog = Vec.new<SockFilter>()
+    // 1. Validate architecture.
+    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH))
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, arch.audit_arch(), 1, 0))
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS))
+
+    // 2. Load syscall number into accumulator.
+    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR))
+
+    // 3. Allow `mmap` and `mprotect` only when `PROT_EXEC` is clear in `args[2]`.
+    for prot_syscall in [table.mmap, table.mprotect] {
+        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, prot_syscall, 0, 7))
+        prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG2_HI))
+        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0))
+        prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM))
+        prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG2_LO))
+        prog.push(jump(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 1))
+        prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM))
+        prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW))
+    }
+
+    // 3b. Return ENOSYS for `clone3` so pthread falls back to `clone`, whose
+    // `flags` register can be verified without pointer dereferencing. Allow
+    // `clone` only for in-process threads.
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, table.clone3, 0, 1))
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_ENOSYS))
+
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, table.clone, 0, 11))
+    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_HI))
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0))
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM))
+    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO))
+    prog.push(jump(BPF_JMP | BPF_JSET | BPF_K, FORBIDDEN_CLONE_FLAGS, 0, 1))
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM))
+    prog.push(jump(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 1, 0))
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM))
+    prog.push(jump(BPF_JMP | BPF_JSET | BPF_K, CLONE_VM, 1, 0))
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM))
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW))
+
+    // 3c. The display broker speaks only to the compositor's `AF_UNIX` socket.
+    if filter == SeccompFilter.DisplayBroker {
+        for socket_syscall in [table.socket, table.socketpair] {
+            prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, socket_syscall, 0, 6))
+            prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_HI))
+            prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3))
+            prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO))
+            prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 0, 1))
+            prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW))
+            prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM))
+        }
+    }
+
+    // 4. Explicit `EACCES` denials for filesystem syscalls when `!allow_fs`.
+    if !allow_fs {
+        for nr in table.deny_eacces.clone() {
+            prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1))
+            prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EACCES))
+        }
+    }
+
+    // 5. Explicit `EPERM` denials for network/process/ptrace syscalls not permitted by role.
+    for nr in table.deny_eperm.clone() {
+        if allowed.contains(nr) {
+            continue
+        }
+        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1))
+        prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM))
+    }
+
+    // 6. Strict allowlist.
+    for nr in allowed {
+        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1))
+        prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW))
+    }
+
+    // 7. Default action: kill process on any unlisted syscall.
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS))
+    prog
+}
+
+/// Evaluates a compiled classic BPF program against `(arch, nr, args)`.
+///
+/// Used by portable unit tests to prove allow/deny behavior for both x86-64
+/// and ARM64 without needing a matching kernel.
+///
+/// # Errors
+/// Returns a diagnostic if an instruction index or opcode is out of bounds.
+pub fn eval_filter(
+    prog: [SockFilter],
+    arch: u32,
+    nr: u32,
+    arg0: u64,
+    arg2: u64,
+) -> Result<u32, str> {
+    let acc: u32 = 0
+    let pc: u64 = 0
+    while pc < prog.len() {
+        let insn = prog[pc]
+        if insn.code == (BPF_LD | BPF_W | BPF_ABS) {
+            if insn.k == OFFSET_NR {
+                acc = nr
+            } else if insn.k == OFFSET_ARCH {
+                acc = arch
+            } else if insn.k == OFFSET_ARG0_LO {
+                acc = (arg0 & 0xFFFF_FFFF).to_u32()
+            } else if insn.k == OFFSET_ARG0_HI {
+                acc = (arg0 >> 32).to_u32()
+            } else if insn.k == OFFSET_ARG2_LO {
+                acc = (arg2 & 0xFFFF_FFFF).to_u32()
+            } else if insn.k == OFFSET_ARG2_HI {
+                acc = (arg2 >> 32).to_u32()
+            } else {
+                return .Err("unexpected BPF_ABS offset ${insn.k}")
+            }
+            pc += 1
+        } else if insn.code == (BPF_ALU | BPF_AND | BPF_K) {
+            acc = acc & insn.k
+            pc += 1
+        } else if insn.code == (BPF_JMP | BPF_JEQ | BPF_K) {
+            let step: u64 = if acc == insn.k {
+                insn.jt.to_u64()
+            } else {
+                insn.jf.to_u64()
+            }
+            pc += 1 + step
+        } else if insn.code == (BPF_JMP | BPF_JSET | BPF_K) {
+            let step: u64 = if (acc & insn.k) != 0 {
+                insn.jt.to_u64()
+            } else {
+                insn.jf.to_u64()
+            }
+            pc += 1 + step
+        } else if insn.code == (BPF_RET | BPF_K) {
+            return .Ok(insn.k)
+        } else {
+            return .Err("unsupported BPF opcode 0x${insn.code}")
+        }
+    }
+    .Err("BPF program terminated without BPF_RET")
+}
