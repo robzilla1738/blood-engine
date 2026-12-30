@@ -71,3 +71,17 @@ Gaps / cross-crate wiring:
   yet consumed by runtime font matching/paint.
 - CSS anchor `WritingMode::SidewaysRl/SidewaysLr` is not ported in `ae-style` yet
   because `ae-layout` exhaustive matches need the matching arms (cross-crate T181).
+
+## T208 additions (source target `80d9660b`, R13/R14 CSS/style/layout/paint wiring)
+
+- `values.blood`: ported upstream `e47fa48e2` `LengthPercentage.contains_ch` /
+  `absolutize_ch` and `CalcExpr.contains_ch` / `absolutize_ch`, rewriting `ch`
+  leaves inside nested `calc()`/`min()`/`max()`/`clamp()` expressions into CSS
+  `px` without relying on `ValueContext`. Added
+  `values absolutizes_ch_leaves_inside_calc_expressions`.
+- `ae-css` local tests: 335 passed, 0 failed (upstream `crates/ae-css` has 331
+  `#[test]` declarations at `80d9660b`).
+- Remaining `ae-css` gaps: the extended font-display/unicode-range helpers are
+  consumed by `ae-text`/runtime font loading (outside this wave's crate set);
+  `is_viewport_relative` / `absolutize_viewport` remain unported because layout
+  already resolves viewport units through `ValueContext`.

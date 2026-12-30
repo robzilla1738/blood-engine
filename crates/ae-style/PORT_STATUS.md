@@ -81,3 +81,26 @@ Source target: Rust Aux Engine commit `80d9660b`.
   0 failed, 1 skipped (pre-existing WPT skip).
 - `blood lint crates/ae-css crates/ae-style crates/ae-specgen`: no warnings in
   T182-touched files (pre-existing shape/layout advice findings remain).
+
+## T208 additions (source target `80d9660b`, R13/R14 style wiring)
+
+- `cascade.blood`: ported the `font-synthesis` shorthand expansion
+  (`DeferredShorthand.FontSynthesis`) into `font-synthesis-weight`,
+  `font-synthesis-style`, `font-synthesis-small-caps`, and
+  `font-synthesis-position`, including CSS-wide keyword propagation, `none` and
+  component reset semantics, duplicate/unknown rejection, and cascade-order
+  overrides; added ported cascade test
+  `cascade font_synthesis_shorthand_expands_in_cascade_order`.
+- `computed.blood`: `<dashed-ident>` values preserve case for author-defined
+  names such as `font-palette: --MyPalette` (CSS Values 4 §4.3); added test
+  `computed: dashed_ident_values_preserve_case_for_font_palette`.
+- `resolver.blood`: `::first-letter` now accepts `initial-letter`,
+  `initial-letter-align`, and `initial-letter-wrap` (upstream
+  `resolver/share.rs` fix).
+- `ae-style` local tests: 297 passed, 0 failed, 1 pre-existing WPT skip
+  (upstream `crates/ae-style` has 329 `#[test]` declarations at `80d9660b`).
+- Remaining `ae-style` gaps: typed interned `PropertyId` storage and CSS
+  performance caching remain T182 gaps; `font-display`/`unicode-range` are
+  descriptors parsed by `ae-css` and applied by the font-loader layer, not style
+  cascade; `text-emphasis` shorthand is kept as tokens (paint consumes it) and
+  is not expanded into longhands by the cascade.
