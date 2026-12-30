@@ -27,16 +27,22 @@ namespace ae.net
 //   * Native OS keychain access is not implemented; platform trust loading
 //     reads standard PEM bundles through a provider abstraction.
 //     Default `client_config` remains structural-only.
-//   * RSA-PSS and Ed25519 client certificates sign on the Random-free seeded
-//     path; ECDSA client-certificate signing still requires std.sys.Random
-//     and is not wired into HttpClient.fetch.
+//   * RSA-PSS, Ed25519, and deterministic seeded ECDSA P-256/P-384/P-521
+//     client-certificate signing work on the Random-free seeded path.
 //   * TCP ClientConnection/ServerConnection expose ticket store extraction
 //     and injection plus post-handshake NewSessionTicket processing for live
-//     cross-connection resumption; TCP early-data records are negotiated but
-//     the wrapper does not emit 0-RTT application records.
+//     cross-connection resumption; `ClientConnection.complete_io_with_early_data`
+//     emits 0-RTT early application records before handshake completion and
+//     `ServerConnection.early_data_received` drains accepted early data, with
+//     bounded rejection skip and client fallback.
+//   * Client-auth revocation material is an explicit snapshot with refresh
+//     helpers (`X509RevocationMaterial.refresh_from_pem`,
+//     `ServerConfig.refresh_client_auth_revocation_material`) rather than
+//     live OCSP/CRL fetch callbacks.
 //   * Blood crypto/TLS is unaudited; key zeroization is explicit via
 //     `TlsTrafficKeys.zeroize`, `tls_zeroize_bytes`, and ticket/store helpers
-//     rather than automatic.
+//     rather than automatic. No external TLS interop tests or native keychain
+//     FFI are present.
 //
 // Spec: RFC 8446 (TLS 1.3), RFC 9113 §3.1/§9.2, RFC 9114 §3.1,
 // RFC 6066 (SNI/ALPN), RFC 5280/6125 (X.509).
@@ -944,6 +950,41 @@ pub fn ServerConfig.with_client_auth_revoked_serials(
     config
 }
 
+/// Replaces the client-auth CRL/OCSP revocation material snapshot (for
+/// embedders that refresh revocation data out of band and re-apply it).
+pub fn ServerConfig.refresh_client_auth_revocation_material(
+    move config: ServerConfig,
+    material: X509RevocationMaterial,
+) -> ServerConfig {
+    config.client_auth_revocation_material = .Some(material.clone())
+    config
+}
+
+/// Clears the client-auth revocation material snapshot.
+pub fn ServerConfig.clear_client_auth_revocation_material(
+    move config: ServerConfig,
+) -> ServerConfig {
+    config.client_auth_revocation_material = .None
+    config
+}
+
+/// Replaces explicit revoked `(issuer_der, serial)` pairs checked during
+/// client-certificate authentication.
+pub fn ServerConfig.refresh_client_auth_revoked_serials(
+    move config: ServerConfig,
+    serials: Vec<(Vec<u8>, Vec<u8>)>,
+) -> ServerConfig {
+    config.client_auth_revoked_serials = serials.clone()
+    config
+}
+
+pub fn ServerConfig.clear_client_auth_revoked_serials(
+    move config: ServerConfig,
+) -> ServerConfig {
+    config.client_auth_revoked_serials = Vec.new<(Vec<u8>, Vec<u8>)>()
+    config
+}
+
 // ---------------------------------------------------------------------------
 // Encrypted record session shared by client and server connections.
 // ---------------------------------------------------------------------------
@@ -1280,10 +1321,29 @@ priv fn tls_write_encrypted_handshake(
 priv struct TlsConnReader {
     buffer: Vec<u8>
     keys: Option<TlsTrafficKeys>
+    early_keys: Option<TlsTrafficKeys>
+    early_plain: Vec<u8>
+    early_offered: bool
+    early_accepted: bool
+    early_max: u64
+    early_bytes: u64
+    early_discard_records: u64
+    early_discard_bytes: u64
 }
 
 priv fn tls_conn_reader_new() -> TlsConnReader {
-    TlsConnReader { buffer: Vec.new<u8>(), keys: .None }
+    TlsConnReader {
+        buffer: Vec.new<u8>()
+        keys: .None
+        early_keys: .None
+        early_plain: Vec.new<u8>()
+        early_offered: false
+        early_accepted: false
+        early_max: 0
+        early_bytes: 0
+        early_discard_records: 0
+        early_discard_bytes: 0
+    }
 }
 
 priv fn tls_conn_reader_take_message(mut reader: TlsConnReader) -> Option<Vec<u8>> {
@@ -1350,19 +1410,66 @@ priv fn tls_conn_reader_next(
             }
             return .Err(tls_error("peer closed during TLS handshake"))
         } else if outer == TLS_CONTENT_APPLICATION_DATA {
+            // RFC 8446 §4.2.10 / §8: 0-RTT early data records are encrypted
+            // under the client_early_traffic_secret and MUST be handled before
+            // (or skipped after rejection without) handshake keys.
+            if reader.early_keys.is_some() {
+                let trial_keys = match reader.early_keys.clone() {
+                    .Some(value) => value
+                    .None => return .Err(tls_error("missing early traffic keys"))
+                }
+                let early_opened = trial_keys.open(record.view_of())
+                match early_opened {
+                    .Ok(pair) => {
+                        if pair.0 != TLS_CONTENT_APPLICATION_DATA {
+                            return .Err(tls_error("unexpected early data inner content type"))
+                        }
+                        if reader.early_bytes + pair.1.len() > reader.early_max {
+                            return .Err(tls_error("TLS early data exceeds accepted limit"))
+                        }
+                        reader.early_keys = .Some(trial_keys)
+                        reader.early_bytes += pair.1.len()
+                        reader.early_plain.push_bytes(pair.1.view_of())
+                        continue
+                    }
+                    .Err(_) => {}
+                }
+            }
             let keys = match std.mem.take(mut reader.keys) {
                 .Some(value) => value
                 .None => return .Err(tls_error("unexpected encrypted TLS record before keys"))
             }
-            let opened = keys.open(record.view_of())?
-            reader.keys = .Some(keys)
-            if opened.0 == TLS_CONTENT_HANDSHAKE {
-                reader.buffer.push_bytes(opened.1.view_of())
-            } else if opened.0 == TLS_CONTENT_ALERT {
-                let parsed = tls13_parse_alert_body(opened.1.view_of())?
-                return .Err(tls_alert_error(parsed.1))
-            } else {
-                return .Err(tls_error("unexpected TLS application data during handshake"))
+            let opened_outcome = keys.open(record.view_of())
+            match opened_outcome {
+                .Ok(opened) => {
+                    reader.keys = .Some(keys)
+                    // Once a handshake-key record is seen, 0-RTT records may
+                    // no longer appear (RFC 8446 §2.3).
+                    reader.early_keys = .None
+                    if opened.0 == TLS_CONTENT_HANDSHAKE {
+                        reader.buffer.push_bytes(opened.1.view_of())
+                    } else if opened.0 == TLS_CONTENT_ALERT {
+                        let parsed = tls13_parse_alert_body(opened.1.view_of())?
+                        return .Err(tls_alert_error(parsed.1))
+                    } else {
+                        return .Err(tls_error("unexpected TLS application data during handshake"))
+                    }
+                }
+                .Err(open_err) => {
+                    reader.keys = .Some(keys)
+                    // Server rejected 0-RTT: skip the client's early data
+                    // records (bounded) until the handshake-key Finished
+                    // record decrypts.
+                    if reader.early_offered && !reader.early_accepted
+                        && reader.early_discard_records < 16
+                        && reader.early_discard_bytes + record.len() <= 65_536
+                    {
+                        reader.early_discard_records += 1
+                        reader.early_discard_bytes += record.len()
+                        continue
+                    }
+                    return .Err(open_err)
+                }
             }
         } else {
             return .Err(tls_error("unexpected TLS record type during handshake"))
@@ -1427,6 +1534,8 @@ pub struct ClientConnection {
     priv ticket_suite: Option<TlsCipherSuite>
     priv ticket_now_unix: i64
     priv received_tickets: Vec<TlsSessionTicket>
+    priv early_data_sent: bool
+    priv early_data_sent_bytes: u64
 }
 
 /// Creates a client connection over a configuration and server name.
@@ -1450,6 +1559,8 @@ pub fn ClientConnection.new(config: ClientConfig, name: ServerName) -> Result<Cl
         ticket_suite: .None
         ticket_now_unix: 0
         received_tickets: Vec.new<TlsSessionTicket>()
+        early_data_sent: false
+        early_data_sent_bytes: 0
     })
 }
 
@@ -1535,8 +1646,53 @@ pub fn ClientConnection.complete_io(
     mut conn: ClientConnection,
     fd: std.os.Fd,
 ) -> Result<(), TlsError> needs { std.sys.Net, std.sys.Clock } {
+    match tls_client_complete_io_inner(mut conn, fd, Vec.new<u8>(), 0) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Runs the TLS 1.3 client handshake over `fd` and, when the configured
+/// resumption ticket permits 0-RTT, emits `early_data` as an encrypted
+/// early-application-data record immediately after ClientHello (before the
+/// handshake completes). Returns the number of early-data bytes emitted (0
+/// when 0-RTT was not offered, `early_data` exceeded `max_early_bytes`, or
+/// the offered ticket lacks early-data support). Callers must check
+/// [`ClientConnection.early_data_accepted`] after completion and resend the
+/// data over the established connection when it was rejected.
+///
+/// Spec: RFC 8446 §2.3, §4.2.10, §8.
+///
+/// # Errors
+/// Returns [`TlsError`] on transport, protocol, crypto, or verification failure.
+pub fn ClientConnection.complete_io_with_early_data(
+    mut conn: ClientConnection,
+    fd: std.os.Fd,
+    early_data: [u8],
+    max_early_bytes: u32,
+) -> Result<u64, TlsError> needs { std.sys.Net, std.sys.Clock } {
+    tls_client_complete_io_inner(mut conn, fd, early_data, max_early_bytes)
+}
+
+/// Whether early application data was emitted before handshake completion.
+pub fn ClientConnection.early_data_sent(conn: ClientConnection) -> bool {
+    conn.early_data_sent
+}
+
+/// Number of 0-RTT early application-data bytes emitted before handshake
+/// completion.
+pub fn ClientConnection.early_data_sent_bytes(conn: ClientConnection) -> u64 {
+    conn.early_data_sent_bytes
+}
+
+priv fn tls_client_complete_io_inner(
+    mut conn: ClientConnection,
+    fd: std.os.Fd,
+    early_data: [u8],
+    max_early_bytes: u32,
+) -> Result<u64, TlsError> needs { std.sys.Net, std.sys.Clock } {
     if !conn.handshaking {
-        return .Ok(())
+        return .Ok(conn.early_data_sent_bytes)
     }
     let now_ns = std.sys.Clock.now()
     let now_s = now_unix().to_i64()
@@ -1561,6 +1717,45 @@ pub fn ClientConnection.complete_io(
         tls_write_handshake_message(fd, initial[i].view_of())?
     }
     tls_write_dummy_ccs(fd)?
+    let mut_early_sent: u64 = 0
+    if handshake.early_data_offered() && early_data.len() > 0 && max_early_bytes > 0
+        && early_data.len() <= max_early_bytes.to_u64()
+    {
+        match handshake.client_early_traffic_secret() {
+            .Some(secret) => {
+                match handshake.early_data_suite() {
+                    .Some(suite) => {
+                        match TlsTrafficKeys.from_secret_suite(secret.view_of(), suite, 0) {
+                            .Ok(early_keys) => {
+                                let sealed = early_keys.seal(
+                                    TLS_CONTENT_APPLICATION_DATA,
+                                    early_data,
+                                )
+                                match sealed {
+                                    .Ok(record) => {
+                                        tls_write_record_blocking(fd, record.view_of())?
+                                        mut_early_sent = early_data.len()
+                                        conn.early_data_sent = true
+                                        conn.early_data_sent_bytes = mut_early_sent
+                                    }
+                                    .Err(e) => {
+                                        conn.handshaking = false
+                                        return .Err(e)
+                                    }
+                                }
+                            }
+                            .Err(e) => {
+                                conn.handshaking = false
+                                return .Err(e)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
     while !handshake.is_complete() {
         let msg = match tls_conn_reader_next(mut reader, fd) {
             .Ok(value) => value
@@ -1691,7 +1886,7 @@ pub fn ClientConnection.complete_io(
     conn.received_tickets = handshake.take_received_session_tickets()
     conn.session = .Some(session)
     conn.handshaking = false
-    .Ok(())
+    .Ok(mut_early_sent)
 }
 
 /// Whether this connection resumed via PSK.
@@ -2084,6 +2279,7 @@ pub struct ServerConnection {
     priv ticket_store: Option<TlsTicketStore>
     priv psk_selected: bool
     priv early_data_accepted: bool
+    priv early_data_received_buf: Vec<u8>
     priv peer_chain: Vec<Vec<u8>>
 }
 
@@ -2108,6 +2304,7 @@ pub fn ServerConnection.new(config: ServerConfig) -> Result<ServerConnection, Au
         ticket_store: store
         psk_selected: false
         early_data_accepted: false
+        early_data_received_buf: Vec.new<u8>()
         peer_chain: Vec.new<Vec<u8>>()
     })
 }
@@ -2145,6 +2342,17 @@ pub fn ServerConnection.psk_selected(conn: ServerConnection) -> bool {
 /// Whether this server connection accepted 0-RTT early data.
 pub fn ServerConnection.early_data_accepted(conn: ServerConnection) -> bool {
     conn.early_data_accepted
+}
+
+/// Drains decrypted 0-RTT early application data received during the
+/// handshake.
+pub fn ServerConnection.early_data_received(mut conn: ServerConnection) -> Vec<u8> {
+    std.mem.take(mut conn.early_data_received_buf)
+}
+
+/// Number of decrypted 0-RTT early application-data bytes still buffered.
+pub fn ServerConnection.early_data_received_bytes(conn: ServerConnection) -> u64 {
+    conn.early_data_received_buf.len()
 }
 
 /// Client certificate chain captured during optional/required client auth.
@@ -2221,6 +2429,30 @@ pub fn ServerConnection.complete_io(
                 tls_send_fatal_alert(fd, alert, server_hs_keys)
                 conn.handshaking = false
                 return .Err(e)
+            }
+        }
+        reader.early_offered = handshake.early_data_offered()
+        if handshake.early_data_accepted() && reader.early_keys.is_none() {
+            match handshake.client_early_traffic_secret() {
+                .Some(secret) => {
+                    match handshake.early_data_suite() {
+                        .Some(suite) => {
+                            match TlsTrafficKeys.from_secret_suite(secret.view_of(), suite, 0) {
+                                .Ok(keys) => {
+                                    reader.early_keys = .Some(keys)
+                                    reader.early_accepted = true
+                                    reader.early_max = handshake.server_early_data_limit().to_u64()
+                                }
+                                .Err(e) => {
+                                    conn.handshaking = false
+                                    return .Err(e)
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
             }
         }
         if server_hs_keys.is_none() {
@@ -2300,6 +2532,7 @@ pub fn ServerConnection.complete_io(
             }
         }
     }
+    conn.early_data_received_buf = reader.early_plain.clone()
     let suite = match handshake.suite() {
         .Some(value) => value
         .None => {
