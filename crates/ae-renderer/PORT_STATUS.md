@@ -43,7 +43,10 @@ This package is the Blood 0.0.26 edition of `crates/ae-renderer` (namespace
 - The Rust renderer's page pipeline (`src/page.rs`: load/script/layout/paint/
   raster frames, view registry, mutation epochs, frame rings) and
   `ae-page`/embed v2 integration are not ported; Blood's renderer is a
-  lifecycle protocol shell.
+  lifecycle protocol shell. The kernel's `R03` frame tests therefore use the
+  deterministic in-process `ae-page`/`ae-runtime` frame model in
+  `ae-kernel/frame_render.blood` rather than page commands over the renderer
+  binary.
 - No `CreateView`/`DestroyView`/`LoadDocument`/`LoadDocumentShm`/`Eval`/`Tick`/
   `Scroll`/`Resize`/input/DOM/A11y/IME/ring/font/bulk-command handling; v6
   page commands fail closed as `unsupported v6 command`.

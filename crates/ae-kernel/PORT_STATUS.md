@@ -40,13 +40,30 @@ on top of the v6 generated protocol.
   discard/restore and last-reference renderer shutdown (1 test: 20 tabs on 5
   sites share 5 renderers, 15 site reuses, 0 sync spawns, spare trim, LRU
   discard/restore, close keeps shared peer alive).
-- 26 tests total (assign 2, frame 2, history 3, partition 1, session 1,
-  kernel security 5, view 1, inbound 3, bulk 5, trace 2, browser 1).
+- `frame_render.blood`: deterministic in-process frame/document model for
+  `IsolatedSession.extent`/`set_extent`, `attach_font_bundle` (validates and
+  stores the frozen `AEFB` bundle and materializes faces for `@font-face`),
+  `load_in_frame` (real `ae-page` render + PNG decode, generation/sequence
+  acceptance, full-frame damage, trace event), `eval_in_frame` (retained
+  `ae-runtime.WindowProxy` realm, real script evaluation, DOM-change detection
+  and live repaint with captured CSSOM/adopted sheet state), `frame_view`,
+  `frames_presented`, and `destroy_view_in_frame`. Window hot boxes are
+  released on navigation/restart/shutdown.
+- `decoder.blood`: decoder wire protocol (`AED1` magic/version, request,
+  response, ready, set-output, shutdown, need-buffer, error codecs and bounds),
+  `inspect_font_bytes`, and `DecoderService` over the real `ae-codec`/`ae-pdf`
+  codecs with spawn/restart/crash/request/failure counters, output-slot growth
+  accounting, and typed `InvalidInput`/`UnsupportedFormat`/`LimitExceeded`
+  errors. `simulate_crash` drives deterministic crash/restart recovery because
+  Blood has no descriptor-passing SHM/child-process surface here.
+- 28 tests total (assign 2, frame 2, history 3, partition 1, session 1,
+  kernel security 5, view 1, inbound 3, bulk 5, trace 2, browser 1, decoder 2).
 
 ## Verification
 
-`blood check crates/ae-kernel`, `blood test crates/ae-kernel` (26/26),
-`blood lint crates/ae-kernel` (0 findings), workspace `blood check`.
+`blood check crates/ae-kernel`, `blood test crates/ae-kernel` (28/28),
+`blood lint crates/ae-kernel` (0 errors/warnings; existing baseline advice only),
+workspace `blood check`.
 
 ## Remaining gaps (HOST-04/HOST-05/HOST-06/HOST-09a/HOST-12/SEC-04)
 
@@ -66,9 +83,18 @@ on unported SHM mapping, descriptor passing, async spare workers, and the
   the renderer; no peer integration harness/`peer_tests.rs`.
 - No kernel-owned POSIX SHM rings, view frame rings (`RingState`), view book
   wiring to renderer frames, or `append_frame`/ring damage presentation.
-- No sandboxed `ae-decoder`, `ae-gpu-proc`, `ae-storage-proc` services,
-  GPU service/surface contract 3, IOSurface/MTLSharedEvent, IndexedDB broker,
-  decoder request/response codecs, or storage process/session plumbing.
+- `DecoderService` runs an in-process decoder model with the real codecs and
+  the frozen wire codecs/crash counters; there is no OS-sandboxed
+  `ae-decoder` child, kernel-allocated POSIX SHM ring mapping, or
+  `SCM_RIGHTS` descriptor transport. `ae-gpu-proc`/`ae-storage-proc` services,
+  GPU surface contract 3, IOSurface/MTLSharedEvent, IndexedDB broker, and
+  storage process/session plumbing remain absent.
+- Frame rendering goes through the deterministic in-process `ae-page`/
+  `ae-runtime` model (including brokered font materialization); it does not
+  route `CreateView`/`LoadDocument`/`LoadDocumentShm`/`Eval`/`Tick`/`AttachFonts`
+  through a live renderer child or SHM frame rings. `load_in_frame` and
+  `eval_in_frame` therefore share the in-process model used by
+  `IsolatedSession.in_process_ipc`.
 - No kernel hang monitor (`poll_hangs`), pending request queue
   (`cancel_request`/`stop_frame`/`awaiting_cancel_ack`), renderer cancel
   thread/interrupt wiring, renderer reload/crash recovery beyond the existing
@@ -76,9 +102,8 @@ on unported SHM mapping, descriptor passing, async spare workers, and the
 - Handshake reads are blocking (no `HANDSHAKE_TIMEOUT` because the kernel
   public API keeps its original `needs` row without `std.sys.Clock`); no
   handshake timeout error path.
-- Full v6 page command set (`CreateView`, `LoadDocument`, `LoadDocumentShm`,
-  `Eval`, `Tick`, DOM/A11y/input commands, `BulkCommand` sealing) is not
-  routed by the kernel; `run_socket_renderer_worker` answers only lifecycle
-  messages and rejects page commands.
+- Full v6 page command routing is still absent from `RendererHandle` and
+  `run_socket_renderer_worker`: the worker answers only lifecycle messages, so
+  the page tests use the in-process frame model rather than child IPC.
 - `kernel-demo`, `gpu_surface_harness`, `renderer_interrupt`,
   `storage_process`, and peer integration tests are not ported.

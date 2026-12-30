@@ -1,0 +1,681 @@
+namespace ae.kernel
+
+// Deterministic in-process renderer model for frame loads, evaluations, and
+// brokered font materialization (`R03`).
+//
+// Blood adaptation: the Rust kernel routes `LoadDocument`/`Eval`/`AttachFonts`
+// through OS-sandboxed renderer children and shared-memory rings. Blood's
+// renderer package is a lifecycle protocol shell and the test harness cannot
+// spawn the Lua-in-Blood sidecar, so this model runs the real `ae-page` render
+// and `ae-runtime` script/layout pipeline in-process. Frame outcomes still
+// carry the upstream generation/sequence fields, and font bundles are parsed
+// from the frozen `AEFB` wire format and materialized as read-only host font
+// files for `@font-face` resolution.
+
+/// Frame geometry a host asks for.
+@derive(Copy, Eq)
+pub struct Extent {
+    /// Device pixel width.
+    pub width: u32
+    /// Device pixel height.
+    pub height: u32
+    /// Device scale in thousandths.
+    pub scale_milli: u32
+}
+
+/// Creates an extent.
+pub fn Extent.new(width: u32, height: u32, scale_milli: u32) -> Extent {
+    Extent { width: width, height: height, scale_milli: scale_milli }
+}
+
+/// One frame the kernel accepted and handed to a host for presentation.
+@derive(Eq)
+pub struct NavigationOutcome {
+    /// Frame that produced the pixels.
+    pub frame_id: ae.base.FrameId
+    /// Generation the pixels belong to.
+    pub view: ae.ipc.schema.generated.types.ViewId
+    /// Navigation the pixels answer.
+    pub nav: ae.ipc.schema.generated.types.NavId
+    /// Frame sequence within `(view, nav)`.
+    pub frame_seq: ae.ipc.schema.generated.types.FrameSeq
+    /// Producing child.
+    pub process_id: ae.base.ProcessId
+    /// Real OS pid of the producing child, when the endpoint is a process.
+    pub os_process_id: Option<u32>
+    /// Device pixel width.
+    pub width: u32
+    /// Device pixel height.
+    pub height: u32
+    /// Damage the child reported.
+    pub damage: ae.ipc.schema.generated.types.DamageRect
+    /// Pixel bytes handed to the host; the kernel held one copy.
+    pub copies: u64
+    /// DOM mutations the page's own scripts performed in the child.
+    pub dom_mutations: u32
+    /// Script failures the child recorded.
+    pub script_errors: u16
+    /// Load-through-first-frame microseconds, measured in the child.
+    pub child_elapsed_us: u64
+    /// Pixels.
+    pub pixels: Vec<u8>
+}
+
+/// Result of an expression evaluated inside a child.
+@derive(Eq)
+pub struct EvalOutcome {
+    /// The expression's string value.
+    pub value: str
+    /// DOM mutations the evaluation performed.
+    pub dom_mutations: u32
+    /// Frame the child produced because the document changed.
+    pub frame: Option<NavigationOutcome>
+}
+
+/// Internal rendered frame before generation/process metadata is attached.
+pub struct RenderedFrameData {
+    /// Device pixel width.
+    pub width: u32
+    /// Device pixel height.
+    pub height: u32
+    /// RGBA8 pixels.
+    pub pixels: Vec<u8>
+    /// Script errors reported by the document load.
+    pub script_errors: u16
+    /// Elapsed microseconds.
+    pub elapsed_us: u64
+}
+
+priv const FONT_BUNDLE_MAGIC: [u8; 4] = [65, 69, 70, 66]
+priv const FONT_BUNDLE_VERSION: u32 = 1
+priv const MAX_FONT_BUNDLE_FACES: u64 = 512
+priv const MAX_FONT_BUNDLE_BLOBS: u64 = 256
+
+priv struct FontFaceEntry {
+    family: str
+    weight: u16
+    italic: bool
+    blob_index: u64
+}
+
+pub struct FontMaterialization {
+    /// Temporary directory holding the materialized face blobs.
+    pub dir: str
+    /// CSS `@font-face` rules naming the materialized blobs.
+    pub css: str
+}
+
+struct AefbBundle {
+    faces: Vec<FontFaceEntry>,
+    blobs: Vec<Vec<u8>>
+}
+
+priv fn fb_u32(bytes: [u8], pos: u64) -> Option<(u32, u64)> {
+    if pos + 4 > bytes.len() {
+        return .None
+    }
+    let value = bytes[pos].to_u32()
+        | (bytes[pos + 1].to_u32() << 8)
+        | (bytes[pos + 2].to_u32() << 16)
+        | (bytes[pos + 3].to_u32() << 24)
+    .Some((value, pos + 4))
+}
+
+priv fn fb_utf8(bytes: [u8], pos: u64, len: u64) -> Option<(str, u64)> {
+    if pos + len > bytes.len() {
+        return .None
+    }
+    let text = std.text.from_utf8(bytes[pos..pos + len].to_vec()) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some((text, pos + len))
+}
+
+priv fn parse_aefb(bundle: [u8]) -> Option<AefbBundle> {
+    if bundle.len() < 16 {
+        return .None
+    }
+    if bundle[0] != FONT_BUNDLE_MAGIC[0]
+        || bundle[1] != FONT_BUNDLE_MAGIC[1]
+        || bundle[2] != FONT_BUNDLE_MAGIC[2]
+        || bundle[3] != FONT_BUNDLE_MAGIC[3]
+    {
+        return .None
+    }
+    let version = fb_u32(bundle, 4)?
+    if version.0 != FONT_BUNDLE_VERSION {
+        return .None
+    }
+    let face_count = fb_u32(bundle, version.1)?
+    let blob_count = fb_u32(bundle, face_count.1)?
+    if face_count.0.to_u64() > MAX_FONT_BUNDLE_FACES
+        || blob_count.0.to_u64() > MAX_FONT_BUNDLE_BLOBS
+    {
+        return .None
+    }
+    let faces = Vec.new<FontFaceEntry>()
+    let pos = blob_count.1
+    let face_index: u64 = 0
+    while face_index < face_count.0.to_u64() {
+        let family_len = fb_u32(bundle, pos)?
+        let family = fb_utf8(bundle, family_len.1, family_len.0.to_u64())?
+        let postscript_len = fb_u32(bundle, family.1)?
+        let _postscript = fb_utf8(bundle, postscript_len.1, postscript_len.0.to_u64())?
+        let after_names = postscript_len.1 + postscript_len.0.to_u64()
+        if after_names + 4 > bundle.len() {
+            return .None
+        }
+        let weight = bundle[after_names].to_u16() | (bundle[after_names + 1].to_u16() << 8)
+        if bundle[after_names + 2] > 1 {
+            return .None
+        }
+        let italic = bundle[after_names + 2] == 1
+        let blob_index = fb_u32(bundle, after_names + 4)?
+        if blob_index.0.to_u64() >= blob_count.0.to_u64() {
+            return .None
+        }
+        faces.push(FontFaceEntry {
+            family: family.0
+            weight: weight
+            italic: italic
+            blob_index: blob_index.0.to_u64()
+        })
+        pos = blob_index.1
+        face_index += 1
+    }
+    let blobs = Vec.new<Vec<u8>>()
+    let blob_index: u64 = 0
+    while blob_index < blob_count.0.to_u64() {
+        let length = fb_u32(bundle, pos)?
+        let end = length.1 + length.0.to_u64()
+        if end > bundle.len() {
+            return .None
+        }
+        blobs.push(bundle[length.1..end].to_vec())
+        pos = end
+        blob_index += 1
+    }
+    if pos != bundle.len() {
+        return .None
+    }
+    .Some(AefbBundle { faces: faces, blobs: blobs })
+}
+
+priv fn css_escape(value: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < value.len() {
+        let b = value.byte(at)
+        if b == 39 || b == 92 {
+            out.push("\\")
+        }
+        out.push(value[at..at + 1].clone())
+        at += 1
+    }
+    out
+}
+
+priv fn remove_dir_quiet(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn next_temp_dir(tag: str) -> Result<str, KernelError> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    let base = std.sys.temp_dir()
+    let now = std.sys.Clock.now()
+    let noff = now % 1_000_000_000
+    let dir = "${base}/ae-kernel-${tag}-${now}-${noff}"
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => return .Err(KernelError.Render("temp font directory failed"))
+    }
+    .Ok(dir)
+}
+
+/// Validates a packed `AEFB` font bundle without materializing files.
+///
+/// # Errors
+/// Returns [`KernelError.Render`] when a non-empty bundle fails the frozen wire
+/// format checks.
+pub fn validate_font_bundle(bundle: [u8]) -> Result<(), KernelError> {
+    if bundle.len() == 0 {
+        return .Ok(())
+    }
+    match parse_aefb(bundle) {
+        .Some(_) => .Ok(())
+        .None => .Err(KernelError.Render("malformed AEFB font bundle"))
+    }
+}
+
+/// Materializes a packed `AEFB` bundle into a private temporary directory and
+/// builds the matching `@font-face` rules.
+pub fn materialize_font_bundle(
+    bundle: [u8],
+) -> Result<Option<FontMaterialization>, KernelError> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    if bundle.len() == 0 {
+        return .Ok(Option.None)
+    }
+    let parsed = match parse_aefb(bundle) {
+        .Some(value) => value
+        .None => return .Err(KernelError.Render("malformed AEFB font bundle"))
+    }
+    if parsed.faces.len() == 0 {
+        return .Ok(Option.None)
+    }
+    let dir = match next_temp_dir("fonts") {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let written = Vec.new<u64>()
+    for i in 0..parsed.blobs.len() {
+        let blob_index = i
+        let referenced = false
+        for face_index in 0..parsed.faces.len() {
+            if parsed.faces[face_index].blob_index == blob_index {
+                referenced = true
+            }
+        }
+        if !referenced {
+            continue
+        }
+        let path = "${dir}/font-${blob_index}.bin"
+        std.sys.Fs.write(path, parsed.blobs[i].clone()) catch {
+            std.sys.IoError { .. } => {
+                let _ = remove_dir_quiet(dir)
+                return .Err(KernelError.Render("temp font write failed"))
+            }
+        }
+        written.push(blob_index)
+    }
+    let css: str = ""
+    for face in parsed.faces {
+        let exists = written.contains(face.blob_index)
+        if !exists {
+            continue
+        }
+        css.push("@font-face{font-family:'")
+        css.push(css_escape(face.family))
+        css.push("';src:url('font-")
+        std.text.push_u64(mut css, face.blob_index)
+        css.push(".bin');font-weight:")
+        std.text.push_u64(mut css, face.weight.to_u64())
+        css.push(";font-style:")
+        if face.italic {
+            css.push("italic")
+        } else {
+            css.push("normal")
+        }
+        css.push(";}")
+    }
+    if css.is_empty() {
+        remove_dir_quiet(dir)
+        return .Ok(Option.None)
+    }
+    .Ok(Option.Some(FontMaterialization { dir: dir, css: css }))
+}
+
+priv fn inject_font_css(html: str, css: str) -> str {
+    let style = "<style>${css}</style>"
+    let lower = std.text.ascii_lower_str(html)
+    if lower.starts_with("<!doctype") {
+        let end: u64 = 0
+        let at: u64 = 0
+        while at < html.len() {
+            if html.byte(at) == 62 {
+                end = at + 1
+                break
+            }
+            at += 1
+        }
+        if end > 0 {
+            let out: str = html[0..end].clone()
+            out.push(style)
+            out.push(html[end..html.len()].clone())
+            return out
+        }
+    }
+    let out: str = style
+    out.push(html)
+    out
+}
+
+priv fn frame_options(extent: Extent) -> ae.page.RenderOptions {
+    let scale = if extent.scale_milli == 0 {
+        1.0
+    } else {
+        extent.scale_milli.to_f64() / 1000.0
+    }
+    let css_width = extent.width.to_f64() / scale
+    let css_height = extent.height.to_f64() / scale
+    let options = ae.page.RenderOptions.new(css_width)
+    options.viewport_height = css_height
+    options.background = ae.raster.LinearColor.TRANSPARENT
+    options.scroll = Option.Some((0, 0))
+    options.system_fonts = false
+    options.canvas_covers_viewport = false
+    options.device_scale = scale
+    options
+}
+
+/// Renders `html` for a frame at `extent` through the real page pipeline.
+pub fn render_frame_document(
+    html: str,
+    extent: Extent,
+    font_bundle: [u8],
+) -> Result<RenderedFrameData, KernelError> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+    std.sys.Env,
+} {
+    let started = std.sys.Clock.now()
+    let materialized = match materialize_font_bundle(font_bundle) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let options = frame_options(extent)
+    let effective_html = match materialized {
+        .Some(fonts) => {
+            options.document_dir = Option.Some(fonts.dir.clone())
+            inject_font_css(html, fonts.css)
+        }
+        .None => html.clone()
+    }
+    let rendered = ae.page.render_html(effective_html, options)
+    match materialized {
+        .Some(fonts) => {
+            let _ = remove_dir_quiet(fonts.dir)
+        }
+        .None => {}
+    }
+    let page = match rendered {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    let script_errors = if page.diagnostics.script_errors > 65535 {
+        65535
+    } else {
+        page.diagnostics.script_errors.to_u16()
+    }
+    let image = match ae.codec.decode_png(page.png) {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    let finished = std.sys.Clock.now()
+    let elapsed = if finished > started { finished - started } else { 1 }
+    .Ok(RenderedFrameData {
+        width: image.width()
+        height: image.height()
+        pixels: image.rgba().to_vec()
+        script_errors: script_errors
+        elapsed_us: elapsed / 1000
+    })
+}
+
+/// Builds a live window with the document parsed and its classic scripts run,
+/// retaining the realm for later `eval_in_frame` calls.
+pub fn create_frame_window(
+    html: str,
+    url: str,
+    extent: Extent,
+    font_bundle: [u8],
+) -> Result<ae.runtime.WindowProxy, KernelError> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+    std.sys.Env,
+} {
+    let first = create_frame_window_pass(html, url, extent, font_bundle, "")?
+    let lower = std.text.ascii_lower_str(html)
+    if !lower.contains("<script") {
+        return .Ok(first)
+    }
+    let css = collect_live_css_text(mut first)
+    if css.is_empty() {
+        return .Ok(first)
+    }
+    ae.runtime.WindowProxy.release(move first)
+    create_frame_window_pass(html, url, extent, font_bundle, css)
+}
+
+priv fn collect_live_css_text(mut window: ae.runtime.WindowProxy) -> str {
+    let script = "(function(){try{var o=[];for(var i=0;i<document.styleSheets.length;i++){var s=document.styleSheets[i];var t=String(s.cssText||'');if(t){o.push(t);}}var a=document.adoptedStyleSheets;if(a){for(var j=0;j<a.length;j++){o.push(String(a[j].cssText||''));}}return o.join('\\n');}catch(e){return '';}})()"
+    match window.eval(script) {
+        .Ok(value) => value.value
+        .Err(_) => ""
+    }
+}
+
+priv fn create_frame_window_pass(
+    html: str,
+    url: str,
+    extent: Extent,
+    font_bundle: [u8],
+    extra_css: str,
+) -> Result<ae.runtime.WindowProxy, KernelError> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+    std.sys.Env,
+} {
+    let materialized = match materialize_font_bundle(font_bundle) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let options = frame_options(extent)
+    let css = match materialized.clone() {
+        .Some(fonts) => {
+            options.document_dir = Option.Some(fonts.dir.clone())
+            if extra_css.is_empty() {
+                fonts.css.clone()
+            } else {
+                let combined = fonts.css.clone()
+                combined.push(extra_css)
+                combined
+            }
+        }
+        .None => extra_css.clone()
+    }
+    let effective_html = if css.is_empty() {
+        html.clone()
+    } else {
+        inject_font_css(html, css)
+    }
+    let window = match ae.runtime.WindowProxy.new() {
+        .Ok(value) => value
+        .Err(error) => {
+            match materialized {
+                .Some(fonts) => {
+            let _ = remove_dir_quiet(fonts.dir)
+        }
+                .None => {}
+            }
+            return .Err(KernelError.Render(std.text.show(error)))
+        }
+    }
+    let setup = setup_live_window(mut window, effective_html, url, options)
+    match materialized {
+        .Some(fonts) => {
+            let _ = remove_dir_quiet(fonts.dir)
+        }
+        .None => {}
+    }
+    match setup {
+        .Ok(_) => .Ok(window)
+        .Err(error) => {
+            ae.runtime.WindowProxy.release(move window)
+            .Err(error)
+        }
+    }
+}
+
+priv fn setup_live_window(
+    mut window: ae.runtime.WindowProxy,
+    html: str,
+    url: str,
+    options: ae.page.RenderOptions,
+) -> Result<(), KernelError> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+} {
+    match window.install_dom_with_view(ae.page.runtime_view_for(options)) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    match window.set_url_base(url) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    match window.set_document_html(html) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    match window.install_script_fetch_bridge() {
+        .Ok(_) => {}
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    let loader = match ae.page.open_loader(options) {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    let preload = Map.new<str, ae.runtime.ClassicScriptLoad>()
+    match ae.page.run_window_scripts(mut window, options, mut preload, mut loader) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    .Ok(())
+}
+
+priv fn document_html_snapshot(mut window: ae.runtime.WindowProxy) -> str {
+    let outcome = window.dom.with_primary_document { document =>
+        document.outer_html(document.root())
+    }
+    match outcome {
+        .Ok(html) => html
+        .Err(_) => ""
+    }
+}
+
+priv fn realm_adopted_sheets(mut window: ae.runtime.WindowProxy) -> Option<ae.runtime.AdoptedSheetMap> {
+    let script = "(function(){try{var a=document.adoptedStyleSheets;if(!a||a.length===0)return '';var o=[];for(var i=0;i<a.length;i++){o.push(String(a[i].cssText||''));}return o.join('@@AE_SHEET@@');}catch(e){return '';}})()"
+    let outcome = match window.eval(script) {
+        .Ok(value) => value
+        .Err(_) => return Option.None
+    }
+    if outcome.value.is_empty() {
+        return Option.None
+    }
+    let sheets = Vec.new<ae.css.Stylesheet>()
+    for part in outcome.value.split("@@AE_SHEET@@") {
+        if !part.trim().is_empty() {
+            sheets.push(ae.css.Stylesheet.parse(part))
+        }
+    }
+    let map = ae.runtime.AdoptedSheetMap.new()
+    let key: Option<ae.base.NodeSlot> = Option.None
+    map.insert(key, sheets)
+    Option.Some(map)
+}
+
+/// Evaluates `expr` in a live frame window and repaints if the DOM changed.
+pub fn eval_frame_window(
+    mut window: ae.runtime.WindowProxy,
+    expr: str,
+    extent: Extent,
+    font_bundle: [u8],
+) -> Result<(str, u32, Option<RenderedFrameData>), KernelError> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+    std.sys.Env,
+} {
+    let before = document_html_snapshot(mut window)
+    let outcome = match window.eval(expr) {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    let after = document_html_snapshot(mut window)
+    if before == after {
+        return .Ok((outcome.value, 0, Option.None))
+    }
+    let cloned = window.dom.with_primary_document { document =>
+        document.clone_document(true)
+    }
+    let document = match cloned {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Render(std.text.show(error)))
+    }
+    let materialized = match materialize_font_bundle(font_bundle) {
+        .Ok(value) => value
+        .Err(error) => {
+            ae.dom.Document.close(move document)
+            return .Err(error)
+        }
+    }
+    let options = frame_options(extent)
+    match materialized {
+        .Some(fonts) => options.document_dir = Option.Some(fonts.dir.clone())
+        .None => {}
+    }
+    let cssom = window.dom.primary_cssom_state()
+    options.cssom_overrides = cssom.0
+    options.adopted_sheets = cssom.1
+    match realm_adopted_sheets(mut window) {
+        .Some(adopted) => {
+            options.adopted_sheets = adopted
+        }
+        .None => {}
+    }
+    let rendered = ae.page.render_live_document_view(mut document, options)
+    match materialized {
+        .Some(fonts) => {
+            let _ = remove_dir_quiet(fonts.dir)
+        }
+        .None => {}
+    }
+    match rendered {
+        .Ok(live) => {
+            let image = live.image
+            .Ok((
+                outcome.value,
+                1,
+                Option.Some(RenderedFrameData {
+                    width: image.width
+                    height: image.height
+                    pixels: image.pixels
+                    script_errors: 0
+                    elapsed_us: 0
+                }),
+            ))
+        }
+        .Err(error) => .Err(KernelError.Render(std.text.show(error)))
+    }
+}
+
+/// Releases a stored live frame window.
+pub fn release_frame_window(move window: Option<ae.runtime.WindowProxy>) {
+    match move window {
+        .Some(value) => ae.runtime.WindowProxy.release(move value)
+        .None => {}
+    }
+}
