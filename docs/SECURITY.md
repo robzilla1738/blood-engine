@@ -17,7 +17,7 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (4,361 passed, 0 failed, 3 skipped at the
+- `blood check` and `blood test` (4,409 passed, 0 failed, 3 skipped at the
   recorded snapshot) verify the ported API surface and ported test suite.
   `blood test fuzz --fuzz 8` runs 20 seeded fuzz targets for 8 cases each and
   skips 56 non-seeded tests; it is a local determinism/totality check, not a
@@ -46,19 +46,22 @@ architecture, not a certified implementation.
   resumption/session-ticket storage and a 0-RTT early-data key schedule with
   TCP ticket APIs and HTTP/1.1 early request retry fallback, IDNA/punycode host
   matching, RSA-PSS inference/SPKI restrictions, and exact civil-time validity
-  bounds. Explicit loopback OCSP/CRL fetch helpers and explicit `ServerConfig`
-  refresh helpers were added, and an opt-in macOS `KeychainFfi` bridge
-  (`keychain_bridge.c`) provides keychain-backed PEM bundle adapters. However
-  the crypto/TLS stack is **unaudited**, has no external interoperability
-  tests, and has the specific gaps in
-  [PARITY.md](PARITY.md#networking-ae-net): default `client_config` is
+  bounds. Explicit loopback OCSP/CRL fetch helpers, T114 `_with_config`
+  fetch/plan helpers accepting a caller `ClientConfig` (pinned verifier or
+  explicit trust roots, loopback accept/reject tested), an OCSP request nonce
+  extension encoding, explicit `ServerConfig` refresh helpers, and an opt-in
+  macOS `KeychainFfi` bridge (`keychain_bridge.c`) providing keychain-backed
+  PEM bundle adapters were added. However the crypto/TLS stack is
+  **unaudited**, has no external interoperability tests, and has the specific
+  gaps in [PARITY.md](PARITY.md#networking-ae-net): default `client_config` is
   structural-only (not trust-anchor authentication), the default login-keychain
   path is live-unverified and non-macOS keychains are stubs returning
   `Unavailable`, revocation remains snapshot-based with explicit refresh
   helpers (no in-handshake fetch, background scheduler, or arbitrary
-  function-pointer callbacks; OCSP requests carry no nonce/requestorName; the
-  revocation fetch loopback tests are cleartext HTTP using the default
-  structural verifier), HTTP/2 0-RTT is not attempted, and key material is not
+  function-pointer callbacks; the refresh plan lacks a per-plan TLS config
+  field; default fetch helpers still use structural TLS checks; OCSP requests
+  encode a nonce but have no `requestorName` and do not verify response nonce
+  echo/freshness), HTTP/2 0-RTT is not attempted, and key material is not
   automatically zeroized (explicit helpers only). Do not send secrets over an
   `https://` fetch in Blood Engine or rely on its transport for confidentiality
   or integrity.
@@ -88,13 +91,16 @@ architecture, not a certified implementation.
   as unaudited experimental code.
 - **Encrypted DNS transports are loopback-tested experimental code.** DoH
   (HTTP/1.1 POST/GET, gzip/deflate `Content-Encoding`, opt-in HTTP/2 via
-  `HttpClient`), DoT (with a connection-reuse helper), and DoQ (protected QUIC
-  with address failover) are implemented with EDNS(0) OPT helpers and an
-  opt-in retry policy, but have no system-resolver integration, no DNSSEC or
-  TSIG, no EDNS COOKIE/ECS policy, no HTTP/3 DoH or proxy support, default
-  `resolve_with` remains single-attempt with a new connection per query for
-  HTTP/1.1 DoH and DoT, and only loopback tests against the in-crate stacks
-  exist. No external DNS/TLS/QUIC endpoint was contacted.
+  `HttpClient`, and opt-in HTTP/3 over protected QUIC with loopback GET and
+  pinned-config POST), DoT (with a connection-reuse helper), and DoQ (protected
+  QUIC with address failover) are implemented with EDNS(0) OPT helpers and an
+  opt-in retry policy, but EDNS(0) OPT helpers remain manual, there is no
+  system-resolver integration, no DNSSEC or TSIG, no EDNS COOKIE/ECS policy,
+  and no proxy support; default `resolve_with` remains single-attempt with a
+  new connection per query for HTTP/1.1 DoH and default DoT, DoT reuse is
+  opt-in with no session-resumption test, DoQ has no 0-RTT/resumption or retry
+  tokens, retry is same-transport only, and only loopback tests against the
+  in-crate stacks exist. No external DNS/TLS/QUIC endpoint was contacted.
 - **HTTP/2 and HTTP/3 wire codecs are clean-room ports** with validation and
   limits, but have not been audited against hostile peers; the same applies to
   TLS, X.509, QUIC, and the encrypted DNS transports. Client timeouts exist to
@@ -259,35 +265,45 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (190 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (197 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
-  import/deferred and source-phase modules/data maps, `import.meta.resolve`, a
-  WebAssembly JS API with externref globals/values, broad WebCrypto (including
+  import/deferred namespaces, source-phase imports and `import.source` for
+  `<module source>` plus JSON/text/bytes module source objects, data maps,
+  `import.meta.resolve`, a WebAssembly JS API with `WebAssembly.Tag` tag
+  imports/exports, externref globals/values, externref `Table` JS
+  `get`/`set`/`grow` and imported table bridging, broad WebCrypto (including
   AES-GCM/CBC/CTR/RSA-OAEP and AES-KW wrapping and secret/public/private JWK
   export metadata), Intl/Temporal with named-zone DST rules and
   DurationFormat/RelativeTimeFormat `formatToParts` and extended Segmenter
-  rules, the T87 arena DOM platform (nodes, selectors, events, observers,
+  rules, the T87/T109 arena DOM platform (nodes, selectors, events, observers,
   forms, canvas 2D, CSSOM inline/sheets, Range/Selection, DOMParser/
-  XMLSerializer, FileReader shell, shadow roots, customElements lifecycle,
-  TreeWalker/NodeIterator/NodeFilter/DOMRect, `Element.animate` style sampling,
-  named window props), `Blob`/`File`, streams with byte/BYOB readers and
-  writable backpressure, `Headers`/`Request`/`Response`/`fetch` objects, Web
-  Animations basics, `EventTarget`, `window`/`self`/`frames` aliases, explicit
-  WeakRef/FinalizationRegistry sweeps, and ShadowRealm. Remaining gaps include
-  layout-backed synchronous geometry/cascade (`getBoundingClientRect` zero
-  rect, `getClientRects`/`offset*`/`client*` zero/empty, `getComputedStyle`
-  inline/UA only, `elementFromPoint` null, `document.fonts` immediate), shell
-  animation cascade/transition events into JS, customized built-in elements,
+  XMLSerializer, FileReader shell, shadow roots, customElements lifecycle
+  including customized built-in `extends`/parser `is` and form-associated
+  `ElementInternals` basics, TreeWalker/NodeIterator/NodeFilter/DOMRect,
+  `Element.animate` style sampling, named window props), `Blob`/`File`, streams
+  with byte/BYOB readers and writable backpressure, `Headers`/`Request`/
+  `Response`/`fetch` objects, Web Animations basics, `EventTarget`,
+  `window`/`self`/`frames` aliases, explicit WeakRef/FinalizationRegistry
+  sweeps, and ShadowRealm with a separate intrinsic set and realm switching.
+  Remaining gaps include layout-backed synchronous geometry/cascade
+  (`getBoundingClientRect` zero rect, `getClientRects`/`offset*`/`client*`
+  zero/empty, `getComputedStyle` inline/UA only, `elementFromPoint` null,
+  `document.fonts` immediate), shell animation cascade/transition events into
+  JS, full form submission/state callbacks, `ElementInternals` ARIA
+  reflection, scoped registries and full custom-element reaction timing,
   stateful host trait objects not retained (snapshot sync used instead; fetch
   is a stateless function pointer), some exotic stream edges, WebAssembly
   imported JS callbacks rejected and per-call instance replay without
-  persistent unexported state (externref table values and tags not bridged),
-  deterministic per-realm crypto randomness, deterministic English/Western
-  Intl/Temporal subset with legacy accessor leniency, weak sweeps not
-  reclaiming arena cells, metadata-only JIT/GC hooks, and shared-intrinsics
-  ShadowRealm. Do not rely on incomplete features for isolation or correctness.
+  persistent unexported state/start replay/module-defined tag identity replay
+  (`WebAssembly.Exception` absent; exported-only externref table writes cannot
+  be injected), deterministic per-realm crypto randomness and storage-limited
+  RSA key parameters, deterministic English/Western Intl/Temporal subset with
+  legacy accessor leniency, weak sweeps not reclaiming arena cells,
+  metadata-only JIT/GC hooks, `eval('import.meta')` parser SyntaxError, and
+  limited ShadowRealm `importValue` breadth. Do not rely on incomplete features
+  for isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
   treated as executing trusted/controlled test scripts. There is no moving-GC/
   JIT deopt security model, and missing host retention is not a security

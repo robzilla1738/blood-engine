@@ -20,7 +20,7 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    API gains an FFI `needs` row (as `ae-gpu`'s portable `Device` did with
    `MetalFfi`), also propagate `allow_ffi: true` to every workspace consumer
    and provide the service in their test/`main` roots. The current tree has
-   967 `.blood` files (735,655 lines) across 54 crate packages and four
+   971 `.blood` files (741,590 lines) across 54 crate packages and four
    ancillary packages.
 3. **Preserve public API and semantics.** Keep public type, constant, error
    variant, and function names. Map Rust constructs to Blood equivalents
@@ -117,8 +117,8 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
   (`ae-url` IdnaTestV2, urltestdata, and percent-encoding rows; `ae-text`
   generated font fixtures under `testdata/fonts/`). Keep package-attached
   numeric test counts in docs equal to non-skipped source `test "..."`
-  declarations; `xtask status` audits those claims (active T97 may change
-  `ae-testing`/shell counts).
+  declarations; `xtask status` audits those claims (refresh package counts in
+  docs after test count changes).
 - **Fuzz-seeded totality tests:** for byte-oriented decoders/parsers, add a
   deterministic totality test plus a `(seed: u64, mut t: std.Tape)` test where
   the fuzz package covers that surface. Keep the `fuzz` package manifest

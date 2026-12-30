@@ -13,7 +13,7 @@ reference limits carry over unless noted here.
 
 ## ae-js-vm: the partial crate
 
-`ae-js-vm` (`ae.js.vm`, 190 tests) is the only crate marked **Partial**. It
+`ae-js-vm` (`ae.js.vm`, 197 tests) is the only crate marked **Partial**. It
 replaces Rust's NaN-boxed values and moving GC cells with a typed `JsValue`
 enum and `Vec` arenas, and uses explicit `fails` values instead of panics. The
 full module map is in
@@ -83,16 +83,20 @@ full module map is in
   `prepare_graph_with_data`), `with { type }` attributes, `import defer * as ns`
   and dynamic `import.defer()` lazy `[object Deferred Module]` namespaces
   (evaluate on get/has/descriptor access, re-export chains, shared evaluation
-  errors), and source-phase `<module source>` imports returning cached
-  `%AbstractModuleSource%` instances (host `$262.AbstractModuleSource` preferred,
-  internal `[object ModuleSource]` fallback); dynamic `import.source` supports
-  `<module source>` only.
+  errors), and source-phase imports/`import.source` for `<module source>` plus
+  JSON/text/bytes module records returning cached `%AbstractModuleSource%`
+  objects (host `$262.AbstractModuleSource` preferred, internal
+  `[object ModuleSource]` fallback); ordinary source-text modules still reject
+  source-phase imports.
 - **WebAssembly JS API:** `WebAssembly.validate/compile/instantiate`, `Module`
   exports/imports/customSections, `Instance` exports with JS↔Wasm conversions,
-  `Memory` buffer/grow, `Table`, `Global`, imported memory/table/global/function
-  linking, non-null `externref` globals/values and externref import/export
-  through a per-realm intern table, `CompileError`/`LinkError`/`RuntimeError`,
-  and promise APIs over `ae-wasm`.
+  `Memory` buffer/grow, `Table`, `Global`, `Tag` (`type()` and tag imports/
+  exports with declared-type validation), imported memory/table/global/function/
+  tag linking, non-null `externref` globals/values and externref import/export
+  through a per-realm intern table, externref `Table` JS `get`/`set`/`grow`/
+  default values with canonical per-table slots bridged into replayed instances
+  as `ExternTable` imports, `CompileError`/`LinkError`/`RuntimeError`, and
+  promise APIs over `ae-wasm`.
 - **WebCrypto:** brand-checked `crypto`/`crypto.subtle` over
   `ae.storage.crypto`: SHA-1/256/384/512 digest, HMAC, AES-GCM/CBC/CTR/KW,
   HKDF/PBKDF2, ECDSA P-256/P-384/P-521, ECDH, RSA-OAEP/PSS/PKCS1_v1_5,
@@ -128,9 +132,9 @@ full module map is in
   `requestAnimationFrame`/`cancelAnimationFrame`, `Array[Symbol.species]` and
   array copy-with methods, `WeakRef`/`FinalizationRegistry` (with explicit
   mark/sweep clearing unreachable WeakRef targets and invoking cleanup
-  callbacks), `Blob`/`File`, and `ShadowRealm` (persistent inner global,
-  wrapped-callable boundary, `importValue` over host loader or module source
-  data map).
+  callbacks), `Blob`/`File`, and `ShadowRealm` (persistent inner global, separate
+  per-realm intrinsic set and realm switching, wrapped-callable boundary,
+  `importValue` over host loader or module source data map).
 - **Streams, fetch objects, and Web Animations basics:** pure-arena
   `ReadableStream`/`WritableStream`/`TransformStream`, default controllers/
   readers/writers, queuing strategies (`highWaterMark`/`size`), enqueue/close/
@@ -164,7 +168,9 @@ full module map is in
   stylesheet objects, `Range`/`Selection`, canvas 2D pixels and
   `CanvasRenderingContext2D`, FileReader shell, customElements registry with
   scripted `new` construction, definition upgrades, `observedAttributes` and
-  connected/disconnected/attributeChanged callbacks, shadow roots, named window
+  connected/disconnected/attributeChanged callbacks, customized built-in
+  elements (`extends`, parser `is`, upgrades), form-associated custom element
+  basics with `ElementInternals`, shadow roots, named window
   properties, `NodeFilter`/`TreeWalker`/`NodeIterator`, `DOMRect`/
   `DOMRectReadOnly` constructors/`fromRect`/accessors/`toJSON` and branded
   `getBoundingClientRect()`, and `Element.animate`/`getAnimations` style
@@ -184,11 +190,12 @@ These are calls that fail or surfaces that are absent rather than fake stubs:
 - **Async/microtask edges:** async iteration disposal now awaits the promise
   returned by `return()`; direct TLA rejection and generator returns are
   exercised; `queueMicrotask` continuation ordering is FIFO as implemented.
-- **Module edge cases:** source-phase imports reject everything except
-  `<module source>`; dynamic `import.source` supports `<module source>` only;
-  module data maps and `prepare_graph_with_data` are exposed on `Realm`, but
-  the Rust `ae-testing` test262 executor has not yet been rewired to call them
-  (active T97); `eval('import.meta')` remains a parser SyntaxError.
+- **Module edge cases:** source-phase imports/`import.source` support
+  `<module source>` plus JSON/text/bytes module records via the module data
+  maps; ordinary source-text modules reject source-phase imports. Module data
+  maps/`prepare_graph_with_data` are exposed on `Realm`, and T97 wired
+  `ae-testing`'s test262 executor to preload bytes/text/JSON module data through
+  them. `eval('import.meta')` remains a parser SyntaxError.
 - **Proxy invariant checking:** invariants are enforced for the common traps;
   proxy-of-proxy forwarding and revoked-proxy `TypeError` paths are covered for
   common operations, while some exotic target descriptor corner cases remain
@@ -198,10 +205,16 @@ These are calls that fail or surfaces that are absent rather than fake stubs:
   cannot be stored in a `std.hot` box because it holds `HostFunc` closures, so
   instance execution is replayed per call with canonical shared memory/table/
   global state synced — unexported/internal module state does not persist and
-  start functions re-run on replay; externref globals/values are bridged through
-  a per-realm intern table, but externref `Table` values and tag imports/exports
-  are not bridged; externrefs are interned by value identity and not traced/
-  swept with the arena.
+  start functions re-run on replay. Tag imports/exports are bridged through
+  `WebAssembly.Tag` with shared linked identities and declared-type validation,
+  but module-defined tag identities are regenerated on replay and
+  `WebAssembly.Exception` construction/trapping is not exposed. Externref
+  globals/values and externref `Table` JS `get`/`set`/`grow`/defaults are
+  bridged through a per-realm intern table and canonical per-table slots
+  (exported imported externref tables sync back after calls; JS writes to an
+  exported-only externref table cannot be injected into a fresh replay
+  instance); externrefs are interned by value identity and not traced/swept
+  with the arena.
 - **WebCrypto:** default per-realm CSPRNG is deterministically seeded from realm
   state because `std.sys.Random` capabilities cannot be propagated through
   `call_crypto_native`; embedders/tests can seed with
@@ -256,10 +269,12 @@ These are calls that fail or surfaces that are absent rather than fake stubs:
     declarations only, `elementFromPoint` returns `null`, `document.fonts`
     resolves immediately without host face-loading settlement); shell animation
     cascade and transition/animation event dispatch into JS; customized built-in
-    elements (`extends`); stateful `DomHost`/`ConsoleHost`/`WebStorageHost`
-    trait delivery (snapshot sync is used instead). `Blob`/`File` are
-    implemented standalone. A DOM host trait-object bridge is not feasible
-    without a larger API redesign.
+    elements (`extends`) and form-associated basics are supported, but full form
+    submission/state callbacks, `ElementInternals` ARIA reflection, scoped
+    registries, and full custom-element reaction timing remain partial;
+    stateful `DomHost`/`ConsoleHost`/`WebStorageHost` trait delivery (snapshot
+    sync is used instead). `Blob`/`File` are implemented standalone. A DOM host
+    trait-object bridge is not feasible without a larger API redesign.
 - **Array edges:** `ArraySpeciesCreate` is applied by `map`/`filter`/`slice`/
   `splice`/`concat`/`flat`/`flatMap`; `toSpliced`/`toSorted`/`copyWithin`/
   `toReversed`/`with` exist with generic array-like handling; extended-length
@@ -267,10 +282,12 @@ These are calls that fail or surfaces that are absent rather than fake stubs:
 - **JIT/GC:** tiering hooks remain metadata-only; `Realm.collect_*` sweep weak
   references but do not reclaim arena cells, and the Rust crate's moving-GC/
   safepoint/deopt tests are not ported.
-- **ShadowRealm:** uses a persistent alternate global environment sharing the
-  caller's intrinsic prototypes rather than a completely separate intrinsic
-  set; `importValue` supports source modules over the host loader or module
-  source data map and rejects unsupported module types.
+- **ShadowRealm:** each realm now bootstraps a separate intrinsic prototype and
+  constructor set (with shared well-known/registered symbols) and switches it on
+  evaluate and wrapped calls; module `importValue` supports source modules over
+  the host loader or module source data map and rejects unsupported module types
+  (JSON/text/bytes source-phase modules and host `$262` module source hooks
+  remain outside `importValue`).
 - **Strings:** strings are UTF-8 `str`; lone UTF-16 surrogates render as U+FFFD
   outside sentinel-storage tests.
 
@@ -305,22 +322,26 @@ T87's `ae.runtime.dom_sync` bridge closed the largest DOM-global gap:
   Remaining limits are layout-backed script geometry, fetch host transport,
   and full WAAPI/custom-element upgrade reactions.
 - `ae-shell-headless` runs scripts against the live document (T87 unblocked 10
-  tests) and pumps trusted load events; remaining script gaps are layout-backed
-  geometry/cascade `getComputedStyle`, `document.fonts` settlement, shell
-  `Element.animate` cascade effects, script `fetch()` transport, dynamic
-  external script loader, nested `iframe`/`object`, sequential prefetch,
-  `@color-profile`, and corpus-dependent tests. Its `serve` still reads stdin
-  to EOF before replying, uses `WindowProxy.eval` instead of the Rust CDP
-  `Embed` session, and resolves unbound identifiers as `undefined` (the CLI
-  rejection test uses a syntax error).
+  tests; T97 ported script `fetch()` through `OpenedLoader`/`NetLoader`,
+  dynamic external classic script loading, nested static `iframe`/`object`
+  child viewport rasterization, Selection/network/WPT fixtures, top-sites and
+  daily-driver tests, closed shadow-root paint with host-side
+  `elementFromPoint`, serve-stdin/binary CLI cases, and byte-exact goldens) and
+  pumps trusted load events. Its `serve` still uses `WindowProxy.eval` instead
+  of the Rust CDP `Embed` session; remaining script gaps are layout-backed
+  geometry/cascade `getComputedStyle` and font settlement (`font_ready`,
+  `list_image`), live external network `example_domain_renders_a_png`,
+  concurrent prefetch, parent-to-child `contentWindow`/`contentDocument`
+  mutation and nested-frame `onload` crossing realms, scripted
+  `web_animation`, the golden-regenerate helper, and `@color-profile`.
 - `ae-testing` runners execute real scripts and publish honest
   `ERROR`/`UNSUPPORTED` rows for missing surfaces. Curated WPT DOM fixtures
   report 18 PASS / 3 FAIL / 2 UNSUPPORTED (only Worker/WebSocket absent);
   corpus `fetch()` remains host-lexical because the stateful `FetchHost` cannot
   capture `std.sys.Fs`. Its WPT DOM prelude still evaluates a `var`→`let` copy
-  as a workaround for arena function-local `var` behavior. Active T97 is
-  rewiring the test262 executor to the module data-map APIs and updating
-  counts.
+  as a workaround for arena function-local `var` behavior. T97 wired the
+  test262 module data-map APIs (bytes/text/JSON module preload through the host
+  loader) and cooperative agent-execution/Atomics fallbacks.
 
 ## JavaScript pipeline beyond the VM
 
@@ -371,7 +392,7 @@ T87's `ae.runtime.dom_sync` bridge closed the largest DOM-global gap:
 
 ## Networking (`ae-net`)
 
-The HTTP/transport stack is clean-room Blood (**317 tests**; see
+The HTTP/transport stack is clean-room Blood (**322 tests**; see
 [`../crates/ae-net/PORT_STATUS.md`](../crates/ae-net/PORT_STATUS.md)):
 
 - **HTTP/1.1:** message model, incremental parser, chunked coding, header/body
@@ -387,8 +408,9 @@ The HTTP/transport stack is clean-room Blood (**317 tests**; see
   consumption, push-to-cache, and Alt-Svc upgrade/fallback.
 - **DNS:** clean-room wire codec (A/AAAA queries, compression-pointer loop and
   depth limits, TCP fallback), EDNS(0) OPT helpers, and encrypted resolver
-  transports DoH (POST/GET/gzip-deflate/opt-in HTTP/2), DoT (reuse helper),
-  and DoQ (address failover), plus an opt-in bounded retry policy.
+  transports DoH (POST/GET/gzip-deflate/opt-in HTTP/2/opt-in HTTP/3 over
+  protected QUIC), DoT (reuse helper), and DoQ (address failover), plus an
+  opt-in bounded retry policy.
 - **Client helpers:** cache, cookies, HSTS, proxy, reputation, user agent,
   partitions, redirect modes, per-stage wall-clock `Timeouts`, H2 header
   filtering, loopback tests with scripted servers, WPT fetch rows, and HTTP/3
@@ -433,10 +455,13 @@ The HTTP/transport stack is clean-room Blood (**317 tests**; see
   `ServerConfig.with_client_auth_revocation_material`/
   `with_client_auth_revoked_serials` hooks and explicit refresh/clear helpers;
   `x509_fetch_crl`/`x509_fetch_ocsp` and refresh-plan helpers loopback-test
-  live-shaped fetches. Explicit zeroization helpers exist
-  (`tls_zeroize_bytes`, `tls_zeroize_byte_vecs`, ticket-store zeroize).
-  Opt-in macOS `KeychainFfi`/`KeychainProvider` helpers expose PEM bundle
-  storage/loading with isolated-keychain live verification only.
+  live-shaped fetches; T114 adds `_with_config` variants accepting a caller
+  `ClientConfig` (pinned verifier or explicit trust roots, HTTPS accept/reject
+  loopback tested) and an OCSP request nonce extension encoding. Explicit
+  zeroization helpers exist (`tls_zeroize_bytes`, `tls_zeroize_byte_vecs`,
+  ticket-store zeroize). Opt-in macOS `KeychainFfi`/`KeychainProvider` helpers
+  expose PEM bundle storage/loading with isolated-keychain live verification
+  only.
 - **QUIC:** protected packet layer (Initial/0-RTT/Handshake/1-RTT key
   derivation, AES and ChaCha20 AEAD, header protection, packet-number coding,
   Retry integrity, version negotiation, coalescing, frame codecs, CRYPTO
@@ -483,13 +508,17 @@ The HTTP/transport stack is clean-room Blood (**317 tests**; see
     Linux/Windows stores are unverified or stubbed (`Unavailable`). The
     workspace does not grant `allow_ffi` on `ae-net` edges, so in-tree tests
     cannot provide `KeychainFfi`; callers must add the grant/symbols/provide.
-  - `ServerConfig` revocation is snapshot-based with explicit refresh helpers
-    and loopback-cleartext `x509_fetch_*` helpers; no arbitrary function-
-    pointer callbacks (function types are not `Portable`), no in-handshake
-    fetch or timed/background auto-refresh scheduler, no OCSP nonce/
-    requestorName, and the fetch helper's `HttpClient` uses the default
-    structural verifier (no pinned/trust-store verification of HTTPS revocation
-    URLs). Loopback fetch tests are cleartext HTTP only.
+  - `ServerConfig` revocation is snapshot-based with explicit refresh helpers;
+    `x509_fetch_crl`/`x509_fetch_ocsp` and plan helpers loopback-test
+    live-shaped fetches, and T114 `_with_config` variants support a caller
+    pinned verifier or explicit trust roots over HTTPS (loopback accept/reject
+    tested), but there are no arbitrary function-pointer callbacks (function
+    types are not `Portable`), no in-handshake fetch or timed/background
+    auto-refresh scheduler, no per-plan TLS config field on the refresh plan,
+    default fetch helpers still use structural TLS checks, and there is no
+    `requestorName` or OCSP response nonce echo/freshness verification (the
+    OCSP request nonce extension itself is encoded). Loopback revocation tests
+    cover cleartext HTTP and pinned/root-trusted HTTPS.
   - HTTP client 0-RTT early data is limited to tickets whose ALPN is
     `http/1.1` and requests fitting `max_early_data_size`; HTTP/2 early request
     encoding is not attempted. Server rejection skip defaults remain 16 records
@@ -544,15 +573,17 @@ The HTTP/transport stack is clean-room Blood (**317 tests**; see
     payload size/DO/options per resolution. No DNSSEC validation, TSIG, EDNS
     COOKIE/ECS policy, or DNS message ID randomization beyond the 16-bit query
     ID for DoH/DoT (DoQ uses ID 0 per RFC 9250).
-  - DoH supports HTTP/1.1 POST/GET and an opt-in HTTP/2 path through the
-    in-crate `HttpClient` pool; no HTTP/3 DoH, no proxy support, HTTP/1.1 paths
-    open a new TLS connection per query, and gzip/deflate body decoding lacks a
-    dedicated compressed-body loopback test. DoT connection reuse is available
-    via `resolve_dot_reused` (loopback-tested), but default resolution opens a
-    new TLS connection per query and there is no DoT session-resumption test.
-    DoQ fails over across endpoint addresses (loopback-tested) and reuses one
-    QUIC connection across A/AAAA queries, but has no 0-RTT/resumption or retry
-    tokens. The retry policy is opt-in (default `resolve_with` remains
+  - DoH supports HTTP/1.1 POST/GET, an opt-in HTTP/2 path through the in-crate
+    `HttpClient` pool, and an opt-in HTTP/3 path over protected QUIC
+    (`ResolverOptions.doh_http3`/`resolve_doh_http3`, loopback-tested GET and
+    pinned-config POST); there is no proxy support for DoH/`HttpClient`, and
+    HTTP/1.1 paths open a new TLS connection per query. Gzip/deflate body
+    decoding now has a dedicated loopback test. DoT connection reuse is
+    available via `resolve_dot_reused` (loopback-tested), but default resolution
+    opens a new TLS connection per query and there is no DoT session-resumption
+    test. DoQ fails over across endpoint addresses (loopback-tested) and reuses
+    one QUIC connection across A/AAAA queries, but has no 0-RTT/resumption or
+    retry tokens. The retry policy is opt-in (default `resolve_with` remains
     single-attempt), retries only the same transport/endpoint, and has no
     cross-transport fallback.
   - Caller timeouts bound connect, query exchange, and response reads, but the
@@ -734,7 +765,11 @@ The HTTP/transport stack is clean-room Blood (**317 tests**; see
   projection, replaced content, stylesheets/imports, SVG text/effects. T87 adds
   `dom_sync.blood` snapshot import/export (shadow-root/canvas/form/stylesheet
   sync), trusted `DOMContentLoaded`/`window load` dispatch, and
-  `WindowProxy.set_fetch_handler_fn` stateless fetch pointer. Adaptations:
+  `WindowProxy.set_fetch_handler_fn` stateless fetch pointer. T97 adds the
+  stateful `script_fetch.blood` host queue (wired to the headless
+  `OpenedLoader`/`NetLoader`), `pending_script_sources` for dynamic external
+  classic scripts, Selection export sync, the bare-identifier `ReferenceError`
+  guard, and body `onload`. Adaptations:
   - `Document` is affine (`GcHeap` with function-pointer type ops); it lives in
     `RuntimeDomHost.shared.documents` and is reached through a copyable
     `DocumentRef` token plus callback/view accessors instead of
@@ -744,8 +779,9 @@ The HTTP/transport stack is clean-room Blood (**317 tests**; see
     `eval`, timers, rendering updates, script collection/drain/load/error
     paths, host trust events, and trusted `DOMContentLoaded`/`load`; remaining
     host seam gaps are synchronous layout/cascade-backed geometry inside
-    evaluation, stateful `ConsoleHost`/`WebStorageHost` callbacks, and
-    transition/animation event dispatch into JS.
+    evaluation, stateful `ConsoleHost`/`WebStorageHost` callbacks,
+    transition/animation event dispatch into JS, and frame
+    `contentWindow`/`contentDocument` cross-realm access.
   - Selector queries mentioning `:has-slotted` use a guarded projection
     (`StyleElement.new_guarded`) for selector query projection; the underlying
     flattening matcher fix now lives in `ae-style`/`ae-render-tree`.
@@ -788,19 +824,25 @@ The HTTP/transport stack is clean-room Blood (**317 tests**; see
   `shell_run` in-process; the two Rust `#[ignore]` WindowServer smoke tests are
   omitted. Remaining limits are layout-backed script geometry, fetch host
   transport, and full WAAPI/custom-element upgrade reactions.
-- **`ae-shell-headless` (141 tests):** complete CLI/render pipeline and
+- **`ae-shell-headless` (172 tests):** complete CLI/render pipeline and
   deterministic PNG encoder; T87 unblocked 10 scripted DOM integration tests
   and runs scripts against the live document with trusted `DOMContentLoaded`/
   `load`, canvas pixels/forms/shadow roots/stylesheets, dynamic inline scripts,
   `document.currentScript`, `window.onload` style mutation, and shadow
-  stylesheet list identity/disabling. `:has-slotted` flattening semantics are
-  fixed in `ae-style`/`ae-render-tree`. `ae-raster` T95 made `inline.png`,
-  `block.png`, and `flex-grid.png` byte-exact; the package `PORT_STATUS.md`
-  still carries an older raster-snapping note. Documented gaps:
+  stylesheet list identity/disabling. T97 ported serve-stdin/binary CLI cases,
+  script `fetch()` through `OpenedLoader`/`NetLoader`, dynamic external classic
+  script loading (deferred and dynamic), nested static `iframe`/`object` child
+  viewport rasterization, Selection export sync, vendored WPT selection/filters
+  fixtures, network page/fetch/redirect/external-resource tests, 100 top-sites
+  cases in 20 batches plus the daily-driver smoke test, shadow closed-root
+  painting with host-side `elementFromPoint` adaptation, and exact byte-equality
+  golden tests. `:has-slotted` flattening semantics are fixed in
+  `ae-style`/`ae-render-tree`; `web_animation_paint.blood` was renamed
+  `web_animation_paint_tests.blood` and the production workspace loader was
+  fixed so `blood run xtask -- status` works. Documented gaps:
   - `ae-embed` scripts/CLI eval use `WindowProxy.eval` over the arena VM DOM
-    platform instead of the Rust CDP session; `serve` reads stdin to EOF before
-    replying; unbound identifiers resolve as `undefined` (CLI rejection test
-    uses a syntax error).
+    platform instead of the Rust CDP session; bare unbound identifiers now raise
+    `ReferenceError`, and serve-stdin/JSON-RPC line tests pass.
   - No layout-backed synchronous geometry/cascade in script:
     `getBoundingClientRect`/`getClientRects`/`offset*`/`client*` return zero/
     empty, `getComputedStyle` covers inline/UA declarations (not shell
@@ -808,27 +850,21 @@ The HTTP/transport stack is clean-room Blood (**317 tests**; see
     `document.fonts.ready` resolves immediately without host face-loading
     settlement; `Element.animate` reports `NotSupportedError` in the shell
     context and has no shell cascade integration. These block `font_ready`,
-    `list_image`, the scripted `web_animation_paint` variant, and the
-    closed-shadow `elementFromPoint` case.
-  - No script `fetch()` transport in the headless renderer:
-    `WindowProxy.set_fetch_handler_fn` accepts a stateless function pointer, but
-    the shell render pipeline does not bridge `OpenedLoader`/`NetLoader` into
-    it; `NetLoader.fetch_for_script` remains host-side.
-  - No dynamic external script loader in the render preload map; dynamically
-    inserted inline scripts execute, while dynamically inserted external `src`
-    nodes not present in the preload map remain inert. XHTML is imported and
-    walked rather than streamed.
-  - Nested `iframe`/`object` loading, `sync_nested_frames`/`LoadedFrame` glue,
-    and child-viewport rasterization are not ported (no mutable borrow seam for
-    recursive rendering); the static nested-frame test is not ported.
-  - Network prefetch is sequential; `@color-profile` resolution is not invoked;
-    sheets keep authored colors. Remaining scripted/DOM-dependent and
-    corpus-dependent integration tests (`daily_driver`, `top_sites`, `filters_
-    under_will_change_opacity`, `selection_highlight`, `network_page` external
-    site, `network_prefetch` concurrency, closed shadow root, etc.) are listed
-    with reasons in
+    `list_image`, the scripted `web_animation` variant, and in-script
+    closed-root `elementFromPoint` assertions.
+  - Parent scripts cannot synchronously read or mutate a child document
+    (`contentWindow`/`contentDocument` mutation and nested-frame `onload`
+    crossing realms); child documents are loaded and rasterized at their
+    viewport size for static `iframe`/`object` content (including `srcdoc`,
+    file, and HTTP sources and display toggles), and child classic scripts run
+    in their own render pass. XHTML is imported and walked rather than streamed.
+  - Network prefetch is sequential (the concurrent prefetch test is omitted);
+    live external network `example_domain_renders_a_png` requires external
+    access; the ignored `regenerate_goldens` maintenance helper is not a test
+    expectation; `@color-profile` resolution is not invoked and sheets keep
+    authored colors. Remaining unported tests are listed with reasons in
     [`../crates/ae-shell-headless/PORT_STATUS.md`](../crates/ae-shell-headless/PORT_STATUS.md).
-- **`ae-testing` (284 tests):** complete harness surface (ratchet, Test262,
+- **`ae-testing` (285 tests):** complete harness surface (ratchet, Test262,
   WPT DOM/WASM, HTML5lib, URL suite, wasm suite/WAT, perf, repeatability,
   oracle, IPC fuzz, startup, idlharness, CLI bins) with adaptations:
   - Trait objects become generic executor bounds; owned executors replace
@@ -849,8 +885,12 @@ The HTTP/transport stack is clean-room Blood (**317 tests**; see
     collected field-by-field because JSON enumeration drops `name` and an
     inline result loop hangs.
   - WebAssembly replay/import/externref/tag limits keep `wpt_wasm` and
-    idlharness rows honestly classified where surfaces are incomplete. The
-    test262 executor module-data wiring is active T97 and will change counts.
+    idlharness rows honestly classified where surfaces are incomplete. T97
+    closed the test262 executor module-data wiring: module graphs preload
+    through `Realm.set_module_source_data`/text/JSON/byte data; the host prelude
+    supplies `$262` and cooperative `Atomics.wait`/`notify`/`waitAsync`
+    fallbacks, and the agent runner compiles rewritten generator callbacks
+    through `eval` because `Function` rejects dynamic bodies.
   - WAT runner reports `Unsupported` for cross-agent shared-memory threads;
     `perf` uses a deterministic in-VM DOM model when no host DOM bridge exists;
     `startup.sample_spare_assign` drives `IsolatedSession` because the Blood
@@ -897,7 +937,7 @@ harness, not a libFuzzer replacement:
 | `ae-codec` | Bounded zlib/gzip inflate; PNG grayscale/RGB/indexed/gray+alpha/RGBA at 1/2/4/8/16-bit including Adam7 interlacing, per-pass filters, `tRNS` native precision, `eXIf` orientation extraction/application, `iCCP` extraction; baseline/progressive 8/12-bit JPEG plus lossless Huffman (SOF3 predictors 1–7, point transforms), Exif orientation 1–8, ICC APP2; GIF first-frame decode plus animated GIF API (compositing/disposal 0/1/2/3/loop metadata); WebP lossless/lossy/extended with VP8 loop filter, bilinear chroma upsampling, ALPH filtering, ICCP extraction, Exif orientation, and animated WebP API (blending/disposal, optional ANIM background fill); ICC matrix RGB profile parsing/matrix/curves | APNG frames and non-tag Exif payloads are not decoded; default `decode_image` only decodes the first GIF/WebP frame (animation APIs expose all frames); JPEG rejects CMYK/YCCK, arithmetic-coded, and hierarchical frames; WebP ANIM background fill is opt-in; PNG unknown critical chunks remain typed errors; ICC supports only RGB matrix display profiles (`mntr`/`spac`), others return typed `Unsupported` |
 | `ae-storage` | IndexedDB-shaped stores/indexes/ranges/cursors/transactions; OPFS file map; Web Storage; Cache API; durable partition images with fsync/rename/checksum; WebCrypto service primitives (SHA digests, HMAC, HKDF, PBKDF2, AES-GCM/CBC/CTR/KW, Ed25519, X25519, ECDSA P-256/P-384/P-521, RSA-OAEP/PSS/PKCS1-v1_5); WebAuthn software authenticator; FedCM mediation; gated devices | Crypto primitives are unaudited (see [SECURITY.md](SECURITY.md)); JS `crypto.subtle` in `ae-js-vm` bridges the broad surface with a deterministic per-realm CSPRNG default and AES-KW/AES-GCM/AES-CBC/AES-CTR/RSA-OAEP wrapping, emits JWK export metadata for secret/public/private keys, and rejects cross-algorithm mismatches; WebAuthn is a test authenticator, not a platform dialog; FedCM requires embedder mediation; service-level algorithm normalization/JWK/JS exception mapping are outside `ae.storage.crypto` |
 | `ae-storage-kv` | MVCC B+ tree, snapshots, copy-on-write transactions, conflict detection, forks | Rust `Arc` sharing replaced by owned tree copies with identical observable semantics; memory/perf characteristics may differ |
-| `ae-pdf` | Classic xref tables, incremental `/Prev` chains, PDF 1.5 xref streams (`/W`/`/Index`), object streams (`/N`/`/First`), hybrid `/XRefStm`, filter chains (Flate/LZW with EarlyChange/ASCIIHex/ASCII85/RunLength), TIFF predictor 2 and PNG predictors 10–15, page-tree content-stream text extraction (`Tj`/`TJ`/`'`/`"`/`T*`/`Tf`/`Do`), inherited page/resources, Form XObject recursion (depth 8), `ToUnicode` CMap `bfchar`/`bfrange`, `/Encoding` `/Differences` glyph names, WinAnsi fallback | Inline images rejected as `Unsupported("inline image")`, `/ActualText` skipped; `StandardEncoding`/`MacRomanEncoding` not mapped precisely; Type0 without ToUnicode decodes 2-byte scalar codes without CID/CFF maps; Form `/Matrix` ignored; filters outside list (DCT/JPX/CCITTFax/JBIG2/Crypt) typed `Unsupported`; no rendering, encryption, linearization, or remote fetch; caps `MAX_PDF_BYTES` 8 MiB and decompressed streams |
+| `ae-pdf` | Classic xref tables, incremental `/Prev` chains, PDF 1.5 xref streams (`/W`/`/Index`), indirect xref `/Length`, object streams (`/N`/`/First`), hybrid `/XRefStm`, filter chains (Flate/LZW with EarlyChange/ASCIIHex/ASCII85/RunLength), TIFF predictor 2 and PNG predictors 10–15, page-tree content-stream text extraction (`Tj`/`TJ`/`'`/`"`/`T*`/`Tf`/`Do`), inherited page/resources, safe inline image (`BI`/`ID`/`EI`) skipping, direct `/ActualText` replacement, StandardEncoding/MacRomanEncoding tables and indirect `/Encoding` dictionaries, `/Differences` glyph names, Form XObject recursion (depth 8) with ignored `/Matrix` | Inline-image pixels and image XObjects are not decoded; named `/Properties` `/ActualText` is not resolved; simple fonts without `/Encoding` use WinAnsi fallback; Type0 without `ToUnicode` decodes 2-byte scalar codes without CID/CFF maps; filters outside list (DCT/JPX/CCITTFax/JBIG2/Crypt) typed `Unsupported`; no rendering, encryption, linearization, or remote fetch; caps `MAX_PDF_BYTES` 8 MiB and decompressed streams |
 | `ae-xml` / `ae-xslt` | Streaming namespace-aware XML 1.0/XHTML parser; XPath 1.0 and XSLT 1.0 over the strict tree (paths, predicates, functions, templates, modes, vars, AVTs, copy, sort, keys) | XSLT recursion backstop 16,384 and cycle detection; no XSLT 2.0/XPath 2.0 features (matches reference crate scope) |
 | `ae-shader` | WGSL/GLSL ES 3.00 parsing, semantic/type validation, MSL 3.x and SPIR-V 1.5 emission | Compiler/validator only; execution runs through the `ae-gpu` portable `Device` (native Metal on macOS when `MetalFfi` is provided; pure-Blood software core for the Vulkan portability path and helper tests; opt-in `VulkanDevice` via `VulkanFfi`), not native drivers directly from the shader crate |
 | `ae-specgen` | JSON, WebIDL parser, SHA-256, embedded spec snapshots, deterministic HTML/CSS/WebIDL/AAM emitters and manifest | Emitted tables/manifest validated byte-identical to the Rust reference during the port; outputs are Rust-shaped source text because the crate's contract is spec-table generation |
@@ -934,15 +974,16 @@ crate that the port preserves deliberately:
   verification is not claimed.
 - **`ae-gpu`:** native Metal is macOS arm64 only; opt-in native Vulkan is
   Linux-only and has not been run against a live Vulkan driver.
-- **`ae-pdf`:** text extraction only (with forms/font decoding); no rendering,
-  inline images, or `/ActualText`.
+- **`ae-pdf`:** text extraction only (with forms/font decoding, safe
+  inline-image skipping, direct `/ActualText`, and Standard/MacRoman encoding
+  tables); no rendering, image decoding, or encryption.
 - **`xtask` (22 tests):** the Blood package is a port of the Rust xtask CLI
   plus the Blood-native `xtask status` audit. Its `verify`/`perf` commands shell
   out to Cargo/Node for the **Rust** workspace gates, and `ledger` scans Rust
   crate sources; it is not the Blood Engine verification runner for
   check/test/lint (use `blood check`, `blood test`, `blood lint` for Blood
-  Engine). Running `xtask status` through the workspace loader may still hit
-  active T97 shell-headless loader work; its pure unit tests pass.
+  Engine). The T97 loader fix makes `blood run xtask -- status` work through
+  the workspace loader; its pure unit tests also pass.
 - **`fuzz`:** the Blood package mirrors deterministic totality/invariant and JIT
   differential checks across 20 seeded targets; the Rust libFuzzer `fuzz/`
   workspace remains authoritative for coverage-guided fuzzing.
@@ -951,18 +992,22 @@ crate that the port preserves deliberately:
 
 1. Continue `ae-js-vm` in focused increments for the remaining gaps: layout-
    backed synchronous geometry/cascade reads and font settlement, shell
-   animation cascade/transition events into JS, customized built-in elements,
-   WebAssembly imported JS callbacks/persistent instances/externref tables/tags,
-   CSPRNG/Random propagation into WebCrypto, Intl/Temporal named-zone DST
-   disambiguation and segmenter dictionaries, stream byte/BYOB edge cases, and
-   weak-sweep cell reclamation/JIT hooks. Re-run the full `blood check &&
-   blood test` after each increment because adapted tests assert current arena
-   behavior and `ae-testing`/`ae-jit`/shell tests may need expectations updated.
-   Active T97 is wiring `ae-testing` test262 module data APIs.
-2. Complete shell/headless host seams: script `fetch()` transport bridge,
-   dynamic external script loader, nested `iframe`/`object`, and
-   `@color-profile`; keep the `ae.runtime.dom_sync` snapshot bridge aligned with
-   any arena DOM/platform changes.
+   animation cascade/transition events into JS, full form submission/ARIA/
+   custom-element timing, WebAssembly imported JS callbacks/persistent
+   instances/start replay/module-defined tag identity replay/`Exception`/
+   exported-only externref table writes, CSPRNG/Random propagation into
+   WebCrypto and RSA key limits, Intl/Temporal named-zone DST disambiguation and
+   segmenter dictionaries, stream byte/BYOB edge cases, ShadowRealm `importValue`
+   breadth, and weak-sweep cell reclamation/JIT hooks. Re-run the full
+   `blood check && blood test` after each increment because adapted tests assert
+   current arena behavior and `ae-testing`/`ae-jit`/shell tests may need
+   expectations updated.
+2. Complete shell/headless host seams: layout-backed geometry/cascade for
+   `font_ready`/`list_image`, frame `contentWindow`/`contentDocument` mutation
+   and nested-frame `onload` crossing realms, concurrent prefetch, live external
+   network image test, scripted `web_animation` variant, golden-regenerate
+   helper, and `@color-profile`; keep the `ae.runtime.dom_sync` snapshot bridge
+   aligned with any arena DOM/platform changes.
 3. Validate native Vulkan on Linux when a Linux Vulkan runtime is available,
    decide whether to propagate `VulkanFfi` through portable `Device` consumers,
    and keep pure-Blood `software.blood` as the portability/helper path. Treat
@@ -974,12 +1019,13 @@ crate that the port preserves deliberately:
    revocation auto-refresh/in-handshake fetch policy, HTTP/2 early data, full
    RFC 9002 framing/pacing and time-based key rotation, HTTP/3 dynamic QPACK ack
    heuristics and dynamic push-promise paths, system resolver integration/
-   DNSSEC/TSIG/EDNS policy/HTTP3 DoH/proxy, and DoH/DoT connection reuse.
+   DNSSEC/TSIG/EDNS policy/proxy, and DoH/DoT default connection reuse plus a
+   DoT session-resumption test.
 5. Validate opt-in Linux seccomp/Landlock enforcement on a live Linux kernel
    and record results; keep the default `PR_SET_NO_NEW_PRIVS` warning accurate.
 6. Continue focused per-package `blood lint` cleanup on behavior-sensitive code
-   and non-test source from the current 1,925 findings (`errors=0`; see
-   [TESTING.md](TESTING.md#lint-status)).
+   and non-test source from the current 1,992 findings (`errors=0`; T115/T116
+   cleanup in progress, see [TESTING.md](TESTING.md#lint-status)).
 7. Re-validate clean-room parsers/codecs against pinned Rust corpora where
    feasible (url/IdnaTestV2, WPT CSS syntax/selectors/cascade, html5lib, MIME
    types, encoding, codec/text/PDF fixtures) and record results in package

@@ -95,7 +95,7 @@ provide the capability); `ae-sandbox` ships opt-in `LinuxSandboxFfi`;
 ### Arena JavaScript VM (`ae-js-vm`)
 
 The Rust VM uses NaN-boxed values, GC cells, trait-object host sinks, and a
-four-tier JIT pipeline. The Blood port (`ae.js.vm`, 190 tests) uses a safe arena
+four-tier JIT pipeline. The Blood port (`ae.js.vm`, 197 tests) uses a safe arena
 and has grown well beyond the initial core:
 
 - Values are a typed `JsValue` enum; objects, strings, environments, and
@@ -113,11 +113,14 @@ and has grown well beyond the initial core:
   construction, `Proxy`/`Reflect` with common trap invariants plus proxy-of-
   proxy forwarding and revoked-proxy paths, module graph linking with live
   bindings, TLA, dynamic `import()`, import attributes, JSON/text/bytes modules,
-  module data maps, `import.meta.resolve`, deferred namespaces, `<module source>`
-  source-phase imports, the WebAssembly JS API (including externref globals/
-  values), broad `crypto.subtle` (including AES-GCM/CBC/CTR/RSA-OAEP wrapping,
-  AES-KW, JWK metadata validation, and secret/public/private JWK export
-  metadata), Intl constructors and Temporal basics with bound accessor getters,
+  module data maps, `import.meta.resolve`, deferred namespaces, source-phase
+  imports and `import.source` for `<module source>` plus JSON/text/bytes module
+  source objects, the WebAssembly JS API (including externref globals/values,
+  `WebAssembly.Tag` tag imports/exports, and externref `Table` JS `get`/`set`/
+  `grow` with imported table bridging), broad `crypto.subtle` (including
+  AES-GCM/CBC/CTR/RSA-OAEP wrapping, AES-KW, JWK metadata validation, and
+  secret/public/private JWK export metadata), Intl constructors and Temporal
+  basics with bound accessor getters,
   named-zone DST rules, DurationFormat/RelativeTimeFormat `formatToParts`,
   extended Segmenter rules, and Temporal `since`/`until` rounding,
   `Array[Symbol.species]` and array copy-with methods, `WeakRef`/
@@ -143,25 +146,36 @@ and has grown well beyond the initial core:
   backpressure, DOM TreeWalker/NodeIterator/NodeFilter/DOMRect/custom-element
   lifecycle/Element.animate sampling, WASM externref globals/values, async
   iterator `return()` promise awaiting, and microtask exception continuation.
+- T109 closed ShadowRealm separate intrinsic sets and realm switching,
+  `WebAssembly.Tag` with tag imports/exports, externref `Table` JS `get`/`set`/
+  `grow` with imported table bridging, customized built-in elements (`extends`,
+  parser `is`, upgrades/lifecycle), form-associated custom element basics and
+  `ElementInternals`, and source-phase imports/`import.source` for JSON/text/
+  bytes module source objects.
 - Remaining gaps are honest: layout-backed synchronous reads inside script
   (`getBoundingClientRect` returns a zero `DOMRect`, `getClientRects`/`offset*`/
   `client*` are empty/zero, `getComputedStyle` covers inline/UA declarations
   only, `elementFromPoint` returns `null`, `document.fonts` resolves immediately
   without host face-loading settlement); shell animation cascade and
-  transition/animation events into JS; customized built-in elements (`extends`);
-  stateful `DomHost`/`ConsoleHost`/`WebStorageHost` trait delivery (snapshot
-  sync is used instead); a stateless function-pointer `fetch()` handler; some
-  exotic byte-stream/tee/pipe/autoAllocateChunkSize edges; `eval('import.meta')`
-  parser SyntaxError; source-phase imports beyond `<module source>`; WebAssembly
-  rejects imported JS functions, replays instances per call without persistent
-  unexported state, and does not bridge externref table values or tag imports/
-  exports (externrefs are interned by value identity and not traced/swept);
-  default crypto CSPRNG is deterministic per realm and deterministic signers are
-  unaudited; Intl/Temporal is a deterministic English/Western subset with
+  transition/animation events into JS; full form submission/state callbacks,
+  `ElementInternals` ARIA reflection, scoped registries, and full custom-element
+  reaction timing; stateful `DomHost`/`ConsoleHost`/`WebStorageHost` trait
+  delivery (snapshot sync is used instead); a stateless function-pointer
+  `fetch()` handler; some exotic byte-stream/tee/pipe/autoAllocateChunkSize
+  edges; `eval('import.meta')` parser SyntaxError; WebAssembly rejects imported
+  JS functions, replays instances per call without persistent unexported state
+  (start functions re-run, module-defined tag identities regenerate on replay,
+  `WebAssembly.Exception` construction/trapping absent, exported-only externref
+  table writes cannot be injected; externrefs are interned by value identity
+  and not traced/swept); default crypto CSPRNG is deterministic per realm and
+  deterministic signers are unaudited (RSA key sizes/exponents follow storage
+  limits); Intl/Temporal is a deterministic English/Western subset with
   simplified DST gap/overlap disambiguation and legacy bound-accessor prototype
   leniency; explicit WeakRef sweeps do not reclaim arena cells or run
-  automatically; JIT/GC tiering hooks are metadata-only; ShadowRealm shares
-  caller intrinsics.
+  automatically; JIT/GC tiering hooks are metadata-only; ShadowRealm
+  `importValue` covers source modules over the host loader or module source
+  data map but rejects JSON/text/bytes source-phase modules and host `$262`
+  module source hooks.
 - Blood cannot store capturing trait objects. Host installers accept generic
   `H: Host` bounds and record capability installation or use in-memory arena
   state. `Realm` does not retain a `DomHost`, `FetchHost`, `ConsoleHost`, or
@@ -262,8 +276,7 @@ and has grown well beyond the initial core:
   preferred `ae-gpu` backend (native Metal on macOS with `MetalFfi`; Vulkan
   execution is Linux-only and untested here). T95 removed whole-pixel rectangle
   snapping so fractional rectangle/clip/gradient/path/glyph coverage matches
-  Rust (`inline.png`, `block.png`, and `flex-grid.png` are byte-exact). The
-  shell-headless `PORT_STATUS.md` still carries the older raster-snapping note.
+  Rust (`inline.png`, `block.png`, and `flex-grid.png` are byte-exact).
 - `ae-compositor` implements tiling, transforms, animation clock, frame
   schedule, and `present_one_frame` over the `ae-gpu` Metal render path (needs
   `MetalFfi`; returns typed errors when Metal is unavailable). `ae-webgpu`
@@ -304,7 +317,7 @@ implementations:
 | Text (`ae-text`) | Face parser (cmap 4/12/14, metrics, simple and composite `glyf`, `gvar` outline interpolation and phantom metrics, `fvar`/`hvar`/`mvar` deltas, CFF/CFF2 charstrings with INDEX/DICT/FDSelect/subroutines/CFF2 blends, fixed-point Type 2 arithmetic, legacy `seac`, charsets/encodings), bidi UAX #9, line breaking UAX #14 (Unicode 16 default LB rules with CSS `line-break`/`word-break`), grapheme clusters, GSUB types 1–6/8 + extension 7, GPOS types 1–8 + extension 9 (reverse chaining, cursive, mark-to-ligature/mark, contextual/chaining, FeatureVariations 1.1, ppem VariationIndex/device adjustments, lookup flags), GDEF classes/mark sets/ligature carets with Device/VariationIndex, Thai/Lao/Khmer/Burmese dictionaries, builtin fonts, filesystem font discovery, opt-in macOS CoreText FFI | No AAT/color-font tables (COLR/CPAL/SVG, `morx`/`kerx`); CFF `random` is deterministic per glyph; GDEF CaretValue format 2 skipped; SA dictionaries are small curated lexicons; `shape_text*` defaults `ppem = 0`; Device handling covers GPOS/GDEF carets, not every legacy table; CoreText live FFI is opt-in and unverified in committed suite |
 | Codecs (`ae-codec`) | Bounded inflate; PNG 1/2/4/8/16-bit grayscale/RGB/indexed/gray+alpha/RGBA including Adam7, `tRNS`, `eXIf` orientation extraction/application, `iCCP` extraction; baseline/progressive 8/12-bit JPEG plus lossless Huffman (predictors 1–7, point transforms), Exif orientation and ICC APP2; GIF first-frame decode plus animated GIF API (compositing/disposal/loop metadata); WebP VP8 lossy with loop filter and bilinear chroma upsampling, VP8L lossless, extended/ALPH filtering, ICCP extraction, Exif orientation, and animated WebP API (blending/disposal, optional ANIM background fill); ICC matrix RGB display profiles | APNG frames and non-tag Exif payloads are not decoded; default `decode_image` decodes only the first GIF/WebP frame while animation APIs expose all frames; JPEG rejects CMYK/YCCK, arithmetic-coded, and hierarchical frames; WebP ANIM background fill is opt-in; PNG unknown critical chunks remain typed errors; ICC supports only matrix RGB display profiles |
 | Storage crypto (`ae-storage`) | Pure-Blood SHA/HMAC/HKDF/PBKDF2, AES-GCM/CBC/CTR/KW, Ed25519, X25519, ECDSA P-256/P-384/P-521, RSA-OAEP/PSS/PKCS1; WebAuthn software authenticator; FedCM mediation | Crypto primitives are unaudited; JS `crypto.subtle` in `ae-js-vm` bridges the broad surface (including AES-GCM/CBC/CTR/RSA-OAEP and AES-KW wrapping), emits JWK export metadata for secret/public/private RSA/EC/OKP keys, and defaults to a deterministic per-realm CSPRNG; service-level algorithm normalization/JWK/JS exception mapping stays outside `ae.storage.crypto` |
-| PDF (`ae-pdf`) | Classic xref tables, incremental `/Prev`, xref streams/object streams/hybrid `/XRefStm`, Flate/LZW/ASCIIHex/ASCII85/RunLength filters with TIFF/PNG predictors, bounded content-stream text extraction with `ToUnicode`/`Differences` fonts and Form XObjects | Inline images and `/ActualText` skipped; no rendering, encryption, linearization, or DCT/JPX/CCITT/JBIG2/Crypt filters; some simple-font encodings fall back to WinAnsi; caps `MAX_PDF_BYTES` 8 MiB and decompressed streams |
+| PDF (`ae-pdf`) | Classic xref tables, incremental `/Prev`, xref streams/object streams/hybrid `/XRefStm`, indirect xref `/Length`, Flate/LZW/ASCIIHex/ASCII85/RunLength filters with TIFF/PNG predictors, bounded content-stream text extraction with safe inline-image (`BI`/`ID`/`EI`) skipping, StandardEncoding/MacRomanEncoding tables and indirect `/Encoding` dictionaries, `ToUnicode`/`Differences` fonts, direct `/ActualText` replacement, and Form XObjects (matrix ignored) | Inline-image pixels and image XObjects not decoded; no rendering, encryption, linearization, or DCT/JPX/CCITT/JBIG2/Crypt filters; named `/Properties` `/ActualText` not resolved; Type0 without `ToUnicode` lacks CID/CFF maps; simple fonts without `/Encoding` fall back to WinAnsi; caps `MAX_PDF_BYTES` 8 MiB and decompressed streams |
 | Shaders (`ae-shader`) | WGSL/GLSL parser, validator, MSL 3.x and SPIR-V 1.5 emitters | Compilation/validation only; execution runs through the `ae-gpu` portable Device (native Metal on macOS when `MetalFfi` is provided; pure-Blood software core for the Vulkan portability path and helper tests; opt-in `VulkanDevice` API via `VulkanFfi`) |
 
 ### Ownership, resources, and services
@@ -353,30 +366,41 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
 - `ae-runtime` (232 tests) owns the live `ae.dom.Document` through
   `RuntimeDomHost` and drives style, layout, storage, timers, animation frames,
   and script preparation from `WindowProxy`. `DomHost` is implemented in full.
-  Scripts can observe and mutate the DOM through the arena wrappers; remaining
-  gaps are synchronous layout/cascade-backed geometry (`getComputedStyle` over
-  shell cascade, offset/rect/elementFromPoint/fonts settlement), stateful
-  `ConsoleHost`/`WebStorageHost` callbacks, transition/animation event dispatch
-  into JS, and a host `fetch()` transport (stateless function pointer only).
+  T97 added the host-driven `script_fetch.blood` queue wired through the
+  headless `OpenedLoader`/`NetLoader`, dynamic external classic script sources,
+  Selection export sync, the bare-identifier `ReferenceError` guard, and body
+  `onload`. Scripts can observe and mutate the DOM through the arena wrappers;
+  remaining gaps are synchronous layout/cascade-backed geometry
+  (`getComputedStyle` over shell cascade, offset/rect/elementFromPoint/fonts
+  settlement), stateful `ConsoleHost`/`WebStorageHost` callbacks,
+  transition/animation event dispatch into JS, and frame
+  `contentWindow`/`contentDocument` cross-realm access (a stateless
+  function-pointer fetch handler also remains available).
 - `ae-embed` (20 local tests) owns `RuntimeDomHost` directly and answers CDP
   `DOM.*` commands from the live tree; `ae-devtools` (11 tests) carries the
   optional `DocumentBridge` as a type parameter (`Session<NoDocument>` or
   `Session<C>`) and installs the arena DOM platform via `Session.install_dom`.
-- `ae-shell-headless` renders static and host-driven pages (141 tests, T87
-  unblocked 10 scripted DOM tests; `ae-raster` T95 makes
-  `inline.png`/`block.png`/`flex-grid.png` byte-exact against goldens), and
-  `ae-shell` runs interactive flows with host-side focus/toggling/navigation
-  and the AppKit window pump, with JS trusted-click listeners and
-  `preventDefault` cancellation now observable through the snapshot bridge.
-  Remaining scripted gaps (layout-backed geometry, dynamic external loader,
-  script fetch transport, nested `iframe`/`object`, corpus-dependent tests) are
-  documented in the relevant `PORT_STATUS.md` and
+- `ae-shell-headless` renders static and host-driven pages (172 tests; T87
+  unblocked 10 scripted DOM tests and T97 wired script `fetch()` through
+  `OpenedLoader`/`NetLoader`, dynamic external classic script loading, nested
+  static `iframe`/`object` child viewport rasterization, Selection/network/WPT
+  fixtures, top-sites/daily-driver tests, host-side closed-shadow
+  `elementFromPoint` adaptation, serve-stdin/binary CLI cases, and byte-exact
+  goldens), and `ae-shell` runs interactive flows with host-side focus/
+  toggling/navigation and the AppKit window pump, with JS trusted-click
+  listeners and `preventDefault` cancellation observable through the snapshot
+  bridge. Remaining scripted gaps (layout-backed geometry/cascade for
+  `font_ready`/`list_image`, live external network image, concurrent prefetch,
+  parent-to-child `contentWindow`/`contentDocument` mutation and nested-frame
+  `onload`, scripted `web_animation` variant, ignored golden-regenerate helper,
+  `@color-profile`) are documented in the relevant `PORT_STATUS.md` and
   [`../crates/ae-shell-headless/PORT_STATUS.md`](../crates/ae-shell-headless/PORT_STATUS.md).
 - `ae-testing` runners execute real scripts against the arena VM and report
   honest `ERROR`/`UNSUPPORTED` rows instead of fabricating passes. Curated WPT
   DOM fixtures report 18 PASS / 3 FAIL / 2 UNSUPPORTED (only Worker/WebSocket
-  absent); active T97 is rewiring the test262 executor to the VM module data
-  maps and will change these counts.
+  absent); T97 closed the test262 module data-map wiring (bytes/text/JSON
+  modules preload through the host loader) and added cooperative
+  agent-execution/Atomics fallbacks.
 - The `fuzz` package exercises parser/decoder totality across 20 seeded targets
   and the JIT differential harness locally; it complements, not replaces, the
   Rust libFuzzer workspace.

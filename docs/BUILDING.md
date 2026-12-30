@@ -77,9 +77,9 @@ Expected results for the recorded 0.0.26 snapshot:
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test` | `4,361 passed, 0 failed, 0 refused, 3 skipped` (`picked=4361 executed=4361 passed=4361 failed=0 skipped=3 refused=0`) |
+| `blood test` | `4,409 passed, 0 failed, 0 refused, 3 skipped` (`picked=4409 executed=4409 passed=4409 failed=0 skipped=3 refused=0`) |
 | `blood test fuzz --fuzz 8` | picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0 — 20 seeded targets × 8 cases; 56 non-seeded tests skipped in fuzz mode |
-| `blood lint` | Exit 1 with 0 errors, 978 warnings, 947 advice (1,925 findings; deferred debt, not a build failure) |
+| `blood lint` | Exit 1 with 0 errors, 1,000 warnings, 992 advice (1,992 findings; deferred debt with T115/T116 cleanup in progress, not a build failure) |
 
 See [TESTING.md](TESTING.md) for scoped commands, fuzz details, and the lint
 policy, and [STATUS.md](STATUS.md) for the full snapshot.
@@ -199,9 +199,11 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not the repository root or a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
-  1,925 warnings/advice findings (978 warnings, 947 advice). Exit 1 on findings
-  is Blood's lint behavior; see [TESTING.md](TESTING.md#lint-status). Tests and
-  checks are not blocked by this.
+  1,992 warnings/advice findings (1,000 warnings, 992 advice) measured on
+  current main; focused lint cleanup (T115/T116) is in progress and totals will
+  change. Exit 1 on findings is Blood's lint behavior; see
+  [TESTING.md](TESTING.md#lint-status). Tests and checks are not blocked by
+  this.
 - **`blood test` cache counts** — a clean store executes all tests; a warm store
   may report fewer executed and a `cached` count. Passed/failed/skipped totals
   are consistent.

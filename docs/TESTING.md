@@ -49,7 +49,7 @@ ok: check
 
 $ blood test
 ...
-ok listed=0 picked=4361 executed=4361 passed=4361 failed=0 skipped=3 refused=0
+ok listed=0 picked=4409 executed=4409 passed=4409 failed=0 skipped=3 refused=0
 
 $ blood test fuzz --fuzz 8   # abridged
 fuzz.codec_image_decode taped totality ...
@@ -58,7 +58,7 @@ fuzz.codec_image_decode taped totality ...
 ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":1925,"errors":0,"warnings":978,"advice":947,...}
+{"schema_version":1,"count":1992,"errors":0,"warnings":1000,"advice":992,...}
 (exit status 1 because warnings/advice exist)
 ```
 
@@ -182,7 +182,7 @@ checkout (which worktrees do not have); corpus slices are either embedded in
 | --- | --- |
 | `ae-style` | `crates/ae-style/testdata/wpt/css/css-cascade/` and `crates/ae-style/testdata/wpt/css/selectors/` (WPT cascade and selector cases) |
 | `ae-testing` | `testdata/wpt-dom/`, `testdata/wpt-dom-external/`, `testdata/wpt-wasm/`, `testdata/wpt/css/selectors/`, `testdata/idlharness/` (curated DOM/WASM/selector/idlharness fixtures) |
-| `ae-shell-headless` | `testdata/pages/` HTML fixtures, `testdata/golden/` PNG goldens, `testdata/codec/` image samples, and `testdata/fonts/` Ahem-metric face + CSS |
+| `ae-shell-headless` | `testdata/pages/` HTML fixtures, `testdata/golden/` PNG goldens, `testdata/codec/` image samples, `testdata/fonts/` Ahem-metric face + CSS, and `testdata/wpt/` vendored selection/filters reftest fixtures and common scripts |
 | `ae-css` | `testdata/css-syntax/` WPT CSS Syntax slices |
 | `ae-encoding` | `testdata/encoding/` html5lib encoding slices; regenerated tables and vectors from `encoding_rs` 0.8.44 |
 | `ae-net` | `testdata/wpt/mimesniff/mime-types/` MIME type slice |
@@ -226,34 +226,38 @@ Guidelines for fixtures:
   html5lib terms.
 - Goldens are byte comparisons where behavior matches. T95 made `ae-raster`
   match Rust fractional-edge coverage, so the `ae-shell-headless`
-  `inline.png`, `block.png`, and `flex-grid.png` goldens are now byte-exact.
-  The `ae-shell-headless` `PORT_STATUS.md` still carries the older
-  raster-snapping note; current `ae-raster` tests pin fractional parity.
+  `inline.png`, `block.png`, and `flex-grid.png` goldens are byte-exact; the
+  T97 golden tests assert exact byte equality.
+- T97 vendored the WPT selection-highlight and filters-under-opacity reftest
+  fixtures under `ae-shell-headless/testdata/wpt/` so those cases run without an
+  untracked `.corpora` checkout.
 
 ## Lint status
 
-`blood lint` currently reports **0 errors** and **1,925 findings**:
-978 warnings and 947 advice entries (down from the earlier 2,099 snapshot
-after T110/T111 behavior-neutral cleanups; T111 left `ae-net` at 12
-advice-only findings). Exit status is 1 because findings exist. The remaining
-debt is deliberately deferred rather than mechanically rewritten across the
-tree.
+`blood lint` currently reports **0 errors** and **1,992 findings**:
+1,000 warnings and 992 advice entries on current main, before the focused
+T115/T116 lint cleanup merges (totals will be refreshed after those land).
+Earlier T110/T111/T112 behavior-neutral cleanups reduced debt and cleared
+`ae-pdf` to 0, while T97/T109/T114 added new code and findings. Exit status is 1
+because findings exist. The remaining debt is deliberately deferred rather than
+mechanically rewritten across the tree.
 
-Observed categories include: `needless_clone` (1,504), `clone_in_loop` (78),
-`silent_catch` (64), `shadowed_param` (49), `empty_catch_swallow` (41),
-`unwired_export` (41), `unmarked_copy` (36), `bool_param_flag` (28),
-`unused_fails` (19), `silent_try_discard` (17), `manual_for_else` (10),
-`swappable_str_params` (9), `unused_local` (8), `while_push_grow` (6),
-`unsafe_text_push_byte` (6), `large_copy_struct` (5), `redundant_self_copy`
-(2), plus single occurrences of `unchecked_hash_mul` and `conditional_assert`.
-By tier: perf 1,595, correctness 179, style 151. Most remaining findings live in
-`ae-js-vm` (1,732), followed by `ae-testing` (72), `ae-runtime` (31), `fuzz`
-(21), `ae-shell-headless` (17), `ae-shell` (14), `ae-pdf` (13), and `ae-net`
-(12), with smaller counts in `ae-js-bytecode` (3), `ae-embed` (2), `ae-layout`
-(2), and single findings in `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`,
-`ae-storage`, and `ae-wasm`. These are intentional/justified behavior,
-fuzz/adapted-test, and API-shape items (for example `bool_param_flag` and
-`unwired_export`) or deferred clone/style debt, not correctness errors.
+Observed categories include: `needless_clone` (1,563), `clone_in_loop` (80),
+`silent_catch` (68), `shadowed_param` (52), `empty_catch_swallow` (41),
+`unwired_export` (41), `unmarked_copy` (37), `bool_param_flag` (28),
+`unused_fails` (18), `silent_try_discard` (17), `manual_for_else` (10),
+`swappable_str_params` (9), `unused_local` (8), `unsafe_text_push_byte` (6),
+`large_copy_struct` (5), `while_push_grow` (4), `redundant_self_copy` (2),
+plus single occurrences of `unchecked_hash_mul`, `unused_needs`, and
+`conditional_assert`. By tier: perf 1,654, correctness 183, style 155. Most
+remaining findings live in `ae-js-vm` (1,749), followed by `ae-testing` (87),
+`ae-shell-headless` (54), `ae-runtime` (42), `fuzz` (21), `ae-shell` (14), and
+`ae-net` (12), with smaller counts in `ae-js-bytecode` (3), `ae-embed` (2),
+`ae-layout` (2), and single findings in `ae-css`, `ae-dom`, `ae-js-syntax`,
+`ae-paint`, `ae-storage`, and `ae-wasm`; `ae-pdf` is at 0. These are
+intentional/justified behavior, fuzz/adapted-test, and API-shape items (for
+example `bool_param_flag` and `unwired_export`) or deferred clone/style debt,
+not correctness errors.
 
 Notes:
 
@@ -280,7 +284,7 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 4,361
+claims against non-skipped source `test "..."` declarations (currently 4,409
 local declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 58
 entries: 54 crates plus `xtask`, `bindings`, `devtools-ui`, and `fuzz`. The
 repository-root [`../../README.md`](../../README.md) links to this Blood Engine
