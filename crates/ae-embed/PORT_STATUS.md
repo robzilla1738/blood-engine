@@ -6,7 +6,7 @@ Blood edition of the Rust crate `crates/ae-embed`, namespace `ae.embed`.
 
 | Rust source | Blood source | Status |
 |---|---|---|
-| `src/lib.rs` | `lib.blood` | Complete: `ABI_VERSION`, `Embed`, `EmbedError`, `ScriptRunReport`, live-document CDP DOM bridge, script collection, snapshot sync, accessibility helpers; all 12 unit tests ported |
+| `src/lib.rs` | `lib.blood` | Complete: `ABI_VERSION`, `Embed`, `EmbedError`, `ScriptRunReport`, live-document CDP DOM bridge, script collection, `RuntimeDomHost`↔realm snapshot sync around evaluation/scripts/timers/host events, trusted script load/DOMContentLoaded/window load/click dispatch, canvas pixel transfer, accessibility helpers; all 12 unit tests ported |
 | `src/json.rs` | `json.blood` | Complete: no-depth-cap RFC 8259 reader, string writer, and stringifier; both unit tests ported |
 | `src/sdk.rs` | `sdk.blood` | Complete: `HostSurface`, `EngineConfig`, `Engine`, `PartitionSpec`, `StoragePartition`, `ViewDelegate`, `AllowAllDelegate`, `WebView`, and agent accessors; all 6 unit tests ported |
 
@@ -38,31 +38,44 @@ Blood edition of the Rust crate `crates/ae-embed`, namespace `ae.embed`.
 - **`viewport` parameters use `ae.agent.NodeBounds`** (the Blood `ViewportRect`
   alias is an empty shim whose `.new` returns `NodeBounds`).
 
-## Known dependency gaps (ae-js-vm arena tier)
+## Arena DOM and dependency notes
 
-Per `blood-engine/crates/ae-js-vm/PORT_STATUS.md`, the arena VM does not install a
-`document` global, DOM wrappers, or host DOM event dispatch:
+`ae.js.vm.Realm.install_dom` cannot retain the stateful `RuntimeDomHost`
+(`ae.dom.Document` holds a GC heap with closure-bearing type ops and is not
+`Storable`/`Portable`). `Embed` therefore owns `RuntimeDomHost` directly and
+synchronizes snapshots through `ae.runtime.dom_host_sync_import`/`export` around
+evaluation, document scripts, timers, and host events:
 
-- Scripts that touch `document.*` cannot run; `Embed.evaluate`/runtime
-  evaluation covers pure ECMAScript (`1+2`, bindings, arrays, exceptions).
-- `Embed.run_document_scripts` still scans the live document, executes classic
-  scripts in tree order, and runs the `WINDOW_NAMED_ELEMENTS` and
-  `WINDOW_LOAD_SCRIPT` helpers; the load helper records one explicit realm
-  error because `document` is absent. Module/data-block scripts and missing
-  external sources are still counted/reported.
-- `Embed.fire_mouse_event` delegates to `ae.devtools.Session.fire_mouse_event`,
-  which reports the documented host error instead of dispatching listeners.
-- `Realm.heap_stats` reports the arena tier's fixed 32 GiB reservation and zero
-  collection counters, independent of `GcConfig`.
+- Arena `document`/Element/event/CSSOM/canvas/DOMParser/Selection/customElements
+  wrappers are installed. Scripts mutate the live tree, and `Embed.cdp` `DOM.*`
+  commands read the synchronized host document.
+- `Embed.run_document_scripts` scans the live document, runs classic scripts in
+  tree order, executes named-window publication and load handlers, fires trusted
+  `DOMContentLoaded` + window `load`, and exports all resulting tree, style,
+  shadow-root, form-state, and canvas updates. Modules/data blocks and missing
+  external sources are still skipped/reported by the shared script runner.
+- `Embed.eval_js` and `Embed.cdp` surround `Runtime.evaluate`/other CDP commands
+  with snapshot import/export; `Embed.tick` does the same around timers and
+  animation frames.
+- `Embed.fire_mouse_event` dispatches a trusted `MouseEvent` (clientX/clientY/
+  button) into realm listeners, honors `preventDefault`, and exports listener
+  mutations.
+- Remaining gaps: shell render still uses `ae.runtime.WindowProxy` directly;
+  script `fetch()` in an `Embed` page needs the embedder to install a stateless
+  transport via `Realm.set_fetch_handler` (stateful `FetchHost` cannot cross the
+  trait-object boundary); layout-backed synchronous geometry/CSSOM cascade reads
+  inside script and full custom-element upgrade/WAAPI remain arena gaps; no
+  headed OS window; `Realm.heap_stats` reports the arena tier's fixed 32 GiB
+  reservation and zero collection counters, independent of `GcConfig`.
 
-Ported tests exercise the live tree through `Embed.with_document_mut`,
-`Embed.document`, and the CDP DOM bridge where the Rust tests used
-`document.*` in JavaScript, and assert the explicit host-error behavior for
-host clicks and the window load helper.
+Ported tests exercise the live tree through scripted pages, `Embed.with_document_mut`,
+`Embed.document`, and the CDP DOM bridge; the script/event tests assert real
+listener dispatch, trusted events, cancellation, inline handlers, and onload
+style mutation.
 
 ## Verification
 
 - `blood check crates/ae-embed` — ok
-- `blood test crates/ae-embed` — 20 picked / 20 passed / 0 failed
+- `blood test crates/ae-embed` — 24 picked / 24 passed / 0 failed
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-embed/{lib,json,sdk}.blood` — exits 0 (advice-only notes)

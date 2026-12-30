@@ -23,9 +23,10 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 | `exec/console.rs` | `exec/console.blood`, `native.blood` | Formatters, `ConsoleLevel`, `ConsoleRecord`, `ConsoleHost`; `console.log/info/warn/error/debug/assert/count/countReset/time/timeLog/timeEnd/trace` format and capture records in `Interp.console_records`, drained by `Realm.take_console_records` / `Realm.console_records`; trait-object sink delivery remains impossible in Blood 0.0.26 |
 | `exec/fetch_api.rs` | `exec/fetch_api.blood`, `exec/fetch_objects.blood` | `HostFetchRequest`, `HostFetchResponse`, `FetchHost`, `HeaderList` ported; arena `Headers` (case-insensitive, sorted combined iteration, validation, forEach/entries/keys/values/size), `Request` (URL/method/headers/body/mode/credentials/redirect/referrer/integrity/keepalive/signal, clone, body mixin), `Response` (status/statusText/ok/type/url/headers/body/clone/body mixin, `Response.json/error/redirect`), Blob/File body integration with lazy `ReadableStream` bodies, and `fetch()` over `HostFetchRequest`/`HostFetchResponse` via `Realm.set_fetch_handler(fn(...))`; trait-object `FetchHost` delivery remains impossible in Blood 0.0.26 |
 | Streams (`streams_blob.rs` / Rust VM stream runtime) | `exec/streams.blood` | Pure-arena `ReadableStream`, `WritableStream`, `TransformStream`, default controllers/readers/writers, hidden state, queuing strategies (highWaterMark/size), enqueue/close/error, reader read/cancel/releaseLock/closed, writer write/close/abort/releaseLock/ready/closed/desiredSize, internal promise serialization, `pipeTo`/`pipeThrough`, `tee`, `values`/async iteration, and transform start/transform/flush wiring; byte/BYOB streams and complex backpressure are simplified |
-| Web Animations / EventTarget / window scaffolding | `exec/platform_objects.blood` | Arena `DocumentTimeline`/`AnimationTimeline`, `KeyframeEffect` (keyframe normalization/offsets/easing, timing options, getTiming/getComputedTiming/getKeyframes/setKeyframes/updateTiming), `Animation` (play/pause/cancel/finish/reverse/updatePlaybackRate, currentTime/startTime/playbackRate/playState/pending/effect/timeline/ready/finished/onfinish/oncancel), `EventTarget` (`addEventListener`/`removeEventListener`/`dispatchEvent`, once/object handleEvent), and `window`/`self`/`frames` global aliases with EventTarget methods on globalThis; CSS layout/sampling/interpolation and real DOM wrappers remain gaps |
+| Web Animations / EventTarget / window scaffolding | `exec/platform_objects.blood` | Arena `DocumentTimeline`/`AnimationTimeline`, `KeyframeEffect` (keyframe normalization/offsets/easing, timing options, getTiming/getComputedTiming/getKeyframes/setKeyframes/updateTiming), `Animation` (play/pause/cancel/finish/reverse/updatePlaybackRate, currentTime/startTime/playbackRate/playState/pending/effect/timeline/ready/finished/onfinish/oncancel), `EventTarget` (`addEventListener`/`removeEventListener`/`dispatchEvent`, once/object handleEvent/capture/stop/preventDefault), and `window`/`self`/`frames` aliases with EventTarget methods on `globalThis`; `Element.animate` reports `NotSupportedError` until the host animation cascade bridge exists |
 | `exec/timers.rs` | `exec/timers.blood` | `TimerOutcome`, pump limit, delay conversions ported; timer queue + `Realm.run_due_timers`/`next_timer_deadline` implemented in `exec.blood` |
-| `exec/dom_event.rs` | `exec/dom_event.blood` | `HostMouseEvent` ported; full DOM event dispatch is an arena gap |
+| `exec/dom_event.rs` | `exec/dom_event.blood` | `HostMouseEvent` and type-name mapping ported; DOM event dispatch (`Event`, subclasses, capture/bubble, trusted host events) implemented in `exec/dom_events.blood` and `Realm.dom_fire_host_event`/`dom_fire_host_mouse_event` |
+| DOM platform wrappers (`exec/dom_*.rs`, `exec/css_style.rs`, `exec/custom_elements.rs`, `exec/dom_nodes_interfaces.rs`) | `exec/dom_state.blood`, `dom_api.blood`, `dom_selectors.blood`, `dom_events.blood`, `dom_css.blood`, `dom_ranges.blood`, `dom_canvas.blood`, `dom_dispatch.blood` | Arena-owned DOM tree plus script wrappers installed by `Interp.install_dom_platform`: Node/Document/Element/Text/Comment/DocumentFragment/DocumentType/Attr/ShadowRoot, selectors, MutationObserver microtasks, events, form controls/validation, CSSStyleDeclaration/StyleSheetList/CSSStyleSheet/CSSRule, Range/Selection, canvas 2D pixels + `CanvasRenderingContext2D`, DOMParser/XMLSerializer, FileReader shell, customElements registry, named window properties, and snapshot sync hooks. Covered by 11 `dom_tests.blood` tests and runtime `dom_sync_tests.blood` |
 | `exec/jit/mod.rs` | `exec/jit.blood` | `OsrConfig`, `Unsupported`, `DeoptReason`, report/record types, `LoopCompiler`/`LoopRequest`/`LoopCompile`, `JitState` ported; Blood has no trait objects, so executable compiler hooks are recorded but loops remain interpreted |
 | `exec/text_codec.rs` | `exec/text_codec.blood` | `TextEncoder`/`TextDecoder` implemented over `ae.encoding` (labels, BOM, fatal errors, streaming replay, `encodeInto` into Uint8Array views); all 6 Rust tests ported and passing |
 | `exec/structured_clone.rs` | `exec/structured_clone.blood` | Arena `structuredClone` plus Date/RegExp/boxed primitives/Error/Map/Set/ArrayBuffer/typed-array/DataView cloning and ArrayBuffer transfer; 10 existing tests plus extended coverage pass |
@@ -50,19 +51,19 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 | `intl/cldr49/data.rs` | `intl/cldr49/data.blood` | Generated CLDR 49 tables and plural rules translated |
 | `intl/cldr49/mod.rs` | `intl/cldr49/mod.blood` | CLDR lookups + 5 ported tests pass |
 | `exec/jit/property_cache.rs` | `exec/jit/property_cache.blood` | Inline property cache + 7 ported tests pass (arena object shapes in place of `JsCell.layout_id`) |
-| `exec/custom_elements.rs` | `exec/custom_elements.blood` | Custom element name grammar/PCEN production + ported test; DOM host upgrade glue is an arena gap |
-| `exec/dom_nodes_interfaces.rs` | `exec/dom_nodes_interfaces.blood` | `HTML_INTERFACES` table, `proto_root_for_tag`, custom-element name grammar + 2 ported tests; wrapper installation is an arena gap |
-| `exec/css_style.rs` | `exec/css_style.blood` | Declaration model / serialization helpers + 2 ported tests; DOM style object glue is an arena gap |
-| `exec/dom_exception.rs` | `exec/dom_exception.blood` | Legacy code table, 25 constants, arena error minting/name/message/code helpers; DOMException prototype host glue is an arena gap (also wired in `exec/abort.blood`) |
-| `exec/dom_events_options.rs` | `exec/dom_events_options.blood` | `ListenerOptions`, option flattening, capture/removal normalization, default-passive rules ported |
-| `exec/dom_traversal_filter.rs` | `exec/dom_traversal_filter.blood` | `NodeFilter` constants, `what_to_show_bit`, filter argument conversion/invocation ported |
-| `exec/dom_nodes_namespaces.rs` | `exec/dom_nodes_namespaces.blood` | Namespace URI constants and generic `DomHost` locate/lookup/isDefaultNamespace algorithms ported |
-| `exec/dom_nodes_equality.rs` | `exec/dom_nodes_equality.blood` | Iterative `isEqualNode` and element/attribute equality ported over generic `DomHost` |
-| `exec/dom_parser.rs` | `exec/dom_parser.blood` | `SupportedType` table/validation and generic parse dispatch ported |
-| `exec/dom_range_data.rs` | `exec/dom_range_data.blood` | `Text.splitText` brand check and `normalize`/`splitText` generic host wrappers ported |
-| `exec/window_event.rs` | `exec/window_event.blood` | `WINDOW_TARGET_KEY` and `Window` receiver brand check ported; event listener dispatch is an arena gap |
-| `exec/dom_events_target.rs` | `exec/dom_events_target.blood` | EventTarget registry-key grammar and key formatting ported; EventTarget/FileReader construction and dispatch is an arena gap |
-| `exec/mutation_observer.rs` | `exec/mutation_observer.blood` | `MutationObserverInit` dictionary conversion and validation rules ported; observer host queue/wrappers are an arena gap |
+| `exec/custom_elements.rs` | `exec/custom_elements.blood` | Custom element name grammar/PCEN production + ported test; arena `customElements.define/get/whenDefined/upgrade` and definition-prototype element wrappers are wired in `exec/dom_api.blood`/`dom_dispatch.blood`, while construction (`new`) and full upgrade/lifecycle reaction callbacks remain gaps |
+| `exec/dom_nodes_interfaces.rs` | `exec/dom_nodes_interfaces.blood` | `HTML_INTERFACES` table, `proto_root_for_tag`, custom-element name grammar + 2 ported tests; wrapper prototype resolution is wired in `exec/dom_api.blood` |
+| `exec/css_style.rs` | `exec/css_style.blood` | Declaration model / serialization helpers + 2 ported tests; inline style, computed style, `cssFloat`/`float`, and stylesheet wrappers are wired in `exec/dom_css.blood` |
+| `exec/dom_exception.rs` | `exec/dom_exception.blood` | Legacy code table, 25 constants, arena error minting/name/message/code helpers; `DOMException` is also wired into the arena error/abort paths |
+| `exec/dom_events_options.rs` | `exec/dom_events_options.blood` | `ListenerOptions`, option flattening, capture/removal normalization, default-passive rules ported; `addEventListener`/`removeEventListener` honor once/capture/signal/object `handleEvent` in `exec/dom_events.blood` |
+| `exec/dom_traversal_filter.rs` | `exec/dom_traversal_filter.blood` | `NodeFilter` constants, `what_to_show_bit`, filter argument conversion/invocation ported; `createTreeWalker`/`createNodeIterator` JS wrappers are not installed yet |
+| `exec/dom_nodes_namespaces.rs` | `exec/dom_nodes_namespaces.blood` | Namespace URI constants and generic `DomHost` locate/lookup/isDefaultNamespace algorithms ported; namespaced element/attribute wrappers are wired in `exec/dom_api.blood` |
+| `exec/dom_nodes_equality.rs` | `exec/dom_nodes_equality.blood` | Iterative `isEqualNode` and element/attribute equality ported over generic `DomHost`; `Node.isEqualNode`/`isSameNode` are wired in the arena wrapper |
+| `exec/dom_parser.rs` | `exec/dom_parser.blood` | `SupportedType` table/validation and generic parse dispatch ported; `DOMParser`/`XMLSerializer` and `innerHTML`/`outerHTML` are wired through `ae-html`/`ae-xml` |
+| `exec/dom_range_data.rs` | `exec/dom_range_data.blood` | `Text.splitText` brand check and `normalize`/`splitText` generic host wrappers ported; scripted `Range`/`Selection` wrappers live in `exec/dom_ranges.blood` |
+| `exec/window_event.rs` | `exec/window_event.blood` | `WINDOW_TARGET_KEY` and `Window` receiver brand check ported; window listeners/trusted window events are dispatched in `exec/dom_events.blood` |
+| `exec/dom_events_target.rs` | `exec/dom_events_target.blood` | EventTarget registry-key grammar and key formatting ported; DOM EventTarget wrappers, FileReader shell, and dispatch are wired in `exec/dom_api.blood`/`dom_events.blood` |
+| `exec/mutation_observer.rs` | `exec/mutation_observer.blood` | `MutationObserverInit` dictionary conversion and validation rules ported; observer registration/microtask delivery is wired in the arena DOM state and flush hook |
 
 ## Core semantics extended in the arena interpreter
 
@@ -239,14 +240,24 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   pressure.
 - **Streams/DOM/platform**: streams are pure-arena with simplified byte/BYOB
   stream and complex backpressure semantics; `fetch()` uses a function-pointer
-  handler API because Blood 0.0.26 has no trait objects, so `FetchHost` is not
-  stored directly; native DOM wrappers (`Document`/`Node`/`Element`, events,
-  ranges, observers, custom-element upgrade, forms, canvas, CSSOM, selection,
-  shadow DOM, navigation), CSS animation sampling/interpolation, and full
-  `window`/`document` globals remain arena gaps. `Event` and `DOMException` are
-  installed for `AbortSignal` even without a DOM host. `Blob`/`File` are
-  implemented standalone. A DOM host trait-object bridge is not feasible
-  without a larger API redesign.
+  handler API (`Realm.set_fetch_handler` / `WindowProxy.set_fetch_handler_fn`)
+  because Blood 0.0.26 has no trait objects, so `FetchHost` is not stored
+  directly and the host must supply a stateless loader. The arena DOM platform
+  wrappers cover the tree, selectors, events, observers, forms, canvas 2D,
+  CSSOM inline/style-sheet objects, ranges, selection, DOMParser/XMLSerializer,
+  FileReader shell, shadow roots, named window access, and basic
+  `customElements`; remaining DOM/platform gaps are:
+  layout-backed synchronous reads inside script (`getBoundingClientRect`,
+  `getClientRects`, `offset*`/`client*` return empty/zero, `getComputedStyle`
+  covers inline/UA declarations only, `elementFromPoint` returns `null`,
+  `document.fonts` resolves immediately without host face-loading settlement);
+  `Element.animate`/Web Animations integration with the shell cascade;
+  custom-element `new` construction and full upgrade/lifecycle callbacks;
+  `NodeIterator`/`TreeWalker` JS wrappers; stateful `DomHost`/`ConsoleHost`/
+  `WebStorageHost` trait delivery (snapshot sync is used instead); and full
+  transition/animation event dispatch into JS. `Blob`/`File` are implemented
+  standalone. A DOM host trait-object bridge is not feasible without a larger
+  API redesign.
 - **Array edges**: `ArraySpeciesCreate` is applied by `map`/`filter`/`slice`/
   `splice`/`concat`/`flat`/`flatMap`; `toSpliced`/`toSorted`/`copyWithin`/
   `toReversed`/`with` exist with generic array-like handling; extended-length
@@ -281,7 +292,10 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 ## Verification snapshot
 
 - `blood check crates/ae-js-vm` — ok
-- `blood test crates/ae-js-vm` — 152 picked / 152 passed / 0 failed
+- `blood test crates/ae-js-vm` — 177 picked / 177 passed / 0 failed
+- New arena DOM coverage: 11 tests in `dom_tests.blood` (wrappers/tree/selectors/
+  innerHTML/events/observers/forms/CSSOM/canvas/parser/range-selection-shadow-
+  customElements/snapshot binding).
 - `blood check` (workspace) — ok
 - Ported/added test coverage now includes bigint (2), buffer (2), frame layout
   (4), intl digits (4), intl tag (3), intl cldr49 (5), property cache (7),

@@ -19,7 +19,7 @@ expose the required behavior.
 | `src/window_ui.rs` | `window_ui.blood` | Complete: chrome composition, scrollbar overlay, document title, session/tab state, chrome/page click and key routing, address bar editing, navigation/reload, resize, live-window replay driver + receipt; 4 pure unit tests ported |
 | `src/main.rs` | `main.blood` | Complete CLI (`open`, `demo-tabs`, `eval`, `snapshot`, `window`, `replay`, default smoke report), tab strip, address-bar file resolution, replay surface parsing; 8 tests ported |
 | `tests/chrome_render.rs` | `chrome_render_tests.blood` | All 3 pixel-level chrome tests ported |
-| `tests/interactive_input.rs` | `interactive_input_tests.blood` | All 10 tests ported (adapted where the VM gap blocks JS listeners) |
+| `tests/interactive_input.rs` | `interactive_input_tests.blood` | All 10 tests ported with scripted DOM listeners, trusted click coordinates, `preventDefault` cancellation, and timer/DOM-output synchronization |
 | `tests/cli.rs` | `cli_tests.blood` | 4 active tests ported by invoking `shell_run` directly; the two `#[ignore]` macOS WindowServer smoke tests are omitted like their upstream `ignore` |
 
 ## Blood adaptations
@@ -30,21 +30,17 @@ expose the required behavior.
   (insertion order mirrors the Rust `BTreeMap` order for these frame ids).
   `PathBuf` maps to `str`, `usize` to `u64`, `Instant`/`Timer` to
   `std.time.Timer` + `std.sys.Clock`.
-- **`ae.js.vm` arena tier gaps.** The arena VM has no DOM platform objects,
-  `window` alias, or host DOM event dispatch; `Embed.fire_mouse_event` reports
-  `EmbedError.Session`. `InteractiveBrowser.click_at` treats that documented
-  gap as a non-canceled event so host-side focus, checkbox/radio toggling,
-  link resolution, and form submission still run. Realm-isolation probes use
-  `globalThis.__rootSecret`/`globalThis.__childSecret` instead of `window.*`
-  (same global object; `window` is not installed in `ae.devtools.Session`'s
-  realm). Test pages that relied on JS DOM listeners are adapted:
-  - authoritative click/link/checkbox/scroll/typing/form/GET/POST/tick flows
-    are exercised end-to-end;
-  - `preventDefault` listener cancellation and JS listener observation cannot
-    be observed and are documented in the adapted test;
-  - the tick test uses `globalThis.ticks` and checks it through
-    `evaluate_in_frame` instead of writing `document.getElementById(...)`;
-    the host DOM output path remains covered by the selection/editing tests.
+- **Arena DOM integration.** The `ae.js.vm` arena tier installs DOM platform
+  wrappers and `Embed` synchronizes the live `RuntimeDomHost` document to/from
+  the realm around evaluation, document scripts, timers, and host mouse events.
+  Page scripts can listen to trusted clicks, inspect `clientX`/`clientY`, and
+  cancel activation with `preventDefault`; `InteractiveBrowser.click_at`
+  propagates real dispatch results into focus, checkbox/radio toggling, link
+  navigation, and form submission. `Embed.tick` synchronizes timer/rAF DOM
+  mutations (for example `textContent` writes) back to the host document.
+  Remaining arena limits (layout-backed script geometry, `fetch()` host
+  transport, full WAAPI/custom-element upgrade reactions) are listed in
+  `ae-js-vm/PORT_STATUS.md`.
 - **GC heap telemetry.** The arena tier's `heap_stats` reports the fixed
   reservation with zero committed/collection counters. `MemorySnapshot`
   surfaces the real values; the replay test asserts committed `<=` reserved
