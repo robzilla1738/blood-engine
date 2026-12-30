@@ -29,9 +29,37 @@ This package is the Blood 0.0.26 edition of `crates/ae-renderer` (namespace
   always accepted, cancel replacing a queued task with `Cancelled`, and active
   task cancel latching (4 tests). The queue is internal pending threaded reader
   wiring.
-- 13 tests (error display, sandbox gate, legacy handshake/duplicate/version
-  tests, plus v6 handshake, v6 reject, v6 init mismatch, bulk answer streaming,
-  and 4 queue/cancel tests).
+- `page.blood`: v6 page command routing. Each view owns a real
+  `ae-runtime.WindowProxy` realm and paints through `ae-page`
+  (`render_live_document_view` with captured CSSOM/adopted stylesheets).
+  Routed commands:
+  - `CreateView` (requires `AssignSite`, creates the blank realm),
+  - `LoadDocument` (real script execution + first frame as
+    `DocLoaded` + `FrameHeader`/`FrameChunk` or ring `FrameReady`),
+  - `Eval` (real realm evaluation, DOM-snapshot mutation detection, repaint),
+  - `Tick` (due timers + animation frames, mutation-gated repaint, clock-only
+    advance),
+  - `Scroll` and `Resize` (real re-layout/repaint),
+  - `VisibleText`, `HitTest` (runtime `elementFromPoint` + DOM-handle mapping),
+    `Focusables` (sequential focus order/handles), `Accessibility` (semantic
+    roles/levels/names/rects),
+  - `Pointer`, `Key`, `Ime` (real DOM event dispatch + mutation-gated repaint),
+  - `Dom` `ReadText`, `State`, `TakeNavigation` (other Dom ops fail closed
+    typed as `UnexpectedMessage`),
+  - `DestroyView` (ring retained when `keep_ring`, dropped when closing),
+    `AttachRing` (typed `RingFailed` when the SHM descriptor is absent),
+    `FrameRelease` (no-op socket-ordered), `BulkCommand` (typed
+    `UnexpectedMessage`), `LoadDocumentShm`/`AttachFonts` (typed
+    `UnexpectedMessage` missing SHM descriptor), and any remaining command
+    fails closed typed.
+  - Pure in-memory frame ring publication via `ae.ipc.ShmRing` with bounded
+    damage bands/union fallback; frame damage test ported.
+- 20 tests (error display, sandbox gate, legacy handshake/duplicate/version
+  tests, v6 handshake/reject/init mismatch, bulk answer streaming, 4
+  queue/cancel tests, plus real page load/eval/tick/scroll/resize/destroy,
+  ring publication/keep-ring, visible text/hit test/focusables/accessibility,
+  pointer/key/IME/Dom state, descriptor/unsupported failure typing, damage
+  bounding, and a socket-driven v6 page command flow).
 
 ## Verification
 
@@ -40,20 +68,29 @@ This package is the Blood 0.0.26 edition of `crates/ae-renderer` (namespace
 
 ## Remaining gaps
 
-- The Rust renderer's page pipeline (`src/page.rs`: load/script/layout/paint/
-  raster frames, view registry, mutation epochs, frame rings) and
-  `ae-page`/embed v2 integration are not ported; Blood's renderer is a
-  lifecycle protocol shell. The kernel's `R03` frame tests therefore use the
-  deterministic in-process `ae-page`/`ae-runtime` frame model in
-  `ae-kernel/frame_render.blood` rather than page commands over the renderer
-  binary.
-- No `CreateView`/`DestroyView`/`LoadDocument`/`LoadDocumentShm`/`Eval`/`Tick`/
-  `Scroll`/`Resize`/input/DOM/A11y/IME/ring/font/bulk-command handling; v6
-  page commands fail closed as `unsupported v6 command`.
+- No POSIX shared-memory mapping or `SCM_RIGHTS` descriptor transport in
+  Blood 0.0.26: `LoadDocumentShm`, `AttachFonts`, and `AttachRing` over the
+  socket fail closed with typed errors (`missing SHM descriptor` /
+  `no descriptor`), and brokered database descriptors passed with
+  `AssignSite`, plus the browser database/font broker, remain unported. The
+  pure ring/descriptor/document-slot validation lives in
+  `ae-ipc/shm.blood`; real `ae-ipc` POSIX `Ring` mapping is still missing.
+- `Eval` mutation detection uses document HTML snapshot inequality (0/1
+  mutation epoch), not the upstream per-mutation counter; `Tick` timer/animation
+  errors are not surfaced as script-error counts.
+- `Dom` supports `ReadText`, `State`, and `TakeNavigation`; `Focus`, `Geometry`,
+  `Selection`, `FindText`, `Activate`, `ControlWrite`, and `Editable` fail
+  closed typed. `Focusables` does not yet implement disabled
+  fieldset/optgroup/option filtering or shadow-boundary ordering. Screenshot
+  / DOM accessibility layout matches the runtime's `getBoundingClientRect`
+  rather than a dedicated a11y tree.
+- Font bundles are validated/materialized by the kernel `frame_render` model,
+  but the renderer does not inject brokered `AEFB` faces into its own live
+  window until a descriptor/payload transport exists.
 - No dedicated IPC reader thread, Condvar command queue wakeup, or JS VM
-  `AtomicBool` interrupt flag wiring; `CommandQueue` is not yet on the live
-  reader path and `Cancel` acknowledges immediately with `request: 0` because
-  no page script can be executing.
-- No SHM `DocumentSlot`/frame-ring mapping or descriptor adoption; no
-  `PayloadTooLarge` streaming path tested against a live kernel handle.
-- No browser database/font broker descriptors passed with `AssignSite`.
+  `AtomicBool` interrupt flag wiring; `CommandQueue` is still not on the live
+  reader path and `Cancel` acknowledges immediately with `request: 0`.
+- `Pointer` hover state and wheel scrolling beyond event dispatch are not
+  modelled; `Ime` preedit/cancel do not maintain composition state and
+  `CompositionEvent` is unavailable in the current runtime (uses `Event`).
+- No live `PayloadTooLarge` streaming path tested against a kernel handle.
