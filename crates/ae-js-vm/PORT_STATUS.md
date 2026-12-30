@@ -19,14 +19,14 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 | `module_rec.rs` | `module_rec.blood` | Complete including RFC 8259 JSON validator, path resolution, typed module requests, graph extension, namespace export resolution, byte/text/json/source module data map, and `prepare_graph_with_data`; no Rust tests |
 | `regex_cache.rs` | `regex_cache.blood` | Complete, owned `RegExp` clones in place of `Rc` |
 | `value.rs` | `value.blood` | Complete, no Rust tests; `exec.blood` adds symbol-key encoded property keys |
-| `lib.rs` (host data types and `resolve_module_specifier`) | `lib.blood`, `hosts.blood` | Host enums/structs, `ClientRect`/layout types, `WebStorageHost`, `DomHost` (all 200 methods with default bodies), `resolve_module_specifier` ported; integration tests partially ported in `lib_tests.blood` and extended tests |
+| `lib.rs` (host data types and `resolve_module_specifier`) | `lib.blood`, `hosts.blood` | Host enums/structs, `ClientRect`/layout types, `LayoutQuery`/`LayoutQueryResponse` and `Realm.set_layout_handler`, `WebStorageHost`, `DomHost` (all 200 methods with default bodies), `resolve_module_specifier` ported; integration tests partially ported in `lib_tests.blood` and extended tests |
 | `exec/console.rs` | `exec/console.blood`, `native.blood` | Formatters, `ConsoleLevel`, `ConsoleRecord`, `ConsoleHost`; `console.log/info/warn/error/debug/assert/count/countReset/time/timeLog/timeEnd/trace` format and capture records in `Interp.console_records`, drained by `Realm.take_console_records` / `Realm.console_records`; trait-object sink delivery remains impossible in Blood 0.0.26 |
 | `exec/fetch_api.rs` | `exec/fetch_api.blood`, `exec/fetch_objects.blood` | `HostFetchRequest`, `HostFetchResponse`, `FetchHost`, `HeaderList` ported; arena `Headers` (case-insensitive, sorted combined iteration, validation, forEach/entries/keys/values/size), `Request` (URL/method/headers/body/mode/credentials/redirect/referrer/integrity/keepalive/signal, clone, body mixin), `Response` (status/statusText/ok/type/url/headers/body/clone/body mixin, `Response.json/error/redirect`), Blob/File body integration with lazy `ReadableStream` bodies, and `fetch()` over `HostFetchRequest`/`HostFetchResponse` via `Realm.set_fetch_handler(fn(...))`; trait-object `FetchHost` delivery remains impossible in Blood 0.0.26 |
 | Streams (`exec/streams_blob.rs` / Rust VM stream runtime) | `exec/streams.blood` | Pure-arena `ReadableStream`, `WritableStream`, `TransformStream`, default controllers/readers/writers, hidden state, queuing strategies (highWaterMark/size), enqueue/close/error, reader read/cancel/releaseLock/closed, writer write/close/abort/releaseLock/ready/closed/desiredSize, internal promise serialization, `pipeTo`/`pipeThrough`, `tee`, `values`/async iteration, and transform start/transform/flush wiring; byte streams (`type: "bytes"`), `ReadableByteStreamController`, `ReadableStreamBYOBReader`, `ReadableStreamBYOBRequest` (`view`/`respond`/`respondWithNewView`), BYOB view filling/partial reads, and writable `size`-based backpressure (`ready`/`desiredSize`) are implemented; some exotic byte-stream/tee/pipe edge cases remain simplified |
 | Web Animations / EventTarget / window scaffolding | `exec/platform_objects.blood` | Arena `DocumentTimeline`/`AnimationTimeline`, `KeyframeEffect` (sequence and property-indexed keyframe normalization/offsets/easing, timing options, getTiming/getComputedTiming/getKeyframes/setKeyframes/updateTiming), `Animation` (play/pause/cancel/finish/reverse/updatePlaybackRate, currentTime/startTime/playbackRate/playState/pending/effect/timeline/ready/finished/onfinish/oncancel), `EventTarget` (`addEventListener`/`removeEventListener`/`dispatchEvent`, once/object handleEvent/capture/stop/preventDefault), and `window`/`self`/`frames` aliases with EventTarget methods on `globalThis`; `Element.animate` constructs `KeyframeEffect`/`Animation`, evaluates easing functions, samples numeric/px/colour interpolation into inline style, samples `listStyleImage`/`display` into animation-owned cascade state without mutating attributes, and `Element.getAnimations({ subtree })` reports live animations; shell cascade export for the sampled properties and transition/animation events remain gaps |
 | `exec/timers.rs` | `exec/timers.blood` | `TimerOutcome`, pump limit, delay conversions ported; timer queue + `Realm.run_due_timers`/`next_timer_deadline` implemented in `exec.blood` |
 | `exec/dom_event.rs` | `exec/dom_event.blood` | `HostMouseEvent` and type-name mapping ported; DOM event dispatch (`Event`, subclasses, capture/bubble, trusted host events) implemented in `exec/dom_events.blood` and `Realm.dom_fire_host_event`/`dom_fire_host_mouse_event` |
-| DOM platform wrappers (`exec/dom_*.rs`, `exec/css_style.rs`, `exec/custom_elements.rs`, `exec/dom_nodes_interfaces.rs`) | `exec/dom_state.blood`, `dom_api.blood`, `dom_selectors.blood`, `dom_events.blood`, `dom_css.blood`, `dom_ranges.blood`, `dom_canvas.blood`, `dom_dispatch.blood` | Arena-owned DOM tree plus script wrappers installed by `Interp.install_dom_platform`: Node/Document/Element/Text/Comment/DocumentFragment/DocumentType/Attr/ShadowRoot, selectors, MutationObserver microtasks, events, form controls/validation, CSSStyleDeclaration/StyleSheetList/CSSStyleSheet/CSSRule, Range/Selection, canvas 2D pixels + `CanvasRenderingContext2D`, DOMParser/XMLSerializer, FileReader shell, customElements registry with scripted `new` construction, definition upgrades, `observedAttributes` and connected/disconnected/attributeChanged callbacks, `DOMRectReadOnly`/`DOMRect` constructors/fromRect/accessors/toJSON and branded `getBoundingClientRect()`, `NodeFilter`/`TreeWalker`/`NodeIterator` wrappers, named window properties, and snapshot sync hooks. Covered by 11 `dom_tests.blood` tests, runtime `dom_sync_tests.blood`, and T96 follow-up DOM tests |
+| DOM platform wrappers (`exec/dom_*.rs`, `exec/css_style.rs`, `exec/custom_elements.rs`, `exec/dom_nodes_interfaces.rs`) | `exec/dom_state.blood`, `dom_api.blood`, `dom_selectors.blood`, `dom_events.blood`, `dom_css.blood`, `dom_ranges.blood`, `dom_canvas.blood`, `dom_dispatch.blood` | Arena-owned DOM tree plus script wrappers installed by `Interp.install_dom_platform`: Node/Document/Element/Text/Comment/DocumentFragment/DocumentType/Attr/ShadowRoot, selectors, MutationObserver microtasks, events, form controls/validation, `FormData`/`requestSubmit`/`formdata` events, ARIA string and element-reference reflection on `Element`/`ElementInternals`, CSSStyleDeclaration/StyleSheetList/CSSStyleSheet/CSSRule, Range/Selection, canvas 2D pixels + `CanvasRenderingContext2D`, DOMParser/XMLSerializer, FileReader shell, customElements registry with scripted `new` construction, definition upgrades, `observedAttributes` and connected/disconnected/attributeChanged callbacks, `DOMRectReadOnly`/`DOMRect` constructors/fromRect/accessors/toJSON and branded `getBoundingClientRect()`, `NodeFilter`/`TreeWalker`/`NodeIterator` wrappers, named window properties, synchronous layout/hit-test/style/font hook reads via `Realm.set_layout_handler`, and snapshot sync hooks. Covered by 13 `dom_tests.blood` tests, runtime `dom_sync_tests.blood`, and T96 follow-up DOM tests |
 | `exec/jit/mod.rs` | `exec/jit.blood` | `OsrConfig`, `Unsupported`, `DeoptReason`, report/record types, `LoopCompiler`/`LoopRequest`/`LoopCompile`, `JitState` ported; Blood has no trait objects, so executable compiler hooks are recorded but loops remain interpreted |
 | `exec/text_codec.rs` | `exec/text_codec.blood` | `TextEncoder`/`TextDecoder` implemented over `ae.encoding` (labels, BOM, fatal errors, streaming replay, `encodeInto` into Uint8Array views); all 6 Rust tests ported and passing |
 | `exec/structured_clone.rs` | `exec/structured_clone.blood` | Arena `structuredClone` plus Date/RegExp/boxed primitives/Error/Map/Set/ArrayBuffer/typed-array/DataView cloning and ArrayBuffer transfer; 10 existing tests plus extended coverage pass |
@@ -210,8 +210,10 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   source-text modules reject source-phase imports; module data maps and
   `prepare_graph_with_data` are exposed on `Realm` but the Rust `ae-testing`
   test262 executor has not been rewired to call them (scope kept to
-  `ae-js-vm`); `eval('import.meta')` remains a parser SyntaxError (the parser
-  lives in `ae-js-syntax`).
+  `ae-js-vm`); `eval('import.meta')` and `Function('import.meta')` throw
+  `SyntaxError`, matching the Script goal requirement (the `Function`
+  constructor now parses/compiles real dynamic bodies instead of returning a
+  placeholder).
 - **Proxy invariant checking**: invariants are enforced for the common traps;
   proxy-of-proxy forwarding and revoked-proxy `TypeError` paths are covered for
   the common operations, while some exotic target descriptor corner cases
@@ -222,9 +224,11 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   import signature, JS throws propagate as JS exceptions, and reentrant calls
   into wasm work; instances are persistent live `ae.wasm.Instance` values held
   on `Interp` so start runs once and unexported globals/state persist; module
-  start functions that call an imported JavaScript function during
-  instantiation still cannot suspend through `instantiate_in_store` and fail
-  with `RuntimeError`. `WebAssembly.Exception` supports construction, `is`,
+  start functions that call imported JavaScript now suspend correctly through
+  a rewritten start export driven by `Instance.invoke_step`, with JS throws
+  propagated and failed instances discarded. Multi-value host callback results
+  use `CreateListFromArrayLike` (length/indices read in order) and require the
+  exact result arity. `WebAssembly.Exception` supports construction, `is`,
   `getArg`, and `stack`; uncaught wasm exceptions are materialized as
   `WebAssembly.Exception` with payload conversion; module-defined exported
   tags keep stable linked identities across calls. Externref globals/values
@@ -280,20 +284,21 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   `TreeWalker`/`NodeIterator`, `DOMRect`/`DOMRectReadOnly`, custom-element
   construction/upgrade/lifecycle reactions, and `Element.animate`/
   `getAnimations` style sampling; remaining DOM/platform gaps are:
-  layout-backed synchronous reads inside script (`getBoundingClientRect` and
-  `offset*` reflect host-bound geometry only during font settlement,
-  `getClientRects` returns empty, `client*`/`scroll*` reflect only bound
-  metrics, `getComputedStyle` covers inline/UA declarations plus the
-  `listStyleImage` author/animation cascade, `elementFromPoint` returns `null`);
-  `document.fonts` keeps one stable `FontFaceSet` per document whose `ready`
-  promise settles during the rendering update after microtasks/layout; full
-  shell animation cascade and transition/animation event dispatch into JS;
-  customized built-in elements
-  (`extends` is now supported, form-associated basics plus
-  `formAssociatedCallback`/`formDisabledCallback` and `ElementInternals`
-  ARIA reflection are implemented, but full form submission encodings,
-  `formStateRestoreCallback` settlement, scoped registries, and full
-  custom-element reaction timing remain partial);
+  layout-backed synchronous reads inside script (`Realm.set_layout_handler`
+  accepts a stateless `fn(LayoutQuery) -> Result<LayoutQueryResponse, str>`
+  for rects, client rects, offsets, box metrics, hit testing,
+  `elementsFromPoint`, viewport size, computed-style declarations,
+  `FontFaceSet.check`, and font-ready gating; without a handler, rect/offset
+  reads keep host-bound geometry samples and other layout reads return empty
+  values, and `document.fonts.ready` settles during the rendering update);
+  full shell animation cascade and transition/animation event dispatch into
+  JS; customized built-in elements (`extends` is supported along with
+  form-associated basics, `formAssociatedCallback`/`formDisabledCallback`,
+  `FormData`, `requestSubmit`/`formdata` events, and ARIA string/element
+  reference reflection on `Element`/`ElementInternals`; full form submission
+  encodings, `formStateRestoreCallback` settlement, scoped registries, and
+  full custom-element reaction timing remain partial); Worker/WebSocket
+  interfaces remain absent;
   stateful `DomHost`/`ConsoleHost`/`WebStorageHost` trait delivery (snapshot
   sync is used instead). `Blob`/`File` are implemented standalone. A
   DOM host trait-object bridge is not feasible without a larger API redesign.
@@ -307,10 +312,11 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 - **ShadowRealm**: each realm now bootstraps a separate intrinsic prototype and
   constructor set (with shared well-known/registered symbols) and switches it on
   evaluate and wrapped calls; module `importValue` supports source modules over
-  the host loader or module source data map plus JSON/text/bytes module data
-  maps (default export only, with ShadowRealm boundary wrapping), and rejects
-  non-source dependencies; host `$262` source-phase hooks remain outside
-  `importValue`.
+  the host loader or module source data map, resolves JSON/text/bytes
+  dependencies through module data maps/loaders, resolves `<module source>`
+  source-phase dependencies, and boundary-wraps exports (default/named
+  primitives and callables cross; non-callable objects reject with
+  `TypeError`); host `$262` source-phase hooks remain outside `importValue`.
 
 ## Deliberate Blood adaptations
 
@@ -342,7 +348,7 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 ## Verification snapshot
 
 - `blood check crates/ae-js-vm` — ok
-- `blood test crates/ae-js-vm` — 203 picked / 203 passed / 0 failed (172 executed, 31 cached)
+- `blood test crates/ae-js-vm` — 212 picked / 212 passed / 0 failed (new coverage: 3 layout-host hook tests, FormData/requestSubmit, ARIA element-reference reflection, WebAssembly start import and multi-value list semantics, ShadowRealm non-source/source-phase dependencies, and import.meta module identity/eval-goal regression)
 - New arena DOM coverage: 11 tests in `dom_tests.blood` (wrappers/tree/selectors/
   innerHTML/events/observers/forms/CSSOM/canvas/parser/range-selection-shadow-
   customElements/snapshot binding); T96 adds `followup_tests.blood` (13 tests
