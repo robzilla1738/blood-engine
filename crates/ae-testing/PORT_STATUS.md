@@ -20,7 +20,7 @@ Binary entry points live under `ae.testing.bin.<runner>`.
 | `src/html5lib.rs` | `html5lib.blood`, `html5lib_tests.blood` | Complete; 11 tests. |
 | `src/html5lib_reconciliation.rs` | `html5lib_reconciliation.blood` | Complete reconciliation tables/matchers. Blood cannot store borrowed slices in const struct arrays, so `tree_count()`/`tree_canonical()` return owned `Vec` tables (27 and 8 entries) with the same content. |
 | `src/test262.rs` | `test262.blood`, `test262_tests.blood` | Complete; 12 tests. |
-| `src/test262_vm.rs` | `test262_vm.blood`, `test262_vm_tests.blood` | Complete (arena VM/JIT adaptations); 34 tests. |
+| `src/test262_vm.rs` | `test262_vm.blood`, `test262_vm_tests.blood` | Complete (arena VM/JIT adaptations); 35 tests. Module graphs are preloaded into an executor cache and injected through `Realm.set_module_source_data`/`set_module_text_data`/`set_module_json_data`/`set_module_byte_data`, closing the bytes/text/JSON module loader gap; the Test262 host prelude installs `$262` and supplies cooperative `Atomics.wait`/`notify`/`waitAsync` fallbacks while the agent runner compiles rewritten generator callbacks through `eval` because the arena `Function` constructor rejects dynamic bodies. |
 | `src/wpt.rs` | `wpt.blood`, `wpt_tests.blood` | Complete; 4 tests. |
 | `src/url_suite.rs` | `url_suite.blood`, `url_suite_tests.blood` | Complete; 3 tests. |
 | `src/wpt_dom.rs` | `wpt_dom.blood`, `wpt_dom_prelude.blood`, `wpt_dom_tests.blood` | Complete over the arena DOM platform; 49 tests plus the 3 `tests/wpt_dom_smoke.rs` integration tests ported there. Curated WPT DOM fixtures report 18 pass / 3 fail / 2 unsupported (only Worker/WebSocket absent); corpus `fetch()` stays host-lexical because the stateful `FetchHost` cannot capture `std.sys.Fs`. |
@@ -123,7 +123,7 @@ these surfaces:
 ## Verification
 
 - `blood check crates/ae-testing` — ok
-- `blood test crates/ae-testing` — 284 picked, 284 passed, 0 failed, 0 refused
+- `blood test crates/ae-testing` — 285 picked, 285 passed, 0 failed, 0 refused
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-testing` — warnings/advice only (mostly needless clones;
   no lint errors)

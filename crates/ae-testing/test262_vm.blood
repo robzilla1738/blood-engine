@@ -18,8 +18,10 @@ namespace ae.testing.test262_vm
 //! deterministic `std.sys.Random.Fixed` layer, preserving the exact `ae-jit` planning and
 //! publication code paths. The arena VM exposes no region-entry or loop-compiler hook, so
 //! guarded-region telemetry is honestly empty and loop OSR is reported as deoptimized with the
-//! baseline's refusal observation. Module loading has no filesystem loader hook in a pure trait
-//! method, so the in-memory module graph is evaluated through `Realm.eval_modules`.
+//! baseline's refusal observation. Blood trait methods are pure, so module graphs are preloaded
+//! into an executor cache through `preload_module_cases` and injected into each realm through
+//! `Realm.set_module_source_data`/`set_module_text_data`/`set_module_json_data`/
+//! `set_module_byte_data` before evaluation.
 
 priv const DEFAULT_INCLUDES: [str; 2] = ["assert.js", "sta.js"]
 
@@ -137,6 +139,47 @@ priv const AGENT_PRELUDE: str = r####"(function() {
   var nativeNotify = Atomics.notify;
   var nativeWait = Atomics.wait;
   var nativeWaitAsync = Atomics.waitAsync;
+  // The Blood arena exposes the synchronous Atomics operations but not the
+  // blocking wait/notify entry points. The cooperative scheduler only probes
+  // atomically (zero-timeout validation) and drives suspension in JS, so the
+  // fallbacks validate the view/index and report the immediate outcome.
+  function auxAtomicView(typedArray, name) {
+    if (Object.prototype.toString.call(typedArray) !== "[object Int32Array]") {
+      throw new TypeError("Atomics." + name + " requires an Int32Array");
+    }
+  }
+  function auxAtomicIndex(typedArray, index) {
+    var numeric = +index;
+    if (isNaN(numeric) || numeric < 0 || Math.trunc(numeric) >= typedArray.length) {
+      throw new RangeError("Invalid atomic access index");
+    }
+    return Math.trunc(numeric);
+  }
+  if (typeof nativeWait !== "function") {
+    nativeWait = function(typedArray, index, value, timeout) {
+      auxAtomicView(typedArray, "wait");
+      var slot = auxAtomicIndex(typedArray, index);
+      if (typedArray[slot] !== value) return "not-equal";
+      return "timed-out";
+    };
+  }
+  if (typeof nativeNotify !== "function") {
+    nativeNotify = function(typedArray, index, count) {
+      auxAtomicView(typedArray, "notify");
+      auxAtomicIndex(typedArray, index);
+      return 0;
+    };
+  }
+  if (typeof nativeWaitAsync !== "function") {
+    nativeWaitAsync = function(typedArray, index, value, timeout) {
+      auxAtomicView(typedArray, "waitAsync");
+      var slot = auxAtomicIndex(typedArray, index);
+      if (typedArray[slot] !== value) return { async: false, value: "not-equal" };
+      var numeric = +timeout;
+      if (!isNaN(numeric) && numeric <= 0) return { async: false, value: "timed-out" };
+      return { async: true, value: null };
+    };
+  }
   var hasBigInt64 = typeof BigInt64Array === "function";
   var BIGINT64_PROTO = hasBigInt64 ? BigInt64Array.prototype : null;
   // Loop iterations and immediate wait outcomes hand control back to the
@@ -755,7 +798,11 @@ priv const AGENT_PRELUDE: str = r####"(function() {
     }
     if (rewritten !== null) {
       try {
-        runner = new Function("$262", "__auxAgentWait", "__auxPulse", rewritten);
+        // Blood arena `Function` constructor rejects dynamic bodies with a
+        // host error, so compile the rewritten agent function through eval.
+        runner = eval(
+          "(function($262, __auxAgentWait, __auxPulse) {\n" + rewritten + "\n})"
+        );
       } catch (rewriteSyntaxError) {
         runner = null;
       }
@@ -857,6 +904,21 @@ priv const AGENT_PRELUDE: str = r####"(function() {
 })();
 "####
 
+/// Installs the minimal Test262 host `$262` global when the realm does not
+/// already provide one. The agent prelude enriches it with `$262.agent`.
+priv const HOST_262_PRELUDE: str = r####"(function () {
+  if (typeof $262 !== "undefined") { return; }
+  var host = {};
+  host.global = globalThis;
+  Object.defineProperty(globalThis, "$262", {
+    value: host,
+    writable: true,
+    enumerable: false,
+    configurable: true
+  });
+})();
+"####
+
 /// In-process Test262 executor backed by real `ae-js-vm` Tier 0 realms and the
 /// real `ae-jit` Tier 1 baseline.
 ///
@@ -871,6 +933,15 @@ priv const AGENT_PRELUDE: str = r####"(function() {
 pub struct AeJsVmTest262Executor {
     harness_dir: str
     harness_files: Map<str, str>
+    module_cache: u64
+}
+
+/// Preloaded module file contents consulted by pure `execute` calls.
+priv struct Test262ModuleCache {
+    sources: Map<str, str>
+    texts: Map<str, str>
+    jsons: Map<str, str>
+    bytes: Map<str, Vec<u8>>
 }
 
 impl std.Show for AeJsVmTest262Executor {
@@ -927,9 +998,16 @@ pub fn AeJsVmTest262Executor.new(
     }
     let harness_files = Map.new<str, str>()
     load_harness_files(canonical, canonical, mut harness_files)?
+    let module_cache = std.hot.box_new_shared<Test262ModuleCache>(Test262ModuleCache {
+        sources: Map.new<str, str>()
+        texts: Map.new<str, str>()
+        jsons: Map.new<str, str>()
+        bytes: Map.new<str, Vec<u8>>()
+    })
     .Ok(AeJsVmTest262Executor {
         harness_dir: canonical
         harness_files: harness_files
+        module_cache: module_cache
     })
 }
 
@@ -938,6 +1016,177 @@ pub fn AeJsVmTest262Executor.new(
 /// Blood adaptation: returns an owned `str` (the Rust API returns `&Path`).
 pub fn AeJsVmTest262Executor.harness_dir(executor: AeJsVmTest262Executor) -> str {
     executor.harness_dir.clone()
+}
+
+/// Preloads the static module graph of one Test262 case into the executor's
+/// module data cache.
+///
+/// Blood trait methods are pure, so filesystem reads happen here through the
+/// `std.sys.Fs` service and are then injected into each realm through
+/// `Realm.set_module_source_data`/`set_module_text_data`/`set_module_json_data`/
+/// `set_module_byte_data`. Source imports are followed recursively; missing
+/// files are left out so the VM reports the resolution error during
+/// evaluation.
+///
+/// # Errors
+/// Returns [`Test262ExecutionError`] only for harness infrastructure failures.
+pub fn AeJsVmTest262Executor.preload_module_case(
+    executor: AeJsVmTest262Executor,
+    case: ae.testing.test262.Test262Case,
+) -> Result<(), ae.testing.test262.Test262ExecutionError> needs { std.sys.Fs } {
+    test262_preload_module_source(
+        executor.module_cache,
+        case.path.clone(),
+        case.source.clone(),
+    )
+}
+
+/// Preloads every module-flagged case in `cases`.
+///
+/// # Errors
+/// See [`Self::preload_module_case`].
+pub fn AeJsVmTest262Executor.preload_module_cases(
+    executor: AeJsVmTest262Executor,
+    cases: [ae.testing.test262.Test262Case],
+) -> Result<(), ae.testing.test262.Test262ExecutionError> needs { std.sys.Fs } {
+    for i in 0..cases.len() {
+        let case = cases[i]
+        if case.metadata.flags.contains("module") {
+            test262_preload_module_source(
+                executor.module_cache,
+                case.path.clone(),
+                case.source.clone(),
+            )?
+        }
+    }
+    .Ok(())
+}
+
+priv fn test262_preload_module_source(
+    cache_box: u64,
+    id: str,
+    source: str,
+) -> Result<(), ae.testing.test262.Test262ExecutionError> needs { std.sys.Fs } {
+    let already = std.hot.with_box<Test262ModuleCache, bool>(cache_box) { cache =>
+        cache.sources.contains(id.clone())
+    }
+    if already {
+        return .Ok(())
+    }
+    std.hot.with_box_mut<Test262ModuleCache, ()>(cache_box) { mut cache =>
+        cache.sources.insert(id.clone(), source.clone())
+    }
+    let parsed = match ae.js.syntax.parse_module(source.clone()) {
+        .Ok(value) => value
+        .Err(_) => return .Ok(())
+    }
+    let requests = match ae.js.vm.typed_requests(parsed, id.clone()) {
+        .Ok(value) => value
+        .Err(_) => return .Ok(())
+    }
+    for request in requests {
+        let dep = request.0
+        let kind = request.1
+        match kind {
+            .Source => {
+                let text = std.sys.Fs.read_text(dep.clone()) catch {
+                    std.sys.IoError { .. } => { continue }
+                    std.Malformed { .. } => { continue }
+                }
+                test262_preload_module_source(cache_box, dep.clone(), text)?
+            }
+            .Json => {
+                let exists = std.hot.with_box<Test262ModuleCache, bool>(cache_box) { cache =>
+                    cache.jsons.contains(dep.clone())
+                }
+                if !exists {
+                    let text = std.sys.Fs.read_text(dep.clone()) catch {
+                        std.sys.IoError { .. } => { continue }
+                        std.Malformed { .. } => { continue }
+                    }
+                    std.hot.with_box_mut<Test262ModuleCache, ()>(cache_box) { mut cache =>
+                        cache.jsons.insert(dep.clone(), text.clone())
+                    }
+                }
+            }
+            .Text => {
+                let exists = std.hot.with_box<Test262ModuleCache, bool>(cache_box) { cache =>
+                    cache.texts.contains(dep.clone())
+                }
+                if !exists {
+                    let text = std.sys.Fs.read_text(dep.clone()) catch {
+                        std.sys.IoError { .. } => { continue }
+                        std.Malformed { .. } => { continue }
+                    }
+                    std.hot.with_box_mut<Test262ModuleCache, ()>(cache_box) { mut cache =>
+                        cache.texts.insert(dep.clone(), text.clone())
+                    }
+                }
+            }
+            .Bytes => {
+                let exists = std.hot.with_box<Test262ModuleCache, bool>(cache_box) { cache =>
+                    cache.bytes.contains(dep.clone())
+                }
+                if !exists {
+                    let bytes = match try std.sys.Fs.read(dep.clone()) {
+                        .Ok(value) => value
+                        .Err(_) => continue
+                    }
+                    std.hot.with_box_mut<Test262ModuleCache, ()>(cache_box) { mut cache =>
+                        cache.bytes.insert(dep.clone(), bytes.clone())
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn test262_install_module_data(
+    mut realm: ae.js.vm.Realm,
+    cache_box: u64,
+) {
+    realm.clear_module_data()
+    let sources = std.hot.with_box<Test262ModuleCache, Vec<(str, str)>>(cache_box) { cache =>
+        let out = Vec.new<(str, str)>()
+        for entry in cache.sources.entries() {
+            out.push((entry.0.clone(), entry.1.clone()))
+        }
+        out
+    }
+    for pair in sources {
+        realm.set_module_source_data(pair.0.clone(), pair.1.clone())
+    }
+    let texts = std.hot.with_box<Test262ModuleCache, Vec<(str, str)>>(cache_box) { cache =>
+        let out = Vec.new<(str, str)>()
+        for entry in cache.texts.entries() {
+            out.push((entry.0.clone(), entry.1.clone()))
+        }
+        out
+    }
+    for pair in texts {
+        realm.set_module_text_data(pair.0.clone(), pair.1.clone())
+    }
+    let jsons = std.hot.with_box<Test262ModuleCache, Vec<(str, str)>>(cache_box) { cache =>
+        let out = Vec.new<(str, str)>()
+        for entry in cache.jsons.entries() {
+            out.push((entry.0.clone(), entry.1.clone()))
+        }
+        out
+    }
+    for pair in jsons {
+        realm.set_module_json_data(pair.0.clone(), pair.1.clone())
+    }
+    let bytes = std.hot.with_box<Test262ModuleCache, Vec<(str, Vec<u8>)>>(cache_box) { cache =>
+        let out = Vec.new<(str, Vec<u8>)>()
+        for entry in cache.bytes.entries() {
+            out.push((entry.0.clone(), entry.1.clone()))
+        }
+        out
+    }
+    for pair in bytes {
+        realm.set_module_byte_data(pair.0.clone(), pair.1.clone())
+    }
 }
 
 priv fn AeJsVmTest262Executor.execute_optimized(
@@ -1424,8 +1673,10 @@ priv fn prepare_realm_for_executor(
     // iterations, ~100M+ instructions). Fuel exhaustion surfaces as a
     // host error and is counted as a failure, never a pass.
     realm.set_instruction_fuel(1_000_000_000)
-    install_module_loader(mut realm, case)
+    realm.set_script_referrer(case.path.clone())
+    test262_install_module_data(mut realm, executor.module_cache)
     eval_realm_prelude(mut realm, PRINT_PRELUDE, "print")?
+    eval_realm_prelude(mut realm, HOST_262_PRELUDE, "262")?
     eval_realm_prelude(mut realm, AGENT_PRELUDE, "agent")?
     if case.metadata.flags.contains("CanBlockIsFalse") {
         eval_realm_prelude(mut realm, CANNOT_BLOCK_PRELUDE, "cannot-block")?
@@ -1554,23 +1805,12 @@ impl ae.testing.test262.Test262Executor for AeJsVmTest262Executor {
     }
 }
 
-priv fn install_module_loader(
-    mut realm: ae.js.vm.Realm,
-    case: ae.testing.test262.Test262Case,
-) {
-    // The Rust adapter installed filesystem-backed module loaders on the realm. Blood trait
-    // methods are strictly pure and cannot perform Fs reads, and the arena VM's module runtime
-    // has no live loader hook, so the referrer is recorded and module units are supplied
-    // in-memory by `load_module_graph`.
-    realm.set_script_referrer(case.path)
-}
-
-/// Evaluates the in-memory module unit for `case`.
+/// Evaluates the preloaded entry module graph for `case`.
 ///
-/// Blood adaptation: the Rust adapter traversed imported files through filesystem loaders
-/// and resolved missing specifiers before calling `eval_modules`. Blood trait methods are
-/// strictly pure (no Fs capability), and the arena VM's `eval_modules` evaluates only the
-/// supplied entry unit, so the entry source and path form the complete in-memory graph here.
+/// The Rust adapter installed filesystem-backed module loaders on the realm;
+/// Blood trait methods are pure, so module files are preloaded into the
+/// executor's cache through `preload_module_case` and injected into the realm's
+/// module data maps before evaluation.
 priv fn load_module_graph(
     mut realm: ae.js.vm.Realm,
     case: ae.testing.test262.Test262Case,
