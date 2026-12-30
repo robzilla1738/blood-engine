@@ -1,0 +1,402 @@
+//! Origin quota accounting and deterministic storage eviction.
+//!
+//! Spec: Storage Standard §4 (storage buckets, `navigator.storage.estimate()`
+//! usage and quota) and §5 (best-effort storage is evicted in
+//! least-recently-used order when the origin exceeds available quota; persisted
+//! origins are exempt from automatic eviction). This manager uses a logical
+//! clock, not wall time, so eviction order is repeatable in tests and replays.
+
+namespace ae.storage
+
+/// Result of [`StorageManager.estimate`].
+@derive(Copy, Eq)
+pub struct StorageEstimate {
+    /// Bytes currently held by the origin.
+    pub usage: u64
+    /// Total partition bytes the manager may hand out.
+    pub quota: u64
+}
+
+@derive(Copy)
+priv struct OriginEntry {
+    partition: Partition
+    last_used: u64
+    persisted: bool
+}
+
+/// Quota manager for several origins sharing one storage budget.
+pub struct StorageManager {
+    priv quota: u64
+    priv clock: u64
+    priv origins: Map<str, OriginEntry>
+}
+
+/// Manager with `quota` total encoded bytes across every origin.
+pub fn StorageManager.new(quota: u64) -> StorageManager {
+    StorageManager {
+        quota: quota
+        clock: 0
+        origins: Map.new<str, OriginEntry>()
+    }
+}
+
+/// Total encoded bytes across all origins.
+pub fn StorageManager.total_usage(manager: StorageManager) -> u64 {
+    let sum: u64 = 0
+    let keys = manager.origins.keys_view()
+    for key in keys {
+        match manager.origins.lookup(key) {
+            .Some(entry) => {
+                sum = std.u64.saturating_add(sum, entry.partition.used())
+            }
+            .None => {}
+        }
+    }
+    sum
+}
+
+/// Total quota.
+pub fn StorageManager.quota(manager: StorageManager) -> u64 {
+    manager.quota
+}
+
+/// Registers an origin with its own partition cap.
+pub fn StorageManager.create_origin(
+    mut manager: StorageManager,
+    origin: str,
+    id: ae.base.StoragePartitionId,
+    per_origin_quota: u64,
+) -> Result<(), StorageError> {
+    if !valid_name(origin) {
+        return .Err(StorageError.InvalidName)
+    }
+    if manager.origins.contains(origin) {
+        return .Err(StorageError.AlreadyExists)
+    }
+    manager.clock = std.u64.saturating_add(manager.clock, 1)
+    manager.origins.insert(origin.clone(), OriginEntry {
+        partition: Partition.new(id, per_origin_quota)
+        last_used: manager.clock
+        persisted: false
+    })
+    .Ok(())
+}
+
+/// Marks an origin used and returns a partition handle.
+pub fn StorageManager.partition(
+    mut manager: StorageManager,
+    origin: str,
+) -> Result<Partition, StorageError> {
+    let clock = std.u64.saturating_add(manager.clock, 1)
+    manager.clock = clock
+    let entry = match manager.origins.lookup(origin) {
+        .Some(entry) => entry
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    let updated = OriginEntry {
+        partition: entry.partition
+        last_used: clock
+        persisted: entry.persisted
+    }
+    manager.origins.insert(origin.clone(), updated)
+    .Ok(updated.partition)
+}
+
+/// Marks an origin used and returns a mutable partition handle.
+///
+/// Callers that mutate through the partition directly are responsible for
+/// their own quota; [`StorageManager.commit`] enforces the shared budget.
+pub fn StorageManager.partition_mut(
+    mut manager: StorageManager,
+    origin: str,
+) -> Result<Partition, StorageError> {
+    StorageManager.partition(mut manager, origin)
+}
+
+/// Commits `transaction` for `origin`, evicting best-effort origins first
+/// when the shared quota would be exceeded.
+///
+/// Eviction clears the least-recently-used non-persisted origins other
+/// than `origin`. When the projection still exceeds the shared quota, no
+/// origin is evicted and the transaction is dropped unchanged.
+pub fn StorageManager.commit(
+    mut manager: StorageManager,
+    origin: str,
+    move transaction: StorageTx,
+) -> Result<u64, StorageError> {
+    let clock = std.u64.saturating_add(manager.clock, 1)
+    manager.clock = clock
+    let target = match manager.origins.lookup(origin) {
+        .Some(entry) => entry
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    let current_target_revision = target.partition.revision()
+    if transaction.is_dirty() {
+        if transaction.base_revision() != current_target_revision {
+            return .Err(StorageError.Conflict {
+                base: transaction.base_revision()
+                current: current_target_revision
+            })
+        }
+        if current_target_revision == std.u64.MAX {
+            return .Err(StorageError.TooLarge)
+        }
+    }
+    let current_target = target.partition.used()
+    let total = manager.total_usage()
+    let other_usage = total - current_target
+    let projected_after_target = std.u64.saturating_add(other_usage, transaction.used())
+    if projected_after_target > manager.quota {
+        let shortfall = projected_after_target - manager.quota
+        let reclaimable: Vec<(u64, str, u64)> = []
+        let keys = manager.origins.keys_view()
+        for key in keys {
+            if key == origin {
+                continue
+            }
+            match manager.origins.lookup(key) {
+                .Some(entry) => {
+                    if !entry.persisted {
+                        reclaimable.push((entry.last_used, key.clone(), entry.partition.used()))
+                    }
+                }
+                .None => {}
+            }
+        }
+        reclaimable.sort_by { left, right =>
+            if left.0 < right.0 {
+                .Less
+            } else if left.0 > right.0 {
+                .Greater
+            } else {
+                std.text.cmp(left.1, right.1)
+            }
+        }
+        let freed: u64 = 0
+        for candidate in reclaimable {
+            if freed >= shortfall {
+                break
+            }
+            match manager.origins.lookup(candidate.1) {
+                .Some(found) => {
+                    let partition = found.partition
+                    let removed = partition.evict()
+                    freed = std.u64.saturating_add(freed, removed)
+                }
+                .None => {}
+            }
+        }
+        let remaining_other = other_usage - freed
+        let after_evict = std.u64.saturating_add(remaining_other, transaction.used())
+        if after_evict > manager.quota {
+            return .Err(StorageError.QuotaExceeded {
+                used: projected_after_target - freed
+                quota: manager.quota
+            })
+        }
+    }
+    let entry = match manager.origins.lookup(origin) {
+        .Some(entry) => entry
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    let updated = OriginEntry {
+        partition: entry.partition
+        last_used: clock
+        persisted: entry.persisted
+    }
+    manager.origins.insert(origin.clone(), updated)
+    Partition.commit(updated.partition, move transaction)
+}
+
+/// Usage and quota for one origin (`StorageManager.estimate()`).
+pub fn StorageManager.estimate(
+    manager: StorageManager,
+    origin: str,
+) -> Result<StorageEstimate, StorageError> {
+    let entry = match manager.origins.lookup(origin) {
+        .Some(entry) => entry
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    .Ok(StorageEstimate {
+        usage: entry.partition.used()
+        quota: manager.quota
+    })
+}
+
+/// Marks `origin` as persisted, exempting it from automatic eviction
+/// (Storage Standard §5, `persist()`).
+pub fn StorageManager.persist(
+    mut manager: StorageManager,
+    origin: str,
+) -> Result<bool, StorageError> {
+    let entry = match manager.origins.lookup(origin) {
+        .Some(entry) => entry
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    let updated = OriginEntry {
+        partition: entry.partition
+        last_used: entry.last_used
+        persisted: true
+    }
+    manager.origins.insert(origin.clone(), updated)
+    .Ok(true)
+}
+
+/// Whether automatic eviction skips `origin`.
+pub fn StorageManager.is_persisted(
+    manager: StorageManager,
+    origin: str,
+) -> Result<bool, StorageError> {
+    match manager.origins.lookup(origin) {
+        .Some(entry) => .Ok(entry.persisted)
+        .None => .Err(StorageError.UnknownOrigin)
+    }
+}
+
+/// Clears one origin explicitly, even when persisted. Returns bytes removed.
+pub fn StorageManager.clear_origin(
+    mut manager: StorageManager,
+    origin: str,
+) -> Result<u64, StorageError> {
+    let entry = match manager.origins.lookup(origin) {
+        .Some(entry) => entry
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    .Ok(entry.partition.evict())
+}
+
+// ----- unit tests -----
+
+priv fn quota_test_write(
+    mut manager: StorageManager,
+    origin: str,
+    key: [u8],
+    size: u64,
+) -> Result<u64, StorageError> {
+    let partition = manager.partition_mut(origin)?
+    let tx = partition.begin(.ReadWrite)
+    storage_tx_mutate(mut tx) { inner =>
+        let value: Vec<u8> = []
+        for _ in 0..size {
+            value.push(7)
+        }
+        match inner.insert(key, value.view_of()) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(storage_error_from_kv(error))
+        }
+    }?
+    manager.commit(origin, move tx)
+}
+
+test "quota shared_quota_evicts_least_recent_best_effort_origin_and_keeps_persisted" {
+    let manager = StorageManager.new(8_192)
+    manager.create_origin("https://a.test", ae.base.StoragePartitionId.new(1), 100_000)?
+    manager.create_origin("https://b.test", ae.base.StoragePartitionId.new(2), 100_000)?
+    manager.create_origin("https://c.test", ae.base.StoragePartitionId.new(3), 100_000)?
+    manager.persist("https://c.test")?
+    assert manager.is_persisted("https://c.test")?
+
+    quota_test_write(mut manager, "https://a.test", b"k", 500)?
+    quota_test_write(mut manager, "https://b.test", b"k", 500)?
+    quota_test_write(mut manager, "https://c.test", b"k", 500)?
+    let _ = manager.partition("https://a.test")?
+    let before = manager.estimate("https://b.test")?
+    assert before.usage > 0
+    assert manager.estimate("https://a.test")?.quota == 8_192
+
+    let partition = manager.partition_mut("https://a.test")?
+    let tx = partition.begin(.ReadWrite)
+    storage_tx_mutate(mut tx) { inner =>
+        let value: Vec<u8> = []
+        for _ in 0..6_800 {
+            value.push(9)
+        }
+        match inner.insert(b"big", value.view_of()) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(storage_error_from_kv(error))
+        }
+    }?
+    let freed = manager.estimate("https://b.test")?.usage
+    let revision = manager.commit("https://a.test", move tx)?
+    assert revision > 1
+    assert manager.estimate("https://b.test")?.usage == 0
+    assert freed > 0
+    assert manager.estimate("https://c.test")?.usage > 0
+
+    let partition = manager.partition_mut("https://a.test")?
+    let tx = partition.begin(.ReadWrite)
+    storage_tx_mutate(mut tx) { inner =>
+        let value: Vec<u8> = []
+        for _ in 0..20_000 {
+            value.push(1)
+        }
+        match inner.insert(b"huge", value.view_of()) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(storage_error_from_kv(error))
+        }
+    }?
+    match manager.commit("https://a.test", move tx) {
+        .Err(StorageError.QuotaExceeded { used: _, quota: _ }) => {}
+        _ => assert false
+    }
+    assert manager.estimate("https://a.test")?.usage > 6_000
+    assert manager.estimate("https://c.test")?.usage > 0
+    match manager.estimate("missing") {
+        .Err(StorageError.UnknownOrigin) => {}
+        _ => assert false
+    }
+}
+
+test "quota clear_origin_removes_persisted_data_and_create_rejects_duplicates" {
+    let manager = StorageManager.new(4_096)
+    manager.create_origin("https://p.test", ae.base.StoragePartitionId.new(9), 4_096)?
+    match manager.create_origin("https://p.test", ae.base.StoragePartitionId.new(9), 4_096) {
+        .Err(StorageError.AlreadyExists) => {}
+        _ => assert false
+    }
+    manager.persist("https://p.test")?
+    quota_test_write(mut manager, "https://p.test", b"k", 100)?
+    assert manager.total_usage() > 0
+    assert manager.clear_origin("https://p.test")? > 0
+    assert manager.total_usage() == 0
+    assert manager.estimate("https://p.test")?.usage == 0
+}
+
+test "quota stale_commit_conflicts_before_evicting_any_origin" {
+    let manager = StorageManager.new(8_192)
+    manager.create_origin("https://a.test", ae.base.StoragePartitionId.new(1), 100_000)?
+    manager.create_origin("https://b.test", ae.base.StoragePartitionId.new(2), 100_000)?
+    quota_test_write(mut manager, "https://a.test", b"k", 500)?
+    quota_test_write(mut manager, "https://b.test", b"k", 500)?
+    let partition = manager.partition_mut("https://a.test")?
+    let stale = partition.begin(.ReadWrite)
+    storage_tx_mutate(mut stale) { inner =>
+        let value: Vec<u8> = []
+        for _ in 0..6_900 {
+            value.push(1)
+        }
+        match inner.insert(b"big", value.view_of()) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(storage_error_from_kv(error))
+        }
+    }?
+    let partition = manager.partition_mut("https://a.test")?
+    let newer = partition.begin(.ReadWrite)
+    storage_tx_mutate(mut newer) { inner =>
+        let value: Vec<u8> = []
+        for _ in 0..100 {
+            value.push(7)
+        }
+        match inner.insert(b"other", value.view_of()) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(storage_error_from_kv(error))
+        }
+    }?
+    manager.commit("https://a.test", move newer)?
+    let b_before = manager.estimate("https://b.test")?.usage
+    match manager.commit("https://a.test", move stale) {
+        .Err(StorageError.Conflict { base: _, current: _ }) => {}
+        _ => assert false
+    }
+    assert manager.estimate("https://b.test")?.usage == b_before
+}

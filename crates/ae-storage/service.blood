@@ -1,0 +1,1360 @@
+//! Partitioned storage service keyed by `(partition, top-level site, origin, bucket)`.
+//!
+//! Spec: Storage Standard §4 (storage buckets, `estimate()`) and §5
+//! (best-effort LRU eviction, `persist()`), plus Aux Engine SPEC §17.
+//!
+//! Persistent profiles store a bucket registry in `profile_dir/registry` and
+//! one [`DurablePartition`] per bucket under `profile_dir/buckets/<sha256>/`,
+//! reusing `ae-storage-kv`'s single durable format throughout. Ephemeral
+//! services keep in-memory [`Partition`] buckets with identical isolation and
+//! eviction rules.
+//!
+//! Blood adaptation: bucket stores are opened on demand and closed before
+//! returning, so the service holds only the linear registry store. IndexedDB
+//! server integration and its in-use connection pinning are tracked separately
+//! in `PORT_STATUS.md`.
+
+namespace ae.storage
+
+/// Default shared quota for a [`StorageService`] (1 GiB).
+pub const DEFAULT_STORAGE_QUOTA: u64 = 1024 * 1024 * 1024
+
+/// Default storage bucket name (Storage Standard §4.2).
+pub const DEFAULT_BUCKET_NAME: str = "default"
+
+priv const SERVICE_REGISTRY_DIR: str = "registry"
+priv const SERVICE_BUCKETS_DIR: str = "buckets"
+priv const SERVICE_REGISTRY_PREFIX: str = "b/"
+
+/// Four-tuple isolation key for one storage bucket.
+///
+/// Spec: Storage Standard §2–§4 (`(partition, top-level site, origin, bucket)`).
+@derive(Eq, Hash)
+pub struct StorageBucketKey {
+    /// Embedder-assigned storage partition (e.g. profile or incognito session).
+    pub partition: ae.base.StoragePartitionId
+    /// Normalized schemeful top-level site (`scheme://site`).
+    pub top_level_site: str
+    /// Serialized document origin.
+    pub origin: str
+    /// Bucket name (`"default"` for the default storage bucket).
+    pub bucket: str
+}
+
+/// Constructs a validated bucket key.
+pub fn StorageBucketKey.new(
+    partition: ae.base.StoragePartitionId,
+    top_level_site: ae.base.SiteKey,
+    origin: str,
+    bucket: str,
+) -> Result<StorageBucketKey, StorageError> {
+    service_validate_part(origin)?
+    service_validate_part(bucket)?
+    .Ok(StorageBucketKey {
+        partition: partition
+        top_level_site: std.text.show(top_level_site)
+        origin: origin.clone()
+        bucket: bucket.clone()
+    })
+}
+
+/// Constructs the `"default"` bucket key for `(partition, top_level_site, origin)`.
+pub fn StorageBucketKey.default_bucket(
+    partition: ae.base.StoragePartitionId,
+    top_level_site: ae.base.SiteKey,
+    origin: str,
+) -> Result<StorageBucketKey, StorageError> {
+    StorageBucketKey.new(partition, top_level_site, origin, DEFAULT_BUCKET_NAME)
+}
+
+/// Collision-resistant, filesystem-safe directory name (SHA-256 hex).
+pub fn StorageBucketKey.storage_dir_name(key: StorageBucketKey) -> str {
+    let material: Vec<u8> = []
+    material.push_u64_le(key.partition.raw())
+    service_push_lp(mut material, std.bytes.of_str(key.top_level_site).view_of())
+    service_push_lp(mut material, std.bytes.of_str(key.origin).view_of())
+    service_push_lp(mut material, std.bytes.of_str(key.bucket).view_of())
+    let digest = ae.storage.crypto.digest_bytes(.Sha256, material.view_of())
+    service_hex_encode(digest.as_bytes().view_of())
+}
+
+priv fn service_registry_key(key: StorageBucketKey) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let name = key.storage_dir_name()
+    out.push_bytes(std.bytes.of_str(SERVICE_REGISTRY_PREFIX).view_of())
+    out.push_bytes(std.bytes.of_str(name).view_of())
+    out
+}
+
+@derive(Eq)
+priv struct BucketMeta {
+    dir_name: str
+    last_used: u64
+    persisted: bool
+    per_bucket_quota: u64
+    cached_usage: u64
+}
+
+/// Shared storage service managing isolated buckets, shared quota, LRU
+/// eviction, `persist()`, and an optional on-disk profile directory.
+pub struct StorageService {
+    priv total_quota: u64
+    priv clock: u64
+    priv profile_dir: Option<str>
+    priv registry: Option<ae.storage.kv.DurableStore>
+    priv buckets: Map<StorageBucketKey, BucketMeta>
+    priv memory: Map<StorageBucketKey, Partition>
+}
+
+/// Creates an ephemeral in-memory storage service.
+pub fn StorageService.in_memory(total_quota: u64) -> StorageService {
+    StorageService {
+        total_quota: total_quota
+        clock: 0
+        profile_dir: .None
+        registry: .None
+        buckets: Map.new<StorageBucketKey, BucketMeta>()
+        memory: Map.new<StorageBucketKey, Partition>()
+    }
+}
+
+/// Creates or reopens a persistent storage service rooted at `profile_dir`.
+pub fn StorageService.open(
+    profile_dir: str,
+    total_quota: u64,
+) -> Result<StorageService, StorageError> needs { std.sys.Fs } {
+    service_make_dir_all(profile_dir)?
+    let buckets_dir = std.path.join(profile_dir, SERVICE_BUCKETS_DIR)
+    let registry_dir = std.path.join(profile_dir, SERVICE_REGISTRY_DIR)
+    let registry_data = std.path.join(registry_dir, "data.db")
+    let data_exists = service_exists(registry_data)?
+    let store = if data_exists {
+        match ae.storage.kv.DurableStore.open(registry_dir) {
+            .Ok(store) => store
+            .Err(error) => return .Err(storage_error_from_kv(error))
+        }
+    } else {
+        if service_path_exists(registry_dir)? {
+            return .Err(StorageError.Corrupt)
+        }
+        if service_is_dir(buckets_dir)? && service_dir_has_entries(buckets_dir)? {
+            return .Err(StorageError.Corrupt)
+        }
+        let options = ae.storage.kv.DurableOptions.default()
+        match ae.storage.kv.DurableStore.create_with_options(registry_dir, options) {
+            .Ok(store) => store
+            .Err(error) => return .Err(storage_error_from_kv(error))
+        }
+    }
+    match service_make_dir_all(buckets_dir) {
+        .Ok(_) => {}
+        .Err(error) => {
+            ae.storage.kv.DurableStore.close_quiet(move store)
+            return .Err(error)
+        }
+    }
+    let service = StorageService {
+        total_quota: total_quota
+        clock: 0
+        profile_dir: .Some(profile_dir.clone())
+        registry: .Some(store)
+        buckets: Map.new<StorageBucketKey, BucketMeta>()
+        memory: Map.new<StorageBucketKey, Partition>()
+    }
+    match service_load_registry(mut service) {
+        .Ok(_) => .Ok(service)
+        .Err(error) => {
+            StorageService.close_quiet(move service)
+            .Err(error)
+        }
+    }
+}
+
+/// Releases the registry store lock.
+pub fn StorageService.close(
+    move service: StorageService,
+) needs { std.sys.Fs } {
+    match move service.registry {
+        .Some(store) => ae.storage.kv.DurableStore.close(move store)
+        .None => {}
+    }
+}
+
+/// Releases the registry store lock, ignoring close errors.
+pub fn StorageService.close_quiet(
+    move service: StorageService,
+) needs { std.sys.Fs } {
+    match move service.registry {
+        .Some(store) => ae.storage.kv.DurableStore.close_quiet(move store)
+        .None => {}
+    }
+}
+
+/// Shared quota across all buckets in bytes.
+pub fn StorageService.total_quota(service: StorageService) -> u64 {
+    service.total_quota
+}
+
+/// Optional on-disk profile directory.
+pub fn StorageService.profile_dir(service: StorageService) -> Option<str> {
+    service.profile_dir.clone()
+}
+
+/// Total encoded bytes currently attributed across all buckets.
+pub fn StorageService.total_usage(service: StorageService) -> u64 {
+    let sum: u64 = 0
+    let keys = service.buckets.keys_view()
+    for key in keys {
+        match service.buckets.lookup(key) {
+            .Some(meta) => {
+                let used = match service.memory.lookup(key) {
+                    .Some(partition) => partition.used()
+                    .None => meta.cached_usage
+                }
+                sum = std.u64.saturating_add(sum, used)
+            }
+            .None => {}
+        }
+    }
+    sum
+}
+
+/// Ensures `key` exists with `per_bucket_quota` (creating its durable
+/// store when backed by a profile directory).
+pub fn StorageService.ensure_bucket(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    per_bucket_quota: u64,
+) -> Result<(), StorageError> needs { std.sys.Fs } {
+    if service.buckets.contains(key.clone()) {
+        return .Ok(())
+    }
+    let dir_name = key.storage_dir_name()
+    let cached_usage: u64 = 0
+    match service.profile_dir.clone() {
+        .Some(root) => {
+            let bucket_path = std.path.join(
+                std.path.join(root, SERVICE_BUCKETS_DIR),
+                dir_name,
+            )
+            if service_path_exists(bucket_path)? {
+                return .Err(StorageError.Corrupt)
+            }
+            // Create the bucket's durable partition before registering it.
+            let options_meta = service_partition_user_meta(key.partition, per_bucket_quota)
+            let options = ae.storage.kv.DurableOptions {
+                user_meta: options_meta
+                ..ae.storage.kv.DurableOptions.default()
+            }
+            let store = match ae.storage.kv.DurableStore.create_with_options(
+                bucket_path,
+                options,
+            ) {
+                .Ok(store) => store
+                .Err(error) => return .Err(storage_error_from_kv(error))
+            }
+            cached_usage = ae.storage.kv.DurableStore.bytes(mut store)
+            ae.storage.kv.DurableStore.close_quiet(move store)
+        }
+        .None => {
+            service.memory.insert(key.clone(), Partition.new(key.partition, per_bucket_quota))
+        }
+    }
+    service.clock = std.u64.saturating_add(service.clock, 1)
+    let meta = BucketMeta {
+        dir_name: dir_name
+        last_used: service.clock
+        persisted: false
+        per_bucket_quota: per_bucket_quota
+        cached_usage: cached_usage
+    }
+    service_save_bucket_meta(mut service, key.clone(), meta)?
+    service.buckets.insert(key.clone(), meta)
+    .Ok(())
+}
+
+/// Reports whether `key` is already registered in this service.
+pub fn StorageService.contains(service: StorageService, key: StorageBucketKey) -> bool {
+    service.buckets.contains(key)
+}
+
+/// Returns a read-only snapshot of `key` if it is already registered,
+/// without creating a new bucket directory on disk.
+pub fn StorageService.try_snapshot(
+    mut service: StorageService,
+    key: StorageBucketKey,
+) -> Result<Option<StorageSnapshot>, StorageError> needs { std.sys.Fs } {
+    let meta = match service.buckets.lookup(key.clone()) {
+        .Some(meta) => meta
+        .None => {
+            match service.profile_dir.clone() {
+                .Some(root) => {
+                    let bucket_path = std.path.join(
+                        std.path.join(root, SERVICE_BUCKETS_DIR),
+                        key.storage_dir_name(),
+                    )
+                    if service_path_exists(bucket_path)? {
+                        return .Err(StorageError.Corrupt)
+                    }
+                }
+                .None => {}
+            }
+            return .Ok(.None)
+        }
+    }
+    match service.memory.lookup(key.clone()) {
+        .Some(partition) => .Ok(.Some(partition.snapshot()))
+        .None => {
+            let root = match service.profile_dir.clone() {
+                .Some(root) => root
+                .None => return .Err(StorageError.Corrupt)
+            }
+            let bucket_path = std.path.join(
+                std.path.join(root, SERVICE_BUCKETS_DIR),
+                meta.dir_name,
+            )
+            let partition = service_open_partition(bucket_path, key, meta, false)?
+            defer DurablePartition.close_quiet(move partition)
+            let snapshot = partition.snapshot()
+            .Ok(.Some(snapshot))
+        }
+    }
+}
+
+/// Starts a transaction against `key`, creating the bucket if absent.
+pub fn StorageService.begin(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    mode: TxMode,
+    per_bucket_quota: u64,
+) -> Result<StorageTx, StorageError> needs { std.sys.Fs } {
+    service.ensure_bucket(key.clone(), per_bucket_quota)?
+    let clock = std.u64.saturating_add(service.clock, 1)
+    service.clock = clock
+    let meta = match service.buckets.lookup(key.clone()) {
+        .Some(meta) => meta
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    let updated = BucketMeta {
+        dir_name: meta.dir_name
+        last_used: clock
+        persisted: meta.persisted
+        per_bucket_quota: meta.per_bucket_quota
+        cached_usage: meta.cached_usage
+    }
+    let tx = match service.memory.lookup(key.clone()) {
+        .Some(partition) => partition.begin(mode),
+        .None => {
+            let root = match service.profile_dir.clone() {
+                .Some(root) => root
+                .None => return .Err(StorageError.Corrupt)
+            }
+            let bucket_path = std.path.join(
+                std.path.join(root, SERVICE_BUCKETS_DIR),
+                updated.dir_name,
+            )
+            let partition = service_open_partition(bucket_path, key.clone(), updated, false)?
+            defer DurablePartition.close_quiet(move partition)
+            partition.begin(mode)
+        }
+    }
+    if mode == .ReadOnly {
+        service_save_bucket_meta(mut service, key.clone(), updated)?
+    }
+    service.buckets.insert(key.clone(), updated)
+    .Ok(tx)
+}
+
+/// Returns a read-only snapshot of `key`, creating the bucket if absent.
+pub fn StorageService.snapshot(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    per_bucket_quota: u64,
+) -> Result<StorageSnapshot, StorageError> needs { std.sys.Fs } {
+    service.ensure_bucket(key.clone(), per_bucket_quota)?
+    let meta = match service.buckets.lookup(key.clone()) {
+        .Some(meta) => meta
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    match service.memory.lookup(key.clone()) {
+        .Some(partition) => .Ok(partition.snapshot()),
+        .None => {
+            let root = match service.profile_dir.clone() {
+                .Some(root) => root
+                .None => return .Err(StorageError.Corrupt)
+            }
+            let bucket_path = std.path.join(
+                std.path.join(root, SERVICE_BUCKETS_DIR),
+                meta.dir_name,
+            )
+            let partition = service_open_partition(bucket_path, key, meta, false)?
+            defer DurablePartition.close_quiet(move partition)
+            .Ok(partition.snapshot())
+        }
+    }
+}
+
+/// Commits `tx` into `key`, enforcing the shared quota via deterministic
+/// LRU eviction over non-persisted buckets other than `key`.
+///
+/// Stale revision conflicts return [`StorageError.Conflict`] before any
+/// bucket is evicted.
+pub fn StorageService.commit(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    move tx: StorageTx,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    let clock = std.u64.saturating_add(service.clock, 1)
+    service.clock = clock
+    let target = match service.buckets.lookup(key.clone()) {
+        .Some(meta) => meta
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    match service.memory.lookup(key.clone()) {
+        .Some(partition) => {
+            service_commit_quota_check(mut service, key.clone(), partition.revision(), partition.used(), tx)?
+            let revision = match partition.commit(move tx) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            let updated = BucketMeta {
+                dir_name: target.dir_name
+                last_used: clock
+                persisted: target.persisted
+                per_bucket_quota: target.per_bucket_quota
+                cached_usage: partition.used()
+            }
+            service_save_bucket_meta(mut service, key.clone(), updated)?
+            service.buckets.insert(key.clone(), updated)
+            .Ok(revision)
+        }
+        .None => {
+            let root = match service.profile_dir.clone() {
+                .Some(root) => root
+                .None => return .Err(StorageError.Corrupt)
+            }
+            let bucket_path = std.path.join(
+                std.path.join(root, SERVICE_BUCKETS_DIR),
+                target.dir_name,
+            )
+            let partition = service_open_partition(bucket_path, key.clone(), target, false)?
+            defer DurablePartition.close_quiet(move partition)
+            let current_rev = partition.revision()
+            let current_used = partition.used()
+            service_commit_quota_check(mut service, key.clone(), current_rev, current_used, tx)?
+            let revision = match partition.commit(move tx) {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+            let updated = BucketMeta {
+                dir_name: target.dir_name
+                last_used: clock
+                persisted: target.persisted
+                per_bucket_quota: target.per_bucket_quota
+                cached_usage: partition.used()
+            }
+            service_save_bucket_meta(mut service, key.clone(), updated)?
+            service.buckets.insert(key.clone(), updated)
+            .Ok(revision)
+        }
+    }
+}
+
+priv fn service_commit_quota_check(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    current_rev: u64,
+    current_used: u64,
+    tx: StorageTx,
+) -> Result<(), StorageError> needs { std.sys.Fs } {
+    if tx.is_dirty() {
+        if tx.base_revision() != current_rev {
+            return .Err(StorageError.Conflict {
+                base: tx.base_revision()
+                current: current_rev
+            })
+        }
+        if current_rev == std.u64.MAX {
+            return .Err(StorageError.TooLarge)
+        }
+    }
+    let total = service.total_usage()
+    let other_usage = total - current_used
+    let projected = std.u64.saturating_add(other_usage, tx.used())
+    if projected > service.total_quota {
+        let evictable: u64 = 0
+        let keys = service.buckets.keys_view()
+        for name in keys {
+            if name == key {
+                continue
+            }
+            match service.buckets.lookup(name) {
+                .Some(meta) => {
+                    if !meta.persisted {
+                        let used = match service.memory.lookup(name) {
+                            .Some(partition) => partition.used()
+                            .None => meta.cached_usage
+                        }
+                        evictable = std.u64.saturating_add(evictable, used)
+                    }
+                }
+                .None => {}
+            }
+        }
+        let remaining = other_usage - evictable
+        let after_evict = std.u64.saturating_add(remaining, tx.used())
+        if tx.used() > service.total_quota || after_evict > service.total_quota {
+            return .Err(StorageError.QuotaExceeded {
+                used: projected - evictable
+                quota: service.total_quota
+            })
+        }
+        let shortfall = projected - service.total_quota
+        let freed = service_evict_lru_except(mut service, key.clone(), shortfall)?
+        let after = other_usage - freed
+        let final_used = std.u64.saturating_add(after, tx.used())
+        if final_used > service.total_quota {
+            return .Err(StorageError.QuotaExceeded {
+                used: projected - freed
+                quota: service.total_quota
+            })
+        }
+    }
+    .Ok(())
+}
+
+priv fn service_evict_lru_except(
+    mut service: StorageService,
+    target: StorageBucketKey,
+    shortfall: u64,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    let candidates: Vec<(u64, StorageBucketKey)> = []
+    let keys = service.buckets.keys_view()
+    for name in keys {
+        if name == target {
+            continue
+        }
+        match service.buckets.lookup(name) {
+            .Some(meta) => {
+                if !meta.persisted {
+                    candidates.push((meta.last_used, name.clone()))
+                }
+            }
+            .None => {}
+        }
+    }
+    candidates.sort_by { left, right =>
+        if left.0 < right.0 {
+            .Less
+        } else if left.0 > right.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let freed: u64 = 0
+    for candidate in candidates {
+        if freed >= shortfall {
+            break
+        }
+        let removed = service_clear_bucket_inner(mut service, candidate.1)?
+        freed = std.u64.saturating_add(freed, removed)
+    }
+    .Ok(freed)
+}
+
+/// Returns usage and shared quota for `key` (`navigator.storage.estimate()`).
+pub fn StorageService.estimate(
+    service: StorageService,
+    key: StorageBucketKey,
+) -> Result<StorageEstimate, StorageError> {
+    let meta = match service.buckets.lookup(key.clone()) {
+        .Some(meta) => meta
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    let usage = match service.memory.lookup(key) {
+        .Some(partition) => partition.used()
+        .None => meta.cached_usage
+    }
+    .Ok(StorageEstimate {
+        usage: usage
+        quota: service.total_quota
+    })
+}
+
+/// Marks `key` as persisted, exempting it from automatic LRU eviction.
+pub fn StorageService.persist(
+    mut service: StorageService,
+    key: StorageBucketKey,
+) -> Result<bool, StorageError> needs { std.sys.Fs } {
+    let meta = match service.buckets.lookup(key.clone()) {
+        .Some(meta) => meta
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    let updated = BucketMeta {
+        dir_name: meta.dir_name
+        last_used: meta.last_used
+        persisted: true
+        per_bucket_quota: meta.per_bucket_quota
+        cached_usage: meta.cached_usage
+    }
+    service_save_bucket_meta(mut service, key.clone(), updated)?
+    service.buckets.insert(key.clone(), updated)
+    .Ok(true)
+}
+
+/// Reports whether `key` is marked persisted.
+pub fn StorageService.is_persisted(
+    service: StorageService,
+    key: StorageBucketKey,
+) -> Result<bool, StorageError> {
+    match service.buckets.lookup(key) {
+        .Some(meta) => .Ok(meta.persisted)
+        .None => .Err(StorageError.UnknownOrigin)
+    }
+}
+
+/// Explicitly clears `key` even when persisted. Returns bytes removed.
+pub fn StorageService.clear_bucket(
+    mut service: StorageService,
+    key: StorageBucketKey,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    service_clear_bucket_inner(mut service, key)
+}
+
+priv fn service_clear_bucket_inner(
+    mut service: StorageService,
+    key: StorageBucketKey,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    let meta = match service.buckets.lookup(key.clone()) {
+        .Some(meta) => meta
+        .None => return .Err(StorageError.UnknownOrigin)
+    }
+    let removed = match service.memory.lookup(key.clone()) {
+        .Some(found) => {
+            let partition = found
+            partition.evict()
+        }
+        .None => {
+            let root = match service.profile_dir.clone() {
+                .Some(root) => root
+                .None => return .Err(StorageError.Corrupt)
+            }
+            let bucket_path = std.path.join(
+                std.path.join(root, SERVICE_BUCKETS_DIR),
+                meta.dir_name,
+            )
+            let partition = service_open_partition(bucket_path, key.clone(), meta, false)?
+            defer DurablePartition.close_quiet(move partition)
+            match partition.evict() {
+                .Ok(value) => value
+                .Err(error) => return .Err(error)
+            }
+        }
+    }
+    let updated = BucketMeta {
+        dir_name: meta.dir_name
+        last_used: meta.last_used
+        persisted: meta.persisted
+        per_bucket_quota: meta.per_bucket_quota
+        cached_usage: 0
+    }
+    service_save_bucket_meta(mut service, key.clone(), updated)?
+    service.buckets.insert(key.clone(), updated)
+    .Ok(removed)
+}
+
+/// Clears every bucket belonging to `partition`. Returns bytes removed.
+pub fn StorageService.clear_partition(
+    mut service: StorageService,
+    partition: ae.base.StoragePartitionId,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    let keys: Vec<StorageBucketKey> = []
+    let all = service.buckets.keys_view()
+    for name in all {
+        if name.partition == partition {
+            keys.push(name.clone())
+        }
+    }
+    let removed: u64 = 0
+    for key in keys {
+        removed = std.u64.saturating_add(removed, service.clear_bucket(key)?)
+    }
+    .Ok(removed)
+}
+
+/// Clears every bucket matching `origin` across partitions/sites.
+pub fn StorageService.clear_origin(
+    mut service: StorageService,
+    origin: str,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    let keys: Vec<StorageBucketKey> = []
+    let all = service.buckets.keys_view()
+    for name in all {
+        if name.origin == origin {
+            keys.push(name.clone())
+        }
+    }
+    let removed: u64 = 0
+    for key in keys {
+        removed = std.u64.saturating_add(removed, service.clear_bucket(key)?)
+    }
+    .Ok(removed)
+}
+
+/// Flushes all open durable buckets and the profile registry to disk.
+pub fn StorageService.sync_all(
+    mut service: StorageService,
+) -> Result<(), StorageError> needs { std.sys.Fs } {
+    let keys: Vec<StorageBucketKey> = []
+    let has_profile = service.profile_dir.is_some()
+    let profile_root = match service.profile_dir {
+        .Some(root) => root.clone()
+        .None => ""
+    }
+    let all = service.buckets.keys_view()
+    for name in all {
+        if has_profile {
+            keys.push(name.clone())
+        }
+    }
+    for key in keys {
+        let meta = match service.buckets.lookup(key.clone()) {
+            .Some(meta) => meta
+            .None => continue
+        }
+        if !has_profile {
+            continue
+        }
+        let bucket_path = std.path.join(
+            std.path.join(profile_root, SERVICE_BUCKETS_DIR),
+            meta.dir_name,
+        )
+        let partition = service_open_partition(bucket_path, key, meta, false)?
+        defer DurablePartition.close_quiet(move partition)
+        match partition.sync() {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+    }
+    match move service.registry {
+        .None => {
+            service.registry = .None
+            .Ok(())
+        }
+        .Some(store) => {
+            let outcome = match ae.storage.kv.DurableStore.sync(mut store) {
+                .Ok(_) => .Ok(())
+                .Err(error) => .Err(storage_error_from_kv(error))
+            }
+            service.registry = .Some(store)
+            outcome
+        }
+    }
+}
+
+priv fn service_load_registry(mut service: StorageService) -> Result<(), StorageError> needs { std.sys.Fs } {
+    match move service.registry {
+        .None => {
+            service.registry = .None
+            .Ok(())
+        }
+        .Some(store) => {
+            let snapshot = ae.storage.kv.DurableStore.snapshot(mut store)
+            let loaded: Vec<(StorageBucketKey, BucketMeta)> = []
+            let load_error: Option<StorageError> = .None
+            for pair in snapshot.scan(ae.storage.kv.KeyRange.all()) {
+                let raw_key = pair.0
+                let raw_val = pair.1
+                if !service_starts_with(raw_key.view_of(), SERVICE_REGISTRY_PREFIX) {
+                    continue
+                }
+                match service_decode_registry_entry(raw_val.view_of()) {
+                    .Ok(decoded) => loaded.push(decoded)
+                    .Err(error) => {
+                        load_error = .Some(error)
+                        break
+                    }
+                }
+            }
+            match load_error {
+                .Some(error) => {
+                    service.registry = .Some(store)
+                    .Err(error)
+                }
+                .None => {
+                    for item in loaded {
+                        if item.1.last_used > service.clock {
+                            service.clock = item.1.last_used
+                        }
+                        service.buckets.insert(item.0.clone(), item.1.clone())
+                    }
+                    service.registry = .Some(store)
+                    .Ok(())
+                }
+            }
+        }
+    }
+}
+
+priv fn service_registry_put(
+    mut store: ae.storage.kv.DurableStore,
+    key: StorageBucketKey,
+    meta: BucketMeta,
+) -> Result<(), StorageError> needs { std.sys.Fs } {
+    let encoded = service_encode_registry_entry(key.clone(), meta)?
+    let registry_key = service_registry_key(key)
+    let tx = ae.storage.kv.DurableStore.transaction(store)
+    match ae.storage.kv.Transaction.insert(mut tx, registry_key.view_of(), encoded.view_of()) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(storage_error_from_kv(error))
+    }
+    match ae.storage.kv.DurableStore.commit(mut store, move tx) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(storage_error_from_kv(error))
+    }
+    .Ok(())
+}
+
+priv fn service_save_bucket_meta(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    meta: BucketMeta,
+) -> Result<(), StorageError> needs { std.sys.Fs } {
+    match move service.registry {
+        .None => {
+            service.registry = .None
+            .Ok(())
+        }
+        .Some(store) => {
+            let outcome = service_registry_put(mut store, key, meta)
+            service.registry = .Some(store)
+            outcome
+        }
+    }
+}
+
+priv fn service_partition_user_meta(
+    id: ae.base.StoragePartitionId,
+    quota: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(id.raw())
+    out.push_u64_le(quota)
+    out
+}
+
+priv fn service_open_partition(
+    bucket_path: str,
+    key: StorageBucketKey,
+    meta: BucketMeta,
+    create: bool,
+) -> Result<DurablePartition, StorageError> needs { std.sys.Fs } {
+    let data_path = std.path.join(bucket_path, "data.db")
+    if service_exists(data_path)? {
+        return DurablePartition.open(bucket_path)
+    }
+    if service_path_exists(bucket_path)? || !create {
+        return .Err(StorageError.Corrupt)
+    }
+    DurablePartition.create(bucket_path, key.partition, meta.per_bucket_quota)
+}
+
+priv fn service_encode_registry_entry(
+    key: StorageBucketKey,
+    meta: BucketMeta,
+) -> Result<Vec<u8>, StorageError> {
+    let out: Vec<u8> = []
+    out.push_u64_le(key.partition.raw())
+    out.push_u64_le(meta.last_used)
+    out.push_u64_le(meta.per_bucket_quota)
+    out.push_u64_le(meta.cached_usage)
+    if meta.persisted {
+        out.push(1)
+    } else {
+        out.push(0)
+    }
+    service_push_str(mut out, meta.dir_name)?
+    service_push_str(mut out, key.top_level_site)?
+    service_push_str(mut out, key.origin)?
+    service_push_str(mut out, key.bucket)?
+    .Ok(out)
+}
+
+priv fn service_decode_registry_entry(
+    bytes: [u8],
+) -> Result<(StorageBucketKey, BucketMeta), StorageError> {
+    if bytes.len() < 33 {
+        return .Err(StorageError.Corrupt)
+    }
+    let partition = ae.base.StoragePartitionId.new(std.bytes.load_u64_le(bytes, 0))
+    let last_used = std.bytes.load_u64_le(bytes, 8)
+    let per_bucket_quota = std.bytes.load_u64_le(bytes, 16)
+    let cached_usage = std.bytes.load_u64_le(bytes, 24)
+    let persisted = match bytes[32] {
+        0 => false
+        1 => true
+        _ => return .Err(StorageError.Corrupt)
+    }
+    let rest = bytes[33..]
+    let decoded_dir = service_read_str(rest)?
+    let dir_name = decoded_dir.0
+    let cursor = decoded_dir.1
+    if !service_is_sha256_hex(dir_name) {
+        return .Err(StorageError.Corrupt)
+    }
+    let decoded_site = service_read_str(cursor)?
+    let top_level_site = decoded_site.0
+    cursor = decoded_site.1
+    let decoded_origin = service_read_str(cursor)?
+    let origin = decoded_origin.0
+    cursor = decoded_origin.1
+    let decoded_bucket = service_read_str(cursor)?
+    let bucket = decoded_bucket.0
+    cursor = decoded_bucket.1
+    if cursor.len() != 0 {
+        return .Err(StorageError.Corrupt)
+    }
+    .Ok((StorageBucketKey {
+        partition: partition
+        top_level_site: top_level_site
+        origin: origin
+        bucket: bucket
+    }, BucketMeta {
+        dir_name: dir_name
+        last_used: last_used
+        persisted: persisted
+        per_bucket_quota: per_bucket_quota
+        cached_usage: cached_usage
+    }))
+}
+
+priv fn service_validate_part(value: str) -> Result<(), StorageError> {
+    if !valid_name(value) {
+        return .Err(StorageError.InvalidName)
+    }
+    .Ok(())
+}
+
+priv fn service_push_lp(mut out: Vec<u8>, bytes: [u8]) {
+    if bytes.len() > std.u32.MAX.to_u64() {
+        out.push_u32_le(std.u32.MAX)
+    } else {
+        out.push_u32_le(bytes.len().to_u32())
+    }
+    out.push_bytes(bytes)
+}
+
+priv fn service_push_str(mut out: Vec<u8>, value: str) -> Result<(), StorageError> {
+    let bytes = std.bytes.of_str(value)
+    if bytes.len() > std.u32.MAX.to_u64() {
+        return .Err(StorageError.TooLarge)
+    }
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes.view_of())
+    .Ok(())
+}
+
+priv fn service_read_str(bytes: [u8]) -> Result<(str, [u8]), StorageError> {
+    if bytes.len() < 4 {
+        return .Err(StorageError.Corrupt)
+    }
+    let len = std.bytes.load_u32_le(bytes, 0).to_u64()
+    if len > bytes.len() - 4 {
+        return .Err(StorageError.Corrupt)
+    }
+    let decoded = try std.text.from_utf8_slice(bytes[4..4 + len])
+    let text = match decoded {
+        .Ok(text) => text
+        .Err(_) => return .Err(StorageError.Corrupt)
+    }
+    .Ok((text, bytes[4 + len..]))
+}
+
+priv fn service_is_sha256_hex(value: str) -> bool {
+    if value.len() != 64 {
+        return false
+    }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        let digit = byte >= '0' && byte <= '9'
+        let lower = byte >= 'a' && byte <= 'f'
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
+
+priv fn service_hex_encode(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for byte in bytes {
+        let high = (byte >> 4).to_u64()
+        let low = (byte & 0x0f).to_u64()
+        out.push(digits.byte(high))
+        out.push(digits.byte(low))
+    }
+    let decoded = try std.text.from_utf8(out)
+    match decoded {
+        .Ok(text) => text
+        .Err(_) => ""
+    }
+}
+
+priv fn service_starts_with(raw: [u8], prefix: str) -> bool {
+    let bytes = std.bytes.of_str(prefix)
+    if raw.len() < bytes.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if raw[i] != bytes[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn service_exists(path: str) -> Result<bool, StorageError> needs { std.sys.Fs } {
+    let outcome = try std.sys.Fs.exists(path)
+    match outcome {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(StorageError.Io("$error"))
+    }
+}
+
+priv fn service_path_exists(path: str) -> Result<bool, StorageError> needs { std.sys.Fs } {
+    service_exists(path)
+}
+
+priv fn service_is_dir(path: str) -> Result<bool, StorageError> needs { std.sys.Fs } {
+    if !service_exists(path)? {
+        return .Ok(false)
+    }
+    let outcome = try std.sys.Fs.stat(path)
+    match outcome {
+        .Ok(stat) => .Ok(stat.kind == std.sys.FileKind.Dir)
+        .Err(error) => .Err(StorageError.Io("$error"))
+    }
+}
+
+priv fn service_dir_has_entries(path: str) -> Result<bool, StorageError> needs { std.sys.Fs } {
+    let outcome = try std.sys.Fs.list(path)
+    match outcome {
+        .Ok(entries) => .Ok(entries.len() > 0)
+        .Err(error) => .Err(StorageError.Io("$error"))
+    }
+}
+
+priv fn service_make_dir_all(path: str) -> Result<(), StorageError> needs { std.sys.Fs } {
+    let outcome = try std.sys.Fs.make_dir_all(path)
+    match outcome {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(StorageError.Io("$error"))
+    }
+}
+
+// ----- unit tests -----
+
+priv fn service_test_key(
+    partition: u64,
+    site: str,
+    origin: str,
+    bucket: str,
+) -> Result<StorageBucketKey, StorageError> {
+    let site_key = match ae.base.SiteKey.new("https", site) {
+        .Ok(value) => value
+        .Err(_) => return .Err(StorageError.InvalidName)
+    }
+    StorageBucketKey.new(
+        ae.base.StoragePartitionId.new(partition),
+        site_key,
+        origin,
+        bucket,
+    )
+}
+
+priv fn service_test_units(value: str) -> Vec<u16> {
+    std.utf16.utf8_to_utf16(value)
+}
+
+priv fn service_test_repeat(unit: u16, count: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for _ in 0..count {
+        out.push(unit)
+    }
+    out
+}
+
+priv fn service_test_area() -> Result<WebStorageArea, StorageError> {
+    WebStorageArea.local(b"default")
+}
+
+priv fn service_test_write(
+    mut service: StorageService,
+    key: StorageBucketKey,
+    value: Vec<u16>,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    let area = service_test_area()?
+    let k_u16 = service_test_units("v")
+    let tx = service.begin(key.clone(), .ReadWrite, 10_000)?
+    tx.web_storage_set_with_quota(area, k_u16.view_of(), value.view_of(), 10_000)?
+    service.commit(key, move tx)
+}
+
+priv fn service_test_open_corrupt(
+    root: str,
+    quota: u64,
+) -> Result<bool, StorageError> needs { std.sys.Fs } {
+    let opened = StorageService.open(root, quota)
+    match opened {
+        .Ok(service) => {
+            StorageService.close_quiet(move service)
+            .Ok(false)
+        }
+        .Err(error) => match error {
+            .Corrupt => .Ok(true)
+            _ => .Ok(false)
+        }
+    }
+}
+
+test "service isolates_partition_top_level_site_origin_and_bucket" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ae-service-iso")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let area = service_test_area()?
+        let k_site_a = service_test_key(1, "site-a.example", "https://tracker.example", "default")?
+        let k_site_b = service_test_key(1, "site-b.example", "https://tracker.example", "default")?
+        let k_part_2 = service_test_key(2, "site-a.example", "https://tracker.example", "default")?
+        let k_bucket_2 = service_test_key(1, "site-a.example", "https://tracker.example", "cache-v2")?
+        let token = service_test_units("token")
+        {
+            let svc = StorageService.open(root, 1024 * 1024)?
+            defer StorageService.close_quiet(move svc)
+            {
+                let tx = svc.begin(k_site_a.clone(), .ReadWrite, 64 * 1024)?
+                tx.web_storage_set_with_quota(area, token.view_of(), service_test_units("from-a").view_of(), 64 * 1024)?
+                svc.commit(k_site_a.clone(), move tx)?
+            }
+            {
+                let tx = svc.begin(k_site_b.clone(), .ReadWrite, 64 * 1024)?
+                tx.web_storage_set_with_quota(area, token.view_of(), service_test_units("from-b").view_of(), 64 * 1024)?
+                svc.commit(k_site_b.clone(), move tx)?
+            }
+            {
+                let tx = svc.begin(k_part_2.clone(), .ReadWrite, 64 * 1024)?
+                tx.web_storage_set_with_quota(area, token.view_of(), service_test_units("from-p2").view_of(), 64 * 1024)?
+                svc.commit(k_part_2.clone(), move tx)?
+            }
+            {
+                let tx = svc.begin(k_bucket_2.clone(), .ReadWrite, 64 * 1024)?
+                tx.web_storage_set_with_quota(area, token.view_of(), service_test_units("from-b2").view_of(), 64 * 1024)?
+                svc.commit(k_bucket_2.clone(), move tx)?
+            }
+            svc.sync_all()?
+        }
+        {
+            let svc = StorageService.open(root, 1024 * 1024)?
+            defer StorageService.close_quiet(move svc)
+            {
+                let snap = svc.snapshot(k_site_a.clone(), 64 * 1024)?
+                assert snap.web_storage_get(area, token.view_of())? == .Some(service_test_units("from-a"))
+            }
+            {
+                let snap = svc.snapshot(k_site_b.clone(), 64 * 1024)?
+                assert snap.web_storage_get(area, token.view_of())? == .Some(service_test_units("from-b"))
+            }
+            {
+                let snap = svc.snapshot(k_part_2.clone(), 64 * 1024)?
+                assert snap.web_storage_get(area, token.view_of())? == .Some(service_test_units("from-p2"))
+            }
+            {
+                let snap = svc.snapshot(k_bucket_2.clone(), 64 * 1024)?
+                assert snap.web_storage_get(area, token.view_of())? == .Some(service_test_units("from-b2"))
+            }
+        }
+    }
+}
+
+test "service persists_metadata_evicts_lru_best_effort_and_protects_persisted" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ae-service-evict")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let ka = service_test_key(1, "a.example", "https://a.example", "default")?
+        let kb = service_test_key(1, "b.example", "https://b.example", "default")?
+        let kc = service_test_key(1, "c.example", "https://c.example", "default")?
+        let kd = service_test_key(1, "d.example", "https://d.example", "default")?
+        {
+            let svc = StorageService.open(root, 2_000)?
+            defer StorageService.close_quiet(move svc)
+            service_test_write(mut svc, ka.clone(), service_test_repeat(0x61, 250))?
+            service_test_write(mut svc, kb.clone(), service_test_repeat(0x62, 250))?
+            service_test_write(mut svc, kc.clone(), service_test_repeat(0x63, 250))?
+            svc.persist(kc.clone())?
+            let _ = svc.begin(ka.clone(), .ReadOnly, 10_000)?
+            svc.sync_all()?
+        }
+        {
+            let svc = StorageService.open(root, 2_000)?
+            defer StorageService.close_quiet(move svc)
+            assert svc.is_persisted(kc.clone())?
+            assert !svc.is_persisted(kb.clone())?
+            service_test_write(mut svc, kd.clone(), service_test_repeat(0x78, 250))?
+            assert svc.estimate(kb.clone())?.usage == 0
+            assert svc.estimate(ka.clone())?.usage > 0
+            assert svc.estimate(kc.clone())?.usage > 0
+            assert svc.estimate(kd.clone())?.usage > 0
+            assert svc.estimate(kd.clone())?.quota == 2_000
+        }
+    }
+}
+
+test "service unsatisfiable_commit_returns_quota_exceeded_without_evicting_other_buckets" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ae-service-quota")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let ka = service_test_key(1, "a.example", "https://a.example", "default")?
+        let kb = service_test_key(1, "b.example", "https://b.example", "default")?
+        let kc = service_test_key(1, "c.example", "https://c.example", "default")?
+        let kd = service_test_key(1, "d.example", "https://d.example", "default")?
+        let svc = StorageService.open(root, 2_000)?
+        defer StorageService.close_quiet(move svc)
+        service_test_write(mut svc, ka.clone(), service_test_repeat(0x61, 200))?
+        service_test_write(mut svc, kb.clone(), service_test_repeat(0x62, 200))?
+        let a_before = svc.estimate(ka.clone())?.usage
+        let b_before = svc.estimate(kb.clone())?.usage
+        match service_test_write(mut svc, kc.clone(), service_test_repeat(0x7a, 1_200)) {
+            .Err(StorageError.QuotaExceeded { used: _, quota: _ }) => {}
+            _ => assert false
+        }
+        assert svc.estimate(ka.clone())?.usage == a_before
+        assert svc.estimate(kb.clone())?.usage == b_before
+        svc.persist(ka.clone())?
+        match service_test_write(mut svc, kd.clone(), service_test_repeat(0x70, 800)) {
+            .Err(StorageError.QuotaExceeded { used: _, quota: _ }) => {}
+            _ => assert false
+        }
+        assert svc.estimate(ka.clone())?.usage == a_before
+        assert svc.estimate(kb.clone())?.usage == b_before
+    }
+}
+
+test "service missing_profile_files_are_reported_as_corrupt" {
+    provide { std.sys.Host } {
+        // A registry directory without its data file is damage.
+        let dir_a = std.test.TempDir.with_prefix("ae-service-missing-registry-data")?
+        defer std.test.TempDir.close_quiet(move dir_a)
+        let root_a = dir_a.path().clone()
+        let ka = service_test_key(1, "a.example", "https://a.example", "default")?
+        {
+            let svc = StorageService.open(root_a, 1024 * 1024)?
+            defer StorageService.close_quiet(move svc)
+            service_test_write(mut svc, ka.clone(), service_test_units("value"))?
+            svc.sync_all()?
+        }
+        std.sys.Fs.remove(std.path.join(std.path.join(root_a, "registry"), "data.db"))?
+        assert service_test_open_corrupt(root_a, 1024 * 1024)?
+
+        // A missing registry next to existing buckets is damage.
+        let dir_b = std.test.TempDir.with_prefix("ae-service-missing-registry")?
+        defer std.test.TempDir.close_quiet(move dir_b)
+        let root_b = dir_b.path().clone()
+        {
+            let svc = StorageService.open(root_b, 1024 * 1024)?
+            defer StorageService.close_quiet(move svc)
+            service_test_write(mut svc, ka.clone(), service_test_units("value"))?
+            svc.sync_all()?
+        }
+        std.sys.Fs.rename(
+            std.path.join(root_b, "registry"),
+            std.path.join(root_b, "registry-old"),
+        )?
+        assert service_test_open_corrupt(root_b, 1024 * 1024)?
+
+        // A bucket directory whose data file disappeared reports corrupt when
+        // opened, instead of becoming an empty bucket.
+        let dir_c = std.test.TempDir.with_prefix("ae-service-missing-bucket-data")?
+        defer std.test.TempDir.close_quiet(move dir_c)
+        let root_c = dir_c.path().clone()
+        {
+            let svc = StorageService.open(root_c, 1024 * 1024)?
+            defer StorageService.close_quiet(move svc)
+            service_test_write(mut svc, ka.clone(), service_test_units("value"))?
+            svc.sync_all()?
+        }
+        let bucket_dir = std.path.join(
+            std.path.join(root_c, "buckets"),
+            ka.storage_dir_name(),
+        )
+        std.sys.Fs.rename(
+            std.path.join(bucket_dir, "data.db"),
+            std.path.join(bucket_dir, "data.bak"),
+        )?
+        {
+            let reopened = StorageService.open(root_c, 1024 * 1024)?
+            defer StorageService.close_quiet(move reopened)
+            match reopened.try_snapshot(ka.clone()) {
+                .Err(StorageError.Corrupt) => {}
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "service clear_bucket_keeps_a_blob_for_a_pinned_snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ae-service-clear-pinned")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let key = service_test_key(1, "a.example", "https://a.example", "default")?
+        let area = service_test_area()?
+        let name = service_test_units("k")
+        let value = service_test_repeat(0x76, 20_000)
+        let svc = StorageService.open(root, 1024 * 1024)?
+        defer StorageService.close_quiet(move svc)
+        let tx = svc.begin(key.clone(), .ReadWrite, 64 * 1024)?
+        tx.web_storage_set_with_quota(area, name.view_of(), value.view_of(), 64 * 1024)?
+        svc.commit(key.clone(), move tx)?
+        let snapshot = match svc.try_snapshot(key.clone())? {
+            .Some(snapshot) => snapshot
+            .None => {
+                assert false
+                return
+            }
+        }
+        svc.clear_bucket(key.clone())?
+        assert snapshot.web_storage_get(area, name.view_of())? == .Some(value.clone())
+    }
+}
+
+test "service a_missing_bucket_directory_is_reported_as_corrupt" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ae-service-missing-bucket-dir")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let key = service_test_key(1, "a.example", "https://a.example", "default")?
+        {
+            let svc = StorageService.open(root, 1024 * 1024)?
+            defer StorageService.close_quiet(move svc)
+            service_test_write(mut svc, key.clone(), service_test_units("value"))?
+            svc.sync_all()?
+        }
+        let bucket_dir = std.path.join(
+            std.path.join(root, "buckets"),
+            key.storage_dir_name(),
+        )
+        std.sys.Fs.rename(bucket_dir, std.path.join(root, "buckets-old"))?
+        {
+            let reopened = StorageService.open(root, 1024 * 1024)?
+            defer StorageService.close_quiet(move reopened)
+            match reopened.try_snapshot(key.clone()) {
+                .Err(StorageError.Corrupt) => {}
+                _ => assert false
+            }
+        }
+    }
+}

@@ -1,408 +1,267 @@
 //! Disk image of one committed storage partition.
 //!
-//! A commit returns only after the new revision file and the head file have
-//! been `fsync`ed and renamed into place. The previous revision file stays
-//! until that head update finishes, so a crash keeps the last durable revision.
-//! A leftover `*.tmp` file is not a revision. A head that points at a truncated
-//! or checksum-mismatched file is corrupt, not an empty partition.
+//! A durable partition is backed directly by [`ae.storage.kv.DurableStore`].
+//! Partition identity and quota live inside the store's double-buffered meta
+//! header so there is only one on-disk durability format across `ae-storage`
+//! and `ae-storage-kv`. Commits land in the checksummed WAL and are recovered
+//! to the last valid committed prefix on reopen; damaged meta, WAL, or blob
+//! files fail closed as [`StorageError.Corrupt`].
 
 namespace ae.storage
 
-priv const DURABLE_META_MAGIC: [u8; 4] = b"AEPM"
-priv const DURABLE_HEAD_MAGIC: [u8; 4] = b"AEHD"
-priv const DURABLE_REV_MAGIC: [u8; 4] = b"AEKV"
-priv const DURABLE_VERSION: u8 = 1
-
 /// A partition whose committed revisions survive process exit.
 pub struct DurablePartition {
-    priv directory: str
-    priv partition: Partition
-    priv persisted: u64
+    priv store: ae.storage.kv.DurableStore
+    priv id: ae.base.StoragePartitionId
+    priv quota: u64
 }
 
-/// Creates an empty durable partition. Fails when `directory` already has a meta file.
+/// Creates an empty durable partition. Fails when `directory` already has a store.
 pub fn DurablePartition.create(
     directory: str,
     id: ae.base.StoragePartitionId,
     quota: u64,
 ) -> Result<DurablePartition, StorageError> needs { std.sys.Fs } {
-    let made = try std.sys.Fs.make_dir_all(directory)
-    match made {
-        .Ok(_) => {}
-        .Err(error) => return .Err(durable_io_error(error))
+    let meta: Vec<u8> = []
+    meta.push_u64_le(id.raw())
+    meta.push_u64_le(quota)
+    let options = ae.storage.kv.DurableOptions {
+        user_meta: meta
+        ..ae.storage.kv.DurableOptions.default()
     }
-    let meta = std.path.join(directory, "meta")
-    let exists_outcome = try std.sys.Fs.exists(meta)
-    match exists_outcome {
-        .Ok(exists) => {
-            if exists {
-                return .Err(StorageError.AlreadyExists)
-            }
-        }
-        .Err(error) => return .Err(durable_io_error(error))
+    match ae.storage.kv.DurableStore.create_with_options(directory, options) {
+        .Ok(store) => .Ok(DurablePartition {
+            store: store
+            id: id
+            quota: quota
+        })
+        .Err(error) => .Err(storage_error_from_kv(error))
     }
-    let partition = Partition.new(id, quota)
-    let durable = DurablePartition {
-        directory: directory.clone()
-        partition: partition
-        persisted: 0
-    }
-    durable_write_meta(durable)?
-    durable_write_head(durable, 0)?
-    .Ok(durable)
 }
 
-/// Loads the durable head revision.
-pub fn DurablePartition.open(directory: str) -> Result<DurablePartition, StorageError> needs { std.sys.Fs } {
-    let meta = durable_read_meta(directory)?
-    let id = meta.0
-    let quota = meta.1
-    let revision = durable_read_head(directory)?
-    let pairs: Vec<(Vec<u8>, Vec<u8>)> = if revision == 0 {
-        []
-    } else {
-        durable_read_revision(directory, revision)?
+/// Opens an existing durable partition and recovers the last valid
+/// committed prefix.
+pub fn DurablePartition.open(
+    directory: str,
+) -> Result<DurablePartition, StorageError> needs { std.sys.Fs } {
+    let store = match ae.storage.kv.DurableStore.open(directory) {
+        .Ok(store) => store
+        .Err(error) => return .Err(storage_error_from_kv(error))
     }
-    let partition = Partition.restore(id, quota, revision, move pairs)?
-    durable_remove_temporaries(directory)?
+    let meta = store.user_meta()
+    if meta.len() != 16 {
+        ae.storage.kv.DurableStore.close_quiet(move store)
+        return .Err(StorageError.Corrupt)
+    }
+    let id = ae.base.StoragePartitionId.new(std.bytes.load_u64_le(meta, 0))
+    let quota = std.bytes.load_u64_le(meta, 8)
     .Ok(DurablePartition {
-        directory: directory.clone()
-        partition: partition
-        persisted: revision
+        store: store
+        id: id
+        quota: quota
     })
 }
 
-/// Partition identifier stored in the meta file.
+/// Releases the store lock and closes the partition.
+pub fn DurablePartition.close(
+    move durable: DurablePartition,
+) needs { std.sys.Fs } {
+    ae.storage.kv.DurableStore.close(move durable.store)
+}
+
+/// Releases the store lock, ignoring any close error.
+pub fn DurablePartition.close_quiet(
+    move durable: DurablePartition,
+) needs { std.sys.Fs } {
+    ae.storage.kv.DurableStore.close_quiet(move durable.store)
+}
+
+/// Partition identifier stored in the store header.
 pub fn DurablePartition.id(durable: DurablePartition) -> ae.base.StoragePartitionId {
-    durable.partition.id()
+    durable.id
 }
 
-/// Hard cap stored in the meta file.
+/// Hard byte cap stored in the store header.
 pub fn DurablePartition.quota(durable: DurablePartition) -> u64 {
-    durable.partition.quota()
+    durable.quota
 }
 
-/// Committed revision, including a commit whose disk write has not finished.
+/// Committed revision.
 pub fn DurablePartition.revision(durable: DurablePartition) -> u64 {
-    durable.partition.revision()
+    ae.storage.kv.DurableStore.revision(durable.store)
 }
 
 /// Encoded bytes in the committed revision.
-pub fn DurablePartition.used(durable: DurablePartition) -> u64 {
-    durable.partition.used()
+pub fn DurablePartition.used(
+    mut durable: DurablePartition,
+) -> u64 needs { std.sys.Fs } {
+    ae.storage.kv.DurableStore.bytes(mut durable.store)
+}
+
+/// Read-only view of the committed revision.
+pub fn DurablePartition.snapshot(
+    mut durable: DurablePartition,
+) -> StorageSnapshot needs { std.sys.Fs } {
+    StorageSnapshot {
+        inner: ae.storage.kv.DurableStore.snapshot(mut durable.store)
+    }
 }
 
 /// Overlay of the committed revision.
-pub fn DurablePartition.begin(durable: DurablePartition, mode: TxMode) -> StorageTx {
-    durable.partition.begin(mode)
+pub fn DurablePartition.begin(
+    mut durable: DurablePartition,
+    mode: TxMode,
+) -> StorageTx needs { std.sys.Fs } {
+    let snapshot = ae.storage.kv.DurableStore.snapshot(mut durable.store)
+    StorageTx {
+        inner: ae.storage.kv.Snapshot.transaction(snapshot)
+        quota: durable.quota
+        writable: match mode {
+            .ReadWrite => true
+            .ReadOnly => false
+        }
+        handles: Map.new<u64, str>()
+        next_handle: 1
+    }
 }
 
-/// Publishes `transaction`, then makes that revision durable.
-///
-/// A disk error leaves the revision visible in this process. [`DurablePartition.sync`]
-/// writes it again. The previous head remains on disk until the new head
-/// is renamed into place.
+/// Publishes `transaction` through the single `ae-storage-kv` durable log.
 pub fn DurablePartition.commit(
     mut durable: DurablePartition,
     move transaction: StorageTx,
 ) -> Result<u64, StorageError> needs { std.sys.Fs } {
-    let revision = Partition.commit(durable.partition, move transaction)?
-    if revision != durable.persisted {
-        durable_write_current(mut durable, revision)?
+    match ae.storage.kv.DurableStore.commit(mut durable.store, move transaction.inner) {
+        .Ok(revision) => .Ok(revision)
+        .Err(error) => .Err(storage_error_from_kv(error))
     }
-    .Ok(revision)
 }
 
-/// Retries the durable write of the current revision.
-pub fn DurablePartition.sync(mut durable: DurablePartition) -> Result<(), StorageError> needs { std.sys.Fs } {
-    let revision = durable.partition.revision()
-    if revision != durable.persisted {
-        durable_write_current(mut durable, revision)?
-    }
-    .Ok(())
-}
-
-priv fn durable_write_current(
+/// [`DurablePartition.commit`] that reaches the disk before returning when `strict`.
+pub fn DurablePartition.commit_with_durability(
     mut durable: DurablePartition,
-    revision: u64,
+    move transaction: StorageTx,
+    strict: bool,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    let durability = if strict {
+        ae.storage.kv.Durability.Strict
+    } else {
+        ae.storage.kv.Durability.Relaxed
+    }
+    match ae.storage.kv.DurableStore.commit_with_durability(
+        mut durable.store,
+        move transaction.inner,
+        durability,
+    ) {
+        .Ok(revision) => .Ok(revision)
+        .Err(error) => .Err(storage_error_from_kv(error))
+    }
+}
+
+/// Flushes any pending relaxed-durability writes to disk.
+pub fn DurablePartition.sync(
+    mut durable: DurablePartition,
 ) -> Result<(), StorageError> needs { std.sys.Fs } {
-    if revision > 0 {
-        let pairs = storage_snapshot_pairs(durable.partition.snapshot())
-        durable_write_revision(durable.directory, revision, pairs)?
-    }
-    durable_write_head(durable, revision)?
-    durable_remove_other_revisions(durable.directory, revision)?
-    durable.persisted = revision
-    .Ok(())
-}
-
-priv fn durable_write_meta(durable: DurablePartition) -> Result<(), StorageError> needs { std.sys.Fs } {
-    let body: Vec<u8> = []
-    body.push_bytes(DURABLE_META_MAGIC)
-    body.push(DURABLE_VERSION)
-    body.push_u64_be(durable.partition.id().raw())
-    body.push_u64_be(durable.partition.quota())
-    durable_atomic_write(durable.directory, "meta", durable_seal(body))
-}
-
-priv fn durable_write_head(durable: DurablePartition, revision: u64) -> Result<(), StorageError> needs { std.sys.Fs } {
-    let body: Vec<u8> = []
-    body.push_bytes(DURABLE_HEAD_MAGIC)
-    body.push(DURABLE_VERSION)
-    body.push_u64_be(revision)
-    durable_atomic_write(durable.directory, "head", durable_seal(body))
-}
-
-priv fn durable_bytes_equal(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0..a.len() {
-        if a[i] != b[i] {
-            return false
-        }
-    }
-    true
-}
-
-priv fn durable_read_meta(directory: str) -> Result<(ae.base.StoragePartitionId, u64), StorageError> needs { std.sys.Fs } {
-    let bytes = durable_unseal(durable_read_file(std.path.join(directory, "meta"))?)?
-    if bytes.len() < 5 || !durable_bytes_equal(bytes[..4], DURABLE_META_MAGIC) || bytes[4] != DURABLE_VERSION {
-        return .Err(StorageError.Corrupt)
-    }
-    if bytes.len() != 21 {
-        return .Err(StorageError.Corrupt)
-    }
-    let id = durable_read_u64(bytes[5..13])?
-    let quota = durable_read_u64(bytes[13..21])?
-    .Ok((ae.base.StoragePartitionId.new(id), quota))
-}
-
-priv fn durable_read_head(directory: str) -> Result<u64, StorageError> needs { std.sys.Fs } {
-    let bytes = durable_unseal(durable_read_file(std.path.join(directory, "head"))?)?
-    if bytes.len() < 5 || !durable_bytes_equal(bytes[..4], DURABLE_HEAD_MAGIC) || bytes[4] != DURABLE_VERSION {
-        return .Err(StorageError.Corrupt)
-    }
-    if bytes.len() != 13 {
-        return .Err(StorageError.Corrupt)
-    }
-    let revision = durable_read_u64(bytes[5..13])?
-    .Ok(revision)
-}
-
-priv fn durable_read_revision(directory: str, revision: u64) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> needs { std.sys.Fs } {
-    let name = durable_revision_name(revision)
-    let bytes = durable_unseal(durable_read_file(std.path.join(directory, name))?)?
-    if bytes.len() < 21 || !durable_bytes_equal(bytes[..4], DURABLE_REV_MAGIC) || bytes[4] != DURABLE_VERSION {
-        return .Err(StorageError.Corrupt)
-    }
-    let stored = durable_read_u64(bytes[5..13])?
-    if stored != revision {
-        return .Err(StorageError.Corrupt)
-    }
-    let count = durable_read_u64(bytes[13..21])?
-    let rest = bytes[21..]
-    let pairs: Vec<(Vec<u8>, Vec<u8>)> = []
-    for _ in 0..count {
-        let first = durable_read_blob(rest)?
-        let (key, next) = first
-        let second = durable_read_blob(next)?
-        let (value, after) = second
-        pairs.push((key, value))
-        rest = after
-    }
-    if !rest.is_empty() {
-        return .Err(StorageError.Corrupt)
-    }
-    .Ok(pairs)
-}
-
-priv fn durable_write_revision(
-    directory: str,
-    revision: u64,
-    pairs: Vec<(Vec<u8>, Vec<u8>)>,
-) -> Result<(), StorageError> needs { std.sys.Fs } {
-    let body: Vec<u8> = []
-    body.push_bytes(DURABLE_REV_MAGIC)
-    body.push(DURABLE_VERSION)
-    body.push_u64_be(revision)
-    body.push_u64_be(pairs.len())
-    for pair in pairs {
-        durable_write_blob(mut body, pair.0.view_of())?
-        durable_write_blob(mut body, pair.1.view_of())?
-    }
-    durable_atomic_write(directory, durable_revision_name(revision), durable_seal(body))
-}
-
-priv fn durable_atomic_write(
-    directory: str,
-    name: str,
-    bytes: [u8],
-) -> Result<(), StorageError> needs { std.sys.Fs } {
-    let finished = std.path.join(directory, name)
-    let written = try std.sys.Fs.write_durable(finished, bytes, .Stable)
-    match written {
+    match ae.storage.kv.DurableStore.sync(mut durable.store) {
         .Ok(_) => .Ok(())
-        .Err(error) => .Err(durable_io_error(error))
+        .Err(error) => .Err(storage_error_from_kv(error))
     }
 }
 
-priv fn durable_remove_temporaries(directory: str) -> Result<(), StorageError> needs { std.sys.Fs } {
-    let names = durable_file_names(directory)?
-    for name in names {
-        if durable_is_temporary(name) {
-            let path = std.path.join(directory, name)
-            let removed = try std.sys.Fs.remove(path)
-            match removed {
-                .Ok(_) => {}
-                .Err(error) => return .Err(durable_io_error(error))
-            }
+/// Flushes the store's overlay and reclaims unreferenced blobs.
+pub fn DurablePartition.compact(
+    mut durable: DurablePartition,
+) -> Result<(), StorageError> needs { std.sys.Fs } {
+    match ae.storage.kv.DurableStore.compact(mut durable.store) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(storage_error_from_kv(error))
+    }
+}
+
+/// Removes every committed record in this durable partition in one atomic
+/// commit and reclaims its disk space. Returns the encoded bytes removed.
+pub fn DurablePartition.evict(
+    mut durable: DurablePartition,
+) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    let removed = durable.used()
+    let snapshot = ae.storage.kv.DurableStore.snapshot(mut durable.store)
+    let keys: Vec<Vec<u8>> = []
+    for pair in snapshot.scan(ae.storage.kv.KeyRange.all()) {
+        keys.push(pair.0.clone())
+    }
+    if keys.len() == 0 {
+        match durable.compact() {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        return .Ok(0)
+    }
+    let tx = ae.storage.kv.DurableStore.transaction(durable.store)
+    for key in keys {
+        match ae.storage.kv.Transaction.remove(mut tx, key.view_of()) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(storage_error_from_kv(error))
         }
     }
-    .Ok(())
-}
-
-priv fn durable_remove_other_revisions(directory: str, revision: u64) -> Result<(), StorageError> needs { std.sys.Fs } {
-    let current = durable_revision_name(revision)
-    let names = durable_file_names(directory)?
-    for name in names {
-        if name.starts_with("rev-") && name != current && !durable_is_temporary(name) {
-            let path = std.path.join(directory, name)
-            let removed = try std.sys.Fs.remove(path)
-            match removed {
-                .Ok(_) => {}
-                .Err(error) => return .Err(durable_io_error(error))
-            }
-        }
+    match ae.storage.kv.DurableStore.commit(mut durable.store, move tx) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(storage_error_from_kv(error))
     }
-    .Ok(())
-}
-
-priv fn durable_file_names(directory: str) -> Result<Vec<str>, StorageError> needs { std.sys.Fs } {
-    let listed = try std.sys.Fs.list(directory)
-    let entries = match listed {
-        .Ok(entries) => entries
-        .Err(error) => return .Err(durable_io_error(error))
+    match durable.compact() {
+        .Ok(_) => {}
+        .Err(error) => return .Err(error)
     }
-    let names: Vec<str> = []
-    for entry in entries {
-        names.push(entry.name.clone())
-    }
-    .Ok(names)
-}
-
-priv fn durable_is_temporary(name: str) -> bool {
-    let dot: Option<u64> = .None
-    for i in 0..name.len() {
-        if name.byte(i) == '.' {
-            dot = .Some(i)
-        }
-    }
-    match dot {
-        .Some(index) => {
-            if index == 0 || index + 1 >= name.len() {
-                return false
-            }
-            std.text.eq_ignore_ascii_case(name[index + 1..], "tmp")
-        }
-        .None => false
-    }
-}
-
-priv fn durable_revision_name(revision: u64) -> str {
-    let name = "rev-"
-    std.text.push_hex_u64(mut name, revision, 16)
-    name
-}
-
-priv fn durable_seal(body: Vec<u8>) -> Vec<u8> {
-    let out = body.clone()
-    let checksum = durable_crc32(body.view_of())
-    out.push_u32_be(checksum)
-    out
-}
-
-priv fn durable_unseal(bytes: [u8]) -> Result<Vec<u8>, StorageError> {
-    if bytes.len() < 8 {
-        return .Err(StorageError.Corrupt)
-    }
-    let body_len = bytes.len() - 4
-    let body = bytes[..body_len]
-    let tail = bytes[body_len..]
-    if tail.len() != 4 || body.len() < 4 {
-        return .Err(StorageError.Corrupt)
-    }
-    let stored = std.bytes.load_u32_be(tail, 0)
-    if stored != durable_crc32(body) {
-        return .Err(StorageError.Corrupt)
-    }
-    .Ok(body.to_vec())
-}
-
-priv fn durable_read_file(path: str) -> Result<Vec<u8>, StorageError> needs { std.sys.Fs } {
-    let exists_outcome = try std.sys.Fs.exists(path)
-    match exists_outcome {
-        .Ok(exists) => {
-            if !exists {
-                return .Err(StorageError.NotFound)
-            }
-        }
-        .Err(error) => return .Err(durable_io_error(error))
-    }
-    let read_outcome = try std.sys.Fs.read(path)
-    match read_outcome {
-        .Ok(bytes) => .Ok(bytes)
-        .Err(error) => .Err(durable_io_error(error))
-    }
-}
-
-priv fn durable_read_u64(bytes: [u8]) -> Result<u64, StorageError> {
-    if bytes.len() != 8 {
-        return .Err(StorageError.Corrupt)
-    }
-    .Ok(std.bytes.load_u64_be(bytes, 0))
-}
-
-priv fn durable_read_blob(bytes: [u8]) -> Result<(Vec<u8>, [u8]), StorageError> from { bytes } {
-    if bytes.len() < 4 {
-        return .Err(StorageError.Corrupt)
-    }
-    let len = std.bytes.load_u32_be(bytes, 0).to_u64()
-    if len > bytes.len() - 4 {
-        return .Err(StorageError.Corrupt)
-    }
-    let blob = bytes[4..4 + len]
-    let tail = bytes[4 + len..]
-    .Ok((blob.to_vec(), tail))
-}
-
-priv fn durable_write_blob(mut out: Vec<u8>, bytes: [u8]) -> Result<(), StorageError> {
-    if bytes.len() > std.u32.MAX.to_u64() {
-        return .Err(StorageError.TooLarge)
-    }
-    out.push_u32_be(bytes.len().to_u32())
-    out.push_bytes(bytes)
-    .Ok(())
-}
-
-priv fn durable_io_error(error: std.sys.IoError) -> StorageError {
-    StorageError.Io("$error")
-}
-
-@overflow(wrap)
-priv fn durable_crc32(bytes: [u8]) -> u32 {
-    let crc: u32 = 0xffff_ffff
-    for i in 0..bytes.len() {
-        crc ^= bytes[i].to_u32()
-        for _ in 0..8 {
-            let mask = 0 - (crc & 1)
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask)
-        }
-    }
-    crc ^ 0xffff_ffff
+    .Ok(removed)
 }
 
 // ----- unit tests -----
+
+priv fn durable_test_put(
+    mut tx: StorageTx,
+    key: [u8],
+    value: [u8],
+) -> Result<(), StorageError> {
+    storage_tx_mutate(mut tx) { inner =>
+        match inner.insert(key, value) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(storage_error_from_kv(error))
+        }
+    }
+}
+
+priv fn durable_blob_files(directory: str) -> Result<u64, StorageError> needs { std.sys.Fs } {
+    let count: u64 = 0
+    let blob_root = std.path.join(directory, "blobs")
+    let root_exists = try std.sys.Fs.exists(blob_root)
+    let present = match root_exists {
+        .Ok(value) => value
+        .Err(error) => return .Err(StorageError.Io("$error"))
+    }
+    if !present {
+        return .Ok(0)
+    }
+    let buckets = try std.sys.Fs.list(blob_root)
+    let listed = match buckets {
+        .Ok(entries) => entries
+        .Err(error) => return .Err(StorageError.Io("$error"))
+    }
+    for bucket in listed {
+        if bucket.kind != std.sys.FileKind.Dir {
+            continue
+        }
+        let bucket_path = std.path.join(blob_root, bucket.name)
+        let listed_entries = try std.sys.Fs.list(bucket_path)
+        let entries = match listed_entries {
+            .Ok(entries) => entries
+            .Err(error) => return .Err(StorageError.Io("$error"))
+        }
+        for entry in entries {
+            if entry.name.ends_with(".blob") {
+                count += 1
+            }
+        }
+    }
+    .Ok(count)
+}
 
 test "durable committed_records_survive_reopen_and_uncommitted_ones_do_not" {
     provide { std.sys.Host } {
@@ -410,49 +269,106 @@ test "durable committed_records_survive_reopen_and_uncommitted_ones_do_not" {
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path().clone()
 
-        let durable = DurablePartition.create(root, ae.base.StoragePartitionId.new(7), 8_192)?
-        let transaction = durable.begin(.ReadWrite)
-        transaction.create_database("books")?
-        transaction.create_store("books", "shelf", [])?
-        transaction.put_record("books", "shelf", b"a", b"first", [])?
-        let reopened = DurablePartition.open(root)?
-        assert reopened.revision() == 0
-        assert reopened.id().raw() == 7
+        {
+            let durable = DurablePartition.create(root, ae.base.StoragePartitionId.new(7), 8_192)?
+            defer DurablePartition.close_quiet(move durable)
+            let transaction = durable.begin(.ReadWrite)
+            transaction.create_database("books")?
+            transaction.create_store("books", "shelf", [])?
+            transaction.put_record("books", "shelf", b"a", b"first", [])?
+        }
+        {
+            let reopened = DurablePartition.open(root)?
+            defer DurablePartition.close_quiet(move reopened)
+            assert reopened.revision() == 0
+            assert reopened.id().raw() == 7
+        }
 
         let kept = std.path.join(root, "kept")
-        let durable = DurablePartition.create(kept, ae.base.StoragePartitionId.new(7), 8_192)?
-        let transaction = durable.begin(.ReadWrite)
-        transaction.create_database("books")?
-        transaction.create_store("books", "shelf", [])?
-        transaction.put_record("books", "shelf", b"a", b"first", [])?
-        durable.commit(transaction)?
-        let transaction = durable.begin(.ReadWrite)
-        transaction.put_record("books", "shelf", b"a", b"second", [])?
-        transaction.put_record("books", "shelf", b"b", b"", [])?
-        let revision = durable.commit(transaction)?
+        let revision: u64 = 0
+        {
+            let durable = DurablePartition.create(kept, ae.base.StoragePartitionId.new(7), 8_192)?
+            defer DurablePartition.close_quiet(move durable)
+            let transaction = durable.begin(.ReadWrite)
+            transaction.create_database("books")?
+            transaction.create_store("books", "shelf", [])?
+            transaction.put_record("books", "shelf", b"a", b"first", [])?
+            durable.commit(transaction)?
+            let transaction = durable.begin(.ReadWrite)
+            transaction.put_record("books", "shelf", b"a", b"second", [])?
+            transaction.put_record("books", "shelf", b"b", b"", [])?
+            revision = durable.commit(transaction)?
+        }
 
-        let opened = DurablePartition.open(kept)?
-        assert opened.revision() == revision
-        assert opened.quota() == 8_192
-        let read_tx = opened.begin(.ReadOnly)
-        assert read_tx.get_record("books", "shelf", b"a")? == .Some(b"second".to_vec())
-        assert read_tx.get_record("books", "shelf", b"b")? == .Some([])
+        {
+            let opened = DurablePartition.open(kept)?
+            defer DurablePartition.close_quiet(move opened)
+            assert opened.revision() == revision
+            assert opened.quota() == 8_192
+            let read_tx = opened.begin(.ReadOnly)
+            assert read_tx.get_record("books", "shelf", b"a")? == .Some(b"second".to_vec())
+            assert read_tx.get_record("books", "shelf", b"b")? == .Some([])
+        }
 
         let temp_path = std.path.join(kept, "rev-0000000000000099.tmp")
         std.sys.Fs.write(temp_path, b"torn".to_vec())?
-        let still = DurablePartition.open(kept)?
-        assert still.begin(.ReadOnly).get_record("books", "shelf", b"a")? == .Some(b"second".to_vec())
+        {
+            let still = DurablePartition.open(kept)?
+            defer DurablePartition.close_quiet(move still)
+            assert still.begin(.ReadOnly).get_record("books", "shelf", b"a")? == .Some(b"second".to_vec())
+        }
 
-        let image = std.path.join(kept, durable_revision_name(revision))
+        let image = std.path.join(kept, "data.db")
         let image_bytes = std.sys.Fs.read(image)?
         if image_bytes.len() > 0 {
-            let last = image_bytes.len() - 1
-            image_bytes[last] = image_bytes[last] ^ 0xff
+            image_bytes[0] = image_bytes[0] ^ 0xff
+        }
+        if image_bytes.len() > 16_384 {
+            image_bytes[16_384] = image_bytes[16_384] ^ 0xff
         }
         std.sys.Fs.write(image, image_bytes)?
-        match DurablePartition.open(kept) {
-            .Err(StorageError.Corrupt) => {}
-            _ => assert false
+        let corrupt_outcome = DurablePartition.open(kept)
+        match corrupt_outcome {
+            .Ok(durable) => {
+                DurablePartition.close_quiet(move durable)
+                assert false
+            }
+            .Err(error) => {
+                match error {
+                    .Corrupt => {}
+                    _ => assert false
+                }
+            }
         }
+    }
+}
+
+test "durable evict_reclaims_blobs_even_when_no_keys_remain" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ae-storage-evict")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let durable = DurablePartition.create(root, ae.base.StoragePartitionId.new(1), 1_000_000)?
+        defer DurablePartition.close_quiet(move durable)
+        let tx = durable.begin(.ReadWrite)
+        let big: Vec<u8> = []
+        for _ in 0..8_192 {
+            big.push(7)
+        }
+        durable_test_put(mut tx, b"big", big.view_of())?
+        durable.commit(tx)?
+
+        let tx = durable.begin(.ReadWrite)
+        storage_tx_mutate(mut tx) { inner =>
+            match inner.remove(b"big") {
+                .Ok(_) => .Ok(())
+                .Err(error) => .Err(storage_error_from_kv(error))
+            }
+        }?
+        durable.commit(tx)?
+        assert durable.used() == 0
+        assert durable_blob_files(root)? > 0
+        durable.evict()?
+        assert durable_blob_files(root)? == 0
     }
 }
