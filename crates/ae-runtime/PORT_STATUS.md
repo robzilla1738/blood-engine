@@ -11,10 +11,11 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 
 | Rust source | Blood source | Status |
 |---|---|---|
-| `src/lib.rs` | `lib.blood`, `lib_tests.blood` | Event loop, window proxy, Web Storage host, rendering update glue, public constants; storage/event-loop/JS-global tests ported. JS-DOM tests adapted in host tests because of the `ae.js.vm` arena gap. |
+| `src/lib.rs` | `lib.blood`, `lib_tests.blood` | Event loop, window proxy, Web Storage host, rendering update glue, public constants, `WindowProxy.set_fetch_handler_fn`, `fire_trusted_dom_event`, trusted `DOMContentLoaded`/`load` dispatch, script/event/timer snapshot sync; storage/event-loop/JS-global tests ported. |
 | `src/event_loop.rs` | `event_loop.blood` | `PumpTurn`, `PumpReport`, `EventLoop.pump`/timer driver; ported tests in `lib_tests.blood`. |
 | `src/storage.rs` | `storage.blood`, `storage_tests.blood` | Complete Web Storage runtime, context/traversable ownership, revisioned events, UTF-16 quota handling; storage tests ported. |
-| `src/scripts.rs` | `scripts.blood` | Classic script collection/preparation, defer/async/module skipping, dynamic drain, fuel; tests adapted to host-visible document state. |
+| `src/scripts.rs` | `scripts.blood` | Classic script collection/preparation, defer/async/module skipping, dynamic drain, fuel, live `document.currentScript` stack, trusted script load/error dispatch; scripted `dynamic_scripts_tests.blood` and host-visible tests pass. |
+| `src/dom.rs` snapshot bridge | `dom_sync.blood`, `dom_sync_tests.blood` | Host↔realm snapshot import/export, shadow-root/canvas/form/stylesheet sync, minimal child reconciliation; 8 scripted end-to-end tests cover mutation, host-import, trusted events, shadow roots, forms, load events, fetch handler pointer, and canvas pixels. |
 | `src/dom.rs` | `dom.blood` | `RuntimeDomHost` and all `DomHost` methods, handle packing, XML import, style invalidation, shared nested documents/overrides. |
 | `src/dom/hit_test.rs` | `dom/hit_test.blood` | `DocumentView`, `OfflineView`, `FileDocumentView`, CSSOM boxes/metrics, hit testing, intersection clip. |
 | `src/dom/layout_tree.rs` (+ `controls.rs`, `table_boxes.rs`) | `dom/layout_tree.blood`, `dom/layout_tree/controls.blood`, `dom/layout_tree/table_boxes.blood`, `layout_tree_tests.blood` | Box-tree projection, generated content, run-in fixup, controls, table fixup; all 34 integration tests ported. |
@@ -23,7 +24,7 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 | `src/dom/style_element.rs` | `dom/style_element.blood` | Live `ae.dom.Document` element projection onto `ae.style.Element`; unit tests ported. |
 | `src/dom/stylesheets.rs`, `src/dom/stylesheets/imports.rs` | `dom/stylesheets.blood`, `dom/stylesheets/imports.blood` | Stylesheet collection, loader abstraction, media, imports, color profiles; tests ported. |
 | `src/dom/svg.rs`, `src/dom/svg/effects.rs`, `src/dom/svg/text.rs` | `dom/svg.blood`, `dom/svg/effects.blood`, `dom/svg/text.blood` | SVG geometry attributes, viewports, paint/effects, text run placement. |
-| `tests/*.rs` | `*_tests.blood` | Layout tree integration suite ported directly; DOM/range/hit-test/client-rect/custom-element/focus/script/SPA suites adapted to host-level document assertions where the arena VM lacks DOM platform objects. |
+| `tests/*.rs` | `*_tests.blood` | Layout tree integration suite ported directly; scripted DOM bridge/sync flow covered in `dom_sync_tests.blood` and `dynamic_scripts_tests.blood`; range/hit-test/client-rect/custom-element/focus/SPA/forms/shadow suites retain host-level assertions isolating runtime document algorithms while the JS wrappers are covered in `ae-js-vm/dom_tests.blood`. |
 
 ## Blood adaptations and dependency gaps
 
@@ -38,19 +39,25 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    Views use the concrete `RuntimeView` enum (`Offline`/`File`) instead of
    `Rc<dyn DocumentView>`; `AdoptedSheetMap` is a concrete wrapper over
    `Map<Option<NodeSlot>, Vec<Stylesheet>>`.
-2. **`ae.js.vm` arena host gap.** The Blood VM does not retain an installed
-   `DomHost`, `ConsoleHost`, `WebStorageHost`, or `FetchHost`; it does not expose
-   `fire_dom_content_loaded_and_window_load`, `fire_dom_load`,
-   `fire_transition_event*`, `fire_animation_event`, `has_pending_animation_frames`,
-   or `flush_details_toggles`. `RuntimeDomHost` still implements every `DomHost`
-   method faithfully and is driven directly by embedders/tests; `WindowProxy`
-   keeps the real document, style pass, timers, animation frames, and URL base.
-   Script-visible DOM globals (`document`, `Element`, events, custom elements,
-   MutationObserver, Selection, Range, forms, CSSOM JS objects, `localStorage`
-   JS objects) are unavailable inside `Realm.eval` until `ae.js.vm` wires hosts.
-   `WindowProxy.fire_*` transition/load hooks are host-side no-ops that maintain
-   document state without invoking JS callbacks; the arena VM also has no console
-   capture hook (`console_records` reads the host buffer).
+2. **`ae.js.vm` arena host model and snapshot bridge.** Blood 0.0.26 cannot
+   store a `DomHost` trait object or `std.hot` box holding `ae.dom.Document`
+   (`ae.gc.GcHeap` carries closure-bearing type ops, so `Document` is neither
+   `Storable` nor `Portable`). `WindowProxy` therefore owns `RuntimeDomHost`
+   directly and uses `dom_sync.blood` to import the host tree into the realm's
+   arena DOM before script/event execution and export mutations back afterward.
+   The realm installs the full arena DOM platform (`document`, Element/Node
+   wrappers, events, forms, CSSOM inline/sheets, canvas 2D, DOMParser, Range/
+   Selection, MutationObserver, shadow roots, basic customElements) through
+   `Realm.install_dom`/`install_dom_standalone`. `WindowProxy.eval`,
+   `run_due_timers`, `update_rendering`, script collection/drain/load/error
+   paths, host trust events, and `fire_trusted_dom_content_loaded_and_load`
+   synchronize snapshots; canvas pixels and shadow roots transfer into the host
+   document. `set_fetch_handler_fn` supplies the stateless `fetch()` transport
+   pointer. Remaining host seam gaps: synchronous layout/cascade-backed
+   geometry inside evaluation (`getComputedStyle` over shell cascade, offset/
+   rect/elementFromPoint/fonts settlement), stateful `ConsoleHost`/
+   `WebStorageHost` callbacks, and transition/animation event dispatch into JS;
+   see `ae-js-vm/PORT_STATUS.md` for the full platform gap list.
 3. **`DocumentRef` API shape.** Rust `Rc<RefCell<Document>>` borrow guards are
    replaced by the index token and callback/`view` accessors above;
    `WindowProxy.attach_nested_document` takes ownership of the child `Document`.
@@ -74,9 +81,9 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 ## Verification status
 
 - `blood check crates/ae-runtime` — ok
-- `blood test crates/ae-runtime` — 224 picked / 224 passed (all Rust
-  unit/integration test titles ported; VM-gap suites assert host-level
-  equivalents as described above)
+- `blood test crates/ae-runtime` — 232 picked / 232 passed (all Rust
+  unit/integration test titles ported; scripted DOM sync suites plus host-level
+  algorithm checks as described above)
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-runtime` — advisory/warning suggestions only (mostly
   needless string-literal clones and minor style advice); no lint errors

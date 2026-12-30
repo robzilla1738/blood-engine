@@ -23,7 +23,7 @@ Binary entry points live under `ae.testing.bin.<runner>`.
 | `src/test262_vm.rs` | `test262_vm.blood`, `test262_vm_tests.blood` | Complete (arena VM/JIT adaptations); 34 tests. |
 | `src/wpt.rs` | `wpt.blood`, `wpt_tests.blood` | Complete; 4 tests. |
 | `src/url_suite.rs` | `url_suite.blood`, `url_suite_tests.blood` | Complete; 3 tests. |
-| `src/wpt_dom.rs` | `wpt_dom.blood`, `wpt_dom_prelude.blood`, `wpt_dom_tests.blood` | Complete (arena VM DOM gap); 49 tests plus the 3 `tests/wpt_dom_smoke.rs` integration tests adapted there. |
+| `src/wpt_dom.rs` | `wpt_dom.blood`, `wpt_dom_prelude.blood`, `wpt_dom_tests.blood` | Complete over the arena DOM platform; 49 tests plus the 3 `tests/wpt_dom_smoke.rs` integration tests ported there. Curated WPT DOM fixtures report 18 pass / 3 fail / 2 unsupported (only Worker/WebSocket absent); corpus `fetch()` stays host-lexical because the stateful `FetchHost` cannot capture `std.sys.Fs`. |
 | `src/wpt_wasm.rs` | `wpt_wasm.blood`, `wpt_wasm_tests.blood` | Complete (arena VM JS API gap); 4 tests. |
 | `src/wasm_suite.rs` | `wasm_suite.blood`, `wasm_suite_tests.blood` | Complete; 12 tests. |
 | `src/wasm_suite/wat.rs` | `wasm_suite/wat.blood`, `wasm_suite/wat_tests.blood` | Complete; 8 tests. |
@@ -84,27 +84,30 @@ these surfaces:
    `std.perf.now_ns()` / `std.time.Duration`; CLI runners use
    `std.os.args()` (which excludes argv[0]) and return the process status from
    `main() -> u8`. `std::thread::available_parallelism` defaults to 1.
-8. **JavaScript arena VM gaps.** The `ae.js.vm` Blood port is a partial arena
-   interpreter: it does not install DOM platform globals (`document`,
-   `Element`, events, `DOMParser`, `MutationObserver`, `FileReader`, …) or the
-   `WebAssembly` JS namespace, and it lacks async/module/Atomics/agent
-   execution and real machine-code JIT execution. Accordingly:
+8. **JavaScript arena VM gaps.** The `ae.js.vm` Blood port is an arena
+   interpreter with the DOM platform globals installed (`document`, `Element`,
+   events, `DOMParser`, `MutationObserver`, `FileReader`, CSSOM, canvas 2D,
+   Selection/Range, shadow roots, basic `customElements`) plus async/module/
+   Atomics execution, while real machine-code JIT compilation still reports
+   unavailable tiers. Remaining limits relevant to the conformance harnesses:
    - `wpt_dom` / `wpt_wasm` / `idlharness` execute real scripts through
-     `WindowProxy`/`Realm`, classify honest `ERROR`/`UNSUPPORTED` rows, and
-     never fabricate `PASS` rows for missing bridge surfaces.
+     `WindowProxy`/`Realm`, classify honest `ERROR`/`FAIL`/`UNSUPPORTED` rows,
+     and never fabricate `PASS` rows for missing surfaces. The curated WPT DOM
+     fixtures exercise real DOM wrappers (18 pass / 3 fail / 2 unsupported; only
+     Worker/WebSocket APIs absent). The stateful WPT corpus `fetch()` transport
+     cannot carry `std.sys.Fs` through the arena trait-object boundary.
    - `test262_vm` drives real Tier 0 realms and real `ae.jit` baseline/peak
      compilation where available; unavailable tiers/capabilities report
      honest `Unavailable`/harness outcomes.
    - `wpt_dom` evaluates a runtime `var `->`let ` copy of the engine-owned
-     prelude to work around the arena VM's missing function-local `var`
-     bindings (the exported `HARNESS_PRELUDE` stays verbatim), and collects
-     harness rows field-by-field from the VM because the VM's JSON enumeration
-     drops `name` and an inline result loop hangs. DOM/timer/async/driver tests
-     document honest ERROR/FAIL/UNSUPPORTED adaptations.
+     prelude to work around the arena VM's function-local `var` binding
+     behavior (the exported `HARNESS_PRELUDE` stays verbatim), and collects
+     harness rows field-by-field from the VM because JSON enumeration drops the
+     `name` key and an inline result loop hangs. Timer/async/driver harness
+     tests assert the real DOM/harness behavior.
    - `perf.run_workload` installs a deterministic in-VM DOM model for the
-     Speedometer-like workloads when the host DOM bridge is absent; scenario
-     JavaScript still computes/report its own operation count and timings cover
-     the actual VM execution.
+     Speedometer-like workloads; scenario JavaScript still computes/reports its
+     own operation count and timings cover the actual VM execution.
    - `wasm_suite`/`wast` integration tests use the real `ae.wasm` executor
      surface available in the ported dependency.
 9. **Kernel spare pool.** `RendererPool` is a linear Blood value without a
