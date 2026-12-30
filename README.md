@@ -29,14 +29,14 @@ this tree.
   version `0.1.0`.
 - **Verification snapshot (2026-12-30, macOS arm64):**
   - `blood check` — clean (`ok: check`)
-  - `blood test` — **4,466 picked / 4,466 passed**,
+  - `blood test` — **4,470 picked / 4,470 passed**,
     0 failed, 0 refused, 4 intentional skips
-    (`picked=4466 executed=4466 passed=4466 failed=0 skipped=4 refused=0`)
+    (`picked=4470 executed=4470 passed=4470 failed=0 skipped=4 refused=0`)
   - `blood test fuzz --fuzz 8` — 20 seeded fuzz targets pass (8 cases each);
     56 non-seeded tests skip in fuzz mode (`picked=20 executed=20 passed=20
     failed=0 skipped=56 refused=0`)
-  - `blood lint --json` — 0 errors, 42 warnings,
-    36 advice findings (78 total; exit 1; deferred style/perf/API-shape
+  - `blood lint --json` — 0 errors, 43 warnings,
+    63 advice findings (106 total; exit 1; deferred style/perf/API-shape
     debt; see [docs/TESTING.md](docs/TESTING.md#lint-status))
 
 Exact counts for a local run may differ with caching; see
@@ -102,7 +102,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 978 `.blood` files totalling 751,945 lines (source, tests, and
+There are 978 `.blood` files totalling 753,395 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories. The `.gitignore` excludes `/target`, `/.blood`, `*.swp`,
 and `.DS_Store`.
@@ -174,11 +174,15 @@ Key differences and gaps are:
   readers and writable backpressure, `Headers`/`Request`/`Response`/`fetch`
   objects, and `ShadowRealm` (separate intrinsic set, realm switching, and
   JSON/text/bytes `importValue` module data). Remaining gaps include
-  layout-backed synchronous reads inside script (`getBoundingClientRect`
-  returns a zero rect, `getClientRects`/`offset*`/`client*` are empty/zero,
-  `getComputedStyle` covers inline/UA only, `elementFromPoint` returns `null`,
-  `document.fonts` settles immediately), shell animation cascade and
-  transition/animation events into JS, trait-object host delivery (stateful
+  layout-backed synchronous reads inside script (`getBoundingClientRect` and
+  `offset*` reflect host-bound geometry only during font settlement,
+  `getClientRects` returns empty, `client*`/`scroll*` reflect only bound
+  metrics, `getComputedStyle` covers inline/UA declarations plus the
+  `listStyleImage` author/animation cascade, `elementFromPoint` returns
+  `null`), full shell animation cascade/transition/animation events into JS
+  (animation-owned keyframe/easing sampling for `listStyleImage`/`display`
+  and CSS transition/`transitionend` dispatch are implemented), trait-object
+  host delivery (stateful
   `DomHost`/`ConsoleHost`/`WebStorageHost` are not retained; snapshot sync is
   used instead), some exotic byte-stream/tee/pipe edge cases, WebAssembly start
   functions that call an imported JS function during instantiation (unsupported)
@@ -273,31 +277,41 @@ Key differences and gaps are:
   macOS stub symbols link and are tested, but **no live Linux Vulkan runtime
   was exercised**. The pure-Blood `software.blood` core over `ae-shader` IR is
   retained as a standalone helper module only.
-- **`ae-shell-headless` (179 tests plus 1 skipped manual `regenerate_goldens`
-  helper; 158 of 162 Rust functions represented).** T87's `RuntimeDomHost`↔
-  realm snapshot bridge, T97 integration, and T125 port closed the scripted
-  CLI/serve, render, network, golden, WPT, and top-sites gaps: serve-stdin/
-  binary CLI tests, script `fetch()` via `OpenedLoader`/`NetLoader`, dynamic
-  external classic script loading (deferred and dynamic), nested static
-  `iframe`/`object` child viewport rasterization, shadow closed-root painting
-  with host-side `elementFromPoint` adaptation, vendored WPT selection/filters
-  fixtures, network page/fetch/redirect/external-resource tests, 100 top-sites
-  cases in 20 batches plus the daily-driver smoke test, the six remaining
-  `render.rs` cases (XHTML inline script, inline rAF paint, opacity transition/
+- **`ae-shell-headless` (183 tests plus 1 skipped manual `regenerate_goldens`
+  helper; 162 of 162 active Rust test functions represented).** T87's
+  `RuntimeDomHost`↔ realm snapshot bridge, T97 integration, T125, and T129
+  port/settlement work closed the scripted CLI/serve, render, network, golden,
+  WPT, and top-sites gaps: serve-stdin/binary CLI tests, script `fetch()` via
+  `OpenedLoader`/`NetLoader`, dynamic external classic script loading
+  (deferred and dynamic), nested static `iframe`/`object` child viewport
+  rasterization, shadow closed-root painting with host-side `elementFromPoint`
+  adaptation, vendored WPT selection/filters fixtures, network
+  page/fetch/redirect/external-resource tests, 100 top-sites cases in 20
+  batches plus the daily-driver smoke test, the six remaining `render.rs`
+  cases (XHTML inline script, inline rAF paint, opacity transition/
   `transitionend`, script-built element list, decoration face offsets, and
   32-frame animation-loop single-cascade invariant), and the live
   `https://example.com/` render case. CSS transition/`transitionend` dispatch
   into the realm, linear DOM reconciliation, and OS-TLS entropy seeding for
-  document fetch are implemented. `web_animation_paint.blood` was renamed
-  `web_animation_paint_tests.blood` and the production workspace loader fixed
-  so `blood run xtask -- status` works. Remaining gaps: layout-backed
-  `getComputedStyle`/`Element.animate` cascade for `font_ready` and
-  `list_image`, sequential prefetch (concurrent prefetch test omitted),
-  parent-to-child `contentWindow`/`contentDocument` mutation and nested-frame
-  `onload` crossing realms, in-script closed-root `elementFromPoint`, the
-  scripted `web_animation` variant, the skipped golden-regenerate maintenance
-  helper, and `@color-profile` resolution, plus unported subresource entropy
-  for `NetLoader.open`; listed in
+  document fetch are implemented. T129 closed Font Loading, Web Animations,
+  and concurrent prefetch: `document.fonts` keeps one stable `FontFaceSet` per
+  document whose pending `ready` settles during the rendering update with
+  host layout metric binding and host font injection; property-indexed
+  keyframes/easing/`currentColor`/`listStyleImage` animation cascade sampling
+  feeds a cascade-aware `getComputedStyle.listStyleImage`; and bounded
+  worker-thread prefetch uses per-worker HTTP clients merged into the shared
+  cache with `std.sys.Threads` propagated through the public render entry
+  points (`render_html`, `render_xhtml`, `render_url`,
+  `render_live_document*`) and their callers. `web_animation_paint.blood` was
+  renamed `web_animation_paint_tests.blood`, and the production workspace
+  loader was fixed so `blood run xtask -- status` works. Remaining gaps:
+  scripted `contentWindow`/`contentDocument` mutation and parent frame `onload`
+  dispatch crossing realms in nested replaced elements; synchronous
+  layout-backed `document.elementFromPoint` and arbitrary script-time
+  geometry/cascade reads (the realm cannot call host layout synchronously);
+  unseeded HTTPS subresource loads in `net_loader` until callers provide
+  `std.sys.Random`; the skipped golden-regenerate maintenance helper; and
+  `@color-profile` resolution, listed in
   [`crates/ae-shell-headless/PORT_STATUS.md`](crates/ae-shell-headless/PORT_STATUS.md).
 - **`ae-appkit`, `ae-gpu`, `ae-sandbox`, `ae-net`, `ae-text` and `ae-embed-ffi`
   use opt-in C/FFI bridges where needed.** `appkit_bridge.c` is the safe FFI
@@ -356,15 +370,20 @@ Key differences and gaps are:
   the test262 module data-map wiring in `ae-testing` (bytes/text/JSON module
   data through the host loader plus cooperative agent/Atomics fallbacks).
   `ae-runtime` (232 tests), `ae-embed` (20 tests), `ae-shell` (46 tests),
-  `ae-shell-headless` (179 tests), `ae-testing` (285 tests), and `ae-devtools`
+  `ae-shell-headless` (183 tests), `ae-testing` (285 tests), and `ae-devtools`
   (11 tests) expose host DOM/storage/snapshot APIs and sync snapshots around
   script/event execution. WPT DOM fixtures report 18 PASS / 3 FAIL / 2
-  UNSUPPORTED (only Worker/WebSocket absent). Remaining gaps are
-  layout-backed JS geometry/cascade and font settlement, stateful
+  UNSUPPORTED (only Worker/WebSocket absent). T129 adds `document.fonts`
+  settlement, animation keyframe/easing and `listStyleImage` cascade sampling,
+  host-bound layout metrics during font settlement, and `std.sys.Threads`
+  propagation through the render entry points and `cli.headless.main` (which
+  also requires `std.sys.Random`). Remaining gaps are arbitrary script-time
+  layout-backed geometry/cascade reads, stateful
   `ConsoleHost`/`WebStorageHost`/`FetchHost` trait delivery, frame
   `contentWindow`/`contentDocument` mutation and `onload` crossing realms,
-  shell cascade animation integration, concurrent prefetch, in-script
-  `elementFromPoint`, `@color-profile`, and corpus/network-dependent tests.
+  full shell animation/timeline cascade and animation event dispatch,
+  in-script `elementFromPoint`, `@color-profile`, and corpus/network-dependent
+  tests.
   Twenty packages carry a `PORT_STATUS.md`; where a package snapshot lags,
   this page's measured snapshot and passing tests are authoritative.
 - **Fuzz package.** The `fuzz` workspace member contains 76 tests and 20
@@ -374,22 +393,25 @@ Key differences and gaps are:
   parity tool, not a replacement for the Rust libFuzzer workspace.
   `blood test fuzz --fuzz 8` runs all 20 seeded targets for 8 cases each and
   skips 56 non-seeded tests.
-- **Lint debt.** `blood lint --json` reports 0 errors but 78 findings
-  (42 warnings, 36 advice; exit 1) on current main after T115/T116/T126
-  cleanup. T110/T111/T112 behavior-neutral passes reduced earlier debt (T112
-  cleared `ae-pdf` to 0), T116 cleaned `ae-js-vm` to 9 advice findings, and
-  T126 removed `ae-net` needless clones/unused needs, leaving `ae-net` at 12
-  advice-only. Current concentration: `fuzz` (21 warnings), `ae-testing` (20:
-  17 warnings, 3 advice), `ae-net` (12 advice), `ae-js-vm` (9 advice),
-  `ae-shell-headless` (4 warnings), `ae-js-bytecode` (3 advice), `ae-layout`
-  (2 advice), with single advice findings in `ae-css`, `ae-dom`,
-  `ae-js-syntax`, `ae-paint`, `ae-runtime`, `ae-storage`, and `ae-wasm`, and
-  `ae-pdf`/`ae-gpu` at 0. Leading categories are `unwired_export` (42),
-  `bool_param_flag` (19), `swappable_str_params` (9), `unmarked_copy` (3),
-  `shadowed_param` (2), `large_copy_struct` (2), and `needless_clone` (1).
-  Remaining findings are deferred style/perf suggestions in behavior-sensitive
-  VM/TLS/QUIC code, adapted tests/fuzz harnesses, and API-shape choices, not
-  errors; see [docs/TESTING.md](docs/TESTING.md#lint-status).
+- **Lint debt.** `blood lint --json` reports 0 errors but 106 findings
+  (43 warnings, 63 advice; exit 1) on current main at this snapshot. Earlier
+  T110/T111/T112/T115/T116/T126 cleanup passes reduced debt (T112 cleared
+  `ae-pdf` to 0, T116 cleaned `ae-js-vm`, and T126 removed `ae-net` needless
+  clones/unused needs); T129's additional VM/runtime/headless-worker and
+  `std.sys.Threads` service changes account for the current total. Current
+  concentration: `ae-js-vm` (22 advice), `fuzz` (21 warnings), `ae-testing`
+  (20: 17 warnings, 3 advice), `ae-shell-headless` (15: 5 warnings, 10
+  advice), `ae-net` (12 advice), `ae-runtime` (5 advice), `ae-js-bytecode` (3
+  advice), `ae-layout` (2 advice), with single advice findings in `ae-css`,
+  `ae-dom`, `ae-js-syntax`, `ae-paint`, `ae-storage`, and `ae-wasm`, and
+  `ae-pdf`/`ae-gpu` at 0. Leading categories are `unwired_export` (40),
+  `needless_clone` (21), `bool_param_flag` (19), `swappable_str_params` (9),
+  `unused_needs` (6), `shadowed_param` (4), `unmarked_copy` (3),
+  `large_copy_struct` (3), and `clone_in_loop` (1). Remaining findings are
+  deferred style/perf suggestions in behavior-sensitive VM/TLS/QUIC code,
+  adapted tests/fuzz harnesses, and API-shape choices, not errors; a
+  follow-up lint-cleanup pass is pending and counts will be refreshed after it
+  lands. See [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ## License
 

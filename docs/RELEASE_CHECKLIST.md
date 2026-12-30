@@ -64,6 +64,11 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
 - [ ] Confirm `blood build ae.shell.headless.main` is still rejected by the
       Blood 0.0.26 non-root `needs` binary-entry restriction and that
       `cli.headless.main` remains the supported headless CLI path.
+- [ ] Confirm the public headless render entry points (`render_html`,
+      `render_xhtml`, `render_url`, `render_live_document*`) declare
+      `std.sys.Threads`, callers/tests provide `std.sys.Threads.Live`, and
+      `cli.headless.main` declares both `std.sys.Random` and
+      `std.sys.Threads`.
 
 ## 3. Update documentation and status
 

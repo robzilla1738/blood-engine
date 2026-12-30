@@ -267,13 +267,16 @@ These are calls that fail or surfaces that are absent rather than fake stubs:
     TreeWalker/NodeIterator/NodeFilter, DOMRect, custom-element construction/
     upgrade/lifecycle, and `Element.animate`/`getAnimations` style sampling.
     Remaining gaps: layout-backed synchronous reads inside script
-    (`getBoundingClientRect` returns a zero `DOMRect`, `getClientRects`, `offset*`/
-    `client*` return empty/zero, `getComputedStyle` covers inline/UA
-    declarations only, `elementFromPoint` returns `null`, `document.fonts`
-    resolves immediately without host face-loading settlement); shell animation
-    cascade and transition/animation event dispatch into JS (CSS transition
-    lifecycle/`transitionend` dispatch into the realm is now implemented by
-    `ae-runtime`, while shell WAAPI/`listStyleImage` cascade remains partial);
+    (`getBoundingClientRect` and `offset*` reflect host-bound geometry only
+    during font settlement, `getClientRects` returns empty, `client*`/`scroll*`
+    reflect only bound metrics, `getComputedStyle` covers inline/UA
+    declarations plus the `listStyleImage` author/animation cascade,
+    `elementFromPoint` returns `null`); full shell animation cascade and
+    transition/animation event dispatch into JS (animation keyframe/easing
+    sampling for `listStyleImage`/`display` and CSS transition/`transitionend`
+    dispatch are implemented; `document.fonts` keeps one stable `FontFaceSet`
+    per document whose `ready` settles during the rendering update after
+    microtasks/layout);
     customized built-in elements (`extends`) and form-associated basics
     including `formAssociatedCallback`/`formDisabledCallback` and
     `ElementInternals` ARIA reflection are implemented, but full form
@@ -327,8 +330,9 @@ T87's `ae.runtime.dom_sync` bridge closed the largest DOM-global gap:
 - `ae-shell` `InteractiveBrowser.click_at` propagates real dispatch results into
   focus, checkbox/radio toggling, link navigation, and form submission; timer/
   rAF DOM mutations (for example `textContent`) synchronize back to the host.
-  Remaining limits are layout-backed script geometry, fetch host transport,
-  and full WAAPI/custom-element upgrade reactions.
+  Remaining limits are arbitrary layout-backed script geometry/cascade, fetch
+  host transport, and full animation timeline/cascade and custom-element
+  upgrade reactions.
 - `ae-shell-headless` runs scripts against the live document (T87 unblocked 10
   tests; T97 ported script `fetch()` through `OpenedLoader`/`NetLoader`,
   dynamic external classic script loading, nested static `iframe`/`object`
@@ -338,15 +342,18 @@ T87's `ae.runtime.dom_sync` bridge closed the largest DOM-global gap:
   T125 ported the six remaining `render.rs` cases, the live
   `https://example.com/` render case, CSS transition/`transitionend` dispatch
   into the realm, linear DOM reconciliation, and OS-TLS entropy seeding for
-  document fetch) and
+  document fetch; T129 closed stable `document.fonts` settlement with host
+  font injection and layout metric binding, animation keyframe/easing and
+  `listStyleImage` cascade sampling, and bounded worker-thread prefetch with
+  `std.sys.Threads` propagation) and
   pumps trusted load events. Its `serve` still uses `WindowProxy.eval` instead
-  of the Rust CDP `Embed` session; remaining script gaps are layout-backed
-  geometry/cascade `getComputedStyle` and font settlement (`font_ready`,
-  `list_image`), concurrent prefetch, parent-to-child
-  `contentWindow`/`contentDocument` mutation and nested-frame `onload` crossing
-  realms, in-script closed-root `elementFromPoint`, scripted `web_animation`,
-  the skipped golden-regenerate helper, `@color-profile`, and unseeded
-  subresource HTTPS entropy for `NetLoader.open`.
+  of the Rust CDP `Embed` session; remaining script gaps are scripted
+  `contentWindow`/`contentDocument` mutation and parent frame `onload`
+  dispatch crossing realms in nested replaced elements, synchronous
+  layout-backed `elementFromPoint` and arbitrary script-time geometry/cascade
+  reads, unseeded subresource HTTPS entropy for `NetLoader.open` until callers
+  provide `std.sys.Random`, the skipped golden-regenerate helper, and
+  `@color-profile`.
 - `ae-testing` runners execute real scripts and publish honest
   `ERROR`/`UNSUPPORTED` rows for missing surfaces. Curated WPT DOM fixtures
   report 18 PASS / 3 FAIL / 2 UNSUPPORTED (only Worker/WebSocket absent);
@@ -826,7 +833,11 @@ The HTTP/transport stack is clean-room Blood (**358 tests**; see
   classic scripts, Selection export sync, the bare-identifier `ReferenceError`
   guard, and body `onload`. T125 adds CSS transition/`transitionend` dispatch
   into the realm, linear DOM reconciliation, and OS-TLS entropy seeding for
-  document fetch. Adaptations:
+  document fetch. T129 adds stable `document.fonts` settlement with host font
+  injection, host layout metric binding during settlement, animation
+  keyframe/easing and `listStyleImage`/`display` cascade sampling exported to
+  the host document, hit-testing/dom-sync exports, and `std.sys.Threads`
+  propagation through the public render entry points and callers. Adaptations:
   - `Document` is affine (`GcHeap` with function-pointer type ops); it lives in
     `RuntimeDomHost.shared.documents` and is reached through a copyable
     `DocumentRef` token plus callback/view accessors instead of
@@ -835,9 +846,11 @@ The HTTP/transport stack is clean-room Blood (**358 tests**; see
   - `WindowProxy` synchronizes the host tree through `dom_sync.blood` around
     `eval`, timers, rendering updates, script collection/drain/load/error
     paths, host trust events, and trusted `DOMContentLoaded`/`load`; remaining
-    host seam gaps are synchronous layout/cascade-backed geometry inside
-    evaluation, stateful `ConsoleHost`/`WebStorageHost` callbacks, shell
-    WAAPI/animation cascade, and frame
+    host seam gaps are arbitrary synchronous layout/cascade-backed geometry
+    inside evaluation (`getComputedStyle` over the full shell cascade,
+    `elementFromPoint`, arbitrary script-time rect reads), shell
+    animation/timeline cascade and animation-event dispatch into JS, stateful
+    `ConsoleHost`/`WebStorageHost` callbacks, and frame
     `contentWindow`/`contentDocument` cross-realm access.
   - Selector queries mentioning `:has-slotted` use a guarded projection
     (`StyleElement.new_guarded`) for selector query projection; the underlying
@@ -880,10 +893,11 @@ The HTTP/transport stack is clean-room Blood (**358 tests**; see
   real dispatch results propagating into focus/checkbox/radio/link/form
   handling; realm-isolation probes use `globalThis.*`; CLI tests call
   `shell_run` in-process; the two Rust `#[ignore]` WindowServer smoke tests are
-  omitted. Remaining limits are layout-backed script geometry, fetch host
-  transport, and full WAAPI/custom-element upgrade reactions.
-- **`ae-shell-headless` (179 tests plus 1 skipped manual `regenerate_goldens`
-  helper; 158/162 Rust functions represented):** complete CLI/render pipeline
+  omitted. Remaining limits are arbitrary layout-backed script
+  geometry/cascade, fetch host transport, and full animation timeline/cascade
+  and custom-element upgrade reactions.
+- **`ae-shell-headless` (183 tests plus 1 skipped manual `regenerate_goldens`
+  helper; 162/162 active Rust functions represented):** complete CLI/render pipeline
   and
   deterministic PNG encoder; T87 unblocked 10 scripted DOM integration tests
   and runs scripts against the live document with trusted `DOMContentLoaded`/
@@ -901,7 +915,16 @@ The HTTP/transport stack is clean-room Blood (**358 tests**; see
   element list, decoration face offsets, 32-frame animation-loop single-cascade
   invariant) and the live `https://example.com/` render case, and added CSS
   transition/`transitionend` dispatch into the realm, linear DOM reconciliation,
-  and OS-TLS entropy seeding for document fetch. `:has-slotted` flattening
+  and OS-TLS entropy seeding for document fetch. T129 closed Font Loading, Web
+  Animations, and concurrent prefetch: stable per-document `document.fonts`
+  `FontFaceSet`/pending `ready` settlement with host layout metric binding and
+  host font injection for `font_ready`; easing/property-indexed keyframes/
+  `currentColor`/`listStyleImage` animation cascade sampling and cascade-aware
+  `getComputedStyle.listStyleImage` for both `list_image` tests; and a bounded
+  worker-thread prefetch bucket pool with per-worker HTTP clients, shared cache
+  merge, and `std.sys.Threads` propagation through `render_html`,
+  `render_xhtml`, `render_url`, `render_live_document*`, and their callers for
+  the concurrent `network_prefetch` test. `:has-slotted` flattening
   semantics are fixed in
   `ae-style`/`ae-render-tree`; `web_animation_paint.blood` was renamed
   `web_animation_paint_tests.blood` and the production workspace loader was
@@ -909,29 +932,28 @@ The HTTP/transport stack is clean-room Blood (**358 tests**; see
   - `ae-embed` scripts/CLI eval use `WindowProxy.eval` over the arena VM DOM
     platform instead of the Rust CDP session; bare unbound identifiers now raise
     `ReferenceError`, and serve-stdin/JSON-RPC line tests pass.
-  - No layout-backed synchronous geometry/cascade in script:
-    `getBoundingClientRect`/`getClientRects`/`offset*`/`client*` return zero/
-    empty, `getComputedStyle` covers inline/UA declarations (not shell
-    cascade), `document.elementFromPoint` returns `null`, and
-    `document.fonts.ready` resolves immediately without host face-loading
-    settlement; `Element.animate` reports `NotSupportedError` in the shell
-    context and has no shell cascade integration. These block `font_ready`,
-    `list_image`, the scripted `web_animation` variant, and in-script
-    closed-root `elementFromPoint` assertions.
+  - No arbitrary synchronous layout-backed geometry/cascade in script:
+    `getBoundingClientRect`/`offset*` reflect host-bound metrics only during
+    font settlement, `getClientRects` returns empty, `client*`/`scroll*`
+    reflect only bound metrics, `getComputedStyle` covers inline/UA
+    declarations plus `listStyleImage` author/animation cascade (not the full
+    shell cascade), and `document.elementFromPoint` returns `null`; the realm
+    cannot call host layout synchronously during evaluation.
   - Parent scripts cannot synchronously read or mutate a child document
-    (`contentWindow`/`contentDocument` mutation and nested-frame `onload`
-    crossing realms); child documents are loaded and rasterized at their
-    viewport size for static `iframe`/`object` content (including `srcdoc`,
-    file, and HTTP sources and display toggles), and child classic scripts run
-    in their own render pass. XHTML is imported and walked rather than streamed.
-  - Network prefetch is sequential (the concurrent prefetch test is omitted);
-    the live external network `example_domain_renders_a_png` case is ported
-    (requires external network access when run); the skipped
-    `regenerate_goldens` maintenance helper writes `testdata/golden` when run
-    manually; `@color-profile` resolution is not invoked and sheets keep
-    authored colors; subresource HTTPS loads through `NetLoader.open` still use
-    the unseeded client until callers can provide `std.sys.Random`. Remaining
-    unported tests are listed with reasons in
+    (`contentWindow`/`contentDocument` mutation and parent frame `onload`
+    dispatch crossing realms in nested replaced elements); child documents are
+    loaded and rasterized at their viewport size for static `iframe`/`object`
+    content (including `srcdoc`, file, and HTTP sources and display toggles),
+    and child classic scripts run in their own render pass. XHTML is imported
+    and walked rather than streamed.
+  - Network prefetch is bounded-parallel using worker threads; the live
+    external network `example_domain_renders_a_png` case is ported (requires
+    external network access when run); the skipped `regenerate_goldens`
+    maintenance helper writes `testdata/golden` when run manually;
+    `@color-profile` resolution is not invoked and sheets keep authored colors;
+    subresource HTTPS loads through `NetLoader.open` still use the unseeded
+    client until callers can provide `std.sys.Random`. Remaining
+    unported test variants are listed with reasons in
     [`../crates/ae-shell-headless/PORT_STATUS.md`](../crates/ae-shell-headless/PORT_STATUS.md).
 - **`ae-testing` (285 tests):** complete harness surface (ratchet, Test262,
   WPT DOM/WASM, HTML5lib, URL suite, wasm suite/WAT, perf, repeatability,
@@ -941,6 +963,9 @@ The HTTP/transport stack is clean-room Blood (**358 tests**; see
     was observable.
   - Single-threaded deterministic runners replace OS thread scopes/pools; `jobs`
     selection/clamping semantics preserved; available parallelism defaults to 1.
+    T129 propagates `std.sys.Threads` through test/runner callers of the public
+    headless render entry points (`std.sys.Threads.Live` is provided by tests
+    and `cli.headless.main`).
   - `ipc_fuzz` classifies structured errors as `Rejected`; panic paths are
     retained as enum variants for API compatibility but never expected.
   - Committed fixture slices under `testdata/` replace untracked `.corpora`:
@@ -1062,9 +1087,9 @@ crate that the port preserves deliberately:
 
 ## Recommended follow-up order
 
-1. Continue `ae-js-vm` in focused increments for the remaining gaps: layout-
-   backed synchronous geometry/cascade reads and font settlement, shell
-   animation cascade/transition events into JS, full form submission encodings/
+1. Continue `ae-js-vm` in focused increments for the remaining gaps: arbitrary
+   layout-backed synchronous geometry/cascade reads and full shell animation
+   cascade/transition-animation events into JS, full form submission encodings/
    `formStateRestoreCallback`/scoped registries/custom-element timing,
    WebAssembly start functions calling JS imports, externref GC tracing,
    multi-value callback `CreateListFromArrayLike`, CSPRNG/Random propagation
@@ -1075,13 +1100,14 @@ crate that the port preserves deliberately:
    `blood check && blood test` after each increment because adapted tests assert
    current arena behavior and `ae-testing`/`ae-jit`/shell tests may need
    expectations updated.
-2. Complete shell/headless host seams: layout-backed geometry/cascade for
-   `font_ready`/`list_image`, frame `contentWindow`/`contentDocument` mutation
-   and nested-frame `onload` crossing realms, concurrent prefetch, in-script
-   closed-root `elementFromPoint`, scripted `web_animation` variant,
-   `@color-profile`, and subresource HTTPS entropy for `NetLoader.open`; keep
+2. Complete shell/headless host seams: parent frame
+   `contentWindow`/`contentDocument` mutation and `onload` dispatch crossing
+   realms in nested replaced elements, synchronous layout-backed
+   `elementFromPoint` and arbitrary script-time geometry/cascade reads,
+   subresource HTTPS entropy for `NetLoader.open` once callers provide
+   `std.sys.Random`, and `@color-profile` resolution; keep
    the `ae.runtime.dom_sync` snapshot bridge aligned with any arena DOM/platform
-   changes.
+   changes and keep `std.sys.Threads` wiring in render entry points and roots.
 3. Validate native Vulkan on Linux when a Linux Vulkan runtime is available
    (portable `Device` Vulkan and `VulkanFfi` are now wired through every host;
    live Linux runtime remains unverified), and keep pure-Blood `software.blood`
@@ -1102,8 +1128,9 @@ crate that the port preserves deliberately:
 5. Validate opt-in Linux seccomp/Landlock enforcement on a live Linux kernel
    and record results; keep the default `PR_SET_NO_NEW_PRIVS` warning accurate.
 6. Continue focused per-package `blood lint` cleanup on behavior-sensitive code
-   and non-test source from the current 78 findings (`errors=0`, 42 warnings,
-   36 advice; see [TESTING.md](TESTING.md#lint-status)).
+   and non-test source from the current 106 findings (`errors=0`, 43 warnings,
+   63 advice; measured on current main at this snapshot, with a follow-up
+   cleanup pending; see [TESTING.md](TESTING.md#lint-status)).
 7. Re-validate clean-room parsers/codecs against pinned Rust corpora where
    feasible (url/IdnaTestV2, WPT CSS syntax/selectors/cascade, html5lib, MIME
    types, encoding, codec/text/PDF fixtures) and record results in package

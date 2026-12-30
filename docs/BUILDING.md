@@ -77,9 +77,9 @@ Expected results for the recorded 0.0.26 snapshot:
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test` | `4,466 passed, 0 failed, 0 refused, 4 skipped` (`picked=4466 executed=4466 passed=4466 failed=0 skipped=4 refused=0`) |
+| `blood test` | `4,470 passed, 0 failed, 0 refused, 4 skipped` (`picked=4470 executed=4470 passed=4470 failed=0 skipped=4 refused=0`) |
 | `blood test fuzz --fuzz 8` | picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0 — 20 seeded targets × 8 cases; 56 non-seeded tests skipped in fuzz mode |
-| `blood lint` | Exit 1 with 0 errors, 42 warnings, 36 advice (78 findings; deferred debt, not a build failure) |
+| `blood lint` | Exit 1 with 0 errors, 43 warnings, 63 advice (106 findings; deferred debt, not a build failure) |
 
 See [TESTING.md](TESTING.md) for scoped commands, fuzz details, and the lint
 policy, and [STATUS.md](STATUS.md) for the full snapshot.
@@ -155,7 +155,10 @@ blood-engine/
     both `ae-shell` and `ae-testing`, so it cannot be a root entry package).
     `cli/headless.blood` is a thin root wrapper that calls the public
     `ae.shell.headless.run(args)` helper and preserves the stdout/stderr and
-    exit-status contract.
+    exit-status contract; its `needs` row includes `std.sys.Random` and
+    `std.sys.Threads` (the public render entry points require
+    `std.sys.Threads` for bounded worker-thread prefetch, with callers
+    providing `std.sys.Threads.Live`).
 - **Package names equal Rust crate names** (hyphens allowed), while namespaces
   use dots (for example package `ae-render-tree`, namespace `ae.render.tree`).
   Ancillary namespaces are `xtask`, `bindings`, `devtools.ui`, `fuzz`, and
@@ -255,8 +258,9 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
-  78 warnings/advice findings (42 warnings, 36 advice) measured on current main;
-  exit 1 on findings is Blood's lint behavior; see
+  106 warnings/advice findings (43 warnings, 63 advice) measured on current
+  main; a follow-up lint-cleanup pass is pending; exit 1 on findings is
+  Blood's lint behavior; see
   [TESTING.md](TESTING.md#lint-status). Tests and checks are not blocked by
   this.
 - **`blood test` cache counts** — a clean store executes all tests; a warm store

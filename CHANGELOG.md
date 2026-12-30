@@ -38,7 +38,7 @@ under `blood-engine/`; the Rust reference remains unchanged.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
   embedded full corpora in `.blood` files. Totals: 978 `.blood` files,
-  751,945 lines.
+  753,395 lines.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
   [STATUS.md](docs/STATUS.md), [PARITY.md](docs/PARITY.md),
@@ -107,12 +107,14 @@ ARIA reflection with `formAssociatedCallback`/`formDisabledCallback`.
 `invoke_step`/`resume_step`/`cancel_step`) and persistent live instance support
 for this bridge.
 
-Remaining gaps (see `crates/ae-js-vm/PORT_STATUS.md`): layout-backed
-synchronous reads inside script (`getBoundingClientRect` returns a zero
-`DOMRect`, `getClientRects`/`offset*`/`client*` empty/zero, `getComputedStyle`
-inline/UA only, `elementFromPoint` null, `document.fonts` immediate), shell
-animation cascade and transition/animation events into JS (CSS transition/
-`transitionend` dispatch into the realm is implemented), full form
+Remaining gaps (see `crates/ae-js-vm/PORT_STATUS.md`): arbitrary layout-backed
+synchronous reads inside script (`getBoundingClientRect` and `offset*` reflect
+host-bound geometry only during font settlement, `getClientRects` empty,
+`getComputedStyle` inline/UA plus the `listStyleImage` author/animation
+cascade, `elementFromPoint` null), full shell animation cascade and
+transition/animation events into JS (CSS transition/`transitionend` dispatch,
+keyframe/easing/`currentColor` sampling, and `document.fonts` per-document
+`FontFaceSet` settlement after layout are implemented), full form
 submission/`formStateRestoreCallback`, scoped registries and full
 custom-element reaction timing, stateful
 `DomHost`/`ConsoleHost`/`WebStorageHost` trait delivery (snapshot sync
@@ -325,9 +327,9 @@ module-data wiring closed in T97.
   compiled cleanly for Linux x86_64/aarch64; macOS stub tests pass; live
   Linux kernel enforcement unverified. Default Linux path remains
   `PR_SET_NO_NEW_PRIVS` only; namespace isolation stays a policy model.
-- **`ae-shell-headless` (179 tests plus 1 skipped manual `regenerate_goldens`
-  helper; 158/162 Rust functions represented):** T87's snapshot bridge
-  unblocked 10
+- **`ae-shell-headless` (183 tests plus 1 skipped manual `regenerate_goldens`
+  helper; 162/162 active Rust test functions represented):** T87's snapshot
+  bridge unblocked 10
   previously scripted-blocked integration tests (scripted DOM mutations,
   trusted load events, canvas pixels, shadow roots/forms/stylesheets, dynamic
   inline scripts, `window.onload`). T97 ported serve-stdin/binary CLI cases,
@@ -344,13 +346,24 @@ module-data wiring closed in T97.
   decoration face offsets, 32-frame animation-loop single-cascade invariant),
   the live `https://example.com/` render case, CSS transition/`transitionend`
   dispatch into the realm, linear DOM reconciliation, and OS-TLS entropy
-  seeding for document fetch. Remaining gaps (layout-backed geometry/cascade
-  for `font_ready`/`list_image`, concurrent prefetch, parent-to-child
-  `contentWindow`/`contentDocument` mutation and nested-frame `onload`,
-  in-script closed-root `elementFromPoint`, scripted `web_animation`, skipped
-  golden-regenerate helper, `@color-profile`, unseeded subresource HTTPS
-  entropy for `NetLoader.open`) are documented in
-  `crates/ae-shell-headless/PORT_STATUS.md`.
+  seeding for document fetch. T129 closed Font Loading, Web Animations, and
+  concurrent prefetch: stable per-document `document.fonts` `FontFaceSet`/
+  pending `ready` settlement with host layout metric binding and host font
+  injection for `font_ready`; easing/property-indexed keyframes/`currentColor`/
+  `listStyleImage` cascade sampling and cascade-aware
+  `getComputedStyle.listStyleImage` for both `list_image` tests; and bounded
+  worker-thread bucket prefetch with per-worker HTTP clients, shared cache
+  merge, and `std.sys.Threads` propagation through the public render entry
+  points (`render_html`, `render_xhtml`, `render_url`,
+  `render_live_document*`) and callers for the concurrent `network_prefetch`
+  test. Remaining gaps (unported test variants/documented limits) are:
+  scripted `contentWindow`/`contentDocument` mutation and parent frame `onload`
+  dispatch crossing realms in nested replaced elements; synchronous
+  layout-backed `document.elementFromPoint` and arbitrary script-time
+  geometry/cascade reads (the realm cannot call host layout synchronously);
+  unseeded HTTPS subresource loads in `net_loader` until callers provide
+  `std.sys.Random`; the skipped golden-regenerate helper; and `@color-profile`
+  resolution, documented in `crates/ae-shell-headless/PORT_STATUS.md`.
 - **`ae-runtime` (232 tests), `ae-embed` (20 tests), `ae-devtools` (11 tests),
   `ae-shell` (46 tests):** T87 added the `RuntimeDomHost`↔realm snapshot bridge
   (`dom_sync.blood`) with shadow-root/canvas/form/stylesheet sync, trusted
@@ -361,12 +374,19 @@ module-data wiring closed in T97.
   `fetch()` work queues, dynamic external classic script sources, Selection
   export sync, bare-identifier `ReferenceError`, and body `onload`. T125 added
   CSS transition/`transitionend` dispatch into the realm, linear DOM
-  reconciliation, and OS-TLS entropy seeding for document fetch. `ae-shell`
+  reconciliation, and OS-TLS entropy seeding for document fetch. T129 adds
+  stable `document.fonts` settlement with host font injection, host layout
+  metric binding during settlement, animation keyframe/easing and
+  `listStyleImage`/`display` cascade sampling exported to the host,
+  hit-testing/dom-sync exports, and `std.sys.Threads` propagation through the
+  public render entry points and their callers/tests (`cli.headless.main` also
+  needs `std.sys.Random`). `ae-shell`
   declares `entry: "ae.shell.main"` and provides both GPU capabilities.
   Remaining
-  limits are layout-backed script geometry/cascade, stateful host trait
-  retention, frame `contentWindow` cross-realm access, full
-  WAAPI/custom-element behavior, and arena heap telemetry.
+  limits are arbitrary layout-backed script geometry/cascade, stateful host
+  trait retention, frame `contentWindow` cross-realm access, full
+  animation timeline/cascade and custom-element behavior, and arena heap
+  telemetry.
 - **`ae-testing` (285 tests):** WPT DOM fixtures run against the arena DOM
   platform and report 18 PASS / 3 FAIL / 2 UNSUPPORTED (only Worker/WebSocket
   absent); corpus `fetch()` remains host-lexical. T97 closed the test262
@@ -381,7 +401,8 @@ module-data wiring closed in T97.
   so `blood run xtask -- status` works; its pure unit tests also pass. T128
   added the root `cli` package (`cli.headless.main`, `headless.blood` calls
   public `ae.shell.headless.run(args)`) so the headless CLI is buildable under
-  Blood 0.0.26's non-root `needs` binary-entry restriction, and declared
+  Blood 0.0.26's non-root `needs` binary-entry restriction; T129 added
+  `std.sys.Random` and `std.sys.Threads` to `cli.headless.main`; and declared
   `entry: "ae.shell.main"` on `ae-shell`.
 - **`fuzz` (76 tests; 20 seeded targets):** T99/T104 added 13 extended
   parser/codec/network targets beyond the original seven, each with
@@ -394,17 +415,20 @@ module-data wiring closed in T97.
 - T110/T111/T112 behavior-neutral cleanup passes reduced earlier debt (T112
   cleared `ae-pdf` to 0); T116 cleaned `ae-js-vm` (down to 9 advice findings)
   and T126 removed `ae-net` needless clones/unused needs. Measured on current
-  main: **78 total findings** (`errors=0`, warnings=42, advice=36; correctness
-  42, style 33, perf 3). T111/T126 left `ae-net` at 12 advice-only findings
-  (0 warnings) and T110 cleaned `fuzz`/stable crates. Remaining debt is
-  concentrated in `fuzz` (21 warnings), `ae-testing` (20: 17 warnings,
-  3 advice), `ae-net` (12 advice), `ae-js-vm` (9 advice), `ae-shell-headless`
-  (4 warnings), `ae-js-bytecode` (3 advice), `ae-layout` (2 advice), with
-  single advice findings in `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`,
-  `ae-runtime`, `ae-storage`, and `ae-wasm`; `ae-pdf` and `ae-gpu` are at 0.
-  Categories are `unwired_export` (42), `bool_param_flag` (19),
-  `swappable_str_params` (9), `unmarked_copy` (3), `shadowed_param` (2),
-  `large_copy_struct` (2), and `needless_clone` (1).
+  main at this snapshot: **106 total findings** (`errors=0`, warnings=43,
+  advice=63; correctness 40, style 41, perf 25). T129's VM/runtime/
+  headless-worker additions and `std.sys.Threads` service propagation account
+  for the increase; a follow-up lint-cleanup pass is pending. Findings are
+  concentrated in `ae-js-vm` (22 advice), `fuzz` (21 warnings), `ae-testing`
+  (20: 17 warnings, 3 advice), `ae-shell-headless` (15: 5 warnings, 10
+  advice), `ae-net` (12 advice), `ae-runtime` (5 advice), `ae-js-bytecode`
+  (3 advice), `ae-layout` (2 advice), with single advice findings in
+  `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`, `ae-storage`, and `ae-wasm`;
+  `ae-pdf` and `ae-gpu` are at 0.
+  Categories are `unwired_export` (40), `needless_clone` (21),
+  `bool_param_flag` (19), `swappable_str_params` (9), `unused_needs` (6),
+  `shadowed_param` (4), `unmarked_copy` (3), `large_copy_struct` (3), and
+  `clone_in_loop` (1).
   Remaining items are intentional/justified behavior, fuzz/adapted-test, and
   API-shape findings or deferred style debt tracked in
   [docs/TESTING.md](docs/TESTING.md#lint-status).
@@ -476,12 +500,13 @@ module-data wiring closed in T97.
 - **Ownership and services:** no `Drop` (explicit `close`/`release`/`defer`),
   no `Rc<RefCell<_>>`/`Arc` in application code (owned values, `std.hot` boxes,
   index tokens/callbacks), and explicit `needs`/`provide` service rows for host
-  I/O/randomness/FFI (`OsSandbox`, `LinuxSandboxFfi`, `AppKitFfi`,
+  I/O/randomness/threads/FFI (`std.sys.Threads` with `std.sys.Threads.Live`
+  for bounded headless prefetch, `OsSandbox`, `LinuxSandboxFfi`, `AppKitFfi`,
   `KernelSandbox`, `MetalFfi`, `VulkanFfi`, `KeychainFfi`, `CoreTextFfi`,
   `Native`).
 - **Honest host/VM integration:** `ae-runtime` (232 tests), `ae-embed` (20
   tests), `ae-devtools` (11 tests), `ae-shell` (46 tests),
-  `ae-shell-headless` (179 tests), and `ae-testing` (285 tests) synchronize
+  `ae-shell-headless` (183 tests), and `ae-testing` (285 tests) synchronize
   DOM snapshots, adapt script-dependent tests, and report `ERROR`/`UNSUPPORTED`
   rows rather than fabricating passes; 20 packages carry `PORT_STATUS.md` files
   (including `ae-a11y` and `ae-agent` from T122) recording adaptations and gaps
@@ -506,11 +531,11 @@ module-data wiring closed in T97.
 ### Verification
 
 - `blood check` — `ok: check` (whole workspace).
-- `blood test` — `ok listed=0 picked=4466 executed=4466 passed=4466 failed=0 skipped=4 refused=0`.
+- `blood test` — `ok listed=0 picked=4470 executed=4470 passed=4470 failed=0 skipped=4 refused=0`.
 - `blood test fuzz --fuzz 8` — picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0 — 20 seeded targets × 8 cases; 56 non-seeded tests skipped in fuzz mode.
-- `blood lint --json` — `count=78 errors=0 warnings=42 advice=36` (exit 1);
-  intentional/deferred findings documented
-  in [docs/TESTING.md](docs/TESTING.md#lint-status).
+- `blood lint --json` — `count=106 errors=0 warnings=43 advice=63` (exit 1;
+  a follow-up lint-cleanup pass is pending); intentional/deferred findings
+  documented in [docs/TESTING.md](docs/TESTING.md#lint-status).
 - `blood run xtask -- status` — status audit passed: 0 violations (workspace
   membership, relative links in `STATUS.md`/`README.md`, numeric test-count
   claims).
@@ -549,8 +574,8 @@ module-data wiring closed in T97.
 - Opt-in Linux seccomp/Landlock bridge is cross-compiled but not live-verified
   on a Linux kernel; default Linux sandbox enforcement remains
   `PR_SET_NO_NEW_PRIVS`.
-- Lint debt remains at 78 findings (0 errors; 42 warnings, 36 advice), deferred
-  to focused per-package cleanup.
+- Lint debt remains at 106 findings (0 errors; 43 warnings, 63 advice),
+  deferred to focused per-package cleanup.
 - Native Linux verification of Blood Engine is not recorded for this release.
 
 [0.1.0]: https://github.com/robzilla1738/aux-engine

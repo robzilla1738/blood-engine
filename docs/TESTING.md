@@ -41,9 +41,9 @@ the `xtask status` numeric-claim audit checks.
 
 ### Recorded verification snapshot (2026-12-30)
 
-Taken in a fresh `blood-engine/` worktree (`sg/T131`, from current `main` after
-T118, T119, T121–T128, and T130; T129 was still active) on macOS arm64 with
-Blood 0.0.26:
+Taken in a fresh `blood-engine/` worktree (`sg/T133`, from current `main` after
+T118, T119, T121–T131, including T129 headless-shell parity and T130 HTTPS
+proxy transport) on macOS arm64 with Blood 0.0.26:
 
 ```text
 $ blood check
@@ -51,7 +51,7 @@ ok: check
 
 $ blood test
 ...
-ok listed=0 picked=4466 executed=4466 passed=4466 failed=0 skipped=4 refused=0
+ok listed=0 picked=4470 executed=4470 passed=4470 failed=0 skipped=4 refused=0
 
 $ blood test fuzz --fuzz 8   # abridged
 fuzz.codec_image_decode taped totality ...
@@ -60,7 +60,7 @@ fuzz.codec_image_decode taped totality ...
 ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":78,"errors":0,"warnings":42,"advice":36,...}
+{"schema_version":1,"count":106,"errors":0,"warnings":43,"advice":63,...}
 (exit status 1 because warnings/advice exist)
 ```
 
@@ -150,7 +150,11 @@ program-root capability rules stay satisfied while the IPC target still calls
 
   Filesystem tests use `std.sys.MemFs` or `provide { std.sys.Host } { ... }`;
   live loopback tests provide `std.sys.Net`, `std.sys.Clock`, `std.sys.Dns`,
-  and `std.sys.Threads` as needed. Native `ae-gpu` tests/programs require an
+  and `std.sys.Threads` as needed. The public headless render entry points
+  (`render_html`, `render_xhtml`, `render_url`, `render_live_document*`) now
+  require `std.sys.Threads` for bounded worker-thread prefetch; callers and
+  tests provide `std.sys.Threads.Live` (and `cli.headless.main` needs both
+  `std.sys.Random` and `std.sys.Threads`). Native `ae-gpu` tests/programs require an
   `allow_ffi: true` root and `provide { ae.gpu.MetalFfi, ae.gpu.VulkanFfi }`;
   workspace manifests grant `allow_ffi: true` on `ae-gpu` in `ae-raster`,
   `ae-compositor`, `ae-webgpu`, and `ae-paint`, and on `ae-gpu`/`ae-raster`/
@@ -238,26 +242,30 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint` currently reports **0 errors** and **78 findings**:
-42 warnings and 36 advice entries on current main after T115/T116/T126
-cleanup. Earlier T110/T111/T112 behavior-neutral cleanups reduced debt and
+`blood lint` currently reports **0 errors** and **106 findings**:
+43 warnings and 63 advice entries on current main at this snapshot. Earlier
+T110/T111/T112/T115/T116/T126 behavior-neutral cleanups reduced debt and
 cleared `ae-pdf` to 0; T116 cleaned `ae-js-vm` to 9 advice findings; T126
 removed `ae-net` needless clones/unused needs, leaving `ae-net` at 12
-advice-only. Exit status is 1 because findings exist. The remaining debt is
-deliberately deferred rather than mechanically rewritten across the tree.
+advice-only. T129's VM/runtime/headless-worker additions and `std.sys.Threads`
+service propagation account for the current total, and a follow-up
+lint-cleanup pass is pending (refresh these numbers after it lands). Exit
+status is 1 because findings exist. The remaining debt is deliberately
+deferred rather than mechanically rewritten across the tree.
 
-Observed categories include: `unwired_export` (42 warnings),
-`bool_param_flag` (19 advice), `swappable_str_params` (9),
-`unmarked_copy` (3), `shadowed_param` (2), `large_copy_struct` (2), and
-`needless_clone` (1). By tier: correctness 42, style 33, perf 3. Most
-remaining findings live in `fuzz` (21 warnings), followed by `ae-testing`
-(20: 17 warnings, 3 advice), `ae-net` (12 advice), `ae-js-vm` (9 advice),
-`ae-shell-headless` (4 warnings), `ae-js-bytecode` (3 advice), `ae-layout`
-(2 advice), and single advice findings in `ae-css`, `ae-dom`, `ae-js-syntax`,
-`ae-paint`, `ae-runtime`, `ae-storage`, and `ae-wasm`; `ae-pdf` and `ae-gpu`
-are at 0. These are intentional/justified behavior, fuzz/adapted-test, and
-API-shape items (for example `bool_param_flag` and `unwired_export`) or
-deferred clone/style debt, not correctness errors.
+Observed categories include: `unwired_export` (40),
+`needless_clone` (21), `bool_param_flag` (19), `swappable_str_params` (9),
+`unused_needs` (6), `shadowed_param` (4), `unmarked_copy` (3),
+`large_copy_struct` (3), and `clone_in_loop` (1). By tier: correctness 40,
+style 41, perf 25. Most remaining findings live in `ae-js-vm` (22 advice),
+`fuzz` (21 warnings), `ae-testing` (20: 17 warnings, 3 advice),
+`ae-shell-headless` (15: 5 warnings, 10 advice), `ae-net` (12 advice),
+`ae-runtime` (5 advice), `ae-js-bytecode` (3 advice), and `ae-layout`
+(2 advice), with single advice findings in `ae-css`, `ae-dom`, `ae-js-syntax`,
+`ae-paint`, `ae-storage`, and `ae-wasm`; `ae-pdf` and `ae-gpu` are at 0. These
+are intentional/justified behavior, fuzz/adapted-test, and API-shape items (for
+example `bool_param_flag` and `unwired_export`) or deferred clone/style debt,
+not correctness errors.
 
 Notes:
 
@@ -286,7 +294,7 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 4,466
+claims against non-skipped source `test "..."` declarations (currently 4,470
 local declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 59
 entries: 54 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and `cli`. The
 upstream Aux Engine repository's

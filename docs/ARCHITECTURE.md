@@ -165,11 +165,15 @@ and has grown well beyond the initial core:
   `ElementInternals` ARIA reflection with `formAssociatedCallback`/
   `formDisabledCallback`.
 - Remaining gaps are honest: layout-backed synchronous reads inside script
-  (`getBoundingClientRect` returns a zero `DOMRect`, `getClientRects`/`offset*`/
-  `client*` are empty/zero, `getComputedStyle` covers inline/UA declarations
-  only, `elementFromPoint` returns `null`, `document.fonts` resolves immediately
-  without host face-loading settlement); shell animation cascade and
-  transition/animation events into JS; full form submission encodings and
+  (`getBoundingClientRect` and `offset*` reflect host-bound geometry only during
+  font settlement, `getClientRects` returns empty, `client*`/`scroll*` reflect
+  only bound metrics, `getComputedStyle` covers inline/UA declarations plus the
+  `listStyleImage` author/animation cascade, `elementFromPoint` returns
+  `null`); full shell animation cascade and transition/animation events into JS
+  (animation keyframe/easing sampling for `listStyleImage`/`display` and CSS
+  transition/`transitionend` dispatch are implemented; `document.fonts` keeps
+  one stable `FontFaceSet` per document whose `ready` settles after layout);
+  full form submission encodings and
   `formStateRestoreCallback` settlement, scoped registries, and full
   custom-element reaction timing; stateful `DomHost`/`ConsoleHost`/
   `WebStorageHost` trait delivery (snapshot sync is used instead); a stateless
@@ -356,7 +360,7 @@ implementations:
   `RuntimeDomHost.with_primary_document`). `ae-testing` uses owned executors and
   deterministic single-threaded runners.
 - **Host services.** Side effects are explicit `needs { ... }` service rows:
-  `std.sys.Fs`, `Net`, `Clock`, `Dns`, `Random`, `Env`, `Process`, `Unix`,
+  `std.sys.Fs`, `Net`, `Clock`, `Dns`, `Random`, `Threads`, `Env`, `Process`, `Unix`,
   `Stdio`, `Host`, plus the package-defined services (`OsSandbox`, `AppKitFfi`,
   `KernelSandbox`, `MetalFfi`, `VulkanFfi`, `LinuxSandboxFfi`, `KeychainFfi`,
   `CoreTextFfi`, `Native`). Tests provide service implementations (for example
@@ -393,38 +397,50 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
   Selection export sync, the bare-identifier `ReferenceError` guard, and body
   `onload`. T125 adds CSS transition/`transitionend` dispatch into the realm,
   linear DOM reconciliation, and OS-TLS entropy seeding for document fetch.
-  Scripts can observe and mutate the DOM through the arena wrappers;
-  remaining gaps are synchronous layout/cascade-backed geometry
-  (`getComputedStyle` over shell cascade, offset/rect/elementFromPoint/fonts
-  settlement), stateful `ConsoleHost`/`WebStorageHost` callbacks, shell
-  WAAPI/animation cascade, and frame
+  T129 adds stable `document.fonts` settlement with host font injection, host
+  layout metric binding during settlement, animation keyframe/easing and
+  `listStyleImage`/`display` cascade sampling exported onto the host document,
+  hit-testing/dom-sync exports, and `std.sys.Threads` propagation through the
+  public render entry points and their callers. Scripts can observe and mutate
+  the DOM through the arena wrappers; remaining gaps are arbitrary synchronous
+  layout/cascade-backed geometry (`getComputedStyle` over the full shell
+  cascade, arbitrary script-time offset/rect, `elementFromPoint`), full shell
+  animation timeline/cascade and animation-event dispatch, stateful
+  `ConsoleHost`/`WebStorageHost` callbacks, and frame
   `contentWindow`/`contentDocument` cross-realm access (a stateless
   function-pointer fetch handler also remains available).
 - `ae-embed` (20 local tests) owns `RuntimeDomHost` directly and answers CDP
   `DOM.*` commands from the live tree; `ae-devtools` (11 tests) carries the
   optional `DocumentBridge` as a type parameter (`Session<NoDocument>` or
   `Session<C>`) and installs the arena DOM platform via `Session.install_dom`.
-- `ae-shell-headless` renders static and host-driven pages (179 tests plus 1
-  skipped manual `regenerate_goldens` helper; T87
+- `ae-shell-headless` renders static and host-driven pages (183 tests plus 1
+  skipped manual `regenerate_goldens` helper; 162/162 active Rust test
+  functions represented; T87
   unblocked 10 scripted DOM tests and T97 wired script `fetch()` through
   `OpenedLoader`/`NetLoader`, dynamic external classic script loading, nested
   static `iframe`/`object` child viewport rasterization, Selection/network/WPT
   fixtures, top-sites/daily-driver tests, host-side closed-shadow
-  `elementFromPoint` adaptation, serve-stdin/binary CLI cases, and byte-exact
+  `elementFromPoint` adaptation, serve-stdin/binary CLI cases, and exact
   goldens; T125 ported the six remaining `render.rs` cases, the live
   `https://example.com/` case, CSS transition/`transitionend` dispatch, linear
-  DOM reconciliation, and OS-TLS entropy seeding for document fetch). The root
+  DOM reconciliation, and OS-TLS entropy seeding for document fetch; T129
+  closed `document.fonts` settlement with host font injection and layout
+  metric binding, animation keyframe/easing and `listStyleImage` cascade
+  sampling, and bounded worker-thread prefetch with `std.sys.Threads`
+  propagation through the public render entry points and callers). The root
   `cli` package exposes the buildable `cli.headless.main` entry that wraps
-  `ae.shell.headless.run(args)`, and `ae-shell` declares
+  `ae.shell.headless.run(args)` and needs `std.sys.Random` plus
+  `std.sys.Threads`; `ae-shell` declares
   `entry: "ae.shell.main"` and runs interactive flows with host-side focus/
   toggling/navigation and the AppKit window pump, with JS trusted-click
   listeners and `preventDefault` cancellation observable through the snapshot
-  bridge. Remaining scripted gaps (layout-backed geometry/cascade for
-  `font_ready`/`list_image`, concurrent prefetch, parent-to-child
-  `contentWindow`/`contentDocument` mutation and nested-frame `onload`,
-  scripted `web_animation` variant, skipped golden-regenerate helper,
-  `@color-profile`, and unseeded subresource HTTPS entropy for
-  `NetLoader.open`) are documented in the relevant `PORT_STATUS.md` and
+  bridge. Remaining scripted gaps (scripted
+  `contentWindow`/`contentDocument` mutation and parent frame `onload`
+  dispatch crossing realms, synchronous layout-backed `elementFromPoint` and
+  arbitrary script-time geometry/cascade reads, unseeded subresource HTTPS
+  entropy for `NetLoader.open` until callers provide `std.sys.Random`, the
+  skipped golden-regenerate helper, and `@color-profile`) are documented in
+  the relevant `PORT_STATUS.md` and
   [`../crates/ae-shell-headless/PORT_STATUS.md`](../crates/ae-shell-headless/PORT_STATUS.md).
 - `ae-testing` runners execute real scripts against the arena VM and report
   honest `ERROR`/`UNSUPPORTED` rows instead of fabricating passes. Curated WPT

@@ -20,7 +20,7 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    API gains an FFI `needs` row (as `ae-gpu`'s portable `Device` did with
    `MetalFfi` and later `VulkanFfi`), also propagate `allow_ffi: true` to every
    workspace consumer and provide the services in their test/`main` roots. The
-   current tree has 978 `.blood` files (751,945 lines) across 54 crate packages
+   current tree has 978 `.blood` files (753,395 lines) across 54 crate packages
    and five ancillary packages (`xtask`, `bindings`, `devtools-ui`, `fuzz`, and
    `cli`).
 3. **Preserve public API and semantics.** Keep public type, constant, error
@@ -79,10 +79,13 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
   `TempDir`, etc.) and release them explicitly (`defer close(move fd)`,
   `close`, `release`). Blood has no destructors.
 - **Services:** any new side effect (`Fs`, `Net`, `Clock`, `Dns`, `Random`,
-  `Env`, `Process`, `Unix`, `Stdio`) must appear in the function's
+  `Threads`, `Env`, `Process`, `Unix`, `Stdio`) must appear in the function's
   `needs { ... }` row. Pure traits cannot carry services; pass data in or move
   the service-using operation to a free function/layer (see
   `ae-shell-headless` `collect_stylesheets_file` and `ae-kernel.KernelSandbox`).
+  Propagate new public `needs` through every caller and test root as T129 did
+  for `std.sys.Threads` on the headless render entry points (tests and
+  `cli.headless.main` provide `std.sys.Threads.Live`).
 - **Unsafe FFI:** only through `package.blood`'s `ffi: Ffi` block, `extern
   service`, `@export`, and `allow_ffi` edges; see the FFI section in
   [CONVENTIONS.md](CONVENTIONS.md#ffi-and-c-abi-conventions). Prefer a C shim

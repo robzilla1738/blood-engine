@@ -12,24 +12,24 @@ Engine edition.
 
 Taken on **2026-12-30** on **Darwin arm64 (macOS)** with Blood **0.0.26**
 (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) in a fresh `blood-engine/`
-worktree at `sg/T131` from current `main` (tree includes T118, T119, T121–T128,
-and T130; T129 headless-shell remaining cases were still active and not
-included). No Rust files were modified or built for these checks.
+worktree at `sg/T133` from current `main` (tree includes T118, T119, T121–T131,
+including T129 headless-shell parity and T130 HTTPS proxy transport). No Rust
+files were modified or built for these checks.
 
 | Command (run from `blood-engine/`) | Result |
 | --- | --- |
 | `blood check` | `ok: check` (whole workspace) |
-| `blood test` | `ok listed=0 picked=4466 executed=4466 passed=4466 failed=0 skipped=4 refused=0` |
+| `blood test` | `ok listed=0 picked=4470 executed=4470 passed=4470 failed=0 skipped=4 refused=0` |
 | `blood test fuzz --fuzz 8` | picked=20 executed=20 passed=20 failed=0 skipped=56 refused=0 — 20 seeded targets × 8 cases; 56 non-seeded tests skipped in fuzz mode |
-| `blood lint --json` | Exit 1 because findings exist: `count=78 errors=0 warnings=42 advice=36` |
+| `blood lint --json` | Exit 1 because findings exist: `count=106 errors=0 warnings=43 advice=63` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (after docs count refresh) |
 
 A warm test cache can report fewer executed tests and a cache count; picked,
 passed, failed, and skipped counts are the meaningful ones. Representative
 local per-package counts from the full run (each equals non-skipped source
-`test "..."` declarations; the full workspace run executes 4,466 tests):
+`test "..."` declarations; the full workspace run executes 4,470 tests):
 `ae-js-vm` 203, `ae-net` 358, `ae-gpu` 37, `ae-testing` 285,
-`ae-runtime` 232, `ae-shell-headless` 179, `ae-css` 322, `ae-layout` 522,
+`ae-runtime` 232, `ae-shell-headless` 183 (+1 skip), `ae-css` 322, `ae-layout` 522,
 `ae-wasm` 171, `ae-jit` 235, `ae-a11y` 150, `ae-dom` 163, `ae-style` 285
 (+1 skip), `ae-render-tree` 32 (+2 skip), `ae-paint` 109, `ae-raster` 51,
 `ae-encoding` 67, `ae-url` 68, `ae-codec` 61, `ae-text` 194, `ae-pdf` 19,
@@ -59,22 +59,25 @@ from the picked/passed totals.
 
 ### Lint status
 
-`blood lint` reports **0 errors** and **78 findings** (42 warnings and 36
-advice entries; correctness 42, style 33, perf 3) on current main after
-T115/T116/T126 cleanup. T110/T111/T112 behavior-neutral cleanup passes reduced
-earlier debt and cleared `ae-pdf` to 0; T116 cleaned `ae-js-vm` to 9 advice
-findings; T126 removed `ae-net` needless clones/unused needs, leaving `ae-net`
-at 12 advice-only. The remaining findings are concentrated in `fuzz` (21
-warnings), `ae-testing` (20: 17 warnings, 3 advice), `ae-net` (12 advice),
-`ae-js-vm` (9 advice), `ae-shell-headless` (4 warnings), `ae-js-bytecode` (3
-advice), `ae-layout` (2 advice), and single advice findings in `ae-css`,
-`ae-dom`, `ae-js-syntax`, `ae-paint`, `ae-runtime`, `ae-storage`, and
-`ae-wasm`; `ae-pdf` and `ae-gpu` are at 0. Categories are `unwired_export` 42,
-`bool_param_flag` 19, `swappable_str_params` 9, `unmarked_copy` 3,
-`shadowed_param` 2, `large_copy_struct` 2, and `needless_clone` 1. These
+`blood lint` reports **0 errors** and **106 findings** (43 warnings and 63
+advice entries; correctness 40, style 41, perf 25) on current main at this
+snapshot. Earlier T110/T111/T112/T115/T116/T126 cleanup passes reduced debt and
+cleared `ae-pdf` to 0; T116 cleaned `ae-js-vm` to 9 advice findings; T126
+removed `ae-net` needless clones/unused needs, leaving `ae-net` at 12
+advice-only. T129's VM/runtime/headless-worker additions and `std.sys.Threads`
+service propagation account for the current total. Findings are concentrated
+in `ae-js-vm` (22 advice), `fuzz` (21 warnings), `ae-testing` (20: 17 warnings,
+3 advice), `ae-shell-headless` (15: 5 warnings, 10 advice), `ae-net` (12
+advice), `ae-runtime` (5 advice), `ae-js-bytecode` (3 advice), `ae-layout` (2
+advice), and single advice findings in `ae-css`, `ae-dom`, `ae-js-syntax`,
+`ae-paint`, `ae-storage`, and `ae-wasm`; `ae-pdf` and `ae-gpu` are at 0.
+Categories are `unwired_export` 40, `needless_clone` 21, `bool_param_flag` 19,
+`swappable_str_params` 9, `unused_needs` 6, `shadowed_param` 4,
+`unmarked_copy` 3, `large_copy_struct` 3, and `clone_in_loop` 1. These
 remaining items are deferred style/performance suggestions in behavior-sensitive
 VM/TLS/QUIC code, adapted test/fuzz harnesses, and deliberate API-shape
-signatures rather than correctness errors. See
+signatures rather than correctness errors. A follow-up lint-cleanup pass is
+pending; refresh the counts after it lands. See
 [TESTING.md](TESTING.md#lint-status) for the cleanup policy.
 
 ## Coverage
@@ -150,11 +153,15 @@ coverage but matter for users:
   `NodeFilter`/`TreeWalker`/`NodeIterator`, `DOMRect`/`DOMRectReadOnly`,
   `Element.animate` style sampling, named window props and extras). Remaining
   gaps: layout-backed synchronous reads inside script
-  (`getBoundingClientRect` returns a zero `DOMRect`, `getClientRects`/`offset*`/
-  `client*` are empty/zero, `getComputedStyle` covers inline/UA declarations
-  only, `elementFromPoint` returns `null`, `document.fonts` resolves
-  immediately), shell animation cascade and transition/animation event
-  dispatch into JS, full form submission encodings/`formStateRestoreCallback`
+  (`getBoundingClientRect` and `offset*` reflect host-bound geometry only
+  during font settlement, `getClientRects` returns empty, `client*`/`scroll*`
+  reflect only bound metrics, `getComputedStyle` covers inline/UA declarations
+  plus the `listStyleImage` author/animation cascade, `elementFromPoint`
+  returns `null`), full shell animation cascade and transition/animation event
+  dispatch into JS (animation keyframe/easing sampling for
+  `listStyleImage`/`display` and CSS transition/`transitionend` dispatch are
+  implemented; `document.fonts` keeps one stable `FontFaceSet` per document
+  whose `ready` settles after layout), full form submission encodings/`formStateRestoreCallback`
   settlement, scoped registries and full custom-element reaction timing,
   stateful `DomHost`/`ConsoleHost`/`WebStorageHost` trait delivery (snapshot
   sync is used instead), a stateless function-pointer-only `fetch()` handler,
@@ -251,32 +258,40 @@ coverage but matter for users:
   `ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell`, whose
   test/`main` roots provide both services. The pure-Blood `software.blood` core
   is retained only as a standalone helper module.
-- **`ae-shell-headless` (179 tests plus 1 skipped manual helper):** CLI
-  eval/render/serve, file/network loaders, render pipeline, deterministic PNG
-  encoder, and static/scripted/shadow/golden/host-adapted integration tests.
-  T87 unblocked 10 script-driven tests via the `RuntimeDomHost`↔realm snapshot
-  bridge; T97 ported the serve-stdin/binary CLI cases, wired script `fetch()`
-  through `OpenedLoader`/`NetLoader`, added dynamic external classic script
-  loading, nested static `iframe`/`object` child viewport rasterization, shadow
+- **`ae-shell-headless` (183 tests plus 1 skipped manual helper; 162/162
+  active Rust test functions represented):** CLI eval/render/serve,
+  file/network loaders, render pipeline, deterministic PNG encoder, and
+  static/scripted/shadow/golden/host-adapted integration tests. T87 unblocked
+  10 script-driven tests via the `RuntimeDomHost`↔realm snapshot bridge; T97
+  ported the serve-stdin/binary CLI cases, wired script `fetch()` through
+  `OpenedLoader`/`NetLoader`, added dynamic external classic script loading,
+  nested static `iframe`/`object` child viewport rasterization, shadow
   closed-root paint (with host-side `elementFromPoint` adaptation), vendored
   WPT selection/filters fixtures, network page/fetch/redirect/external-resource
-  tests, 100 top-sites cases in 20 batches plus the daily-driver smoke test,
-  and restored byte-exact goldens (`inline.png`, `block.png`, `flex-grid.png`).
-  T125 ported the six remaining `render.rs` tests (XHTML inline script, inline
-  rAF paint, opacity transition/`transitionend`, script-built element list,
-  decoration face offsets, 32-frame animation-loop single-cascade invariant)
-  and the live `https://example.com/` render case, added CSS
-  transition/`transitionend` dispatch into the realm, linear DOM
-  reconciliation, and OS-TLS entropy seeding for document fetch. The production
-  workspace loader was fixed and `web_animation_paint.blood` renamed
+  tests, 100 top-sites cases in 20 batches plus the daily-driver smoke test, and
+  restored byte-exact goldens (`inline.png`, `block.png`, `flex-grid.png`).
+  T125 ported the six remaining `render.rs` tests and the live
+  `https://example.com/` render case, added CSS transition/`transitionend`
+  dispatch into the realm, linear DOM reconciliation, and OS-TLS entropy
+  seeding for document fetch. T129 closed the remaining active test cases:
+  `font_ready::ready_drives_paint_for_loaded_and_missing_faces` via stable
+  per-document `document.fonts` `FontFaceSet`/pending `ready` settlement, host
+  layout metric binding, and host font injection; both `list_image` Web
+  Animations tests via easing/keyframes/`currentColor`/`listStyleImage`
+  cascade sampling and cascade-aware `getComputedStyle.listStyleImage`; and
+  `network_prefetch::independent_images_are_fetched_concurrently_and_stay_bounded`
+  via a bounded worker-thread prefetch bucket pool with per-worker HTTP clients,
+  shared cache merge, and `std.sys.Threads` propagation through the public
+  render entry points and callers. The production workspace loader was fixed
+  and `web_animation_paint.blood` renamed
   `web_animation_paint_tests.blood`, so `blood run xtask -- status` now runs.
-  Remaining gaps: layout-backed `getComputedStyle`/`Element.animate` cascade
-  (`font_ready`, `list_image`), sequential prefetch (concurrent prefetch test
-  omitted), parent-to-child `contentWindow`/`contentDocument` mutation and
-  nested-frame `onload` crossing realms, in-script closed-root
-  `elementFromPoint`, the scripted `web_animation` variant, the skipped
-  golden-regenerate maintenance helper, `@color-profile` resolution, and
-  unseeded subresource HTTPS entropy for `NetLoader.open`, listed in
+  Remaining gaps: scripted `contentWindow`/`contentDocument` mutation and
+  parent frame `onload` dispatch crossing realms in nested replaced elements;
+  synchronous layout-backed `document.elementFromPoint` and arbitrary
+  script-time geometry/cascade reads (the realm cannot call host layout
+  synchronously); unseeded HTTPS subresource loads in `net_loader` until
+  callers provide `std.sys.Random`; the skipped golden-regenerate maintenance
+  helper; and `@color-profile` resolution, listed in
   `crates/ae-shell-headless/PORT_STATUS.md`.
 - **Clean-room encoding, URL, codecs, PDF, and text:** `ae-encoding` (67 tests)
   implements the full WHATWG decoder/encoder set including GBK, gb18030
@@ -344,12 +359,17 @@ coverage but matter for users:
   script `fetch()` queue via `OpenedLoader`/`NetLoader`, dynamic external
   classic script loading, nested static `iframe`/`object` child viewport
   rasterization, and test262 module data-map wiring with cooperative
-  agent/Atomics fallbacks. `ae-runtime` (232 tests), `ae-embed` (20 tests),
-  `ae-shell` (46 tests), `ae-shell-headless` (179 tests), `ae-testing` (285
-  tests), and `ae-devtools` (11 tests) implement the host-side
-  DOM/storage/snapshot APIs; the arena VM still lacks synchronous
-  layout/cascade-backed geometry and font settlement, stateful host trait
-  retention, and frame `contentWindow` mutation/`onload` crossing realms.
+  agent/Atomics fallbacks. T129 added stable `document.fonts` settlement,
+  animation keyframe/easing and `listStyleImage` cascade sampling, host layout
+  metric binding during settlement, hit-testing/dom-sync exports, and
+  `std.sys.Threads` propagation through the public render entry points and
+  `cli.headless.main` (which also needs `std.sys.Random`). `ae-runtime` (232
+  tests), `ae-embed` (20 tests), `ae-shell` (46 tests), `ae-shell-headless`
+  (183 tests), `ae-testing` (285 tests), and `ae-devtools` (11 tests) implement
+  the host-side DOM/storage/snapshot APIs; the arena VM still lacks arbitrary
+  synchronous layout/cascade-backed geometry, full shell animation/timeline
+  event dispatch, stateful host trait retention, and frame
+  `contentWindow` mutation/`onload` crossing realms.
   Curated WPT DOM fixtures report 18 PASS / 3 FAIL / 2 UNSUPPORTED (only
   Worker/WebSocket absent). See each package's `PORT_STATUS.md`; where a
   package snapshot lags, this page's measured snapshot and passing tests are
@@ -398,8 +418,9 @@ coverage but matter for users:
    relative links in `docs/STATUS.md`/`README.md`, and package-attached numeric
    test-count claims against source declarations; re-run it after documentation
    edits. The production workspace loader was fixed in T97, so `xtask status`
-   runs cleanly from the workspace root. T115/T116/T126 lint cleanup has
-   merged; refresh lint counts on any further lint changes.
+   runs cleanly from the workspace root. T115/T116/T126/T129 lint and service
+   changes have merged; refresh lint counts after any further lint-cleanup pass
+   (a follow-up pass is pending).
 
 ## Related documents
 

@@ -17,7 +17,7 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (4,466 passed, 0 failed, 4 skipped at the
+- `blood check` and `blood test` (4,470 passed, 0 failed, 4 skipped at the
   recorded snapshot) verify the ported API surface and ported test suite.
   `blood test fuzz --fuzz 8` runs 20 seeded fuzz targets for 8 cases each and
   skips 56 non-seeded tests; it is a local determinism/totality check, not a
@@ -310,10 +310,14 @@ Blood source has no `unsafe`, but native calls and C code exist:
   sweeps, and ShadowRealm with a separate intrinsic set, realm switching, and
   JSON/text/bytes `importValue` module data.
   Remaining gaps include layout-backed synchronous geometry/cascade
-  (`getBoundingClientRect` zero rect, `getClientRects`/`offset*`/`client*`
-  zero/empty, `getComputedStyle` inline/UA only, `elementFromPoint` null,
-  `document.fonts` immediate), shell animation cascade/transition events into
-  JS, full form submission encodings/`formStateRestoreCallback`, scoped
+  (`getBoundingClientRect` and `offset*` reflect host-bound geometry only
+  during font settlement, `getClientRects` empty, `getComputedStyle` inline/UA
+  plus the `listStyleImage` author/animation cascade, `elementFromPoint`
+  null), full shell animation cascade/transition-animation events into JS
+  (animation keyframe/easing sampling and CSS transition/`transitionend`
+  dispatch are implemented; `document.fonts` keeps a per-document
+  `FontFaceSet` whose `ready` settles after layout), full form submission
+  encodings/`formStateRestoreCallback`, scoped
   registries and full custom-element reaction timing,
   stateful host trait objects not retained (snapshot sync used instead; fetch
   is a stateless function pointer), some exotic stream edges, WebAssembly start
@@ -339,8 +343,15 @@ Blood source has no `unsafe`, but native calls and C code exist:
   `ae-shell-headless`) synchronize the live host document into/from the arena
   DOM via `ae.runtime.dom_sync`. Snapshot import/export is a functional
   adaptation, not an isolation boundary; scripts run with the host's full
-  document tree and can mutate it, and host layout/cascade-backed reads are
-  still unavailable synchronously.
+  document tree and can mutate it, and arbitrary host layout/cascade-backed
+  reads are still unavailable synchronously.
+- T129's public render entry points (`render_html`, `render_xhtml`,
+  `render_url`, `render_live_document*`) require `std.sys.Threads` because
+  bounded prefetch spawns worker threads through `std.sys.Threads.Live`
+  (callers and `cli.headless.main` provide it); worker threads share the page
+  cache only by merging their own per-worker HTTP client results, so transport
+  resource handling remains per-worker. `cli.headless.main` also requires
+  `std.sys.Random` for OS-TLS entropy in document fetches.
 
 ## Graphics, codecs, and parsers
 
