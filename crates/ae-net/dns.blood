@@ -36,14 +36,28 @@ impl std.Show for DnsError {
 }
 
 /// Resolver transport selection.
-///
-/// Only transports with real implementations exist here — encrypted variants
-/// (DoH RFC 8484 / DoT RFC 7858 / DoQ RFC 9250) are deliberately absent until
-/// their transports are implemented; a decorative variant is a silent promise.
 @derive(Copy, Eq)
 pub enum ResolverTransport {
     /// Cleartext UDP 53 with TCP fallback for truncated responses.
     Plaintext
+    /// DNS over HTTPS (RFC 8484), POST `application/dns-message` over TLS.
+    DnsOverHttps
+    /// DNS over TLS (RFC 7858), 2-octet length-prefixed messages over TLS.
+    DnsOverTls
+    /// DNS over QUIC (RFC 9250), 2-octet length-prefixed messages on
+    /// client-initiated bidirectional QUIC streams with ALPN "doq".
+    DnsOverQuic
+}
+
+impl std.Show for ResolverTransport {
+    pub fn show(transport: ResolverTransport, mut out: str) {
+        match transport {
+            .Plaintext => out.push("Plaintext")
+            .DnsOverHttps => out.push("DnsOverHttps")
+            .DnsOverTls => out.push("DnsOverTls")
+            .DnsOverQuic => out.push("DnsOverQuic")
+        }
+    }
 }
 
 /// Errors from live resolution.
@@ -57,6 +71,20 @@ pub enum ResolveError {
     ServerFailure(u8)
     /// No usable answers.
     NoAddresses
+    /// Malformed resolver endpoint, invalid transport configuration, or
+    /// malformed transport/HTTP framing.
+    Transport(str)
+    /// TLS setup, handshake, certificate, or record-layer failure.
+    Tls(str)
+    /// QUIC handshake, packet protection, or stream failure.
+    Quic(str)
+    /// DNS-over-HTTPS server returned a non-2xx HTTP status.
+    HttpStatus(u16)
+    /// DNS-over-HTTPS response Content-Type was missing or not
+    /// `application/dns-message`.
+    ContentType(str)
+    /// The operation exceeded the caller-supplied timeout.
+    Timeout
 }
 
 impl std.Show for ResolveError {
@@ -79,6 +107,32 @@ impl std.Show for ResolveError {
                 out.push(")")
             }
             .NoAddresses => out.push("NoAddresses")
+            .Transport(message) => {
+                out.push("Transport(")
+                out.push(message)
+                out.push(")")
+            }
+            .Tls(message) => {
+                out.push("Tls(")
+                out.push(message)
+                out.push(")")
+            }
+            .Quic(message) => {
+                out.push("Quic(")
+                out.push(message)
+                out.push(")")
+            }
+            .HttpStatus(code) => {
+                out.push("HttpStatus(")
+                std.text.push_u64(mut out, code.to_u64())
+                out.push(")")
+            }
+            .ContentType(value) => {
+                out.push("ContentType(")
+                out.push(value)
+                out.push(")")
+            }
+            .Timeout => out.push("Timeout")
         }
     }
 }
@@ -148,11 +202,24 @@ priv fn validate_response_shape(
     query_name: str,
     query_type: u16,
 ) -> Result<(), DnsError> {
+    validate_response_shape_id(message, expected_id, query_name, query_type, false)
+}
+
+/// Validates response shape and question echo. When `allow_zero_id` is set
+/// (DNS-over-HTTPS), a response ID of zero is accepted in addition to the
+/// query ID.
+priv fn validate_response_shape_id(
+    message: [u8],
+    expected_id: u16,
+    query_name: str,
+    query_type: u16,
+    allow_zero_id: bool,
+) -> Result<(), DnsError> {
     if message.len() < 12 {
         return .Err(.Malformed)
     }
     let id = (message[0].to_u16() << 8) | message[1].to_u16()
-    if id != expected_id {
+    if id != expected_id && !(allow_zero_id && id == 0) {
         return .Err(.Malformed)
     }
     let flags = (message[2].to_u16() << 8) | message[3].to_u16()
@@ -540,6 +607,1376 @@ pub fn doh_request_body(query: [u8]) -> (Vec<u8>, str) {
 }
 
 // ---------------------------------------------------------------------------
+// Encrypted resolver transports (DoH RFC 8484, DoT RFC 7858, DoQ RFC 9250).
+//
+// The transport implementations below use the in-crate TLS 1.3 and protected
+// QUIC stacks. They are unaudited and not production-ready; see
+// PORT_STATUS.md for verification scope and remaining gaps.
+// ---------------------------------------------------------------------------
+
+const RESOLVER_PLAINTEXT_PORT: u16 = 53
+const RESOLVER_DOT_PORT: u16 = 853
+const RESOLVER_DOQ_PORT: u16 = 853
+const RESOLVER_MIN_ENTROPY_BYTES: u64 = 32
+const RESOLVER_MAX_DNS_MESSAGE: u64 = 65_535
+const RESOLVER_MAX_HTTP_HEADER_BYTES: u64 = 16_384
+const RESOLVER_POLL_SLEEP_NS: u64 = 1_000_000
+const RESOLVER_READ_CHUNK: u64 = 16_384
+const RESOLVER_DOQ_QUERY_ID: u16 = 0
+
+priv struct ResolverHostPort {
+    host: str
+    port: u16
+}
+
+priv struct ResolverDohEndpoint {
+    host: str
+    port: u16
+    authority: str
+    target: str
+}
+
+priv struct ResolverTlsConn {
+    conn: ClientConnection
+    raw: i32
+}
+
+/// Resolves `host` through `transport` at `resolver_endpoint`, returning
+/// Happy Eyeballs (RFC 8305) ordered addresses.
+///
+/// Endpoint forms:
+/// * Plaintext: `host[:port]` or `udp://host[:port]` (default port 53).
+/// * DoH: `https://host[:port]/path` (default port 443, default path
+///   `/dns-query`). POST `application/dns-message` over TLS with ALPN
+///   `http/1.1`.
+/// * DoT: `host[:port]`, `tls://host[:port]`, or `dot://host[:port]`
+///   (default port 853). 2-octet length-prefixed DNS messages over TLS with
+///   ALPN `dot`.
+/// * DoQ: `host[:port]`, `quic://host[:port]`, or `doq://host[:port]`
+///   (default port 853). 2-octet length-prefixed DNS messages on
+///   client-initiated bidirectional QUIC streams with ALPN `doq`, DNS
+///   Message ID 0, and stream FIN.
+///
+/// The timeout bounds the whole resolution (all A/AAAA queries), including
+/// connect, TLS/QUIC handshake, exchange, and response reads. TLS handshakes
+/// after TCP connect use the in-crate blocking record reader and are not
+/// individually bounded by the socket API.
+///
+/// # Errors
+/// Returns wire, IO, endpoint, TLS, QUIC, HTTP status/content-type, or
+/// timeout errors.
+pub fn resolve_with(
+    transport: ResolverTransport,
+    resolver_endpoint: str,
+    host: str,
+    timeout: std.time.Duration,
+) -> Result<Vec<std.sys.IpAddr>, ResolveError>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let seed = resolver_entropy_seed()?
+    let base_config = match client_config(Vec.new<str>()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Tls(std.text.show(e)))
+    }
+    resolve_with_seed(transport, resolver_endpoint, host, timeout, seed, base_config)
+}
+
+/// Resolves `host` over DNS-over-HTTPS (RFC 8484).
+///
+/// # Errors
+/// See [`resolve_with`].
+pub fn resolve_doh(
+    resolver_endpoint: str,
+    host: str,
+    timeout: std.time.Duration,
+) -> Result<Vec<std.sys.IpAddr>, ResolveError>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    resolve_with(.DnsOverHttps, resolver_endpoint, host, timeout)
+}
+
+/// Resolves `host` over DNS-over-TLS (RFC 7858).
+///
+/// # Errors
+/// See [`resolve_with`].
+pub fn resolve_dot(
+    resolver_endpoint: str,
+    host: str,
+    timeout: std.time.Duration,
+) -> Result<Vec<std.sys.IpAddr>, ResolveError>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    resolve_with(.DnsOverTls, resolver_endpoint, host, timeout)
+}
+
+/// Resolves `host` over DNS-over-QUIC (RFC 9250).
+///
+/// # Errors
+/// See [`resolve_with`].
+pub fn resolve_doq(
+    resolver_endpoint: str,
+    host: str,
+    timeout: std.time.Duration,
+) -> Result<Vec<std.sys.IpAddr>, ResolveError>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    resolve_with(.DnsOverQuic, resolver_endpoint, host, timeout)
+}
+
+/// Resolves `host` using a caller-supplied TLS client configuration (for
+/// example pinned certificates or explicit trust roots). Transport ALPN is
+/// enforced to the selected transport's token; entropy is drawn from
+/// `std.sys.Random` when the configuration has no seed.
+///
+/// # Errors
+/// See [`resolve_with`].
+pub fn resolve_with_config(
+    transport: ResolverTransport,
+    resolver_endpoint: str,
+    host: str,
+    timeout: std.time.Duration,
+    move tls_config: ClientConfig,
+) -> Result<Vec<std.sys.IpAddr>, ResolveError>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let config = match resolver_ensure_entropy(move tls_config) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    let seed = config.entropy_seed_bytes()
+    resolve_with_seed(transport, resolver_endpoint, host, timeout, seed, config)
+}
+
+priv fn resolve_with_seed(
+    transport: ResolverTransport,
+    resolver_endpoint: str,
+    host: str,
+    timeout: std.time.Duration,
+    seed: Vec<u8>,
+    move base_config: ClientConfig,
+) -> Result<Vec<std.sys.IpAddr>, ResolveError>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let deadline = resolver_deadline(timeout)
+    match transport {
+        .Plaintext => resolver_plaintext_endpoint(resolver_endpoint, host, timeout),
+        .DnsOverHttps => {
+            let endpoint = resolver_parse_doh_endpoint(resolver_endpoint)?
+            let config = resolver_transport_config(
+                resolver_doh_alpn(),
+                seed.clone(),
+                base_config.clone(),
+            )
+            let base_nonce = config.entropy_nonce_value()
+            let answers = Vec.new<std.sys.IpAddr>()
+            let qtypes: [u16; 2] = [1, 28]
+            for qi in 0..2 {
+                let qtype = qtypes[qi]
+                let id = random_id()?
+                let query = match build_query(id, host, qtype) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(.Wire(e))
+                }
+                let conn_config = config.clone().with_entropy_nonce(base_nonce + qi)
+                let response = resolver_doh_exchange(
+                    endpoint.host.clone(),
+                    endpoint.port,
+                    endpoint.authority.clone(),
+                    endpoint.target.clone(),
+                    query.view_of(),
+                    deadline,
+                    conn_config,
+                )?
+                let parsed = resolver_decode_response(
+                    response.view_of(),
+                    id,
+                    host,
+                    qtype,
+                    true,
+                )?
+                resolver_push_answers(parsed, mut answers)
+            }
+            resolver_finish_answers(answers)
+        }
+        .DnsOverTls => {
+            let endpoint = resolver_parse_host_port(
+                resolver_endpoint,
+                RESOLVER_DOT_PORT,
+                "tls",
+                "dot",
+            )?
+            let config = resolver_transport_config(
+                resolver_dot_alpn(),
+                seed.clone(),
+                base_config.clone(),
+            )
+            let base_nonce = config.entropy_nonce_value()
+            let answers = Vec.new<std.sys.IpAddr>()
+            let qtypes: [u16; 2] = [1, 28]
+            for qi in 0..2 {
+                let qtype = qtypes[qi]
+                let id = random_id()?
+                let query = match build_query(id, host, qtype) {
+                    .Ok(value) => value
+                    .Err(e) => return .Err(.Wire(e))
+                }
+                let conn_config = config.clone().with_entropy_nonce(base_nonce + qi)
+                let response = resolver_dot_exchange(
+                    endpoint.host.clone(),
+                    endpoint.port,
+                    query.view_of(),
+                    deadline,
+                    conn_config,
+                )?
+                let parsed = resolver_decode_response(
+                    response.view_of(),
+                    id,
+                    host,
+                    qtype,
+                    false,
+                )?
+                resolver_push_answers(parsed, mut answers)
+            }
+            resolver_finish_answers(answers)
+        }
+        .DnsOverQuic => {
+            let endpoint = resolver_parse_host_port(
+                resolver_endpoint,
+                RESOLVER_DOQ_PORT,
+                "quic",
+                "doq",
+            )?
+            let config = resolver_transport_config(
+                resolver_doq_alpn(),
+                seed.clone(),
+                base_config,
+            )
+            resolver_doq_resolve(
+                endpoint.host.clone(),
+                endpoint.port,
+                host,
+                deadline,
+                config,
+            )
+        }
+    }
+}
+
+priv fn resolver_plaintext_endpoint(
+    resolver_endpoint: str,
+    host: str,
+    timeout: std.time.Duration,
+) -> Result<Vec<std.sys.IpAddr>, ResolveError>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let endpoint = resolver_parse_host_port(
+        resolver_endpoint,
+        RESOLVER_PLAINTEXT_PORT,
+        "dns",
+        "udp",
+    )?
+    let addresses = resolver_host_addresses(endpoint.host.clone(), endpoint.port)?
+    resolve(host, addresses[0], timeout)
+}
+
+priv fn resolver_deadline(timeout: std.time.Duration) -> u64 needs { std.sys.Clock } {
+    let ns: u64 = if timeout.ns <= 0 { 0 } else { timeout.ns.to_u64() }
+    resolver_sat_add(std.sys.Clock.now(), ns)
+}
+
+priv fn resolver_sat_add(a: u64, b: u64) -> u64 {
+    if a > 18_446_744_073_709_551_615 - b {
+        18_446_744_073_709_551_615
+    } else {
+        a + b
+    }
+}
+
+priv fn resolver_now_after(deadline: u64) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.now() >= deadline
+}
+
+priv fn resolver_entropy_seed() -> Result<Vec<u8>, ResolveError> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(64) catch {
+        _ => return .Err(.Transport("resolver entropy unavailable"))
+    }
+    if bytes.len() < RESOLVER_MIN_ENTROPY_BYTES {
+        return .Err(.Transport("resolver entropy unavailable"))
+    }
+    .Ok(bytes)
+}
+
+priv fn resolver_ensure_entropy(
+    move config: ClientConfig,
+) -> Result<ClientConfig, ResolveError> needs { std.sys.Random } {
+    if config.entropy_seed_bytes().len() >= RESOLVER_MIN_ENTROPY_BYTES {
+        return .Ok(config)
+    }
+    let seed = resolver_entropy_seed()?
+    .Ok(config.with_entropy(seed))
+}
+
+priv fn resolver_doh_alpn() -> Vec<str> {
+    let alpn = Vec.new<str>()
+    alpn.push("http/1.1")
+    alpn
+}
+
+priv fn resolver_dot_alpn() -> Vec<str> {
+    let alpn = Vec.new<str>()
+    alpn.push("dot")
+    alpn
+}
+
+priv fn resolver_doq_alpn() -> Vec<str> {
+    let alpn = Vec.new<str>()
+    alpn.push("doq")
+    alpn
+}
+
+priv fn resolver_transport_config(
+    alpn: Vec<str>,
+    seed: Vec<u8>,
+    move base: ClientConfig,
+) -> ClientConfig {
+    base.alpn_protocols = alpn.clone()
+    base.with_entropy(seed)
+}
+
+priv fn resolver_strip_scheme(
+    endpoint: str,
+    scheme_a: str,
+    scheme_b: str,
+) -> Result<str, ResolveError> {
+    let idx: Option<u64> = match try std.text.find(endpoint, "://") {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+    match idx {
+        .Some(value) => {
+            let scheme = endpoint[0..value]
+            if scheme == scheme_a || scheme == scheme_b {
+                return .Ok(endpoint[value + 3..].clone())
+            }
+            .Err(.Transport("unsupported resolver endpoint scheme"))
+        }
+        .None => .Ok(endpoint.clone())
+    }
+}
+
+priv fn resolver_parse_port(text: str) -> Result<u16, ResolveError> {
+    if text.is_empty() {
+        return .Err(.Transport("missing resolver port"))
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .Err(.Transport("invalid resolver port"))
+        }
+    }
+    let port = std.num.parse_u16(text) catch {
+        _ => return .Err(.Transport("invalid resolver port"))
+    }
+    if port == 0 {
+        return .Err(.Transport("invalid resolver port"))
+    }
+    .Ok(port)
+}
+
+priv fn resolver_parse_host_port(
+    endpoint: str,
+    default_port: u16,
+    scheme_a: str,
+    scheme_b: str,
+) -> Result<ResolverHostPort, ResolveError> {
+    let stripped = resolver_strip_scheme(endpoint, scheme_a, scheme_b)?
+    if stripped.is_empty() {
+        return .Err(.Transport("empty resolver endpoint"))
+    }
+    if stripped.starts_with("[") {
+        let close: Option<u64> = match try std.text.find(stripped, "]") {
+            .Ok(value) => .Some(value)
+            .Err(_) => .None
+        }
+        let close_idx = match close {
+            .Some(value) => value
+            .None => return .Err(.Transport("malformed bracketed resolver endpoint"))
+        }
+        let host_slice = stripped[1..close_idx]
+        if host_slice.is_empty() {
+            return .Err(.Transport("empty resolver host"))
+        }
+        let host = host_slice.clone()
+        let rest = stripped[close_idx + 1..]
+        if rest.is_empty() {
+            return .Ok(ResolverHostPort { host: host, port: default_port })
+        }
+        if !rest.starts_with(":") {
+            return .Err(.Transport("malformed bracketed resolver endpoint"))
+        }
+        let port = resolver_parse_port(rest[1..])?
+        return .Ok(ResolverHostPort { host: host, port: port })
+    }
+    let colons = std.text.count(stripped, ":")
+    if colons == 0 {
+        return .Ok(ResolverHostPort { host: stripped.clone(), port: default_port })
+    }
+    if colons > 1 {
+        // Unbracketed IPv6 literal without a port.
+        return .Ok(ResolverHostPort { host: stripped.clone(), port: default_port })
+    }
+    let colon: Option<u64> = match try std.text.find(stripped, ":") {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+    let idx = match colon {
+        .Some(value) => value
+        .None => return .Err(.Transport("malformed resolver endpoint"))
+    }
+    let host_slice = stripped[0..idx]
+    if host_slice.is_empty() {
+        return .Err(.Transport("empty resolver host"))
+    }
+    let host = host_slice.clone()
+    let port = resolver_parse_port(stripped[idx + 1..])?
+    .Ok(ResolverHostPort { host: host, port: port })
+}
+
+priv fn resolver_parse_doh_endpoint(
+    endpoint: str,
+) -> Result<ResolverDohEndpoint, ResolveError> {
+    if endpoint.is_empty() {
+        return .Err(.Transport("empty DoH endpoint"))
+    }
+    let url = match ae.url.Url.parse(endpoint) {
+        .Ok(value) => value
+        .Err(_) => return .Err(.Transport("invalid DoH endpoint URL"))
+    }
+    if url.scheme() != "https" {
+        return .Err(.Transport("DoH endpoint must use https"))
+    }
+    if !url.username().is_empty() || !url.password().is_empty() {
+        return .Err(.Transport("DoH endpoint must not contain credentials"))
+    }
+    let host = url.hostname()
+    if host.is_empty() {
+        return .Err(.Transport("DoH endpoint has no host"))
+    }
+    let port = match url.port_or_known_default() {
+        .Some(value) => value
+        .None => return .Err(.Transport("DoH endpoint has no port"))
+    }
+    let mut_target = url.serialize_path()
+    if mut_target.is_empty() || mut_target == "/" {
+        mut_target = "/dns-query"
+    }
+    match url.query() {
+        .Some(query) => {
+            mut_target.push("?")
+            mut_target.push(query)
+        }
+        .None => {}
+    }
+    let authority = url.host()
+    if authority.is_empty() {
+        authority = host.clone()
+        if port != 443 {
+            authority.push(":")
+            std.text.push_u64(mut authority, port.to_u64())
+        }
+    }
+    .Ok(ResolverDohEndpoint {
+        host: host
+        port: port
+        authority: authority
+        target: mut_target
+    })
+}
+
+priv fn resolver_host_addresses(
+    host: str,
+    port: u16,
+) -> Result<Vec<std.sys.SocketAddr>, ResolveError> needs { std.sys.Dns } {
+    let out = Vec.new<std.sys.SocketAddr>()
+    let literal: Option<std.sys.IpAddr> = match try std.sys.IpAddr.parse(host) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+    match literal {
+        .Some(ip) => {
+            out.push(std.sys.SocketAddr.from_ip(ip, port))
+            return .Ok(out)
+        }
+        .None => {}
+    }
+    if host == "localhost" {
+        out.push(std.sys.SocketAddr.v4(
+            std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
+            port,
+        ))
+        return .Ok(out)
+    }
+    let texts = std.sys.Dns.resolve(host) catch {
+        _ => return .Err(.Transport("resolver endpoint host resolution failed"))
+    }
+    for i in 0..texts.len() {
+        match try std.sys.IpAddr.parse(texts[i]) {
+            .Ok(ip) => out.push(std.sys.SocketAddr.from_ip(ip, port))
+            .Err(_) => {}
+        }
+    }
+    if out.len() == 0 {
+        return .Err(.Transport("resolver endpoint host has no address"))
+    }
+    .Ok(out)
+}
+
+priv fn resolver_tcp_connect(
+    host: str,
+    port: u16,
+    deadline: u64,
+) -> Result<i32, ResolveError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let addresses = resolver_host_addresses(host, port)?
+    let last_error: Option<str> = .None
+    for i in 0..addresses.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err(.Timeout)
+        }
+        let remaining = deadline - now
+        let ts = std.os.Timespec {
+            sec: (remaining / 1_000_000_000).to_i64()
+            nsec: (remaining % 1_000_000_000).to_i64()
+        }
+        match try std.sys.Net.connect(addresses[i], .Some(ts)) {
+            .Ok(fd) => return .Ok(std.os.into_raw(fd))
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.TimedOut || e.kind == std.sys.IoKind.WouldBlock {
+                    return .Err(.Timeout)
+                }
+                last_error = .Some(e.kind.message())
+            }
+        }
+    }
+    match last_error {
+        .Some(message) => .Err(.Transport(message))
+        .None => .Err(.Transport("resolver endpoint connect failed"))
+    }
+}
+
+priv fn resolver_close_raw(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn resolver_raw_set_nonblocking(
+    raw: i32,
+    on: bool,
+) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, on)
+    let _ = std.os.into_raw(fd)
+    outcome
+}
+
+/// Sends all bytes on a raw descriptor after temporarily restoring blocking
+/// mode (the resolve sockets are otherwise non-blocking for bounded reads).
+priv fn resolver_raw_send_blocking(
+    raw: i32,
+    bytes: [u8],
+) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let paused: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, false)
+    match paused {
+        .Err(e) => {
+            let _ = std.os.into_raw(fd)
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+    let restored: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = std.os.into_raw(fd)
+    match sent {
+        .Err(e) => .Err(e)
+        .Ok(_) => restored
+    }
+}
+
+priv fn resolver_tls_open(
+    host: str,
+    port: u16,
+    config: ClientConfig,
+    alpn: str,
+    deadline: u64,
+) -> Result<ResolverTlsConn, ResolveError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let raw = resolver_tcp_connect(host, port, deadline)?
+    let name = match server_name(host) {
+        .Ok(value) => value
+        .Err(_) => {
+            resolver_close_raw(raw)
+            return .Err(.Tls("invalid resolver server name"))
+        }
+    }
+    let conn = match ClientConnection.new(config, name) {
+        .Ok(value) => value
+        .Err(e) => {
+            resolver_close_raw(raw)
+            return .Err(.Tls(std.text.show(e)))
+        }
+    }
+    let fd = std.os.from_raw(raw)
+    let outcome = ClientConnection.complete_io(mut conn, fd)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => {}
+        .Err(e) => {
+            resolver_close_raw(raw)
+            return .Err(.Tls(e.message))
+        }
+    }
+    let negotiated = conn.alpn_token()
+    if negotiated != alpn {
+        match conn.seal_close_notify() {
+            .Ok(record) => {
+                if record.len() > 0 {
+                    let _ = resolver_raw_send_blocking(raw, record.view_of())
+                }
+            }
+            .Err(_) => {}
+        }
+        resolver_close_raw(raw)
+        return .Err(.Tls("resolver ALPN mismatch"))
+    }
+    match resolver_raw_set_nonblocking(raw, true) {
+        .Ok(_) => {}
+        .Err(e) => {
+            resolver_close_raw(raw)
+            return .Err(.Io(e))
+        }
+    }
+    .Ok(ResolverTlsConn { conn: conn, raw: raw })
+}
+
+priv fn resolver_tls_send_close(mut conn: ClientConnection, raw: i32) needs { std.sys.Net } {
+    let record = match conn.seal_close_notify() {
+        .Ok(value) => value
+        .Err(_) => Vec.new<u8>()
+    }
+    if record.len() > 0 {
+        let _ = resolver_raw_send_blocking(raw, record.view_of())
+    }
+}
+
+priv fn resolver_tls_write(
+    mut conn: ClientConnection,
+    raw: i32,
+    data: [u8],
+    deadline: u64,
+) -> Result<(), ResolveError> needs { std.sys.Net, std.sys.Clock } {
+    if resolver_now_after(deadline) {
+        return .Err(.Timeout)
+    }
+    let pending = conn.take_pending()
+    if pending.len() > 0 {
+        match resolver_raw_send_blocking(raw, pending.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.Io(e))
+        }
+    }
+    let sealed = match conn.seal_application_data(data) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Tls(e.message))
+    }
+    if sealed.len() > 0 {
+        match resolver_raw_send_blocking(raw, sealed.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.Io(e))
+        }
+    }
+    .Ok(())
+}
+
+priv fn resolver_recv_raw(
+    raw: i32,
+    max: u64,
+    deadline: u64,
+) -> Result<Vec<u8>, ResolveError> needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if resolver_now_after(deadline) {
+            return .Err(.Timeout)
+        }
+        let fd = std.os.from_raw(raw)
+        let buf = std.bytes.Bytes.with_capacity(max)
+        let outcome: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, max)
+        let _ = std.os.into_raw(fd)
+        match outcome {
+            .Ok(got) => {
+                if got == 0 {
+                    return .Ok(Vec.new<u8>())
+                }
+                return .Ok(buf.into_vec())
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.nanos(RESOLVER_POLL_SLEEP_NS))
+                    continue
+                }
+                return .Err(.Io(e))
+            }
+        }
+    }
+}
+
+priv fn resolver_tls_read_chunk(
+    mut conn: ClientConnection,
+    raw: i32,
+    want: u64,
+    deadline: u64,
+) -> Result<Vec<u8>, ResolveError> needs { std.sys.Net, std.sys.Clock } {
+    if want == 0 {
+        return .Ok(Vec.new<u8>())
+    }
+    loop {
+        if conn.has_plaintext() {
+            return .Ok(conn.take_plaintext(want))
+        }
+        if conn.peer_closed() {
+            return .Ok(Vec.new<u8>())
+        }
+        let chunk = resolver_recv_raw(raw, RESOLVER_READ_CHUNK, deadline)?
+        if chunk.len() == 0 {
+            return .Ok(Vec.new<u8>())
+        }
+        match conn.receive_ciphertext(chunk.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let pending = conn.take_pending()
+                if pending.len() > 0 {
+                    let _ = resolver_raw_send_blocking(raw, pending.view_of())
+                }
+                return .Err(.Tls(e.message))
+            }
+        }
+        let pending = conn.take_pending()
+        if pending.len() > 0 {
+            match resolver_raw_send_blocking(raw, pending.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(.Io(e))
+            }
+        }
+    }
+}
+
+priv fn resolver_tls_read_exact(
+    mut conn: ClientConnection,
+    raw: i32,
+    want: u64,
+    deadline: u64,
+) -> Result<Vec<u8>, ResolveError> needs { std.sys.Net, std.sys.Clock } {
+    let out = Vec.with_capacity(want)
+    while out.len() < want {
+        let remaining = want - out.len()
+        let chunk = resolver_tls_read_chunk(mut conn, raw, remaining, deadline)?
+        if chunk.len() == 0 {
+            return .Err(.Wire(.Malformed))
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    .Ok(out)
+}
+
+/// Appends a 2-octet big-endian length prefix (RFC 1035 §4.2.2 / RFC 9250 §4.2).
+priv fn resolver_length_prefix(data: [u8]) -> Result<Vec<u8>, ResolveError> {
+    if data.len() > RESOLVER_MAX_DNS_MESSAGE {
+        return .Err(.Wire(.TooLong))
+    }
+    let out = Vec.with_capacity(2 + data.len())
+    let prefix = data.len().to_u16()
+    out.push((prefix >> 8).to_u8())
+    out.push((prefix & 0xFF).to_u8())
+    out.push_bytes(data)
+    .Ok(out)
+}
+
+/// Parses one 2-octet length-prefixed message from `bytes`. Returns the message
+/// and total consumed bytes. A zero length or truncation is malformed.
+priv fn resolver_take_length_prefixed(
+    bytes: [u8],
+) -> Result<(Vec<u8>, u64), ResolveError> {
+    if bytes.len() < 2 {
+        return .Err(.Wire(.Malformed))
+    }
+    let length = (bytes[0].to_u16() << 8) | bytes[1].to_u16()
+    if length == 0 {
+        return .Err(.Wire(.Malformed))
+    }
+    let total = 2 + length.to_u64()
+    if bytes.len() < total {
+        return .Err(.Wire(.Malformed))
+    }
+    .Ok((std.slice.to_vec(bytes[2..total]), total))
+}
+
+// ---------------------------------------------------------------------------
+// DNS-over-TLS (RFC 7858).
+// ---------------------------------------------------------------------------
+
+priv fn resolver_dot_exchange(
+    host: str,
+    port: u16,
+    query: [u8],
+    deadline: u64,
+    config: ClientConfig,
+) -> Result<Vec<u8>, ResolveError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let framed = resolver_length_prefix(query)?
+    let session = resolver_tls_open(host, port, config, "dot", deadline)?
+    let raw = session.raw
+    defer resolver_close_raw(raw)
+    resolver_tls_write(mut session.conn, raw, framed.view_of(), deadline)?
+    let prefix = resolver_tls_read_exact(mut session.conn, raw, 2, deadline)?
+    let response_len = (prefix[0].to_u16() << 8) | prefix[1].to_u16()
+    if response_len == 0 {
+        return .Err(.Wire(.Malformed))
+    }
+    let response = resolver_tls_read_exact(
+        mut session.conn,
+        raw,
+        response_len.to_u64(),
+        deadline,
+    )?
+    resolver_tls_send_close(mut session.conn, raw)
+    .Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// DNS-over-HTTPS (RFC 8484, HTTP/1.1 POST).
+// ---------------------------------------------------------------------------
+
+/// Returns the media type portion of a Content-Type value (before `;`).
+priv fn resolver_media_type(value: str) -> str {
+    let semi: Option<u64> = match try std.text.find(value, ";") {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+    match semi {
+        .Some(idx) => value[0..idx].trim()
+        .None => value.trim()
+    }
+}
+
+priv fn resolver_http_append_header(
+    mut headers: Headers,
+    name: str,
+    value: str,
+) -> Result<(), ResolveError> {
+    match headers.append_str(name, value) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(.Transport(std.text.show(e)))
+    }
+}
+
+priv fn resolver_doh_build_request(
+    authority: str,
+    target: str,
+    query: [u8],
+) -> Result<Vec<u8>, ResolveError> {
+    let headers = Headers.new()
+    resolver_http_append_header(mut headers, "host", authority)?
+    resolver_http_append_header(mut headers, "content-type", "application/dns-message")?
+    resolver_http_append_header(mut headers, "accept", "application/dns-message")?
+    let length_text: str = ""
+    std.text.push_u64(mut length_text, query.len())
+    resolver_http_append_header(mut headers, "content-length", length_text)?
+    resolver_http_append_header(mut headers, "connection", "close")?
+    let head = serialize_request_head(RequestHead {
+        method: "POST"
+        target: target.clone()
+        version: HttpVersion.Http11
+        headers: headers
+    })
+    head.push_bytes(query)
+    .Ok(head)
+}
+
+priv fn resolver_doh_read_response(
+    mut conn: ClientConnection,
+    raw: i32,
+    deadline: u64,
+) -> Result<Vec<u8>, ResolveError>
+    needs { std.sys.Net, std.sys.Clock } {
+    let buf = Vec.new<u8>()
+    let head_opt: Option<ResponseHead> = .None
+    let head_len: u64 = 0
+    while head_opt.is_none() {
+        if buf.len() > RESOLVER_MAX_HTTP_HEADER_BYTES {
+            return .Err(.Transport("DoH response header too large"))
+        }
+        let chunk = resolver_tls_read_chunk(mut conn, raw, 8192, deadline)?
+        if chunk.len() == 0 {
+            return .Err(.Transport("DoH connection closed before response"))
+        }
+        buf.push_bytes(chunk.view_of())
+        match parse_response_head(buf.view_of()) {
+            .Ok(.Some(pair)) => {
+                let candidate = pair.0
+                let consumed = pair.1
+                if candidate.status >= 100 && candidate.status <= 199 && candidate.status != 101 {
+                    buf = buf.slice(consumed, buf.len())
+                    continue
+                }
+                head_opt = .Some(candidate)
+                head_len = consumed
+            }
+            .Ok(.None) => {}
+            .Err(e) => return .Err(.Transport(std.text.show(e)))
+        }
+    }
+    let head = match head_opt {
+        .Some(value) => value
+        .None => return .Err(.Transport("missing DoH response header"))
+    }
+    if head.status < 200 || head.status > 299 {
+        return .Err(.HttpStatus(head.status))
+    }
+    let content_type: Option<str> = match head.headers.get("content-type") {
+        .Some(value) => value.as_str()
+        .None => .None
+    }
+    let media = match content_type {
+        .Some(text) => resolver_media_type(text)
+        .None => ""
+    }
+    if !std.text.eq_ignore_ascii_case(media, "application/dns-message") {
+        let reported = match content_type {
+            .Some(text) => text
+            .None => ""
+        }
+        return .Err(.ContentType(reported))
+    }
+    let framing = match response_body_framing(head) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Transport(std.text.show(e)))
+    }
+    match framing {
+        .None => .Ok(Vec.new<u8>()),
+        .Fixed(length) => {
+            if length > RESOLVER_MAX_DNS_MESSAGE {
+                return .Err(.Transport("DoH DNS message exceeds 65535 bytes"))
+            }
+            let total = head_len + length
+            while buf.len() < total {
+                let chunk = resolver_tls_read_chunk(mut conn, raw, 8192, deadline)?
+                if chunk.len() == 0 {
+                    return .Err(.Transport("truncated DoH response body"))
+                }
+                buf.push_bytes(chunk.view_of())
+            }
+            .Ok(buf.slice(head_len, total))
+        }
+        .CloseDelimited => {
+            let body = if head_len < buf.len() {
+                buf.slice(head_len, buf.len())
+            } else {
+                Vec.new<u8>()
+            }
+            loop {
+                if body.len() > RESOLVER_MAX_DNS_MESSAGE {
+                    return .Err(.Transport("DoH DNS message exceeds 65535 bytes"))
+                }
+                let chunk = resolver_tls_read_chunk(mut conn, raw, 8192, deadline)?
+                if chunk.len() == 0 {
+                    break
+                }
+                body.push_bytes(chunk.view_of())
+            }
+            .Ok(body)
+        }
+        .Chunked => {
+            let decoder = ChunkedDecoder.with_limit(RESOLVER_MAX_DNS_MESSAGE)
+            let body = Vec.new<u8>()
+            let initial = if head_len < buf.len() {
+                buf.slice(head_len, buf.len())
+            } else {
+                Vec.new<u8>()
+            }
+            let first = match decoder.push(initial.view_of(), false) {
+                .Ok(value) => value
+                .Err(e) => return .Err(.Transport(std.text.show(e)))
+            }
+            body.push_bytes(first.data.view_of())
+            let finished = first.finished
+            while !finished {
+                let chunk = resolver_tls_read_chunk(mut conn, raw, 8192, deadline)?
+                if chunk.len() == 0 {
+                    match decoder.push(b"", true) {
+                        .Ok(last) => body.push_bytes(last.data.view_of())
+                        .Err(e) => return .Err(.Transport(std.text.show(e)))
+                    }
+                    break
+                }
+                match decoder.push(chunk.view_of(), false) {
+                    .Ok(out) => {
+                        body.push_bytes(out.data.view_of())
+                        if out.finished {
+                            finished = true
+                        }
+                    }
+                    .Err(e) => return .Err(.Transport(std.text.show(e)))
+                }
+            }
+            .Ok(body)
+        }
+    }
+}
+
+priv fn resolver_doh_exchange(
+    host: str,
+    port: u16,
+    authority: str,
+    target: str,
+    query: [u8],
+    deadline: u64,
+    config: ClientConfig,
+) -> Result<Vec<u8>, ResolveError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let request = resolver_doh_build_request(authority, target, query)?
+    let session = resolver_tls_open(host, port, config, "http/1.1", deadline)?
+    let raw = session.raw
+    defer resolver_close_raw(raw)
+    resolver_tls_write(mut session.conn, raw, request.view_of(), deadline)?
+    let response = resolver_doh_read_response(mut session.conn, raw, deadline)?
+    resolver_tls_send_close(mut session.conn, raw)
+    .Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// DNS-over-QUIC (RFC 9250).
+// ---------------------------------------------------------------------------
+
+priv fn resolver_quic_cid(seed: [u8], tag: u8, nonce: u64) -> Vec<u8> {
+    let input = Vec.new<u8>()
+    input.push_bytes(seed)
+    input.push(tag)
+    input.push_u64_be(nonce)
+    let digest = std.crypto.sha256(input.view_of())
+    let out = Vec.with_capacity(8)
+    for i in 0..8 {
+        out.push(digest[i])
+    }
+    out
+}
+
+priv fn resolver_udp_open(remote: std.sys.SocketAddr) -> Result<i32, ResolveError> needs { std.sys.Net } {
+    let family = std.sys.SocketAddr.family(remote)
+    let fd = match try std.sys.Net.socket(family, std.sys.SockKind.Datagram) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Io(e))
+    }
+    let bind_addr = match family {
+        .V4 => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)
+        .V6 => std.sys.SocketAddr.unspecified_v6(0)
+    }
+    match try std.sys.Net.bind(fd, bind_addr) {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Net.close_quiet(fd)
+            return .Err(.Io(e))
+        }
+    }
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Net.close_quiet(fd)
+            return .Err(.Io(e))
+        }
+    }
+    .Ok(std.os.into_raw(fd))
+}
+
+priv fn resolver_quic_flush(
+    mut conn: QuicConnection,
+    raw: i32,
+    remote: std.sys.SocketAddr,
+    now_ns: u64,
+) -> Result<u64, ResolveError> needs { std.sys.Net } {
+    let packets = match quic_connection_take_transmits(mut conn, now_ns) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Quic(e.message))
+    }
+    let sent: u64 = 0
+    for i in 0..packets.len() {
+        let fd = std.os.from_raw(raw)
+        let outcome: Result<u64, std.sys.IoError> = try std.sys.Net.send_to(
+            fd,
+            remote,
+            packets[i].view_of(),
+        )
+        let _ = std.os.into_raw(fd)
+        match outcome {
+            .Ok(value) => sent += value
+            .Err(e) => return .Err(.Io(e))
+        }
+    }
+    .Ok(sent)
+}
+
+priv fn resolver_quic_recv_all(
+    mut conn: QuicConnection,
+    raw: i32,
+    now_ns: u64,
+) -> Result<u64, ResolveError> needs { std.sys.Net } {
+    let count: u64 = 0
+    while count < 64 {
+        let buf = std.bytes.Bytes.new()
+        let fd = std.os.from_raw(raw)
+        let outcome: Result<std.sys.DatagramInfo, std.sys.IoError> = try std.sys.Net.recv_from(
+            fd,
+            mut buf,
+            65_535,
+        )
+        let _ = std.os.into_raw(fd)
+        match outcome {
+            .Ok(info) => {
+                let _ = info
+                let data = buf.into_vec()
+                match quic_connection_handle_datagram_client(mut conn, now_ns, data.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(.Quic(e.message))
+                }
+                count += 1
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    break
+                }
+                return .Err(.Io(e))
+            }
+        }
+    }
+    .Ok(count)
+}
+
+priv fn resolver_quic_pump(
+    mut conn: QuicConnection,
+    raw: i32,
+    remote: std.sys.SocketAddr,
+    now_ns: u64,
+) -> Result<u64, ResolveError> needs { std.sys.Net } {
+    let _ = resolver_quic_flush(mut conn, raw, remote, now_ns)?
+    let received = resolver_quic_recv_all(mut conn, raw, now_ns)?
+    let _ = resolver_quic_flush(mut conn, raw, remote, now_ns)?
+    .Ok(received)
+}
+
+priv fn resolver_doq_drain_stream(
+    mut conn: QuicConnection,
+    stream_id: u64,
+) -> Result<Vec<u8>, ResolveError> {
+    let out = Vec.new<u8>()
+    let buf = [0u8; 4096]
+    loop {
+        let n = match conn.stream_read(stream_id, mut buf) {
+            .Ok(value) => value
+            .Err(e) => return .Err(.Quic(e.message))
+        }
+        if n == 0 {
+            break
+        }
+        out.push_bytes(buf[0..n])
+    }
+    .Ok(out)
+}
+
+priv fn resolver_doq_read_response(
+    mut conn: QuicConnection,
+    raw: i32,
+    remote: std.sys.SocketAddr,
+    stream_id: u64,
+    deadline: u64,
+) -> Result<Vec<u8>, ResolveError> needs { std.sys.Net, std.sys.Clock } {
+    let received = Vec.new<u8>()
+    let now_ns = std.sys.Clock.now()
+    while !conn.stream_peer_finished(stream_id) {
+        match conn.stream_reset_code(stream_id) {
+            .Some(code) => {
+                let mut_text: str = "DoQ stream reset with code "
+                std.text.push_u64(mut mut_text, code)
+                return .Err(.Quic(mut_text))
+            }
+            .None => {}
+        }
+        let _ = resolver_quic_pump(mut conn, raw, remote, now_ns)?
+        let chunk = resolver_doq_drain_stream(mut conn, stream_id)?
+        received.push_bytes(chunk.view_of())
+        if conn.stream_peer_finished(stream_id) {
+            break
+        }
+        if resolver_now_after(deadline) {
+            return .Err(.Timeout)
+        }
+        std.sys.Clock.sleep(std.time.nanos(RESOLVER_POLL_SLEEP_NS))
+        now_ns = std.sys.Clock.now()
+    }
+    let tail = resolver_doq_drain_stream(mut conn, stream_id)?
+    received.push_bytes(tail.view_of())
+    match conn.stream_reset_code(stream_id) {
+        .Some(code) => {
+            let mut_text: str = "DoQ stream reset with code "
+            std.text.push_u64(mut mut_text, code)
+            return .Err(.Quic(mut_text))
+        }
+        .None => {}
+    }
+    let pair = resolver_take_length_prefixed(received.view_of())?
+    if pair.1 != received.len() {
+        // RFC 9250 §4.3.3: a single query for A/AAAA expects exactly one response.
+        return .Err(.Wire(.Malformed))
+    }
+    .Ok(pair.0)
+}
+
+priv fn resolver_doq_resolve(
+    endpoint_host: str,
+    port: u16,
+    host: str,
+    deadline: u64,
+    config: ClientConfig,
+) -> Result<Vec<std.sys.IpAddr>, ResolveError>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let addresses = resolver_host_addresses(endpoint_host, port)?
+    let remote = addresses[0]
+    let raw = resolver_udp_open(remote)?
+    defer resolver_close_raw(raw)
+    let seed = config.entropy_seed_bytes()
+    if seed.len() < RESOLVER_MIN_ENTROPY_BYTES {
+        return .Err(.Tls("DoQ requires at least 32 bytes of client entropy"))
+    }
+    let nonce = config.entropy_nonce_value()
+    let now_unix = now_unix().to_i64()
+    let now_ns = std.sys.Clock.now()
+    let dcid = resolver_quic_cid(seed.view_of(), 0, nonce)
+    let local_cid = resolver_quic_cid(seed.view_of(), 1, nonce)
+    let conn = match QuicConnection.client(
+        now_unix,
+        config,
+        endpoint_host.clone(),
+        remote,
+        dcid.view_of(),
+        local_cid.view_of(),
+        seed,
+        nonce,
+        now_ns,
+    ) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Quic(e.message))
+    }
+    while !conn.is_established() {
+        let _ = resolver_quic_pump(mut conn, raw, remote, now_ns)?
+        if conn.is_established() {
+            break
+        }
+        if resolver_now_after(deadline) {
+            return .Err(.Timeout)
+        }
+        std.sys.Clock.sleep(std.time.nanos(RESOLVER_POLL_SLEEP_NS))
+        now_ns = std.sys.Clock.now()
+    }
+    if conn.alpn_protocol() != .Some("doq") {
+        return .Err(.Quic("DoQ requires ALPN doq"))
+    }
+    let answers = Vec.new<std.sys.IpAddr>()
+    let qtypes: [u16; 2] = [1, 28]
+    for qi in 0..2 {
+        let qtype = qtypes[qi]
+        let query = match build_query(RESOLVER_DOQ_QUERY_ID, host, qtype) {
+            .Ok(value) => value
+            .Err(e) => return .Err(.Wire(e))
+        }
+        let framed = resolver_length_prefix(query.view_of())?
+        let stream_id = match conn.open_bi() {
+            .Ok(value) => value
+            .Err(e) => return .Err(.Quic(e.message))
+        }
+        match conn.stream_write(stream_id, framed.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.Quic(e.message))
+        }
+        match conn.stream_finish(stream_id) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.Quic(e.message))
+        }
+        let response = resolver_doq_read_response(
+            mut conn,
+            raw,
+            remote,
+            stream_id,
+            deadline,
+        )?
+        let parsed = resolver_decode_response(
+            response.view_of(),
+            RESOLVER_DOQ_QUERY_ID,
+            host,
+            qtype,
+            false,
+        )?
+        resolver_push_answers(parsed, mut answers)
+    }
+    now_ns = std.sys.Clock.now()
+    match conn.close(now_ns, true, 0, b"") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let _ = resolver_quic_flush(mut conn, raw, remote, now_ns)
+    resolver_finish_answers(answers)
+}
+
+// ---------------------------------------------------------------------------
+// Shared response decoding and Happy Eyeballs result building.
+// ---------------------------------------------------------------------------
+
+priv fn resolver_decode_response(
+    message: [u8],
+    expected_id: u16,
+    query_name: str,
+    query_type: u16,
+    allow_zero_id: bool,
+) -> Result<DnsAnswers, ResolveError> {
+    match validate_response_shape_id(
+        message,
+        expected_id,
+        query_name,
+        query_type,
+        allow_zero_id,
+    ) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(.Wire(e))
+    }
+    let response_id = (message[0].to_u16() << 8) | message[1].to_u16()
+    let parse_id = if allow_zero_id && response_id == 0 {
+        0u16
+    } else {
+        expected_id
+    }
+    match parse_response(message, parse_id) {
+        .Ok(value) => .Ok(value)
+        .Err(e) => .Err(.Wire(e))
+    }
+}
+
+priv fn resolver_push_answers(parsed: DnsAnswers, mut answers: Vec<std.sys.IpAddr>) {
+    for i in 0..parsed.ipv4.len() {
+        answers.push(std.sys.IpAddr.V4(parsed.ipv4[i]))
+    }
+    for i in 0..parsed.ipv6.len() {
+        answers.push(std.sys.IpAddr.V6(parsed.ipv6[i]))
+    }
+}
+
+priv fn resolver_finish_answers(
+    answers: Vec<std.sys.IpAddr>,
+) -> Result<Vec<std.sys.IpAddr>, ResolveError> {
+    if answers.len() == 0 {
+        return .Err(.NoAddresses)
+    }
+    .Ok(happy_eyeballs_order(answers.view_of()))
+}
+
+// ---------------------------------------------------------------------------
 // Ported unit tests from crates/ae-net/src/dns.rs.
 // ---------------------------------------------------------------------------
 
@@ -652,4 +2089,97 @@ test "dns compression pointer loops are rejected" {
     cycle[5] = 1
     cycle.push_bytes([0xC0, 0x0E, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01])
     assert parse_response(cycle.view_of(), 0x1234) == .Err(DnsError.CompressionLoop)
+}
+
+test "dns resolver endpoint parsing" {
+    let doh = resolver_parse_doh_endpoint("https://dns.example/dns-query")?
+    assert doh.host == "dns.example"
+    assert doh.port == 443
+    assert doh.authority == "dns.example"
+    assert doh.target == "/dns-query"
+    let doh_port = resolver_parse_doh_endpoint("https://127.0.0.1:8443/custom?x=1")?
+    assert doh_port.host == "127.0.0.1"
+    assert doh_port.port == 8443
+    assert doh_port.authority == "127.0.0.1:8443"
+    assert doh_port.target == "/custom?x=1"
+    let doh_default = resolver_parse_doh_endpoint("https://dns.example")?
+    assert doh_default.target == "/dns-query"
+    assert resolver_parse_doh_endpoint("http://dns.example/dns-query").is_err()
+    assert resolver_parse_doh_endpoint("https://user:pass@dns.example/dns-query").is_err()
+    assert resolver_parse_doh_endpoint("").is_err()
+
+    let dot = resolver_parse_host_port("127.0.0.1:8853", 853, "tls", "dot")?
+    assert dot.host == "127.0.0.1"
+    assert dot.port == 8853
+    let dot_scheme = resolver_parse_host_port("tls://resolver.example", 853, "tls", "dot")?
+    assert dot_scheme.host == "resolver.example"
+    assert dot_scheme.port == 853
+    let dot_v6 = resolver_parse_host_port("[::1]:8853", 853, "tls", "dot")?
+    assert dot_v6.host == "::1"
+    assert dot_v6.port == 8853
+    let dot_v6_default = resolver_parse_host_port("::1", 853, "tls", "dot")?
+    assert dot_v6_default.host == "::1"
+    assert dot_v6_default.port == 853
+    let doq = resolver_parse_host_port("quic://dns.example:443", 853, "quic", "doq")?
+    assert doq.host == "dns.example"
+    assert doq.port == 443
+    let doq_default = resolver_parse_host_port("dns.example", 853, "quic", "doq")?
+    assert doq_default.port == 853
+    assert resolver_parse_host_port("quic://dns.example:0", 853, "quic", "doq").is_err()
+    assert resolver_parse_host_port("quic://dns.example:abc", 853, "quic", "doq").is_err()
+    assert resolver_parse_host_port("https://dns.example", 853, "quic", "doq").is_err()
+    assert resolver_parse_host_port("[::1", 853, "quic", "doq").is_err()
+    assert resolver_parse_host_port(":853", 853, "quic", "doq").is_err()
+    let plain = resolver_parse_host_port("udp://127.0.0.1:5353", 53, "dns", "udp")?
+    assert plain.host == "127.0.0.1"
+    assert plain.port == 5353
+    assert resolver_parse_host_port("127.0.0.1", 53, "dns", "udp")?.port == 53
+}
+
+test "dns resolver decoding id and question rules" {
+    let query = build_query(0x1234, "example.com", 1)?
+    let response = query.slice(0, query.len())
+    response[2] = 0x81
+    response[3] = 0x80
+    response[7] = 0x01
+    response.push_bytes([0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04])
+    response.push_bytes([93, 184, 216, 34])
+    assert resolver_decode_response(response.view_of(), 0x1234, "example.com", 1, false).is_ok()
+    assert resolver_decode_response(response.view_of(), 0x1234, "example.com", 1, true).is_ok()
+    assert resolver_decode_response(response.view_of(), 0x1234, "other.com", 1, true).is_err()
+
+    let zero_id = response.slice(0, response.len())
+    zero_id[0] = 0
+    zero_id[1] = 0
+    assert resolver_decode_response(zero_id.view_of(), 0x1234, "example.com", 1, false).is_err()
+    let parsed = resolver_decode_response(zero_id.view_of(), 0x1234, "example.com", 1, true)?
+    assert parsed.ipv4.len() == 1
+    assert parsed.ipv4[0] == std.sys.Ipv4Addr.from_octets([93, 184, 216, 34])
+
+    let doq_query = build_query(0, "example.com", 28)?
+    let doq_response = doq_query.slice(0, doq_query.len())
+    doq_response[2] = 0x81
+    doq_response[3] = 0x80
+    assert resolver_decode_response(doq_response.view_of(), 0, "example.com", 28, false).is_ok()
+    assert zero_id.len() > 2
+}
+
+test "dns resolver length prefix framing" {
+    let query = build_query(7, "example.com", 1)?
+    let framed = resolver_length_prefix(query.view_of())?
+    assert framed.len() == query.len() + 2
+    assert framed[0].to_u16() == ((query.len() >> 8) & 0xFF)
+    assert framed[1].to_u16() == (query.len() & 0xFF)
+    let parsed = resolver_take_length_prefixed(framed.view_of())?
+    assert parsed.1 == framed.len()
+    assert std.slice.eq(parsed.0.view_of(), query.view_of())
+    let zero = dns_test_bytes([0, 0, 1, 2])
+    assert resolver_take_length_prefixed(zero.view_of()).is_err()
+    let truncated = dns_test_bytes([0, 12, 1, 2, 3])
+    assert resolver_take_length_prefixed(truncated.view_of()).is_err()
+    let short = dns_test_bytes([0])
+    assert resolver_take_length_prefixed(short.view_of()).is_err()
+    assert resolver_media_type("application/dns-message") == "application/dns-message"
+    assert resolver_media_type("application/dns-message; charset=binary") == "application/dns-message"
+    assert resolver_media_type(" text/plain ; charset=utf-8") == "text/plain"
 }

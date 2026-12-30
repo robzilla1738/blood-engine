@@ -1,7 +1,11 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **294 tests** (294 passed in `blood test crates/ae-net`).
+coverage, and now runs **304 tests** (304 passed in `blood test crates/ae-net`).
+T105 adds encrypted DNS resolver transports (DoH RFC 8484, DoT RFC 7858, DoQ
+RFC 9250) over the in-crate TLS 1.3/HTTP/1.1 and protected QUIC stacks with
+loopback tests; see the T105 section and remaining gaps below. It remains an
+unaudited, non-production implementation.
 T102 adds the opt-in native macOS Keychain FFI bridge and safe PEM bundle
 provider adapter (no existing tests require `KeychainFfi`), and fixes a T99
 fuzz-reported UTF-8 boundary issue in `x509_dns_matches` for invalid non-ASCII
@@ -406,6 +410,44 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   list-keychains` before/after was unchanged. Live default login-keychain
   operations, ACL prompts, and non-macOS native backends remain unverified.
 
+## Implemented in T105
+
+### Encrypted DNS resolver transports
+- `ResolverTransport` now has real `.DnsOverHttps`, `.DnsOverTls`, and
+  `.DnsOverQuic` variants alongside unchanged `.Plaintext`; `resolve_with`,
+  `resolve_doh`, `resolve_dot`, `resolve_doq`, and `resolve_with_config`
+  expose resolution with endpoint parsing and caller-supplied timeouts.
+- DoH (RFC 8484) sends HTTP/1.1 POST `application/dns-message` over TLS with
+  ALPN `http/1.1` to `https://host[:port]/path` (default port 443, default path
+  `/dns-query`), requires a 2xx response and `application/dns-message`
+  Content-Type, and decodes fixed-length, close-delimited, and chunked bodies
+  through the in-crate HTTP/1.1 codec. It accepts a zero DNS ID in addition to
+  the query ID for DoH responses.
+- DoT (RFC 7858) uses 2-octet length-prefixed DNS messages over TLS with exact
+  ALPN `dot` on port 853 by default (`tls://`/`dot://` accepted).
+- DoQ (RFC 9250) uses the protected `QuicConnection` state machine over a real
+  loopback-capable UDP socket, ALPN `doq`, DNS Message ID 0, one
+  client-initiated bidirectional stream per query, 2-octet length-prefixed
+  messages, stream FIN, reset detection, and bounded deadline polling.
+- `ResolveError` adds `Transport`, `Tls`, `Quic`, `HttpStatus`, `ContentType`,
+  and `Timeout` with `std.Show`; plaintext `resolve` is unchanged.
+- `resolve_with_config` preserves caller TLS verifier/roots and other
+  `ClientConfig` fields while enforcing the selected transport's ALPN token
+  and drawing entropy from `std.sys.Random` only when absent.
+- `dns_loopback_tests.blood` adds loopback tests for DoH/DoT/DoQ success and
+  DoH status/content-type/malformed/truncated/timeout, DoT
+  malformed/truncated/timeout, DoQ malformed/truncated/timeout, plus a pinned
+  verifier test proving `resolve_with_config` honors the caller configuration.
+  Server fixtures are spawned on ephemeral 127.0.0.1 ports using the
+  in-crate test certificate and bounded stalls.
+
+### T105 verification scope
+- In-tree: `blood check crates/ae-net` clean; uncached `blood test crates/ae-net`
+  304 passed / 304 executed; `blood check` workspace clean.
+- Loopback tests only: no external resolver, external network, or interop test
+  was run. DoH/DoT/DoQ loopback servers use the test-only self-signed
+  `TEST_CERT_PEM` fixture and the in-crate TLS/QUIC stacks.
+
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
@@ -469,9 +511,33 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   compatibility building blocks used by direct tests and static loopback test
   servers); no external HTTP/3 interop tests.
 
+### DNS resolver transports
+- No system resolver integration: resolver selection is explicit by endpoint;
+  the OS resolver (`std.sys.Dns.resolve`) is only used to resolve a non-IP,
+  non-`localhost` resolver endpoint hostname. No system trust-store
+  auto-integration; default `client_config` still performs only structural
+  certificate checks, so callers needing authentication must pass
+  `resolve_with_config` with a pinned verifier or roots.
+- No DNSSEC validation, DNS message ID randomization beyond the 16-bit query
+  ID for DoH/DoT (DoQ uses ID 0 per RFC 9250), EDNS(0) options, TSIG, or query
+  retry/fallback beyond returning the final error.
+- DoH implements only HTTP/1.1 POST; no DoH GET, HTTP/2, HTTP/3, HTTP
+  compression (`Content-Encoding`) handling, proxy support, or TLS connection
+  reuse (each query opens a new TLS connection). DoT likewise opens a new TLS
+  connection per query and has no session resumption. DoQ reuses one QUIC
+  connection across A/AAAA queries but has no 0-RTT/resumption, retry tokens,
+  or multi-address failover (the first endpoint address is used).
+- The caller timeout bounds connect, query exchange, and response reads, but
+  the in-crate TLS handshake after TCP connect uses blocking record reads and
+  is not individually bounded by the socket timeout; DoQ handshake polling is
+  bounded by the shared deadline.
+- Only loopback tests exist against the in-crate stacks; there are no external
+  DoH/DoT/DoQ interoperability tests (for example against public resolvers or
+  independent TLS/QUIC implementations). No external network tests were run.
+
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net` (uncached): 294 executed, 294 passed
+- `blood test crates/ae-net` (uncached): 304 executed, 304 passed
 - `blood check` workspace: clean
 - Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
 - `clang -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/ae-net/keychain_bridge.c`: ok (macOS and `-U__APPLE__` stub branch)
