@@ -5,14 +5,18 @@ Blood edition of the Rust fuzz harnesses under `fuzz/fuzz_targets/*.rs` and
 `fuzz` in `blood-engine/workspace.blood`) and every source file shares the
 `fuzz` namespace, so the public entry points are `fuzz.css_parse`,
 `fuzz.html_parse`, `fuzz.ipc_schema_decode`, `fuzz.js_parse`, `fuzz.url_parse`,
-`fuzz.wasm_decode`, the nineteen extended targets `fuzz.codec_image_decode`,
+`fuzz.wasm_decode`, the twenty-nine extended targets `fuzz.codec_image_decode`,
 `fuzz.text_font_linebreak`, `fuzz.encoding_decode`, `fuzz.xml_parse`,
 `fuzz.regex_parse`, `fuzz.shader_parse`, `fuzz.net_tls_x509_decode`,
 `fuzz.net_quic_h3_decode`, `fuzz.css_selector_match`,
 `fuzz.net_http1_h2_decode`, `fuzz.net_mime_cookie_decode`, `fuzz.pdf_extract`,
 `fuzz.webidl_parse`, `fuzz.codec_exif_meta`, `fuzz.text_color_tables`,
 `fuzz.net_proxy_decode`, `fuzz.net_dns_decode`, `fuzz.net_ocsp_crl_decode`,
-`fuzz.pdf_filter_chain`, and the `jit_diff` API/CLI.
+`fuzz.pdf_filter_chain`, `fuzz.codec_bmp_ico_cmyk_gainmap`, `fuzz.text_woff_colrv1`,
+`fuzz.regex_linear_heavy`, `fuzz.idl_parse_validate_generate`, `fuzz.ipc_v6_codec`,
+`fuzz.extensions_manifest_match`, `fuzz.storage_idb_wire`,
+`fuzz.net_tls_ct_crlite_ech`, `fuzz.pdf_render_parse`, `fuzz.css_shape_parse`,
+and the `jit_diff` API/CLI.
 
 The Rust `fuzz/` Cargo workspace remains the authoritative libFuzzer harness
 definition; this Blood package mirrors its totality/invariant checks for the
@@ -60,6 +64,16 @@ accepted results, and has deterministic edge-case tests plus a
 | `fuzz.net_dns_decode(data)` | `ae-net`: `build_query`/`build_query_with_edns` round-trip through `parse_edns` with data-derived EDNS payload/version/DO/options, `dns_extended_rcode` composition, `parse_edns`/`parse_response` over arbitrary bytes (including compression loops), and `doh_request_body`/`doh_get_target` helpers without network calls |
 | `fuzz.net_ocsp_crl_decode(data)` | `ae-net`: `x509_parse_crl`/`x509_parse_ocsp_response` with field invariants, OCSP nonce/freshness/signature/status helpers, PEM block/certificate decoding, atomic `X509RevocationMaterial` add/clear/`refresh_from_pem`/`refresh_from_der` snapshot behavior, `x509_build_ocsp_request`/`_with_nonce`/`_full` and requestorName wrapping for accepted certificates, and civil-time/ECDSA helpers |
 | `fuzz.pdf_filter_chain(data)` | `ae-pdf`: generated single-page PDFs whose content stream is encoded with ASCIIHex, ASCII85, RunLength, stored-zlib Flate, and an ASCIIHex→RunLength chain assert exact extracted text; arbitrary bytes drive data-selected filter names, `/DecodeParms` predictor parameters, filter arrays, malformed filter/DecodeParms shapes, and input-selected truncation through `extract_text` |
+| `fuzz.codec_bmp_ico_cmyk_gainmap(data)` | `ae-codec`: BMP/ICO generation and exact pixel decode, pinned CMYK JPEG and gain-map application, arbitrary `image_sniff`/`decode_image`/`extract_exif_orientation`/`applied_orientation`/`decode_animation`/`extract_gain_map`, orientation inverse, and `fit_within`/`downscale_image` dimension invariants |
+| `fuzz.text_woff_colrv1(data)` | `ae-text`: arbitrary bytes through `decode_woff1_with`/`decode_woff2_with` with bounded decompression; generated WOFF1/WOFF2 containers built from the builtin font must decode to a usable face; COLR v1/CPAL, SVG, and sbix tables wrapped into the builtin SFNT exercise palette, `has_color_glyph`, `svg_glyph`, and `bitmap_glyph` APIs |
+| `fuzz.regex_linear_heavy(data)` | `ae-regex`: hostile nested-quantifier patterns on bounded haystacks for the linear NFA, compiled backtracker, normalized character classes, Unicode properties, lookaround, inline modifiers, and backreferences; `validate`/`compile` agreement and match span/capture invariants over lossy text |
+| `fuzz.idl_parse_validate_generate(data)` | `ae-idl`: lossy text and the pinned `FuzzPing` interface through `parse_file`/`validate`, schema metadata invariants, `generate_vest_specs` map checks, `to_snake_case` lowercasing, and truncated/prefixed fixture error paths; deterministic tests also exercise `generate_rust_modules` under `provide { std.sys.Host }` |
+| `fuzz.ipc_v6_codec(data)` | `ae-ipc-schema`: every generated decoder/trace/encoder across all 15 interfaces and 28 directional groups with input-derived handles (canonical byte/handle round-trip for modern groups, header-suffix round-trip for legacy v1/v5), plus the hand-written legacy bridge, `validate_version_range`, `negotiate_version`, and v1/v5 message round-trips |
+| `fuzz.extensions_manifest_match(data)` | `ae-extensions`: manifest JSON parsing and pinned MV3 manifest, match-pattern parse/match, redirect validation, declarative rule construction and domain filters, storage quotas/isolation, content-script registry planning, and native-message frame/JSON codecs; deterministic tests also exercise `FilterEngine.intercept` and isolated-host runtime messaging |
+| `fuzz.storage_idb_wire(data)` | `ae-storage`: `IdbKey` constructors, `validate`/`encode`/`decode` canonical round-trip and `spec_cmp` ordering agreement, key paths parse/encode/decode, `IdbKeyRange` edges/`single`, arbitrary command/event decode and canonical re-encode round-trip, `encode_events_within` truncation, and generated command/event batches |
+| `fuzz.net_tls_ct_crlite_ech(data)` | `ae-net`: CT `parse_sct_list`/`build_sct_signed_input`/`verify_certificate_transparency`, CRLite `build`/`check`/`encode`/`decode` exact partition and stale/uncovered behavior, ECH config parsing/policy validation/acceptance, and HTTPS SVCB `ech` selection |
+| `fuzz.pdf_render_parse(data)` | `ae-pdf`: `page_count`/`page_display_list`/`render_page` over arbitrary bytes, generated single-page PDFs with input-derived text and path operators, display-list operation/run/item bounds and finiteness, raster size/pixel bounds and out-of-bounds access, and scale validation |
+| `fuzz.css_shape_parse(data)` | `ae-css`: `parse_component_values_str`, `parse_shape_outside`/`parse_shape_margin`, `transpose_shape_outside`/`transpose_corner_radius_tokens`, generated valid `circle`/`ellipse`/`inset`/`polygon`/`path`/`shape` strings, and malformed shape rejection |
 
 ### URL invariants and continuation checks
 
@@ -103,11 +117,11 @@ than left as a gap:
 `*_tests.blood` files hold deterministic tests with representative valid,
 invalid, malformed, invalid-UTF-8, unpaired-surrogate, malformed-WASM,
 malformed-codec/font/XML/shader/TLS/X.509/QUIC/PDF/selector/WebIDL inputs. Each
-of the 26 seeded targets (including `jit_diff`'s tape-driven expression test)
+of the 36 seeded targets (including `jit_diff`'s tape-driven expression test)
 has a `(seed: u64, mut t: std.Tape)` test compatible with `blood test --fuzz`
-(`blood test fuzz --fuzz 8` runs all 26 seeded targets with 8 cases each; the
-75 non-seeded tests are skipped in fuzz mode). The package has 101 tests total
-(7 original targets + 19 extended targets = 26 seeded, plus 75 deterministic
+(`blood test fuzz --fuzz 8` runs all 36 seeded targets with 8 cases each; the
+95 non-seeded tests are skipped in fuzz mode). The package has 131 tests total
+(7 original targets + 29 extended targets = 36 seeded, plus 95 deterministic
 tests).
 
 ### Previously exposed upstream bugs (fixed)
@@ -131,10 +145,11 @@ blood test fuzz --fuzz 8
 
 ## Dependencies
 
-Workspace-internal only: `ae-codec`, `ae-css`, `ae-encoding`, `ae-html`,
-`ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`, `ae-js-syntax`, `ae-js-vm`,
-`ae-net`, `ae-pdf`, `ae-regex`, `ae-shader`, `ae-style`, `ae-text`, `ae-url`,
-`ae-wasm`, `ae-webidl`, `ae-xml`, plus `ae-testing` in `test_deps`.
+Workspace-internal only: `ae-codec`, `ae-css`, `ae-encoding`, `ae-extensions`,
+`ae-html`, `ae-idl`, `ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`, `ae-js-syntax`,
+`ae-js-vm`, `ae-net`, `ae-pdf`, `ae-regex`, `ae-shader`, `ae-storage`,
+`ae-style`, `ae-text`, `ae-url`, `ae-wasm`, `ae-webidl`, `ae-xml`, plus
+`ae-testing` in `test_deps`.
 
 `ae-testing` is declared in `test_deps`, and the IPC target module
 (`ipc_schema_decode.blood`) is in the manifest's `tests` `.Test` batch, because
