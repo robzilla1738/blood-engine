@@ -1,7 +1,11 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **349 tests** (349 passed in `blood test crates/ae-net`).
+coverage, and now runs **358 tests** (358 passed in `blood test crates/ae-net`).
+T130 adds `https://` (TLS) proxy support: HTTPS proxy URL parsing/default port
+443, TLS 1.3 connection to the proxy with proxy-host SNI, HTTP CONNECT over
+that TLS tunnel for both plain HTTP and HTTPS targets, and nested TLS-in-TLS
+for HTTPS targets, with loopback tests (see the T130 section below).
 T127 adds SOCKS5 proxy transport support (RFC 1928/1929 no-auth and
 username/password auth over CONNECT tunnels for plain HTTP, HTTPS, and DoH),
 `socks5://`/`socks5h://` proxy URL parsing, and IPv4 CIDR / port-wildcard bypass
@@ -725,6 +729,51 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   units; CIDR/port-wildcard bypass units; and DoH over SOCKS5 (two queries
   over two tunnels). All loopback only; no external network.
 
+## Implemented in T130
+
+### HTTPS (TLS) proxy transport
+- `proxy.blood` adds `ProxyConfig.HttpsConnect { host, port }`,
+  `ProxySettings.https(host, port)`, and `ProxySettings.from_url` support for
+  `https://[user[:pass]@]host[:port]` (default port 443, percent-decoded
+  userinfo, IPv6 bracket support). `identity()` returns an `https://` identity
+  including endpoint, username, and hashed credentials (never the plaintext
+  password), so pooled connections and redirects isolate HTTPS proxies from
+  HTTP/SOCKS5/direct connections.
+- `tls.blood` adds an internal record-wire abstraction (`TlsWire`, raw or
+  nested inside an established outer `ClientTlsStream`) and a public
+  `ClientConnection.complete_io_nested` helper that runs a TLS 1.3 client
+  handshake inside an existing outer client TLS stream (TLS-in-TLS), reusing
+  the same handshake/record logic as the raw path. The raw `complete_io` /
+  `complete_io_with_early_data` behavior is unchanged.
+- `HttpClient` dials an `https://` proxy by opening TCP to the proxy and
+  completing a TLS 1.3 handshake to the proxy host (SNI proxy host, ALPN
+  forced to `http/1.1`, dedicated entropy nonce, using the client's configured
+  TLS verifier/roots and entropy), sends `CONNECT target:port HTTP/1.1` with
+  `Host` and optional `Proxy-Authorization: Basic ...` over that TLS stream,
+  and parses the response (1xx skipped, non-2xx including 407 ->
+  `ClientError.Proxy(ProxyError.HttpStatus)`, early EOF/partial head ->
+  `MalformedResponse`, stall -> `Timeout(Connect)`). Both plain HTTP and HTTPS
+  targets use CONNECT through a TLS proxy; HTTPS targets then run the nested
+  TLS 1.3 handshake to the target inside the tunnel, while plain HTTP targets
+  send origin-form requests directly over the proxy TLS stream. HTTP/3/Alt-Svc
+  are bypassed when a proxy is active as before.
+- `Transport` tracks an optional outer TLS stream (`tls_outer`) alongside the
+  endpoint/proxy TLS stream (`tls_conn`) and shuttles application records
+  through both layers for nested TLS writes, reads, pending KeyUpdate/alerts,
+  and close_notify. Pool keys, bypass, redirects, and `ResolverOptions.doh_proxy`
+  use the same proxy selection path; DoH over an HTTPS proxy is loopback-tested.
+- Loopback tests (`proxy_tests.blood`, `proxy_test_server.blood`,
+  `dns_loopback_tests.blood`, `proxy.blood`) add a TLS proxy harness
+  (`pt_start_https_proxy`) and TLS raw response server (`pt_start_https_raw`)
+  using the existing test certificate fixture, covering: HTTPS proxy CONNECT
+  tunnel to a plain HTTP origin with origin-form target; HTTPS proxy CONNECT
+  tunnel to an HTTPS origin with nested TLS and Basic proxy auth; 407 typed
+  rejection; upstream 502 typed rejection; malformed partial CONNECT response;
+  stalled CONNECT timeout; bypass direct fetch; redirect recomputing proxy per
+  hop; proxied/direct pool separation; DoH over an authenticated HTTPS proxy
+  (two queries over two tunnels); and `https://` URL/identity units. All
+  loopback only.
+
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
@@ -828,14 +877,19 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   `host:*`/`*:port` bypass rules. HTTP/3/QUIC through a proxy
   (MASQUE/CONNECT-UDP) is not implemented and DoH with `doh_proxy` still falls
   back to the TCP CONNECT path with `h2`/`http/1.1`, bypassing the custom
-  HTTP/1.1 DoH `doh_resume` path. Proxy transport supports only HTTP (not
-  `https://`) proxy URLs, only HTTP Basic proxy auth for HTTP proxies (no
-  Digest/NTLM/Negotiate), and only SOCKS5 CONNECT with no-auth or
-  username/password auth (no GSSAPI, BIND, or UDP ASSOCIATE); CIDR bypass
-  supports IPv4 only (no IPv6 CIDR). There is no PAC fetching or in-client
-  `PacEvaluator` invocation (only `ProxySettings.from_pac_result` parsing of a
-  host-provided result). DoT, DoQ, and plaintext resolver transports have no
-  proxy option. Plain HTTP proxy 407 responses are returned
+  HTTP/1.1 DoH `doh_resume` path. Proxy transport supports HTTP and HTTPS
+  (`https://`, TLS to the proxy with CONNECT) proxy URLs, only HTTP Basic proxy
+  auth for HTTP/HTTPS proxies (no Digest/NTLM/Negotiate), and only SOCKS5
+  CONNECT with no-auth or username/password auth (no GSSAPI, BIND, or UDP
+  ASSOCIATE); CIDR bypass supports IPv4 only (no IPv6 CIDR). There is no PAC
+  fetching or in-client `PacEvaluator` invocation (only
+  `ProxySettings.from_pac_result` parsing of a host-provided result). DoT, DoQ,
+  and plaintext resolver transports have no proxy option. HTTPS proxy TLS uses
+  the `HttpClient` client TLS configuration (same verifier/roots/entropy) with
+  no separate proxy trust configuration, forces ALPN `http/1.1` to the proxy,
+  and does not use proxy TLS session resumption or 0-RTT over the nested tunnel;
+  nested TLS target early data is not attempted (requests are resent over
+  1-RTT). Plain HTTP proxy 407 responses are returned
   as normal HTTP responses with status 407; only CONNECT non-2xx statuses are
   surfaced as `ClientError.Proxy(ProxyError.HttpStatus)`. The direct HTTP/1.1
   DoH path still opens a new TLS connection per query. DoH `Content-Encoding`
@@ -863,8 +917,8 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net` (uncached): 349 executed, 349 passed
-- `blood lint crates/ae-net`: 0 warnings, 0 errors (advice findings only)
+- `blood test crates/ae-net` (uncached): 358 executed, 358 passed
+- `blood lint crates/ae-net`: 0 warnings, 0 errors (12 advice findings, unchanged baseline)
 - `blood check` workspace: clean
 - Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
 - `clang -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/ae-net/keychain_bridge.c`: ok (macOS and `-U__APPLE__` stub branch)

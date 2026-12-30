@@ -319,12 +319,16 @@ pub struct FetchResponse {
     pub redirected: bool
 }
 
-/// One pooled transport: plaintext or encrypted TLS stream over a raw socket
-/// descriptor. TLS transports retain the negotiated record session.
+/// One pooled transport over a raw socket descriptor. `tls_conn` carries the
+/// endpoint TLS stream (or, for plain HTTP through an HTTPS proxy, the proxy
+/// TLS stream); `tls_outer` carries the outer proxy TLS stream when the
+/// endpoint TLS stream is nested inside it (TLS-in-TLS). `tls` records whether
+/// the logical request scheme is `https`.
 pub struct Transport {
     priv raw: i32
     priv tls: bool
     priv tls_conn: Option<ClientTlsStream>
+    priv tls_outer: Option<ClientTlsStream>
 }
 
 /// Pooled connection state (opaque; internals are crate-private).
@@ -566,8 +570,12 @@ pub fn HttpClient.with_http3(move client: HttpClient, enabled: bool) -> HttpClie
 }
 
 /// Configures an HTTP proxy for subsequent fetches. Requests whose host
-/// matches a bypass rule connect directly; TLS requests tunnel via HTTP
-/// CONNECT; plain HTTP requests use absolute-form request targets.
+/// matches a bypass rule connect directly. Plain `http://` proxies tunnel TLS
+/// requests via HTTP CONNECT and forward plain HTTP requests with absolute-form
+/// request targets. `https://` (TLS) proxies always open TLS to the proxy and
+/// send CONNECT for both plain HTTP and HTTPS targets; HTTPS targets then run
+/// a nested TLS handshake inside the tunnel (TLS-in-TLS). SOCKS5 proxies tunnel
+/// all requests via RFC 1928 CONNECT.
 pub fn HttpClient.with_proxy(move client: HttpClient, proxy: ProxySettings) -> HttpClient {
     let is_direct = match proxy.config.clone() {
         .Direct => true
@@ -581,7 +589,8 @@ pub fn HttpClient.with_proxy(move client: HttpClient, proxy: ProxySettings) -> H
     client
 }
 
-/// Parses an `http://[user[:pass]@]host[:port]` or
+/// Parses an `http://[user[:pass]@]host[:port]`,
+/// `https://[user[:pass]@]host[:port]`, or
 /// `socks5://`/`socks5h://[user[:pass]@]host[:port]` proxy URL and installs it.
 ///
 /// # Errors
@@ -1150,6 +1159,7 @@ priv fn HttpClient.fetch_once(
             match settings.config.clone() {
                 .Direct => .None
                 .HttpConnect { .. } => settings.identity(),
+                .HttpsConnect { .. } => settings.identity(),
                 .Socks5 { .. } => settings.identity(),
             }
         }
@@ -1382,6 +1392,7 @@ priv fn HttpClient.round_trip(
     let plain_http_proxy = match proxy.clone() {
         .Some(settings) => match settings.config.clone() {
             .HttpConnect { .. } => !secure,
+            .HttpsConnect { .. } => false,
             _ => false,
         }
         .None => false,
@@ -2144,6 +2155,243 @@ priv fn HttpClient.connect_http_proxy_tunnel(
     .Ok(raw)
 }
 
+/// Opens a TCP connection to an HTTPS proxy and performs a TLS 1.3 handshake
+/// to the proxy host (SNI `proxy_host`, ALPN `http/1.1`) using the caller's
+/// configured TLS verifier/entropy (with a dedicated entropy nonce).
+///
+/// Spec: RFC 9110 §9.3.6; RFC 8446 §4.
+priv fn HttpClient.connect_https_proxy_tls(
+    client: HttpClient,
+    proxy_host: str,
+    proxy_port: u16,
+    deadline: Option<u64>,
+    mut proxy_tls_config: ClientConfig,
+) -> Result<(i32, ClientTlsStream), ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let proxy_authority = proxy_format_authority(proxy_host, proxy_port)
+    let raw = client.connect(proxy_host, proxy_authority, proxy_port, deadline)?
+    let name = match server_name(proxy_host) {
+        .Ok(value) => value
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Tls(e))
+        }
+    }
+    let alpn = Vec.new<str>()
+    alpn.push(ALPN_HTTP11.clone())
+    proxy_tls_config.alpn_protocols = alpn
+    let conn = match ClientConnection.new(proxy_tls_config, name) {
+        .Ok(value) => value
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Tls(e))
+        }
+    }
+    let fd = std.os.from_raw(raw)
+    let outcome = ClientConnection.complete_io(mut conn, fd)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => {}
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Tls(.Rustls(e)))
+        }
+    }
+    let stream = match conn.into_tls_stream() {
+        .Ok(value) => value
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Tls(.Rustls(e)))
+        }
+    }
+    .Ok((raw, stream))
+}
+
+priv fn client_proxy_tls_write_all(
+    raw: i32,
+    mut stream: ClientTlsStream,
+    bytes: [u8],
+    deadline: Option<u64>,
+) -> Result<(), ClientError> needs { std.sys.Net, std.sys.Clock } {
+    let pending = stream.take_pending()
+    if pending.len() > 0 {
+        match client_write_all(raw, pending.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Connect, deadline))
+        }
+    }
+    let sealed = match stream.seal_application_data(bytes) {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Tls(.Rustls(e)))
+    }
+    if sealed.len() > 0 {
+        match client_write_all(raw, sealed.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Connect, deadline))
+        }
+    }
+    .Ok(())
+}
+
+priv fn client_proxy_read_tls_head(
+    raw: i32,
+    mut stream: ClientTlsStream,
+    read_deadline: u64,
+    total_deadline: Option<u64>,
+) -> Result<Vec<u8>, ClientError> needs { std.sys.Net, std.sys.Clock } {
+    let buf = Vec.new<u8>()
+    let max: u64 = 16 * 1024
+    let done = false
+    while !done {
+        while stream.has_plaintext() && !done {
+            let byte = stream.take_plaintext(1)
+            if byte.len() == 0 {
+                break
+            }
+            buf.push(byte[0])
+            let n = buf.len()
+            if n > max {
+                return .Err(.Proxy(.MalformedResponse))
+            }
+            if n >= 4
+                && buf[n - 4] == '\r'
+                && buf[n - 3] == '\n'
+                && buf[n - 2] == '\r'
+                && buf[n - 1] == '\n'
+            {
+                done = true
+            }
+        }
+        if done {
+            break
+        }
+        if stream.peer_closed() {
+            return .Err(.Proxy(.MalformedResponse))
+        }
+        let now = std.sys.Clock.now()
+        if now >= read_deadline {
+            return .Err(.Timeout(expired_stage(TimeoutStage.Connect, total_deadline)))
+        }
+        let remaining = read_deadline - now
+        let chunk = match client_read_chunk(raw, 16_384, remaining) {
+            .Ok(value) => value
+            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Connect, total_deadline))
+        }
+        if chunk.len() == 0 {
+            return .Err(.Proxy(.MalformedResponse))
+        }
+        match stream.receive_ciphertext(chunk.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.Tls(.Rustls(e)))
+        }
+        let outgoing = stream.take_pending()
+        if outgoing.len() > 0 {
+            match client_write_all(raw, outgoing.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(io_to_client(e, TimeoutStage.Connect, total_deadline))
+            }
+        }
+    }
+    .Ok(buf)
+}
+
+/// Establishes an HTTP CONNECT tunnel to `target_host:target_port` over a TLS
+/// connection to an HTTPS proxy. Returns the raw socket and the established
+/// proxy TLS stream. Both plain HTTP and HTTPS targets use CONNECT through a
+/// TLS proxy; HTTPS targets additionally run a nested TLS handshake.
+///
+/// Spec: RFC 9110 §9.3.6.
+priv fn HttpClient.connect_https_proxy_tunnel(
+    client: HttpClient,
+    target_host: str,
+    target_port: u16,
+    proxy_host: str,
+    proxy_port: u16,
+    settings: ProxySettings,
+    deadline: Option<u64>,
+    mut proxy_tls_config: ClientConfig,
+) -> Result<(i32, ClientTlsStream), ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let dialed = client.connect_https_proxy_tls(proxy_host, proxy_port, deadline, mut proxy_tls_config)?
+    let raw = dialed.0
+    let mut_stream = dialed.1
+    let extra = Vec.new<(str, str)>()
+    match settings.basic_authorization() {
+        .Ok(.Some(value)) => extra.push(("Proxy-Authorization", value)),
+        .Ok(.None) => {}
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Proxy(e))
+        }
+    }
+    let connect_host = proxy_authority_host(target_host)
+    let request = match connect_request(connect_host, target_port, extra) {
+        .Ok(value) => value
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Proxy(e))
+        }
+    }
+    match client_raw_set_nonblocking(raw, true) {
+        .Ok(_) => {}
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Transport(e.kind.message()))
+        }
+    }
+    match client_proxy_tls_write_all(raw, mut mut_stream, request.view_of(), deadline) {
+        .Ok(_) => {}
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(e)
+        }
+    }
+    let budget = match stage_budget(client.timeouts.connect, deadline) {
+        .Ok(value) => value
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(e)
+        }
+    }
+    let budget_ns: u64 = if budget.ns <= 0 { 1 } else { budget.ns.to_u64() }
+    let read_deadline = client_sat_add(std.sys.Clock.now(), budget_ns)
+    let accepted = false
+    while !accepted {
+        let head = match client_proxy_read_tls_head(raw, mut mut_stream, read_deadline, deadline) {
+            .Ok(value) => value
+            .Err(e) => {
+                client_raw_close(raw)
+                return .Err(e)
+            }
+        }
+        let parsed = match parse_response_head(head.view_of()) {
+            .Ok(.Some(pair)) => pair.0
+            .Ok(.None) => {
+                client_raw_close(raw)
+                return .Err(.Proxy(.MalformedResponse))
+            }
+            .Err(_) => {
+                client_raw_close(raw)
+                return .Err(.Proxy(.MalformedResponse))
+            }
+        }
+        if parsed.status >= 100 && parsed.status <= 199 && parsed.status != 101 {
+            continue
+        }
+        if parsed.status < 200 || parsed.status > 299 {
+            client_raw_close(raw)
+            return .Err(.Proxy(.HttpStatus(parsed.status)))
+        }
+        accepted = true
+    }
+    match client_raw_set_nonblocking(raw, false) {
+        .Ok(_) => {}
+        .Err(e) => {
+            client_raw_close(raw)
+            return .Err(.Transport(e.kind.message()))
+        }
+    }
+    .Ok((raw, mut_stream))
+}
+
 priv fn HttpClient.dial(
     mut client: HttpClient,
     host: str,
@@ -2178,6 +2426,127 @@ priv fn HttpClient.dial(
                         client.connect(proxy_host, proxy_authority, proxy_port, deadline)?
                     }
                 }
+                .HttpsConnect { host: proxy_host, port: proxy_port } => {
+                    let proxy_nonce = client.tls_nonce
+                    client.tls_nonce += 1
+                    let proxy_cfg = client.tls_config.clone()
+                        .with_entropy_nonce(proxy_nonce)
+                        .without_session_ticket()
+                    let tunneled = client.connect_https_proxy_tunnel(
+                        host,
+                        port,
+                        proxy_host,
+                        proxy_port,
+                        settings,
+                        deadline,
+                        mut proxy_cfg,
+                    )?
+                    let raw_proxy = tunneled.0
+                    let outer = tunneled.1
+                    if !secure {
+                        match client_raw_set_nonblocking(raw_proxy, true) {
+                            .Ok(_) => {}
+                            .Err(e) => {
+                                client_raw_close(raw_proxy)
+                                return .Err(.Transport(e.kind.message()))
+                            }
+                        }
+                        return .Ok((
+                            Transport {
+                                raw: raw_proxy
+                                tls: false
+                                tls_conn: .Some(outer)
+                                tls_outer: .None
+                            },
+                            NegotiatedProtocol.Http11,
+                            false,
+                            false,
+                        ))
+                    }
+                    let name = match server_name(host) {
+                        .Ok(value) => value
+                        .Err(e) => {
+                            client_raw_close(raw_proxy)
+                            return .Err(.Tls(e))
+                        }
+                    }
+                    let nonce = client.tls_nonce
+                    client.tls_nonce += 1
+                    let mut_tls_config = client.tls_config.clone()
+                        .with_entropy_nonce(nonce)
+                        .without_session_ticket()
+                    let filtered = Vec.new<str>()
+                    for i in 0..mut_tls_config.alpn_protocols.len() {
+                        let token = mut_tls_config.alpn_protocols[i].clone()
+                        if token != "h3" {
+                            filtered.push(token)
+                        }
+                    }
+                    if filtered.len() == 0 {
+                        filtered.push(ALPN_HTTP11.clone())
+                    }
+                    mut_tls_config.alpn_protocols = filtered
+                    match ticket {
+                        .Some(value) => {
+                            mut_tls_config = mut_tls_config.with_session_ticket(value)
+                        }
+                        .None => {}
+                    }
+                    let conn = match ClientConnection.new(mut_tls_config, name) {
+                        .Ok(value) => value
+                        .Err(e) => {
+                            client_raw_close(raw_proxy)
+                            return .Err(.Tls(e))
+                        }
+                    }
+                    let fd = std.os.from_raw(raw_proxy)
+                    let nested = ClientConnection.complete_io_nested(mut conn, outer, fd)
+                    let _ = std.os.into_raw(fd)
+                    let outer_back = match nested {
+                        .Ok(value) => value
+                        .Err(e) => {
+                            client_raw_close(raw_proxy)
+                            return .Err(.Tls(.Rustls(e)))
+                        }
+                    }
+                    if conn.psk_selected() {
+                        client.tls_resumptions += 1
+                    }
+                    if conn.early_data_offered() {
+                        client.tls_early_data_offered += 1
+                    }
+                    match client_raw_set_nonblocking(raw_proxy, true) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            client_raw_close(raw_proxy)
+                            return .Err(.Transport(e.kind.message()))
+                        }
+                    }
+                    let protocol = if conn.alpn_token() == "h2" {
+                        NegotiatedProtocol.Http2
+                    } else {
+                        NegotiatedProtocol.Http11
+                    }
+                    let psk_selected = conn.psk_selected()
+                    let stream = match conn.into_tls_stream() {
+                        .Ok(value) => value
+                        .Err(e) => {
+                            client_raw_close(raw_proxy)
+                            return .Err(.Tls(.Rustls(e)))
+                        }
+                    }
+                    return .Ok((
+                        Transport {
+                            raw: raw_proxy
+                            tls: true
+                            tls_conn: .Some(stream)
+                            tls_outer: .Some(outer_back)
+                        },
+                        protocol,
+                        false,
+                        psk_selected,
+                    ))
+                }
                 .Direct => client.connect(host, authority, port, deadline)?
                 .Socks5 { host: proxy_host, port: proxy_port } => {
                     client.connect_socks5_tunnel(
@@ -2202,7 +2571,7 @@ priv fn HttpClient.dial(
             }
         }
         return .Ok((
-            Transport { raw: raw, tls: false, tls_conn: .None },
+            Transport { raw: raw, tls: false, tls_conn: .None, tls_outer: .None },
             NegotiatedProtocol.Http11,
             false,
             false,
@@ -2306,7 +2675,7 @@ priv fn HttpClient.dial(
         }
     }
     .Ok((
-        Transport { raw: raw, tls: true, tls_conn: .Some(stream) },
+        Transport { raw: raw, tls: true, tls_conn: .Some(stream), tls_outer: .None },
         protocol,
         early_sent > 0 && early_accepted,
         psk_selected,
@@ -2998,37 +3367,146 @@ priv fn client_transport_write_all(
     bytes: [u8],
     deadline: Option<u64>,
 ) -> Result<(), ClientError> needs { std.sys.Net, std.sys.Clock } {
-    if !transport.tls {
+    if transport.tls_conn.is_none() {
         match client_write_all(transport.raw, bytes) {
             .Ok(_) => return .Ok(())
             .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
         }
     }
+    let mut_outer_opt = std.mem.take(mut transport.tls_outer)
     let conn_opt = std.mem.take(mut transport.tls_conn)
     let conn = match conn_opt {
         .Some(value) => value
-        .None => return .Err(.Transport("missing TLS session"))
+        .None => {
+            transport.tls_outer = mut_outer_opt
+            return .Err(.Transport("missing TLS session"))
+        }
     }
     let pending = conn.take_pending()
     let sealed_result = conn.seal_application_data(bytes)
     transport.tls_conn = .Some(conn)
     let sealed = match sealed_result {
         .Ok(value) => value
-        .Err(e) => return .Err(.Tls(.Rustls(e)))
-    }
-    if pending.len() > 0 {
-        match client_write_all(transport.raw, pending.view_of()) {
-            .Ok(_) => {}
-            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+        .Err(e) => {
+            transport.tls_outer = mut_outer_opt
+            return .Err(.Tls(.Rustls(e)))
         }
     }
-    if sealed.len() > 0 {
-        match client_write_all(transport.raw, sealed.view_of()) {
-            .Ok(_) => {}
-            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+    let payload = Vec.new<u8>()
+    payload.push_bytes(pending.view_of())
+    payload.push_bytes(sealed.view_of())
+    if payload.len() == 0 {
+        transport.tls_outer = mut_outer_opt
+        return .Ok(())
+    }
+    match mut_outer_opt {
+        .Some(outer) => {
+            let mut_outer = outer
+            let outer_pending = mut_outer.take_pending()
+            if outer_pending.len() > 0 {
+                match client_write_all(transport.raw, outer_pending.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        transport.tls_outer = .Some(mut_outer)
+                        return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+                    }
+                }
+            }
+            let outer_sealed_result = mut_outer.seal_application_data(payload.view_of())
+            transport.tls_outer = .Some(mut_outer)
+            let outer_sealed = match outer_sealed_result {
+                .Ok(value) => value
+                .Err(e) => return .Err(.Tls(.Rustls(e)))
+            }
+            if outer_sealed.len() > 0 {
+                match client_write_all(transport.raw, outer_sealed.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+                }
+            }
+        }
+        .None => {
+            match client_write_all(transport.raw, payload.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+            }
         }
     }
     .Ok(())
+}
+
+priv fn client_nested_tls_read_loop(
+    raw: i32,
+    mut inner: ClientTlsStream,
+    mut outer: ClientTlsStream,
+    want: u64,
+    timeout_ns: u64,
+    deadline: Option<u64>,
+) -> Result<Vec<u8>, ClientError> needs { std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let read_deadline = client_sat_add(start, timeout_ns)
+    loop {
+        if inner.has_plaintext() {
+            return .Ok(inner.take_plaintext(want))
+        }
+        if inner.peer_closed() {
+            return .Ok(Vec.new<u8>())
+        }
+        if outer.peer_closed() {
+            return .Ok(Vec.new<u8>())
+        }
+        let now = std.sys.Clock.now()
+        if now >= read_deadline {
+            return .Err(.Timeout(expired_stage(TimeoutStage.Read, deadline)))
+        }
+        let remaining = read_deadline - now
+        let chunk = match client_read_chunk(raw, 16_384, remaining) {
+            .Ok(value) => value
+            .Err(e) => return .Err(io_to_client(e, TimeoutStage.Read, deadline))
+        }
+        if chunk.len() == 0 {
+            return .Ok(Vec.new<u8>())
+        }
+        match outer.receive_ciphertext(chunk.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.Tls(.Rustls(e)))
+        }
+        let outer_pending = outer.take_pending()
+        if outer_pending.len() > 0 {
+            match client_write_all(raw, outer_pending.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+            }
+        }
+        let plain = outer.take_plaintext(16_384)
+        if plain.len() == 0 {
+            continue
+        }
+        match inner.receive_ciphertext(plain.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.Tls(.Rustls(e)))
+        }
+        let inner_pending = inner.take_pending()
+        if inner_pending.len() > 0 {
+            let op = outer.take_pending()
+            if op.len() > 0 {
+                match client_write_all(raw, op.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+                }
+            }
+            let sealed_outer = match outer.seal_application_data(inner_pending.view_of()) {
+                .Ok(value) => value
+                .Err(e) => return .Err(.Tls(.Rustls(e)))
+            }
+            if sealed_outer.len() > 0 {
+                match client_write_all(raw, sealed_outer.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(io_to_client(e, TimeoutStage.Write, deadline))
+                }
+            }
+        }
+    }
 }
 
 priv fn client_transport_read_some(
@@ -3039,39 +3517,89 @@ priv fn client_transport_read_some(
 ) -> Result<Vec<u8>, ClientError> needs { std.sys.Net, std.sys.Clock } {
     let budget = stage_budget(timeouts.read, deadline)?
     let ns: u64 = if budget.ns <= 0 { 1_000_000 } else { budget.ns.to_u64() }
-    if !transport.tls {
+    if transport.tls_conn.is_none() {
         return match client_read_chunk(transport.raw, want, ns) {
             .Ok(chunk) => .Ok(chunk)
             .Err(e) => .Err(io_to_client(e, TimeoutStage.Read, deadline))
         }
     }
+    let outer_opt = std.mem.take(mut transport.tls_outer)
     let conn_opt = std.mem.take(mut transport.tls_conn)
     let conn = match conn_opt {
         .Some(value) => value
-        .None => return .Err(.Transport("missing TLS session"))
+        .None => {
+            transport.tls_outer = outer_opt
+            return .Err(.Transport("missing TLS session"))
+        }
     }
-    let outcome = client_tls_read_loop(transport.raw, mut conn, want, ns, deadline)
-    transport.tls_conn = .Some(conn)
-    outcome
+    match outer_opt {
+        .Some(outer) => {
+            let mut_outer = outer
+            let outcome = client_nested_tls_read_loop(
+                transport.raw,
+                mut conn,
+                mut mut_outer,
+                want,
+                ns,
+                deadline,
+            )
+            transport.tls_conn = .Some(conn)
+            transport.tls_outer = .Some(mut_outer)
+            outcome
+        }
+        .None => {
+            let outcome = client_tls_read_loop(transport.raw, mut conn, want, ns, deadline)
+            transport.tls_conn = .Some(conn)
+            outcome
+        }
+    }
 }
 
 priv fn client_transport_close(mut transport: Transport) needs { std.sys.Net } {
-    if transport.tls {
+    if transport.tls_conn.is_some() {
+        let outer_opt = std.mem.take(mut transport.tls_outer)
         let conn_opt = std.mem.take(mut transport.tls_conn)
         match conn_opt {
             .Some(conn) => {
-                match conn.seal_close_notify() {
+                let mut_conn = conn
+                match mut_conn.seal_close_notify() {
                     .Ok(record) => {
                         if record.len() > 0 {
-                            match client_write_all(transport.raw, record.view_of()) {
-                                .Ok(_) => {}
-                                .Err(_) => {}
+                            match outer_opt {
+                                .Some(outer) => {
+                                    let mut_outer = outer
+                                    let outer_pending = mut_outer.take_pending()
+                                    if outer_pending.len() > 0 {
+                                        match client_write_all(transport.raw, outer_pending.view_of()) {
+                                            .Ok(_) => {}
+                                            .Err(_) => {}
+                                        }
+                                    }
+                                    match mut_outer.seal_application_data(record.view_of()) {
+                                        .Ok(outer_record) => {
+                                            if outer_record.len() > 0 {
+                                                match client_write_all(transport.raw, outer_record.view_of()) {
+                                                    .Ok(_) => {}
+                                                    .Err(_) => {}
+                                                }
+                                            }
+                                        }
+                                        .Err(_) => {}
+                                    }
+                                    transport.tls_outer = .Some(mut_outer)
+                                }
+                                .None => {
+                                    match client_write_all(transport.raw, record.view_of()) {
+                                        .Ok(_) => {}
+                                        .Err(_) => {}
+                                    }
+                                }
                             }
                         }
                     }
                     .Err(_) => {}
                 }
-                transport.tls_conn = .Some(conn)
+                transport.tls_conn = .Some(mut_conn)
             }
             .None => {}
         }
