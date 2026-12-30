@@ -1,0 +1,527 @@
+// Segmented checksummed write-ahead log (`wal-{segment:016x}.log`).
+//
+// Each frame carries one committed transaction's write set only, tagged with
+// `store_id` and monotonic `revision`, sealed with CRC32C. A truncated or
+// checksum-mismatched tail frame stops replay and is truncated cleanly.
+
+namespace ae.storage.kv
+
+priv const FRAME_MAGIC: [u8; 4] = [65, 69, 87, 50]
+priv const FRAME_HEADER_LEN: u64 = 24
+priv const OP_DELETE: u8 = 0
+priv const OP_PUT_INLINE: u8 = 1
+priv const OP_PUT_BLOB: u8 = 2
+
+/// One durable mutation recorded inside a WAL frame.
+priv enum WalOp {
+    Delete(Vec<u8>)
+    PutInline(Vec<u8>, Vec<u8>)
+    PutBlob(Vec<u8>, BlobRef)
+}
+
+/// Decoded WAL frame for a single revision.
+priv struct WalFrame {
+    priv revision: u64
+    priv ops: Vec<WalOp>
+}
+
+/// Append-only segmented WAL writer. The active segment is opened per append
+/// so the writer owns no linear descriptor.
+priv struct WalWriter {
+    priv dir: str
+    priv store_id: u64
+    priv segment_id: u64
+    priv segment_max_bytes: u64
+    priv len: u64
+    priv scratch: Vec<u8>
+}
+
+pub fn WalWriter.open_segment(
+    dir: str,
+    store_id: u64,
+    segment_id: u64,
+    segment_max_bytes: u64,
+) -> Result<WalWriter, KvError> needs { std.sys.Fs } {
+    let path = segment_path(dir, segment_id)
+    let exists = fs_exists(path)?
+    if !exists {
+        fs_create_empty(path)?
+    }
+    let len = fs_stat_len(path)?
+    let max_bytes = if segment_max_bytes < 4_096 {
+        4_096
+    } else {
+        segment_max_bytes
+    }
+    .Ok(WalWriter {
+        dir: dir.clone()
+        store_id: store_id
+        segment_id: segment_id
+        segment_max_bytes: max_bytes
+        len: len
+        scratch: Vec.with_capacity<u8>(1_024)
+    })
+}
+
+pub fn WalWriter.segment_id(writer: WalWriter) -> u64 {
+    writer.segment_id
+}
+
+pub fn WalWriter.clear_batch(mut writer: WalWriter) {
+    writer.scratch.clear()
+}
+
+pub fn WalWriter.reserve_batch(mut writer: WalWriter, additional: u64) {
+    writer.scratch.reserve(additional)
+}
+
+pub fn WalWriter.encode_into_batch(
+    mut writer: WalWriter,
+    revision: u64,
+    ops: [WalOp],
+) -> Result<(), KvError> {
+    let start = writer.scratch.len()
+    writer.scratch.push_bytes(FRAME_MAGIC)
+    writer.scratch.push_u64_le(writer.store_id)
+    writer.scratch.push_u64_le(revision)
+    let len_pos = writer.scratch.len()
+    writer.scratch.push_u32_le(0)
+    if ops.len() > std.u32.MAX.to_u64() {
+        return .Err(KvError.LengthOverflow)
+    }
+    writer.scratch.push_u32_le(ops.len().to_u32())
+    for op in ops {
+        match op {
+            .Delete(key) => {
+                writer.scratch.push_byte(OP_DELETE)
+                write_bytes(mut writer.scratch, key.view_of())?
+            }
+            .PutInline(key, value) => {
+                writer.scratch.push_byte(OP_PUT_INLINE)
+                write_bytes(mut writer.scratch, key.view_of())?
+                write_bytes(mut writer.scratch, value.view_of())?
+            }
+            .PutBlob(key, blob_ref) => {
+                writer.scratch.push_byte(OP_PUT_BLOB)
+                write_bytes(mut writer.scratch, key.view_of())?
+                let encoded = BlobRef.encode(blob_ref)
+                writer.scratch.push_bytes(encoded.view_of())
+            }
+        }
+    }
+    let payload_start = start + FRAME_HEADER_LEN
+    let payload_len = writer.scratch.len() - payload_start
+    if payload_len > std.u32.MAX.to_u64() {
+        return .Err(KvError.LengthOverflow)
+    }
+    put_u32_le_at(mut writer.scratch, len_pos, payload_len.to_u32())?
+    let frame_slice = writer.scratch[start..writer.scratch.len()].to_vec()
+    let crc = crc32c(frame_slice.view_of())
+    writer.scratch.push_u32_le(crc)
+    .Ok(())
+}
+
+pub fn WalWriter.flush_batch(
+    mut writer: WalWriter,
+    strict_sync: bool,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    if writer.scratch.is_empty() {
+        return .Ok(())
+    }
+    let batch_len = writer.scratch.len()
+    let path = segment_path(writer.dir, writer.segment_id)
+    let written = fs_append(path, writer.scratch.view_of())
+    match written {
+        .Ok(_) => {}
+        .Err(error) => {
+            let _ = fs_truncate(path, writer.len)
+            return .Err(error)
+        }
+    }
+    writer.len = std.u64.saturating_add(writer.len, batch_len)
+    if strict_sync {
+        fs_sync_path(path, .Ordered)?
+    }
+    writer.scratch.clear()
+    .Ok(())
+}
+
+pub fn WalWriter.maybe_rotate(
+    mut writer: WalWriter,
+    strict_sync: bool,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    if writer.len < writer.segment_max_bytes {
+        return .Ok(())
+    }
+    WalWriter.rotate(mut writer, strict_sync)
+}
+
+pub fn WalWriter.rotate(
+    mut writer: WalWriter,
+    strict_sync: bool,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    let current = segment_path(writer.dir, writer.segment_id)
+    if strict_sync {
+        fs_sync_path(current, .Ordered)?
+    }
+    let next_id = match checked_add_u64(writer.segment_id, 1) {
+        .Some(value) => value
+        .None => return .Err(KvError.LengthOverflow)
+    }
+    let next_path = segment_path(writer.dir, next_id)
+    fs_create_empty(next_path)?
+    if strict_sync {
+        fs_sync_path(next_path, .Ordered)?
+        fs_sync_dir(writer.dir)?
+    }
+    writer.segment_id = next_id
+    writer.len = 0
+    .Ok(())
+}
+
+pub fn WalWriter.reset_empty(mut writer: WalWriter) -> Result<(), KvError> needs { std.sys.Fs } {
+    let path = segment_path(writer.dir, writer.segment_id)
+    fs_truncate(path, 0)?
+    fs_sync_path(path, .Ordered)?
+    writer.len = 0
+    .Ok(())
+}
+
+pub fn WalWriter.sync(writer: WalWriter) -> Result<(), KvError> needs { std.sys.Fs } {
+    let path = segment_path(writer.dir, writer.segment_id)
+    fs_sync_path(path, .Ordered)
+}
+
+priv fn segment_path(dir: str, segment_id: u64) -> str {
+    let leaf = "wal-${std.text.fmt_hex_u64(segment_id, 16)}.log"
+    std.path.join(dir, leaf)
+}
+
+priv fn list_segments(dir: str) -> Result<Vec<u64>, KvError> needs { std.sys.Fs } {
+    let ids: Vec<u64> = []
+    let entries = fs_list(dir)?
+    for entry in entries {
+        let name = entry.name
+        if name.starts_with("wal-") && name.ends_with(".log") && name.len() == 24 {
+            let hex = name[4..20]
+            if parse_hex_u64(hex) is .Some(id) {
+                ids.push(id)
+            }
+        }
+    }
+    ids.sort()
+    .Ok(ids)
+}
+
+priv fn total_wal_bytes(dir: str) -> Result<u64, KvError> needs { std.sys.Fs } {
+    let total: u64 = 0
+    let ids = list_segments(dir)?
+    for id in ids {
+        let len = fs_stat_len(segment_path(dir, id))?
+        total = std.u64.saturating_add(total, len)
+    }
+    .Ok(total)
+}
+
+priv fn remove_segments_before(
+    dir: str,
+    keep_from_segment: u64,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    let ids = list_segments(dir)?
+    for id in ids {
+        if id < keep_from_segment {
+            fs_remove_quiet(segment_path(dir, id))?
+        }
+    }
+    .Ok(())
+}
+
+/// Streams valid WAL frames after `checkpoint_rev` in ascending segment order,
+/// truncating a torn tail frame only in the final non-empty segment.
+priv fn replay_segments(
+    dir: str,
+    store_id: u64,
+    checkpoint_rev: u64,
+    min_segment: u64,
+    strict_sync: bool,
+    on_frame: |WalFrame| -> Result<(), KvError> from { on_frame },
+) -> Result<(u64, u64), KvError> needs { std.sys.Fs } {
+    let segments = list_segments(dir)?
+    let expected_rev: u64 = checkpoint_rev
+    let last_segment: u64 = if min_segment < 1 { 1 } else { min_segment }
+    let truncated_index: Option<u64> = .None
+
+    for segment_index in 0..segments.len() {
+        let seg_id = segments[segment_index]
+        last_segment = seg_id
+        let path = segment_path(dir, seg_id)
+        let bytes = fs_read(path)?
+        let file_len = bytes.len()
+        let offset: u64 = 0
+        let torn: bool = false
+
+        while offset < file_len {
+            let remaining = file_len - offset
+            let next = read_next_frame(bytes.view_of(), offset, remaining, store_id)?
+            let (frame, consumed) = match next {
+                .Some(value) => value
+                .None => {
+                    torn = true
+                    break
+                }
+            }
+            if frame.revision <= expected_rev {
+                offset = std.u64.saturating_add(offset, consumed)
+                continue
+            }
+            let want = match checked_add_u64(expected_rev, 1) {
+                .Some(value) => value
+                .None => return .Err(KvError.LengthOverflow)
+            }
+            if frame.revision != want {
+                return .Err(KvError.Corrupt)
+            }
+            for op in frame.ops {
+                match op {
+                    .PutBlob(_, blob_ref) => {
+                        let valid = verify_blob(dir, blob_ref)?
+                        if !valid {
+                            return .Err(KvError.Corrupt)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            expected_rev = frame.revision
+            on_frame(frame)?
+            offset = std.u64.saturating_add(offset, consumed)
+        }
+
+        if torn {
+            let later_non_empty = for later_index in segment_index + 1..segments.len() {
+                let later_id = segments[later_index]
+                let len = fs_stat_len(segment_path(dir, later_id))?
+                if len > 0 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if later_non_empty {
+                return .Err(KvError.Corrupt)
+            }
+            fs_truncate(path, offset)?
+            if strict_sync {
+                fs_sync_path(path, .Ordered)?
+            }
+            truncated_index = .Some(segment_index)
+            break
+        }
+    }
+
+    if truncated_index is .Some(torn_index) {
+        for later_index in torn_index + 1..segments.len() {
+            let seg_id = segments[later_index]
+            fs_remove_quiet(segment_path(dir, seg_id))?
+        }
+    }
+    .Ok((last_segment, expected_rev))
+}
+
+priv fn write_bytes(mut out: Vec<u8>, bytes: [u8]) -> Result<(), KvError> {
+    if bytes.len() > std.u32.MAX.to_u64() {
+        return .Err(KvError.LengthOverflow)
+    }
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+    .Ok(())
+}
+
+priv fn read_bytes(data: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
+    if at > data.len() || data.len() - at < 4 {
+        return .None
+    }
+    let len = std.bytes.load_u32_le(data, at).to_u64()
+    let start = at + 4
+    if start > data.len() || len > data.len() - start {
+        return .None
+    }
+    let value = data[start..start + len].to_vec()
+    .Some((value, start + len))
+}
+
+priv fn parse_payload(payload: [u8]) -> Option<Vec<WalOp>> {
+    if payload.len() < 4 {
+        return .None
+    }
+    let op_count = std.bytes.load_u32_le(payload, 0).to_u64()
+    let ops: Vec<WalOp> = []
+    let at: u64 = 4
+    for _ in 0..op_count {
+        if at >= payload.len() {
+            return .None
+        }
+        let tag = payload[at]
+        at += 1
+        match tag {
+            OP_DELETE => {
+                let (key, next) = read_bytes(payload, at)?
+                ops.push(WalOp.Delete(key))
+                at = next
+            }
+            OP_PUT_INLINE => {
+                let (key, next) = read_bytes(payload, at)?
+                let (value, after) = read_bytes(payload, next)?
+                ops.push(WalOp.PutInline(key, value))
+                at = after
+            }
+            OP_PUT_BLOB => {
+                let (key, next) = read_bytes(payload, at)?
+                if next > payload.len() || payload.len() - next < BLOB_REF_LEN {
+                    return .None
+                }
+                let ref_bytes = payload[next..next + BLOB_REF_LEN].to_vec()
+                let blob_ref = match BlobRef.decode(ref_bytes) {
+                    .Ok(value) => value
+                    .Err(_) => return .None
+                }
+                ops.push(WalOp.PutBlob(key, blob_ref))
+                at = next + BLOB_REF_LEN
+            }
+            _ => return .None
+        }
+    }
+    if at != payload.len() {
+        return .None
+    }
+    .Some(ops)
+}
+
+priv fn valid_frame_at(data: [u8], start: u64, expected_store_id: u64) -> bool {
+    if start > data.len() {
+        return false
+    }
+    let bytes = data[start..]
+    if bytes.len() < FRAME_HEADER_LEN + 4 {
+        return false
+    }
+    if !bytes_eq(bytes[0..4], FRAME_MAGIC) {
+        return false
+    }
+    let store_id = match read_u64_le_at(bytes, 4) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    if store_id != expected_store_id {
+        return false
+    }
+    let payload_len = match read_u32_le_at(bytes, 20) {
+        .Ok(value) => value.to_u64()
+        .Err(_) => return false
+    }
+    if payload_len < 4 {
+        return false
+    }
+    let total = FRAME_HEADER_LEN.checked_add(payload_len) catch { std.Overflow { .. } => return false }
+    let total_with_crc = total.checked_add(4) catch { std.Overflow { .. } => return false }
+    if bytes.len() < total_with_crc {
+        return false
+    }
+    let payload = match slice_checked(bytes, FRAME_HEADER_LEN, payload_len, total_with_crc) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    let stored_crc = match read_u32_le_at(bytes, FRAME_HEADER_LEN + payload_len) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    let header = bytes[0..FRAME_HEADER_LEN].to_vec()
+    let computed = crc32c_parts([header, payload.clone()])
+    if stored_crc != computed {
+        return false
+    }
+    match parse_payload(payload) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn read_next_frame(
+    data: [u8],
+    offset: u64,
+    remaining: u64,
+    expected_store_id: u64,
+) -> Result<Option<(WalFrame, u64)>, KvError> {
+    if remaining == 0 {
+        return .Ok(.None)
+    }
+    if offset > data.len() || data.len() - offset < remaining {
+        return .Err(KvError.Corrupt)
+    }
+    let min_frame = FRAME_HEADER_LEN + 4
+    if remaining < FRAME_HEADER_LEN {
+        let prefix = slice_checked(data, offset, remaining, data.len())?
+        let magic_len = if remaining < 4 { remaining } else { 4 }
+        let magic = slice_checked(prefix.view_of(), 0, magic_len, prefix.len())?
+        let magic_matches = true
+        for index in 0..magic_len {
+            if magic[index] != FRAME_MAGIC[index] {
+                magic_matches = false
+            }
+        }
+        if !magic_matches {
+            return .Err(KvError.Corrupt)
+        }
+        return .Ok(.None)
+    }
+    let header = slice_checked(data, offset, FRAME_HEADER_LEN, data.len())?
+    if !bytes_eq(slice_checked(header.view_of(), 0, 4, header.len())?, FRAME_MAGIC) {
+        return .Err(KvError.Corrupt)
+    }
+    let store_id = read_u64_le_at(header.view_of(), 4)?
+    if store_id != expected_store_id {
+        return .Err(KvError.Corrupt)
+    }
+    let revision = read_u64_le_at(header.view_of(), 12)?
+    if revision == 0 {
+        return .Err(KvError.Corrupt)
+    }
+    let payload_len_u32 = read_u32_le_at(header.view_of(), 20)?
+    if payload_len_u32 < 4 {
+        return .Err(KvError.Corrupt)
+    }
+    let payload_len = payload_len_u32.to_u64()
+    let total_u64 = min_frame.checked_add(payload_len) catch { std.Overflow { .. } => return .Err(KvError.LengthOverflow) }
+    if remaining < total_u64 {
+        let tail_start = offset + FRAME_HEADER_LEN
+        let tail_len = remaining - FRAME_HEADER_LEN
+        let tail = slice_checked(data, tail_start, tail_len, data.len())?
+        let search: u64 = 0
+        while search + 4 <= tail.len() {
+            let rest = tail[search..]
+            if rest.len() >= 4 && bytes_eq(rest[0..4], FRAME_MAGIC) {
+                if valid_frame_at(tail.view_of(), search, expected_store_id) {
+                    return .Err(KvError.Corrupt)
+                }
+            }
+            search += 1
+        }
+        return .Ok(.None)
+    }
+    let payload_and_crc_len = payload_len.checked_add(4) catch { std.Overflow { .. } => return .Err(KvError.LengthOverflow) }
+    let payload_and_crc = slice_checked(data, offset + FRAME_HEADER_LEN, payload_and_crc_len, data.len())?
+    let payload = slice_checked(payload_and_crc.view_of(), 0, payload_len, payload_and_crc.len())?
+    let stored_crc = read_u32_le_at(payload_and_crc.view_of(), payload_len)?
+    let computed_crc = crc32c_parts([header, payload.clone()])
+    if stored_crc != computed_crc {
+        return .Err(KvError.Corrupt)
+    }
+    let ops = match parse_payload(payload) {
+        .Some(value) => value
+        .None => return .Err(KvError.Corrupt)
+    }
+    .Ok(.Some((WalFrame {
+        revision: revision
+        ops: ops
+    }, total_u64)))
+}

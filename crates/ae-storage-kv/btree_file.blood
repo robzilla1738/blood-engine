@@ -1,0 +1,1257 @@
+// Copy-on-write slotted-page B+tree stored in `data.db`.
+//
+// Leaf pages hold inline values up to 4 KiB and 20-byte `BlobRef` descriptors
+// for larger values. Keys over 1 KiB are also spilled to blob files so branch
+// fanout stays high for arbitrary keys. Every page read goes through the
+// bounded [`Pager`] cache with CRC32C verification.
+
+namespace ae.storage.kv
+
+priv const LEAF_SLOT_LEN: u64 = 8
+priv const LEAF_VAL_BLOB_BIT: u16 = 0x8000
+priv const LEAF_KEY_BLOB_BIT: u16 = 0x4000
+priv const LEAF_VAL_LEN_MASK: u16 = 0x3fff
+priv const LEAF_USABLE: u64 = BODY_END - HEADER_LEN
+
+priv const BRANCH_HEADER_LEN: u64 = HEADER_LEN + 8
+priv const BRANCH_SLOT_LEN: u64 = 12
+priv const BRANCH_KEY_BLOB_BIT: u16 = 0x8000
+priv const BRANCH_KEY_LEN_MASK: u16 = 0x7fff
+priv const BRANCH_USABLE: u64 = BODY_END - BRANCH_HEADER_LEN
+
+/// Value representation persisted in leaf pages and WAL overlay layers.
+priv enum StoredValue {
+    Inline(Vec<u8>)
+    Blob(BlobRef)
+}
+
+pub fn StoredValue.len_u64(value: StoredValue) -> u64 {
+    match value {
+        .Inline(bytes) => bytes.len()
+        .Blob(blob_ref) => blob_ref.len
+    }
+}
+
+pub fn StoredValue.materialize(
+    value: StoredValue,
+    pager: Pager,
+    dir: str,
+) -> Result<Vec<u8>, KvError> needs { std.sys.Fs } {
+    match value {
+        .Inline(bytes) => .Ok(bytes.clone())
+        .Blob(blob_ref) => Pager.read_blob(pager, dir, blob_ref)
+    }
+}
+
+/// Mutation applied to the paged B+tree in sorted key order.
+priv enum BatchOp {
+    Delete
+    Put(StoredValue)
+}
+
+/// Outcome of applying a sorted batch to the paged B+tree.
+priv struct BatchResult {
+    priv root_page: u64
+    priv freed_pages: Vec<u64>
+    priv freed_blobs: Vec<u64>
+    priv entry_delta: i64
+    priv byte_delta: i64
+}
+
+priv struct EncodedKey {
+    priv bytes: Vec<u8>
+    priv is_blob: bool
+}
+
+priv struct LeafEntry {
+    priv key: EncodedKey
+    priv val_bytes: Vec<u8>
+    priv is_val_blob: bool
+}
+
+priv struct BranchChild {
+    priv sep: Option<EncodedKey>
+    priv page_id: u64
+}
+
+/// Collects every external blob id reachable from the tree at `page_id`,
+/// including value blobs and separator/key blobs.
+priv fn collect_blob_ids(
+    mut pager: Pager,
+    store_dir: str,
+    page_id: u64,
+    mut out: std.BTreeSet<u64>,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    if page_id == 0 {
+        return .Ok(())
+    }
+    let page = Pager.read_page(mut pager, page_id)?
+    let magic = slice_checked(page.view_of(), 0, 4, PAGE_SIZE)?
+    if bytes_eq(magic, MAGIC_LEAF) {
+        let count = read_u16_le_at(page.view_of(), 6)?.to_u64()
+        for index in 0..count {
+            let entry = leaf_read_raw_entry(page.view_of(), index)?
+            if entry.is_val_blob {
+                let blob_ref = BlobRef.decode(entry.val_bytes.view_of())?
+                out.insert(blob_ref.id)
+            }
+            if entry.key.is_blob {
+                let blob_ref = BlobRef.decode(entry.key.bytes.view_of())?
+                out.insert(blob_ref.id)
+            }
+        }
+        return .Ok(())
+    }
+    if !bytes_eq(magic, MAGIC_BRANCH) {
+        return .Err(KvError.Corrupt)
+    }
+    let count = read_u16_le_at(page.view_of(), 6)?.to_u64()
+    for index in 0..count {
+        let sep = branch_read_raw_sep(page.view_of(), index)?
+        if sep.is_blob {
+            let blob_ref = BlobRef.decode(sep.bytes.view_of())?
+            out.insert(blob_ref.id)
+        }
+    }
+    for child in 0..=count {
+        let child_page = branch_child(page.view_of(), child)?
+        collect_blob_ids(mut pager, store_dir, child_page, mut out)?
+    }
+    .Ok(())
+}
+
+/// Point lookup through the bounded page cache.
+priv fn btree_get(
+    mut pager: Pager,
+    store_dir: str,
+    page_id: u64,
+    target: [u8],
+) -> Result<Option<Vec<u8>>, KvError> needs { std.sys.Fs } {
+    if page_id == 0 {
+        return .Ok(.None)
+    }
+    let current = page_id
+    while true {
+        let page = Pager.read_page(mut pager, current)?
+        let magic = slice_checked(page.view_of(), 0, 4, PAGE_SIZE)?
+        if bytes_eq(magic, MAGIC_LEAF) {
+            let slot = leaf_find(pager, store_dir, page.view_of(), target)?
+            let slot_idx = match slot {
+                .Some(index) => index
+                .None => return .Ok(.None)
+            }
+            let value = leaf_read_value_bytes(pager, store_dir, page.view_of(), slot_idx)?
+            return .Ok(.Some(value))
+        }
+        if bytes_eq(magic, MAGIC_BRANCH) {
+            let child_idx = branch_child_index(pager, store_dir, page.view_of(), target)?
+            current = branch_child(page.view_of(), child_idx)?
+            continue
+        }
+        return .Err(KvError.Corrupt)
+    }
+    .Ok(.None)
+}
+
+/// Point lookup returning only the stored value length without reading blobs.
+priv fn btree_get_value_len(
+    mut pager: Pager,
+    store_dir: str,
+    page_id: u64,
+    target: [u8],
+) -> Result<Option<u64>, KvError> needs { std.sys.Fs } {
+    if page_id == 0 {
+        return .Ok(.None)
+    }
+    let current = page_id
+    while true {
+        let page = Pager.read_page(mut pager, current)?
+        let magic = slice_checked(page.view_of(), 0, 4, PAGE_SIZE)?
+        if bytes_eq(magic, MAGIC_LEAF) {
+            let slot = leaf_find(pager, store_dir, page.view_of(), target)?
+            let slot_idx = match slot {
+                .Some(index) => index
+                .None => return .Ok(.None)
+            }
+            let len = leaf_read_value_len(page.view_of(), slot_idx)?
+            return .Ok(.Some(len))
+        }
+        if bytes_eq(magic, MAGIC_BRANCH) {
+            let child_idx = branch_child_index(pager, store_dir, page.view_of(), target)?
+            current = branch_child(page.view_of(), child_idx)?
+            continue
+        }
+        return .Err(KvError.Corrupt)
+    }
+    .Ok(.None)
+}
+
+/// The greatest key in the subtree at `page_id` that `upper` admits.
+priv fn btree_last_key(
+    mut pager: Pager,
+    store_dir: str,
+    page_id: u64,
+    upper: Bound,
+) -> Result<Option<Vec<u8>>, KvError> needs { std.sys.Fs } {
+    if page_id == 0 {
+        return .Ok(.None)
+    }
+    let page = Pager.read_page(mut pager, page_id)?
+    let magic = slice_checked(page.view_of(), 0, 4, PAGE_SIZE)?
+    if bytes_eq(magic, MAGIC_LEAF) {
+        let end = match upper {
+            .Unbounded => read_u16_le_at(page.view_of(), 6)?.to_u64()
+            .Included(key) => leaf_lower_index(pager, store_dir, page.view_of(), Bound.Excluded(key.clone()))?
+            .Excluded(key) => leaf_lower_index(pager, store_dir, page.view_of(), Bound.Included(key.clone()))?
+        }
+        if end == 0 {
+            return .Ok(.None)
+        }
+        let key = leaf_read_key_bytes(pager, store_dir, page.view_of(), end - 1)?
+        return .Ok(.Some(key))
+    }
+    if !bytes_eq(magic, MAGIC_BRANCH) {
+        return .Err(KvError.Corrupt)
+    }
+    let count = read_u16_le_at(page.view_of(), 6)?.to_u64()
+    let start = match upper {
+        .Unbounded => count
+        .Included(key) => branch_child_index(pager, store_dir, page.view_of(), key.view_of())?
+        .Excluded(key) => branch_child_index(pager, store_dir, page.view_of(), key.view_of())?
+    }
+    let index = start
+    while true {
+        let child_page = branch_child(page.view_of(), index)?
+        let found = btree_last_key(mut pager, store_dir, child_page, upper)?
+        if found is .Some(key) {
+            return .Ok(.Some(key.clone()))
+        }
+        if index == 0 {
+            return .Ok(.None)
+        }
+        index -= 1
+    }
+    .Ok(.None)
+}
+
+/// Cursor streaming keys straight out of cached leaf pages.
+priv struct PagedCursor {
+    priv pager: Pager
+    priv dir: str
+    priv stack: Vec<(Vec<u8>, u64)>
+    priv upper: Bound
+    priv error: Option<KvError>
+}
+
+pub fn PagedCursor.new(
+    move pager: Pager,
+    dir: str,
+    root_page: u64,
+    lower: Bound,
+    move upper: Bound,
+) -> PagedCursor needs { std.sys.Fs } {
+    let cursor = PagedCursor {
+        pager: pager
+        dir: dir.clone()
+        stack: []
+        upper: upper
+        error: .None
+    }
+    if root_page != 0 {
+        match PagedCursor.descend(mut cursor, root_page, lower) {
+            .Ok(_) => {}
+            .Err(error) => {
+                cursor.error = .Some(error)
+                cursor.stack.clear()
+            }
+        }
+    }
+    cursor
+}
+
+pub fn PagedCursor.error(cursor: PagedCursor) -> Option<KvError> {
+    match cursor.error {
+        .Some(error) => .Some(error.clone())
+        .None => .None
+    }
+}
+
+priv fn PagedCursor.descend(
+    mut cursor: PagedCursor,
+    page_id: u64,
+    lower: Bound,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    let current = page_id
+    while true {
+        let page = Pager.read_page(mut cursor.pager, current)?
+        let magic = slice_checked(page.view_of(), 0, 4, PAGE_SIZE)?
+        if bytes_eq(magic, MAGIC_LEAF) {
+            let start = leaf_lower_index(cursor.pager, cursor.dir, page.view_of(), lower)?
+            cursor.stack.push((page.clone(), start))
+            return .Ok(())
+        }
+        if bytes_eq(magic, MAGIC_BRANCH) {
+            let child_idx = match lower {
+                .Unbounded => 0
+                .Included(key) => branch_child_index(cursor.pager, cursor.dir, page.view_of(), key.view_of())?
+                .Excluded(key) => branch_child_index(cursor.pager, cursor.dir, page.view_of(), key.view_of())?
+            }
+            let child_page = branch_child(page.view_of(), child_idx)?
+            cursor.stack.push((page.clone(), child_idx + 1))
+            current = child_page
+            continue
+        }
+        return .Err(KvError.Corrupt)
+    }
+    .Ok(())
+}
+
+priv fn PagedCursor.next_entry(
+    mut cursor: PagedCursor,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvError> needs { std.sys.Fs } {
+    while true {
+        if cursor.stack.len() == 0 {
+            return .Ok(.None)
+        }
+        let last_index = cursor.stack.len() - 1
+        let page = cursor.stack[last_index].0.clone()
+        let next_idx = cursor.stack[last_index].1
+        let magic = slice_checked(page.view_of(), 0, 4, PAGE_SIZE)?
+        let count = read_u16_le_at(page.view_of(), 6)?.to_u64()
+
+        if bytes_eq(magic, MAGIC_LEAF) {
+            if next_idx >= count {
+                let _ = cursor.stack.try_pop()
+                continue
+            }
+            let key = leaf_read_key_bytes(cursor.pager, cursor.dir, page.view_of(), next_idx)?
+            if !btree_within_upper(key.view_of(), cursor.upper) {
+                cursor.stack.clear()
+                return .Ok(.None)
+            }
+            let value = leaf_read_value_bytes(cursor.pager, cursor.dir, page.view_of(), next_idx)?
+            cursor.stack[last_index].1 = next_idx + 1
+            return .Ok(.Some((key, value)))
+        }
+
+        if bytes_eq(magic, MAGIC_BRANCH) {
+            if next_idx > count {
+                let _ = cursor.stack.try_pop()
+                continue
+            }
+            let child_page = branch_child(page.view_of(), next_idx)?
+            cursor.stack[last_index].1 = next_idx + 1
+            let child = Pager.read_page(mut cursor.pager, child_page)?
+            cursor.stack.push((child, 0))
+            continue
+        }
+
+        return .Err(KvError.Corrupt)
+    }
+    .Ok(.None)
+}
+
+pub fn PagedCursor.collect(
+    mut cursor: PagedCursor,
+) -> (Vec<(Vec<u8>, Vec<u8>)>, Option<KvError>) needs { std.sys.Fs } {
+    let items: Vec<(Vec<u8>, Vec<u8>)> = []
+    while true {
+        let entry = match PagedCursor.next_entry(mut cursor) {
+            .Ok(value) => value
+            .Err(error) => return (items, .Some(error))
+        }
+        match entry {
+            .Some(item) => items.push(item)
+            .None => return (items, .None)
+        }
+    }
+    (items, .None)
+}
+
+priv struct ApplyCtx {
+    priv pager: Pager
+    priv dir: str
+    priv alloc: PageAllocator
+    priv tx_id: u64
+    priv next_blob_id: u64
+    priv freed_pages: Vec<u64>
+    priv freed_blobs: Vec<u64>
+    priv entry_delta: i64
+    priv byte_delta: i64
+}
+
+/// Applies a sorted slice of mutations to `root_page` via copy-on-write pages.
+priv fn apply_batch(
+    mut pager: Pager,
+    dir: str,
+    mut alloc: PageAllocator,
+    root_page: u64,
+    tx_id: u64,
+    mut next_blob_id: u64,
+    ops: [(Vec<u8>, BatchOp)],
+) -> Result<BatchResult, KvError> needs { std.sys.Fs } {
+    if ops.len() == 0 {
+        return .Ok(BatchResult {
+            root_page: root_page
+            freed_pages: []
+            freed_blobs: []
+            entry_delta: 0
+            byte_delta: 0
+        })
+    }
+    let ctx = ApplyCtx {
+        pager: pager
+        dir: dir.clone()
+        alloc: alloc
+        tx_id: tx_id
+        next_blob_id: next_blob_id
+        freed_pages: []
+        freed_blobs: []
+        entry_delta: 0
+        byte_delta: 0
+    }
+    let outcome = apply_batch_inner(mut ctx, root_page, ops)
+    next_blob_id = ctx.next_blob_id
+    alloc = ctx.alloc
+    pager = ctx.pager
+    outcome
+}
+
+priv fn apply_batch_inner(
+    mut ctx: ApplyCtx,
+    root_page: u64,
+    ops: [(Vec<u8>, BatchOp)],
+) -> Result<BatchResult, KvError> needs { std.sys.Fs } {
+    let children: Vec<BranchChild> = []
+    if root_page == 0 {
+        let entries: Vec<LeafEntry> = []
+        for op_index in 0..ops.len() {
+            let key = ops[op_index].0
+            match ops[op_index].1 {
+                .Put(val) => {
+                    let encoded_key = encode_key(ctx.dir, mut ctx.next_blob_id, key)?
+                    let (val_bytes, is_val_blob) = encode_val(val)
+                    ctx.entry_delta = match checked_add_i64(ctx.entry_delta, 1) {
+                        .Some(value) => value
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                    let key_len = i64_len(key.len())?
+                    let val_len = i64_u64(StoredValue.len_u64(val))?
+                    let add = match checked_add_i64(key_len, val_len) {
+                        .Some(value) => value
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                    ctx.byte_delta = match checked_add_i64(ctx.byte_delta, add) {
+                        .Some(value) => value
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                    entries.push(LeafEntry {
+                        key: encoded_key
+                        val_bytes: val_bytes
+                        is_val_blob: is_val_blob
+                    })
+                }
+                .Delete => {}
+            }
+        }
+        let written = write_leaves(mut ctx, entries)?
+        for child in move written {
+            children.push(child)
+        }
+    } else {
+        let updated = apply_node(mut ctx, root_page, ops)?
+        for child in move updated {
+            children.push(child)
+        }
+    }
+
+    let new_root: u64 = if children.len() == 0 {
+        0
+    } else {
+        let level = children
+        while level.len() > 1 {
+            level = write_branches(mut ctx, move level)?
+        }
+        level[0].page_id
+    }
+
+    .Ok(BatchResult {
+        root_page: new_root
+        freed_pages: ctx.freed_pages.clone()
+        freed_blobs: ctx.freed_blobs.clone()
+        entry_delta: ctx.entry_delta
+        byte_delta: ctx.byte_delta
+    })
+}
+
+priv fn apply_node(
+    mut ctx: ApplyCtx,
+    page_id: u64,
+    ops: [(Vec<u8>, BatchOp)],
+) -> Result<Vec<BranchChild>, KvError> needs { std.sys.Fs } {
+    let page = Pager.read_page(mut ctx.pager, page_id)?
+    let magic = slice_checked(page.view_of(), 0, 4, PAGE_SIZE)?
+    ctx.freed_pages.push(page_id)
+    if bytes_eq(magic, MAGIC_LEAF) {
+        apply_leaf(mut ctx, page, ops)
+    } else if bytes_eq(magic, MAGIC_BRANCH) {
+        apply_branch(mut ctx, page, ops)
+    } else {
+        .Err(KvError.Corrupt)
+    }
+}
+
+priv fn apply_leaf(
+    mut ctx: ApplyCtx,
+    page: Vec<u8>,
+    ops: [(Vec<u8>, BatchOp)],
+) -> Result<Vec<BranchChild>, KvError> needs { std.sys.Fs } {
+    let count = read_u16_le_at(page.view_of(), 6)?.to_u64()
+    let merged: Vec<LeafEntry> = []
+    let leaf_idx: u64 = 0
+    let op_idx: u64 = 0
+
+    while leaf_idx < count || op_idx < ops.len() {
+        let has_leaf = leaf_idx < count
+        let has_op = op_idx < ops.len()
+        if has_leaf && !has_op {
+            merged.push(leaf_read_raw_entry(page.view_of(), leaf_idx)?)
+            leaf_idx += 1
+        } else if !has_leaf && has_op {
+            let op_key = ops[op_idx].0
+            let op = ops[op_idx].1
+            match op {
+                .Put(val) => {
+                    let encoded_key = encode_key(ctx.dir, mut ctx.next_blob_id, op_key)?
+                    let (val_bytes, is_val_blob) = encode_val(val)
+                    ctx.entry_delta = match checked_add_i64(ctx.entry_delta, 1) {
+                        .Some(value) => value
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                    let add = match checked_add_i64(i64_len(op_key.len())?, i64_u64(StoredValue.len_u64(val))?) {
+                        .Some(value) => value
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                    ctx.byte_delta = match checked_add_i64(ctx.byte_delta, add) {
+                        .Some(value) => value
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                    merged.push(LeafEntry {
+                        key: encoded_key
+                        val_bytes: val_bytes
+                        is_val_blob: is_val_blob
+                    })
+                }
+                .Delete => {}
+            }
+            op_idx += 1
+        } else {
+            let op_key = ops[op_idx].0
+            let op = ops[op_idx].1
+            let ordering = leaf_compare_key(ctx.pager, ctx.dir, page.view_of(), leaf_idx, op_key)?
+            match ordering {
+                .Less => {
+                    merged.push(leaf_read_raw_entry(page.view_of(), leaf_idx)?)
+                    leaf_idx += 1
+                }
+                .Greater => {
+                    match op {
+                        .Put(val) => {
+                            let encoded_key = encode_key(ctx.dir, mut ctx.next_blob_id, op_key)?
+                            let (val_bytes, is_val_blob) = encode_val(val)
+                            ctx.entry_delta = match checked_add_i64(ctx.entry_delta, 1) {
+                                .Some(value) => value
+                                .None => return .Err(KvError.LengthOverflow)
+                            }
+                            let add = match checked_add_i64(i64_len(op_key.len())?, i64_u64(StoredValue.len_u64(val))?) {
+                                .Some(value) => value
+                                .None => return .Err(KvError.LengthOverflow)
+                            }
+                            ctx.byte_delta = match checked_add_i64(ctx.byte_delta, add) {
+                                .Some(value) => value
+                                .None => return .Err(KvError.LengthOverflow)
+                            }
+                            merged.push(LeafEntry {
+                                key: encoded_key
+                                val_bytes: val_bytes
+                                is_val_blob: is_val_blob
+                            })
+                        }
+                        .Delete => {}
+                    }
+                    op_idx += 1
+                }
+                .Equal => {
+                    let old_entry = leaf_read_raw_entry(page.view_of(), leaf_idx)?
+                    let old_val_len = leaf_read_value_len(page.view_of(), leaf_idx)?
+                    if old_entry.is_val_blob {
+                        let decoded = BlobRef.decode(old_entry.val_bytes.view_of())
+                        if decoded is .Ok(old_ref) {
+                            ctx.freed_blobs.push(old_ref.id)
+                        }
+                    }
+                    match op {
+                        .Delete => {
+                            if old_entry.key.is_blob {
+                                let decoded = BlobRef.decode(old_entry.key.bytes.view_of())
+                                if decoded is .Ok(key_ref) {
+                                    ctx.freed_blobs.push(key_ref.id)
+                                }
+                            }
+                            ctx.entry_delta = match checked_sub_i64(ctx.entry_delta, 1) {
+                                .Some(value) => value
+                                .None => return .Err(KvError.LengthOverflow)
+                            }
+                            let removal = match checked_add_i64(i64_len(op_key.len())?, i64_u64(old_val_len)?) {
+                                .Some(value) => value
+                                .None => return .Err(KvError.LengthOverflow)
+                            }
+                            ctx.byte_delta = match checked_sub_i64(ctx.byte_delta, removal) {
+                                .Some(value) => value
+                                .None => return .Err(KvError.LengthOverflow)
+                            }
+                        }
+                        .Put(val) => {
+                            let (val_bytes, is_val_blob) = encode_val(val)
+                            let difference = match checked_sub_i64(i64_u64(StoredValue.len_u64(val))?, i64_u64(old_val_len)?) {
+                                .Some(value) => value
+                                .None => return .Err(KvError.LengthOverflow)
+                            }
+                            ctx.byte_delta = match checked_add_i64(ctx.byte_delta, difference) {
+                                .Some(value) => value
+                                .None => return .Err(KvError.LengthOverflow)
+                            }
+                            merged.push(LeafEntry {
+                                key: old_entry.key.clone()
+                                val_bytes: val_bytes
+                                is_val_blob: is_val_blob
+                            })
+                        }
+                    }
+                    leaf_idx += 1
+                    op_idx += 1
+                }
+            }
+        }
+    }
+
+    write_leaves(mut ctx, merged)
+}
+
+priv fn apply_branch(
+    mut ctx: ApplyCtx,
+    page: Vec<u8>,
+    ops: [(Vec<u8>, BatchOp)],
+) -> Result<Vec<BranchChild>, KvError> needs { std.sys.Fs } {
+    let count = read_u16_le_at(page.view_of(), 6)?.to_u64()
+    let new_children: Vec<BranchChild> = []
+    let op_start: u64 = 0
+
+    for child_idx in 0..=count {
+        let child_page = branch_child(page.view_of(), child_idx)?
+        let op_end: u64 = if child_idx < count {
+            let idx: u64 = op_start
+            while idx < ops.len() && branch_compare_sep(ctx.pager, ctx.dir, page.view_of(), child_idx, ops[idx].0)? == .Greater {
+                idx += 1
+            }
+            idx
+        } else {
+            ops.len()
+        }
+
+        let left_sep: Option<EncodedKey> = if child_idx == 0 {
+            .None
+        } else {
+            .Some(branch_read_raw_sep(page.view_of(), child_idx - 1)?)
+        }
+
+        if op_start > op_end || op_end > ops.len() {
+            return .Err(KvError.Corrupt)
+        }
+        if op_start == op_end {
+            new_children.push(BranchChild {
+                sep: left_sep
+                page_id: child_page
+            })
+        } else {
+            let slice = ops[op_start..op_end]
+            let updated = apply_node(mut ctx, child_page, slice)?
+            for pos in 0..updated.len() {
+                let child = updated[pos].clone()
+                if pos == 0 && child_idx > 0 && child.sep.is_none() {
+                    child.sep = left_sep.clone()
+                }
+                new_children.push(child)
+            }
+        }
+        op_start = op_end
+    }
+
+    if new_children.len() == 0 {
+        return .Ok([])
+    }
+    if new_children.len() == 1 {
+        return .Ok(new_children)
+    }
+    write_branches(mut ctx, move new_children)
+}
+
+priv fn partition_leaf_ranges(
+    entries: [LeafEntry],
+    max_bytes: u64,
+    total_bytes: u64,
+) -> Result<Vec<(u64, u64)>, KvError> {
+    if total_bytes <= max_bytes {
+        let single: Vec<(u64, u64)> = []
+        single.push((0, entries.len()))
+        return .Ok(single)
+    }
+    let by_max = (total_bytes + max_bytes - 1) / max_bytes
+    let min_pages = if by_max < 2 { 2 } else { by_max }
+    let target = (total_bytes + min_pages - 1) / min_pages
+    let chunks: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let acc: u64 = 0
+    for idx in 0..entries.len() {
+        let entry = entries[idx]
+        let cost = LEAF_SLOT_LEN + entry.key.bytes.len() + entry.val_bytes.len()
+        if cost > max_bytes {
+            return .Err(KvError.LengthOverflow)
+        }
+        if idx > start && (acc + cost > max_bytes || acc >= target) {
+            chunks.push((start, idx))
+            start = idx
+            acc = 0
+        }
+        acc += cost
+    }
+    if start < entries.len() {
+        chunks.push((start, entries.len()))
+    }
+    .Ok(chunks)
+}
+
+priv fn write_leaves(
+    mut ctx: ApplyCtx,
+    entries: Vec<LeafEntry>,
+) -> Result<Vec<BranchChild>, KvError> needs { std.sys.Fs } {
+    if entries.len() == 0 {
+        return .Ok([])
+    }
+    let total_bytes: u64 = 0
+    for index in 0..entries.len() {
+        let entry = entries[index]
+        total_bytes = total_bytes + LEAF_SLOT_LEN + entry.key.bytes.len() + entry.val_bytes.len()
+    }
+    let ranges = partition_leaf_ranges(entries.view_of(), LEAF_USABLE, total_bytes)?
+    let out: Vec<BranchChild> = Vec.with_capacity<BranchChild>(ranges.len())
+    for range_index in 0..ranges.len() {
+        let (start, end) = ranges[range_index]
+        let page_id = PageAllocator.alloc(mut ctx.alloc)?
+        let page = vec_filled(PAGE_SIZE, 0)
+        let count = end - start
+        if count > std.u16.MAX.to_u64() {
+            return .Err(KvError.LengthOverflow)
+        }
+        write_header(mut page, MAGIC_LEAF, 0, count.to_u16(), page_id, ctx.tx_id)?
+
+        let cell_end = BODY_END
+        let slot_pos = HEADER_LEN
+        for index in start..end {
+            let entry = entries[index]
+            let key_len = entry.key.bytes.len()
+            let val_len = entry.val_bytes.len()
+            if key_len > cell_end {
+                return .Err(KvError.Corrupt)
+            }
+            let key_start = cell_end - key_len
+            copy_slice_into(mut page, key_start, entry.key.bytes.view_of())?
+            cell_end = key_start
+
+            if val_len > cell_end {
+                return .Err(KvError.Corrupt)
+            }
+            let val_start = cell_end - val_len
+            copy_slice_into(mut page, val_start, entry.val_bytes.view_of())?
+            cell_end = val_start
+
+            if val_len > std.u16.MAX.to_u64() || key_start > std.u16.MAX.to_u64() || val_start > std.u16.MAX.to_u64() || key_len > std.u16.MAX.to_u64() {
+                return .Err(KvError.LengthOverflow)
+            }
+            let val_meta_base = val_len.to_u16()
+            let val_meta = if entry.is_val_blob {
+                val_meta_base | LEAF_VAL_BLOB_BIT
+            } else if entry.key.is_blob {
+                val_meta_base | LEAF_KEY_BLOB_BIT
+            } else {
+                val_meta_base
+            }
+            let final_meta = if entry.is_val_blob && entry.key.is_blob {
+                val_meta_base | LEAF_VAL_BLOB_BIT | LEAF_KEY_BLOB_BIT
+            } else if entry.is_val_blob {
+                val_meta_base | LEAF_VAL_BLOB_BIT
+            } else if entry.key.is_blob {
+                val_meta_base | LEAF_KEY_BLOB_BIT
+            } else {
+                val_meta_base
+            }
+            let _ = val_meta
+            put_u16_le_at(mut page, slot_pos, key_start.to_u16())?
+            put_u16_le_at(mut page, slot_pos + 2, key_len.to_u16())?
+            put_u16_le_at(mut page, slot_pos + 4, val_start.to_u16())?
+            put_u16_le_at(mut page, slot_pos + 6, final_meta)?
+            slot_pos += LEAF_SLOT_LEN
+        }
+        if slot_pos > cell_end {
+            return .Err(KvError.Corrupt)
+        }
+        seal_page(mut page)?
+        Pager.write_page_raw(ctx.pager, page_id, page.view_of())?
+        Pager.cache_page(mut ctx.pager, page_id, page.clone())
+        out.push(BranchChild {
+            sep: .Some(entries[start].key.clone())
+            page_id: page_id
+        })
+    }
+    .Ok(out)
+}
+
+priv fn partition_branch_ranges(
+    children: [BranchChild],
+    total_sep_bytes: u64,
+) -> Result<Vec<(u64, u64)>, KvError> {
+    if total_sep_bytes <= BRANCH_USABLE {
+        let single: Vec<(u64, u64)> = []
+        single.push((0, children.len()))
+        return .Ok(single)
+    }
+    let by_max = (total_sep_bytes + BRANCH_USABLE - 1) / BRANCH_USABLE
+    let min_pages = if by_max < 2 { 2 } else { by_max }
+    let target = (total_sep_bytes + min_pages - 1) / min_pages
+    let chunks: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(min_pages)
+    let start: u64 = 0
+    let acc: u64 = 0
+    for idx in 1..children.len() {
+        let sep = match children[idx].sep {
+            .Some(value) => value
+            .None => return .Err(KvError.Corrupt)
+        }
+        let cost = BRANCH_SLOT_LEN + sep.bytes.len()
+        let remaining = children.len() - idx
+        if idx - start >= 2 && (acc + cost > BRANCH_USABLE || (acc >= target && remaining >= 2)) {
+            chunks.push((start, idx))
+            start = idx
+            acc = 0
+            continue
+        }
+        acc += cost
+    }
+    if start < children.len() {
+        if children.len() - start == 1 && chunks.len() > 0 {
+            let prev = chunks.pop() catch { std.NotFound { .. } => return .Err(KvError.Corrupt) }
+            if prev.1 - prev.0 >= 3 {
+                let split_at = prev.1 - 1
+                chunks.push((prev.0, split_at))
+                chunks.push((start - 1, children.len()))
+            } else {
+                chunks.push(prev)
+                chunks.push((start, children.len()))
+            }
+        } else {
+            chunks.push((start, children.len()))
+        }
+    }
+    .Ok(chunks)
+}
+
+priv fn write_branches(
+    mut ctx: ApplyCtx,
+    move children: Vec<BranchChild>,
+) -> Result<Vec<BranchChild>, KvError> needs { std.sys.Fs } {
+    if children.len() <= 1 {
+        return .Ok(children)
+    }
+    let seps_cost: u64 = 0
+    for index in 1..children.len() {
+        let sep = match children[index].sep {
+            .Some(value) => value
+            .None => return .Err(KvError.Corrupt)
+        }
+        seps_cost += BRANCH_SLOT_LEN + sep.bytes.len()
+    }
+    let ranges = partition_branch_ranges(children.view_of(), seps_cost)?
+    let out: Vec<BranchChild> = Vec.with_capacity<BranchChild>(ranges.len())
+
+    for range_index in 0..ranges.len() {
+        let (start, end) = ranges[range_index]
+        let page_id = PageAllocator.alloc(mut ctx.alloc)?
+        let page = vec_filled(PAGE_SIZE, 0)
+        let sep_count = end - start - 1
+        if sep_count > std.u16.MAX.to_u64() {
+            return .Err(KvError.LengthOverflow)
+        }
+        write_header(mut page, MAGIC_BRANCH, 0, sep_count.to_u16(), page_id, ctx.tx_id)?
+        put_u64_le_at(mut page, HEADER_LEN, children[start].page_id)?
+
+        let cell_end = BODY_END
+        let slot_pos = BRANCH_HEADER_LEN
+        for index in start + 1..end {
+            let sep = match children[index].sep {
+                .Some(value) => value
+                .None => return .Err(KvError.Corrupt)
+            }
+            let key_len = sep.bytes.len()
+            if key_len > cell_end {
+                return .Err(KvError.Corrupt)
+            }
+            let key_start = cell_end - key_len
+            copy_slice_into(mut page, key_start, sep.bytes.view_of())?
+            cell_end = key_start
+
+            if key_len > BRANCH_KEY_LEN_MASK.to_u64() || key_start > std.u16.MAX.to_u64() {
+                return .Err(KvError.LengthOverflow)
+            }
+            let key_meta_base = key_len.to_u16()
+            let key_meta = if sep.is_blob {
+                key_meta_base | BRANCH_KEY_BLOB_BIT
+            } else {
+                key_meta_base
+            }
+            put_u16_le_at(mut page, slot_pos, key_start.to_u16())?
+            put_u16_le_at(mut page, slot_pos + 2, key_meta)?
+            put_u64_le_at(mut page, slot_pos + 4, children[index].page_id)?
+            slot_pos += BRANCH_SLOT_LEN
+        }
+        if slot_pos > cell_end {
+            return .Err(KvError.Corrupt)
+        }
+        seal_page(mut page)?
+        Pager.write_page_raw(ctx.pager, page_id, page.view_of())?
+        Pager.cache_page(mut ctx.pager, page_id, page.clone())
+        out.push(BranchChild {
+            sep: children[start].sep.clone()
+            page_id: page_id
+        })
+    }
+    .Ok(out)
+}
+
+priv fn encode_key(
+    dir: str,
+    mut next_blob_id: u64,
+    key: [u8],
+) -> Result<EncodedKey, KvError> needs { std.sys.Fs } {
+    if key.len() <= MAX_INLINE_KEY_BYTES {
+        return .Ok(EncodedKey {
+            bytes: key.to_vec()
+            is_blob: false
+        })
+    }
+    let id = next_blob_id
+    next_blob_id = match checked_add_u64(id, 1) {
+        .Some(value) => value
+        .None => return .Err(KvError.LengthOverflow)
+    }
+    let blob_ref = write_blob(dir, id, key, true)?
+    .Ok(EncodedKey {
+        bytes: BlobRef.encode(blob_ref)
+        is_blob: true
+    })
+}
+
+priv fn encode_val(val: StoredValue) -> (Vec<u8>, bool) {
+    match val {
+        .Inline(bytes) => (bytes.clone(), false)
+        .Blob(blob_ref) => (BlobRef.encode(blob_ref), true)
+    }
+}
+
+priv fn leaf_find(
+    pager: Pager,
+    store_dir: str,
+    page: [u8],
+    target: [u8],
+) -> Result<Option<u64>, KvError> needs { std.sys.Fs } {
+    let count = read_u16_le_at(page, 6)?.to_u64()
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ordering = leaf_compare_key(pager, store_dir, page, mid, target)?
+        match ordering {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return .Ok(.Some(mid))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn leaf_lower_index(
+    pager: Pager,
+    store_dir: str,
+    page: [u8],
+    lower: Bound,
+) -> Result<u64, KvError> needs { std.sys.Fs } {
+    let target: [u8] = match lower {
+        .Unbounded => return .Ok(0)
+        .Included(key) => key.view_of()
+        .Excluded(key) => key.view_of()
+    }
+    let count = read_u16_le_at(page, 6)?.to_u64()
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ordering = leaf_compare_key(pager, store_dir, page, mid, target)?
+        match ordering {
+            .Less => lo = mid + 1
+            .Equal => match lower {
+                .Excluded(_) => lo = mid + 1
+                _ => hi = mid
+            }
+            .Greater => hi = mid
+        }
+    }
+    .Ok(lo)
+}
+
+priv fn branch_child_index(
+    pager: Pager,
+    store_dir: str,
+    page: [u8],
+    target: [u8],
+) -> Result<u64, KvError> needs { std.sys.Fs } {
+    let count = read_u16_le_at(page, 6)?.to_u64()
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ordering = branch_compare_sep(pager, store_dir, page, mid, target)?
+        match ordering {
+            .Less => lo = mid + 1
+            .Equal => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    .Ok(lo)
+}
+
+priv fn branch_child(page: [u8], index: u64) -> Result<u64, KvError> {
+    if index == 0 {
+        return read_u64_le_at(page, HEADER_LEN)
+    }
+    let slot_pos = BRANCH_HEADER_LEN + (index - 1) * BRANCH_SLOT_LEN
+    read_u64_le_at(page, slot_pos + 4)
+}
+
+priv fn branch_compare_sep(
+    pager: Pager,
+    store_dir: str,
+    page: [u8],
+    index: u64,
+    target: [u8],
+) -> Result<std.Ordering, KvError> needs { std.sys.Fs } {
+    let slot_pos = BRANCH_HEADER_LEN + index * BRANCH_SLOT_LEN
+    let key_off = read_u16_le_at(page, slot_pos)?.to_u64()
+    let key_meta = read_u16_le_at(page, slot_pos + 2)?
+    let is_blob = (key_meta & BRANCH_KEY_BLOB_BIT) != 0
+    let key_len = (key_meta & BRANCH_KEY_LEN_MASK).to_u64()
+    let raw = slice_checked(page, key_off, key_len, BODY_END)?
+    compare_raw_key(pager, store_dir, raw.view_of(), is_blob, target)
+}
+
+priv fn branch_read_raw_sep(page: [u8], index: u64) -> Result<EncodedKey, KvError> {
+    let slot_pos = BRANCH_HEADER_LEN + index * BRANCH_SLOT_LEN
+    let key_off = read_u16_le_at(page, slot_pos)?.to_u64()
+    let key_meta = read_u16_le_at(page, slot_pos + 2)?
+    let is_blob = (key_meta & BRANCH_KEY_BLOB_BIT) != 0
+    let key_len = (key_meta & BRANCH_KEY_LEN_MASK).to_u64()
+    let raw = slice_checked(page, key_off, key_len, BODY_END)?
+    .Ok(EncodedKey {
+        bytes: raw
+        is_blob: is_blob
+    })
+}
+
+priv fn leaf_compare_key(
+    pager: Pager,
+    store_dir: str,
+    page: [u8],
+    index: u64,
+    target: [u8],
+) -> Result<std.Ordering, KvError> needs { std.sys.Fs } {
+    let slot_pos = HEADER_LEN + index * LEAF_SLOT_LEN
+    let key_off = read_u16_le_at(page, slot_pos)?.to_u64()
+    let key_len = read_u16_le_at(page, slot_pos + 2)?.to_u64()
+    let val_meta = read_u16_le_at(page, slot_pos + 6)?
+    let is_blob = (val_meta & LEAF_KEY_BLOB_BIT) != 0
+    let raw = slice_checked(page, key_off, key_len, BODY_END)?
+    compare_raw_key(pager, store_dir, raw.view_of(), is_blob, target)
+}
+
+priv fn leaf_read_key_bytes(
+    pager: Pager,
+    store_dir: str,
+    page: [u8],
+    index: u64,
+) -> Result<Vec<u8>, KvError> needs { std.sys.Fs } {
+    let slot_pos = HEADER_LEN + index * LEAF_SLOT_LEN
+    let key_off = read_u16_le_at(page, slot_pos)?.to_u64()
+    let key_len = read_u16_le_at(page, slot_pos + 2)?.to_u64()
+    let val_meta = read_u16_le_at(page, slot_pos + 6)?
+    let is_blob = (val_meta & LEAF_KEY_BLOB_BIT) != 0
+    let raw = slice_checked(page, key_off, key_len, BODY_END)?
+    if is_blob {
+        let blob_ref = BlobRef.decode(raw.view_of())?
+        Pager.read_blob(pager, store_dir, blob_ref)
+    } else {
+        .Ok(raw)
+    }
+}
+
+priv fn leaf_read_value_bytes(
+    pager: Pager,
+    store_dir: str,
+    page: [u8],
+    index: u64,
+) -> Result<Vec<u8>, KvError> needs { std.sys.Fs } {
+    let slot_pos = HEADER_LEN + index * LEAF_SLOT_LEN
+    let val_off = read_u16_le_at(page, slot_pos + 4)?.to_u64()
+    let val_meta = read_u16_le_at(page, slot_pos + 6)?
+    let is_blob = (val_meta & LEAF_VAL_BLOB_BIT) != 0
+    let val_len = (val_meta & LEAF_VAL_LEN_MASK).to_u64()
+    let raw = slice_checked(page, val_off, val_len, BODY_END)?
+    if is_blob {
+        if raw.len() != BLOB_REF_LEN {
+            return .Err(KvError.Corrupt)
+        }
+        let blob_ref = BlobRef.decode(raw.view_of())?
+        Pager.read_blob(pager, store_dir, blob_ref)
+    } else {
+        .Ok(raw)
+    }
+}
+
+priv fn leaf_read_value_len(page: [u8], index: u64) -> Result<u64, KvError> {
+    let slot_pos = HEADER_LEN + index * LEAF_SLOT_LEN
+    let val_off = read_u16_le_at(page, slot_pos + 4)?.to_u64()
+    let val_meta = read_u16_le_at(page, slot_pos + 6)?
+    let is_blob = (val_meta & LEAF_VAL_BLOB_BIT) != 0
+    let val_len = (val_meta & LEAF_VAL_LEN_MASK).to_u64()
+    if is_blob {
+        let raw = slice_checked(page, val_off, val_len, BODY_END)?
+        let blob_ref = BlobRef.decode(raw.view_of())?
+        .Ok(blob_ref.len)
+    } else {
+        .Ok(val_len)
+    }
+}
+
+priv fn leaf_read_raw_entry(page: [u8], index: u64) -> Result<LeafEntry, KvError> {
+    let slot_pos = HEADER_LEN + index * LEAF_SLOT_LEN
+    let key_off = read_u16_le_at(page, slot_pos)?.to_u64()
+    let key_len = read_u16_le_at(page, slot_pos + 2)?.to_u64()
+    let val_off = read_u16_le_at(page, slot_pos + 4)?.to_u64()
+    let val_meta = read_u16_le_at(page, slot_pos + 6)?
+    let is_val_blob = (val_meta & LEAF_VAL_BLOB_BIT) != 0
+    let is_key_blob = (val_meta & LEAF_KEY_BLOB_BIT) != 0
+    let val_len = (val_meta & LEAF_VAL_LEN_MASK).to_u64()
+    let key_raw = slice_checked(page, key_off, key_len, BODY_END)?
+    let val_raw = slice_checked(page, val_off, val_len, BODY_END)?
+    if is_val_blob && val_raw.len() != BLOB_REF_LEN {
+        return .Err(KvError.Corrupt)
+    }
+    if is_key_blob && key_raw.len() != BLOB_REF_LEN {
+        return .Err(KvError.Corrupt)
+    }
+    .Ok(LeafEntry {
+        key: EncodedKey {
+            bytes: key_raw
+            is_blob: is_key_blob
+        }
+        val_bytes: val_raw
+        is_val_blob: is_val_blob
+    })
+}
+
+priv fn compare_raw_key(
+    pager: Pager,
+    store_dir: str,
+    raw: [u8],
+    is_blob: bool,
+    target: [u8],
+) -> Result<std.Ordering, KvError> needs { std.sys.Fs } {
+    if !is_blob {
+        return .Ok(std.slice.cmp(raw, target))
+    }
+    let blob_ref = BlobRef.decode(raw)?
+    let full = Pager.read_blob(pager, store_dir, blob_ref)?
+    .Ok(std.slice.cmp(full.view_of(), target))
+}
+
+priv fn btree_within_upper(key: [u8], upper: Bound) -> bool {
+    match upper {
+        .Unbounded => true
+        .Included(end) => std.slice.cmp(key, end.view_of()) != .Greater
+        .Excluded(end) => std.slice.cmp(key, end.view_of()) == .Less
+    }
+}
+
+priv fn i64_len(value: u64) -> Result<i64, KvError> {
+    if value > std.i64.MAX.to_u64() {
+        return .Err(KvError.LengthOverflow)
+    }
+    .Ok(value.to_i64())
+}
+
+priv fn i64_u64(value: u64) -> Result<i64, KvError> {
+    if value > std.i64.MAX.to_u64() {
+        return .Err(KvError.LengthOverflow)
+    }
+    .Ok(value.to_i64())
+}
+
+/// Collects every leaf entry reachable from `page_id` into `out`, recording
+/// per-key value read failures in `errors` so snapshots can surface corruption
+/// lazily.
+priv fn collect_entries(
+    mut pager: Pager,
+    store_dir: str,
+    page_id: u64,
+    mut out: std.BTreeMap<Vec<u8>, Vec<u8>>,
+    mut errors: std.BTreeMap<Vec<u8>, KvError>,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    if page_id == 0 {
+        return .Ok(())
+    }
+    let page = Pager.read_page(mut pager, page_id)?
+    let magic = slice_checked(page.view_of(), 0, 4, PAGE_SIZE)?
+    if bytes_eq(magic, MAGIC_LEAF) {
+        let count = read_u16_le_at(page.view_of(), 6)?.to_u64()
+        for index in 0..count {
+            let key = leaf_read_key_bytes(pager, store_dir, page.view_of(), index)?
+            let value = leaf_read_value_bytes(pager, store_dir, page.view_of(), index)
+            match value {
+                .Ok(bytes) => {
+                    let _ = errors.remove(key.clone())
+                    out.insert(key, bytes)
+                }
+                .Err(error) => {
+                    let _ = out.remove(key.clone())
+                    errors.insert(key, error)
+                }
+            }
+        }
+        return .Ok(())
+    }
+    if !bytes_eq(magic, MAGIC_BRANCH) {
+        return .Err(KvError.Corrupt)
+    }
+    let count = read_u16_le_at(page.view_of(), 6)?.to_u64()
+    for child in 0..=count {
+        let child_page = branch_child(page.view_of(), child)?
+        collect_entries(mut pager, store_dir, child_page, mut out, mut errors)?
+    }
+    .Ok(())
+}

@@ -1,0 +1,1452 @@
+// Durable MVCC store v2 backed by a paged copy-on-write B+tree, bounded
+// Clock page cache, checksummed segmented WAL, external blob files, per-store
+// OS locking, and incremental checkpointing.
+//
+// Spec: Aux Engine SPEC §17 (transactional MVCC storage with durable revisions);
+// W3C `IndexedDB` 3.0 §3.3.1 (`durability` transaction hint: `"relaxed"` is
+// the default matching Chromium; `"strict"` flushes WAL and new blobs with a
+// data sync before returning).
+
+namespace ae.storage.kv
+
+priv const DATA_FILE: str = "data.db"
+priv const LOCK_FILE: str = "store.lock"
+priv const DEFAULT_CACHE_BYTES: u64 = 8 * 1024 * 1024
+priv const DEFAULT_CHECKPOINT_THRESHOLD: u64 = 4 * 1024 * 1024
+priv const DEFAULT_WAL_SEGMENT_BYTES: u64 = 4 * 1024 * 1024
+
+/// Durability guarantee applied when committing a transaction.
+@derive(Copy, Eq)
+pub enum Durability {
+    /// Writes WAL frames to the OS page cache immediately and syncs lazily on
+    /// checkpoint, [`DurableStore.sync`], or [`DurableStore.compact`].
+    Relaxed
+    /// Flushes WAL frames and newly written blobs with a data sync before
+    /// returning.
+    Strict
+}
+
+impl std.Default for Durability {
+    pub fn default() -> Durability {
+        Durability.Relaxed
+    }
+}
+
+/// Configuration for creating or opening a [`DurableStore`].
+pub struct DurableOptions {
+    /// Default commit durability when the caller does not override it.
+    pub durability: Durability
+    /// Maximum memory budget for the B+tree page cache, in bytes.
+    pub cache_bytes: u64
+    /// WAL overlay size that triggers an automatic checkpoint flush.
+    pub checkpoint_threshold_bytes: u64
+    /// Target byte size at which the active WAL segment rotates.
+    pub wal_segment_bytes: u64
+    /// Optional opaque header bytes (at most 256 bytes) persisted atomically
+    /// in the double-buffered meta pages on `create`.
+    pub user_meta: Vec<u8>
+}
+
+impl std.Default for DurableOptions {
+    pub fn default() -> DurableOptions {
+        DurableOptions {
+            durability: Durability.Relaxed
+            cache_bytes: DEFAULT_CACHE_BYTES
+            checkpoint_threshold_bytes: DEFAULT_CHECKPOINT_THRESHOLD
+            wal_segment_bytes: DEFAULT_WAL_SEGMENT_BYTES
+            user_meta: []
+        }
+    }
+}
+
+pub fn DurableOptions.effective_cache_bytes(options: DurableOptions) -> u64 {
+    if options.cache_bytes < PAGE_SIZE * 4 {
+        PAGE_SIZE * 4
+    } else {
+        options.cache_bytes
+    }
+}
+
+pub fn DurableOptions.effective_checkpoint_bytes(options: DurableOptions) -> u64 {
+    let half_cache = DurableOptions.effective_cache_bytes(options) / 2
+    let limited = if options.checkpoint_threshold_bytes < half_cache {
+        options.checkpoint_threshold_bytes
+    } else {
+        half_cache
+    }
+    if limited < 64 * 1024 {
+        64 * 1024
+    } else {
+        limited
+    }
+}
+
+/// Runtime accounting for a [`DurableStore`].
+@derive(Eq)
+pub struct StoreStats {
+    /// Number of pages currently resident in the bounded page cache.
+    pub cached_pages: u64
+    /// Maximum number of pages the cache may hold.
+    pub cache_capacity: u64
+    /// Cumulative page cache hits.
+    pub cache_hits: u64
+    /// Cumulative page cache misses.
+    pub cache_misses: u64
+    /// Total allocated pages in `data.db` (including meta pages 0 and 1).
+    pub page_count: u64
+    /// Total bytes across all active WAL segment files.
+    pub wal_bytes: u64
+    /// Approximate bytes held in the in-memory uncheckpointed WAL overlay.
+    pub wal_overlay_bytes: u64
+    /// Number of checkpoints completed in this handle's lifetime.
+    pub checkpoints: u64
+    /// Highest revision durably flushed into `data.db`.
+    pub checkpoint_rev: u64
+}
+
+priv enum OverlayValue {
+    Put(StoredValue)
+    Delete
+}
+
+priv fn overlay_entry_len(entry: OverlayValue) -> Option<u64> {
+    match entry {
+        .Delete => .None
+        .Put(value) => .Some(StoredValue.len_u64(value))
+    }
+}
+
+priv struct IncrementalCheckpoint {
+    priv staging_tx_id: u64
+    priv staging_rev: u64
+    priv staging_root: u64
+    priv alloc_page_count: u64
+    priv alloc_free_head: u64
+    priv entry_delta: i64
+    priv byte_delta: i64
+    priv freed_blobs: Vec<u64>
+    priv superseded_blobs: Vec<u64>
+    priv captured_layers: Vec<std.BTreeMap<Vec<u8>, OverlayValue>>
+    priv remaining: Vec<(Vec<u8>, BatchOp)>
+}
+
+/// A durable MVCC key-value store owning an exclusive lock on its directory.
+pub struct DurableStore {
+    priv dir: str
+    priv lock: std.sys.Fs.Lock
+    priv pager: Pager
+    priv meta: Meta
+    priv wal: WalWriter
+    priv options: DurableOptions
+    priv revision: u64
+    priv head_overlay: std.BTreeMap<Vec<u8>, OverlayValue>
+    priv frozen_overlays: Vec<std.BTreeMap<Vec<u8>, OverlayValue>>
+    priv overlay_bytes: u64
+    priv overlay_dirty_bytes_cache: bool
+    priv cached_logical_bytes: u64
+    priv unsynced_blobs: Vec<u64>
+    priv overlay_blobs: Vec<u64>
+    priv dead_blobs: Vec<(u64, u64)>
+    priv superseded_blobs: Vec<(u64, u64)>
+    priv checkpoints: u64
+    priv pending_checkpoint: Option<IncrementalCheckpoint>
+    priv replaying: bool
+}
+
+priv fn acquire_store_lock(dir: str) -> Result<std.sys.Fs.Lock, KvError> needs { std.sys.Fs } {
+    let lock_path = std.path.join(dir, LOCK_FILE)
+    let outcome = try std.sys.Fs.try_lock_path(lock_path)
+    match outcome {
+        .Err(error) => .Err(io_error(error))
+        .Ok(option) => match option {
+            .Some(lock) => .Ok(lock)
+            .None => .Err(KvError.Locked)
+        }
+    }
+}
+
+priv fn generate_store_id(dir: str) -> u64 {
+    let mixed: u64 = 0x9e37_79b9_7f4a_7c15
+    for index in 0..dir.len() {
+        mixed = std.u64.wrapping_mul(mixed, 0x100_0000_01b3) ^ dir.byte(index).to_u64()
+    }
+    let stamps = std.perf.now_ns()
+    let value = stamps ^ mixed
+    if value == 0 {
+        1
+    } else {
+        value
+    }
+}
+
+/// Releases the store lock.
+pub fn DurableStore.close(move store: DurableStore) needs { std.sys.Fs } {
+    std.sys.Fs.Lock.release(move store.lock)
+}
+
+/// Releases the store lock (alias of [`close`]).
+pub fn DurableStore.close_quiet(move store: DurableStore) needs { std.sys.Fs } {
+    std.sys.Fs.Lock.release(move store.lock)
+}
+
+pub fn DurableStore.create(directory: str) -> Result<DurableStore, KvError> needs { std.sys.Fs } {
+    DurableStore.create_with_options(directory, DurableOptions.default())
+}
+
+pub fn DurableStore.create_with_options(
+    directory: str,
+    options: DurableOptions,
+) -> Result<DurableStore, KvError> needs { std.sys.Fs } {
+    if options.user_meta.len() > MAX_USER_META {
+        return .Err(KvError.LengthOverflow)
+    }
+    match fs_make_dir_all(directory) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(error)
+    }
+    let lock = match acquire_store_lock(directory) {
+        .Ok(lock) => lock
+        .Err(error) => return .Err(error)
+    }
+    let data_path = std.path.join(directory, DATA_FILE)
+    let exists = fs_exists(data_path)
+    match exists {
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err(error)
+        }
+        .Ok(present) => {
+            if present {
+                std.sys.Fs.Lock.release(move lock)
+                return .Err(KvError.AlreadyExists)
+            }
+        }
+    }
+    let store_id = generate_store_id(directory)
+    let meta = match Meta.new(store_id, options.user_meta.clone()) {
+        .Ok(meta) => meta
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err(error)
+        }
+    }
+    let pager = match Pager.create(data_path, meta, DurableOptions.effective_cache_bytes(options)) {
+        .Ok(pager) => pager
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err(error)
+        }
+    }
+    let wal = match WalWriter.open_segment(directory, store_id, 1, options.wal_segment_bytes) {
+        .Ok(wal) => wal
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err(error)
+        }
+    }
+    match fs_sync_dir(directory) {
+        .Ok(_) => {}
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err(error)
+        }
+    }
+    let logical = meta.logical_bytes
+    .Ok(DurableStore {
+        dir: directory.clone()
+        lock: lock
+        pager: pager
+        meta: meta
+        wal: wal
+        options: options.clone()
+        revision: 0
+        head_overlay: std.BTreeMap.new<Vec<u8>, OverlayValue>()
+        frozen_overlays: []
+        overlay_bytes: 0
+        overlay_dirty_bytes_cache: false
+        cached_logical_bytes: logical
+        unsynced_blobs: []
+        overlay_blobs: []
+        dead_blobs: []
+        superseded_blobs: []
+        checkpoints: 0
+        pending_checkpoint: .None
+        replaying: false
+    })
+}
+
+pub fn DurableStore.open(directory: str) -> Result<DurableStore, KvError> needs { std.sys.Fs } {
+    DurableStore.open_with_options(directory, DurableOptions.default())
+}
+
+pub fn DurableStore.open_with_options(
+    directory: str,
+    options: DurableOptions,
+) -> Result<DurableStore, KvError> needs { std.sys.Fs } {
+    let dir_exists = match fs_exists(directory) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    if !dir_exists {
+        return .Err(KvError.NotFound)
+    }
+    let data_path = std.path.join(directory, DATA_FILE)
+    let data_exists = match fs_exists(data_path) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    if !data_exists {
+        return .Err(KvError.NotFound)
+    }
+    let lock = match acquire_store_lock(directory) {
+        .Ok(lock) => lock
+        .Err(error) => return .Err(error)
+    }
+    match cleanup_temp_blobs(directory) {
+        .Ok(_) => {}
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err(error)
+        }
+    }
+    let opened = Pager.open(data_path, DurableOptions.effective_cache_bytes(options))
+    let (pager, meta) = match opened {
+        .Ok(value) => value
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err(error)
+        }
+    }
+    let store_id = meta.store_id
+    let min_segment = meta.wal_min_segment
+    let checkpoint_rev = meta.wal_checkpoint_rev
+    let logical = meta.logical_bytes
+    let wal = match WalWriter.open_segment(
+        directory,
+        store_id,
+        if min_segment < 1 { 1 } else { min_segment },
+        options.wal_segment_bytes,
+    ) {
+        .Ok(wal) => wal
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err(error)
+        }
+    }
+    let store = DurableStore {
+        dir: directory.clone()
+        lock: lock
+        pager: pager
+        meta: meta
+        wal: wal
+        options: options.clone()
+        revision: checkpoint_rev
+        head_overlay: std.BTreeMap.new<Vec<u8>, OverlayValue>()
+        frozen_overlays: []
+        overlay_bytes: 0
+        overlay_dirty_bytes_cache: false
+        cached_logical_bytes: logical
+        unsynced_blobs: []
+        overlay_blobs: []
+        dead_blobs: []
+        superseded_blobs: []
+        checkpoints: 0
+        pending_checkpoint: .None
+        replaying: true
+    }
+    let outcome = DurableStore.open_replay(mut store)
+    match outcome {
+        .Ok(_) => .Ok(store)
+        .Err(error) => {
+            DurableStore.close(store)
+            .Err(error)
+        }
+    }
+}
+
+priv fn DurableStore.open_replay(mut store: DurableStore) -> Result<(), KvError> needs { std.sys.Fs } {
+    let strict = match store.options.durability {
+        .Strict => true
+        .Relaxed => false
+    }
+    let checkpoint_rev = store.meta.wal_checkpoint_rev
+    let min_segment = store.meta.wal_min_segment
+    let store_id = store.meta.store_id
+    let threshold = DurableOptions.effective_checkpoint_bytes(store.options)
+    let dir = store.dir.clone()
+    let outcome = replay_segments(
+        dir,
+        store_id,
+        checkpoint_rev,
+        min_segment,
+        strict,
+    ) { frame =>
+        DurableStore.apply_replayed_frame(mut store, frame, threshold)
+    }
+    let (active_segment, recovered_rev) = match outcome {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    store.replaying = false
+    store.revision = recovered_rev
+    if store.overlay_bytes >= threshold {
+        DurableStore.flush_checkpoint_full(mut store)?
+    }
+    let segment = if active_segment < 1 { 1 } else { active_segment }
+    store.wal = WalWriter.open_segment(dir, store_id, segment, store.options.wal_segment_bytes)?
+    if store.meta.wal_checkpoint_rev >= store.revision && DurableStore.overlay_is_empty(store) {
+        remove_segments_before(dir, segment)?
+        WalWriter.reset_empty(mut store.wal)?
+        if store.meta.wal_min_segment != segment {
+            store.meta.wal_min_segment = segment
+            Pager.write_meta(store.pager, store.meta)?
+        }
+    }
+    .Ok(())
+}
+
+/// Committed revision.
+pub fn DurableStore.revision(store: DurableStore) -> u64 {
+    store.revision
+}
+
+/// Sum of key and value lengths in the committed revision.
+pub fn DurableStore.bytes(mut store: DurableStore) -> u64 needs { std.sys.Fs } {
+    if !store.overlay_dirty_bytes_cache {
+        return store.cached_logical_bytes
+    }
+    match DurableStore.compute_exact_logical_bytes(mut store) {
+        .Ok(value) => value
+        .Err(_) => store.cached_logical_bytes
+    }
+}
+
+/// Opaque header bytes persisted on creation.
+pub fn DurableStore.user_meta(store: DurableStore) -> Vec<u8> {
+    store.meta.user_meta.clone()
+}
+
+/// Active default durability setting.
+pub fn DurableStore.durability(store: DurableStore) -> Durability {
+    store.options.durability
+}
+
+/// Updates the default durability setting for subsequent commits.
+pub fn DurableStore.set_durability(mut store: DurableStore, durability: Durability) {
+    store.options.durability = durability
+}
+
+/// Read-only MVCC view pinned to the current committed revision.
+pub fn DurableStore.snapshot(mut store: DurableStore) -> Snapshot needs { std.sys.Fs } {
+    let base = std.BTreeMap.new<Vec<u8>, Vec<u8>>()
+    let errors = std.BTreeMap.new<Vec<u8>, KvError>()
+    let scan_error: Option<KvError> = .None
+    let collected = collect_entries(
+        mut store.pager,
+        store.dir,
+        store.meta.root_page,
+        mut base,
+        mut errors,
+    )
+    match collected {
+        .Ok(_) => {}
+        .Err(error) => scan_error = .Some(error)
+    }
+    if scan_error is .None {
+        let layers = DurableStore.current_layers(store)
+        let layer_index = layers.len()
+        while layer_index > 0 {
+            layer_index -= 1
+            let entries = layers[layer_index].entries_cloned()
+            for entry_index in 0..entries.len() {
+                let (key, value) = entries[entry_index].clone()
+                match value {
+                    .Delete => {
+                        let _ = base.remove(key.clone())
+                        let _ = errors.remove(key)
+                    }
+                    .Put(stored) => {
+                        let materialized = StoredValue.materialize(stored, store.pager, store.dir)
+                        match materialized {
+                            .Ok(bytes) => {
+                                let _ = errors.remove(key.clone())
+                                base.insert(key, bytes)
+                            }
+                            .Err(error) => {
+                                let _ = base.remove(key.clone())
+                                errors.insert(key, error)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let items = base.entries_cloned()
+    let total: u64 = 0
+    for index in 0..items.len() {
+        total += items[index].0.len() + items[index].1.len()
+    }
+    Snapshot {
+        revision: store.revision
+        root: empty_root()
+        bytes: total
+        next_id: 0
+        paged: true
+        paged_items: items
+        paged_errors: errors
+        paged_scan_error: scan_error
+    }
+}
+
+/// Write overlay based on the current committed revision.
+pub fn DurableStore.transaction(store: DurableStore) -> Transaction needs { std.sys.Fs } {
+    let base_map = std.BTreeMap.new<Vec<u8>, Vec<u8>>()
+    let layers = DurableStore.current_layers(store)
+    let layer_index = layers.len()
+    while layer_index > 0 {
+        layer_index -= 1
+        let entries = layers[layer_index].entries_cloned()
+        for entry_index in 0..entries.len() {
+            let (key, value) = entries[entry_index].clone()
+            match value {
+                .Delete => {
+                    let _ = base_map.remove(key)
+                }
+                .Put(stored) => {
+                    let materialized = StoredValue.materialize(stored, store.pager, store.dir)
+                    if materialized is .Ok(bytes) {
+                        base_map.insert(key, bytes.clone())
+                    }
+                }
+            }
+        }
+    }
+    let items = base_map.entries_cloned()
+    let cached: Option<u64> = if store.overlay_dirty_bytes_cache {
+        .None
+    } else {
+        .Some(store.cached_logical_bytes)
+    }
+    Transaction {
+        base_revision: store.revision
+        root: empty_root()
+        bytes: store.cached_logical_bytes
+        dirty: false
+        next_id: 0
+        write_set: std.BTreeMap.new<Vec<u8>, WriteOp>()
+        paged: true
+        paged_complete: false
+        paged_items: items
+        paged_errors: std.BTreeMap.new<Vec<u8>, KvError>()
+        paged_base_bytes: store.cached_logical_bytes
+        paged_cached_bytes: cached
+    }
+}
+
+pub fn DurableStore.commit(
+    mut store: DurableStore,
+    move transaction: Transaction,
+) -> Result<u64, KvError> needs { std.sys.Fs } {
+    let durability = store.options.durability
+    DurableStore.commit_with_durability(mut store, move transaction, durability)
+}
+
+pub fn DurableStore.commit_with_durability(
+    mut store: DurableStore,
+    move transaction: Transaction,
+    durability: Durability,
+) -> Result<u64, KvError> needs { std.sys.Fs } {
+    if !Transaction.is_dirty(transaction) {
+        return .Ok(store.revision)
+    }
+    if Transaction.base_revision(transaction) != store.revision {
+        return .Err(KvError.Conflict {
+            base: Transaction.base_revision(transaction)
+            current: store.revision
+        })
+    }
+    let write_set = Transaction.take_write_set(move transaction)
+    let new_rev = match checked_add_u64(store.revision, 1) {
+        .Some(value) => value
+        .None => return .Err(KvError.LengthOverflow)
+    }
+    let strict = match durability {
+        .Strict => true
+        .Relaxed => false
+    }
+    let staged = stage_write_set(mut store, mut write_set, strict)?
+    let wal_ops = staged.0
+    let new_blob_ids = staged.1
+    WalWriter.clear_batch(mut store.wal)
+    WalWriter.reserve_batch(mut store.wal, estimate_wal_bytes(wal_ops.view_of()))
+    WalWriter.encode_into_batch(mut store.wal, new_rev, wal_ops.view_of())?
+    let flushed = WalWriter.flush_batch(mut store.wal, strict)
+    match flushed {
+        .Ok(_) => {}
+        .Err(error) => {
+            for blob_id in new_blob_ids {
+                let _ = remove_blob(store.dir, blob_id)
+            }
+            return .Err(error)
+        }
+    }
+
+    if strict {
+        store.unsynced_blobs.clear()
+    } else {
+        for blob_id in new_blob_ids {
+            store.unsynced_blobs.push(blob_id)
+        }
+    }
+
+    record_overlay_ops(mut store, move wal_ops)
+    store.revision = new_rev
+    WalWriter.maybe_rotate(mut store.wal, strict)?
+    let threshold = DurableOptions.effective_checkpoint_bytes(store.options)
+    if store.overlay_bytes >= threshold || store.frozen_overlays.len() >= 8 {
+        DurableStore.flush_checkpoint_full(mut store)?
+    }
+    .Ok(new_rev)
+}
+
+pub fn DurableStore.commit_batch(
+    mut store: DurableStore,
+    transactions: Vec<Transaction>,
+    durability: Durability,
+) -> Result<Vec<Result<u64, KvError>>, KvError> needs { std.sys.Fs } {
+    let strict = match durability {
+        .Strict => true
+        .Relaxed => false
+    }
+    let results: Vec<Result<u64, KvError>> = Vec.with_capacity<Result<u64, KvError>>(transactions.len())
+    let staged: Vec<Vec<WalOp>> = []
+    let pending_rev: u64 = store.revision
+    let batch_blobs: Vec<u64> = []
+    WalWriter.clear_batch(mut store.wal)
+
+    for tx_index in 0..transactions.len() {
+        let tx = transactions[tx_index].clone()
+        if !Transaction.is_dirty(tx) {
+            results.push(.Ok(pending_rev))
+            continue
+        }
+        if Transaction.base_revision(tx) != pending_rev {
+            results.push(.Err(KvError.Conflict {
+                base: Transaction.base_revision(tx)
+                current: pending_rev
+            }))
+            continue
+        }
+        let next_rev = match checked_add_u64(pending_rev, 1) {
+            .Some(value) => value
+            .None => {
+                results.push(.Err(KvError.LengthOverflow))
+                continue
+            }
+        }
+        let write_set = Transaction.take_write_set(tx.clone())
+        let staged_outcome = stage_write_set(mut store, mut write_set, strict)
+        let (wal_ops, new_blobs) = match staged_outcome {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        WalWriter.reserve_batch(mut store.wal, estimate_wal_bytes(wal_ops.view_of()))
+        WalWriter.encode_into_batch(mut store.wal, next_rev, wal_ops.view_of())?
+        for blob_id in new_blobs {
+            batch_blobs.push(blob_id)
+        }
+        staged.push(wal_ops)
+        pending_rev = next_rev
+        results.push(.Ok(next_rev))
+    }
+
+    let flushed = WalWriter.flush_batch(mut store.wal, strict)
+    match flushed {
+        .Ok(_) => {}
+        .Err(error) => {
+            for blob_id in batch_blobs {
+                let _ = remove_blob(store.dir, blob_id)
+            }
+            return .Err(error)
+        }
+    }
+
+    if strict {
+        store.unsynced_blobs.clear()
+    } else {
+        for blob_id in batch_blobs {
+            store.unsynced_blobs.push(blob_id)
+        }
+    }
+    for ops_index in 0..staged.len() {
+        let ops = staged[ops_index].clone()
+        record_overlay_ops(mut store, move ops)
+    }
+    store.revision = pending_rev
+    WalWriter.maybe_rotate(mut store.wal, strict)?
+    let threshold = DurableOptions.effective_checkpoint_bytes(store.options)
+    if store.overlay_bytes >= threshold || store.frozen_overlays.len() >= 8 {
+        DurableStore.flush_checkpoint_full(mut store)?
+    }
+    .Ok(results)
+}
+
+pub fn DurableStore.sync(mut store: DurableStore) -> Result<(), KvError> needs { std.sys.Fs } {
+    if store.unsynced_blobs.len() > 0 {
+        sync_blob_files(store.dir, store.unsynced_blobs.view_of())?
+        store.unsynced_blobs.clear()
+    }
+    WalWriter.sync(store.wal)
+}
+
+pub fn DurableStore.checkpoint_step(
+    mut store: DurableStore,
+    max_ops: u64,
+) -> Result<u64, KvError> needs { std.sys.Fs } {
+    if max_ops == 0 {
+        return .Ok(0)
+    }
+    if store.pending_checkpoint.is_none() {
+        if DurableStore.overlay_is_empty(store) {
+            return .Ok(0)
+        }
+        DurableStore.begin_checkpoint(mut store)?
+    }
+    let state_opt = std.mem.replace(mut store.pending_checkpoint, .None)
+    let state = match state_opt {
+        .Some(value) => value
+        .None => return .Ok(0)
+    }
+    let take = if max_ops < state.remaining.len() {
+        max_ops
+    } else {
+        state.remaining.len()
+    }
+    let chunk = state.remaining.slice(0, take)
+    state.remaining.drop_front(take)
+
+    let temp_meta = store.meta.clone()
+    temp_meta.page_count = state.alloc_page_count
+    temp_meta.free_list_head = state.alloc_free_head
+    let alloc = PageAllocator.new(mut store.pager, temp_meta, state.staging_tx_id)?
+    let res = apply_batch(
+        mut store.pager,
+        store.dir,
+        mut alloc,
+        state.staging_root,
+        state.staging_tx_id,
+        mut store.meta.next_blob_id,
+        chunk.view_of(),
+    )?
+    for freed_index in 0..res.freed_pages.len() {
+        PageAllocator.free_later(mut alloc, res.freed_pages[freed_index])
+    }
+    let finished = PageAllocator.finish(mut alloc, store.pager)?
+    state.staging_root = res.root_page
+    state.alloc_page_count = finished.0
+    state.alloc_free_head = finished.1
+    state.entry_delta = match checked_add_i64(state.entry_delta, res.entry_delta) {
+        .Some(value) => value
+        .None => return .Err(KvError.LengthOverflow)
+    }
+    state.byte_delta = match checked_add_i64(state.byte_delta, res.byte_delta) {
+        .Some(value) => value
+        .None => return .Err(KvError.LengthOverflow)
+    }
+    for freed_index in 0..res.freed_blobs.len() {
+        state.freed_blobs.push(res.freed_blobs[freed_index])
+    }
+
+    if state.remaining.len() == 0 {
+        DurableStore.finish_checkpoint(mut store, move state)?
+    } else {
+        store.pending_checkpoint = .Some(state)
+    }
+    .Ok(take)
+}
+
+pub fn DurableStore.compact(mut store: DurableStore) -> Result<(), KvError> needs { std.sys.Fs } {
+    DurableStore.sync(mut store)?
+    DurableStore.flush_checkpoint_full(mut store)?
+    DurableStore.reclaim_dead_blobs(mut store)
+    DurableStore.sweep_unreferenced_blobs(mut store)
+}
+
+pub fn DurableStore.wal_bytes(store: DurableStore) -> Result<u64, KvError> needs { std.sys.Fs } {
+    total_wal_bytes(store.dir)
+}
+
+pub fn DurableStore.snapshot_bytes(store: DurableStore) -> Result<u64, KvError> needs { std.sys.Fs } {
+    Pager.file_len(store.pager)
+}
+
+pub fn DurableStore.stats(store: DurableStore) -> Result<StoreStats, KvError> needs { std.sys.Fs } {
+    let stats = Pager.cache_stats(store.pager)
+    let wal_total = total_wal_bytes(store.dir)?
+    .Ok(StoreStats {
+        cached_pages: stats.0
+        cache_capacity: stats.1
+        cache_hits: stats.2
+        cache_misses: stats.3
+        page_count: store.meta.page_count
+        wal_bytes: wal_total
+        wal_overlay_bytes: store.overlay_bytes
+        checkpoints: store.checkpoints
+        checkpoint_rev: store.meta.wal_checkpoint_rev
+    })
+}
+
+priv fn DurableStore.apply_replayed_frame(
+    mut store: DurableStore,
+    frame: WalFrame,
+    ckpt_threshold: u64,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    let ops = frame.ops.clone()
+    for index in 0..ops.len() {
+        match ops[index] {
+            .PutBlob(_, blob_ref) => {
+                if blob_ref.id >= store.meta.next_blob_id {
+                    store.meta.next_blob_id = match checked_add_u64(blob_ref.id, 1) {
+                        .Some(value) => value
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    record_overlay_ops(mut store, move ops)
+    store.revision = frame.revision
+    if store.overlay_bytes >= ckpt_threshold && !DurableStore.overlay_has_large_key(store) {
+        DurableStore.flush_checkpoint_full(mut store)?
+    }
+    .Ok(())
+}
+
+priv fn DurableStore.overlay_has_large_key(store: DurableStore) -> bool {
+    let head_keys = store.head_overlay.keys_cloned()
+    for index in 0..head_keys.len() {
+        if head_keys[index].len() > MAX_INLINE_KEY_BYTES {
+            return true
+        }
+    }
+    for frozen_index in 0..store.frozen_overlays.len() {
+        let keys = store.frozen_overlays[frozen_index].keys_cloned()
+        for index in 0..keys.len() {
+            if keys[index].len() > MAX_INLINE_KEY_BYTES {
+                return true
+            }
+        }
+    }
+    match store.pending_checkpoint {
+        .Some(checkpoint) => {
+            for layer_index in 0..checkpoint.captured_layers.len() {
+                let keys = checkpoint.captured_layers[layer_index].keys_cloned()
+                for index in 0..keys.len() {
+                    if keys[index].len() > MAX_INLINE_KEY_BYTES {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        .None => false
+    }
+}
+
+priv fn stage_write_set(
+    mut store: DurableStore,
+    mut write_set: std.BTreeMap<Vec<u8>, WriteOp>,
+    strict: bool,
+) -> Result<(Vec<WalOp>, Vec<u64>), KvError> needs { std.sys.Fs } {
+    let ops: Vec<WalOp> = Vec.with_capacity<WalOp>(write_set.len())
+    let blob_ids: Vec<u64> = []
+    while write_set.len() > 0 {
+        let entry = write_set.pop_first()
+        let (key, op) = match entry {
+            .Some(value) => value
+            .None => break
+        }
+        match op {
+            .Delete => ops.push(WalOp.Delete(key))
+            .Put(value) => {
+                if value.len() > BLOB_THRESHOLD {
+                    let id = store.meta.next_blob_id
+                    store.meta.next_blob_id = match checked_add_u64(id, 1) {
+                        .Some(next_id) => next_id
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                    let blob_ref = write_blob(store.dir, id, value.view_of(), strict)?
+                    blob_ids.push(id)
+                    ops.push(WalOp.PutBlob(key, blob_ref))
+                } else {
+                    ops.push(WalOp.PutInline(key, value.clone()))
+                }
+            }
+        }
+    }
+    .Ok((ops, blob_ids))
+}
+
+priv fn record_overlay_ops(
+    mut store: DurableStore,
+    move ops: Vec<WalOp>,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    for op_index in 0..ops.len() {
+        let key_for_lookup: Vec<u8> = match ops[op_index] {
+            .Delete(key) => key.clone()
+            .PutInline(key, _) => key.clone()
+            .PutBlob(key, _) => key.clone()
+        }
+        let old_result: Result<Option<u64>, KvError> = match ops[op_index] {
+            .Delete(_) => DurableStore.current_value_len(mut store, key_for_lookup.view_of())
+            .PutInline(_, _) => {
+                let (found, old_len) = DurableStore.overlay_value_len(store, key_for_lookup.view_of())
+                if found {
+                    .Ok(old_len)
+                } else {
+                    store.overlay_dirty_bytes_cache = true
+                    .Ok(.None)
+                }
+            }
+            .PutBlob(_, _) => {
+                let (found, old_len) = DurableStore.overlay_value_len(store, key_for_lookup.view_of())
+                if found {
+                    .Ok(old_len)
+                } else {
+                    store.overlay_dirty_bytes_cache = true
+                    .Ok(.None)
+                }
+            }
+        }
+        let old_len: u64 = match old_result {
+            .Ok(option) => match option {
+                .Some(len) => len
+                .None => 0
+            }
+            .Err(_) => 0
+        }
+        let op_owned = ops[op_index].clone()
+        let key: Vec<u8> = match op_owned {
+            .Delete(key) => key
+            .PutInline(key, _) => key
+            .PutBlob(key, _) => key
+        }
+        let value: OverlayValue = match ops[op_index].clone() {
+            .Delete(_) => OverlayValue.Delete
+            .PutInline(_, bytes) => OverlayValue.Put(StoredValue.Inline(bytes))
+            .PutBlob(_, blob_ref) => {
+                store.overlay_blobs.push(blob_ref.id)
+                OverlayValue.Put(StoredValue.Blob(blob_ref))
+            }
+        }
+        DurableStore.account_overlay_op(mut store, key.view_of(), value, old_result)
+        let value_bytes: u64 = match value.clone() {
+            .Delete => old_len
+            .Put(stored) => match stored {
+                .Inline(bytes) => bytes.len()
+                .Blob(blob_ref) => blob_ref.len
+            }
+        }
+        store.overlay_bytes = std.u64.saturating_add(
+            std.u64.saturating_add(store.overlay_bytes, key.len()),
+            std.u64.saturating_add(value_bytes, 16),
+        )
+        store.head_overlay.insert(key, value)
+    }
+    .Ok(())
+}
+
+priv fn DurableStore.account_overlay_op(
+    mut store: DurableStore,
+    key: [u8],
+    value: OverlayValue,
+    old: Result<Option<u64>, KvError>,
+) {
+    let old_ok = match old {
+        .Ok(option) => option
+        .Err(_) => {
+            store.overlay_dirty_bytes_cache = true
+            return
+        }
+    }
+    let key_len = key.len()
+    if old_ok is .Some(old_len_view) {
+        let old_len = old_len_view
+        let removal = std.u64.saturating_add(key_len, old_len)
+        store.cached_logical_bytes = std.u64.saturating_sub(store.cached_logical_bytes, removal)
+    }
+    match value {
+        .Put(stored) => {
+            let addition = std.u64.saturating_add(key_len, StoredValue.len_u64(stored))
+            store.cached_logical_bytes = std.u64.saturating_add(store.cached_logical_bytes, addition)
+        }
+        .Delete => {}
+    }
+}
+
+priv fn DurableStore.overlay_value_len(
+    store: DurableStore,
+    key: [u8],
+) -> (bool, Option<u64>) {
+    match store.head_overlay.get_cloned(key.to_vec()) {
+        .Some(entry) => return (true, overlay_entry_len(entry))
+        .None => {}
+    }
+    let frozen_index = store.frozen_overlays.len()
+    while frozen_index > 0 {
+        frozen_index -= 1
+        match store.frozen_overlays[frozen_index].get_cloned(key.to_vec()) {
+            .Some(entry) => return (true, overlay_entry_len(entry))
+            .None => {}
+        }
+    }
+    match store.pending_checkpoint {
+        .Some(checkpoint) => {
+            for layer_index in 0..checkpoint.captured_layers.len() {
+                match checkpoint.captured_layers[layer_index].get_cloned(key.to_vec()) {
+                    .Some(entry) => return (true, overlay_entry_len(entry))
+                    .None => {}
+                }
+            }
+            (false, .None)
+        }
+        .None => (false, .None)
+    }
+}
+
+priv fn DurableStore.current_value_len(
+    mut store: DurableStore,
+    key: [u8],
+) -> Result<Option<u64>, KvError> needs { std.sys.Fs } {
+    let looked = DurableStore.overlay_value_len(store, key)
+    if looked.0 {
+        return .Ok(looked.1)
+    }
+    btree_get_value_len(mut store.pager, store.dir, store.meta.root_page, key)
+}
+
+priv fn DurableStore.overlay_is_empty(store: DurableStore) -> bool {
+    if !store.head_overlay.is_empty() {
+        return false
+    }
+    for index in 0..store.frozen_overlays.len() {
+        if !store.frozen_overlays[index].is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn DurableStore.take_overlay_ops(
+    mut store: DurableStore,
+    keep_captured_layers: bool,
+) -> (Vec<(Vec<u8>, BatchOp)>, Vec<std.BTreeMap<Vec<u8>, OverlayValue>>) {
+    let head = std.mem.replace(
+        mut store.head_overlay,
+        std.BTreeMap.new<Vec<u8>, OverlayValue>(),
+    )
+    let frozen = std.mem.replace(
+        mut store.frozen_overlays,
+        Vec.new<std.BTreeMap<Vec<u8>, OverlayValue>>(),
+    )
+    store.overlay_bytes = 0
+
+    if !keep_captured_layers && frozen.len() == 0 {
+        let ops: Vec<(Vec<u8>, BatchOp)> = []
+        let entries = head.entries_cloned()
+        for index in 0..entries.len() {
+            let (key, value) = entries[index].clone()
+            ops.push((key, overlay_to_batch(value)))
+        }
+        return (ops, [])
+    }
+
+    let merged = std.BTreeMap.new<Vec<u8>, OverlayValue>()
+    for layer_index in 0..frozen.len() {
+        let entries = frozen[layer_index].entries_cloned()
+        for index in 0..entries.len() {
+            let (key, value) = entries[index].clone()
+            merged.insert(key, value)
+        }
+    }
+    let head_entries = head.entries_cloned()
+    for index in 0..head_entries.len() {
+        let (key, value) = head_entries[index].clone()
+        merged.insert(key, value)
+    }
+    let ops: Vec<(Vec<u8>, BatchOp)> = []
+    let merged_entries = merged.entries_cloned()
+    for index in 0..merged_entries.len() {
+        let (key, value) = merged_entries[index].clone()
+        ops.push((key, overlay_to_batch(value)))
+    }
+    let captured: Vec<std.BTreeMap<Vec<u8>, OverlayValue>> = []
+    if keep_captured_layers {
+        captured.push(head)
+        let frozen_index = frozen.len()
+        while frozen_index > 0 {
+            frozen_index -= 1
+            captured.push(frozen[frozen_index].clone())
+        }
+    }
+    (ops, captured)
+}
+
+priv fn DurableStore.begin_checkpoint(mut store: DurableStore) -> Result<(), KvError> needs { std.sys.Fs } {
+    if store.unsynced_blobs.len() > 0 {
+        sync_blob_files(store.dir, store.unsynced_blobs.view_of())?
+        store.unsynced_blobs.clear()
+    }
+    let taken = DurableStore.take_overlay_ops(mut store, true)
+    let ops = taken.0
+    let captured_layers = taken.1
+    let next_tx = match checked_add_u64(store.meta.tx_id, 1) {
+        .Some(value) => value
+        .None => return .Err(KvError.LengthOverflow)
+    }
+    let covered = std.mem.take(mut store.overlay_blobs)
+    let referenced = std.BTreeSet.new<u64>()
+    for index in 0..ops.len() {
+        match ops[index].1 {
+            .Put(stored) => match stored {
+                .Blob(blob_ref) => referenced.insert(blob_ref.id),
+                .Inline(_) => false
+            },
+            .Delete => false
+        }
+    }
+    let superseded: Vec<u64> = []
+    for index in 0..covered.len() {
+        if !referenced.contains(covered[index]) {
+            superseded.push(covered[index])
+        }
+    }
+    let state = IncrementalCheckpoint {
+        staging_tx_id: next_tx
+        staging_rev: store.revision
+        staging_root: store.meta.root_page
+        alloc_page_count: store.meta.page_count
+        alloc_free_head: store.meta.free_list_head
+        entry_delta: 0
+        byte_delta: 0
+        freed_blobs: []
+        superseded_blobs: superseded
+        captured_layers: captured_layers
+        remaining: ops
+    }
+    store.pending_checkpoint = .Some(state)
+    .Ok(())
+}
+
+priv fn DurableStore.flush_checkpoint_full(mut store: DurableStore) -> Result<(), KvError> needs { std.sys.Fs } {
+    while store.pending_checkpoint.is_some() || !DurableStore.overlay_is_empty(store) {
+        if store.pending_checkpoint.is_none() {
+            DurableStore.begin_checkpoint(mut store)?
+        }
+        DurableStore.checkpoint_step(mut store, std.u64.MAX)?
+    }
+    .Ok(())
+}
+
+priv fn DurableStore.finish_checkpoint(
+    mut store: DurableStore,
+    move state: IncrementalCheckpoint,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    Pager.sync_data(store.pager)?
+    let new_entries = apply_delta(store.meta.entry_count, state.entry_delta)?
+    let new_bytes = apply_delta(store.meta.logical_bytes, state.byte_delta)?
+    let active_seg = WalWriter.segment_id(store.wal)
+
+    let next_meta = store.meta.clone()
+    next_meta.tx_id = state.staging_tx_id
+    next_meta.root_page = state.staging_root
+    next_meta.page_count = state.alloc_page_count
+    next_meta.free_list_head = state.alloc_free_head
+    next_meta.wal_checkpoint_rev = state.staging_rev
+    if !store.replaying {
+        next_meta.wal_min_segment = active_seg
+    }
+    next_meta.entry_count = new_entries
+    next_meta.logical_bytes = new_bytes
+
+    Pager.write_meta(store.pager, next_meta)?
+    store.meta = next_meta
+    store.checkpoints = std.u64.saturating_add(store.checkpoints, 1)
+
+    for index in 0..state.freed_blobs.len() {
+        store.dead_blobs.push((store.meta.tx_id, state.freed_blobs[index]))
+    }
+    for index in 0..state.superseded_blobs.len() {
+        store.superseded_blobs.push((store.meta.tx_id, state.superseded_blobs[index]))
+    }
+
+    if DurableStore.overlay_is_empty(store) {
+        store.overlay_bytes = 0
+        store.overlay_dirty_bytes_cache = false
+        store.cached_logical_bytes = store.meta.logical_bytes
+    }
+
+    if !store.replaying && state.staging_rev >= store.revision {
+        remove_segments_before(store.dir, active_seg)?
+        WalWriter.reset_empty(mut store.wal)?
+    }
+    DurableStore.reclaim_dead_blobs(mut store)
+    .Ok(())
+}
+
+priv fn DurableStore.reclaim_dead_blobs(mut store: DurableStore) -> Result<(), KvError> needs { std.sys.Fs } {
+    let safe_tx = std.u64.saturating_sub(store.meta.tx_id, 1)
+    while store.dead_blobs.len() > 0 {
+        let entry = store.dead_blobs[0]
+        if entry.0 > safe_tx {
+            break
+        }
+        let _ = store.dead_blobs.try_remove(0)
+        let _ = remove_blob(store.dir, entry.1)
+    }
+    while store.superseded_blobs.len() > 0 {
+        let entry = store.superseded_blobs[0]
+        let _ = store.superseded_blobs.try_remove(0)
+        let _ = remove_blob(store.dir, entry.1)
+    }
+    .Ok(())
+}
+
+priv fn DurableStore.current_layers(
+    store: DurableStore,
+) -> Vec<std.BTreeMap<Vec<u8>, OverlayValue>> {
+    let layers: Vec<std.BTreeMap<Vec<u8>, OverlayValue>> = []
+    layers.push(store.head_overlay.clone())
+    let frozen_index = store.frozen_overlays.len()
+    while frozen_index > 0 {
+        frozen_index -= 1
+        layers.push(store.frozen_overlays[frozen_index].clone())
+    }
+    match store.pending_checkpoint {
+        .Some(checkpoint) => {
+            for layer_index in 0..checkpoint.captured_layers.len() {
+                layers.push(checkpoint.captured_layers[layer_index].clone())
+            }
+        }
+        .None => {}
+    }
+    layers
+}
+
+priv fn DurableStore.compute_exact_logical_bytes(
+    mut store: DurableStore,
+) -> Result<u64, KvError> needs { std.sys.Fs } {
+    let layers = DurableStore.current_layers(store)
+    compute_overlay_bytes(
+        mut store.pager,
+        store.dir,
+        store.meta.root_page,
+        store.meta.logical_bytes,
+        layers.view_of(),
+    )
+}
+
+priv fn compute_overlay_bytes(
+    mut pager: Pager,
+    store_dir: str,
+    root_page: u64,
+    base_logical_bytes: u64,
+    layers: [std.BTreeMap<Vec<u8>, OverlayValue>],
+) -> Result<u64, KvError> needs { std.sys.Fs } {
+    let base_i64 = match i64_len_u64(base_logical_bytes) {
+        .Ok(value) => value
+        .Err(_) => return .Err(KvError.LengthOverflow)
+    }
+    let total: i64 = base_i64
+    let seen = std.BTreeMap.new<Vec<u8>, OverlayValue>()
+    let layer_index = layers.len()
+    while layer_index > 0 {
+        layer_index -= 1
+        let entries = layers[layer_index].entries_cloned()
+        for index in 0..entries.len() {
+            let (key, value) = entries[index].clone()
+            seen.insert(key, value)
+        }
+    }
+    let entries = seen.entries_cloned()
+    for index in 0..entries.len() {
+        let (key, val) = entries[index].clone()
+        let old = btree_get_value_len(mut pager, store_dir, root_page, key.view_of())?
+        let key_len = match i64_len_u64(key.len()) {
+            .Ok(value) => value
+            .Err(_) => return .Err(KvError.LengthOverflow)
+        }
+        match (old, val) {
+            (.None, OverlayValue.Delete) => {}
+            (.Some(old_len), OverlayValue.Delete) => {
+                let remove = match checked_add_i64(key_len, match i64_len_u64(old_len) {
+                    .Ok(value) => value
+                    .Err(_) => return .Err(KvError.LengthOverflow)
+                }) {
+                    .Some(value) => value
+                    .None => return .Err(KvError.LengthOverflow)
+                }
+                total = match checked_sub_i64(total, remove) {
+                    .Some(value) => value
+                    .None => return .Err(KvError.LengthOverflow)
+                }
+            }
+            (.None, OverlayValue.Put(new_val)) => {
+                let add = match checked_add_i64(key_len, match i64_len_u64(StoredValue.len_u64(new_val)) {
+                    .Ok(value) => value
+                    .Err(_) => return .Err(KvError.LengthOverflow)
+                }) {
+                    .Some(value) => value
+                    .None => return .Err(KvError.LengthOverflow)
+                }
+                total = match checked_add_i64(total, add) {
+                    .Some(value) => value
+                    .None => return .Err(KvError.LengthOverflow)
+                }
+            }
+            (.Some(old_len), OverlayValue.Put(new_val)) => {
+                let difference = match checked_sub_i64(
+                    match i64_len_u64(StoredValue.len_u64(new_val)) {
+                        .Ok(value) => value
+                        .Err(_) => return .Err(KvError.LengthOverflow)
+                    },
+                    match i64_len_u64(old_len) {
+                        .Ok(value) => value
+                        .Err(_) => return .Err(KvError.LengthOverflow)
+                    },
+                ) {
+                    .Some(value) => value
+                    .None => return .Err(KvError.LengthOverflow)
+                }
+                total = match checked_add_i64(total, difference) {
+                    .Some(value) => value
+                    .None => return .Err(KvError.LengthOverflow)
+                }
+            }
+        }
+    }
+    if total < 0 {
+        return .Ok(0)
+    }
+    .Ok(total.to_u64())
+}
+
+priv fn DurableStore.sweep_unreferenced_blobs(
+    mut store: DurableStore,
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    if !DurableStore.overlay_is_empty(store) || store.pending_checkpoint.is_some() {
+        return .Ok(())
+    }
+    let used = std.BTreeSet.new<u64>()
+    collect_blob_ids(mut store.pager, store.dir, store.meta.root_page, mut used)?
+    let stale = Pager.stale_meta(store.pager, store.meta)
+    if stale is .Some(stale_meta_view) {
+        let stale_meta = stale_meta_view.clone()
+        collect_blob_ids(mut store.pager, store.dir, stale_meta.root_page, mut used)?
+    }
+    for index in 0..store.dead_blobs.len() {
+        used.insert(store.dead_blobs[index].1)
+    }
+    for index in 0..store.superseded_blobs.len() {
+        used.insert(store.superseded_blobs[index].1)
+    }
+    for index in 0..store.overlay_blobs.len() {
+        used.insert(store.overlay_blobs[index])
+    }
+    let root = std.path.join(store.dir, BLOB_DIR)
+    let root_is_dir = fs_is_dir(root)?
+    if !root_is_dir {
+        return .Ok(())
+    }
+    let buckets = fs_list(root)?
+    for bucket_index in 0..buckets.len() {
+        let bucket = buckets[bucket_index]
+        if bucket.kind != std.sys.FileKind.Dir {
+            continue
+        }
+        let bucket_path = std.path.join(root, bucket.name)
+        let entries = fs_list(bucket_path)?
+        for entry_index in 0..entries.len() {
+            let name = entries[entry_index].name
+            if !name.ends_with(".blob") {
+                continue
+            }
+            let hex_len = name.len() - 5
+            let hex = name[0..hex_len]
+            let parsed = parse_hex_u64(hex)
+            if parsed is .Some(id_view) {
+                let id = id_view
+                if !used.contains(id) {
+                    let file = std.path.join(bucket_path, name)
+                    let _ = fs_remove_quiet(file)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Thread-safe handle surface for a [`DurableStore`]. Blood's linear file
+/// descriptors and lock guard stay owned by this handle; commits serialize
+/// through it without an external mutex.
+pub struct SharedDurableStore {
+    priv store: DurableStore
+}
+
+pub fn SharedDurableStore.new(move store: DurableStore) -> SharedDurableStore {
+    SharedDurableStore { store: store }
+}
+
+pub fn SharedDurableStore.snapshot(
+    mut store: SharedDurableStore,
+) -> Result<Snapshot, KvError> needs { std.sys.Fs } {
+    .Ok(DurableStore.snapshot(mut store.store))
+}
+
+pub fn SharedDurableStore.commit(
+    mut store: SharedDurableStore,
+    move tx: Transaction,
+    durability: Durability,
+) -> Result<u64, KvError> needs { std.sys.Fs } {
+    DurableStore.commit_with_durability(mut store.store, move tx, durability)
+}
+
+pub fn SharedDurableStore.close(move store: SharedDurableStore) needs { std.sys.Fs } {
+    DurableStore.close(store.store)
+}
+
+priv fn overlay_to_batch(value: OverlayValue) -> BatchOp {
+    match value {
+        .Delete => BatchOp.Delete
+        .Put(stored) => BatchOp.Put(stored.clone())
+    }
+}
+
+priv fn estimate_wal_bytes(ops: [WalOp]) -> u64 {
+    let total: u64 = 32
+    for index in 0..ops.len() {
+        total = std.u64.saturating_add(total, match ops[index] {
+            .Delete(key) => std.u64.saturating_add(5, key.len())
+            .PutInline(key, value) => std.u64.saturating_add(std.u64.saturating_add(9, key.len()), value.len())
+            .PutBlob(key, _) => std.u64.saturating_add(25, key.len())
+        })
+    }
+    total
+}
+
+priv fn apply_delta(base: u64, delta: i64) -> Result<u64, KvError> {
+    if delta >= 0 {
+        match checked_add_u64(base, delta.to_u64()) {
+            .Some(value) => .Ok(value)
+            .None => .Err(KvError.LengthOverflow)
+        }
+    } else {
+        let magnitude = (0 - delta).to_u64()
+        match checked_sub_u64(base, magnitude) {
+            .Some(value) => .Ok(value)
+            .None => .Err(KvError.Corrupt)
+        }
+    }
+}
