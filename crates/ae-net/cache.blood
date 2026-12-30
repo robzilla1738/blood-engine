@@ -97,6 +97,76 @@ pub fn cache_directive_delta_seconds(headers: Headers, name: str) -> Option<u64>
     .None
 }
 
+/// Whether `Cache-Control` contains directive `name` (with or without an
+/// argument), matching the Rust upstream `has_cache_directive` helper.
+priv fn cache_has_directive(headers: Headers, name: str) -> bool {
+    let raw = match header_combined(headers, "cache-control") {
+        .Some(value) => value
+        .None => return false
+    }
+    let lower = std.text.ascii_lower_str(raw)
+    let directives = lower.split(",")
+    for i in 0..directives.len() {
+        let item = directives[i].trim()
+        let eq_idx: Option<u64> = match try std.text.find(item, "=") {
+            .Ok(value) => .Some(value)
+            .Err(_) => .None
+        }
+        let token = match eq_idx {
+            .Some(eq) => item[0..eq].trim().clone()
+            .None => item.clone()
+        }
+        if token == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether this stale entry may answer a network failure or 500/502/503/504
+/// response under RFC 5861 §4 `stale-if-error`.
+///
+/// Mirrors the upstream Rust `CacheEntry::allows_stale_if_error`: response
+/// `no-cache`/`must-revalidate`/`proxy-revalidate`/`s-maxage` and request
+/// `no-cache`/`max-age=0` forbid stale recovery; a request `stale-if-error`
+/// extends the response window using the larger of the two windows.
+pub fn CacheEntry.allows_stale_if_error(
+    entry: CacheEntry,
+    request_headers: Headers,
+    now_unix: u64,
+) -> bool {
+    let response_forbids = cache_has_directive(entry.headers, "no-cache")
+        || cache_has_directive(entry.headers, "must-revalidate")
+        || cache_has_directive(entry.headers, "proxy-revalidate")
+        || cache_has_directive(entry.headers, "s-maxage")
+    let request_max_age_zero = match cache_directive_delta_seconds(request_headers, "max-age") {
+        .Some(0) => true
+        _ => false
+    }
+    let request_forbids = cache_has_directive(request_headers, "no-cache")
+        || request_max_age_zero
+    if response_forbids || request_forbids {
+        return false
+    }
+    let response_window = cache_directive_delta_seconds(entry.headers, "stale-if-error")
+    let request_window = cache_directive_delta_seconds(request_headers, "stale-if-error")
+    let window = match response_window {
+        .Some(a) => match request_window {
+            .Some(b) => if a > b { a } else { b }
+            .None => a
+        }
+        .None => match request_window {
+            .Some(b) => b
+            .None => return false
+        }
+    }
+    let age = entry.current_age(now_unix)
+    if age < entry.freshness_lifetime_secs {
+        return false
+    }
+    age.saturating_sub(entry.freshness_lifetime_secs) <= window
+}
+
 /// Estimated memory/disk bytes charged against LRU budgets for one entry.
 pub fn estimate_entry_bytes(
     method: str,
@@ -1354,6 +1424,15 @@ pub fn HttpCache.store(
         .Some(sets) => {
             for i in 0..sets.len() {
                 cache.current_bytes = cache.current_bytes.saturating_sub(sets[i].byte_size)
+                if cache.disk.is_some() {
+                    let old_hash = disk_partial_key_hash(DiskCacheKey {
+                        partition: partition.clone()
+                        method: key.method.clone()
+                        uri: key.uri.clone()
+                        vary_key: sets[i].meta.vary_key.clone()
+                    })
+                    cache.pending_disk_ops.push(DiskOp.Remove(old_hash))
+                }
             }
             let _ = cache.partials.remove(key.clone())
         }
@@ -1394,6 +1473,10 @@ pub fn HttpCache.store(
             no_vary_search_header: no_vary
             code_cache: Vec.new<CodeCacheEntry>()
             lru_seq: lru
+            partial: false
+            partial_complete_length: 0
+            partial_strong_validator: .None
+            partial_segments: Vec.new<(ByteRange, Vec<u8>)>()
         }))
     }
     let existing = match cache.entries.lookup(key.clone()) {
@@ -1671,6 +1754,15 @@ priv fn HttpCache.evict_memory_to_fit(mut cache: HttpCache, incoming_bytes: u64)
                             for i in 0..sets.len() {
                                 if i == victim_idx {
                                     cache.current_bytes = cache.current_bytes.saturating_sub(sets[i].byte_size)
+                                    if cache.disk.is_some() {
+                                        let old_hash = disk_partial_key_hash(DiskCacheKey {
+                                            partition: key.partition.clone()
+                                            method: key.method.clone()
+                                            uri: key.uri.clone()
+                                            vary_key: sets[i].meta.vary_key.clone()
+                                        })
+                                        cache.pending_disk_ops.push(DiskOp.Remove(old_hash))
+                                    }
                                 } else {
                                     kept.push(sets[i].clone())
                                 }
@@ -1721,7 +1813,7 @@ priv fn HttpCache.disk_candidates(
             let records = DiskCache.index_records(disk)
             for i in 0..records.len() {
                 let rec = records[i].clone()
-                if rec.key.partition != partition || rec.key.method != method {
+                if rec.partial || rec.key.partition != partition || rec.key.method != method {
                     continue
                 }
                 let uri_ok = if rec.key.uri == uri {
@@ -1748,6 +1840,136 @@ priv fn HttpCache.disk_candidates(
         rb.cmp(ra)
     } }
     out
+}
+
+priv fn HttpCache.disk_partial_candidates(
+    cache: HttpCache,
+    partition: NetworkPartitionKey,
+    method: str,
+    uri: str,
+) -> Vec<DiskIndexRecord> {
+    let out = Vec.new<DiskIndexRecord>()
+    match cache.disk {
+        .Some(disk) => {
+            let records = DiskCache.index_records(disk)
+            for i in 0..records.len() {
+                let rec = records[i].clone()
+                if !rec.partial || rec.key.partition != partition || rec.key.method != method {
+                    continue
+                }
+                let uri_ok = if rec.key.uri == uri {
+                    true
+                } else {
+                    match rec.no_vary_search_header.clone() {
+                        .Some(header) => match NoVarySearch.parse(header) {
+                            .Some(rule) => rule.matches_uris(rec.key.uri, uri)
+                            .None => false
+                        }
+                        .None => false
+                    }
+                }
+                if uri_ok {
+                    out.push(rec)
+                }
+            }
+        }
+        .None => {}
+    }
+    out.sort_by { a, b => {
+        let ra = match a.date_unix { .Some(v) => v, .None => a.stored_at_unix }
+        let rb = match b.date_unix { .Some(v) => v, .None => b.stored_at_unix }
+        rb.cmp(ra)
+    } }
+    out
+}
+
+priv fn HttpCache.load_disk_record(
+    mut cache: HttpCache,
+    key_hash: str,
+) -> Option<DiskEntryData> needs { std.sys.Fs } {
+    let disk_opt = std.mem.take(mut cache.disk)
+    match disk_opt {
+        .Some(disk) => {
+            let result = disk.get_entry(key_hash)
+            cache.disk = .Some(disk)
+            result
+        }
+        .None => {
+            cache.disk = Option.None
+            Option.None
+        }
+    }
+}
+
+priv fn HttpCache.promote_disk_partial(
+    mut cache: HttpCache,
+    data: DiskEntryData,
+    force: bool,
+) -> bool {
+    let byte_size = estimate_entry_bytes(
+        data.key.method,
+        data.key.uri,
+        data.headers,
+        {
+            let total: u64 = 0
+            for i in 0..data.partial_segments.len() {
+                total += data.partial_segments[i].1.len()
+            }
+            total
+        },
+    )
+    if !force && (cache.max_memory_bytes == 0 || byte_size > cache.max_memory_bytes) {
+        return false
+    }
+    let partition = data.key.partition.clone()
+    let key = CacheKey {
+        partition: partition
+        method: data.key.method.clone()
+        uri: data.key.uri.clone()
+    }
+    let lru = cache.bump_lru()
+    let existing = match cache.partials.lookup(key.clone()) {
+        .Some(value) => value
+        .None => Vec.new<PartialSet>()
+    }
+    let kept = Vec.new<PartialSet>()
+    for i in 0..existing.len() {
+        let set = existing[i].clone()
+        if set.meta.vary_key == data.key.vary_key
+            && set.complete_length == data.partial_complete_length
+            && set.strong_validator == data.partial_strong_validator
+        {
+            cache.current_bytes = cache.current_bytes.saturating_sub(set.byte_size)
+        } else {
+            kept.push(set)
+        }
+    }
+    if !force {
+        cache.evict_memory_to_fit(byte_size)
+    }
+    let meta = CacheEntry {
+        status: data.status
+        headers: data.headers.clone()
+        body: Vec.new<u8>()
+        stored_at_unix: data.stored_at_unix
+        freshness_lifetime_secs: data.freshness_lifetime_secs
+        method: data.key.method.clone()
+        uri: data.key.uri.clone()
+        vary_key: data.key.vary_key.clone()
+        date_unix: data.date_unix
+        age_secs: data.age_secs
+    }
+    kept.push(PartialSet {
+        complete_length: data.partial_complete_length
+        strong_validator: data.partial_strong_validator.clone()
+        segments: data.partial_segments.clone()
+        meta: meta
+        lru_seq: lru
+        byte_size: byte_size
+    })
+    cache.current_bytes = cache.current_bytes.saturating_add(byte_size)
+    cache.partials.insert(key, kept)
+    true
 }
 
 priv fn HttpCache.promote_disk_data(mut cache: HttpCache, data: DiskEntryData, force: bool) -> bool {
@@ -1919,6 +2141,37 @@ pub fn HttpCache.preload_disk_for(
             loaded += 1
         }
     }
+    let partial_candidates = cache.disk_partial_candidates(partition, method, uri)
+    for i in 0..partial_candidates.len() {
+        let rec = partial_candidates[i].clone()
+        let data_opt = cache.load_disk_record(rec.key_hash)
+        let data = match data_opt {
+            .Some(value) => value
+            .None => continue
+        }
+        if !data.partial {
+            continue
+        }
+        let meta = CacheEntry {
+            status: data.status
+            headers: data.headers.clone()
+            body: Vec.new<u8>()
+            stored_at_unix: data.stored_at_unix
+            freshness_lifetime_secs: data.freshness_lifetime_secs
+            method: data.key.method.clone()
+            uri: data.key.uri.clone()
+            vary_key: data.key.vary_key.clone()
+            date_unix: data.date_unix
+            age_secs: data.age_secs
+        }
+        if !cache_entry_matches_vary(meta, request_headers) {
+            continue
+        }
+        let force = cache.max_memory_bytes == 0
+        if cache.promote_disk_partial(data, force) {
+            loaded += 1
+        }
+    }
     loaded
 }
 
@@ -1961,8 +2214,14 @@ priv fn HttpCache.preload_all_disk_entries(mut cache: HttpCache) -> u64 needs { 
             )
         }
         if cache.max_memory_bytes > 0 {
-            if cache.promote_disk_data(data, false) {
-                loaded += 1
+            if data.partial {
+                if cache.promote_disk_partial(data, false) {
+                    loaded += 1
+                }
+            } else {
+                if cache.promote_disk_data(data, false) {
+                    loaded += 1
+                }
             }
         }
     }
@@ -2138,6 +2397,31 @@ priv fn cache_merge_segments(
         merged.push((range, body))
     }
     merged
+}
+
+priv fn cache_partial_disk_data(key: CacheKey, set: PartialSet) -> DiskEntryData {
+    DiskEntryData {
+        key: DiskCacheKey {
+            partition: key.partition.clone()
+            method: key.method.clone()
+            uri: key.uri.clone()
+            vary_key: set.meta.vary_key.clone()
+        }
+        status: set.meta.status
+        headers: set.meta.headers.clone()
+        body: Vec.new<u8>()
+        stored_at_unix: set.meta.stored_at_unix
+        freshness_lifetime_secs: set.meta.freshness_lifetime_secs
+        date_unix: set.meta.date_unix
+        age_secs: set.meta.age_secs
+        no_vary_search_header: header_combined(set.meta.headers, "no-vary-search")
+        code_cache: Vec.new<CodeCacheEntry>()
+        lru_seq: set.lru_seq
+        partial: true
+        partial_complete_length: set.complete_length
+        partial_strong_validator: set.strong_validator.clone()
+        partial_segments: set.segments.clone()
+    }
 }
 
 priv fn cache_complete_from_partial(set: PartialSet, body: Vec<u8>) -> CacheEntry {
@@ -2681,6 +2965,10 @@ pub fn HttpCache.freshen_validated_memory(
             no_vary_search_header: no_vary
             code_cache: sides
             lru_seq: lru
+            partial: false
+            partial_complete_length: 0
+            partial_strong_validator: .None
+            partial_segments: Vec.new<(ByteRange, Vec<u8>)>()
         }))
     }
     .Some(new_entry)
@@ -2947,6 +3235,10 @@ pub fn HttpCache.store_code_cache(
                 no_vary_search_header: no_vary
                 code_cache: sides.clone()
                 lru_seq: lru
+                partial: false
+                partial_complete_length: 0
+                partial_strong_validator: .None
+                partial_segments: Vec.new<(ByteRange, Vec<u8>)>()
             }))
         }
     }
@@ -3208,6 +3500,21 @@ pub fn HttpCache.store_partial(
         cache.current_bytes = cache.current_bytes.saturating_add(out_sets[i].byte_size)
     }
     let need_evict = cache.current_bytes > cache.max_memory_bytes
+    if cache.disk.is_some() {
+        for i in 0..sets.len() {
+            let old_hash = disk_partial_key_hash(DiskCacheKey {
+                partition: key.partition.clone()
+                method: key.method.clone()
+                uri: key.uri.clone()
+                vary_key: sets[i].meta.vary_key.clone()
+            })
+            cache.pending_disk_ops.push(DiskOp.Remove(old_hash))
+        }
+        for i in 0..out_sets.len() {
+            let data = cache_partial_disk_data(key, out_sets[i].clone())
+            cache.pending_disk_ops.push(DiskOp.Put(data))
+        }
+    }
     if out_sets.len() == 0 {
         let _ = cache.partials.remove(key.clone())
     } else {
@@ -3455,6 +3762,15 @@ pub fn HttpCache.purge_stale(
                 kept.push(set)
             } else {
                 cache.current_bytes = cache.current_bytes.saturating_sub(set.byte_size)
+                if cache.disk.is_some() {
+                    let old_hash = disk_partial_key_hash(DiskCacheKey {
+                        partition: pkeys[i].partition.clone()
+                        method: pkeys[i].method.clone()
+                        uri: pkeys[i].uri.clone()
+                        vary_key: set.meta.vary_key.clone()
+                    })
+                    cache.pending_disk_ops.push(DiskOp.Remove(old_hash))
+                }
             }
         }
         if kept.len() == 0 {
@@ -5738,5 +6054,253 @@ test "cache partial lookup applies no vary search" {
             }
         }
         .None => assert false
+    }
+}
+
+test "cache stale if error windows directives and request extension" {
+    let p = cache_test_partition()?
+    let uri = "https://example.com/sie"
+    let headers = Headers.new()
+    match headers.append_str("cache-control", "max-age=10, stale-while-revalidate=30, stale-if-error=100") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let cache = HttpCache.default()
+    cache.store(p, cache_custom_entry(headers, uri, 1000, 10, Vec.new<(str, str)>()))
+    let empty = Headers.new()
+    let (decision, entry_opt) = cache.lookup(p, "GET", uri, empty, 1020)
+    assert decision == CacheDecision.StaleWhileRevalidate
+    let entry = match entry_opt {
+        .Some(value) => value
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert !entry.allows_stale_if_error(empty, 1005)
+    assert entry.allows_stale_if_error(empty, 1020)
+    assert entry.allows_stale_if_error(empty, 1110)
+    assert !entry.allows_stale_if_error(empty, 1111)
+    let no_cache = Headers.new()
+    match no_cache.append_str("cache-control", "no-cache") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    assert !entry.allows_stale_if_error(no_cache, 1020)
+    let zero = Headers.new()
+    match zero.append_str("cache-control", "max-age=0") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    assert !entry.allows_stale_if_error(zero, 1020)
+    let request_extends = Headers.new()
+    match request_extends.append_str("cache-control", "stale-if-error=200") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    assert entry.allows_stale_if_error(request_extends, 1205)
+    let must_headers = Headers.new()
+    match must_headers.append_str(
+        "cache-control",
+        "max-age=10, stale-if-error=100, must-revalidate",
+    ) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    cache.store(p, cache_custom_entry(must_headers, "https://example.com/sie-must", 1000, 10, Vec.new<(str, str)>()))
+    let (dec_must, must_entry_opt) = cache.lookup(
+        p,
+        "GET",
+        "https://example.com/sie-must",
+        empty,
+        1020,
+    )
+    assert dec_must == CacheDecision.Revalidate
+    match must_entry_opt {
+        .Some(must_entry) => assert !must_entry.allows_stale_if_error(empty, 1020)
+        .None => assert false
+    }
+    let smax_headers = Headers.new()
+    match smax_headers.append_str("cache-control", "max-age=10, s-maxage=10, stale-if-error=100") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    cache.store(p, cache_custom_entry(smax_headers, "https://example.com/sie-smax", 1000, 10, Vec.new<(str, str)>()))
+    let (_, smax_opt) = cache.lookup(p, "GET", "https://example.com/sie-smax", empty, 1020)
+    match smax_opt {
+        .Some(smax_entry) => assert !smax_entry.allows_stale_if_error(empty, 1020)
+        .None => assert false
+    }
+}
+
+test "cache disk index stores per-entry digest and rejects corrupted entry" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ae-net-disk-digest") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer std.test.TempDir.close_quiet(move dir)
+        let p = cache_test_partition()?
+        let uri = "https://example.com/digest"
+        let req = Headers.new()
+        let cache_dir = std.path.join(dir.path(), "cache")
+        {
+            let cache = match HttpCache.with_disk(cache_dir, 65_536, 65_536) {
+                .Ok(value) => value
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            let headers = Headers.new()
+            match headers.append_str("cache-control", "max-age=3600") {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            cache.store(p, cache_custom_entry(headers, uri, 1000, 3600, Vec.new<(str, str)>()))
+            match cache.flush_disk() {
+                .Ok(_) => {}
+                .Err(_) => assert false
+            }
+        }
+        let key_hash = disk_key_hash(DiskCacheKey {
+            partition: p.clone()
+            method: "GET"
+            uri: uri.clone()
+            vary_key: Vec.new<(str, str)>()
+        })
+        let entries_dir = std.path.join(cache_dir, "entries")
+        let entry_path = std.path.join(entries_dir, "${key_hash}.entry")
+        let disk = match DiskCache.open(cache_dir, 65_536) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let records = disk.index_records()
+        assert records.len() == 1
+        assert records[0].content_digest.len() == 64
+        let raw = std.sys.Fs.read(entry_path) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert records[0].content_digest == dc_sha256_hex(raw.view_of())
+        raw[raw.len() - 1] = raw[raw.len() - 1] ^ 0xFF
+        std.sys.Fs.write(entry_path, raw) catch {
+            _ => assert false
+        }
+        // Index is intact; digest verification must reject and remove the
+        // tampered entry on open without relying on the entry frame decode.
+        let reopened = match HttpCache.with_disk(cache_dir, 65_536, 65_536) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert reopened.is_empty()
+        assert reopened.lookup_with_disk(p, "GET", uri, req, 1001).0 == CacheDecision.Miss
+        let exists = std.sys.Fs.exists(entry_path) catch {
+            std.sys.IoError { .. } => true
+        }
+        assert !exists
+    }
+}
+
+test "cache disk persists incomplete partials across restart and completes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ae-net-disk-partial") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer std.test.TempDir.close_quiet(move dir)
+        let p = cache_test_partition()?
+        let uri = "https://example.com/partial-disk"
+        let cache_dir = std.path.join(dir.path(), "cache")
+        {
+            let cache = match HttpCache.with_disk(cache_dir, 65_536, 65_536) {
+                .Ok(value) => value
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            let part = cache_test_partial_entry(uri, "bytes 0-4/10", b"Hello", "\"v1\"", "max-age=300")
+            assert cache.store_partial(p, part).is_none()
+            assert cache.partial_count() == 1
+            match cache.flush_disk() {
+                .Ok(_) => {}
+                .Err(_) => assert false
+            }
+        }
+        let reloaded = match HttpCache.with_disk(cache_dir, 65_536, 65_536) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert reloaded.partial_count() == 1
+        let outcome = reloaded.partial_lookup(p, "GET", uri, Headers.new(), 1001)
+        assert outcome.0 == CacheDecision.Fresh
+        match outcome.1 {
+            .Some(view) => {
+                assert view.complete_length == 10
+                match ByteRange.new(0, 4) {
+                    .Some(range) => {
+                        assert view.covers(range)
+                        match view.slice(range) {
+                            .Some(bytes) => assert std.slice.eq(bytes.view_of(), b"Hello")
+                            .None => assert false
+                        }
+                    }
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+        let disk_only = match HttpCache.with_disk(cache_dir, 0, 65_536) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert disk_only.partial_count() == 0
+        assert disk_only.preload_disk_for(p, "GET", uri, Headers.new()) == 1
+        assert disk_only.partial_count() == 1
+        let second = cache_test_partial_entry(uri, "bytes 5-9/10", b"World", "\"v1\"", "max-age=300")
+        match disk_only.store_partial(p, second) {
+            .Some(complete) => {
+                assert complete.status == 200
+                assert std.slice.eq(complete.body.view_of(), b"HelloWorld")
+            }
+            .None => assert false
+        }
+        match disk_only.flush_disk() {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        let final_cache = match HttpCache.with_disk(cache_dir, 65_536, 65_536) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert final_cache.partial_count() == 0
+        let full = final_cache.lookup_with_disk(p, "GET", uri, Headers.new(), 1001)
+        assert full.0 == CacheDecision.Fresh
+        match full.1 {
+            .Some(entry) => assert std.slice.eq(entry.body.view_of(), b"HelloWorld")
+            .None => assert false
+        }
     }
 }

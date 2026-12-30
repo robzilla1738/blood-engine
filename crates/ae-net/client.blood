@@ -553,6 +553,33 @@ priv struct BackgroundRefresh {
     request: FetchRequest
 }
 
+/// Default bounded capacity of the deterministic stale-while-revalidate queue.
+pub const BACKGROUND_REFRESH_DEFAULT_LIMIT: u64 = 64
+
+/// Counters and last-failure telemetry for queued stale-while-revalidate
+/// refreshes. Blood has no background worker thread: refreshes are drained
+/// deterministically by `poll_background_refreshes[_up_to]` or
+/// `NetworkService.pump`.
+@derive(Eq)
+pub struct BackgroundRefreshStats {
+    /// Refreshes currently awaiting processing.
+    pub queued: u64
+    /// Configured maximum queued refreshes.
+    pub max_pending: u64
+    /// Refreshes enqueued since client construction.
+    pub scheduled: u64
+    /// Refreshes attempted (success or failure).
+    pub attempted: u64
+    /// Refreshes that applied a 304 merge or fresh stored response.
+    pub applied: u64
+    /// Refreshes that failed (network error, uncacheable response, etc.).
+    pub failed: u64
+    /// Refreshes dropped because the bounded queue was full.
+    pub dropped: u64
+    /// Most recent refresh failure message, if any.
+    pub last_error: Option<str>
+}
+
 /// The embedder-facing blocking HTTP client.
 pub struct HttpClient {
     /// Partitioned connection pool.
@@ -637,6 +664,15 @@ pub struct HttpClient {
     pub background_revalidate: bool
     /// Deterministic queue of in-flight stale-while-revalidate refreshes.
     priv pending_refreshes: Vec<BackgroundRefresh>
+    /// Maximum number of queued refreshes before new ones are dropped.
+    priv max_background_refreshes: u64
+    /// Telemetry counters for deterministic background refreshes.
+    priv refresh_scheduled: u64
+    priv refresh_attempted: u64
+    priv refresh_applied: u64
+    priv refresh_failed: u64
+    priv refresh_dropped: u64
+    priv refresh_last_error: Option<str>
 }
 
 /// Builds a client with platform-verified TLS advertising h2 + http/1.1.
@@ -703,6 +739,13 @@ pub fn HttpClient.with_tls_config(user_agent: UserAgent, tls_config: ClientConfi
         last_peer_certificate: .None
         background_revalidate: true
         pending_refreshes: Vec.new<BackgroundRefresh>()
+        max_background_refreshes: BACKGROUND_REFRESH_DEFAULT_LIMIT
+        refresh_scheduled: 0
+        refresh_attempted: 0
+        refresh_applied: 0
+        refresh_failed: 0
+        refresh_dropped: 0
+        refresh_last_error: .None
     }
 }
 
@@ -1206,19 +1249,74 @@ pub fn HttpClient.pending_background_refreshes(client: HttpClient) -> u64 {
     client.pending_refreshes.len()
 }
 
+/// Sets the bounded capacity of the deterministic refresh queue.
+pub fn HttpClient.with_background_refresh_limit(
+    move client: HttpClient,
+    max_pending: u64,
+) -> HttpClient {
+    client.max_background_refreshes = max_pending
+    client
+}
+
+/// Returns the configured refresh queue capacity.
+pub fn HttpClient.background_refresh_limit(client: HttpClient) -> u64 {
+    client.max_background_refreshes
+}
+
+/// Returns counters and last-failure telemetry for background refreshes.
+pub fn HttpClient.background_refresh_stats(client: HttpClient) -> BackgroundRefreshStats {
+    BackgroundRefreshStats {
+        queued: client.pending_refreshes.len()
+        max_pending: client.max_background_refreshes
+        scheduled: client.refresh_scheduled
+        attempted: client.refresh_attempted
+        applied: client.refresh_applied
+        failed: client.refresh_failed
+        dropped: client.refresh_dropped
+        last_error: client.refresh_last_error.clone()
+    }
+}
+
 /// Processes every queued stale-while-revalidate refresh synchronously in the
 /// deterministic Blood model and applies 304/200 updates to the cache and
 /// cookie jar. Returns the number of refreshes applied.
 pub fn HttpClient.poll_background_refreshes(
     mut client: HttpClient,
 ) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let all: u64 = 18_446_744_073_709_551_615
+    client.poll_background_refreshes_up_to(all)
+}
+
+/// Processes at most `limit` queued refreshes, leaving the remainder queued in
+/// order. Each attempt updates `attempted`/`applied`/`failed` telemetry;
+/// failures retain the stale entry and record `last_error` without retry loops.
+pub fn HttpClient.poll_background_refreshes_up_to(
+    mut client: HttpClient,
+    limit: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    if limit == 0 {
+        return 0
+    }
     let pending = std.mem.take(mut client.pending_refreshes)
+    let count = pending.len()
+    let to_process = if count < limit { count } else { limit }
     let applied: u64 = 0
-    for i in 0..pending.len() {
+    for i in 0..to_process {
         let refresh = pending[i].clone()
-        if client.apply_background_refresh(refresh) {
-            applied += 1
+        client.refresh_attempted = client.refresh_attempted.saturating_add(1)
+        match client.apply_background_refresh(refresh) {
+            .Ok(_) => {
+                applied += 1
+                client.refresh_applied = client.refresh_applied.saturating_add(1)
+            }
+            .Err(msg) => {
+                client.refresh_failed = client.refresh_failed.saturating_add(1)
+                client.refresh_last_error = .Some(msg)
+            }
         }
+    }
+    for i in to_process..count {
+        client.pending_refreshes.push(pending[i].clone())
     }
     applied
 }
@@ -1267,6 +1365,10 @@ priv fn HttpClient.schedule_background_refresh(
             return true
         }
     }
+    if client.pending_refreshes.len() >= client.max_background_refreshes {
+        client.refresh_dropped = client.refresh_dropped.saturating_add(1)
+        return false
+    }
     let expected_etag: Option<str> = match entry.headers.get("etag") {
         .Some(value) => match value.as_str() {
             .Some(text) => .Some(text.clone())
@@ -1290,13 +1392,14 @@ priv fn HttpClient.schedule_background_refresh(
         expected_last_modified: expected_lm
         request: request.clone()
     })
+    client.refresh_scheduled = client.refresh_scheduled.saturating_add(1)
     true
 }
 
 priv fn HttpClient.apply_background_refresh(
     mut client: HttpClient,
     refresh: BackgroundRefresh,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let worker = HttpClient.with_tls_config(client.user_agent, client.tls_config)
     worker.timeouts = client.timeouts
     worker.max_redirects = client.max_redirects
@@ -1334,10 +1437,10 @@ priv fn HttpClient.apply_background_refresh(
     let outcome = worker.fetch(request)
     let response = match outcome {
         .Ok(value) => value
-        .Err(_) => return false
+        .Err(e) => return .Err(std.text.concat("refresh fetch failed: ", std.text.show(e)))
     }
     if response.redirected || response.url != refresh.uri {
-        return false
+        return .Err("refresh redirected to a different resource")
     }
     match ae.url.Url.parse(refresh.uri) {
         .Ok(url) => {
@@ -1366,7 +1469,7 @@ priv fn HttpClient.apply_background_refresh(
     }
     let now = client_now_unix()
     if response.status == 304 {
-        return client.cache.freshen_validated_memory(
+        if client.cache.freshen_validated_memory(
             refresh.partition,
             refresh.method,
             refresh.uri,
@@ -1376,7 +1479,10 @@ priv fn HttpClient.apply_background_refresh(
             response.headers,
             refresh.request.headers,
             now,
-        ).is_some()
+        ).is_some() {
+            return .Ok(())
+        }
+        return .Err("refresh 304 did not match a stored entry")
     }
     let request_cc = client_request_cache_control(refresh.request.headers)
     if !is_storable(
@@ -1385,11 +1491,13 @@ priv fn HttpClient.apply_background_refresh(
         request_cc,
         response.headers,
     ) {
-        return false
+        let msg: str = "refresh response not storable: status "
+        std.text.push_u64(mut msg, response.status.to_u64())
+        return .Err(msg)
     }
     let lifetime = freshness_lifetime(response.headers, response.status, now)
     if lifetime == 0 {
-        return false
+        return .Err("refresh response had zero freshness lifetime")
     }
     let vary_key = HttpCache.vary_key_for(response.headers, refresh.request.headers)
     let date_unix: Option<u64> = match response.headers.get("date") {
@@ -1424,7 +1532,7 @@ priv fn HttpClient.apply_background_refresh(
             age_secs: age_secs
         },
     )
-    true
+    .Ok(())
 }
 
 /// Atomically persists the client's HSTS host cache to `path`.
@@ -1900,6 +2008,50 @@ priv fn client_apply_range_to_entry(
     }
 }
 
+/// Returns a copy of `entry` with the RFC 9111 §5.1 current `Age` header set
+/// from `now_unix` (replacing any stored value).
+priv fn client_entry_with_age(entry: CacheEntry, now_unix: u64) -> CacheEntry {
+    let aged = entry.clone()
+    aged.headers = entry.headers.clone()
+    let age_text: str = ""
+    std.text.push_u64(mut age_text, entry.current_age(now_unix))
+    match aged.headers.set_str("age", age_text) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    aged
+}
+
+/// Builds a cache-served response (honoring a caller Range request) for RFC
+/// 5861 §4 stale-if-error recovery.
+priv fn client_cached_fallback_response(
+    url: str,
+    entry: CacheEntry,
+    range_request: Option<RangeRequest>,
+    now_unix: u64,
+) -> FetchResponse {
+    let aged = client_entry_with_age(entry, now_unix)
+    match range_request {
+        .Some(range) => {
+            match client_apply_range_to_entry(url, aged, range, true) {
+                .Some(range_response) => return range_response
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    FetchResponse {
+        url: url.clone()
+        status: aged.status
+        status_text: ""
+        headers: aged.headers
+        body: aged.body
+        protocol: NegotiatedProtocol.Http11
+        from_cache: true
+        redirected: false
+    }
+}
+
 priv fn client_apply_range_to_partial(
     url: str,
     view: PartialCacheView,
@@ -2170,7 +2322,7 @@ priv fn HttpClient.fetch_once(
         .None => .None
     }
     let key = ConnectionKey.new(request.partition.clone(), scheme, host, port, proxy_id)
-    let outcome = client.round_trip(
+    let round_trip_result = client.round_trip(
         key,
         proxy_opt,
         host,
@@ -2181,7 +2333,29 @@ priv fn HttpClient.fetch_once(
         mut_target,
         cookie_headers,
         deadline,
-    )?
+    )
+    let outcome = match round_trip_result {
+        .Ok(value) => value
+        .Err(e) => {
+            // RFC 5861 §4: a network failure may be answered with a stale
+            // stored response while within the stale-if-error window.
+            match mut_revalidation_entry {
+                .Some(entry) => {
+                    let fallback_now = client_now_unix()
+                    if entry.allows_stale_if_error(request.headers, fallback_now) {
+                        return .Ok(client_cached_fallback_response(
+                            mut_url.serialize(true),
+                            entry,
+                            range_request_opt,
+                            fallback_now,
+                        ))
+                    }
+                }
+                .None => {}
+            }
+            return .Err(e)
+        }
+    }
     let response = outcome.0
     let protocol = outcome.1
     let pooled = outcome.2
@@ -2304,8 +2478,24 @@ priv fn HttpClient.fetch_once(
             .None => {}
         }
     }
+    // RFC 5861 §4: an error (500/502/503/504) may be answered with a stale
+    // stored response while within the stale-if-error window.
+    let mut_stale_error_entry: Option<CacheEntry> = .None
+    if response.status == 500 || response.status == 502
+        || response.status == 503 || response.status == 504
+    {
+        match mut_revalidation_entry {
+            .Some(entry) => {
+                let fallback_now = client_now_unix()
+                if entry.allows_stale_if_error(request.headers, fallback_now) {
+                    mut_stale_error_entry = .Some(entry)
+                }
+            }
+            .None => {}
+        }
+    }
     let response_headers_clone = response.headers.clone()
-    if !mut_revalidation_done
+    if mut_stale_error_entry.is_none() && !mut_revalidation_done
         && is_storable(request.method, response.status, request_cc_combined, response_headers_clone)
     {
         let lifetime = freshness_lifetime(response_headers_clone, response.status, now)
@@ -2505,6 +2695,17 @@ priv fn HttpClient.fetch_once(
             let mut_pooled = conn
             client.harvest_tls_tickets(mut mut_pooled, host, port)
             client.pool.put(key, mut_pooled)
+        }
+        .None => {}
+    }
+    match mut_stale_error_entry {
+        .Some(entry) => {
+            return .Ok(client_cached_fallback_response(
+                mut_url.serialize(true),
+                entry,
+                range_request_opt,
+                client_now_unix(),
+            ))
         }
         .None => {}
     }
@@ -6826,5 +7027,181 @@ test "client stores multipart 206 parts and combines them to complete" {
             .Err(_) => assert false
         }
         assert server.finish().len() == 1
+    }
+}
+
+test "client serves stale entry on 500 within stale if error" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"good-body")
+                .header("cache-control", "max-age=60, stale-if-error=600")
+                .header("age", "120"),
+        )
+        responses.push(ScriptedResponse.with_status(500, b"boom"))
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/stale-error")
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(first) => {
+                assert first.status == 200
+                assert std.slice.eq(first.body.view_of(), b"good-body")
+            }
+            .Err(_) => assert false
+        }
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(second) => {
+                assert second.status == 200
+                assert std.slice.eq(second.body.view_of(), b"good-body")
+                assert second.from_cache
+                assert second.headers.contains("age")
+            }
+            .Err(_) => assert false
+        }
+        let recorded = server.finish()
+        assert recorded.len() == 2
+    }
+}
+
+test "client serves stale entry on network error within stale if error" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"offline-body")
+                .header("cache-control", "max-age=60, stale-if-error=600")
+                .header("age", "120"),
+        )
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = server.url("/stale-network")
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(first) => assert std.slice.eq(first.body.view_of(), b"offline-body")
+            .Err(_) => assert false
+        }
+        let recorded = server.finish()
+        assert recorded.len() == 1
+        match http.fetch(FetchRequest.get(url, p)) {
+            .Ok(second) => {
+                assert second.status == 200
+                assert std.slice.eq(second.body.view_of(), b"offline-body")
+                assert second.from_cache
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "client background refresh queue bounded telemetry and failure counting" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = client_test_partition()?
+        let http = client_test_new()?.with_background_refresh_limit(2)
+        assert http.background_refresh_limit() == 2
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.with_status(500, b"boom"))
+        responses.push(
+            ScriptedResponse.ok(b"new-b")
+                .header("cache-control", "max-age=300")
+                .header("etag", "\"nb\""),
+        )
+        let server = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let url_a = server.url("/a")
+        let url_b = server.url("/b")
+        let url_c = server.url("/c")
+        let urls = [url_a, url_b.clone(), url_c.clone()]
+        let bodies = ["old-a", "old-b", "old-c"]
+        for i in 0..3 {
+            let headers = Headers.new()
+            match headers.append_str("cache-control", "max-age=0, stale-while-revalidate=4000000000") {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            match headers.append_str("etag", "\"old\"") {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            let body = Vec.new<u8>()
+            body.push_bytes(std.bytes.of_str(bodies[i]).view_of())
+            http.cache.store(p, CacheEntry {
+                status: 200
+                headers: headers
+                body: body
+                stored_at_unix: 0
+                freshness_lifetime_secs: 0
+                method: "GET"
+                uri: urls[i].clone()
+                vary_key: Vec.new<(str, str)>()
+                date_unix: .None
+                age_secs: 0
+            })
+        }
+        for i in 0..3 {
+            match http.fetch(FetchRequest.get(urls[i].clone(), p)) {
+                .Ok(resp) => {
+                    assert resp.from_cache
+                    assert resp.status == 200
+                }
+                .Err(_) => assert false
+            }
+        }
+        let stats = http.background_refresh_stats()
+        assert stats.queued == 2
+        assert stats.max_pending == 2
+        assert stats.scheduled == 2
+        assert stats.dropped == 1
+        assert stats.attempted == 0
+        assert stats.applied == 0
+        assert stats.failed == 0
+        assert http.poll_background_refreshes_up_to(1) == 0
+        let after_fail = http.background_refresh_stats()
+        assert after_fail.queued == 1
+        assert after_fail.attempted == 1
+        assert after_fail.failed == 1
+        assert after_fail.applied == 0
+        assert after_fail.last_error.is_some()
+        assert http.poll_background_refreshes_up_to(1) == 1
+        let done = http.background_refresh_stats()
+        assert done.queued == 0
+        assert done.attempted == 2
+        assert done.failed == 1
+        assert done.applied == 1
+        let recorded = server.finish()
+        assert recorded.len() == 2
+        match http.fetch(FetchRequest.get(url_b, p)) {
+            .Ok(fresh) => {
+                assert std.slice.eq(fresh.body.view_of(), b"new-b")
+                assert fresh.from_cache
+            }
+            .Err(_) => assert false
+        }
+        match http.fetch(FetchRequest.get(url_c, p)) {
+            .Ok(still) => {
+                assert std.slice.eq(still.body.view_of(), b"old-c")
+                assert still.from_cache
+            }
+            .Err(_) => assert false
+        }
     }
 }

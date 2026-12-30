@@ -1,7 +1,7 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194 + T203)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194 + T203 + T215)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **479 tests** (479 passed in `blood test crates/ae-net`). T203 adds the two-tier disk cache, memory byte-budget LRU, deterministic stale-while-revalidate queue, cookie disk persistence, No-Vary-Search disk/partial lookup, and multipart 206 decomposition (see the T203 section below). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
+coverage, and now runs **487 tests** (487 passed in `blood test crates/ae-net`). T215 closes the T203 residual cache/service polish gaps: RFC 5861 §4 `stale-if-error` fallback on 5xx and network errors, bounded deterministic SWR refresh queue with per-attempt telemetry and `NetworkService.pump` auto-draining, per-entry SHA-256 digests in `index.bin`, and disk persistence/promotion of incomplete partial sets (see the T215 section below). T203 adds the two-tier disk cache, memory byte-budget LRU, deterministic stale-while-revalidate queue, cookie disk persistence, No-Vary-Search disk/partial lookup, and multipart 206 decomposition (see the T203 section below). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
 T151 makes certificate issuer verification the default on every product TLS
 path: `HttpClient.new`, `HttpClient.new_with_system_entropy`, encrypted DNS
 resolver defaults, HTTPS proxy defaults, and default CRL/OCSP revocation
@@ -83,6 +83,87 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 > OpenSSL 3.6.3 CLI interop probes recorded in T135 below (not a full
 > interoperability suite); QUIC/HTTP3/DNS have no external interop evidence.
 
+## Implemented in T215 (stale-if-error, bounded SWR drain/telemetry, disk digests, partial persistence)
+
+T215 closes the remaining T203 cache/service polish gaps in Blood `ae-net` with
+real implementations and **8 new tests** (487 total; Rust `crates/ae-net` at
+`80d9660b` has 296). No worker threads or unsafe code are used; the Rust tree is
+untouched.
+
+- **RFC 5861 §4 `stale-if-error`:** `CacheEntry.allows_stale_if_error` mirrors
+  upstream `check_stale_if_error` (response `no-cache`/`must-revalidate`/
+  `proxy-revalidate`/`s-maxage` and request `no-cache`/`max-age=0` forbid
+  recovery; request `stale-if-error` extends the larger window; stale only when
+  `age >= freshness_lifetime` and staleness within the window). `HttpClient`
+  now falls back to the stale revalidation entry on `500`/`502`/`503`/`504`
+  responses and on network round-trip errors, serving the cached body/ranges
+  with an updated RFC 9111 `Age` header and `from_cache = true`, and skips
+  storing the failing 5xx response. Tests cover directive/window decisions,
+  500 fallback, and connection-failure fallback.
+- **Bounded SWR queue + telemetry + pump draining:** `HttpClient` refresh queue
+  is bounded (default 64, `with_background_refresh_limit`); duplicate in-flight
+  URIs still coalesce, full-queue enqueues increment `dropped` and still serve
+  stale. `BackgroundRefreshStats` (`background_refresh_stats`) exposes queued,
+  max_pending, scheduled, attempted, applied, failed, dropped, and last_error.
+  Refresh failures (network, redirect, uncacheable/zero-freshness response,
+  unmatched 304) now return typed strings and increment `failed`/`last_error`
+  instead of silently dropping; `poll_background_refreshes_up_to(limit)` drains
+  a bounded slice and retains remaining queue order. `NetworkService.pump` now
+  automatically drains up to `refresh_budget` (default 8,
+  `with_refresh_budget`) queued refreshes each iteration, with
+  `drain_background_refreshes` and `background_refresh_stats` hooks. Tests cover
+  bounded drops/partial drain/failure counters and service pump auto-drain
+  success/failure telemetry.
+- **Per-entry disk index digests:** `DiskIndexRecord` persists a 64-char
+  SHA-256 `content_digest` of the encoded entry file bytes. `DiskCache.get_entry`
+  verifies the digest before decoding, and `DiskCache.open` validates every
+  indexed entry file digest on startup, deleting mismatched entries and
+  rewriting the index. Older indexes lacking the digest fail decode and rebuild
+  from `entries/*.entry` with freshly computed digests. Tests verify the index
+  digest matches the entry bytes and a tampered entry with an intact index is
+  rejected and removed.
+- **Incomplete partial persistence/promotion:** partial sets are stored in
+  `entries/<partial-hash>.entry` under a domain-separated hash namespace with a
+  frozen partial payload suffix (complete length, strong validator, sorted
+  segments), while complete entry files keep their existing encoding. Pending
+  partial puts/removes are flushed with the cache (`store`, `store_partial`,
+  eviction, purge, invalidation), `preload_all_disk_entries` and
+  `preload_disk_for` restore partial sets into memory (including zero-memory
+  disk-only promotion), and completing a representation removes the partial
+  disk record and writes the complete entry. Tests cover incomplete partial
+  restart reload, zero-memory `preload_disk_for`, and completion across restart.
+
+### T215 remaining gaps (honest)
+- **No autonomous background thread:** SWR refreshes remain deterministic;
+  client callers must poll (`poll_background_refreshes[_up_to]`) and service
+  work advances only on `NetworkService.pump`. Failed refreshes are counted with
+  `last_error` but are not automatically retried/backed off; the stale entry
+  remains for the next qualifying fetch.
+- **Service refresh cookie/HSTS parity:** `NetworkService.pump` auto-drain runs
+  the client refresh worker against the client cookie/HSTS state; refreshed
+  cookies from those background responses are not copied back into the
+  per-partition `PartitionState` until the next load/partition sync.
+- **Stale-if-error range edge:** stale-if-error fallback uses the revalidation
+  entry captured for non-range requests; stale complete entries requested with
+  `Range` continue through the existing byte-range/partial path (no
+  stale-if-error fallback there). No retry of a 5xx after fallback.
+- **Partial disk lookup capability boundary:** `partial_lookup` remains
+  memory-only; disk partial sets are promoted by `HttpCache.with_disk` preload
+  or `preload_disk_for` (service fetch path), not by `lookup_with_disk`
+  (complete entries only). Direct zero-memory `HttpCache.with_disk` users must
+  call `preload_disk_for` before `partial_lookup`. Snapshot
+  `save_to_path`/`load_from_path` APIs remain separate from the per-entry disk
+  layout, and startup digest verification reads every indexed entry file.
+- **Unchanged service gaps from T194/T203:** no live mid-socket cancellation,
+  no socket-level PING framing/streaming or shared SAN socket coalescing, no
+  background resolver racing, and no Per-Request `tls_config` override remain.
+
+### T215 verification
+- `blood check crates/ae-net`: clean
+- `blood test crates/ae-net` (uncached): 487 executed, 487 passed, 0 skipped
+- `blood lint crates/ae-net`: 0 warnings, 0 errors, 15 advice (baseline)
+- `blood check` workspace: clean
+
 ## Implemented in T203 (two-tier disk cache, memory LRU, stale-while-revalidate, cookie persistence, No-Vary-Search, multipart 206)
 
 T203 closes the remaining T185/T194 cache/privacy gaps in Blood `ae-net` with real
@@ -157,7 +238,7 @@ tree is untouched.
   multipart 206 combine, cookie persistence roundtrip/prune/corrupt, and service
   cookie/disk-only-304 restart coverage.
 
-### T203 remaining gaps (honest)
+### T203 remaining gaps (honest; T215 closed stale-if-error, bounded SWR drain/telemetry, disk digests, and partial disk persistence — see T215 above)
 - **No background thread/reactor for SWR:** Blood's synchronous capability model
   keeps refreshes in a deterministic queue processed by
   `poll_background_refreshes`/`wait_for_background_refreshes`; a stale hit alone
