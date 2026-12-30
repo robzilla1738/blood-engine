@@ -1,0 +1,534 @@
+namespace ae.net
+
+// NET-12 (T172) clean-room CRLite cascading Bloom filter revocation checker.
+//
+// Spec: Larisch et al., "CRLite: A Scalable System for Pushing All TLS
+// Revocations to All Browsers" (IEEE S&P 2017) — multi-level cascade of
+// Bloom filters keyed by `(issuer_spki_sha256, canonical_serial_bytes)`.
+
+priv const CRLITE12_MAGIC: [u8; 8] = [0x41, 0x45, 0x43, 0x52, 0x4C, 0x49, 0x54, 0x01]
+priv const CRLITE12_MAX_LEVELS: u64 = 16
+priv const CRLITE12_MAX_FILTER_BYTES: u64 = 8 * 1024 * 1024
+priv const CRLITE12_MAX_HASHES: u8 = 32
+
+/// Revocation lookup outcome for a certificate against a [`CrliteFilter`].
+@derive(Copy, Eq)
+pub enum RevocationStatus {
+    /// Covered by the filter cascade and not revoked.
+    Valid
+    /// Covered by the filter cascade and definitively revoked.
+    Revoked
+    /// Not covered by the filter's issuer/validity snapshot or filter is stale.
+    NotCovered
+}
+
+/// Policy controlling how [`RevocationStatus::NotCovered`] is handled.
+@derive(Copy, Eq)
+pub enum CrlitePolicy {
+    /// Rejects `Revoked`; permits `NotCovered` certificates.
+    AllowNotCovered
+    /// Fail-closed: rejects both `Revoked` and `NotCovered`.
+    RequireCovered
+}
+
+impl std.Default for CrlitePolicy {
+    fn default() -> CrlitePolicy {
+        CrlitePolicy.AllowNotCovered
+    }
+}
+
+/// Errors decoding a serialized [`CrliteFilter`].
+@derive(Copy, Eq)
+pub enum CrliteError {
+    BadMagic
+    Truncated
+    ChecksumMismatch
+    LimitExceeded
+    InvalidLevel
+}
+
+impl std.Show for CrliteError {
+    pub fn show(err: CrliteError, mut out: str) {
+        match err {
+            CrliteError.BadMagic => out.push("invalid CRLite filter magic")
+            CrliteError.Truncated => out.push("truncated CRLite filter")
+            CrliteError.ChecksumMismatch => out.push("CRLite filter SHA-256 checksum mismatch")
+            CrliteError.LimitExceeded => out.push("CRLite filter exceeds safe size bounds")
+            CrliteError.InvalidLevel => out.push("invalid CRLite Bloom filter level")
+        }
+    }
+}
+
+/// One Bloom filter level in the CRLite cascade.
+@derive(Eq)
+pub struct CrliteBloomLevel {
+    num_bits: u32
+    num_hashes: u8
+    salt: u32
+    bits: Vec<u8>
+}
+
+priv fn crlite12_bytes_eq(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn crlite12_cmp32(left: [u8; 32], right: [u8; 32]) -> i64 {
+    for i in 0..32 {
+        if left[i] < right[i] {
+            return -1
+        }
+        if left[i] > right[i] {
+            return 1
+        }
+    }
+    0
+}
+
+priv fn crlite12_list_contains32(list: Vec<[u8; 32]>, key: [u8; 32]) -> bool {
+    for i in 0..list.len() {
+        if list[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn crlite12_sorted_unique32(input: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    let out = Vec.new<[u8; 32]>()
+    for i in 0..input.len() {
+        let value = input[i]
+        let mut_pos: u64 = 0
+        let found = false
+        while mut_pos < out.len() {
+            let cmp = crlite12_cmp32(out[mut_pos], value)
+            if cmp == 0 {
+                found = true
+                break
+            }
+            if cmp > 0 {
+                break
+            }
+            mut_pos += 1
+        }
+        if found {
+            continue
+        }
+        out.push(value)
+        let mut_j = out.len() - 1
+        while mut_j > mut_pos {
+            let swap_value = out[mut_j - 1]
+            out[mut_j] = swap_value
+            mut_j -= 1
+        }
+        out[mut_pos] = value
+    }
+    out
+}
+
+priv fn crlite12_key(issuer_spki_sha256: [u8; 32], serial: [u8]) -> [u8; 32] {
+    let buf = Vec.with_capacity(32 + serial.len())
+    for i in 0..32 {
+        buf.push(issuer_spki_sha256[i])
+    }
+    buf.push_bytes(serial)
+    std.crypto.sha256(buf.view_of())
+}
+
+priv fn crlite12_rotl64(value: u64, rotate: u64) -> u64 {
+    let amount = rotate % 64
+    if amount == 0 {
+        return value
+    }
+    (value << amount.to_u32()) | (value >> (64u64 - amount).to_u32())
+}
+
+priv fn crlite12_bit_index(key: [u8; 32], salt: u32, hash_idx: u8, num_bits: u32) -> u64 {
+    let mut_w0: u64 = 0
+    let mut_w1: u64 = 0
+    for i in 0..8 {
+        mut_w0 |= key[i].to_u64() << (i * 8)
+        mut_w1 |= key[8 + i].to_u64() << (i * 8)
+    }
+    let mut_x = mut_w0
+        ^ crlite12_rotl64(mut_w1, hash_idx.to_u64() + 1)
+        ^ salt.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ hash_idx.to_u64().wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    mut_x = (mut_x ^ (mut_x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    mut_x = (mut_x ^ (mut_x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    mut_x ^= mut_x >> 31
+    mut_x % num_bits.to_u64()
+}
+
+priv fn crlite12_bit_mask(bit: u64) -> u8 {
+    match bit % 8 {
+        0 => 1u8
+        1 => 2u8
+        2 => 4u8
+        3 => 8u8
+        4 => 16u8
+        5 => 32u8
+        6 => 64u8
+        _ => 128u8
+    }
+}
+
+priv fn crlite12_bloom_build(
+    items: Vec<[u8; 32]>,
+    salt: u32,
+    bits_per_item: u64,
+    num_hashes: u8,
+) -> CrliteBloomLevel {
+    let per_item = if bits_per_item < 8 { 8 } else { bits_per_item }
+    let count = if items.len() == 0 { 1 } else { items.len() }
+    let mut_target_bits = count * per_item
+    let max_bits = CRLITE12_MAX_FILTER_BYTES * 8
+    if mut_target_bits > max_bits {
+        mut_target_bits = max_bits
+    }
+    let num_bytes = (mut_target_bits + 7) / 8
+    let num_bits = (num_bytes * 8).to_u32()
+    let bits = Vec.zeroed_u8(num_bytes)
+    let clamped_hashes: u8 = if num_hashes < 1 {
+        1
+    } else if num_hashes > CRLITE12_MAX_HASHES {
+        CRLITE12_MAX_HASHES
+    } else {
+        num_hashes
+    }
+    for i in 0..items.len() {
+        for h in 0..clamped_hashes.to_u64() {
+            let idx = crlite12_bit_index(items[i], salt, h.to_u8(), num_bits)
+            let byte_idx = idx / 8
+            bits[byte_idx] = bits[byte_idx] | crlite12_bit_mask(idx % 8)
+        }
+    }
+    CrliteBloomLevel {
+        num_bits: num_bits
+        num_hashes: clamped_hashes
+        salt: salt
+        bits: bits
+    }
+}
+
+priv fn crlite12_bloom_contains(level: CrliteBloomLevel, key: [u8; 32]) -> bool {
+    if level.num_bits == 0 || level.bits.len() == 0 {
+        return false
+    }
+    for h in 0..level.num_hashes.to_u64() {
+        let idx = crlite12_bit_index(key, level.salt, h.to_u8(), level.num_bits)
+        let byte_idx = idx / 8
+        if byte_idx >= level.bits.len() {
+            return false
+        }
+        if (level.bits[byte_idx] & crlite12_bit_mask(idx % 8)) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Multi-level cascading Bloom filter encoding the exact revoked/valid
+/// partition over a known set of covered `(issuer_spki_sha256, serial)` pairs.
+@derive(Eq)
+pub struct CrliteFilter {
+    /// Unix timestamp (seconds) when this filter snapshot was issued.
+    pub generated_at_unix: u64
+    /// Maximum age (seconds) before the filter reports `NotCovered`.
+    pub max_age_secs: u64
+    /// True if level 0 stores revoked certs (inverted cascades use `false`).
+    priv revoked_at_even: bool
+    /// Issuers covered by this filter snapshot (SHA-256 of issuer SPKI).
+    priv covered_issuers: Vec<[u8; 32]>
+    priv levels: Vec<CrliteBloomLevel>
+}
+
+/// Builds an exact cascading Bloom filter distinguishing `revoked` from
+/// `valid` certificates for the given `covered_issuers` snapshot.
+pub fn CrliteFilter.build(
+    generated_at_unix: u64,
+    max_age_secs: u64,
+    covered_issuers: Vec<[u8; 32]>,
+    revoked: Vec<([u8; 32], Vec<u8>)>,
+    valid: Vec<([u8; 32], Vec<u8>)>,
+) -> CrliteFilter {
+    let covered = crlite12_sorted_unique32(covered_issuers)
+    let positive_raw = Vec.new<[u8; 32]>()
+    for i in 0..revoked.len() {
+        positive_raw.push(crlite12_key(revoked[i].0, revoked[i].1.view_of()))
+    }
+    let negative_raw = Vec.new<[u8; 32]>()
+    for i in 0..valid.len() {
+        negative_raw.push(crlite12_key(valid[i].0, valid[i].1.view_of()))
+    }
+    let positive = crlite12_sorted_unique32(positive_raw)
+    let negative_all = crlite12_sorted_unique32(negative_raw)
+    let negative = Vec.new<[u8; 32]>()
+    for i in 0..negative_all.len() {
+        if !crlite12_list_contains32(positive, negative_all[i]) {
+            negative.push(negative_all[i])
+        }
+    }
+
+    let levels = Vec.new<CrliteBloomLevel>()
+    let current_pos = positive
+    let current_neg = negative
+    for depth in 0..CRLITE12_MAX_LEVELS {
+        if current_pos.len() == 0 {
+            break
+        }
+        let salt = depth.to_u32().wrapping_mul(0x9E37_79B1) ^ 0xA511_E9B3
+        let level = crlite12_bloom_build(current_pos, salt, 12, 7)
+        let false_positives = Vec.new<[u8; 32]>()
+        for i in 0..current_neg.len() {
+            if crlite12_bloom_contains(level, current_neg[i]) {
+                false_positives.push(current_neg[i])
+            }
+        }
+        levels.push(level)
+        // Swap: next level stores false positives from the opposite set.
+        let next_neg = current_pos
+        current_neg = next_neg
+        current_pos = false_positives
+    }
+    CrliteFilter {
+        generated_at_unix: generated_at_unix
+        max_age_secs: max_age_secs
+        revoked_at_even: true
+        covered_issuers: covered
+        levels: levels
+    }
+}
+
+/// Checks revocation status of `(issuer_spki_sha256, serial)` at `now_unix`.
+pub fn CrliteFilter.check(
+    filter: CrliteFilter,
+    issuer_spki_sha256: [u8; 32],
+    serial: [u8],
+    now_unix: u64,
+) -> RevocationStatus {
+    if filter.max_age_secs > 0
+        && now_unix > filter.generated_at_unix.saturating_add(filter.max_age_secs)
+    {
+        return RevocationStatus.NotCovered
+    }
+    if !crlite12_list_contains32(filter.covered_issuers, issuer_spki_sha256) {
+        return RevocationStatus.NotCovered
+    }
+    let key = crlite12_key(issuer_spki_sha256, serial)
+    let matched_depth: u64 = 0
+    for i in 0..filter.levels.len() {
+        if crlite12_bloom_contains(filter.levels[i], key) {
+            matched_depth += 1
+        } else {
+            break
+        }
+    }
+    let is_revoked = if filter.revoked_at_even {
+        matched_depth % 2 == 1
+    } else {
+        matched_depth % 2 == 0
+    }
+    if is_revoked {
+        RevocationStatus.Revoked
+    } else {
+        RevocationStatus.Valid
+    }
+}
+
+priv fn crlite12_push_u32(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+}
+
+priv fn crlite12_push_u64(mut out: Vec<u8>, value: u64) {
+    for i in 0..8 {
+        out.push(((value >> (56 - i * 8)) & 0xFF).to_u8())
+    }
+}
+
+/// Serializes this filter with magic header, version, and trailing SHA-256
+/// integrity hash.
+pub fn CrliteFilter.encode(filter: CrliteFilter) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..8 {
+        out.push(CRLITE12_MAGIC[i])
+    }
+    crlite12_push_u64(mut out, filter.generated_at_unix)
+    crlite12_push_u64(mut out, filter.max_age_secs)
+    out.push(if filter.revoked_at_even { 1u8 } else { 0u8 })
+    crlite12_push_u32(mut out, filter.covered_issuers.len().to_u32())
+    for i in 0..filter.covered_issuers.len() {
+        for j in 0..32 {
+            out.push(filter.covered_issuers[i][j])
+        }
+    }
+    out.push(filter.levels.len().to_u8())
+    for i in 0..filter.levels.len() {
+        let level = filter.levels[i].clone()
+        crlite12_push_u32(mut out, level.num_bits)
+        out.push(level.num_hashes)
+        crlite12_push_u32(mut out, level.salt)
+        crlite12_push_u32(mut out, level.bits.len().to_u32())
+        out.push_bytes(level.bits.view_of())
+    }
+    let checksum = std.crypto.sha256(out.view_of())
+    for i in 0..32 {
+        out.push(checksum[i])
+    }
+    out
+}
+
+priv fn crlite12_read_u8(mut cur: u64, data: [u8]) -> Result<u8, CrliteError> {
+    if cur >= data.len() {
+        return .Err(CrliteError.Truncated)
+    }
+    let value = data[cur]
+    cur += 1
+    .Ok(value)
+}
+
+priv fn crlite12_read_u32(mut cur: u64, data: [u8]) -> Result<u32, CrliteError> {
+    if cur + 4 > data.len() {
+        return .Err(CrliteError.Truncated)
+    }
+    let value = (data[cur].to_u32() << 24)
+        | (data[cur + 1].to_u32() << 16)
+        | (data[cur + 2].to_u32() << 8)
+        | data[cur + 3].to_u32()
+    cur += 4
+    .Ok(value)
+}
+
+priv fn crlite12_read_u64(mut cur: u64, data: [u8]) -> Result<u64, CrliteError> {
+    if cur + 8 > data.len() {
+        return .Err(CrliteError.Truncated)
+    }
+    let value: u64 = 0
+    for i in 0..8 {
+        value = (value << 8) | data[cur + i].to_u64()
+    }
+    cur += 8
+    .Ok(value)
+}
+
+/// Decodes a serialized filter, verifying magic, SHA-256 checksum, and safe
+/// size bounds.
+pub fn CrliteFilter.decode(bytes: [u8]) -> Result<CrliteFilter, CrliteError> {
+    if bytes.len() < 8 + 32 {
+        return .Err(CrliteError.Truncated)
+    }
+    let payload_len = bytes.len() - 32
+    let payload = bytes[0..payload_len]
+    let expected_sum = bytes[payload_len..bytes.len()]
+    let actual_sum = std.crypto.sha256(payload)
+    if !crlite12_bytes_eq(actual_sum, expected_sum) {
+        return .Err(CrliteError.ChecksumMismatch)
+    }
+    if !crlite12_bytes_eq(payload[0..8], CRLITE12_MAGIC) {
+        return .Err(CrliteError.BadMagic)
+    }
+    let pos: u64 = 8
+    let generated_at_unix = match crlite12_read_u64(mut pos, payload) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let max_age_secs = match crlite12_read_u64(mut pos, payload) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let revoked_at_even = match crlite12_read_u8(mut pos, payload) {
+        .Ok(v) => v != 0
+        .Err(e) => return .Err(e)
+    }
+    let issuer_count_raw = match crlite12_read_u32(mut pos, payload) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if issuer_count_raw > 65_536 {
+        return .Err(CrliteError.LimitExceeded)
+    }
+    let issuer_count = issuer_count_raw.to_u64()
+    let covered_raw = Vec.new<[u8; 32]>()
+    for _ in 0..issuer_count {
+        if pos + 32 > payload.len() {
+            return .Err(CrliteError.Truncated)
+        }
+        let issuer: [u8; 32] = [0u8; 32]
+        for j in 0..32 {
+            issuer[j] = payload[pos + j]
+        }
+        pos += 32
+        covered_raw.push(issuer)
+    }
+    let covered_issuers = crlite12_sorted_unique32(covered_raw)
+    let level_count = match crlite12_read_u8(mut pos, payload) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    if level_count > CRLITE12_MAX_LEVELS {
+        return .Err(CrliteError.LimitExceeded)
+    }
+    let levels = Vec.new<CrliteBloomLevel>()
+    let total_bytes: u64 = 0
+    for _ in 0..level_count {
+        let num_bits = match crlite12_read_u32(mut pos, payload) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let num_hashes = match crlite12_read_u8(mut pos, payload) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let salt = match crlite12_read_u32(mut pos, payload) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let byte_len_raw = match crlite12_read_u32(mut pos, payload) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let byte_len = byte_len_raw.to_u64()
+        total_bytes = total_bytes.saturating_add(byte_len)
+        if total_bytes > CRLITE12_MAX_FILTER_BYTES
+            || num_hashes == 0
+            || num_hashes > CRLITE12_MAX_HASHES
+        {
+            return .Err(CrliteError.LimitExceeded)
+        }
+        if byte_len == 0 || num_bits == 0 || num_bits.to_u64() > byte_len * 8 {
+            return .Err(CrliteError.InvalidLevel)
+        }
+        if pos + byte_len > payload.len() {
+            return .Err(CrliteError.Truncated)
+        }
+        let bits = Vec.with_capacity(byte_len)
+        bits.push_bytes(payload[pos..pos + byte_len])
+        pos += byte_len
+        levels.push(CrliteBloomLevel {
+            num_bits: num_bits
+            num_hashes: num_hashes
+            salt: salt
+            bits: bits
+        })
+    }
+    if pos != payload.len() {
+        return .Err(CrliteError.Truncated)
+    }
+    .Ok(CrliteFilter {
+        generated_at_unix: generated_at_unix
+        max_age_secs: max_age_secs
+        revoked_at_even: revoked_at_even
+        covered_issuers: covered_issuers
+        levels: levels
+    })
+}

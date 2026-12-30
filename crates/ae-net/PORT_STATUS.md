@@ -1,7 +1,7 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **370 tests** (370 passed in `blood test crates/ae-net`).
+coverage, and now runs **380 tests** (380 passed in `blood test crates/ae-net`). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
 T151 makes certificate issuer verification the default on every product TLS
 path: `HttpClient.new`, `HttpClient.new_with_system_entropy`, encrypted DNS
 resolver defaults, HTTPS proxy defaults, and default CRL/OCSP revocation
@@ -72,11 +72,16 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 > path was exercised on macOS. Product TLS paths verify certificate issuer
 > chains against standard distribution PEM bundles by default (T151); the
 > low-level `client_config` builder remains structural-only and non-product.
-> There is no certificate transparency (CT/SCT), CRLite/CRLSets, ECH,
-> client-certificate-URL, or user certificate-exception-store parity with
-> upstream NET-12/T80 yet. TLS 1.3 has only the loopback OpenSSL 3.6.3
-> CLI interop probes recorded in T135 below (not a full interoperability
-> suite); QUIC/HTTP3/DNS have no external interop evidence.
+> T172 implements CT SCT parsing/verification, CRLite cascading Bloom filter
+> revocation checks, partition-isolated session/KX-hint persistence,
+> per-origin certificate exceptions/interstitials, ECH config/policy
+> validation plus acceptance checks, and client-certificate import/resolver
+> selection, but full ECH HPKE ClientHelloInner encryption, live rustls-style
+> session-store ticket injection into the custom handshake, CRLSets/CT log
+> distribution fetching, and certificate-transparency log-list management
+> remain gaps (see the T172 section below). TLS 1.3 has only the loopback
+> OpenSSL 3.6.3 CLI interop probes recorded in T135 below (not a full
+> interoperability suite); QUIC/HTTP3/DNS have no external interop evidence.
 
 ## Implemented in T85 (in addition to T81/T76/earlier work)
 
@@ -1099,3 +1104,87 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   `rsa_pss_rsae_sha256`, ALPN `http/1.1`, `HTTP/1.1 200 OK`)
 - `clang -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/ae-net/keychain_bridge.c`: ok (macOS and `-U__APPLE__` stub branch)
 - Standalone fixture copy outside repo (not committed): isolated keychain live store/update/load/delete + availability probe passed; `security list-keychains` unchanged
+
+## Implemented in T172
+
+T172 ports the feasible NET-12 completion/hardening surface into Blood
+`crates/ae-net` with real implementations and 10 new tests (380 total).
+
+- Typed TLS error classification: `CertErrorCode` + `TlsError.code` /
+  `X509Error.code` (never substring-derived), `classify_tls_error`,
+  `typed_tls_error`, stable `ERR_CERT_*` wire IDs, overridable/non-overridable
+  categories, and `X509` verification sites tagging `WrongHost`,
+  `Expired`/`NotYetValid`, `UntrustedRoot`, `Revoked`, `SelfSigned` mapping.
+- Strong-crypto chain checks: `MIN_RSA_KEY_BITS = 2048`,
+  `is_weak_signature_oid` (MD5/SHA-1), direct DER RSA modulus-bit inspection
+  (`tls12_spki_rsa_key_bits`) that detects weak RSA-1024 keys, and
+  `check_strong_crypto_chain` across leaf + intermediates, wired into product
+  `tls_verify_peer` and `AuxServerCertVerifier` by default.
+- Certificate Transparency: RFC 6962 SCT v1 `parse_sct_list`,
+  `build_sct_signed_input`, `verify_certificate_transparency` with embedded
+  precertificate TBS reconstruction (SCT extension removal, duplicate-SCT
+  rejection), `x509_entry`/`precert_entry` ECDSA P-256 and RSA SHA-256
+  signature verification, distinct-operator/time/lifetime thresholds, stale
+  future timestamp rejection, and typed `CtError` outcomes.
+- CRLite: `CrliteFilter.build/check/encode/decode` cascading Bloom filters,
+  SHA-256 checksummed binary format with size bounds, `RevocationStatus`
+  (`Valid`/`Revoked`/`NotCovered`), `CrlitePolicy` (`AllowNotCovered` /
+  `RequireCovered`), and fail-closed verifier integration.
+- Partition-isolated session/KX-hint store:
+  `PartitionedClientSessionStore` bounded LRU KX hints + TLS session ticket
+  cache, `AETLSTCK` v1 checksummed persistence with partition-tag mismatch
+  rejection, atomic `0o600` saves via `std.sys.AtomicFile`, and
+  `ClientConfig.with_partitioned_session_store`.
+- Certificate exceptions: exact
+  `(partition, host, port, leaf_sha256, error_code)` store with wildcard
+  rejection, HSTS/non-overridable blocking, expiry pruning/revocation,
+  checksummed encoding, atomic `0o600` save/load, and verifier exception
+  gating.
+- Certificate interstitial: blocking `CertificateInterstitial` model with
+  strict HTML escaping, fingerprint hex, honest `allow_proceed` gating for
+  HSTS/revoked/CT/weak/ECH failures, and `certificate_interstitial` helper for
+  typed `TlsError`s.
+- ECH: `SvcbRecord`/`ech_config_from_https_records` priority extraction,
+  `EchPolicy` (`Disabled`/`Grease`/`Enable`), `EchStatus`,
+  `verify_ech_accepted`, `validate_ech_policy`, strict `ECHConfigList` v18
+  parsing (`parse_ech_config_list`), `EchConfig.is_supported`, and
+  `TlsOptions`/`client_config_with_options` wiring.
+- Client certificates: `ClientCertificate.from_pem`/`from_der` validation
+  (RSA/ECDSA P-256/P-384/P-521/Ed25519 PKCS#8), `certified_key`,
+  `OriginClientCertResolver` signature-scheme selection (`resolve`,
+  `resolve_with_hints`, `supports_schemes`), and options wiring.
+- Composite verifier: `AuxServerCertVerifier` (`verify_chain`,
+  `verify_server_cert`, builders) enforcing strong crypto, CRLite, CT, and
+  explicit exceptions on top of webpki roots; `TlsOptions` and
+  `TlsPolicyState` with `client_config_with_options`.
+
+### Remaining gaps after T172
+- ECH HPKE ClientHelloInner encryption/decryption is not implemented in
+  Blood's custom TLS 1.3 stack; `EchPolicy::Enable`/`Grease` are parsed,
+  validated, carried in configuration, and acceptance-checked via
+  `verify_ech_accepted(status, policy)`, but the wire handshake does not yet
+  emit ECH extensions or confirm accept_confirmation.
+- `PartitionedClientSessionStore` persists KX hints only (matching upstream's
+  honest PSK-secret limit) and is attached to `ClientConfig`, but the custom
+  Blood handshake's explicit `ClientConfig.with_session_ticket` path does not
+  automatically consume/store tickets through it yet; partition-isolated
+  KX-hint/ticket APIs and persistence are tested directly.
+- Certificate exception and policy snapshots in `ClientConfig` are value
+  snapshots (no shared interior mutability), so post-configuration grants must
+  be passed to a new config/verifier instance.
+- No CT log-list distribution fetch/update or Chrome-style log-list policy
+  management; logs and CRLite filters are caller-supplied snapshots.
+- No CRLSets (separate from CRLite), no certificate-authority URL fetching for
+  client certs, no live keychain-backed exception storage.
+- Crypto/TLS/QUIC/DNS stacks remain unaudited/non-production; TCP loopback and
+  OpenSSL CLI probes remain the only external interop evidence.
+
+### T172 verification
+- `blood check crates/ae-net`: clean
+- `blood test crates/ae-net` (uncached): 380 executed, 380 passed, 0 skipped
+  (370 pre-existing + 10 T172 tests; 10 test blocks match upstream NET-12's
+  10 integration/unit tests)
+- `blood lint crates/ae-net`: 0 warnings, 0 errors (12 advice findings,
+  unchanged baseline)
+- `blood check` workspace: clean
+

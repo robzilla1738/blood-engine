@@ -1,0 +1,408 @@
+namespace ae.net
+
+// NET-12 (T172) partition-isolated TLS client session & KX-hint store with
+// disk persistence.
+//
+// Session tickets and learned key-exchange hints are cached strictly per
+// `(partition_tag, server_name)` to prevent cross-site session-ticket
+// supercookie tracking (`SPEC.md` §6). Persistence stores negotiated KX hints
+// (`AETLSTCK` v1 file with SHA-256 checksum, atomic `0o600` write, and bounded
+// LRU), matching upstream's honest limit (rustls PSK secrets are not
+// serialized; Blood persists KX hints only).
+
+priv const SESS12_MAGIC: [u8; 8] = [0x41, 0x45, 0x54, 0x4C, 0x53, 0x54, 0x43, 0x4B]
+priv const SESS12_VERSION: u8 = 1
+priv const SESS12_DEFAULT_MAX_HOSTS: u64 = 256
+priv const SESS12_DEFAULT_MAX_TLS13_TICKETS_PER_HOST: u64 = 4
+
+/// Errors persisting or loading [`PartitionedClientSessionStore`].
+@derive(Eq)
+pub enum SessionStoreError {
+    Codec(str)
+    Io(str)
+}
+
+impl std.Show for SessionStoreError {
+    pub fn show(err: SessionStoreError, mut out: str) {
+        match err {
+            SessionStoreError.Codec(msg) => {
+                out.push("TLS session store codec error: ")
+                out.push(msg)
+            }
+            SessionStoreError.Io(msg) => {
+                out.push("TLS session store I/O error: ")
+                out.push(msg)
+            }
+        }
+    }
+}
+
+priv struct Sess12Tickets {
+    host: str
+    tickets: Vec<TlsSessionTicket>
+}
+
+/// Partition-isolated TLS client session store with persisted KX hints.
+pub struct PartitionedClientSessionStore {
+    priv partition_tag: str
+    priv max_hosts: u64
+    priv kx_hints: Vec<(str, u16)>
+    priv tls13: Vec<Sess12Tickets>
+    priv lru: Vec<str>
+    priv tls13_stored_total: u64
+    priv tls13_taken_total: u64
+}
+
+/// Creates an isolated session store for `partition_tag`.
+pub fn PartitionedClientSessionStore.new(partition_tag: str) -> PartitionedClientSessionStore {
+    PartitionedClientSessionStore.with_capacity(partition_tag, SESS12_DEFAULT_MAX_HOSTS)
+}
+
+/// Creates an isolated session store capped at `max_hosts` server names.
+pub fn PartitionedClientSessionStore.with_capacity(
+    partition_tag: str,
+    max_hosts: u64,
+) -> PartitionedClientSessionStore {
+    PartitionedClientSessionStore {
+        partition_tag: partition_tag.clone()
+        max_hosts: if max_hosts < 1 { 1 } else { max_hosts }
+        kx_hints: Vec.new<(str, u16)>()
+        tls13: Vec.new<Sess12Tickets>()
+        lru: Vec.new<str>()
+        tls13_stored_total: 0
+        tls13_taken_total: 0
+    }
+}
+
+/// Partition tag this store is scoped to.
+pub fn PartitionedClientSessionStore.partition_tag(
+    store: PartitionedClientSessionStore,
+) -> str {
+    store.partition_tag.clone()
+}
+
+/// Number of TLS 1.3 tickets handed to this store.
+pub fn PartitionedClientSessionStore.tls13_tickets_stored(
+    store: PartitionedClientSessionStore,
+) -> u64 {
+    store.tls13_stored_total
+}
+
+/// Number of TLS 1.3 tickets consumed for resumption attempts.
+pub fn PartitionedClientSessionStore.tls13_tickets_taken(
+    store: PartitionedClientSessionStore,
+) -> u64 {
+    store.tls13_taken_total
+}
+
+/// Number of tracked server names (KX hints or cached tickets).
+pub fn PartitionedClientSessionStore.len(store: PartitionedClientSessionStore) -> u64 {
+    store.lru.len()
+}
+
+priv fn sess12_normalize_name(host: str) -> str {
+    let trimmed = std.text.trim(host)
+    let out = std.text.ascii_lower_str(trimmed)
+    out
+}
+
+priv fn sess12_touch(mut store: PartitionedClientSessionStore, key: str) {
+    let next_lru = Vec.new<str>()
+    for i in 0..store.lru.len() {
+        if store.lru[i] != key {
+            next_lru.push(store.lru[i].clone())
+        }
+    }
+    next_lru.push(key.clone())
+    store.lru = next_lru
+    while store.lru.len() > store.max_hosts {
+        let evicted = store.lru[0].clone()
+        store.lru = store.lru.slice(1, store.lru.len())
+        let kept_hints = Vec.new<(str, u16)>()
+        for i in 0..store.kx_hints.len() {
+            if store.kx_hints[i].0 != evicted {
+                kept_hints.push(store.kx_hints[i].clone())
+            }
+        }
+        store.kx_hints = kept_hints
+        let kept_tickets = Vec.new<Sess12Tickets>()
+        for i in 0..store.tls13.len() {
+            if store.tls13[i].host != evicted {
+                kept_tickets.push(store.tls13[i].clone())
+            }
+        }
+        store.tls13 = kept_tickets
+    }
+}
+
+/// Records the negotiated key-exchange group hint for `server_name`.
+pub fn PartitionedClientSessionStore.set_kx_hint(
+    mut store: PartitionedClientSessionStore,
+    server_name: str,
+    group: u16,
+) {
+    let key = sess12_normalize_name(server_name)
+    let found = false
+    for i in 0..store.kx_hints.len() {
+        if store.kx_hints[i].0 == key {
+            store.kx_hints[i].1 = group
+            found = true
+        }
+    }
+    if !found {
+        store.kx_hints.push((key.clone(), group))
+    }
+    sess12_touch(mut store, key)
+}
+
+/// Returns the learned KX-hint group for `server_name`, if any.
+pub fn PartitionedClientSessionStore.kx_hint(
+    store: PartitionedClientSessionStore,
+    server_name: str,
+) -> Option<u16> {
+    let key = sess12_normalize_name(server_name)
+    for i in 0..store.kx_hints.len() {
+        if store.kx_hints[i].0 == key {
+            return .Some(store.kx_hints[i].1)
+        }
+    }
+    .None
+}
+
+/// Stores a TLS 1.3 session ticket for `server_name` (bounded per host).
+pub fn PartitionedClientSessionStore.insert_session_ticket(
+    mut store: PartitionedClientSessionStore,
+    server_name: str,
+    ticket: TlsSessionTicket,
+) {
+    let key = sess12_normalize_name(server_name)
+    let found = false
+    for i in 0..store.tls13.len() {
+        if store.tls13[i].host == key {
+            found = true
+            let queue = store.tls13[i].tickets.clone()
+            if queue.len() >= SESS12_DEFAULT_MAX_TLS13_TICKETS_PER_HOST {
+                store.tls13[i].tickets = queue.slice(1, queue.len())
+            }
+            store.tls13[i].tickets.push(ticket.clone())
+        }
+    }
+    if !found {
+        let queue = Vec.new<TlsSessionTicket>()
+        queue.push(ticket.clone())
+        store.tls13.push(Sess12Tickets { host: key.clone(), tickets: queue })
+    }
+    store.tls13_stored_total = store.tls13_stored_total + 1
+    sess12_touch(mut store, key)
+}
+
+/// Takes the most recent TLS 1.3 ticket for `server_name`, if any.
+pub fn PartitionedClientSessionStore.take_session_ticket(
+    mut store: PartitionedClientSessionStore,
+    server_name: str,
+) -> Option<TlsSessionTicket> {
+    let key = sess12_normalize_name(server_name)
+    for i in 0..store.tls13.len() {
+        if store.tls13[i].host == key {
+            let queue = store.tls13[i].tickets.clone()
+            if queue.len() == 0 {
+                return .None
+            }
+            let ticket = queue[queue.len() - 1].clone()
+            store.tls13[i].tickets = queue.slice(0, queue.len() - 1)
+            store.tls13_taken_total = store.tls13_taken_total + 1
+            return .Some(ticket)
+        }
+    }
+    .None
+}
+
+priv fn sess12_bytes_eq(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sess12_push_u16(mut out: Vec<u8>, value: u16) {
+    out.push(((value.to_u64() >> 8) & 0xFF).to_u8())
+    out.push((value.to_u64() & 0xFF).to_u8())
+}
+
+priv fn sess12_push_u32(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+}
+
+priv fn sess12_read_u16(mut cur: u64, data: [u8]) -> Result<u16, SessionStoreError> {
+    if cur + 2 > data.len() {
+        return .Err(SessionStoreError.Codec("truncated u16"))
+    }
+    let value = (data[cur].to_u16() << 8) | data[cur + 1].to_u16()
+    cur += 2
+    .Ok(value)
+}
+
+priv fn sess12_read_u32(mut cur: u64, data: [u8]) -> Result<u32, SessionStoreError> {
+    if cur + 4 > data.len() {
+        return .Err(SessionStoreError.Codec("truncated u32"))
+    }
+    let value = (data[cur].to_u32() << 24)
+        | (data[cur + 1].to_u32() << 16)
+        | (data[cur + 2].to_u32() << 8)
+        | data[cur + 3].to_u32()
+    cur += 4
+    .Ok(value)
+}
+
+/// Persists the partition tag and learned KX hints with SHA-256 integrity.
+pub fn PartitionedClientSessionStore.encode_kx_hints(
+    store: PartitionedClientSessionStore,
+) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..8 {
+        out.push(SESS12_MAGIC[i])
+    }
+    out.push(SESS12_VERSION)
+    let pbytes = std.bytes.of_str(store.partition_tag)
+    sess12_push_u16(mut out, pbytes.len().to_u16())
+    out.push_bytes(pbytes.view_of())
+    sess12_push_u32(mut out, store.kx_hints.len().to_u32())
+    for i in 0..store.kx_hints.len() {
+        let hint = store.kx_hints[i].clone()
+        let hb = std.bytes.of_str(hint.0)
+        sess12_push_u16(mut out, hb.len().to_u16())
+        out.push_bytes(hb.view_of())
+        sess12_push_u16(mut out, hint.1)
+    }
+    let sum = std.crypto.sha256(out.view_of())
+    for i in 0..32 {
+        out.push(sum[i])
+    }
+    out
+}
+
+/// Decodes a persisted KX-hint store, rejecting partition mismatches and
+/// corrupt files.
+///
+/// # Errors
+/// Returns [`SessionStoreError::Codec`] for corrupt/mismatched data.
+pub fn PartitionedClientSessionStore.decode_kx_hints(
+    expected_partition_tag: str,
+    bytes: [u8],
+) -> Result<PartitionedClientSessionStore, SessionStoreError> {
+    if bytes.len() < 8 + 1 + 2 + 4 + 32 {
+        return .Err(SessionStoreError.Codec("truncated file"))
+    }
+    let payload_len = bytes.len() - 32
+    let payload = bytes[0..payload_len]
+    let expected = bytes[payload_len..bytes.len()]
+    let actual = std.crypto.sha256(payload)
+    if !sess12_bytes_eq(actual, expected) {
+        return .Err(SessionStoreError.Codec("checksum mismatch"))
+    }
+    if !sess12_bytes_eq(payload[0..8], SESS12_MAGIC) {
+        return .Err(SessionStoreError.Codec("bad magic"))
+    }
+    let version = payload[8]
+    if version != SESS12_VERSION {
+        return .Err(SessionStoreError.Codec("unsupported version"))
+    }
+    let pos: u64 = 9
+    let plen_raw = match sess12_read_u16(mut pos, payload) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let plen = plen_raw.to_u64()
+    if pos + plen + 4 > payload.len() {
+        return .Err(SessionStoreError.Codec("truncated partition"))
+    }
+    let ptag = match try std.text.from_utf8_slice(payload[pos..pos + plen]) {
+        .Ok(value) => value
+        .Err(_) => return .Err(SessionStoreError.Codec("invalid partition utf-8"))
+    }
+    pos += plen
+    if ptag != expected_partition_tag {
+        return .Err(SessionStoreError.Codec("partition mismatch"))
+    }
+    let count_raw = match sess12_read_u32(mut pos, payload) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if count_raw.to_u64() > SESS12_DEFAULT_MAX_HOSTS {
+        return .Err(SessionStoreError.Codec("entry count limit"))
+    }
+    let store = PartitionedClientSessionStore.new(expected_partition_tag)
+    let count = count_raw.to_u64()
+    for _ in 0..count {
+        let hlen_raw = match sess12_read_u16(mut pos, payload) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let hlen = hlen_raw.to_u64()
+        if pos + hlen + 2 > payload.len() {
+            return .Err(SessionStoreError.Codec("truncated host"))
+        }
+        let host = match try std.text.from_utf8_slice(payload[pos..pos + hlen]) {
+            .Ok(value) => value
+            .Err(_) => return .Err(SessionStoreError.Codec("invalid host utf-8"))
+        }
+        pos += hlen
+        let group = match sess12_read_u16(mut pos, payload) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        store.kx_hints.push((host.clone(), group))
+        store.lru.push(host.clone())
+    }
+    if pos != payload.len() {
+        return .Err(SessionStoreError.Codec("trailing bytes"))
+    }
+    .Ok(store)
+}
+
+/// Saves learned KX hints atomically to `path` (`0o600` on Unix).
+///
+/// # Errors
+/// Returns [`SessionStoreError::Io`] on filesystem failure.
+pub fn PartitionedClientSessionStore.save_to_path(
+    store: PartitionedClientSessionStore,
+    path: str,
+) -> Result<(), SessionStoreError> needs { std.sys.Fs } {
+    let bytes = store.encode_kx_hints()
+    match tls12_write_atomic_private(path, bytes.view_of()) {
+        .Ok(_) => .Ok(())
+        .Err(msg) => .Err(SessionStoreError.Io(msg))
+    }
+}
+
+/// Loads persisted KX hints from `path`, returning an empty store when missing.
+///
+/// # Errors
+/// Returns [`SessionStoreError::Io`] or [`SessionStoreError::Codec`].
+pub fn PartitionedClientSessionStore.load_from_path(
+    expected_partition_tag: str,
+    path: str,
+) -> Result<PartitionedClientSessionStore, SessionStoreError> needs { std.sys.Fs } {
+    let outcome = try std.sys.Fs.read(path)
+    match outcome {
+        .Ok(bytes) => PartitionedClientSessionStore.decode_kx_hints(
+            expected_partition_tag,
+            bytes.view_of(),
+        )
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                .Ok(PartitionedClientSessionStore.new(expected_partition_tag))
+            } else {
+                .Err(SessionStoreError.Io("$e"))
+            }
+        }
+    }
+}
