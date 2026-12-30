@@ -11,11 +11,12 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 
 | Rust source | Blood source | Status |
 |---|---|---|
-| `src/lib.rs` | `lib.blood`, `lib_tests.blood` | Event loop, window proxy, Web Storage host, rendering update glue, public constants, `WindowProxy.set_fetch_handler_fn`, `fire_trusted_dom_event`, trusted `DOMContentLoaded`/`load` dispatch, script/event/timer snapshot sync; storage/event-loop/JS-global tests ported. |
+| `src/lib.rs` | `lib.blood`, `lib_tests.blood` | Event loop, window proxy, Web Storage host, rendering update glue, public constants, `WindowProxy.set_fetch_handler_fn`, `fire_trusted_dom_event`, trusted `DOMContentLoaded`/`load` dispatch, script/event/timer snapshot sync, bare-identifier `ReferenceError` guard, body `onload` fallback; storage/event-loop/JS-global tests ported. |
 | `src/event_loop.rs` | `event_loop.blood` | `PumpTurn`, `PumpReport`, `EventLoop.pump`/timer driver; ported tests in `lib_tests.blood`. |
 | `src/storage.rs` | `storage.blood`, `storage_tests.blood` | Complete Web Storage runtime, context/traversable ownership, revisioned events, UTF-16 quota handling; storage tests ported. |
-| `src/scripts.rs` | `scripts.blood` | Classic script collection/preparation, defer/async/module skipping, dynamic drain, fuel, live `document.currentScript` stack, trusted script load/error dispatch; scripted `dynamic_scripts_tests.blood` and host-visible tests pass. |
-| `src/dom.rs` snapshot bridge | `dom_sync.blood`, `dom_sync_tests.blood` | Host↔realm snapshot import/export, shadow-root/canvas/form/stylesheet sync, minimal child reconciliation; 8 scripted end-to-end tests cover mutation, host-import, trusted events, shadow roots, forms, load events, fetch handler pointer, and canvas pixels. |
+| `src/scripts.rs` | `scripts.blood` | Classic script collection/preparation, defer/async/module skipping, dynamic drain, fuel, live `document.currentScript` stack, trusted script load/error dispatch, `pending_script_sources` for loader-driven dynamic externals; scripted `dynamic_scripts_tests.blood` and host-visible tests pass. |
+| `src/dom.rs` snapshot bridge | `dom_sync.blood`, `dom_sync_tests.blood` | Host↔realm snapshot import/export, shadow-root/canvas/form/stylesheet/selection sync, minimal child reconciliation; 8 scripted end-to-end tests cover mutation, host-import, trusted events, shadow roots, forms, load events, fetch handler pointer, and canvas pixels. |
+| `src/fetch.rs` bridge | `script_fetch.blood` | Host-driven `window.fetch()` queue for the arena realm: normalizes `Request` fields and headers into pending requests, settles them through `Response` objects with URL/status/headers/body/redirected state, and rejects transport errors with `TypeError`; wired into the headless renderer via `NetLoader.fetch_for_script`. |
 | `src/dom.rs` | `dom.blood` | `RuntimeDomHost` and all `DomHost` methods, handle packing, XML import, style invalidation, shared nested documents/overrides. |
 | `src/dom/hit_test.rs` | `dom/hit_test.blood` | `DocumentView`, `OfflineView`, `FileDocumentView`, CSSOM boxes/metrics, hit testing, intersection clip. |
 | `src/dom/layout_tree.rs` (+ `controls.rs`, `table_boxes.rs`) | `dom/layout_tree.blood`, `dom/layout_tree/controls.blood`, `dom/layout_tree/table_boxes.blood`, `layout_tree_tests.blood` | Box-tree projection, generated content, run-in fixup, controls, table fixup; all 34 integration tests ported. |
@@ -51,13 +52,19 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    `Realm.install_dom`/`install_dom_standalone`. `WindowProxy.eval`,
    `run_due_timers`, `update_rendering`, script collection/drain/load/error
    paths, host trust events, and `fire_trusted_dom_content_loaded_and_load`
-   synchronize snapshots; canvas pixels and shadow roots transfer into the host
-   document. `set_fetch_handler_fn` supplies the stateless `fetch()` transport
-   pointer. Remaining host seam gaps: synchronous layout/cascade-backed
-   geometry inside evaluation (`getComputedStyle` over shell cascade, offset/
-   rect/elementFromPoint/fonts settlement), stateful `ConsoleHost`/
-   `WebStorageHost` callbacks, and transition/animation event dispatch into JS;
-   see `ae-js-vm/PORT_STATUS.md` for the full platform gap list.
+   synchronize snapshots; canvas pixels, shadow roots, and Selection ranges
+   transfer into/out of the host document. `install_script_fetch_bridge` /
+   `script_fetch_pending` / `settle_script_fetch` provide the stateful
+   host-driven `fetch()` transport (the headless loader drains and settles the
+   queue), while `set_fetch_handler_fn` remains available for a stateless
+   pointer. `pending_script_sources` exposes queued external classic script
+   `src` values for loader-driven dynamic scripts. Remaining host seam gaps:
+   synchronous layout/cascade-backed geometry inside evaluation
+   (`getComputedStyle` over shell cascade, offset/rect/elementFromPoint/fonts
+   settlement), frame `contentWindow`/`contentDocument` bridging, stateful
+   `ConsoleHost`/`WebStorageHost` callbacks, and transition/animation event
+   dispatch into JS; see `ae-js-vm/PORT_STATUS.md` for the full platform gap
+   list.
 3. **`DocumentRef` API shape.** Rust `Rc<RefCell<Document>>` borrow guards are
    replaced by the index token and callback/`view` accessors above;
    `WindowProxy.attach_nested_document` takes ownership of the child `Document`.
