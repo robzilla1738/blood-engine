@@ -2,10 +2,26 @@ namespace ae.net
 
 // HTTP/3 client connection over protected QUIC (`h3_protected.blood`) using
 // real UDP datagrams from `std.sys.Net`. Provides persistent request streams,
-// server control-stream SETTINGS/GOAWAY tracking, stream state bookkeeping and
-// FetchResponse construction for `HttpClient` HTTP/3 integration.
+// dynamic QPACK encoding/decoding with blocked-stream handling, server
+// control-stream SETTINGS/GOAWAY/MAX_PUSH_ID tracking, server push promise and
+// push stream consumption, stream state bookkeeping and FetchResponse
+// construction for `HttpClient` HTTP/3 integration.
 //
 // This implementation is unaudited and not production-ready.
+
+/// One decoded server-pushed HTTP/3 response delivered to the application.
+pub struct H3ClientPush {
+    /// Client-assigned push ID matching the server's PUSH_PROMISE.
+    pub push_id: u64
+    /// Server-initiated unidirectional push stream ID.
+    pub stream_id: u64
+    /// HTTP status code from `:status`.
+    pub status: u16
+    /// Decoded response headers (non-pseudo headers).
+    pub headers: Headers
+    /// Concatenated DATA payload.
+    pub body: Vec<u8>
+}
 
 /// One persistent HTTP/3 client connection bound to a UDP socket.
 pub struct H3ClientConnection {
@@ -15,13 +31,28 @@ pub struct H3ClientConnection {
     priv control_stream: u64
     priv encoder_stream: u64
     priv decoder_stream: u64
+    priv endpoint: H3DynamicEndpoint
     priv streams: H3StreamTable
     priv server_control: Option<u64>
     priv server_control_buf: Vec<u8>
     priv server_settings_seen: bool
     priv server_push_streams: Vec<u64>
+    priv push_stream_bufs: Map<u64, Vec<u8>>
+    priv push_streams_accepted: u64
+    priv peer_encoder_stream: Option<u64>
+    priv peer_decoder_stream: Option<u64>
+    priv uni_bufs: Map<u64, Vec<u8>>
     priv goaway_id: Option<u64>
     priv closed: bool
+    priv qpack_capacity: u64
+    priv qpack_blocked_streams: u64
+    priv max_push_id: u64
+    priv peer_qpack_capacity: u64
+    priv peer_qpack_blocked: u64
+    priv peer_settings_parsed: bool
+    priv peer_qpack_applied: bool
+    priv next_push_id: u64
+    priv promised_push_ids: Vec<u64>
 }
 
 priv fn h3c_transport(err: QuicCryptoError) -> H3Error {
@@ -62,7 +93,8 @@ priv fn h3c_read_stream_bytes(
     .Ok(out)
 }
 
-/// Opens a UDP socket and a protected QUIC client connection for HTTP/3.
+/// Opens a UDP socket and a protected QUIC client connection for HTTP/3 with
+/// default dynamic QPACK settings (4096-byte capacity, 16 blocked streams).
 ///
 /// # Errors
 /// Returns [`H3Error`] on socket or TLS/QUIC setup failure.
@@ -74,6 +106,35 @@ pub fn h3_client_connection_open(
     nonce: u64,
     now_unix: i64,
     now_ns: u64,
+) -> Result<H3ClientConnection, H3Error> needs { std.sys.Net } {
+    h3_client_connection_open_with_qpack(
+        config,
+        hostname,
+        remote,
+        seed,
+        nonce,
+        now_unix,
+        now_ns,
+        4096,
+        16,
+    )
+}
+
+/// Opens a UDP socket and a protected QUIC client connection for HTTP/3 with
+/// explicit local QPACK dynamic-table capacity and blocked-stream settings.
+///
+/// # Errors
+/// Returns [`H3Error`] on socket or TLS/QUIC setup failure.
+pub fn h3_client_connection_open_with_qpack(
+    config: ClientConfig,
+    hostname: str,
+    remote: std.sys.SocketAddr,
+    seed: Vec<u8>,
+    nonce: u64,
+    now_unix: i64,
+    now_ns: u64,
+    qpack_capacity: u64,
+    qpack_blocked_streams: u64,
 ) -> Result<H3ClientConnection, H3Error> needs { std.sys.Net } {
     let family = std.sys.SocketAddr.family(remote)
     let fd = std.sys.Net.socket(family, std.sys.SockKind.Datagram) catch {
@@ -115,6 +176,7 @@ pub fn h3_client_connection_open(
             return .Err(h3c_transport(e))
         }
     }
+    let placeholder = h3_dynamic_endpoint_empty()
     .Ok(H3ClientConnection {
         conn: conn
         raw_fd: raw_fd
@@ -122,14 +184,43 @@ pub fn h3_client_connection_open(
         control_stream: 0
         encoder_stream: 0
         decoder_stream: 0
+        endpoint: placeholder
         streams: H3StreamTable.new()
         server_control: .None
         server_control_buf: Vec.new<u8>()
         server_settings_seen: false
         server_push_streams: Vec.new<u64>()
+        push_stream_bufs: Map.new<u64, Vec<u8>>()
+        push_streams_accepted: 0
+        peer_encoder_stream: .None
+        peer_decoder_stream: .None
+        uni_bufs: Map.new<u64, Vec<u8>>()
         goaway_id: .None
         closed: false
+        qpack_capacity: qpack_capacity
+        qpack_blocked_streams: qpack_blocked_streams
+        max_push_id: 15
+        peer_qpack_capacity: 0
+        peer_qpack_blocked: 0
+        peer_settings_parsed: false
+        peer_qpack_applied: false
+        next_push_id: 0
+        promised_push_ids: Vec.new<u64>()
     })
+}
+
+/// Configures the local QPACK dynamic-table capacity/blocked-stream budget
+/// and client MAX_PUSH_ID before the handshake runs.
+pub fn h3_client_connection_configure(
+    move client: H3ClientConnection,
+    qpack_capacity: u64,
+    qpack_blocked_streams: u64,
+    max_push_id: u64,
+) -> H3ClientConnection {
+    client.qpack_capacity = qpack_capacity
+    client.qpack_blocked_streams = qpack_blocked_streams
+    client.max_push_id = max_push_id
+    client
 }
 
 /// Closes the UDP socket owned by a discarded HTTP/3 client connection.
@@ -154,7 +245,43 @@ pub fn h3_client_connection_server_settings_seen(client: H3ClientConnection) -> 
 
 /// Number of server-initiated push streams accepted so far.
 pub fn h3_client_connection_push_stream_count(client: H3ClientConnection) -> u64 {
-    client.server_push_streams.len()
+    client.push_streams_accepted
+}
+
+/// Number of dynamic-table insertions made by this connection's QPACK encoder.
+pub fn h3_client_connection_qpack_encoder_inserts(client: H3ClientConnection) -> u64 {
+    client.endpoint.encoder_insert_count()
+}
+
+/// Number of dynamic-table insertions decoded by this connection's QPACK
+/// decoder.
+pub fn h3_client_connection_qpack_decoder_inserts(client: H3ClientConnection) -> u64 {
+    client.endpoint.decoder_insert_count()
+}
+
+/// Current QPACK encoder dynamic-table capacity after peer SETTINGS.
+pub fn h3_client_connection_qpack_encoder_capacity(client: H3ClientConnection) -> u64 {
+    client.endpoint.encoder_capacity()
+}
+
+/// Current peer-advertised QPACK maximum dynamic-table capacity.
+pub fn h3_client_connection_peer_qpack_capacity(client: H3ClientConnection) -> u64 {
+    client.endpoint.peer_max_capacity()
+}
+
+/// Number of dynamic-table inserts skipped due to capacity limits.
+pub fn h3_client_connection_qpack_skipped_inserts(client: H3ClientConnection) -> u64 {
+    client.endpoint.capacity_skipped_inserts()
+}
+
+/// Number of encoder-side streams currently blocked on peer acks.
+pub fn h3_client_connection_qpack_blocked_streams(client: H3ClientConnection) -> u64 {
+    client.endpoint.blocked_stream_count()
+}
+
+/// PUSH_PROMISE push IDs observed on response streams so far.
+pub fn h3_client_connection_promised_push_ids(client: H3ClientConnection) -> Vec<u64> {
+    client.promised_push_ids.clone()
 }
 
 priv fn h3c_flush(mut client: H3ClientConnection, now_ns: u64) -> Result<(), H3Error>
@@ -225,6 +352,7 @@ priv fn h3c_process_control(mut client: H3ClientConnection) -> Result<(), H3Erro
         let frame = parsed.0[i].clone()
         if frame.frame_type == H3_FRAME_SETTINGS {
             client.server_settings_seen = true
+            h3c_apply_settings_frame(mut client, frame.payload.view_of())?
         } else if frame.frame_type == H3_FRAME_GOAWAY {
             match read_varint(frame.payload.view_of()) {
                 .Ok(pair) => {
@@ -261,6 +389,194 @@ priv fn h3c_process_control(mut client: H3ClientConnection) -> Result<(), H3Erro
     .Ok(())
 }
 
+priv fn h3c_apply_settings_frame(
+    mut client: H3ClientConnection,
+    payload: [u8],
+) -> Result<(), H3Error> {
+    let pos: u64 = 0
+    let mut_capacity: u64 = 0
+    let mut_blocked: u64 = 0
+    while pos < payload.len() {
+        let rest = if pos < payload.len() {
+            std.slice.to_vec(payload[pos..payload.len()])
+        } else {
+            Vec.new<u8>()
+        }
+        let id_pair = match read_varint(rest.view_of()) {
+            .Ok(value) => value
+            .Err(.Truncated) => return .Ok(())
+            .Err(e) => return .Err(e)
+        }
+        let value_start = pos + id_pair.1
+        if value_start >= payload.len() {
+            break
+        }
+        let rest2 = std.slice.to_vec(payload[value_start..payload.len()])
+        let value_pair = match read_varint(rest2.view_of()) {
+            .Ok(value) => value
+            .Err(.Truncated) => return .Ok(())
+            .Err(e) => return .Err(e)
+        }
+        if id_pair.0 == 0x1 {
+            mut_capacity = value_pair.0
+        } else if id_pair.0 == 0x7 {
+            mut_blocked = value_pair.0
+        }
+        pos = value_start + value_pair.1
+    }
+    client.peer_qpack_capacity = mut_capacity
+    client.peer_qpack_blocked = mut_blocked
+    client.peer_settings_parsed = true
+    .Ok(())
+}
+
+priv fn h3c_drain_peer_qpack(mut client: H3ClientConnection) -> Result<(), H3Error> {
+    let has_enc = client.peer_encoder_stream.is_some()
+    let has_dec = client.peer_decoder_stream.is_some()
+    if !has_enc && !has_dec {
+        return .Ok(())
+    }
+    let conn = client.conn.clone()
+    let endpoint = client.endpoint.clone()
+    let failed: Option<H3Error> = .None
+    match client.peer_encoder_stream {
+        .Some(stream_id) => {
+            match h3c_read_stream_bytes(mut conn, stream_id) {
+                .Ok(bytes) => {
+                    if bytes.len() > 0 {
+                        match h3_dynamic_apply_encoder_bytes(
+                            mut endpoint,
+                            mut conn,
+                            bytes.view_of(),
+                        ) {
+                            .Ok(_) => {}
+                            .Err(e) => failed = .Some(e)
+                        }
+                    }
+                }
+                .Err(e) => failed = .Some(e)
+            }
+        }
+        .None => {}
+    }
+    match failed {
+        .Some(e) => {
+            client.conn = conn
+            client.endpoint = endpoint
+            return .Err(e.clone())
+        }
+        .None => {}
+    }
+    match client.peer_decoder_stream {
+        .Some(stream_id) => {
+            match h3c_read_stream_bytes(mut conn, stream_id) {
+                .Ok(bytes) => {
+                    if bytes.len() > 0 {
+                        match h3_dynamic_apply_decoder_bytes(mut endpoint, bytes.view_of()) {
+                            .Ok(_) => {}
+                            .Err(e) => failed = .Some(e)
+                        }
+                    }
+                }
+                .Err(e) => failed = .Some(e)
+            }
+        }
+        .None => {}
+    }
+    client.conn = conn
+    client.endpoint = endpoint
+    match failed {
+        .Some(e) => .Err(e.clone())
+        .None => .Ok(())
+    }
+}
+
+priv fn h3c_apply_peer_qpack(mut client: H3ClientConnection) -> Result<(), H3Error> {
+    if !client.peer_settings_parsed || client.peer_qpack_applied {
+        return .Ok(())
+    }
+    let conn = client.conn.clone()
+    let endpoint = client.endpoint.clone()
+    let outcome = h3_dynamic_apply_peer_qpack_settings(
+        mut endpoint,
+        mut conn,
+        client.peer_qpack_capacity,
+        client.qpack_capacity,
+    )
+    client.conn = conn
+    client.endpoint = endpoint
+    match outcome {
+        .Ok(_) => {
+            client.peer_qpack_applied = true
+        }
+        .Err(e) => return .Err(e)
+    }
+    .Ok(())
+}
+
+priv fn h3c_classify_uni_streams(mut client: H3ClientConnection) -> Result<(), H3Error> {
+    let keys = client.uni_bufs.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let stream = keys[i]
+        let buf = match client.uni_bufs.get_view(stream) {
+            .Some(value) => value.clone()
+            .None => continue
+        }
+        let parsed = match read_varint(buf.view_of()) {
+            .Ok(value) => value
+            .Err(.Truncated) => continue
+            .Err(e) => return .Err(e)
+        }
+        let stream_type = parsed.0
+        let used = parsed.1
+        let rest = if used < buf.len() {
+            buf.slice(used, buf.len())
+        } else {
+            Vec.new<u8>()
+        }
+        let _ = client.uni_bufs.shift_remove(stream)
+        if stream_type == 0x00 {
+            client.server_control = .Some(stream)
+            if rest.len() > 0 {
+                client.server_control_buf.push_bytes(rest.view_of())
+            }
+        } else if stream_type == 0x01 {
+            client.server_push_streams.push(stream)
+            client.push_streams_accepted += 1
+            client.push_stream_bufs.insert(stream, rest)
+        } else if stream_type == 0x02 {
+            client.peer_encoder_stream = .Some(stream)
+            if rest.len() > 0 {
+                let conn = client.conn.clone()
+                let endpoint = client.endpoint.clone()
+                let outcome = h3_dynamic_apply_encoder_bytes(
+                    mut endpoint,
+                    mut conn,
+                    rest.view_of(),
+                )
+                client.conn = conn
+                client.endpoint = endpoint
+                match outcome {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+        } else if stream_type == 0x03 {
+            client.peer_decoder_stream = .Some(stream)
+            if rest.len() > 0 {
+                let endpoint = client.endpoint.clone()
+                let outcome = h3_dynamic_apply_decoder_bytes(mut endpoint, rest.view_of())
+                client.endpoint = endpoint
+                match outcome {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
 priv fn h3c_process_inbound(mut client: H3ClientConnection) -> Result<(), H3Error> {
     let conn = client.conn.clone()
     match client.server_control {
@@ -290,26 +606,11 @@ priv fn h3c_process_inbound(mut client: H3ClientConnection) -> Result<(), H3Erro
                 return .Err(e)
             }
         }
-        if bytes.len() == 0 {
-            continue
-        }
-        let first = match read_varint(bytes.view_of()) {
-            .Ok(value) => value
-            .Err(_) => continue
-        }
-        let rest = if first.1 < bytes.len() {
-            bytes.slice(first.1, bytes.len())
-        } else {
-            Vec.new<u8>()
-        }
-        if first.0 == 0x00 {
-            client.server_control = .Some(stream)
-            client.server_control_buf.push_bytes(rest.view_of())
-        } else if first.0 == 0x01 {
-            client.server_push_streams.push(stream)
-        }
+        client.uni_bufs.insert(stream, bytes)
     }
     client.conn = conn
+    h3c_classify_uni_streams(mut client)?
+    h3c_drain_peer_qpack(mut client)?
     h3c_process_control(mut client)
 }
 
@@ -318,11 +619,14 @@ priv fn h3c_pump(mut client: H3ClientConnection, now_ns: u64) -> Result<bool, H3
     h3c_flush(mut client, now_ns)?
     let received = h3c_recv_all(mut client, now_ns)?
     h3c_process_inbound(mut client)?
+    h3c_apply_peer_qpack(mut client)?
     h3c_flush(mut client, now_ns)?
     .Ok(received > 0)
 }
 
-/// Drives the QUIC/TLS handshake and opens the HTTP/3 control + QPACK streams.
+/// Drives the QUIC/TLS handshake and opens the HTTP/3 control + dynamic QPACK
+/// streams, advertises MAX_PUSH_ID, and resets the encoder capacity to zero
+/// until the peer advertises its QPACK table capacity via SETTINGS.
 ///
 /// # Errors
 /// Returns [`H3Error`] on timeout, handshake, or stream failure.
@@ -346,11 +650,47 @@ pub fn h3_client_connection_handshake(
         now += 1_000_000
     }
     let conn = client.conn.clone()
-    let session = h3_client_start_session(mut conn)?
+    let session = match h3_client_start_dynamic_session_with_settings(
+        mut conn,
+        client.qpack_capacity,
+        client.qpack_blocked_streams,
+    ) {
+        .Ok(value) => value
+        .Err(e) => {
+            client.conn = conn
+            return .Err(e)
+        }
+    }
+    client.control_stream = session.control_stream
+    client.encoder_stream = session.encoder_stream
+    client.decoder_stream = session.decoder_stream
+    client.endpoint = session
+    // RFC 9204 §3.2.3: encoder capacity starts at zero until the peer's
+    // SETTINGS_QPACK_MAX_TABLE_CAPACITY is received.
+    let endpoint = client.endpoint.clone()
+    let cap_outcome = h3_dynamic_apply_peer_qpack_settings(
+        mut endpoint,
+        mut conn,
+        client.peer_qpack_capacity,
+        client.qpack_capacity,
+    )
     client.conn = conn
-    client.control_stream = session.0
-    client.encoder_stream = session.1
-    client.decoder_stream = session.2
+    client.endpoint = endpoint
+    match cap_outcome {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let conn2 = client.conn.clone()
+    let push_limit_outcome = h3_send_max_push_id(mut conn2, client.control_stream, client.max_push_id)
+    client.conn = conn2
+    match push_limit_outcome {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    match client.streams.apply_max_push_id(client.max_push_id) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
     let _ = h3c_pump(mut client, now)?
     .Ok(())
 }
@@ -379,8 +719,114 @@ priv fn h3c_build_headers(fields: Vec<QpackField>) -> Headers {
     headers
 }
 
+priv fn h3c_status_from_fields(fields: Vec<QpackField>) -> Result<u16, H3Error> {
+    let status_name = std.bytes.of_str(":status")
+    let status_bytes: Option<Vec<u8>> = .None
+    for i in 0..fields.len() {
+        if std.slice.eq(fields[i].name.view_of(), status_name.view_of()) {
+            status_bytes = .Some(fields[i].value.clone())
+            break
+        }
+    }
+    let raw = match status_bytes {
+        .Some(value) => value
+        .None => return .Err(H3Error.Malformed)
+    }
+    let text = match try std.text.from_utf8_slice(raw.view_of()) {
+        .Ok(value) => value
+        .Err(_) => return .Err(H3Error.Malformed)
+    }
+    let status_val = std.num.parse_u64(text) catch {
+        _ => return .Err(H3Error.Malformed)
+    }
+    if status_val > 65_535 {
+        return .Err(H3Error.Malformed)
+    }
+    .Ok(status_val.to_u16())
+}
+
+priv fn h3c_decode_response_bytes(
+    mut client: H3ClientConnection,
+    stream_id: u64,
+    bytes: [u8],
+) -> Result<Option<H3Response>, H3Error> {
+    let parsed = match H3Frame.parse_all(bytes) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    let fields = Vec.new<QpackField>()
+    let body = Vec.new<u8>()
+    let push_promises = Vec.new<u64>()
+    for i in 0..parsed.0.len() {
+        let frame = parsed.0[i].clone()
+        if frame.frame_type == H3_FRAME_HEADERS {
+            let conn = client.conn.clone()
+            let endpoint = client.endpoint.clone()
+            let retry = endpoint.retry_blocked_sections(mut conn)
+            match retry {
+                .Ok(_) => {}
+                .Err(e) => {
+                    client.conn = conn
+                    client.endpoint = endpoint
+                    return .Err(e)
+                }
+            }
+            match endpoint.take_blocked_result(stream_id) {
+                .Some(decoded) => {
+                    for j in 0..decoded.len() {
+                        fields.push(decoded[j].clone())
+                    }
+                    client.conn = conn
+                    client.endpoint = endpoint
+                }
+                .None => {
+                    match endpoint.decode_fields_with_backpressure(
+                        mut conn,
+                        stream_id,
+                        frame.payload.view_of(),
+                    ) {
+                        .Ok(decoded) => {
+                            for j in 0..decoded.len() {
+                                fields.push(decoded[j].clone())
+                            }
+                            client.conn = conn
+                            client.endpoint = endpoint
+                        }
+                        .Err(.Blocked) => {
+                            client.conn = conn
+                            client.endpoint = endpoint
+                            return .Ok(.None)
+                        }
+                        .Err(e) => {
+                            client.conn = conn
+                            client.endpoint = endpoint
+                            return .Err(e)
+                        }
+                    }
+                }
+            }
+        } else if frame.frame_type == H3_FRAME_DATA {
+            body.push_bytes(frame.payload.view_of())
+        } else if frame.frame_type == H3_FRAME_PUSH_PROMISE {
+            match read_varint(frame.payload.view_of()) {
+                .Ok(pair) => push_promises.push(pair.0)
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    let status = h3c_status_from_fields(fields)?
+    .Ok(.Some(H3Response {
+        status: status
+        fields: fields
+        body: body
+        push_promises: push_promises
+    }))
+}
+
 /// Sends one HTTP/3 request on the persistent connection and waits for its
-/// response, updating stream state and processing server control frames.
+/// response, encoding the header block with dynamic QPACK, handling blocked
+/// response sections while the peer's encoder instructions arrive, updating
+/// stream state, and processing server control frames.
 ///
 /// # Errors
 /// Returns [`H3Error`] on timeout, GOAWAY refusal, reset, or malformed frames.
@@ -398,8 +844,10 @@ pub fn h3_client_connection_request(
         return .Err(H3Error.Transport("HTTP/3 connection is closed"))
     }
     let conn = client.conn.clone()
-    let stream_id = match h3_client_send_request_with_fields(
+    let endpoint = client.endpoint.clone()
+    let stream_id = match h3_dynamic_client_send_request_with_fields(
         mut conn,
+        mut endpoint,
         method,
         authority,
         path,
@@ -409,10 +857,12 @@ pub fn h3_client_connection_request(
         .Ok(value) => value
         .Err(e) => {
             client.conn = conn
+            client.endpoint = endpoint
             return .Err(e)
         }
     }
     client.conn = conn
+    client.endpoint = endpoint
     match client.streams.open_request(stream_id) {
         .Ok(_) => {}
         .Err(e) => return .Err(e)
@@ -465,15 +915,31 @@ pub fn h3_client_connection_request(
         }
         .None => {}
     }
-    let conn = client.conn.clone()
-    let response = match h3_client_read_response(mut conn, stream_id) {
+    let conn2 = client.conn.clone()
+    let response_bytes = match h3c_read_stream_bytes(mut conn2, stream_id) {
         .Ok(value) => value
         .Err(e) => {
-            client.conn = conn
+            client.conn = conn2
             return .Err(e)
         }
     }
-    client.conn = conn
+    client.conn = conn2
+    let response = loop {
+        match h3c_decode_response_bytes(mut client, stream_id, response_bytes.view_of()) {
+            .Ok(.Some(value)) => break value
+            .Ok(.None) => {}
+            .Err(e) => return .Err(e)
+        }
+        let _ = h3c_pump(mut client, now)?
+        if std.sys.Clock.now() >= deadline {
+            return .Err(H3Error.Transport("HTTP/3 blocked header section timeout"))
+        }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+        now += 1_000_000
+    }
+    for i in 0..response.push_promises.len() {
+        client.promised_push_ids.push(response.push_promises[i])
+    }
     match client.streams.remote_finish(stream_id) {
         .Ok(_) => {}
         .Err(e) => return .Err(e)
@@ -489,4 +955,152 @@ pub fn h3_client_connection_request(
         from_cache: false
         redirected: false
     })
+}
+
+priv fn h3c_decode_push_stream(
+    mut client: H3ClientConnection,
+    stream_id: u64,
+) -> Result<Option<H3ClientPush>, H3Error> {
+    let conn = client.conn.clone()
+    let endpoint = client.endpoint.clone()
+    let new_bytes = match h3c_read_stream_bytes(mut conn, stream_id) {
+        .Ok(value) => value
+        .Err(e) => {
+            client.conn = conn
+            client.endpoint = endpoint
+            return .Err(e)
+        }
+    }
+    let buffered = Vec.new<u8>()
+    match client.push_stream_bufs.get_view(stream_id) {
+        .Some(value) => buffered.push_bytes(value.view_of())
+        .None => {}
+    }
+    buffered.push_bytes(new_bytes.view_of())
+    if !client.conn.stream_peer_finished(stream_id) {
+        client.push_stream_bufs.insert(stream_id, buffered)
+        client.conn = conn
+        client.endpoint = endpoint
+        return .Ok(.None)
+    }
+    let parsed = match H3Frame.parse_all(buffered.view_of()) {
+        .Ok(value) => value
+        .Err(e) => {
+            client.push_stream_bufs.insert(stream_id, buffered)
+            client.conn = conn
+            client.endpoint = endpoint
+            return .Err(e)
+        }
+    }
+    if parsed.1 < buffered.len() {
+        client.push_stream_bufs.insert(stream_id, buffered)
+        client.conn = conn
+        client.endpoint = endpoint
+        return .Ok(.None)
+    }
+    let fields = Vec.new<QpackField>()
+    let body = Vec.new<u8>()
+    for i in 0..parsed.0.len() {
+        let frame = parsed.0[i].clone()
+        if frame.frame_type == H3_FRAME_HEADERS {
+            let retry = endpoint.retry_blocked_sections(mut conn)
+            match retry {
+                .Ok(_) => {}
+                .Err(e) => {
+                    client.conn = conn
+                    client.endpoint = endpoint
+                    client.push_stream_bufs.insert(stream_id, buffered)
+                    return .Err(e)
+                }
+            }
+            match endpoint.take_blocked_result(stream_id) {
+                .Some(decoded) => {
+                    for j in 0..decoded.len() {
+                        fields.push(decoded[j].clone())
+                    }
+                }
+                .None => {
+                    match endpoint.decode_fields_with_backpressure(
+                        mut conn,
+                        stream_id,
+                        frame.payload.view_of(),
+                    ) {
+                        .Ok(decoded) => {
+                            for j in 0..decoded.len() {
+                                fields.push(decoded[j].clone())
+                            }
+                        }
+                        .Err(.Blocked) => {
+                            client.conn = conn
+                            client.endpoint = endpoint
+                            client.push_stream_bufs.insert(stream_id, buffered)
+                            return .Ok(.None)
+                        }
+                        .Err(e) => {
+                            client.conn = conn
+                            client.endpoint = endpoint
+                            client.push_stream_bufs.insert(stream_id, buffered)
+                            return .Err(e)
+                        }
+                    }
+                }
+            }
+        } else if frame.frame_type == H3_FRAME_DATA {
+            body.push_bytes(frame.payload.view_of())
+        }
+    }
+    let status = match h3c_status_from_fields(fields) {
+        .Ok(value) => value
+        .Err(e) => {
+            client.conn = conn
+            client.endpoint = endpoint
+            return .Err(e)
+        }
+    }
+    let push_id = client.next_push_id
+    client.next_push_id += 1
+    let _ = client.push_stream_bufs.shift_remove(stream_id)
+    let headers = h3c_build_headers(fields)
+    client.conn = conn
+    client.endpoint = endpoint
+    .Ok(.Some(H3ClientPush {
+        push_id: push_id
+        stream_id: stream_id
+        status: status
+        headers: headers
+        body: body
+    }))
+}
+
+/// Pumps the connection once and decodes any complete server-initiated push
+/// streams into [`H3ClientPush`] values. Cancelled or reset push streams are
+/// skipped.
+///
+/// # Errors
+/// Returns [`H3Error`] on transport, frame, or QPACK failure.
+pub fn h3_client_connection_receive_pushes(
+    mut client: H3ClientConnection,
+    now_ns: u64,
+) -> Result<Vec<H3ClientPush>, H3Error> needs { std.sys.Net } {
+    let _ = h3c_pump(mut client, now_ns)?
+    let out = Vec.new<H3ClientPush>()
+    let pending = client.server_push_streams.clone()
+    client.server_push_streams = Vec.new<u64>()
+    for i in 0..pending.len() {
+        let stream_id = pending[i]
+        if client.conn.stream_reset_code(stream_id).is_some() {
+            let _ = client.push_stream_bufs.shift_remove(stream_id)
+            client.next_push_id += 1
+            continue
+        }
+        match h3c_decode_push_stream(mut client, stream_id) {
+            .Ok(.Some(push)) => out.push(push)
+            .Ok(.None) => client.server_push_streams.push(stream_id)
+            .Err(e) => {
+                let _ = client.push_stream_bufs.shift_remove(stream_id)
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(out)
 }
