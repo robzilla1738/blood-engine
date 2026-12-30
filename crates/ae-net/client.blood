@@ -236,6 +236,8 @@ pub enum NegotiatedProtocol {
     Http11
     /// HTTP/2 over TLS or cleartext (h2c not implemented).
     Http2
+    /// HTTP/3 over protected QUIC/UDP.
+    Http3
 }
 
 /// WHATWG Fetch §2.2.5 redirect handling mode.
@@ -428,6 +430,14 @@ pub struct HttpClient {
     pub max_redirects: u8
     /// Wall-clock budgets applied to every fetch.
     pub timeouts: Timeouts
+    /// Whether HTTPS requests use HTTP/3 over protected QUIC (UDP).
+    priv http3_enabled: bool
+    /// Reusable per-origin HTTP/3 sessions.
+    priv h3_sessions: Map<ConnectionKey, H3ClientConnection>
+    /// Number of HTTP/3 connections opened by this client.
+    priv h3_connections_opened: u64
+    /// Number of GOAWAY drain events observed on HTTP/3 sessions.
+    priv h3_goaway_events: u64
 }
 
 /// Builds a client with platform-verified TLS advertising h2 + http/1.1.
@@ -458,7 +468,40 @@ pub fn HttpClient.with_tls_config(user_agent: UserAgent, tls_config: ClientConfi
         user_agent: user_agent.clone()
         max_redirects: 20
         timeouts: Timeouts.default()
+        http3_enabled: false
+        h3_sessions: Map.new<ConnectionKey, H3ClientConnection>()
+        h3_connections_opened: 0
+        h3_goaway_events: 0
     }
+}
+
+/// Enables or disables HTTP/3 (QUIC/UDP) for HTTPS requests. When enabled the
+/// client advertises `h3` first in ALPN and serves HTTPS fetches over
+/// protected QUIC with persistent per-origin sessions and GOAWAY draining.
+pub fn HttpClient.with_http3(move client: HttpClient, enabled: bool) -> HttpClient {
+    client.http3_enabled = enabled
+    if enabled {
+        let alpn = Vec.new<str>()
+        let existing = client.tls_config.alpn_protocols.clone()
+        alpn.push(ALPN_H3.clone())
+        for i in 0..existing.len() {
+            if existing[i] != "h3" {
+                alpn.push(existing[i].clone())
+            }
+        }
+        client.tls_config.alpn_protocols = alpn
+    }
+    client
+}
+
+/// Number of HTTP/3 connections opened by this client.
+pub fn HttpClient.h3_connections_opened(client: HttpClient) -> u64 {
+    client.h3_connections_opened
+}
+
+/// Number of HTTP/3 GOAWAY drain events observed by this client.
+pub fn HttpClient.h3_goaway_events(client: HttpClient) -> u64 {
+    client.h3_goaway_events
 }
 
 /// Supplies a caller-provided entropy seed for TLS handshakes on this client.
@@ -941,6 +984,18 @@ priv fn HttpClient.round_trip(
     deadline: Option<u64>,
 ) -> Result<(FetchResponse, NegotiatedProtocol, Option<PooledConnection>), ClientError>
     needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    if secure && client.http3_enabled {
+        return client.h3_round_trip(
+            key,
+            host,
+            authority,
+            port,
+            request,
+            target,
+            cookie_header,
+            deadline,
+        )
+    }
     let pooled = client.pool.take(key.clone())
     let conn_opt = std.mem.take(mut pooled)
     match conn_opt {
@@ -1023,6 +1078,9 @@ priv fn HttpClient.round_trip(
                         }),
                     ))
                 }
+                .Http3 => {
+                    return .Err(.Transport("HTTP/3 requires the QUIC transport path"))
+                }
                 .Http11 => {
                     let outcome = client.h1_round_trip(
                         move transport,
@@ -1046,6 +1104,171 @@ priv fn HttpClient.round_trip(
                     }
                 }
             }
+        }
+    }
+}
+
+priv fn HttpClient.h3_resolve(
+    client: HttpClient,
+    host: str,
+    port: u16,
+) -> Result<std.sys.SocketAddr, ClientError> needs { std.sys.Net, std.sys.Dns } {
+    let literal: Option<std.sys.IpAddr> = match try std.sys.IpAddr.parse(host) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+    match literal {
+        .Some(ip) => return .Ok(std.sys.SocketAddr.from_ip(ip, port))
+        .None => {}
+    }
+    if host == "localhost" {
+        return .Ok(std.sys.SocketAddr.v4(
+            std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
+            port,
+        ))
+    }
+    let texts = std.sys.Dns.resolve(host) catch {
+        e => {
+            let msg: str = "resolve "
+            msg.push(host)
+            msg.push(": ")
+            msg.push(std.text.show(e))
+            return .Err(.Transport(msg))
+        }
+    }
+    for i in 0..texts.len() {
+        match try std.sys.IpAddr.parse(texts[i]) {
+            .Ok(ip) => return .Ok(std.sys.SocketAddr.from_ip(ip, port))
+            .Err(_) => {}
+        }
+    }
+    let msg: str = "resolve "
+    msg.push(host)
+    msg.push(": no address")
+    .Err(.Transport(msg))
+}
+
+priv fn HttpClient.open_h3_session(
+    mut client: HttpClient,
+    host: str,
+    port: u16,
+    deadline: Option<u64>,
+) -> Result<H3ClientConnection, ClientError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let connect_budget = stage_budget(client.timeouts.connect, deadline)?
+    let timeout_ns = connect_budget.ns.to_u64()
+    let remote = client.h3_resolve(host, port)?
+    let seed = client.tls_config.entropy_seed_bytes()
+    if seed.len() < 32 {
+        return .Err(.Tls(AuxTlsError.VerifierBuild("HTTP/3 requires a client entropy seed of at least 32 bytes")))
+    }
+    let nonce = client.tls_nonce
+    client.tls_nonce += 1
+    let cfg = client.tls_config.clone().with_entropy_nonce(nonce)
+    let now_unix = client_now_unix().to_i64()
+    let now_ns = std.sys.Clock.now()
+    let opened = h3_client_connection_open(
+        cfg,
+        host,
+        remote,
+        seed,
+        nonce,
+        now_unix,
+        now_ns,
+    )
+    let session = match opened {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Transport(std.text.show(e)))
+    }
+    match h3_client_connection_handshake(mut session, now_ns, timeout_ns) {
+        .Ok(_) => {}
+        .Err(e) => {
+            h3_client_connection_close(move session)
+            return .Err(.Transport(std.text.show(e)))
+        }
+    }
+    client.h3_connections_opened += 1
+    .Ok(session)
+}
+
+priv fn HttpClient.h3_round_trip(
+    mut client: HttpClient,
+    key: ConnectionKey,
+    host: str,
+    authority: str,
+    port: u16,
+    request: FetchRequest,
+    target: str,
+    cookie_header: Option<str>,
+    deadline: Option<u64>,
+) -> Result<(FetchResponse, NegotiatedProtocol, Option<PooledConnection>), ClientError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let existing = client.h3_sessions.shift_remove(key.clone())
+    let session = match existing {
+        .Some(previous) => {
+            if h3_client_connection_is_draining(previous) {
+                h3_client_connection_close(move previous)
+                client.open_h3_session(host, port, deadline)?
+            } else {
+                previous
+            }
+        }
+        .None => client.open_h3_session(host, port, deadline)?
+    }
+    let fields = Vec.new<QpackField>()
+    fields.push(h3_header_field("user-agent", client.user_agent.ua_string))
+    let defaults = negotiation_defaults(request.clone())
+    for i in 0..defaults.len() {
+        fields.push(h3_header_field(defaults[i].0, defaults[i].1))
+    }
+    match cookie_header {
+        .Some(cookie) => fields.push(h3_header_field("cookie", cookie))
+        .None => {}
+    }
+    let entries = request.headers.iter()
+    for i in 0..entries.len() {
+        let name = entries[i].0
+        let value = entries[i].1
+        if !request.include_credentials && name.as_str() == "cookie" {
+            continue
+        }
+        if is_h2_forbidden_field(name.as_str()) {
+            continue
+        }
+        match value.as_str() {
+            .Some(text) => fields.push(h3_header_field(name.as_str(), text))
+            .None => fields.push(h3_header_field_bytes(
+                std.bytes.of_str(name.as_str()).view_of(),
+                value.as_bytes(),
+            ))
+        }
+    }
+    let read_budget = stage_budget(client.timeouts.read, deadline)?
+    let read_timeout_ns = read_budget.ns.to_u64()
+    let now_ns = std.sys.Clock.now()
+    let outcome = h3_client_connection_request(
+        mut session,
+        request.method,
+        authority,
+        target,
+        fields.view_of(),
+        request.body.view_of(),
+        now_ns,
+        read_timeout_ns,
+    )
+    match outcome {
+        .Ok(response) => {
+            if h3_client_connection_is_draining(session) {
+                h3_client_connection_close(move session)
+                client.h3_goaway_events += 1
+            } else {
+                client.h3_sessions.insert(key.clone(), session)
+            }
+            .Ok((response, NegotiatedProtocol.Http3, .None))
+        }
+        .Err(e) => {
+            h3_client_connection_close(move session)
+            .Err(.Transport(std.text.show(e)))
         }
     }
 }

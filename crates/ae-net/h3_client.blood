@@ -1,0 +1,492 @@
+namespace ae.net
+
+// HTTP/3 client connection over protected QUIC (`h3_protected.blood`) using
+// real UDP datagrams from `std.sys.Net`. Provides persistent request streams,
+// server control-stream SETTINGS/GOAWAY tracking, stream state bookkeeping and
+// FetchResponse construction for `HttpClient` HTTP/3 integration.
+//
+// This implementation is unaudited and not production-ready.
+
+/// One persistent HTTP/3 client connection bound to a UDP socket.
+pub struct H3ClientConnection {
+    priv conn: QuicConnection
+    priv raw_fd: i32
+    priv remote: std.sys.SocketAddr
+    priv control_stream: u64
+    priv encoder_stream: u64
+    priv decoder_stream: u64
+    priv streams: H3StreamTable
+    priv server_control: Option<u64>
+    priv server_control_buf: Vec<u8>
+    priv server_settings_seen: bool
+    priv server_push_streams: Vec<u64>
+    priv goaway_id: Option<u64>
+    priv closed: bool
+}
+
+priv fn h3c_transport(err: QuicCryptoError) -> H3Error {
+    H3Error.Transport(err.message.clone())
+}
+
+priv fn h3c_cid(seed: [u8], tag: u8, nonce: u64) -> Vec<u8> {
+    let input = Vec.new<u8>()
+    input.push_bytes(seed)
+    input.push(tag)
+    input.push_u64_be(nonce)
+    let digest = std.crypto.sha256(input.view_of())
+    let out = Vec.with_capacity(8)
+    for i in 0..8 {
+        out.push(digest[i])
+    }
+    out
+}
+
+priv fn h3c_read_stream_bytes(
+    mut conn: QuicConnection,
+    stream_id: u64,
+) -> Result<Vec<u8>, H3Error> {
+    let out = Vec.new<u8>()
+    let buf = [0u8; 4096]
+    let rounds: u64 = 0
+    while rounds < 64 {
+        let n = match conn.stream_read(stream_id, mut buf) {
+            .Ok(value) => value
+            .Err(e) => return .Err(h3c_transport(e))
+        }
+        if n == 0 {
+            break
+        }
+        out.push_bytes(buf[0..n])
+        rounds += 1
+    }
+    .Ok(out)
+}
+
+/// Opens a UDP socket and a protected QUIC client connection for HTTP/3.
+///
+/// # Errors
+/// Returns [`H3Error`] on socket or TLS/QUIC setup failure.
+pub fn h3_client_connection_open(
+    config: ClientConfig,
+    hostname: str,
+    remote: std.sys.SocketAddr,
+    seed: Vec<u8>,
+    nonce: u64,
+    now_unix: i64,
+    now_ns: u64,
+) -> Result<H3ClientConnection, H3Error> needs { std.sys.Net } {
+    let family = std.sys.SocketAddr.family(remote)
+    let fd = std.sys.Net.socket(family, std.sys.SockKind.Datagram) catch {
+        e => return .Err(H3Error.Transport(e.kind.message()))
+    }
+    let bind_addr = match family {
+        .V4 => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)
+        .V6 => std.sys.SocketAddr.unspecified_v6(0)
+    }
+    std.sys.Net.bind(fd, bind_addr) catch {
+        e => {
+            std.sys.Net.close_quiet(fd)
+            return .Err(H3Error.Transport(e.kind.message()))
+        }
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        e => {
+            std.sys.Net.close_quiet(fd)
+            return .Err(H3Error.Transport(e.kind.message()))
+        }
+    }
+    let raw_fd = std.os.into_raw(fd)
+    let dcid = h3c_cid(seed.view_of(), 0, nonce)
+    let local_cid = h3c_cid(seed.view_of(), 1, nonce)
+    let conn = match QuicConnection.client(
+        now_unix,
+        config,
+        hostname,
+        remote,
+        dcid.view_of(),
+        local_cid.view_of(),
+        seed,
+        nonce,
+        now_ns,
+    ) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+            return .Err(h3c_transport(e))
+        }
+    }
+    .Ok(H3ClientConnection {
+        conn: conn
+        raw_fd: raw_fd
+        remote: remote
+        control_stream: 0
+        encoder_stream: 0
+        decoder_stream: 0
+        streams: H3StreamTable.new()
+        server_control: .None
+        server_control_buf: Vec.new<u8>()
+        server_settings_seen: false
+        server_push_streams: Vec.new<u64>()
+        goaway_id: .None
+        closed: false
+    })
+}
+
+/// Closes the UDP socket owned by a discarded HTTP/3 client connection.
+pub fn h3_client_connection_close(move client: H3ClientConnection) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(client.raw_fd))
+}
+
+/// Whether the peer sent GOAWAY or the QUIC connection is closed.
+pub fn h3_client_connection_is_draining(client: H3ClientConnection) -> bool {
+    client.goaway_id.is_some() || client.closed || client.conn.is_closed()
+}
+
+/// GOAWAY identifier observed from the server control stream, if any.
+pub fn h3_client_connection_goaway_id(client: H3ClientConnection) -> Option<u64> {
+    client.goaway_id
+}
+
+/// Whether the server control stream advertised SETTINGS.
+pub fn h3_client_connection_server_settings_seen(client: H3ClientConnection) -> bool {
+    client.server_settings_seen
+}
+
+/// Number of server-initiated push streams accepted so far.
+pub fn h3_client_connection_push_stream_count(client: H3ClientConnection) -> u64 {
+    client.server_push_streams.len()
+}
+
+priv fn h3c_flush(mut client: H3ClientConnection, now_ns: u64) -> Result<(), H3Error>
+    needs { std.sys.Net } {
+    let conn = client.conn.clone()
+    let packets = match quic_connection_take_transmits(mut conn, now_ns) {
+        .Ok(value) => value
+        .Err(e) => return .Err(h3c_transport(e))
+    }
+    client.conn = conn
+    for i in 0..packets.len() {
+        let fd = std.os.from_raw(client.raw_fd)
+        let outcome = try std.sys.Net.send_to(fd, client.remote, packets[i].view_of())
+        let ignored = std.os.into_raw(fd)
+        match outcome {
+            .Ok(_) => {}
+            .Err(e) => return .Err(H3Error.Transport(e.kind.message()))
+        }
+    }
+    .Ok(())
+}
+
+priv fn h3c_recv_all(mut client: H3ClientConnection, now_ns: u64) -> Result<u64, H3Error>
+    needs { std.sys.Net } {
+    let conn = client.conn.clone()
+    let count: u64 = 0
+    while count < 64 {
+        let buf = std.bytes.Bytes.new()
+        let fd = std.os.from_raw(client.raw_fd)
+        let outcome = try std.sys.Net.recv_from(fd, mut buf, 65_535)
+        let ignored = std.os.into_raw(fd)
+        match outcome {
+            .Ok(info) => {
+                let data = buf.into_vec()
+                match quic_connection_handle_datagram_client(mut conn, now_ns, data.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        client.conn = conn
+                        return .Err(h3c_transport(e))
+                    }
+                }
+                count += 1
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    break
+                }
+                client.conn = conn
+                return .Err(H3Error.Transport(e.kind.message()))
+            }
+        }
+    }
+    client.conn = conn
+    .Ok(count)
+}
+
+priv fn h3c_process_control(mut client: H3ClientConnection) -> Result<(), H3Error> {
+    if client.server_control_buf.len() == 0 {
+        return .Ok(())
+    }
+    let parsed = match H3Frame.parse_all(client.server_control_buf.view_of()) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    let consumed = parsed.1
+    let total = client.server_control_buf.len()
+    for i in 0..parsed.0.len() {
+        let frame = parsed.0[i].clone()
+        if frame.frame_type == H3_FRAME_SETTINGS {
+            client.server_settings_seen = true
+        } else if frame.frame_type == H3_FRAME_GOAWAY {
+            match read_varint(frame.payload.view_of()) {
+                .Ok(pair) => {
+                    match client.streams.apply_goaway(pair.0) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    client.goaway_id = client.streams.goaway_id()
+                }
+                .Err(e) => return .Err(e)
+            }
+        } else if frame.frame_type == H3_FRAME_MAX_PUSH_ID {
+            match read_varint(frame.payload.view_of()) {
+                .Ok(pair) => {
+                    match client.streams.apply_max_push_id(pair.0) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                .Err(e) => return .Err(e)
+            }
+        } else if frame.frame_type == H3_FRAME_CANCEL_PUSH {
+            match read_varint(frame.payload.view_of()) {
+                .Ok(pair) => client.streams.cancel_push(pair.0)
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    if consumed >= total {
+        client.server_control_buf = Vec.new<u8>()
+    } else {
+        client.server_control_buf = client.server_control_buf.slice(consumed, total)
+    }
+    .Ok(())
+}
+
+priv fn h3c_process_inbound(mut client: H3ClientConnection) -> Result<(), H3Error> {
+    let conn = client.conn.clone()
+    match client.server_control {
+        .Some(stream_id) => {
+            let bytes = match h3c_read_stream_bytes(mut conn, stream_id) {
+                .Ok(value) => value
+                .Err(e) => {
+                    client.conn = conn
+                    return .Err(e)
+                }
+            }
+            if bytes.len() > 0 {
+                client.server_control_buf.push_bytes(bytes.view_of())
+            }
+        }
+        .None => {}
+    }
+    while true {
+        let stream = match conn.accept_uni() {
+            .Some(value) => value
+            .None => break
+        }
+        let bytes = match h3c_read_stream_bytes(mut conn, stream) {
+            .Ok(value) => value
+            .Err(e) => {
+                client.conn = conn
+                return .Err(e)
+            }
+        }
+        if bytes.len() == 0 {
+            continue
+        }
+        let first = match read_varint(bytes.view_of()) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        let rest = if first.1 < bytes.len() {
+            bytes.slice(first.1, bytes.len())
+        } else {
+            Vec.new<u8>()
+        }
+        if first.0 == 0x00 {
+            client.server_control = .Some(stream)
+            client.server_control_buf.push_bytes(rest.view_of())
+        } else if first.0 == 0x01 {
+            client.server_push_streams.push(stream)
+        }
+    }
+    client.conn = conn
+    h3c_process_control(mut client)
+}
+
+priv fn h3c_pump(mut client: H3ClientConnection, now_ns: u64) -> Result<bool, H3Error>
+    needs { std.sys.Net } {
+    h3c_flush(mut client, now_ns)?
+    let received = h3c_recv_all(mut client, now_ns)?
+    h3c_process_inbound(mut client)?
+    h3c_flush(mut client, now_ns)?
+    .Ok(received > 0)
+}
+
+/// Drives the QUIC/TLS handshake and opens the HTTP/3 control + QPACK streams.
+///
+/// # Errors
+/// Returns [`H3Error`] on timeout, handshake, or stream failure.
+pub fn h3_client_connection_handshake(
+    mut client: H3ClientConnection,
+    now_ns: u64,
+    timeout_ns: u64,
+) -> Result<(), H3Error> needs { std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let deadline = start + timeout_ns
+    let now = now_ns
+    while !client.conn.is_established() {
+        let _ = h3c_pump(mut client, now)?
+        if client.conn.is_established() {
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .Err(H3Error.Transport("HTTP/3 handshake timeout"))
+        }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+        now += 1_000_000
+    }
+    let conn = client.conn.clone()
+    let session = h3_client_start_session(mut conn)?
+    client.conn = conn
+    client.control_stream = session.0
+    client.encoder_stream = session.1
+    client.decoder_stream = session.2
+    let _ = h3c_pump(mut client, now)?
+    .Ok(())
+}
+
+priv fn h3c_build_headers(fields: Vec<QpackField>) -> Headers {
+    let headers = Headers.new()
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if field.name.len() == 0 || field.name[0] == ':' {
+            continue
+        }
+        let name_text = match try std.text.from_utf8_slice(field.name.view_of()) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        let name = match HeaderName.new(name_text) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        let value = match HeaderValue.from_bytes(field.value.view_of()) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        headers.append(name, value)
+    }
+    headers
+}
+
+/// Sends one HTTP/3 request on the persistent connection and waits for its
+/// response, updating stream state and processing server control frames.
+///
+/// # Errors
+/// Returns [`H3Error`] on timeout, GOAWAY refusal, reset, or malformed frames.
+pub fn h3_client_connection_request(
+    mut client: H3ClientConnection,
+    method: str,
+    authority: str,
+    path: str,
+    extra_fields: [QpackField],
+    body: [u8],
+    now_ns: u64,
+    timeout_ns: u64,
+) -> Result<FetchResponse, H3Error> needs { std.sys.Net, std.sys.Clock } {
+    if client.closed || client.conn.is_closed() {
+        return .Err(H3Error.Transport("HTTP/3 connection is closed"))
+    }
+    let conn = client.conn.clone()
+    let stream_id = match h3_client_send_request_with_fields(
+        mut conn,
+        method,
+        authority,
+        path,
+        extra_fields,
+        body,
+    ) {
+        .Ok(value) => value
+        .Err(e) => {
+            client.conn = conn
+            return .Err(e)
+        }
+    }
+    client.conn = conn
+    match client.streams.open_request(stream_id) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    match client.streams.local_finish(stream_id) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let start = std.sys.Clock.now()
+    let deadline = start + timeout_ns
+    let now = now_ns
+    while !client.conn.stream_peer_finished(stream_id) {
+        match client.conn.stream_reset_code(stream_id) {
+            .Some(code) => {
+                client.streams.cancel(stream_id, code)?
+                return .Err(H3Error.Transport("HTTP/3 request stream reset"))
+            }
+            .None => {}
+        }
+        match client.goaway_id {
+            .Some(limit) => {
+                if stream_id > limit {
+                    return .Err(H3Error.Transport("HTTP/3 request refused by GOAWAY"))
+                }
+            }
+            .None => {}
+        }
+        let _ = h3c_pump(mut client, now)?
+        if client.conn.stream_peer_finished(stream_id) {
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .Err(H3Error.Transport("HTTP/3 response timeout"))
+        }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+        now += 1_000_000
+    }
+    match client.conn.stream_reset_code(stream_id) {
+        .Some(code) => {
+            client.streams.cancel(stream_id, code)?
+            return .Err(H3Error.Transport("HTTP/3 request stream reset"))
+        }
+        .None => {}
+    }
+    match client.goaway_id {
+        .Some(limit) => {
+            if stream_id > limit {
+                return .Err(H3Error.Transport("HTTP/3 request not processed before GOAWAY"))
+            }
+        }
+        .None => {}
+    }
+    let conn = client.conn.clone()
+    let response = match h3_client_read_response(mut conn, stream_id) {
+        .Ok(value) => value
+        .Err(e) => {
+            client.conn = conn
+            return .Err(e)
+        }
+    }
+    client.conn = conn
+    match client.streams.remote_finish(stream_id) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let headers = h3c_build_headers(response.fields.clone())
+    .Ok(FetchResponse {
+        url: ""
+        status: response.status
+        status_text: ""
+        headers: headers
+        body: response.body
+        protocol: NegotiatedProtocol.Http3
+        from_cache: false
+        redirected: false
+    })
+}

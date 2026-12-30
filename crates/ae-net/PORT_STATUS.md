@@ -1,10 +1,12 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89)
 
-This edition keeps the pre-existing tests passing, retains T76/T81 coverage,
-and now runs **254 tests** (254 passed in `blood test crates/ae-net`). T85
-materially closes live TLS resumption plumbing, OCSP responder verification,
-IDNA/validity/RSA-PSS details, QUIC 0-RTT/ECN/path/migration/CID gaps, and
-HTTP/3 control/push/dynamic-QPACK gaps while remaining an unaudited,
+This edition keeps the pre-existing tests passing, retains T76/T81/T85
+coverage, and now runs **262 tests** (262 passed in `blood test crates/ae-net`).
+T89 adds HTTP/3 `HttpClient` integration over protected QUIC, explicit HTTP/3
+stream/push-cancellation state and dynamic QPACK backpressure controls, a
+frame-metadata QUIC retransmission ledger plus 0-RTT rejection fallback, and
+Random-free seeded ECDSA P-256/P-384 client-certificate signing with server
+client-auth revocation material hooks, while remaining an unaudited,
 non-production implementation.
 
 > **Security warning:** Blood's `std.crypto`, `ae.storage.crypto`, and this TLS
@@ -98,36 +100,88 @@ non-production implementation.
   encoder/decoder streams, with dynamic client request/server response
   helpers and a protected QUIC loopback test.
 
+## Implemented in T89
+
+### HTTP/3
+- `HttpClient.with_http3(true)` routes HTTPS fetches through protected QUIC
+  over real UDP sockets (`h3_client.blood`), reusing persistent per-origin
+  sessions. A loopback test drives headers, POST body, multiple requests on
+  one connection, server GOAWAY drain, automatic reconnect and a second
+  connection. `NegotiatedProtocol.Http3` plus
+  `HttpClient.h3_connections_opened`/`h3_goaway_events` are exposed.
+- Explicit stream state table (`H3StreamTable`) enforces client/server stream
+  ID parity, half-close transitions, reset state, GOAWAY decrease-only IDs,
+  MAX_PUSH_ID increase-only limits and push cancellation. `H3ControlTracker`
+  parses CANCEL_PUSH; `h3_client_cancel_push`/`h3_send_cancel_push` emit it and
+  `h3_server_cancel_push` resets/stops push streams; cancelled/reset push
+  streams are skipped by `h3_client_receive_push`.
+- Dynamic QPACK backpressure: `H3DynamicEndpoint` advertises
+  `SETTINGS_QPACK_BLOCKED_STREAMS` via `h3_settings_with_qpack_options`,
+  enforces encoder/decoder blocked-stream budgets, parks blocked sections with
+  `decode_fields_with_backpressure`/`retry_blocked_sections`/
+  `take_blocked_result`, rejects capacity increases above the negotiated
+  maximum, emits Set Dynamic Table Capacity instructions, defers oversized
+  inserts (`capacity_skipped_inserts`), and falls back to QPACK literal field
+  lines under capacity pressure.
+- The legacy static H3 helpers (`h3_protected.blood`) are retained as
+  compatible building blocks used by the integrated client and server flow;
+  the legacy in-memory path is not removed.
+
+### QUIC
+- Full frame-metadata retransmission ledger (`QuicLossRecovery`):
+  `QuicSentPacket` tracks decoded `frames` and `zero_rtt`, `on_packet_sent_frames`
+  records flushed CRYPTO/STREAM/control frames, ACK/loss/timeout requeue lost
+  frames as metadata (legacy opaque payload fallback preserved),
+  `ledger_packet_count`/`ledger_packet`/`ledger_frames`/`ledger_frame_count`
+  expose the ledger, and `QuicConnection.loss_ledger_*` query it.
+- 0-RTT rejection fallback: when the server rejects early data after 0-RTT
+  packets were sent, client recovery removes those packets and requeues their
+  frames as 1-RTT pending frames; loopback test confirms STREAM data arrives
+  after rejection (`zero_rtt_rejected`, `zero_rtt_fallbacks`).
+
+### TLS / X.509
+- Deterministic seeded ECDSA P-256/P-384 signing (`tls_ecdsa_det.blood`,
+  `tls13_sign_ecdsa_seeded`) using RFC 6979-style HMAC-DRBG nonce derivation
+  mixed with the client entropy seed, low-S normalization, and no
+  `std.sys.Random`. Wired into `tls13_sign_certificate_verify_seeded`; full
+  ECDSA P-256 client-certificate handshake plus P-256/P-384 direct verify
+  tests added with generated clientAuth fixtures.
+- `ServerConfig.with_client_auth_revocation_material` attaches CRL/OCSP
+  `X509RevocationMaterial` and `with_client_auth_revoked_serials` attaches
+  explicit revoked issuer/serial pairs; both are checked during client
+  certificate authentication. Tests cover valid baseline, revoked CRL, empty
+  CRL, revoked/good OCSP and revoked serial rejection.
+
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
 - No native platform keychain access (no FFI); only PEM bundle paths and
-  `TrustStoreProvider`. Server-side client-auth revocation material hooks are
-  not exposed on `ServerConfig`.
-- ECDSA client-certificate signing still requires `std.sys.Random` and is not
-  wired through the Random-free `HttpClient.fetch` path (Ed25519 and seeded
-  RSA-PSS are). Seeded RSA-PSS uses caller entropy-seed derivation, unaudited.
+  `TrustStoreProvider`.
+- `ServerConfig` exposes revocation material/serial hooks, but not arbitrary
+  function-pointer callbacks: function types are not `Portable` in Blood and
+  would break existing threaded `ServerConfig` tests. OCSP material must be
+  supplied up front; there is no live OCSP/CRL network fetcher.
+- Seeded ECDSA covers P-256/P-384; P-521 client-certificate signing still
+  requires `std.sys.Random`. The custom BigInt deterministic ECDSA and seeded
+  RSA-PSS derivations are unaudited.
 - TCP wrappers do not emit 0-RTT application records before handshake
   completion (TLS early_data negotiation is exposed on connections).
-- CRL/OCSP/PSS fixtures are generated locally; no external interop tests.
+- CRL/OCSP/PSS/ECDSA fixtures are generated locally; no external interop tests.
 
 ### QUIC
 - Still a compact protected state machine rather than full RFC 9000/9001/9002:
-  retransmission requeues stored non-ACK frame payloads rather than a full
-  frame-level metadata/priority retransmission ledger; transport-parameter
+  ledger-based retransmission covers CRYPTO/STREAM/control metadata but lacks
+  RFC 9002 per-frame priority/in-flight epoch weighting; transport-parameter
   negotiation of stream/CID limits is still explicit API configuration;
   no external interop tests against independent QUIC stacks.
-- 0-RTT rejection fallback does not yet resend client stream data as 1-RTT
-  after server rejection.
 
 ### HTTP/3
-- Protected HTTP/3 adapter still lacks `HttpClient` integration (fetch remains
-  HTTP/1.1 and HTTP/2 over TCP/TLS); no full independent stream state machines,
-  push cancellation, or legacy in-memory HTTP/3 removal.
-- QPACK dynamic integration is functional and tested in both request and
-  response directions but lacks capacity/blocked-stream backpressure controls.
+- HTTP/3 is opt-in via `HttpClient.with_http3(true)` rather than Alt-Svc
+  discovery; no dynamic QPACK integration in the `HttpClient` path yet; no
+  server-push application consumption in `HttpClient`; no external
+  interop tests; legacy static helpers remain in-tree.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net`: 254 listed, 254 passed
+- `blood test crates/ae-net`: 262 listed, 262 passed
 - `blood check` workspace: clean

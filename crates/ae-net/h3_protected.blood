@@ -5,11 +5,13 @@ namespace ae.net
 // QPACK codec from `h3.blood` on real QUIC streams carried in protected 1-RTT
 // packets after the TLS 1.3-over-QUIC handshake.
 //
-// Supports request/response, control-stream SETTINGS/GOAWAY/MAX_PUSH_ID
-// tracking, RESET_STREAM cancellation, server push promise/push streams, and
-// dynamic QPACK encoder/decoder stream integration. Still a compact adapter
-// without full independent stream state machines or HttpClient integration;
-// it is unaudited and not production-ready.
+// Supports request/response, control-stream SETTINGS/GOAWAY/MAX_PUSH_ID/
+// CANCEL_PUSH tracking, RESET_STREAM cancellation, server push promise/push
+// streams plus push cancellation, dynamic QPACK encoder/decoder streams with
+// blocked-stream/capacity backpressure, an explicit request/push stream state
+// table, and HttpClient integration via `h3_client.blood`. The legacy
+// static-only helper functions remain as compatible building blocks for the
+// protected adapter. Still unaudited and not production-ready.
 
 /// One decoded HTTP/3 request.
 pub struct H3Request {
@@ -69,8 +71,332 @@ pub struct H3ControlUpdate {
     pub goaway_id: Option<u64>
     /// MAX_PUSH_ID value, if observed.
     pub max_push_id: Option<u64>
+    /// CANCEL_PUSH push IDs observed in this update.
+    pub canceled_push_ids: Vec<u64>
     /// All frames observed in this update.
     pub frames: Vec<H3Frame>
+}
+
+/// Lifecycle phase of one HTTP/3 request/push/control stream.
+@derive(Copy, Eq)
+pub enum H3StreamPhase {
+    /// Local request/push stream opened and active.
+    Open
+    /// Local side sent FIN (response/request complete locally).
+    HalfClosedLocal
+    /// Peer side sent FIN.
+    HalfClosedRemote
+    /// Both directions complete.
+    Closed
+    /// Stream cancelled with RESET_STREAM/STOP_SENDING.
+    Reset
+}
+
+/// One tracked HTTP/3 stream entry.
+@derive(Eq)
+pub struct H3StreamEntry {
+    /// QUIC stream identifier.
+    pub stream_id: u64
+    /// Current lifecycle phase.
+    pub phase: H3StreamPhase
+    /// Push ID when the stream carries a server push.
+    pub push_id: Option<u64>
+    /// Cancellation error code when reset.
+    pub error_code: Option<u64>
+}
+
+/// Explicit HTTP/3 request/push stream state table with GOAWAY, MAX_PUSH_ID
+/// and cancel-push bookkeeping. Enforces RFC 9114 §4.1/§5.2/§7.2.3 rules.
+pub struct H3StreamTable {
+    priv entries: Map<u64, H3StreamEntry>
+    priv goaway_id: Option<u64>
+    priv max_push_id: Option<u64>
+    priv canceled_pushes: Vec<u64>
+}
+
+/// Creates an empty HTTP/3 stream state table.
+pub fn H3StreamTable.new() -> H3StreamTable {
+    H3StreamTable {
+        entries: Map.new<u64, H3StreamEntry>()
+        goaway_id: .None
+        max_push_id: .None
+        canceled_pushes: Vec.new<u64>()
+    }
+}
+
+impl std.Default for H3StreamTable {
+    fn default() -> H3StreamTable {
+        H3StreamTable.new()
+    }
+}
+
+/// Records a client-initiated bidirectional request stream. Rejects invalid
+/// server-initiated IDs, duplicate opens, and stream IDs above a received
+/// GOAWAY identifier.
+///
+/// # Errors
+/// Returns [`H3Error`] for duplicate or GOAWAY-forbidden streams.
+pub fn H3StreamTable.open_request(
+    mut table: H3StreamTable,
+    stream_id: u64,
+) -> Result<(), H3Error> {
+    if !quic_stream_is_bidi(stream_id) || stream_id % 4 != 0 {
+        return .Err(H3Error.Malformed)
+    }
+    if table.entries.get_view(stream_id).is_some() {
+        return .Err(H3Error.Malformed)
+    }
+    match table.goaway_id {
+        .Some(limit) => {
+            if stream_id > limit {
+                return .Err(H3Error.Transport("HTTP/3 stream exceeds GOAWAY identifier"))
+            }
+        }
+        .None => {}
+    }
+    table.entries.insert(stream_id, H3StreamEntry {
+        stream_id: stream_id
+        phase: H3StreamPhase.Open
+        push_id: .None
+        error_code: .None
+    })
+    .Ok(())
+}
+
+/// Records a server-initiated unidirectional push stream bound to `push_id`.
+/// Rejects pushes above the client's MAX_PUSH_ID or already-cancelled pushes.
+///
+/// # Errors
+/// Returns [`H3Error`] for invalid push IDs, limits, or duplicate streams.
+pub fn H3StreamTable.open_push_stream(
+    mut table: H3StreamTable,
+    stream_id: u64,
+    push_id: u64,
+) -> Result<(), H3Error> {
+    if quic_stream_is_bidi(stream_id) || stream_id % 4 != 3 {
+        return .Err(H3Error.Malformed)
+    }
+    if table.entries.get_view(stream_id).is_some() {
+        return .Err(H3Error.Malformed)
+    }
+    match table.max_push_id {
+        .Some(limit) => {
+            if push_id > limit {
+                return .Err(H3Error.Backpressure)
+            }
+        }
+        .None => return .Err(H3Error.Backpressure)
+    }
+    for i in 0..table.canceled_pushes.len() {
+        if table.canceled_pushes[i] == push_id {
+            return .Err(H3Error.Transport("HTTP/3 push was cancelled"))
+        }
+    }
+    table.entries.insert(stream_id, H3StreamEntry {
+        stream_id: stream_id
+        phase: H3StreamPhase.Open
+        push_id: .Some(push_id)
+        error_code: .None
+    })
+    .Ok(())
+}
+
+/// Records a local FIN on `stream_id`.
+///
+/// # Errors
+/// Returns [`H3Error`] when the stream is unknown or already reset.
+pub fn H3StreamTable.local_finish(
+    mut table: H3StreamTable,
+    stream_id: u64,
+) -> Result<(), H3Error> {
+    let entry = match table.entries.get_view(stream_id) {
+        .Some(value) => value.to_owned()
+        .None => return .Err(H3Error.Malformed)
+    }
+    match entry.phase {
+        .Open => entry.phase = H3StreamPhase.HalfClosedLocal
+        .HalfClosedRemote => entry.phase = H3StreamPhase.Closed
+        .HalfClosedLocal | .Closed => {}
+        .Reset => return .Err(H3Error.Malformed)
+    }
+    table.entries.insert(stream_id, entry)
+    .Ok(())
+}
+
+/// Records a peer FIN on `stream_id`.
+///
+/// # Errors
+/// Returns [`H3Error`] when the stream is unknown or already reset.
+pub fn H3StreamTable.remote_finish(
+    mut table: H3StreamTable,
+    stream_id: u64,
+) -> Result<(), H3Error> {
+    let entry = match table.entries.get_view(stream_id) {
+        .Some(value) => value.to_owned()
+        .None => return .Err(H3Error.Malformed)
+    }
+    match entry.phase {
+        .Open => entry.phase = H3StreamPhase.HalfClosedRemote
+        .HalfClosedLocal => entry.phase = H3StreamPhase.Closed
+        .HalfClosedRemote | .Closed => {}
+        .Reset => return .Err(H3Error.Malformed)
+    }
+    table.entries.insert(stream_id, entry)
+    .Ok(())
+}
+
+/// Cancels `stream_id` with `error_code`, moving it to [`H3StreamPhase.Reset`].
+///
+/// # Errors
+/// Returns [`H3Error`] when the stream is unknown.
+pub fn H3StreamTable.cancel(
+    mut table: H3StreamTable,
+    stream_id: u64,
+    error_code: u64,
+) -> Result<(), H3Error> {
+    let entry = match table.entries.get_view(stream_id) {
+        .Some(value) => value.to_owned()
+        .None => return .Err(H3Error.Malformed)
+    }
+    entry.phase = H3StreamPhase.Reset
+    entry.error_code = .Some(error_code)
+    table.entries.insert(stream_id, entry)
+    .Ok(())
+}
+
+/// Applies a received GOAWAY identifier; identifiers may only decrease.
+///
+/// # Errors
+/// Returns [`H3Error`] when GOAWAY identifier increases.
+pub fn H3StreamTable.apply_goaway(
+    mut table: H3StreamTable,
+    identifier: u64,
+) -> Result<(), H3Error> {
+    match table.goaway_id {
+        .Some(existing) => {
+            if identifier > existing {
+                return .Err(H3Error.Malformed)
+            }
+        }
+        .None => {}
+    }
+    table.goaway_id = .Some(identifier)
+    .Ok(())
+}
+
+/// Records a client MAX_PUSH_ID limit; limits may only increase.
+///
+/// # Errors
+/// Returns [`H3Error`] when the limit decreases.
+pub fn H3StreamTable.apply_max_push_id(
+    mut table: H3StreamTable,
+    max_push_id: u64,
+) -> Result<(), H3Error> {
+    match table.max_push_id {
+        .Some(existing) => {
+            if max_push_id < existing {
+                return .Err(H3Error.Malformed)
+            }
+        }
+        .None => {}
+    }
+    table.max_push_id = .Some(max_push_id)
+    .Ok(())
+}
+
+/// Marks `push_id` as cancelled, resetting any tracked push stream carrying it.
+pub fn H3StreamTable.cancel_push(mut table: H3StreamTable, push_id: u64) {
+    for i in 0..table.canceled_pushes.len() {
+        if table.canceled_pushes[i] == push_id {
+            return
+        }
+    }
+    table.canceled_pushes.push(push_id)
+    let keys = table.entries.keys_view().to_vec()
+    for i in 0..keys.len() {
+        match table.entries.get_view(keys[i].clone()) {
+            .Some(entry) => {
+                if entry.push_id == .Some(push_id) {
+                    let updated = entry.to_owned()
+                    updated.phase = H3StreamPhase.Reset
+                    updated.error_code = .Some(0)
+                    table.entries.insert(keys[i].clone(), updated)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Current phase of `stream_id`, if tracked.
+pub fn H3StreamTable.phase(table: H3StreamTable, stream_id: u64) -> Option<H3StreamPhase> {
+    match table.entries.get_view(stream_id) {
+        .Some(entry) => .Some(entry.phase)
+        .None => .None
+    }
+}
+
+/// Current full entry for `stream_id`, if tracked.
+pub fn H3StreamTable.entry(table: H3StreamTable, stream_id: u64) -> Option<H3StreamEntry> {
+    match table.entries.get_view(stream_id) {
+        .Some(entry) => .Some(entry.to_owned())
+        .None => .None
+    }
+}
+
+/// Current GOAWAY identifier, if received.
+pub fn H3StreamTable.goaway_id(table: H3StreamTable) -> Option<u64> {
+    table.goaway_id
+}
+
+/// Current MAX_PUSH_ID limit, if received.
+pub fn H3StreamTable.max_push_id(table: H3StreamTable) -> Option<u64> {
+    table.max_push_id
+}
+
+/// Whether `push_id` was cancelled via CANCEL_PUSH.
+pub fn H3StreamTable.push_canceled(table: H3StreamTable, push_id: u64) -> bool {
+    for i in 0..table.canceled_pushes.len() {
+        if table.canceled_pushes[i] == push_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Number of tracked streams currently in [`H3StreamPhase.Reset`].
+pub fn H3StreamTable.reset_count(table: H3StreamTable) -> u64 {
+    let count: u64 = 0
+    let keys = table.entries.keys_view()
+    for i in 0..keys.len() {
+        match table.entries.get_view(keys[i].clone()) {
+            .Some(entry) => {
+                if entry.phase == H3StreamPhase.Reset {
+                    count += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    count
+}
+
+/// Number of tracked streams still active (Open or half-closed).
+pub fn H3StreamTable.active_count(table: H3StreamTable) -> u64 {
+    let count: u64 = 0
+    let keys = table.entries.keys_view()
+    for i in 0..keys.len() {
+        match table.entries.get_view(keys[i].clone()) {
+            .Some(entry) => {
+                match entry.phase {
+                    .Closed | .Reset => {}
+                    _ => count += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    count
 }
 
 /// Incremental HTTP/3 control-stream reader tracking stream-type prefixes.
@@ -227,6 +553,19 @@ pub fn h3_server_process_uni_streams(mut conn: QuicConnection) -> Result<u64, H3
     .Ok(mut_control_streams)
 }
 
+/// Builds one QPACK header field from UTF-8 strings.
+pub fn h3_header_field(name: str, value: str) -> QpackField {
+    h3p_field(name, value)
+}
+
+/// Builds one QPACK header field from raw byte slices (for binary values).
+pub fn h3_header_field_bytes(name: [u8], value: [u8]) -> QpackField {
+    QpackField {
+        name: std.slice.to_vec(name)
+        value: std.slice.to_vec(value)
+    }
+}
+
 /// Sends an HTTP/3 request on a new bidirectional QUIC stream. Encodes QPACK
 /// field lines in static-only mode inside a HEADERS frame followed by an
 /// optional DATA frame, then finishes the stream.
@@ -240,6 +579,23 @@ pub fn h3_client_send_request(
     path: str,
     body: [u8],
 ) -> Result<u64, H3Error> {
+    let extra = Vec.new<QpackField>()
+    h3_client_send_request_with_fields(mut conn, method, authority, path, extra.view_of(), body)
+}
+
+/// Sends an HTTP/3 request with additional header fields (e.g., user-agent,
+/// cookie, accept) appended after the pseudo-headers.
+///
+/// # Errors
+/// Returns [`H3Error`] on QUIC stream failure.
+pub fn h3_client_send_request_with_fields(
+    mut conn: QuicConnection,
+    method: str,
+    authority: str,
+    path: str,
+    extra_fields: [QpackField],
+    body: [u8],
+) -> Result<u64, H3Error> {
     let fields = Vec.new<QpackField>()
     fields.push(h3p_field(":method", method))
     fields.push(h3p_field(":scheme", "https"))
@@ -249,6 +605,9 @@ pub fn h3_client_send_request(
         let len_text: str = ""
         std.text.push_u64(mut len_text, body.len())
         fields.push(h3p_field("content-length", len_text))
+    }
+    for i in 0..extra_fields.len() {
+        fields.push(extra_fields[i].clone())
     }
     let header_block = qpack_encode(fields.view_of())
     let wire = Vec.new<u8>()
@@ -495,6 +854,7 @@ pub fn H3ControlTracker.read_update(
         settings_seen: false
         goaway_id: .None
         max_push_id: .None
+        canceled_push_ids: Vec.new<u64>()
         frames: parsed.0.clone()
     }
     for i in 0..parsed.0.len() {
@@ -509,6 +869,11 @@ pub fn H3ControlTracker.read_update(
         } else if frame.frame_type == H3_FRAME_MAX_PUSH_ID {
             match read_varint(frame.payload.view_of()) {
                 .Ok(pair) => update.max_push_id = .Some(pair.0)
+                .Err(e) => return .Err(e)
+            }
+        } else if frame.frame_type == H3_FRAME_CANCEL_PUSH {
+            match read_varint(frame.payload.view_of()) {
+                .Ok(pair) => update.canceled_push_ids.push(pair.0)
                 .Err(e) => return .Err(e)
             }
         }
@@ -546,6 +911,61 @@ pub fn h3_send_max_push_id(
     let payload = write_varint(max_push_id)
     let frame = H3Frame { frame_type: H3_FRAME_MAX_PUSH_ID, payload: payload }
     match conn.stream_write(control_stream, frame.serialize().view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    .Ok(())
+}
+
+/// Sends a CANCEL_PUSH frame for `push_id` on `control_stream` (RFC 9114
+/// §7.2.3).
+///
+/// # Errors
+/// Returns [`H3Error`] on QUIC stream failure.
+pub fn h3_send_cancel_push(
+    mut conn: QuicConnection,
+    control_stream: u64,
+    push_id: u64,
+) -> Result<(), H3Error> {
+    let frame = H3Frame {
+        frame_type: H3_FRAME_CANCEL_PUSH
+        payload: write_varint(push_id)
+    }
+    match conn.stream_write(control_stream, frame.serialize().view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    .Ok(())
+}
+
+/// Client-side push cancellation: sends CANCEL_PUSH on the client control
+/// stream.
+///
+/// # Errors
+/// Returns [`H3Error`] on QUIC stream failure.
+pub fn h3_client_cancel_push(
+    mut conn: QuicConnection,
+    control_stream: u64,
+    push_id: u64,
+) -> Result<(), H3Error> {
+    h3_send_cancel_push(mut conn, control_stream, push_id)
+}
+
+/// Server-side push cancellation: resets the push stream and asks the client
+/// to stop sending via STOP_SENDING.
+///
+/// # Errors
+/// Returns [`H3Error`] on QUIC failure.
+pub fn h3_server_cancel_push(
+    mut conn: QuicConnection,
+    push_stream: u64,
+    error_code: u64,
+) -> Result<(), H3Error> {
+    match conn.stream_reset(push_stream, error_code) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    match conn.stream_stop_sending(push_stream, error_code) {
         .Ok(_) => {}
         .Err(e) => return .Err(h3p_transport_error(e))
     }
@@ -668,6 +1088,9 @@ pub fn h3_client_receive_push(
             .Some(value) => value
             .None => return .Ok(.None)
         }
+        if conn.stream_reset_code(stream).is_some() {
+            continue
+        }
         let pair = h3p_read_stream(mut conn, stream)?
         let bytes = pair.0
         let first = match read_varint(bytes.view_of()) {
@@ -739,6 +1162,12 @@ pub struct H3DynamicEndpoint {
     priv decoder: QpackDecoderDyn
     priv peer_encoder_stream: Option<u64>
     priv peer_decoder_stream: Option<u64>
+    priv max_blocked_streams: u64
+    priv peer_max_capacity: u64
+    priv skipped_inserts: u64
+    priv blocked_on_peer: Map<u64, u64>
+    priv blocked_sections: Map<u64, Vec<u8>>
+    priv blocked_results: Map<u64, Vec<QpackField>>
 }
 
 /// Starts a client HTTP/3 session advertising a nonzero QPACK dynamic table.
@@ -749,13 +1178,28 @@ pub fn h3_client_start_dynamic_session(
     mut conn: QuicConnection,
     capacity: u64,
 ) -> Result<H3DynamicEndpoint, H3Error> {
+    h3_client_start_dynamic_session_with_settings(mut conn, capacity, 0)
+}
+
+/// Starts a client HTTP/3 session advertising QPACK dynamic table capacity and
+/// a maximum blocked-stream budget (RFC 9204 §2.1.2).
+///
+/// # Errors
+/// Returns [`H3Error`] on QUIC stream failure.
+pub fn h3_client_start_dynamic_session_with_settings(
+    mut conn: QuicConnection,
+    capacity: u64,
+    max_blocked_streams: u64,
+) -> Result<H3DynamicEndpoint, H3Error> {
     let control = match conn.open_uni() {
         .Ok(value) => value
         .Err(e) => return .Err(h3p_transport_error(e))
     };
     let control_bytes = Vec.new<u8>()
     control_bytes.push_bytes(write_varint(0x00).view_of())
-    control_bytes.push_bytes(h3_settings_with_qpack_capacity(false, capacity).serialize().view_of())
+    control_bytes.push_bytes(
+        h3_settings_with_qpack_options(false, capacity, max_blocked_streams).serialize().view_of()
+    )
     match conn.stream_write(control, control_bytes.view_of()) {
         .Ok(_) => {}
         .Err(e) => return .Err(h3p_transport_error(e))
@@ -784,6 +1228,12 @@ pub fn h3_client_start_dynamic_session(
         decoder: QpackDecoderDyn.new(capacity)
         peer_encoder_stream: .None
         peer_decoder_stream: .None
+        max_blocked_streams: max_blocked_streams
+        peer_max_capacity: capacity
+        skipped_inserts: 0
+        blocked_on_peer: Map.new<u64, u64>()
+        blocked_sections: Map.new<u64, Vec<u8>>()
+        blocked_results: Map.new<u64, Vec<QpackField>>()
     })
 }
 
@@ -796,6 +1246,19 @@ pub fn h3_server_start_dynamic_session(
     capacity: u64,
 ) -> Result<H3DynamicEndpoint, H3Error> {
     h3_client_start_dynamic_session(mut conn, capacity)
+}
+
+/// Starts a server HTTP/3 session advertising dynamic QPACK capacity and a
+/// blocked-stream budget.
+///
+/// # Errors
+/// Returns [`H3Error`] on QUIC stream failure.
+pub fn h3_server_start_dynamic_session_with_settings(
+    mut conn: QuicConnection,
+    capacity: u64,
+    max_blocked_streams: u64,
+) -> Result<H3DynamicEndpoint, H3Error> {
+    h3_client_start_dynamic_session_with_settings(mut conn, capacity, max_blocked_streams)
 }
 
 /// Accepts peer-initiated unidirectional streams and records the peer's
@@ -851,7 +1314,9 @@ pub fn H3DynamicEndpoint.encoder_insert_count(endpoint: H3DynamicEndpoint) -> u6
 }
 
 /// Encodes `fields` using dynamic QPACK, writing any required encoder-stream
-/// instructions to the endpoint's encoder stream.
+/// instructions to the endpoint's encoder stream. Entries larger than the
+/// current encoder capacity are skipped (literal-encoded) and counted as
+/// capacity-backpressure deferrals.
 ///
 /// # Errors
 /// Returns [`H3Error`] on QPACK or QUIC failure.
@@ -864,15 +1329,23 @@ pub fn H3DynamicEndpoint.encode_fields(
         let field = fields[i]
         let table = endpoint.encoder.table()
         if table.find_name(field.name.view_of()).is_none() {
-            let instructions = endpoint.encoder.encode_insert_literal(
+            let entry_size = qpack_dynamic_entry_size(
                 field.name.view_of(),
                 field.value.view_of(),
             )
-            if instructions.len() > 0 {
-                match conn.stream_write(endpoint.encoder_stream, instructions.view_of()) {
-                    .Ok(_) => {}
-                    .Err(e) => return .Err(h3p_transport_error(e))
+            if entry_size <= table.capacity() {
+                let instructions = endpoint.encoder.encode_insert_literal(
+                    field.name.view_of(),
+                    field.value.view_of(),
+                )
+                if instructions.len() > 0 {
+                    match conn.stream_write(endpoint.encoder_stream, instructions.view_of()) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(h3p_transport_error(e))
+                    }
                 }
+            } else {
+                endpoint.skipped_inserts += 1
             }
         }
     }
@@ -882,17 +1355,93 @@ pub fn H3DynamicEndpoint.encode_fields(
     }
 }
 
-/// Decodes a dynamic QPACK field section, applying any queued peer encoder
-/// instructions first and writing decoder acknowledgments to our decoder
-/// stream.
+/// Encodes a field section for `stream_id`, tracking whether it is blocked on
+/// unacknowledged dynamic-table inserts and enforcing the negotiated
+/// SETTINGS_QPACK_BLOCKED_STREAMS budget.
 ///
 /// # Errors
-/// Returns [`H3Error`] on QPACK or QUIC failure.
-pub fn H3DynamicEndpoint.decode_fields(
+/// Returns [`H3Error::Backpressure`] when a new blocked stream would exceed
+/// the budget, or QPACK/QUIC errors.
+pub fn H3DynamicEndpoint.encode_fields_for_stream(
     mut endpoint: H3DynamicEndpoint,
     mut conn: QuicConnection,
-    block: [u8],
-) -> Result<Vec<QpackField>, H3Error> {
+    stream_id: u64,
+    fields: [QpackField],
+) -> Result<Vec<u8>, H3Error> {
+    let block = endpoint.encode_fields(mut conn, fields)?
+    let pos: u64 = 0
+    let encoded = qpack_read_int_pub(block.view_of(), mut pos, 8)?
+    let max_entries = endpoint.encoder.table().max_entries()
+    let known = endpoint.encoder.known_received_count()
+    let required = decode_insert_count(encoded, max_entries, known)?
+    if required > known {
+        let already = endpoint.blocked_on_peer.get_view(stream_id).is_some()
+        if !already && endpoint.blocked_stream_count() >= endpoint.max_blocked_streams {
+            return .Err(.Backpressure)
+        }
+        endpoint.blocked_on_peer.insert(stream_id, required)
+    }
+    .Ok(block)
+}
+
+/// Current number of encoder-side streams blocked on decoder acknowledgments.
+pub fn H3DynamicEndpoint.blocked_stream_count(endpoint: H3DynamicEndpoint) -> u64 {
+    let known = endpoint.encoder.known_received_count()
+    let count: u64 = 0
+    let keys = endpoint.blocked_on_peer.keys_view()
+    for i in 0..keys.len() {
+        match endpoint.blocked_on_peer.get_view(keys[i].clone()) {
+            .Some(required) => {
+                if required > known {
+                    count += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    count
+}
+
+/// Number of dynamic-table inserts deferred because the entry exceeded the
+/// current encoder capacity.
+pub fn H3DynamicEndpoint.capacity_skipped_inserts(endpoint: H3DynamicEndpoint) -> u64 {
+    endpoint.skipped_inserts
+}
+
+/// Number of inbound streams currently parked awaiting dynamic-table inserts.
+pub fn H3DynamicEndpoint.decoder_blocked_stream_count(endpoint: H3DynamicEndpoint) -> u64 {
+    endpoint.blocked_sections.len()
+}
+
+/// Updates the encoder dynamic-table capacity and emits a QPACK Set Dynamic
+/// Table Capacity instruction. Rejects capacities above the peer-advertised
+/// maximum as backpressure.
+///
+/// # Errors
+/// Returns [`H3Error::Backpressure`] when `capacity` exceeds the negotiated
+/// maximum, or QUIC stream errors.
+pub fn H3DynamicEndpoint.set_encoder_capacity(
+    mut endpoint: H3DynamicEndpoint,
+    mut conn: QuicConnection,
+    capacity: u64,
+) -> Result<(), H3Error> {
+    if capacity > endpoint.peer_max_capacity {
+        return .Err(.Backpressure)
+    }
+    let instruction = Vec.new<u8>()
+    qpack_write_int_pub(mut instruction, 5, 0x20, capacity)
+    match conn.stream_write(endpoint.encoder_stream, instruction.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(h3p_transport_error(e))
+    }
+    endpoint.encoder.set_capacity(capacity)
+    .Ok(())
+}
+
+priv fn h3p_dynamic_drain_peers(
+    mut endpoint: H3DynamicEndpoint,
+    mut conn: QuicConnection,
+) -> Result<(), H3Error> {
     match endpoint.peer_encoder_stream {
         .Some(stream_id) => {
             let pair = h3p_read_stream(mut conn, stream_id)?
@@ -923,7 +1472,96 @@ pub fn H3DynamicEndpoint.decode_fields(
         }
         .None => {}
     }
+    .Ok(())
+}
+
+/// Decodes a dynamic QPACK field section, applying any queued peer encoder
+/// instructions first and writing decoder acknowledgments to our decoder
+/// stream.
+///
+/// # Errors
+/// Returns [`H3Error`] on QPACK or QUIC failure.
+pub fn H3DynamicEndpoint.decode_fields(
+    mut endpoint: H3DynamicEndpoint,
+    mut conn: QuicConnection,
+    block: [u8],
+) -> Result<Vec<QpackField>, H3Error> {
+    h3p_dynamic_drain_peers(mut endpoint, mut conn)?
     endpoint.decoder.decode_section(block)
+}
+
+/// Decodes a field section with blocked-stream backpressure: if dynamic-table
+/// inserts have not arrived yet, the section is parked under `stream_id` until
+/// [`H3DynamicEndpoint.retry_blocked_sections`] completes it, and the blocked
+/// stream budget is enforced.
+///
+/// # Errors
+/// Returns [`H3Error::Blocked`] while the section remains parked, or
+/// [`H3Error::Backpressure`] when the blocked-stream budget is exhausted.
+pub fn H3DynamicEndpoint.decode_fields_with_backpressure(
+    mut endpoint: H3DynamicEndpoint,
+    mut conn: QuicConnection,
+    stream_id: u64,
+    block: [u8],
+) -> Result<Vec<QpackField>, H3Error> {
+    h3p_dynamic_drain_peers(mut endpoint, mut conn)?
+    let decoder = endpoint.decoder.clone()
+    let decoded = decoder.decode_section(block)
+    match decoded {
+        .Ok(fields) => .Ok(fields.clone())
+        .Err(.Blocked) => {
+            if endpoint.blocked_sections.get_view(stream_id).is_none()
+                && endpoint.blocked_sections.len() >= endpoint.max_blocked_streams
+            {
+                return .Err(.Backpressure)
+            }
+            endpoint.blocked_sections.insert(stream_id, std.slice.to_vec(block))
+            .Err(.Blocked)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Retries parked blocked sections after peer encoder instructions arrive.
+/// Returns the number of sections that decoded successfully; completed field
+/// lists are retrievable via [`H3DynamicEndpoint.take_blocked_result`].
+///
+/// # Errors
+/// Returns [`H3Error`] when a parked section is malformed.
+pub fn H3DynamicEndpoint.retry_blocked_sections(
+    mut endpoint: H3DynamicEndpoint,
+    mut conn: QuicConnection,
+) -> Result<u64, H3Error> {
+    h3p_dynamic_drain_peers(mut endpoint, mut conn)?
+    let keys = endpoint.blocked_sections.keys_view().to_vec()
+    let decoder = endpoint.decoder.clone()
+    let decoded_count: u64 = 0
+    for i in 0..keys.len() {
+        let stream_id = keys[i]
+        let block = match endpoint.blocked_sections.get_view(stream_id.clone()) {
+            .Some(value) => value.to_owned()
+            .None => continue
+        }
+        let outcome = decoder.decode_section(block.view_of())
+        match outcome {
+            .Ok(fields) => {
+                endpoint.blocked_sections.shift_remove(stream_id.clone())
+                endpoint.blocked_results.insert(stream_id, fields.clone())
+                decoded_count += 1
+            }
+            .Err(.Blocked) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(decoded_count)
+}
+
+/// Takes decoded fields for a previously blocked stream, if ready.
+pub fn H3DynamicEndpoint.take_blocked_result(
+    mut endpoint: H3DynamicEndpoint,
+    stream_id: u64,
+) -> Option<Vec<QpackField>> {
+    endpoint.blocked_results.shift_remove(stream_id)
 }
 
 /// Sends a request with dynamic QPACK field sections.
