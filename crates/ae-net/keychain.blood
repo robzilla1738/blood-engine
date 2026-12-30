@@ -1,0 +1,853 @@
+namespace ae.net
+
+// Opt-in native macOS Keychain certificate and private-key storage.
+//
+// The safe API in this file mirrors the raw-buffer C bridge in
+// `keychain_bridge.c` through `KeychainFfi` (`keychain_ffi.blood`). Every
+// function that touches the bridge carries `needs { KeychainFfi }`; existing
+// filesystem/PEM trust providers and all existing ae-net entry points remain
+// free of the capability and unchanged in behavior.
+//
+// Items are generic passwords keyed by `service` + `account`; item data is an
+// opaque byte string (typically PEM certificate or private-key bytes) with a
+// 16 MiB ceiling. Validation, status-code mapping, account naming, PEM bundle
+// framing, and the `KeychainProvider` adapter logic are pure Blood and covered
+// by `keychain_tests.blood`. Live OS keychain access is opt-in and never
+// exercised by in-tree tests. Off macOS the bridge compiles stubs and these
+// APIs return [`KeychainError.Unavailable`].
+//
+// Spec: Apple Security.framework `SecItem` generic-password item APIs
+// (`kSecClassGenericPassword`, `kSecAttrService`, `kSecAttrAccount`,
+// `kSecValueData`); RFC 7468 PEM textual encoding.
+
+/// Default keychain service namespace for [`KeychainProvider`].
+pub const KEYCHAIN_DEFAULT_SERVICE: str = "ae-net.tls"
+
+/// Maximum byte length of a service or account key.
+pub const KEYCHAIN_MAX_KEY_LEN: u64 = 1024
+
+/// Maximum byte length of a provider bundle label.
+pub const KEYCHAIN_MAX_LABEL_LEN: u64 = 256
+
+/// Maximum byte length of one stored certificate/key item.
+pub const KEYCHAIN_MAX_DATA_LEN: u64 = 16 * 1024 * 1024
+
+/// Maximum byte length of an isolated keychain file path.
+pub const KEYCHAIN_MAX_PATH_LEN: u64 = 4096
+
+/// C bridge status: success.
+pub const KEYCHAIN_STATUS_OK: i64 = 0
+/// C bridge status: generic-password item does not exist.
+pub const KEYCHAIN_STATUS_NOT_FOUND: i64 = -1
+/// C bridge status: keychain unavailable on this platform/build.
+pub const KEYCHAIN_STATUS_UNAVAILABLE: i64 = -2
+/// C bridge status: invalid service/account/data/path/password.
+pub const KEYCHAIN_STATUS_INVALID_ARGUMENT: i64 = -3
+/// C bridge status: item data exceeds [`KEYCHAIN_MAX_DATA_LEN`].
+pub const KEYCHAIN_STATUS_TOO_LARGE: i64 = -4
+/// C bridge status: authentication failed, canceled, or interaction denied.
+pub const KEYCHAIN_STATUS_DENIED: i64 = -5
+/// C bridge status: caller-provided load buffer too small.
+pub const KEYCHAIN_STATUS_BUFFER_TOO_SMALL: i64 = -6
+/// C bridge status: other Security.framework failure.
+pub const KEYCHAIN_STATUS_FAILED: i64 = -7
+
+/// Typed failure for Keychain validation, bridge statuses, and PEM adapters.
+@derive(Eq)
+pub enum KeychainError {
+    /// Caller supplied an invalid key name, item payload, path, or PEM block.
+    InvalidArgument(str)
+    /// The requested item does not exist in the keychain.
+    NotFound
+    /// No native keychain bridge is available on this platform/build.
+    Unavailable
+    /// Keychain authentication failed, was canceled, or UI interaction was denied.
+    Denied
+    /// Item data exceeds the bridge or Blood size limit.
+    TooLarge
+    /// The load probe size no longer matched the caller buffer.
+    BufferTooSmall
+    /// Stored bytes are not valid UTF-8 or valid PEM for the requested role.
+    InvalidData(str)
+    /// Any other Security.framework or bridge failure.
+    Failed(str)
+}
+
+impl std.Show for KeychainError {
+    pub fn show(err: KeychainError, mut out: str) {
+        match err {
+            .InvalidArgument(message) => {
+                out.push("invalid keychain argument: ")
+                out.push(message)
+            }
+            .NotFound => out.push("keychain item not found")
+            .Unavailable => out.push("keychain is unavailable on this platform")
+            .Denied => out.push("keychain access denied or interaction not allowed")
+            .TooLarge => out.push("keychain item data exceeds the maximum size")
+            .BufferTooSmall => out.push("keychain load buffer too small")
+            .InvalidData(message) => {
+                out.push("invalid keychain data: ")
+                out.push(message)
+            }
+            .Failed(message) => {
+                out.push("keychain failure: ")
+                out.push(message)
+            }
+        }
+    }
+}
+
+/// Maps a raw bridge status code to a typed [`KeychainError`].
+pub fn keychain_error_from_status(status: i64) -> KeychainError {
+    if status == KEYCHAIN_STATUS_NOT_FOUND {
+        return .NotFound
+    }
+    if status == KEYCHAIN_STATUS_UNAVAILABLE {
+        return .Unavailable
+    }
+    if status == KEYCHAIN_STATUS_INVALID_ARGUMENT {
+        return .InvalidArgument("bridge rejected service, account, path, password, or data")
+    }
+    if status == KEYCHAIN_STATUS_TOO_LARGE {
+        return .TooLarge
+    }
+    if status == KEYCHAIN_STATUS_DENIED {
+        return .Denied
+    }
+    if status == KEYCHAIN_STATUS_BUFFER_TOO_SMALL {
+        return .BufferTooSmall
+    }
+    if status == KEYCHAIN_STATUS_FAILED {
+        return .Failed("Security.framework operation failed")
+    }
+    .Failed("keychain operation failed (status $status)")
+}
+
+priv fn keychain_validate_component(value: str, kind: str) -> Result<(), KeychainError> {
+    if value.is_empty() {
+        return .Err(.InvalidArgument("keychain $kind must not be empty"))
+    }
+    if value.len() > KEYCHAIN_MAX_KEY_LEN {
+        return .Err(.InvalidArgument("keychain $kind exceeds $KEYCHAIN_MAX_KEY_LEN bytes"))
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 0 || b < 0x20 || b == 0x7F {
+            return .Err(.InvalidArgument("keychain $kind contains a control character"))
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a `service` and `account` pair for generic-password items.
+pub fn validate_keychain_key(service: str, account: str) -> Result<(), KeychainError> {
+    keychain_validate_component(service, "service")?
+    keychain_validate_component(account, "account")
+}
+
+/// Validates opaque keychain item bytes (non-empty, at most 16 MiB).
+pub fn validate_keychain_data(data: [u8]) -> Result<(), KeychainError> {
+    if data.len() == 0 {
+        return .Err(.InvalidArgument("keychain item data must not be empty"))
+    }
+    if data.len() > KEYCHAIN_MAX_DATA_LEN {
+        return .Err(.TooLarge)
+    }
+    .Ok(())
+}
+
+priv fn keychain_validate_item(
+    service: str,
+    account: str,
+    data: [u8],
+) -> Result<(), KeychainError> {
+    validate_keychain_key(service, account)?
+    validate_keychain_data(data)
+}
+
+priv fn keychain_validate_path(path: str) -> Result<(), KeychainError> {
+    if path.is_empty() {
+        return .Err(.InvalidArgument("keychain path must not be empty"))
+    }
+    if path.len() > KEYCHAIN_MAX_PATH_LEN {
+        return .Err(.InvalidArgument("keychain path exceeds $KEYCHAIN_MAX_PATH_LEN bytes"))
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0 {
+            return .Err(.InvalidArgument("keychain path contains a NUL byte"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn keychain_validate_password(password: str) -> Result<(), KeychainError> {
+    if password.is_empty() {
+        return .Err(.InvalidArgument("keychain password must not be empty"))
+    }
+    if password.len() > KEYCHAIN_MAX_KEY_LEN {
+        return .Err(.InvalidArgument("keychain password exceeds $KEYCHAIN_MAX_KEY_LEN bytes"))
+    }
+    for i in 0..password.len() {
+        if password.byte(i) == 0 {
+            return .Err(.InvalidArgument("keychain password contains a NUL byte"))
+        }
+    }
+    .Ok(())
+}
+
+/// Stores or replaces a generic-password item in the default keychain.
+///
+/// # Errors
+/// Returns validation errors, [`KeychainError.Unavailable`] off macOS, or the
+/// mapped Security.framework status.
+pub fn keychain_store_item(
+    service: str,
+    account: str,
+    data: [u8],
+) -> Result<(), KeychainError> needs { KeychainFfi } {
+    keychain_validate_item(service, account, data)?
+    if !(std.os.target() is .MacOs) {
+        return .Err(.Unavailable)
+    }
+    let status = KeychainFfi.store(service, account, data)
+    if status != KEYCHAIN_STATUS_OK {
+        return .Err(keychain_error_from_status(status))
+    }
+    .Ok(())
+}
+
+/// Loads a generic-password item from the default keychain.
+///
+/// # Errors
+/// Returns [`KeychainError.NotFound`] when absent, validation errors,
+/// [`KeychainError.Unavailable`] off macOS, or mapped Security failures.
+pub fn keychain_load_item(
+    service: str,
+    account: str,
+) -> Result<Vec<u8>, KeychainError> needs { KeychainFfi } {
+    validate_keychain_key(service, account)?
+    if !(std.os.target() is .MacOs) {
+        return .Err(.Unavailable)
+    }
+    let probe = Vec.zeroed_u8(0)
+    let needed = KeychainFfi.load(service, account, mut probe)
+    if needed < 0 {
+        return .Err(keychain_error_from_status(needed))
+    }
+    let length = needed.to_u64()
+    if length > KEYCHAIN_MAX_DATA_LEN {
+        return .Err(.TooLarge)
+    }
+    if length == 0 {
+        return .Ok(Vec.new<u8>())
+    }
+    let buffer = Vec.zeroed_u8(length)
+    let written = KeychainFfi.load(service, account, mut buffer)
+    if written < 0 {
+        return .Err(keychain_error_from_status(written))
+    }
+    if written.to_u64() != length {
+        return .Err(.Failed("keychain item size changed during load"))
+    }
+    .Ok(buffer)
+}
+
+/// Deletes a generic-password item from the default keychain.
+///
+/// # Errors
+/// Returns [`KeychainError.NotFound`] when absent, validation errors,
+/// [`KeychainError.Unavailable`] off macOS, or mapped Security failures.
+pub fn keychain_delete_item(
+    service: str,
+    account: str,
+) -> Result<(), KeychainError> needs { KeychainFfi } {
+    validate_keychain_key(service, account)?
+    if !(std.os.target() is .MacOs) {
+        return .Err(.Unavailable)
+    }
+    let status = KeychainFfi.delete(service, account)
+    if status != KEYCHAIN_STATUS_OK {
+        return .Err(keychain_error_from_status(status))
+    }
+    .Ok(())
+}
+
+/// Whether the native Keychain bridge is linked for this platform/build.
+///
+/// This only probes a constant symbol in `keychain_bridge.c`; it does not
+/// open a keychain, read items, or trigger authentication UI.
+pub fn keychain_platform_available() -> bool needs { KeychainFfi } {
+    KeychainFfi.platform_available() != 0
+}
+
+/// Creates a dedicated keychain file with an explicit password (no UI prompt).
+///
+/// Intended for isolated fixture verification and sandboxed callers; normal
+/// embedders use the default keychain through [`keychain_store_item`].
+///
+/// # Errors
+/// Returns validation errors, [`KeychainError.Unavailable`] off macOS, or the
+/// mapped Security.framework status.
+pub fn keychain_isolated_create(
+    path: str,
+    password: str,
+) -> Result<(), KeychainError> needs { KeychainFfi } {
+    keychain_validate_path(path)?
+    keychain_validate_password(password)?
+    if !(std.os.target() is .MacOs) {
+        return .Err(.Unavailable)
+    }
+    let status = KeychainFfi.isolated_create(path, password)
+    if status != KEYCHAIN_STATUS_OK {
+        return .Err(keychain_error_from_status(status))
+    }
+    .Ok(())
+}
+
+/// Stores or replaces a generic-password item in an isolated keychain file.
+///
+/// # Errors
+/// Returns validation errors, [`KeychainError.Unavailable`] off macOS, or the
+/// mapped Security.framework status.
+pub fn keychain_isolated_store_item(
+    path: str,
+    password: str,
+    service: str,
+    account: str,
+    data: [u8],
+) -> Result<(), KeychainError> needs { KeychainFfi } {
+    keychain_validate_path(path)?
+    keychain_validate_password(password)?
+    keychain_validate_item(service, account, data)?
+    if !(std.os.target() is .MacOs) {
+        return .Err(.Unavailable)
+    }
+    let status = KeychainFfi.isolated_store(path, password, service, account, data)
+    if status != KEYCHAIN_STATUS_OK {
+        return .Err(keychain_error_from_status(status))
+    }
+    .Ok(())
+}
+
+/// Loads a generic-password item from an isolated keychain file.
+///
+/// # Errors
+/// Returns validation errors, [`KeychainError.NotFound`],
+/// [`KeychainError.Unavailable`] off macOS, or mapped Security failures.
+pub fn keychain_isolated_load_item(
+    path: str,
+    password: str,
+    service: str,
+    account: str,
+) -> Result<Vec<u8>, KeychainError> needs { KeychainFfi } {
+    keychain_validate_path(path)?
+    keychain_validate_password(password)?
+    validate_keychain_key(service, account)?
+    if !(std.os.target() is .MacOs) {
+        return .Err(.Unavailable)
+    }
+    let probe = Vec.zeroed_u8(0)
+    let needed = KeychainFfi.isolated_load(path, password, service, account, mut probe)
+    if needed < 0 {
+        return .Err(keychain_error_from_status(needed))
+    }
+    let length = needed.to_u64()
+    if length > KEYCHAIN_MAX_DATA_LEN {
+        return .Err(.TooLarge)
+    }
+    if length == 0 {
+        return .Ok(Vec.new<u8>())
+    }
+    let buffer = Vec.zeroed_u8(length)
+    let written = KeychainFfi.isolated_load(path, password, service, account, mut buffer)
+    if written < 0 {
+        return .Err(keychain_error_from_status(written))
+    }
+    if written.to_u64() != length {
+        return .Err(.Failed("keychain item size changed during load"))
+    }
+    .Ok(buffer)
+}
+
+/// Deletes a generic-password item from an isolated keychain file.
+///
+/// # Errors
+/// Returns validation errors, [`KeychainError.NotFound`],
+/// [`KeychainError.Unavailable`] off macOS, or mapped Security failures.
+pub fn keychain_isolated_delete_item(
+    path: str,
+    password: str,
+    service: str,
+    account: str,
+) -> Result<(), KeychainError> needs { KeychainFfi } {
+    keychain_validate_path(path)?
+    keychain_validate_password(password)?
+    validate_keychain_key(service, account)?
+    if !(std.os.target() is .MacOs) {
+        return .Err(.Unavailable)
+    }
+    let status = KeychainFfi.isolated_delete(path, password, service, account)
+    if status != KEYCHAIN_STATUS_OK {
+        return .Err(keychain_error_from_status(status))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// PEM bundle adapters and provider abstraction
+// ---------------------------------------------------------------------------
+
+/// Keychain account names used for one PEM bundle label.
+@derive(Eq)
+pub struct KeychainPemAccounts {
+    /// Account holding the certificate PEM bytes.
+    pub cert_account: str
+    /// Account holding the private-key PEM bytes.
+    pub key_account: str
+}
+
+/// A certificate and matching private key loaded from a keychain bundle.
+@derive(Eq)
+pub struct KeychainPemBundle {
+    /// Provider label the bundle was stored under.
+    pub label: str
+    /// PEM-encoded certificate chain.
+    pub cert_pem: str
+    /// PEM-encoded private key.
+    pub key_pem: str
+}
+
+/// Derives the certificate/private-key account names for a bundle `label`.
+pub fn keychain_pem_accounts(label: str) -> Result<KeychainPemAccounts, KeychainError> {
+    if label.is_empty() {
+        return .Err(.InvalidArgument("keychain bundle label must not be empty"))
+    }
+    if label.len() > KEYCHAIN_MAX_LABEL_LEN {
+        return .Err(.InvalidArgument(
+            "keychain bundle label exceeds $KEYCHAIN_MAX_LABEL_LEN bytes",
+        ))
+    }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b == 0 || b < 0x20 || b == 0x7F {
+            return .Err(.InvalidArgument(
+                "keychain bundle label contains a control character",
+            ))
+        }
+    }
+    let cert_account = "tls-cert:"
+    cert_account.push(label)
+    let key_account = "tls-key:"
+    key_account.push(label)
+    if cert_account.len() > KEYCHAIN_MAX_KEY_LEN || key_account.len() > KEYCHAIN_MAX_KEY_LEN {
+        return .Err(.InvalidArgument("keychain bundle account exceeds maximum key length"))
+    }
+    .Ok(KeychainPemAccounts { cert_account, key_account })
+}
+
+/// Validates one PEM certificate chain (at least one `CERTIFICATE` block).
+pub fn keychain_validate_cert_pem(cert_pem: str) -> Result<(), KeychainError> {
+    if cert_pem.is_empty() {
+        return .Err(.InvalidArgument("certificate PEM must not be empty"))
+    }
+    match x509_parse_pem_certificates(cert_pem) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err(.InvalidData("certificate PEM is malformed or contains no certificate")),
+    }
+}
+
+/// Validates one unencrypted PKCS#8, RSA, or EC private-key PEM block.
+pub fn keychain_validate_key_pem(key_pem: str) -> Result<(), KeychainError> {
+    if key_pem.is_empty() {
+        return .Err(.InvalidArgument("private key PEM must not be empty"))
+    }
+    let pkcs8 = match x509_pem_decode_blocks(key_pem, "PRIVATE KEY") {
+        .Ok(blocks) => blocks.len() > 0
+        .Err(_) => false
+    }
+    let rsa = match x509_pem_decode_blocks(key_pem, "RSA PRIVATE KEY") {
+        .Ok(blocks) => blocks.len() > 0
+        .Err(_) => false
+    }
+    let ec = match x509_pem_decode_blocks(key_pem, "EC PRIVATE KEY") {
+        .Ok(blocks) => blocks.len() > 0
+        .Err(_) => false
+    }
+    if pkcs8 || rsa || ec {
+        .Ok(())
+    } else {
+        .Err(.InvalidData("private key PEM is malformed or unsupported"))
+    }
+}
+
+/// Validates both PEM halves of a certificate/key bundle.
+pub fn keychain_validate_pem_bundle(cert_pem: str, key_pem: str) -> Result<(), KeychainError> {
+    keychain_validate_cert_pem(cert_pem)?
+    keychain_validate_key_pem(key_pem)
+}
+
+/// Decodes a stored keychain item into UTF-8 text for PEM parsing.
+pub fn keychain_pem_text(bytes: [u8], kind: str) -> Result<str, KeychainError> {
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => .Ok(text)
+        .Err(_) => .Err(.InvalidData("keychain $kind item is not valid UTF-8"))
+    }
+}
+
+/// Save/load/delete backend abstraction used by the pure PEM bundle adapters.
+pub trait KeychainItemStore {
+    /// Stores or replaces an item.
+    fn store_item(
+        mut r#self: Self,
+        service: str,
+        account: str,
+        data: [u8],
+    ) -> Result<(), KeychainError>
+    /// Loads an item or returns [`KeychainError.NotFound`].
+    fn load_item(r#self: Self, service: str, account: str) -> Result<Vec<u8>, KeychainError>
+    /// Deletes an item or returns [`KeychainError.NotFound`].
+    fn delete_item(
+        mut r#self: Self,
+        service: str,
+        account: str,
+    ) -> Result<(), KeychainError>
+}
+
+/// Pure in-memory [`KeychainItemStore`] for adapter tests and synthetic stores.
+pub struct InMemoryKeychain {
+    priv items: Map<str, Vec<u8>>
+}
+
+pub fn InMemoryKeychain.new() -> InMemoryKeychain {
+    InMemoryKeychain { items: Map.new<str, Vec<u8>>() }
+}
+
+impl std.Default for InMemoryKeychain {
+    fn default() -> InMemoryKeychain {
+        InMemoryKeychain.new()
+    }
+}
+
+priv fn keychain_memory_key(service: str, account: str) -> str {
+    let key = service.clone()
+    key.push("\u{1f}")
+    key.push(account)
+    key
+}
+
+impl KeychainItemStore for InMemoryKeychain {
+    pub fn store_item(
+        mut r#self: InMemoryKeychain,
+        service: str,
+        account: str,
+        data: [u8],
+    ) -> Result<(), KeychainError> {
+        keychain_validate_item(service, account, data)?
+        let key = keychain_memory_key(service, account)
+        let bytes = std.slice.to_vec(data)
+        r#self.items.insert(key, bytes)
+        .Ok(())
+    }
+
+    pub fn load_item(
+        r#self: InMemoryKeychain,
+        service: str,
+        account: str,
+    ) -> Result<Vec<u8>, KeychainError> {
+        validate_keychain_key(service, account)?
+        let key = keychain_memory_key(service, account)
+        match r#self.items.get_cloned(key) {
+            .Some(bytes) => .Ok(bytes)
+            .None => .Err(.NotFound)
+        }
+    }
+
+    pub fn delete_item(
+        mut r#self: InMemoryKeychain,
+        service: str,
+        account: str,
+    ) -> Result<(), KeychainError> {
+        validate_keychain_key(service, account)?
+        let key = keychain_memory_key(service, account)
+        match r#self.items.remove(key) {
+            .Some(_) => .Ok(())
+            .None => .Err(.NotFound)
+        }
+    }
+}
+
+/// Saves a PEM bundle into any [`KeychainItemStore`] under derived accounts.
+///
+/// Rolls back the certificate item if storing the private key fails.
+pub fn keychain_store_pem_bundle<S: KeychainItemStore>(
+    mut store: S,
+    service: str,
+    label: str,
+    cert_pem: str,
+    key_pem: str,
+) -> Result<(), KeychainError> {
+    keychain_validate_component(service, "service")?
+    let accounts = keychain_pem_accounts(label)?
+    keychain_validate_pem_bundle(cert_pem, key_pem)?
+    let cert_bytes = std.bytes.of_str(cert_pem)
+    let key_bytes = std.bytes.of_str(key_pem)
+    store.store_item(service, accounts.cert_account, cert_bytes.view_of())?
+    match store.store_item(service, accounts.key_account, key_bytes.view_of()) {
+        .Ok(_) => .Ok(())
+        .Err(error) => {
+            let _ = store.delete_item(service, accounts.cert_account)
+            .Err(error)
+        }
+    }
+}
+
+/// Loads and validates a PEM bundle from any [`KeychainItemStore`].
+pub fn keychain_load_pem_bundle<S: KeychainItemStore>(
+    store: S,
+    service: str,
+    label: str,
+) -> Result<KeychainPemBundle, KeychainError> {
+    keychain_validate_component(service, "service")?
+    let accounts = keychain_pem_accounts(label)?
+    let cert_bytes = store.load_item(service, accounts.cert_account)?
+    let key_bytes = store.load_item(service, accounts.key_account)?
+    let cert_pem = keychain_pem_text(cert_bytes.view_of(), "certificate")?
+    let key_pem = keychain_pem_text(key_bytes.view_of(), "private key")?
+    keychain_validate_pem_bundle(cert_pem, key_pem)?
+    .Ok(KeychainPemBundle { label: label.clone(), cert_pem, key_pem })
+}
+
+/// Deletes both items of a PEM bundle from any [`KeychainItemStore`].
+///
+/// Missing items are treated as already deleted; non-`NotFound` errors are
+/// returned after attempting both deletions.
+pub fn keychain_delete_pem_bundle<S: KeychainItemStore>(
+    mut store: S,
+    service: str,
+    label: str,
+) -> Result<(), KeychainError> {
+    keychain_validate_component(service, "service")?
+    let accounts = keychain_pem_accounts(label)?
+    let cert_result = store.delete_item(service, accounts.cert_account)
+    let key_result = store.delete_item(service, accounts.key_account)
+    match cert_result {
+        .Ok(_) => {}
+        .Err(.NotFound) => {}
+        .Err(error) => return .Err(error)
+    }
+    match key_result {
+        .Ok(_) => {}
+        .Err(.NotFound) => {}
+        .Err(error) => return .Err(error)
+    }
+    .Ok(())
+}
+
+/// Native keychain provider scoped to one service namespace.
+///
+/// Construction, service access, and label/account naming are pure. The
+/// `needs { KeychainFfi }` methods store/load/delete items and PEM bundles in
+/// the native keychain; existing `TrustStoreProvider` and PEM/filesystem
+/// helpers remain untouched and available without this capability.
+@derive(Eq)
+pub struct KeychainProvider {
+    priv service: str
+}
+
+/// Creates a provider namespace after validating the service name.
+pub fn KeychainProvider.new(service: str) -> Result<KeychainProvider, KeychainError> {
+    keychain_validate_component(service, "service")?
+    .Ok(KeychainProvider { service: service.clone() })
+}
+
+impl std.Default for KeychainProvider {
+    fn default() -> KeychainProvider {
+        KeychainProvider { service: KEYCHAIN_DEFAULT_SERVICE.clone() }
+    }
+}
+
+/// Returns the provider's keychain service namespace.
+pub fn KeychainProvider.service(provider: KeychainProvider) -> str {
+    provider.service.clone()
+}
+
+/// Derives the certificate/private-key accounts for `label`.
+pub fn KeychainProvider.pem_accounts(
+    provider: KeychainProvider,
+    label: str,
+) -> Result<KeychainPemAccounts, KeychainError> {
+    let _ = provider
+    keychain_pem_accounts(label)
+}
+
+/// Stores an item under this provider's service namespace.
+pub fn KeychainProvider.store_item(
+    provider: KeychainProvider,
+    account: str,
+    data: [u8],
+) -> Result<(), KeychainError> needs { KeychainFfi } {
+    keychain_store_item(provider.service, account, data)
+}
+
+/// Loads an item under this provider's service namespace.
+pub fn KeychainProvider.load_item(
+    provider: KeychainProvider,
+    account: str,
+) -> Result<Vec<u8>, KeychainError> needs { KeychainFfi } {
+    keychain_load_item(provider.service, account)
+}
+
+/// Deletes an item under this provider's service namespace.
+pub fn KeychainProvider.delete_item(
+    provider: KeychainProvider,
+    account: str,
+) -> Result<(), KeychainError> needs { KeychainFfi } {
+    keychain_delete_item(provider.service, account)
+}
+
+/// Stores a validated PEM certificate/key bundle under `label`.
+pub fn KeychainProvider.store_pem_bundle(
+    provider: KeychainProvider,
+    label: str,
+    cert_pem: str,
+    key_pem: str,
+) -> Result<(), KeychainError> needs { KeychainFfi } {
+    let accounts = keychain_pem_accounts(label)?
+    keychain_validate_pem_bundle(cert_pem, key_pem)?
+    let cert_bytes = std.bytes.of_str(cert_pem)
+    let key_bytes = std.bytes.of_str(key_pem)
+    keychain_store_item(provider.service, accounts.cert_account, cert_bytes.view_of())?
+    match keychain_store_item(provider.service, accounts.key_account, key_bytes.view_of()) {
+        .Ok(_) => .Ok(())
+        .Err(error) => {
+            let _ = keychain_delete_item(provider.service, accounts.cert_account)
+            .Err(error)
+        }
+    }
+}
+
+/// Loads and validates a PEM certificate/key bundle stored under `label`.
+pub fn KeychainProvider.load_pem_bundle(
+    provider: KeychainProvider,
+    label: str,
+) -> Result<KeychainPemBundle, KeychainError> needs { KeychainFfi } {
+    let accounts = keychain_pem_accounts(label)?
+    let cert_bytes = keychain_load_item(provider.service, accounts.cert_account)?
+    let key_bytes = keychain_load_item(provider.service, accounts.key_account)?
+    let cert_pem = keychain_pem_text(cert_bytes.view_of(), "certificate")?
+    let key_pem = keychain_pem_text(key_bytes.view_of(), "private key")?
+    keychain_validate_pem_bundle(cert_pem, key_pem)?
+    .Ok(KeychainPemBundle { label: label.clone(), cert_pem, key_pem })
+}
+
+/// Loads only the certificate PEM of a bundle stored under `label`.
+pub fn KeychainProvider.load_cert_pem(
+    provider: KeychainProvider,
+    label: str,
+) -> Result<str, KeychainError> needs { KeychainFfi } {
+    let accounts = keychain_pem_accounts(label)?
+    let cert_bytes = keychain_load_item(provider.service, accounts.cert_account)?
+    let cert_pem = keychain_pem_text(cert_bytes.view_of(), "certificate")?
+    keychain_validate_cert_pem(cert_pem)?
+    .Ok(cert_pem)
+}
+
+/// Loads only the private-key PEM of a bundle stored under `label`.
+pub fn KeychainProvider.load_key_pem(
+    provider: KeychainProvider,
+    label: str,
+) -> Result<str, KeychainError> needs { KeychainFfi } {
+    let accounts = keychain_pem_accounts(label)?
+    let key_bytes = keychain_load_item(provider.service, accounts.key_account)?
+    let key_pem = keychain_pem_text(key_bytes.view_of(), "private key")?
+    keychain_validate_key_pem(key_pem)?
+    .Ok(key_pem)
+}
+
+/// Deletes both items of a PEM bundle stored under `label`.
+pub fn KeychainProvider.delete_pem_bundle(
+    provider: KeychainProvider,
+    label: str,
+) -> Result<(), KeychainError> needs { KeychainFfi } {
+    let accounts = keychain_pem_accounts(label)?
+    let cert_result = keychain_delete_item(provider.service, accounts.cert_account)
+    let key_result = keychain_delete_item(provider.service, accounts.key_account)
+    match cert_result {
+        .Ok(_) => {}
+        .Err(.NotFound) => {}
+        .Err(error) => return .Err(error)
+    }
+    match key_result {
+        .Ok(_) => {}
+        .Err(.NotFound) => {}
+        .Err(error) => return .Err(error)
+    }
+    .Ok(())
+}
+
+/// Loads a certificate PEM item into an existing [`RootCertStore`] adapter.
+///
+/// The certificate is parsed with the same PEM/DER path as
+/// [`RootCertStore.from_pem`]; filesystem bundles and `TrustStoreProvider`
+/// remain unchanged.
+pub fn keychain_trust_store_roots(
+    service: str,
+    account: str,
+) -> Result<RootCertStore, KeychainError> needs { KeychainFfi } {
+    let bytes = keychain_load_item(service, account)?
+    let pem = keychain_pem_text(bytes.view_of(), "certificate")?
+    match RootCertStore.from_pem(pem) {
+        .Ok(store) => .Ok(store)
+        .Err(_) => .Err(.InvalidData(
+            "keychain certificate item could not build a root store",
+        )),
+    }
+}
+
+/// Loads keychain certificate PEM into the DER root vector shape accepted by
+/// [`TrustStoreProvider`] loaders.
+pub fn keychain_trust_store_der_roots(
+    service: str,
+    account: str,
+) -> Result<Vec<Vec<u8>>, KeychainError> needs { KeychainFfi } {
+    match keychain_trust_store_roots(service, account) {
+        .Ok(store) => .Ok(store.certs.clone())
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Loads the certificate item of bundle `label` into a [`RootCertStore`].
+pub fn KeychainProvider.trust_store_roots(
+    provider: KeychainProvider,
+    label: str,
+) -> Result<RootCertStore, KeychainError> needs { KeychainFfi } {
+    let accounts = keychain_pem_accounts(label)?
+    keychain_trust_store_roots(provider.service, accounts.cert_account)
+}
+
+/// Loads the certificate item of bundle `label` as DER roots for a
+/// [`TrustStoreProvider`] loader.
+pub fn KeychainProvider.trust_store_der_roots(
+    provider: KeychainProvider,
+    label: str,
+) -> Result<Vec<Vec<u8>>, KeychainError> needs { KeychainFfi } {
+    let accounts = keychain_pem_accounts(label)?
+    keychain_trust_store_der_roots(provider.service, accounts.cert_account)
+}
+
+/// Builds a client configuration from a keychain certificate PEM item.
+///
+/// This is an opt-in adapter over the existing [`client_config_with_roots`]
+/// path; the filesystem/PEM and [`TrustStoreProvider`] configuration helpers
+/// are preserved unchanged.
+pub fn keychain_client_config_with_trust_store(
+    alpn: Vec<str>,
+    service: str,
+    account: str,
+) -> Result<ClientConfig, AuxTlsError> needs { KeychainFfi } {
+    let roots = match keychain_trust_store_roots(service, account) {
+        .Ok(store) => store
+        .Err(error) => return .Err(.VerifierBuild("keychain trust store error: $error")),
+    }
+    client_config_with_roots(alpn, roots)
+}
