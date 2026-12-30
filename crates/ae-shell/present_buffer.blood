@@ -1,0 +1,950 @@
+namespace ae.shell
+
+//! Persistent native presentation buffer with sublayer dirty-rect patching.
+//!
+//! Ports the `PresentBuffer` state machine from `window_ui.rs`: opaque BGRA8
+//! window backing store, cached overlay-scrollbar pill, DPR-grid-snapped
+//! patch rectangles, and full-flush promotion once accumulated patch area
+//! exceeds 25% of the window. The live window pump still presents RGBA frames;
+//! this model is the tested targeting layer for the patch-present path.
+
+/// What one presentation request did to the persistent BGRA backing buffer.
+@derive(Copy, Eq)
+pub enum PresentOutcome {
+    /// No window pixels changed; skip the Core Animation upload.
+    Unchanged
+    /// The whole window backing buffer was rebuilt and must be uploaded.
+    Full
+    /// Only the `(x, y, width, height)` sub-rectangle changed.
+    Patch((u32, u32, u32, u32))
+}
+
+/// Cached translucent overlay-scrollbar pill and the rectangle it paints.
+pub struct CachedScrollbar {
+    frame_w: u32
+    chrome_rows_px: u32
+    viewport_height_bits: u64
+    content_height_bits: u64
+    scroll_y_bits: u64
+    dpr_bits: u64
+    theme: ThemeMode
+    rect: Option<(u32, u32, u32, u32)>
+    pill: Option<ae.raster.Image>
+}
+
+/// One frame's presentation inputs.
+pub struct PresentFrameInput {
+    /// Active tab index; a tab switch forces a full upload.
+    pub active_tab: u64
+    /// Chrome render generation; a bump refreshes the chrome band.
+    pub chrome_gen: u64
+    /// Page render generation; a bump refreshes changed pixels.
+    pub page_gen: u64
+    /// Rendered chrome RGBA8 image.
+    pub chrome: ae.raster.Image
+    /// Rendered page RGBA8 image.
+    pub page: ae.raster.Image
+    /// Device-pixel window width.
+    pub target_w: u32
+    /// Device-pixel page height.
+    pub target_page_h: u32
+    /// Page viewport height in CSS points.
+    pub page_h_pts: u32
+    /// Document content height in CSS points.
+    pub content_height_pts: f64
+    /// Page scroll offset in CSS points.
+    pub scroll_px: (i32, i32)
+    /// Vertical scroll offset in CSS points.
+    pub scroll_y_pts: f64
+    /// Backing scale factor.
+    pub dpr: f64
+    /// Active chrome theme.
+    pub theme: ThemeMode
+    /// Renderer path that produced the page image.
+    pub damage_path: RenderPath
+    /// Device-pixel page damage rectangles for `Incremental`.
+    pub dirty_rects: Vec<DamageRect>
+    /// Context-menu overlay and its window offset.
+    pub context_overlay: Option<(u32, u32, ae.raster.Image)>
+}
+
+/// Persistent opaque BGRA8 window buffer that patches only dirty page
+/// rectangles, caches the overlay scrollbar pill, and skips redundant uploads
+/// when zero window pixels changed.
+pub struct PresentBuffer {
+    /// Opaque BGRA8 backing pixels.
+    pub bgra: Vec<u8>
+    /// Packed BGRA8 patch for the latest sublayer upload.
+    pub patch_scratch: Vec<u8>
+    pub patch_union: Option<(u32, u32, u32, u32)>
+    pub width: u32
+    pub height: u32
+    pub chrome_height: u32
+    surface_valid: bool
+    last_chrome_gen: u64
+    last_page_gen: u64
+    last_tab: u64
+    last_scroll: (i32, i32)
+    had_context_menu: bool
+    scrollbar: Option<CachedScrollbar>
+    scrollbar_drawn_rect: Option<(u32, u32, u32, u32)>
+}
+
+/// Empty buffer with no valid surface.
+priv fn PresentBuffer.new() -> PresentBuffer {
+    PresentBuffer {
+        bgra: Vec.new<u8>()
+        patch_scratch: Vec.new<u8>()
+        patch_union: .None
+        width: 0
+        height: 0
+        chrome_height: 0
+        surface_valid: false
+        last_chrome_gen: 0
+        last_page_gen: 0
+        last_tab: 0
+        last_scroll: (0, 0)
+        had_context_menu: false
+        scrollbar: .None
+        scrollbar_drawn_rect: .None
+    }
+}
+
+/// The pixel rectangle currently occupied by the drawn scrollbar pill.
+priv fn PresentBuffer.scrollbar_drawn_rect(r#self: PresentBuffer) -> Option<(u32, u32, u32, u32)> {
+    r#self.scrollbar_drawn_rect
+}
+
+/// Applies one frame, returning whether the caller can skip, patch, or
+/// must upload the whole backing buffer.
+///
+/// # Errors
+/// Returns a diagnostic when the chrome image width disagrees with the
+/// target window width.
+priv fn PresentBuffer.update(
+    mut r#self: PresentBuffer,
+    input: PresentFrameInput,
+    force_upload: bool,
+) -> Result<PresentOutcome, str> {
+    if input.chrome.width != input.target_w {
+        return .Err(
+            "chrome width ${input.chrome.width} does not match target ${input.target_w}",
+        )
+    }
+    let chrome_h = input.chrome.height
+    let total_h = std.u32.saturating_add(chrome_h, input.target_page_h)
+    let has_menu = match input.context_overlay {
+        .Some(_) => true
+        .None => false
+    }
+
+    let sb_changed = r#self.sync_cached_scrollbar(input, chrome_h)
+
+    let same_surface = r#self.surface_valid
+        && r#self.width == input.target_w
+        && r#self.height == total_h
+        && r#self.chrome_height == chrome_h
+        && r#self.last_tab == input.active_tab
+        && !has_menu
+        && !r#self.had_context_menu
+        && input.page.width == input.target_w
+        && input.page.height == input.target_page_h
+
+    let chrome_changed = input.chrome_gen != r#self.last_chrome_gen
+    let same_scroll = input.scroll_px == r#self.last_scroll
+    let page_same_gen = input.page_gen == r#self.last_page_gen
+    let page_unchanged = same_surface
+        && same_scroll
+        && (page_same_gen || input.damage_path == RenderPath.NoOp)
+    if page_unchanged && !chrome_changed && !sb_changed {
+        r#self.last_page_gen = input.page_gen
+        if force_upload {
+            r#self.patch_union = .None
+            return .Ok(PresentOutcome.Full)
+        }
+        return .Ok(PresentOutcome.Unchanged)
+    }
+
+    let can_dirty_patch = same_surface
+        && same_scroll
+        && (page_same_gen
+            || input.damage_path == RenderPath.NoOp
+            || (input.damage_path == RenderPath.Incremental
+                && !input.dirty_rects.is_empty()))
+
+    if can_dirty_patch {
+        let frame_dirty = r#self.apply_dirty_patch(
+            input,
+            chrome_h,
+            chrome_changed,
+            sb_changed,
+            !page_same_gen,
+        )
+        r#self.last_chrome_gen = input.chrome_gen
+        r#self.last_page_gen = input.page_gen
+        if force_upload {
+            r#self.patch_union = .None
+            return .Ok(PresentOutcome.Full)
+        }
+        let frame_rect = match frame_dirty {
+            .Some(value) => value
+            .None => return .Ok(PresentOutcome.Unchanged),
+        }
+        match r#self.prepare_sublayer_patch(frame_rect, input.dpr) {
+            .Some(patch_rect) => return .Ok(PresentOutcome.Patch(patch_rect))
+            .None => {}
+        }
+        r#self.patch_union = .None
+        return .Ok(PresentOutcome.Full)
+    }
+
+    r#self.write_full_bgra(input, chrome_h, total_h, same_surface, chrome_changed)?
+    r#self.surface_valid = true
+    r#self.patch_union = .None
+    r#self.last_chrome_gen = input.chrome_gen
+    r#self.last_page_gen = input.page_gen
+    r#self.last_tab = input.active_tab
+    r#self.last_scroll = input.scroll_px
+    r#self.had_context_menu = has_menu
+    .Ok(PresentOutcome.Full)
+}
+
+priv fn PresentBuffer.prepare_sublayer_patch(
+    mut r#self: PresentBuffer,
+    frame_rect: (u32, u32, u32, u32),
+    dpr: f64,
+) -> Option<(u32, u32, u32, u32)> {
+    let snap = match integer_dpr_snap(dpr, r#self.width, r#self.height) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let merged = union_rect_opt(r#self.patch_union, frame_rect)
+    let snapped = match snap_rect_to_grid(merged, snap, r#self.width, r#self.height) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let patch_area = snapped.2.to_u64() * snapped.3.to_u64()
+    let full_area = r#self.width.to_u64() * r#self.height.to_u64()
+    // Promote to a full base-layer flush once accumulated patch area
+    // exceeds 25% of the window so the base layer stays fresh.
+    if full_area == 0 || patch_area.saturating_mul(4) > full_area {
+        return .None
+    }
+    pack_bgra_subrect(r#self.bgra.view_of(), r#self.width, snapped, mut r#self.patch_scratch)
+    r#self.patch_union = .Some(snapped)
+    .Some(snapped)
+}
+
+priv fn PresentBuffer.sync_cached_scrollbar(
+    mut r#self: PresentBuffer,
+    input: PresentFrameInput,
+    chrome_h: u32,
+) -> bool {
+    let changed = match r#self.scrollbar {
+        .Some(cached) => {
+            cached.frame_w != input.target_w
+                || cached.chrome_rows_px != chrome_h
+                || cached.viewport_height_bits != input.page_h_pts.to_f64().to_bits()
+                || cached.content_height_bits != input.content_height_pts.to_bits()
+                || cached.scroll_y_bits != input.scroll_y_pts.to_bits()
+                || cached.dpr_bits != input.dpr.to_bits()
+                || cached.theme != input.theme
+        }
+        .None => true
+    }
+    if changed {
+        r#self.scrollbar = .Some(build_cached_scrollbar(
+            input.target_w,
+            chrome_h,
+            input.page_h_pts.to_f64(),
+            input.content_height_pts,
+            input.scroll_y_pts,
+            input.dpr,
+            input.theme,
+        ))
+    }
+    changed
+}
+
+priv fn PresentBuffer.restore_scrollbar_region_from_page(
+    mut r#self: PresentBuffer,
+    input: PresentFrameInput,
+    chrome_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let (ox, oy, ow, oh) = match r#self.scrollbar_drawn_rect.take() {
+        .Some(value) => value
+        .None => return .None
+    }
+    if oy < chrome_h {
+        return .None
+    }
+    let py = oy - chrome_h
+    let rx = std.num.min(ox, input.page.width)
+    let ry = std.num.min(py, input.page.height)
+    let rw = std.num.min(ow, std.u32.saturating_sub(input.page.width, rx))
+    let rh = std.num.min(oh, std.u32.saturating_sub(input.page.height, ry))
+    if rw == 0 || rh == 0 {
+        return .None
+    }
+    rgba_to_bgra_rect(
+        input.page,
+        rx,
+        ry,
+        rw,
+        rh,
+        mut r#self.bgra,
+        r#self.width,
+        rx,
+        chrome_h + ry,
+    )
+    .Some((rx, chrome_h + ry, rw, rh))
+}
+
+priv fn PresentBuffer.apply_dirty_patch(
+    mut r#self: PresentBuffer,
+    input: PresentFrameInput,
+    chrome_h: u32,
+    chrome_changed: bool,
+    sb_changed: bool,
+    page_changed: bool,
+) -> Option<(u32, u32, u32, u32)> {
+    let dirty_bbox: Option<(u32, u32, u32, u32)> = .None
+    if chrome_changed && input.target_w > 0 && chrome_h > 0 {
+        rgba_to_bgra_rect(
+            input.chrome,
+            0,
+            0,
+            input.target_w,
+            chrome_h,
+            mut r#self.bgra,
+            r#self.width,
+            0,
+            0,
+        )
+        dirty_bbox = .Some(union_rect_opt(dirty_bbox, (0, 0, input.target_w, chrome_h)))
+    }
+    let sb_needs_reblend = sb_changed
+    if sb_changed {
+        match r#self.restore_scrollbar_region_from_page(input, chrome_h) {
+            .Some(restored) => {
+                dirty_bbox = .Some(union_rect_opt(dirty_bbox, restored))
+            }
+            .None => {}
+        }
+    }
+    if page_changed && input.damage_path == RenderPath.Incremental {
+        let sb_rect: Option<(u32, u32, u32, u32)> = match r#self.scrollbar_drawn_rect {
+            .Some(value) => .Some(value)
+            .None => match r#self.scrollbar {
+                .Some(cached) => cached.rect
+                .None => .None
+            }
+        }
+        for rect in input.dirty_rects.view_of() {
+            let rx = std.num.min(rect.x, input.page.width)
+            let ry = std.num.min(rect.y, input.page.height)
+            let rw = std.num.min(rect.width, std.u32.saturating_sub(input.page.width, rx))
+            let rh = std.num.min(rect.height, std.u32.saturating_sub(input.page.height, ry))
+            if rw == 0 || rh == 0 {
+                continue
+            }
+            rgba_to_bgra_rect(
+                input.page,
+                rx,
+                ry,
+                rw,
+                rh,
+                mut r#self.bgra,
+                r#self.width,
+                rx,
+                chrome_h + ry,
+            )
+            let win_rect = (rx, chrome_h + ry, rw, rh)
+            dirty_bbox = .Some(union_rect_opt(dirty_bbox, win_rect))
+            match sb_rect {
+                .Some(sr) => {
+                    if rects_overlap(win_rect, sr) {
+                        sb_needs_reblend = true
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if sb_needs_reblend {
+        // Restore any un-patched portion of the translucent scrollbar pill
+        // before re-blending so partial dirty-rect overlaps never
+        // double-blend.
+        match r#self.restore_scrollbar_region_from_page(input, chrome_h) {
+            .Some(restored) => {
+                dirty_bbox = .Some(union_rect_opt(dirty_bbox, restored))
+            }
+            .None => {}
+        }
+        r#self.blend_cached_scrollbar()
+        match r#self.scrollbar_drawn_rect {
+            .Some(drawn) => dirty_bbox = .Some(union_rect_opt(dirty_bbox, drawn))
+            .None => {}
+        }
+    }
+    dirty_bbox
+}
+
+priv fn PresentBuffer.write_full_bgra(
+    mut r#self: PresentBuffer,
+    input: PresentFrameInput,
+    chrome_h: u32,
+    total_h: u32,
+    same_surface: bool,
+    chrome_changed: bool,
+) -> Result<(), str> {
+    let needed_bytes = input.target_w.to_u64()
+        * total_h.to_u64()
+        * 4
+    if r#self.bgra.len() != needed_bytes {
+        let fresh = Vec.filled<u8>(needed_bytes, 0)
+        r#self.bgra = fresh
+    }
+    r#self.width = input.target_w
+    r#self.height = total_h
+    r#self.chrome_height = chrome_h
+
+    if !same_surface || chrome_changed {
+        rgba_to_bgra_rect(
+            input.chrome,
+            0,
+            0,
+            input.target_w,
+            chrome_h,
+            mut r#self.bgra,
+            r#self.width,
+            0,
+            0,
+        )
+    }
+    if input.page.width == input.target_w && input.page.height == input.target_page_h {
+        rgba_to_bgra_rect(
+            input.page,
+            0,
+            0,
+            input.target_w,
+            input.target_page_h,
+            mut r#self.bgra,
+            r#self.width,
+            0,
+            chrome_h,
+        )
+    } else {
+        return .Err(
+            "page image ${input.page.width}x${input.page.height} does not match target ${input.target_w}x${input.target_page_h}",
+        )
+    }
+    r#self.scrollbar_drawn_rect = .None
+    r#self.blend_cached_scrollbar()
+    match input.context_overlay {
+        .Some((ox, oy, overlay)) => {
+            blend_rgba_overlay_onto_bgra(
+                overlay,
+                mut r#self.bgra,
+                r#self.width,
+                r#self.height,
+                ox,
+                oy,
+            )
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn PresentBuffer.blend_cached_scrollbar(mut r#self: PresentBuffer) {
+    let cached = match r#self.scrollbar {
+        .Some(value) => value
+        .None => {
+            r#self.scrollbar_drawn_rect = .None
+            return
+        }
+    }
+    let rect = match cached.rect {
+        .Some(value) => value
+        .None => {
+            r#self.scrollbar_drawn_rect = .None
+            return
+        }
+    }
+    let pill = match cached.pill {
+        .Some(value) => value
+        .None => {
+            r#self.scrollbar_drawn_rect = .None
+            return
+        }
+    }
+    blend_rgba_overlay_onto_bgra(
+        pill,
+        mut r#self.bgra,
+        r#self.width,
+        r#self.height,
+        rect.0,
+        rect.1,
+    )
+    r#self.scrollbar_drawn_rect = cached.rect
+}
+priv fn rects_overlap(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
+    let a_r = std.u32.saturating_add(a.0, a.2)
+    let a_b = std.u32.saturating_add(a.1, a.3)
+    let b_r = std.u32.saturating_add(b.0, b.2)
+    let b_b = std.u32.saturating_add(b.1, b.3)
+    a.0 < b_r && b.0 < a_r && a.1 < b_b && b.1 < a_b
+}
+
+priv fn union_rect_opt(
+    existing: Option<(u32, u32, u32, u32)>,
+    next: (u32, u32, u32, u32),
+) -> (u32, u32, u32, u32) {
+    let prev = match existing {
+        .Some(value) => value
+        .None => return next
+    }
+    let x0 = std.num.min(prev.0, next.0)
+    let y0 = std.num.min(prev.1, next.1)
+    let prev_r = std.u32.saturating_add(prev.0, prev.2)
+    let next_r = std.u32.saturating_add(next.0, next.2)
+    let prev_b = std.u32.saturating_add(prev.1, prev.3)
+    let next_b = std.u32.saturating_add(next.1, next.3)
+    let x1 = std.num.max(prev_r, next_r)
+    let y1 = std.num.max(prev_b, next_b)
+    (x0, y0, std.u32.saturating_sub(x1, x0), std.u32.saturating_sub(y1, y0))
+}
+
+priv fn integer_dpr_snap(dpr: f64, width: u32, height: u32) -> Option<u32> {
+    if !std.f64.is_finite(dpr) {
+        return .None
+    }
+    let rounded = std.f64.round(dpr)
+    if std.f64.abs(dpr - rounded) > 1e-6 || rounded < 1.0 || rounded > 3.0 {
+        return .None
+    }
+    let snap = rounded.to_u32()
+    if snap == 0 {
+        return .None
+    }
+    if width % snap == 0 && height % snap == 0 {
+        .Some(snap)
+    } else {
+        .None
+    }
+}
+
+priv fn snap_rect_to_grid(
+    rect: (u32, u32, u32, u32),
+    snap: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let x0 = (std.num.min(rect.0, max_w) / snap) * snap
+    let y0 = (std.num.min(rect.1, max_h) / snap) * snap
+    let right = std.num.min(std.u32.saturating_add(rect.0, rect.2), max_w)
+    let bottom = std.num.min(std.u32.saturating_add(rect.1, rect.3), max_h)
+    let x1 = std.num.min(div_ceil_u32(right, snap) * snap, max_w)
+    let y1 = std.num.min(div_ceil_u32(bottom, snap) * snap, max_h)
+    let w = std.u32.saturating_sub(x1, x0)
+    let h = std.u32.saturating_sub(y1, y0)
+    if w > 0 && h > 0 {
+        .Some((x0, y0, w, h))
+    } else {
+        .None
+    }
+}
+
+priv fn div_ceil_u32(value: u32, divisor: u32) -> u32 {
+    if divisor == 0 {
+        return value
+    }
+    let sum = std.u32.saturating_add(value, divisor - 1)
+    sum / divisor
+}
+
+priv fn pack_bgra_subrect(
+    src_bgra: [u8],
+    src_width: u32,
+    rect: (u32, u32, u32, u32),
+    mut dst: Vec<u8>,
+) {
+    let (rx, ry, rw, rh) = rect
+    let src_stride = src_width.to_u64() * 4
+    let row_bytes = rw.to_u64() * 4
+    let total_bytes = row_bytes * rh.to_u64()
+    let fresh = Vec.filled<u8>(total_bytes, 0)
+    dst = fresh
+    let x_off = rx.to_u64() * 4
+    let row: u64 = 0
+    while row < rh.to_u64() {
+        let s_off = (ry.to_u64() + row) * src_stride + x_off
+        let d_off = row * row_bytes
+        if s_off + row_bytes > src_bgra.len() || d_off + row_bytes > dst.len() {
+            break
+        }
+        let r: u64 = 0
+        while r < row_bytes {
+            dst[d_off + r] = src_bgra[s_off + r]
+            r += 1
+        }
+        row += 1
+    }
+}
+
+priv fn rgba_to_bgra_rect(
+    src: ae.raster.Image,
+    src_x: u32,
+    src_y: u32,
+    width: u32,
+    height: u32,
+    mut dst_bgra: Vec<u8>,
+    dst_stride_px: u32,
+    dst_x: u32,
+    dst_y: u32,
+) {
+    let src_stride = src.width.to_u64() * 4
+    let dst_stride = dst_stride_px.to_u64() * 4
+    let sx = src_x.to_u64() * 4
+    let dx = dst_x.to_u64() * 4
+    let row_bytes = width.to_u64() * 4
+    let row: u64 = 0
+    while row < height.to_u64() {
+        let sy = src_y.to_u64() + row
+        let dy = dst_y.to_u64() + row
+        let s_off = sy * src_stride + sx
+        let d_off = dy * dst_stride + dx
+        if s_off + row_bytes > src.pixels.len()
+            || d_off + row_bytes > dst_bgra.len()
+        {
+            break
+        }
+        let px: u64 = 0
+        while px < width.to_u64() {
+            let s = s_off + px * 4
+            let d = d_off + px * 4
+            let s_u = s
+            let d_u = d
+            dst_bgra[d_u] = src.pixels[s_u + 2]
+            dst_bgra[d_u + 1] = src.pixels[s_u + 1]
+            dst_bgra[d_u + 2] = src.pixels[s_u]
+            dst_bgra[d_u + 3] = 255
+            px += 1
+        }
+        row += 1
+    }
+}
+
+priv fn blend_rgba_overlay_onto_bgra(
+    overlay: ae.raster.Image,
+    mut dst_bgra: Vec<u8>,
+    dst_w: u32,
+    dst_h: u32,
+    offset_x: u32,
+    offset_y: u32,
+) {
+    let dst_stride = dst_w.to_u64() * 4
+    let ov_stride = overlay.width.to_u64() * 4
+    let max_x = std.num.min(std.u32.saturating_sub(dst_w, offset_x), overlay.width)
+    let max_y = std.num.min(std.u32.saturating_sub(dst_h, offset_y), overlay.height)
+    let row: u64 = 0
+    while row < max_y.to_u64() {
+        let s_off = row * ov_stride
+        let d_off = (offset_y.to_u64() + row) * dst_stride + offset_x.to_u64() * 4
+        if s_off + max_x.to_u64() * 4 > overlay.pixels.len()
+            || d_off + max_x.to_u64() * 4 > dst_bgra.len()
+        {
+            break
+        }
+        let col: u64 = 0
+        while col < max_x.to_u64() {
+            let s = s_off + col * 4
+            let d = d_off + col * 4
+            let a = overlay.pixels[s + 3].to_u32()
+            if a != 0 {
+                if a == 255 {
+                    dst_bgra[d] = overlay.pixels[s + 2]
+                    dst_bgra[d + 1] = overlay.pixels[s + 1]
+                    dst_bgra[d + 2] = overlay.pixels[s]
+                    dst_bgra[d + 3] = 255
+                } else {
+                    let inv = 255 - a
+                    let ch: u64 = 0
+                    while ch < 3 {
+                        let source_channel = if ch == 0 {
+                            overlay.pixels[s + 2]
+                        } else if ch == 1 {
+                            overlay.pixels[s + 1]
+                        } else {
+                            overlay.pixels[s]
+                        }
+                        let dest_channel = dst_bgra[d + ch]
+                        let out = (source_channel.to_u32() * a
+                            + dest_channel.to_u32() * inv
+                            + 127)
+                            / 255
+                        dst_bgra[d + ch] = out.to_u8()
+                        ch += 1
+                    }
+                    dst_bgra[d + 3] = 255
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+}
+
+priv fn build_cached_scrollbar(
+    frame_w: u32,
+    chrome_rows_px: u32,
+    viewport_height_pts: f64,
+    content_height_pts: f64,
+    scroll_y_pts: f64,
+    dpr: f64,
+    theme: ThemeMode,
+) -> CachedScrollbar {
+    let thumb = scrollbar_thumb(viewport_height_pts, content_height_pts, scroll_y_pts)
+    let (thumb_top, thumb_height) = match thumb {
+        .Some(value) => value
+        .None => {
+            return CachedScrollbar {
+                frame_w: frame_w
+                chrome_rows_px: chrome_rows_px
+                viewport_height_bits: viewport_height_pts.to_bits()
+                content_height_bits: content_height_pts.to_bits()
+                scroll_y_bits: scroll_y_pts.to_bits()
+                dpr_bits: dpr.to_bits()
+                theme: theme
+                rect: .None
+                pill: .None
+            }
+        }
+    }
+    let dpr_f: f32 = if std.f64.is_finite(dpr) && dpr >= 1.0 {
+        dpr.to_f32()
+    } else {
+        1.0
+    }
+    let bar_w = 6.0 * dpr_f
+    let right_pad = 3.0 * dpr_f
+    let x = std.f32.max(frame_w.to_f32() - bar_w - right_pad, 0.0)
+    let y = chrome_rows_px.to_f32() + thumb_top.to_f32() * dpr_f
+    let h = std.f32.max(thumb_height.to_f32() * dpr_f, 16.0 * dpr_f)
+    let color: [u8; 4] = match theme {
+        ThemeMode.Light => [24, 24, 27, 92]
+        ThemeMode.Dark => [244, 244, 245, 96]
+    }
+    let rx = std.f32.floor(std.f32.max(x, 0.0)).to_u32()
+    let ry = std.f32.floor(std.f32.max(y, 0.0)).to_u32()
+    let rw = std.num.max(
+        std.u32.saturating_sub(
+            std.u32.saturating_add(std.f32.ceil(x + bar_w).to_u32(), 1),
+            rx,
+        ),
+        1,
+    )
+    let rh = std.num.max(
+        std.u32.saturating_sub(
+            std.u32.saturating_add(std.f32.ceil(y + h).to_u32(), 1),
+            ry,
+        ),
+        1,
+    )
+    let pill_len = rw.to_u64() * rh.to_u64() * 4
+    let pixels = Vec.filled<u8>(pill_len, 0)
+    let pill = match ae.raster.Image.new(rw, rh, move pixels) {
+        .Ok(value) => value
+        .Err(_) => {
+            return CachedScrollbar {
+                frame_w: frame_w
+                chrome_rows_px: chrome_rows_px
+                viewport_height_bits: viewport_height_pts.to_bits()
+                content_height_bits: content_height_pts.to_bits()
+                scroll_y_bits: scroll_y_pts.to_bits()
+                dpr_bits: dpr.to_bits()
+                theme: theme
+                rect: .None
+                pill: .None
+            }
+        }
+    }
+    let px = rw
+    let py = rh
+    draw_rounded_pill(
+        mut pill,
+        x - rx.to_f32(),
+        y - ry.to_f32(),
+        bar_w,
+        h,
+        bar_w * 0.5,
+        color,
+    )
+    CachedScrollbar {
+        frame_w: frame_w
+        chrome_rows_px: chrome_rows_px
+        viewport_height_bits: viewport_height_pts.to_bits()
+        content_height_bits: content_height_pts.to_bits()
+        scroll_y_bits: scroll_y_pts.to_bits()
+        dpr_bits: dpr.to_bits()
+        theme: theme
+        rect: .Some((rx, ry, px, py))
+        pill: .Some(pill)
+    }
+}
+
+priv fn present_test_solid(
+    width: u32,
+    height: u32,
+    color: [u8; 4],
+) -> Result<ae.raster.Image, str> {
+    let pixels = Vec.new<u8>()
+    let count = width * height
+    let index: u32 = 0
+    while index < count {
+        pixels.push_byte(color[0])
+        pixels.push_byte(color[1])
+        pixels.push_byte(color[2])
+        pixels.push_byte(color[3])
+        index += 1
+    }
+    match ae.raster.Image.new(width, height, move pixels) {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(std.text.show(error))
+    }
+}
+
+priv fn present_test_input(
+    chrome_gen: u64,
+    page_gen: u64,
+    move chrome: ae.raster.Image,
+    move page: ae.raster.Image,
+    damage_path: RenderPath,
+    move dirty_rects: Vec<DamageRect>,
+) -> PresentFrameInput {
+    PresentFrameInput {
+        active_tab: 0
+        chrome_gen: chrome_gen
+        page_gen: page_gen
+        chrome: chrome
+        page: page
+        target_w: 80
+        target_page_h: 120
+        page_h_pts: 60
+        content_height_pts: 240.0
+        scroll_px: (0, 0)
+        scroll_y_pts: 0.0
+        dpr: 2.0
+        theme: ThemeMode.Light
+        damage_path: damage_path
+        dirty_rects: dirty_rects
+        context_overlay: .None
+    }
+}
+
+test "present buffer patches dirty rects and skips noop" {
+    let chrome = test_unwrap(move present_test_solid(80, CHROME_HEIGHT_PX * 2, [200, 100, 50, 255]))?
+    let chrome_updated = test_unwrap(move present_test_solid(80, CHROME_HEIGHT_PX * 2, [20, 40, 60, 255]))?
+    let page = test_unwrap(move present_test_solid(80, 120, [220, 220, 220, 255]))?
+    let mut_page = page.clone()
+    let buf = PresentBuffer.new()
+    let first_path = RenderPath.FullFallback(FallbackReason.FirstFrame)
+    let empty: Vec<DamageRect> = []
+    let first = test_unwrap(buf.update(
+        present_test_input(1, 1, chrome.clone(), page.clone(), first_path, empty),
+        false,
+    ))?
+    assert first == PresentOutcome.Full
+    assert buf.bgra[0] == 50
+    assert buf.bgra[1] == 100
+    assert buf.bgra[2] == 200
+    assert buf.bgra[3] == 255
+    // Repeat identical NoOp frame skips upload cleanly.
+    let empty2: Vec<DamageRect> = []
+    let repeat = test_unwrap(buf.update(
+        present_test_input(1, 2, chrome.clone(), page.clone(), RenderPath.NoOp, empty2),
+        false,
+    ))?
+    assert repeat == PresentOutcome.Unchanged
+    // Localized dirty rect returns a DPR-snapped sublayer Patch rather than
+    // uploading the full window backing buffer.
+    let px_off = (10 * 80 + 12) * 4
+    mut_page.pixels[px_off] = 240
+    mut_page.pixels[px_off + 1] = 180
+    mut_page.pixels[px_off + 2] = 90
+    mut_page.pixels[px_off + 3] = 255
+    let dirty = Vec.new<DamageRect>()
+    dirty.push(DamageRect { x: 12, y: 10, width: 1, height: 1 })
+    let patch_outcome = test_unwrap(buf.update(
+        present_test_input(1, 3, chrome.clone(), mut_page.clone(), RenderPath.Incremental, move dirty),
+        false,
+    ))?
+    assert patch_outcome == PresentOutcome.Patch((12, CHROME_HEIGHT_PX * 2 + 10, 2, 2))
+    // Packed patch_scratch top-left pixel is the mutated BGRA8 pixel.
+    assert buf.patch_scratch[0] == 90
+    assert buf.patch_scratch[1] == 180
+    assert buf.patch_scratch[2] == 240
+    assert buf.patch_scratch[3] == 255
+    let dst_off = (CHROME_HEIGHT_PX * 2 + 10).to_u64() * 80 + 12
+    let dst = dst_off * 4
+    assert buf.bgra[dst] == 90
+    assert buf.bgra[dst + 1] == 180
+    assert buf.bgra[dst + 2] == 240
+    // Bumping chrome_gen covers the full chrome band (>25% of this tiny
+    // test surface) and cleanly promotes to a Full upload.
+    let empty3: Vec<DamageRect> = []
+    let promoted = test_unwrap(buf.update(
+        present_test_input(2, 4, chrome_updated.clone(), mut_page.clone(), RenderPath.NoOp, empty3),
+        false,
+    ))?
+    assert promoted == PresentOutcome.Full
+    assert buf.bgra[0] == 60
+    assert buf.bgra[1] == 40
+    assert buf.bgra[2] == 20
+    assert buf.patch_union.is_none()
+}
+
+test "present buffer partial scrollbar overlap never double blends" {
+    let chrome = test_unwrap(move present_test_solid(80, CHROME_HEIGHT_PX * 2, [200, 100, 50, 255]))?
+    let page = test_unwrap(move present_test_solid(80, 120, [220, 220, 220, 255]))?
+    let buf = PresentBuffer.new()
+    let first_path = RenderPath.FullFallback(FallbackReason.FirstFrame)
+    let empty: Vec<DamageRect> = []
+    assert test_unwrap(buf.update(
+        present_test_input(1, 1, chrome.clone(), page.clone(), first_path, empty),
+        false,
+    ))? == PresentOutcome.Full
+    let initial_bgra = buf.bgra.clone()
+    let (sx, sy, sw, sh) = match buf.scrollbar_drawn_rect() {
+        .Some(value) => value
+        .None => {
+            assert false
+            return
+        }
+    }
+    let partial_dirty = Vec.new<DamageRect>()
+    partial_dirty.push(DamageRect {
+        x: sx
+        y: std.u32.saturating_sub(sy, CHROME_HEIGHT_PX * 2)
+        width: sw
+        height: std.num.max(sh / 2, 1)
+    })
+    let frame_gen: u64 = 2
+    while frame_gen <= 5 {
+        let outcome = test_unwrap(buf.update(
+            present_test_input(
+                1,
+                frame_gen,
+                chrome.clone(),
+                page.clone(),
+                RenderPath.Incremental,
+                partial_dirty.clone(),
+            ),
+            false,
+        ))?
+        assert outcome != PresentOutcome.Unchanged
+        assert buf.bgra == initial_bgra
+        frame_gen += 1
+    }
+}

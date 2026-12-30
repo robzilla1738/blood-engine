@@ -231,3 +231,65 @@ Ported the next feasible pure/model slice from upstream `ae-shell` into Blood
   compositor, hit-test scene cache, and `PresentBuffer` sublayer patch state
   machine remain unported.
 - **Live WindowServer tests / Linux Wayland/headless changes**: not ported.
+
+## T201 upstream deltas (80d9660b)
+
+Ported the next feasible pure/planning slice from upstream `ae-shell` into
+Blood (no Rust tree changes, no unsafe/stubs/trait objects):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| `interactive/tests.rs` split helpers (9 unique new cases; printable-key tests already covered by `interactive/mod.blood`) | `interactive/tab.blood`, `interactive/query.blood`, `interactive/scripts.blood`, `interactive/navigation.blood` | `ChildFramePixels.answers`/`count_non_background`, `PendingKind` labels/retry policy, `PendingRequest`, `DiagnosticsSource.label`; `HitTargetInfo` + `dom_hit_from`; `PRELOADED_FALLBACK_BUDGET`, `resolve_module_specifier`, `is_same_site_url` (PSL via `ae-url`), `confined_local_path`; `resolve_click_navigation`/`resolve_pending_location_navigation`; extended `ClickNavigation` with `NewTab`/`Fragment` and added `InteractiveBrowser.navigate_fragment`; extended `DomHit` with `dom_id`/`href`. 9 upstream tests ported. |
+| `interactive/broker.rs` local-document slice (2 of 3 tests) | `broker.blood` | Host-side local-file subresource broker: `<link rel=stylesheet>` inlining with CSS `url()` data-URL rewriting, classic/module script inlining, ES module import map of `data:` URLs, `<img src>` data-URL rewriting, runtime `fetch`/`appendChild` shim, doctype-safe runtime insertion, strict `base_dir` confinement (cross-scheme/outside/uppercase `FILE:` refusal), 4 MiB resource cap, MIME-by-extension, base64 data URLs. 2 upstream tests ported (inline stylesheet/script/module/image; refuse local reads outside document context). HTTP/HTTPS MIME-content-type brokering (upstream third test with a local TCP server) remains unported. |
+| `perf_lab_cmd.rs` (1 test + extra protocol test) | `perf_lab_cmd.blood` | `LabArgs`/`HoldCommand`, `parse_lab_args`, `parse_hold_command`, deterministic tab URL/seed and partition assignment, `parse_eval_u64`, all protocol line formatters (`first-frame`, `tab-ready`, `ready`, `grown`, `checked`, `leaked`, `exit`), tinted last-paragraph visibility predicate; upstream argument test ported plus a protocol/partition test. Live headless kernel runner not wired into CLI yet. |
+| `tests/browser_kernel_sharing.rs` sharing harness (1 test) | `kernel_sharing.blood` | Shared-kernel tab assignment over `ae.kernel.BrowserKernel` v6 API: 20 tabs across five sites, same-site process sharing, distinct-site process separation, zero sync spawns, 15 site reuses, spare-pool warm/trim under moderate memory pressure; upstream sharing invariants ported as one shell-level test using `in_process_ipc`. Live `InteractiveBrowser` 20-tab JS-realm/shutdown portion remains gated on shared-kernel shell wiring. |
+| `window_ui.rs` `PresentBuffer` sublayer patch state machine (2 tests) | `present_buffer.blood` | Persistent opaque BGRA8 buffer, cached overlay-scrollbar pill (`scrollbar_thumb` + `draw_rounded_pill`), DPR-grid snap, sublayer patch packing, 25% full-flush promotion, NoOp skip, partial dirty-rect scrollbar restore/re-blend, chromegen/tab/scroll/context-menu invalidation; 2 upstream `present_buffer_*` tests ported. Not yet wired into the live window pump, which still presents RGBA frames. |
+| `viewport_renderer.rs` retained incremental planning + extra optimizer test (4 tests) | `viewport_renderer.blood` | `PixelRect.from_device_rect`; `BackdropRegion`/`DirtyEntry`/`RetainedSceneUnit`; `collect_backdrop_regions`, paint-order-aware `expand_dirty_for_backdrops` fixpoint, `append_diff_dirty_rects` prefix/suffix scene diff, `has_later_backdrop_or_unbounded` sprite fallback eligibility, `is_pure_translation`, `blit_shifted_pixels`, `copy_patch_into`; upstream `non_rounded_paths_remain_untouched_by_optimizer` test ported plus backdrop-expansion, scene-diff and blit/patch tests. Retained `ViewportRenderer` scene cache, full sprite compositor, hit-test scene cache and live `CachedViewport` remain unported. |
+| `main.rs` window flags/sandbox gate (1 test + extended args test) | `main.blood` | `WindowThemeArg`, `WindowArgs` width/height/theme/script/profile-dir/allow-unsandboxed-web, `-psn_` handling, `ALLOW_UNSANDBOXED_WEB_FLAG`, `check_web_sandbox_gate`, `is_web_target`; upstream `web_navigation_requires_flag_when_sandbox_not_enforced` test ported and window-args test extended. CLI still rejects empty window args (Blood opens an explicit file) and does not yet execute `--script`/theme/profile-dir/URL targets. |
+
+### Test count after T201
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes across `src/` and `tests/`.
+- Blood `ae-shell`: **109** active tests, all passing (88 preserved + 21
+  new: interactive split helpers 9, broker 2, perf_lab 2, kernel sharing 1,
+  PresentBuffer 2, viewport planning/optimizer 4, main sandbox gate 1).
+  No existing test was removed; the two printable-key cases are not duplicated
+  because they were already ported in `interactive/mod.blood`.
+
+### Remaining gaps after T201
+
+- **broker network path**: `broker.blood` brokers local `file:` documents only;
+  HTTP/HTTPS subresource brokering, content-type/destination MIME negotiation,
+  `ScriptCache` sharing and the third upstream broker test with a local TCP
+  MIME server are not ported.
+- **Live perf-lab runner**: `perf_lab_cmd.blood` has the full argument/protocol
+  model and tests, but `main` does not yet route `perf-lab` to a live headless
+  multi-tab kernel runner with streaming stdout and hold-mode stdin loop.
+- **Shared-kernel shell sessions**: `kernel_sharing.blood` validates the
+  `ae-kernel` `BrowserKernel` sharing invariants; Blood `InteractiveBrowser`
+  still owns one `IsolatedSession`, so opening live tabs over a shared kernel
+  (JS realm isolation and per-tab shutdown from upstream's test) remains
+  unported.
+- **Live PresentBuffer/window pump wiring**: `present_buffer.blood` is a tested
+  model; `window_ui.blood` still presents RGBA frames through
+  `ae.appkit.Window.present_rgba` rather than BGRA patch uploads. Retained
+  viewport scene cache/sprite/backdrop/dirty-chunk presentation and hit-test
+  scene cache are planned but not wired into `window_ui`.
+- **Browser WebDriver shell adapter**: still deferred to T193 `ae-devtools`;
+  shell-side hooks are not exposed in this slice.
+- **Interactive kernel-request input/navigation/query/tab APIs**: Blood's
+  interactive session keeps its shadow-document APIs; the upstream child
+  request queue/retry/input pointer/IME/caret/CSSOM-query methods above the
+  split pure models remain unported.
+- **CLI live window flags/script**: `--script`, `--theme`, `--width/height`,
+  `--profile-dir`, URL window targets and `--allow-unsandboxed-web` are parsed
+  and gated but not executed by `window_ui_run`.
+- **Live WindowServer / Linux Wayland smoke**: platform-gated smoke tests and
+  Wayland native event loop deltas remain unported.
+
+## T201 verification
+
+- `blood check crates/ae-shell` — ok
+- `blood test crates/ae-shell --timeout 120` — 109 picked / 109 passed / 0 failed / 0 skipped / 0 refused
+- `blood lint crates/ae-shell` — exit 0 (0 warnings; advice-only needless-clone findings remain in legacy helpers)
+- `blood check` (workspace) — ok
