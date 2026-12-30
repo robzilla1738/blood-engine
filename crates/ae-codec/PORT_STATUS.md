@@ -9,15 +9,29 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   (1/2/4/8/16-bit), RGB (8/16-bit), indexed (1/2/4/8-bit), grayscale+alpha
   (8/16-bit), and RGBA (8/16-bit) images. 16-bit samples expand to RGBA8 using
   the high byte; `tRNS` compares native precision. Filters use per-pass `bpp`.
-  Unknown critical chunks remain typed errors; ancillary chunks other than
-  `tRNS` are CRC-checked and ignored.
+  `eXIf` chunks expose Exif orientation through `extract_exif_orientation` and
+  are applied in `decode_png`/`decode_image` (1-8, with or without a leading
+  `Exif\0\0` prefix). `iCCP` profiles are inflated by `extract_icc_profile` and
+  feed `parse_icc_profile`. Unknown critical chunks remain typed errors;
+  other ancillary chunks are CRC-checked and ignored. APNG frames and non-tag
+  Exif payloads are not decoded.
 - **JPEG:** baseline, progressive, and lossless Huffman 8/12-bit frames, Exif
   orientation 1-8, APP2 `ICC_PROFILE` reassembly, and public
   `extract_exif_orientation` / `exif_orientation_inverse`. CMYK/YCCK,
   arithmetic-coded, and hierarchical frames remain typed `Unsupported` (matches
   the Rust reference).
-- **GIF:** first frame on a transparent logical screen (matches the Rust
-  reference).
+- **GIF:** first-frame decoding through `decode_image` remains unchanged.
+  Added a public animated decoding API: `gif_decode_animation` returning
+  `GifAnimation` with `next_frame`/`frame_at`/`reset`, per-frame `GifFrame`
+  metadata (`left`/`top`/`width`/`height`, `delay_ms`, `delay_cs`,
+  `disposal_method`, `transparent_index`), logical-screen metadata (`width`,
+  `height`, `canvas_width`, `canvas_height`, `frame_count`, `loop_count`,
+  `is_animated`), transparent-canvas compositing with inter-frame
+  transparency, local/global color tables, disposal methods 0/1 (keep), 2
+  (restore to transparent background), and 3 (restore previous), and still
+  GIFs exposed as one-frame animations. Reserved disposal values 4-7 are
+  treated as keep; Plain Text extensions are skipped; the logical-screen
+  background color index is not painted.
 - **WebP:** lossy VP8, lossless VP8L, extended ALPH (raw/lossless, all
   filters), extended `ICCP` extraction through `extract_icc_profile`, Exif
   orientation 1-8 applied in `decode_image`/`webp_decode_webp` (including
@@ -28,15 +42,23 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   `alpha_blend`, `dispose_background`), animation metadata (`width`, `height`,
   `canvas_width`, `canvas_height`, `frame_count`, `loop_count`,
   `background_rgba`, `orientation`, `is_animated`), source-over alpha blending,
-  background disposal, and still images exposed as one-frame animations.
+  background disposal, and still images exposed as one-frame animations. ANIM
+  background color fill remains opt-in (`set_background_fill` /
+  `background_fill_enabled`) because the specification treats it as a hint and
+  the default stays transparent black.
 - **Inflate:** bounded zlib/gzip/raw HTTP deflate (ported).
 - **ICC:** matrix RGB display profile parsing/mapping (ported; other classes
   and color spaces remain typed `Unsupported`).
 
 ## Tests
 
-- 49 tests: all 32 Rust reference tests plus generated-fixture coverage for
-  animated WebP blending/disposal/iteration, lossy animation frames, WebP ICCP
-  and Exif orientation, Exif metadata/inverse helpers, PNG 16-bit samples and
-  `tRNS`, sub-byte grayscale, and Adam7 8-bit/16-bit decoding.
+- 57 tests: all 32 Rust reference tests plus generated-fixture coverage for
+  animated WebP blending/disposal/iteration and optional ANIM background fill,
+  lossy animation frames, WebP ICCP and Exif orientation, Exif metadata/inverse
+  helpers, PNG 16-bit samples and `tRNS`, sub-byte grayscale, Adam7 8-bit/16-bit
+  decoding, PNG eXIf orientation application/extraction, PNG iCCP extraction
+  with `parse_icc_profile`, and programmatically generated GIF animation
+  fixtures covering two-frame compositing, loop metadata, inter-frame
+  transparency, local/global palettes, disposal methods, still GIFs, and
+  truncated/malformed streams.
 - Fixtures are embedded hex or built in tests; no external files are read.
