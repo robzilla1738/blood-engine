@@ -23,7 +23,7 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 | `exec/console.rs` | `exec/console.blood`, `native.blood` | Formatters, `ConsoleLevel`, `ConsoleRecord`, `ConsoleHost`; `console.log/info/warn/error/debug/assert/count/countReset/time/timeLog/timeEnd/trace` format and capture records in `Interp.console_records`, drained by `Realm.take_console_records` / `Realm.console_records`; trait-object sink delivery remains impossible in Blood 0.0.26 |
 | `exec/fetch_api.rs` | `exec/fetch_api.blood`, `exec/fetch_objects.blood` | `HostFetchRequest`, `HostFetchResponse`, `FetchHost`, `HeaderList` ported; arena `Headers` (case-insensitive, sorted combined iteration, validation, forEach/entries/keys/values/size), `Request` (URL/method/headers/body/mode/credentials/redirect/referrer/integrity/keepalive/signal, clone, body mixin), `Response` (status/statusText/ok/type/url/headers/body/clone/body mixin, `Response.json/error/redirect`), Blob/File body integration with lazy `ReadableStream` bodies, and `fetch()` over `HostFetchRequest`/`HostFetchResponse` via `Realm.set_fetch_handler(fn(...))`; trait-object `FetchHost` delivery remains impossible in Blood 0.0.26 |
 | Streams (`exec/streams_blob.rs` / Rust VM stream runtime) | `exec/streams.blood` | Pure-arena `ReadableStream`, `WritableStream`, `TransformStream`, default controllers/readers/writers, hidden state, queuing strategies (highWaterMark/size), enqueue/close/error, reader read/cancel/releaseLock/closed, writer write/close/abort/releaseLock/ready/closed/desiredSize, internal promise serialization, `pipeTo`/`pipeThrough`, `tee`, `values`/async iteration, and transform start/transform/flush wiring; byte streams (`type: "bytes"`), `ReadableByteStreamController`, `ReadableStreamBYOBReader`, `ReadableStreamBYOBRequest` (`view`/`respond`/`respondWithNewView`), BYOB view filling/partial reads, and writable `size`-based backpressure (`ready`/`desiredSize`) are implemented; some exotic byte-stream/tee/pipe edge cases remain simplified |
-| Web Animations / EventTarget / window scaffolding | `exec/platform_objects.blood` | Arena `DocumentTimeline`/`AnimationTimeline`, `KeyframeEffect` (keyframe normalization/offsets/easing, timing options, getTiming/getComputedTiming/getKeyframes/setKeyframes/updateTiming), `Animation` (play/pause/cancel/finish/reverse/updatePlaybackRate, currentTime/startTime/playbackRate/playState/pending/effect/timeline/ready/finished/onfinish/oncancel), `EventTarget` (`addEventListener`/`removeEventListener`/`dispatchEvent`, once/object handleEvent/capture/stop/preventDefault), and `window`/`self`/`frames` aliases with EventTarget methods on `globalThis`; `Element.animate` constructs `KeyframeEffect`/`Animation` and samples numeric/px/colour interpolation into inline style as `currentTime` advances, and `Element.getAnimations({ subtree })` reports live animations; shell cascade and transition/animation events remain gaps |
+| Web Animations / EventTarget / window scaffolding | `exec/platform_objects.blood` | Arena `DocumentTimeline`/`AnimationTimeline`, `KeyframeEffect` (sequence and property-indexed keyframe normalization/offsets/easing, timing options, getTiming/getComputedTiming/getKeyframes/setKeyframes/updateTiming), `Animation` (play/pause/cancel/finish/reverse/updatePlaybackRate, currentTime/startTime/playbackRate/playState/pending/effect/timeline/ready/finished/onfinish/oncancel), `EventTarget` (`addEventListener`/`removeEventListener`/`dispatchEvent`, once/object handleEvent/capture/stop/preventDefault), and `window`/`self`/`frames` aliases with EventTarget methods on `globalThis`; `Element.animate` constructs `KeyframeEffect`/`Animation`, evaluates easing functions, samples numeric/px/colour interpolation into inline style, samples `listStyleImage`/`display` into animation-owned cascade state without mutating attributes, and `Element.getAnimations({ subtree })` reports live animations; shell cascade export for the sampled properties and transition/animation events remain gaps |
 | `exec/timers.rs` | `exec/timers.blood` | `TimerOutcome`, pump limit, delay conversions ported; timer queue + `Realm.run_due_timers`/`next_timer_deadline` implemented in `exec.blood` |
 | `exec/dom_event.rs` | `exec/dom_event.blood` | `HostMouseEvent` and type-name mapping ported; DOM event dispatch (`Event`, subclasses, capture/bubble, trusted host events) implemented in `exec/dom_events.blood` and `Realm.dom_fire_host_event`/`dom_fire_host_mouse_event` |
 | DOM platform wrappers (`exec/dom_*.rs`, `exec/css_style.rs`, `exec/custom_elements.rs`, `exec/dom_nodes_interfaces.rs`) | `exec/dom_state.blood`, `dom_api.blood`, `dom_selectors.blood`, `dom_events.blood`, `dom_css.blood`, `dom_ranges.blood`, `dom_canvas.blood`, `dom_dispatch.blood` | Arena-owned DOM tree plus script wrappers installed by `Interp.install_dom_platform`: Node/Document/Element/Text/Comment/DocumentFragment/DocumentType/Attr/ShadowRoot, selectors, MutationObserver microtasks, events, form controls/validation, CSSStyleDeclaration/StyleSheetList/CSSStyleSheet/CSSRule, Range/Selection, canvas 2D pixels + `CanvasRenderingContext2D`, DOMParser/XMLSerializer, FileReader shell, customElements registry with scripted `new` construction, definition upgrades, `observedAttributes` and connected/disconnected/attributeChanged callbacks, `DOMRectReadOnly`/`DOMRect` constructors/fromRect/accessors/toJSON and branded `getBoundingClientRect()`, `NodeFilter`/`TreeWalker`/`NodeIterator` wrappers, named window properties, and snapshot sync hooks. Covered by 11 `dom_tests.blood` tests, runtime `dom_sync_tests.blood`, and T96 follow-up DOM tests |
@@ -169,9 +169,10 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 - **Web Animations/EventTarget/window**: `AnimationTimeline`/`DocumentTimeline`,
   `KeyframeEffect` timing/keyframe APIs, `Animation` playback/timing/ready/
   finished/events, `Element.animate`/`Element.getAnimations({ subtree })` with
-  inline-style interpolation sampling, pure-arena `EventTarget` with
-  listeners/once/object handleEvent, and `window`/`self`/`frames` aliases with
-  EventTarget methods on `globalThis`.
+  inline-style interpolation and animation-owned `listStyleImage`/`display`
+  cascade sampling, pure-arena `EventTarget` with listeners/once/object
+  handleEvent, and `window`/`self`/`frames` aliases with EventTarget methods on
+  `globalThis`.
 - **Smaller platform objects**: `Array[Symbol.species]` getter; `WeakRef`
   target validation/deref and `FinalizationRegistry` register/unregister with
   weak-holdable target/token validation; `Realm.collect_minor`/`collect_major`
@@ -279,12 +280,15 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   `TreeWalker`/`NodeIterator`, `DOMRect`/`DOMRectReadOnly`, custom-element
   construction/upgrade/lifecycle reactions, and `Element.animate`/
   `getAnimations` style sampling; remaining DOM/platform gaps are:
-  layout-backed synchronous reads inside script (`getBoundingClientRect`
-  returns a zero `DOMRect`, `getClientRects`, `offset*`/`client*` return
-  empty/zero, `getComputedStyle` covers inline/UA declarations only,
-  `elementFromPoint` returns `null`, `document.fonts` resolves immediately
-  without host face-loading settlement); full shell animation cascade and
-  transition/animation event dispatch into JS; customized built-in elements
+  layout-backed synchronous reads inside script (`getBoundingClientRect` and
+  `offset*` reflect host-bound geometry only during font settlement,
+  `getClientRects` returns empty, `client*`/`scroll*` reflect only bound
+  metrics, `getComputedStyle` covers inline/UA declarations plus the
+  `listStyleImage` author/animation cascade, `elementFromPoint` returns `null`);
+  `document.fonts` keeps one stable `FontFaceSet` per document whose `ready`
+  promise settles during the rendering update after microtasks/layout; full
+  shell animation cascade and transition/animation event dispatch into JS;
+  customized built-in elements
   (`extends` is now supported, form-associated basics plus
   `formAssociatedCallback`/`formDisabledCallback` and `ElementInternals`
   ARIA reflection are implemented, but full form submission encodings,

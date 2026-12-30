@@ -8,10 +8,12 @@ namespace ae.shell.headless
 //! error becomes a [`ResourceFailure`]. The bytes are not replaced with an
 //! empty sheet, a blank image, or a fallback font.
 //!
-//! Blood adaptation: the bounded prefetch pool runs sequentially over the same
-//! cache and keys (Blood 0.0.26 has no shared mutable client pool), and the
-//! HTTP fetch services (`Net`, `Clock`, `Dns`) are declared on the methods
-//! that perform transport I/O.
+//! Pooled prefetch: independent keys are split round-robin into at most
+//! `NetworkPolicy.prefetch_workers` buckets, each fetched sequentially by one
+//! dedicated worker thread with its own HTTP client, then merged into the
+//! shared key cache. The HTTP fetch services (`Net`, `Clock`, `Dns`) are
+//! declared on the methods that perform transport I/O; the worker threads are
+//! spawned through an explicit `std.sys.Threads.Live` grant.
 
 /// A document fetched for [`render_url`] or a headed navigation.
 @derive(Eq)
@@ -291,6 +293,7 @@ pub fn NetLoader.load(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Threads,
 } {
     let key = match resolve_reference(r#self.base, href) {
         .Ok(value) => value
@@ -356,15 +359,85 @@ pub fn NetLoader.load(
     }
 }
 
+/// One prefetch worker's ordered share of the uncached keys.
+priv struct NetBucket {
+    keys: Vec<str>
+    partition: ae.net.NetworkPartitionKey
+    policy: NetworkPolicy
+    deadline_ns: u64
+}
+
+/// Fetches one bucket in order with a worker-owned client.
+///
+/// Spec: CSS/HTML resource loading leaves independent subresource order
+/// unconstrained; only the page cache is authoritative for later reads.
+priv fn net_fetch_bucket(move bucket: NetBucket) -> Vec<(str, NetSlot)> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Threads,
+} {
+    let slots: Vec<(str, NetSlot)> = []
+    let resource_ns = net_clamped_budget(bucket.policy.resource_timeout).ns
+    let client = match new_client(bucket.policy.resource_timeout) {
+        .Ok(value) => value
+        .Err(error) => {
+            let message = std.text.show(error)
+            for key in bucket.keys {
+                slots.push((
+                    key.clone(),
+                    NetSlot.Failed(ResourceFailure.new(
+                        key.clone(),
+                        .Some(key.clone()),
+                        ResourceFailureReason.Transport(message.clone()),
+                    )),
+                ))
+            }
+            return slots
+        }
+    }
+    for key in bucket.keys {
+        let remaining = net_remaining(bucket.deadline_ns, std.sys.Clock.now())
+        if remaining == 0 {
+            break
+        }
+        let budget_ns: u64 = if resource_ns <= 0 {
+            0
+        } else if resource_ns.to_u64() < remaining {
+            resource_ns.to_u64()
+        } else {
+            remaining
+        }
+        let budget = std.time.Duration { ns: budget_ns.to_i64() }
+        let slot = match fetch_body(
+            mut client,
+            bucket.partition.clone(),
+            key.clone(),
+            key.clone(),
+            budget,
+        ) {
+            .Ok(body) => NetSlot.Ready {
+                content_type: body.content_type
+                body: body.body
+            }
+            .Err(failure) => NetSlot.Failed(failure)
+        }
+        slots.push((key.clone(), slot))
+    }
+    slots
+}
+
 /// Fetches independent references ahead of the ordered read loop.
 ///
-/// Blood adaptation: the prefetch runs sequentially over the same cache
-/// and per-key keys a worker pool would fill; a fresh network window opens
-/// for each phase exactly as in the Rust implementation.
+/// Independent keys are split into at most `NetworkPolicy.workers()` buckets
+/// and fetched concurrently by dedicated worker threads, each with its own
+/// HTTP client. Results merge into the same resolved-key cache the ordered
+/// read loop consults; a fresh network window opens for each phase exactly as
+/// in the Rust implementation.
 pub fn NetLoader.prefetch(
     mut r#self: NetLoader,
     hrefs: [str],
-) needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Threads } {
     if hrefs.len() == 0 {
         return
     }
@@ -376,29 +449,49 @@ pub fn NetLoader.prefetch(
     let partition = r#self.partition.clone()
     let policy = r#self.policy
     let deadline_ns = r#self.deadline_ns
-    for key in keys {
-        let remaining = net_remaining(deadline_ns, std.sys.Clock.now())
-        if remaining == 0 {
-            break
+    let buckets = split_buckets(keys, policy.workers())
+    let results: Vec<(str, NetSlot)> = []
+    let handles: Vec<std.sys.Thread<Vec<(str, NetSlot)>>> = []
+    let bucket_index: u64 = 0
+    while bucket_index < buckets.len() {
+        let bucket = buckets[bucket_index].clone()
+        let arg = NetBucket {
+            keys: bucket.clone()
+            partition: partition.clone()
+            policy: policy
+            deadline_ns: deadline_ns
         }
-        let resource_ns = net_clamped_budget(policy.resource_timeout).ns
-        let budget_ns: u64 = if resource_ns <= 0 {
-            0
-        } else if resource_ns.to_u64() < remaining {
-            resource_ns.to_u64()
-        } else {
-            remaining
+        match std.sys.Thread.spawn(move arg, { move item => net_fetch_bucket(move item) }) {
+            .Ok(handle) => handles.push(move handle),
+            .Err(error) => {
+                let std.sys.Thread.SpawnError { arg: failed, .. } = move error
+                let inline = net_fetch_bucket(NetBucket {
+                    keys: failed.keys
+                    partition: partition.clone()
+                    policy: policy
+                    deadline_ns: deadline_ns
+                })
+                for pair in move inline {
+                    results.push(pair)
+                }
+            }
         }
-        let budget = std.time.Duration { ns: budget_ns.to_i64() }
-        match fetch_body(
-            mut r#self.client,
-            partition,
-            key,
-            key,
-            budget,
-        ) {
-            .Ok(body) => r#self.store_ready(key, body),
-            .Err(failure) => r#self.store_failed(key, failure)
+        bucket_index += 1
+    }
+    for handle in move handles {
+        let joined = std.sys.Thread.join(move handle)
+        for pair in move joined {
+            results.push(pair)
+        }
+    }
+    for pair in move results {
+        let key = pair.0
+        match pair.1 {
+            .Ready { content_type, body } => r#self.store_ready(key, ReadyBody {
+                content_type: content_type
+                body: body
+            }),
+            .Failed(failure) => r#self.store_failed(key, failure)
         }
     }
 }
@@ -467,7 +560,7 @@ pub fn NetLoader.read_accepted(
     mut r#self: NetLoader,
     href: str,
     kind: MimeKind,
-) -> Option<ReadyBody> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+) -> Option<ReadyBody> needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Threads } {
     let body = match r#self.load(href) {
         .Ok(value) => value
         .Err(_) => return .None
@@ -486,7 +579,7 @@ pub fn NetLoader.read_accepted(
 pub fn NetLoader.read_text(
     mut r#self: NetLoader,
     href: str,
-) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Threads } {
     let body = r#self.read_accepted(href, MimeKind.Css)?
     .Some(decode_subresource(body.body, body.content_type))
 }
@@ -495,7 +588,7 @@ pub fn NetLoader.read_text(
 pub fn NetLoader.read_script(
     mut r#self: NetLoader,
     href: str,
-) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Threads } {
     let body = r#self.read_accepted(href, MimeKind.Script)?
     .Some(decode_subresource(body.body, body.content_type))
 }
@@ -504,7 +597,7 @@ pub fn NetLoader.read_script(
 pub fn NetLoader.read_bytes(
     mut r#self: NetLoader,
     href: str,
-) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Threads } {
     let body = r#self.read_accepted(href, MimeKind.Binary)?
     .Some(body.body)
 }
@@ -513,7 +606,7 @@ pub fn NetLoader.read_bytes(
 pub fn NetLoader.read_subdocument(
     mut r#self: NetLoader,
     href: str,
-) -> Option<SubdocumentLoad> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+) -> Option<SubdocumentLoad> needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Threads } {
     let resolved = match resolve_reference(r#self.base, href) {
         .Ok(url) => url
         .Err(failure) => {
@@ -561,6 +654,7 @@ pub fn NetLoader.fetch_for_script(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Threads,
 } {
     let mut_request = ae.net.FetchRequest.get(input.url, r#self.partition)
     mut_request.method = input.method.clone()
@@ -735,6 +829,7 @@ fn fetch_body(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Threads,
 } {
     client.timeouts.total = .Some(budget)
     let response = match client.fetch(ae.net.FetchRequest.get(url, partition)) {
@@ -837,6 +932,7 @@ pub fn fetch_document(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Threads,
 } {
     let policy = NetworkPolicy.default()
     fetch_document_with(url, policy.document_timeout)
@@ -850,6 +946,7 @@ pub fn fetch_document_with(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Threads,
 } {
     let parsed = parse_http_url(url)?
     let session = session_for(parsed, budget)?
@@ -890,6 +987,7 @@ pub fn fetch_document_with_entropy(
     std.sys.Clock,
     std.sys.Dns,
     std.sys.Random,
+    std.sys.Threads,
 } {
     let parsed = parse_http_url(url)?
     let session = session_for_https(parsed, budget)?
@@ -927,6 +1025,7 @@ pub fn fetch_document_post(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Threads,
 } {
     let parsed = parse_http_url(url)?
     let policy = NetworkPolicy.default()
@@ -976,6 +1075,7 @@ pub fn fetch_script(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Threads,
 } {
     let parsed = parse_http_url(url)?
     let policy = NetworkPolicy.default()
@@ -1384,7 +1484,7 @@ test "net_loader script_header_allowed_blocks_forbidden_names" {
 }
 
 test "net_loader document_fetch_rejects_bad_urls_without_network" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let scheme = fetch_document("ftp://example.com/x")
         assert scheme is .Err(_)
         match scheme {

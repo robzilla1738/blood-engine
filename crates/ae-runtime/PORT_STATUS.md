@@ -59,10 +59,15 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    host-driven `fetch()` transport (the headless loader drains and settles the
    queue), while `set_fetch_handler_fn` remains available for a stateless
    pointer. `pending_script_sources` exposes queued external classic script
-   `src` values for loader-driven dynamic scripts. Remaining host seam gaps:
-   synchronous layout/cascade-backed geometry inside evaluation
-   (`getComputedStyle` over shell cascade, offset/rect/elementFromPoint/fonts
-   settlement), frame `contentWindow`/`contentDocument` bridging, stateful
+   `src` values for loader-driven dynamic scripts. `RuntimeView.OfflineWithFonts`/
+   `FileWithFonts` carry a host load-set font collection for layout; the runtime
+   installs it when `document.fonts.ready` is pending, binds host layout
+   `offset*`/rect metrics into the realm before settlement, and exports
+   `listStyleImage`/`display` animation samples onto the host document.
+   Remaining host seam gaps: general synchronous layout/cascade-backed geometry
+   inside evaluation (`getComputedStyle` over the full shell cascade,
+   `elementFromPoint`, arbitrary script-time rect reads), frame
+   `contentWindow`/`contentDocument` bridging, stateful
    `ConsoleHost`/`WebStorageHost` callbacks, and transition/animation event
    dispatch into JS; see `ae-js-vm/PORT_STATUS.md` for the full platform gap
    list.
