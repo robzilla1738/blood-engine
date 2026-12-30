@@ -96,7 +96,10 @@ expose the required behavior.
 ## Verification
 
 - `blood check crates/ae-shell` — ok
-- `blood test crates/ae-shell` — 46 picked / 46 passed / 0 failed / 0 skipped
+- T179 baseline note: the original 46-test baseline below is preserved; after
+  T179 `blood test crates/ae-shell` is 73 picked / 73 passed / 0 failed / 0
+  skipped (see the T179 sections above).
+- original baseline: `blood test crates/ae-shell` — 46 picked / 46 passed / 0 failed / 0 skipped
   (`window_chrome` 7, `live_replay` 7, `interactive/mod` 2,
   `interactive/replay` 1, `window_ui` 4, `main` 8, `chrome_render_tests` 3,
   `interactive_input_tests` 10, `cli_tests` 4; the Rust reference has 49 test
@@ -108,3 +111,69 @@ expose the required behavior.
   headless-rendered native-window path has synchronous layout snapshots);
   pseudo-element CSSOM, full WAAPI/custom-element upgrade reactions, and full
   child `Window` realms remain arena gaps; see `ae-js-vm/PORT_STATUS.md`.
+
+## T179 upstream deltas (80d9660b)
+
+Ported from the Rust `ae-shell` / `ae-appkit` changes at `80d9660b` into
+Blood (no trait objects/unsafe/stubs):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| `clipboard.rs` (2 tests) | `clipboard.blood` | OS pasteboard adapter (`/usr/bin/pbcopy`/`pbpaste` via `spawn_stdin`/`Process.run`), `AUX_CLIPBOARD_FILE`, `AUX_CLIPBOARD_ISOLATED`, process-local isolated backing, 512 MiB payload limit; 2 tests ported (isolated round-trip uses a per-process scratch file under `TMPDIR` because Blood has no process-global `OnceLock`). |
+| `trace.rs` (4 tests) | `trace.blood` | `aux-engine/trace@1` contract: `TraceIds`, `RedactedUrl`, `RedactedTextMeta`, `RedactedHeadersMeta`, all `TraceEvent` variants, URL/header redaction, JSONL serialization, in-memory and file trace writers; 4 tests ported (explicit `flush` adaptation for no destructors). |
+| `cpu_trace.rs` (9 tests) | `cpu_trace.blood` | `aux-engine/cpu-trace@2` collector: wake reasons, fallback reasons/counters, damage report, bounded timing ring, present cadence/on-time/120 Hz miss accounting, input-latency stamps split chrome/page and OS/scripted, refresh override/measured cadence, JSON serializer, flush; 9 tests ported with deterministic timestamp backdating instead of sleeps. |
+| `interactive/input_edit.rs` (1 test) | `interactive/input_edit.blood` | `CaretMove` and `ControlEditSession` over `ae.dom.CompositionSession`: caret/selection, select-all, insert/backspace/delete-forward, cut, word/caret movement, marked-text preedit/commit/cancel; 1 test ported. |
+| `window_chrome.rs` omnibox (2 tests) + URL/search resolution | `window_chrome.blood` | `ThemeMode`, `OmniboxEditState` (caret, selection, marked text, word jump, line deletes), `OmniboxAction` and `resolve_omnibox_input` (internal pages, URL/scheme refusal, bare-host scheme, IPv4/localhost, DuckDuckGo query encoding); 3 tests ported (`omnibox_editing_supports_selection_caret_and_cut`, `omnibox_word_jump_and_line_delete_handle_urls_and_unicode`, `omnibox_url_vs_search_detection_is_accurate`). Local-path file branch of upstream `resolve_omnibox_input` is omitted because the helper is capability-free. |
+| `window_ui.rs` helpers (7 tests) | `window_ui.blood` | `key_code_for` wired into the live key poster, `next_zoom_percent`, `parse_theme_str`/`resolve_initial_theme` (CLI > env > AppKit Appearance), `is_same_document_fragment`, `page_render_dimensions`, `scale_rgba_nearest`, `count_ring_pixels`, `settle_wake_delay`, restored settle constants; 7 tests ported. |
+| `viewport_renderer.rs` incremental helpers (1 test) | `viewport_renderer.blood` | `FrameRenderStats`, `PixelRect` geometry/union/overlap, scroll origin/delta quantization, `exposed_scroll_strips`, `coalesce_dirty_rects`, damage-rect conversion; the upstream exposed-strip/coalescing test is ported. |
+| `ae-appkit` models/platform | `crates/ae-appkit` | See `ae-appkit/PORT_STATUS.md`: rich events, dead-key IME composer, visibility/wait scheduling, appearance/modifiers/key codes, timestamped events, patch validation, Retina scale, window visibility/appearance/title/About/minimize/close helpers, NSMenu installation; 6 new tests (15 total, matching Rust). |
+
+### Test count
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes across `src/` and
+  `tests/` (plus 15 in `ae-appkit`, 238 total).
+- Blood `ae-shell`: **73** active tests, all passing (previous 46 preserved +
+  27 new: clipboard 2, trace 4, cpu_trace 9, input_edit 1, omnibox 3,
+  window_ui helpers 7, viewport_renderer 1). Rust `ae-appkit`: 15 tests;
+  Blood `ae-appkit`: 15 passing.
+
+### Remaining gaps after T179
+
+- **Not ported ae-shell modules**: `chrome_icons.rs`, `host_page.rs`,
+  `live_replay.rs` live-journey extensions, `perf_lab_cmd.rs`,
+  `window_journey.rs`, and the split `interactive/{a11y,broker,input,input_edit,
+  navigation,query,scripts,self_check,tab,tests}.rs` beyond the ported
+  `input_edit` model. WebDriver Classic/BiDi server (`ae-shell`/headless
+  server), headless Linux Wayland backend changes, browser-kernel sharing
+  tests, and the interactive split remain unported because the corresponding
+  Blood embed v2 / kernel surfaces are not available.
+- **Interactive input/IME/clipboard wiring**: `ControlEditSession`,
+  `OmniboxEditState`, `DeadKeyComposer` and `clipboard.blood` are implemented
+  and tested but not yet wired into `InteractiveBrowser.type_into_focused` /
+  `backspace_in_focused` or the native window key binding path. Interactive
+  typing still edits at the end of the focused control (no mid-text caret or
+  IME commit through the live session), and `Cmd+C/V/X` do not yet call the
+  clipboard adapter from the window pump.
+- **Trace/CPU trace wiring**: `SessionTrace` and `CpuTraceCollector` exist
+  with schema-complete serializers but the native window pump does not yet
+  emit trace records or flush the CPU trace at session end.
+- **Incremental ViewportRenderer**: only the pure scroll-strip/dirty-coalescing
+  helpers and stats shape are ported; the retained scene/scene-diff/sprite/
+  backdrop incremental renderer, `PresentBuffer` sublayer patch presentation,
+  and `viewport_renderer.rs`'s retained fast path remain unported.
+- **Window chrome/Retina**: the upstream redesigned chrome (themes, find bar,
+  context menu, scaled HTML, vector icons, NTP/error/crash/about pages, tab
+  overflow layout) is not ported; Blood keeps its existing chrome compositor.
+  `OmniboxEditState` is available as a model but the existing chrome still
+  renders its older address editing path.
+- **AppKit rich pump/menus**: menu installation and window operations are
+  compiled on macOS, but the rich event pump and surface lifecycle remain
+  unported as detailed in `ae-appkit/PORT_STATUS.md`.
+
+## T179 verification
+
+- `blood check` — ok (workspace)
+- `blood lint crates/ae-shell crates/ae-appkit` — exit 0 (0 warnings; advice-
+  only findings remain from the new helper modules)
+- `blood test crates/ae-shell crates/ae-appkit crates/ae-page crates/ae-testing`
+  — see final task report for the exact pass counts on the committed tree.
