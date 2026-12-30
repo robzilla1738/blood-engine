@@ -16,6 +16,7 @@ safepoint/frame publication, and the ported test suite on top of the Blood
 | `src/loop_osr.rs` | `loop_osr.blood` | Full pure-numeric loop analysis and baseline/peak `NumericLoopCompiler` over owned `LoopRequest`; all 22 loop unit tests ported (adapted to direct compiler/leaf execution and Tier 0 parity). |
 | `src/safepoint.rs` | `safepoint.blood`, `gc_safepoint_tests.blood` | `StackMap`, `SafepointTable`, `CompiledFrame`, `LiveRoot`, `Publication`, `DeoptFrame`, and typed `SafepointError` over `ae.gc`; 3 unit tests plus all 6 GC integration tests ported and passing. |
 | `src/tier3.rs` | `tier3.blood` | Peak DOM/intrinsic optimizer, `Tier3Program`, `tier3_regions`, `tier3_function`, `tier3_run`, execution report, and 5 unit tests ported and passing. |
+| `src/script_tier.rs` | `script_tier.blood` | `ScriptTier` (`ALL`, `label`, `parse`, `default`, `Show`), `host_can_publish_native`, `configure_script_tier`, `eval_script`, and the `tier_labels_and_parse_round_trip` unit test ported. The arena VM's `LoopCompiler` trait only records capability; adapter impls preserve the marker without fabricating compiled loops. |
 | `src/cache_tests.rs` | `cache_tests.blood` | All 14 cache tests ported using the real `ae.js.vm.PropertyCache`. |
 | `tests/deopt.rs` | `deopt_tests.blood`, `integration_support.blood` | All 35 Rust test titles ported with plan/leaf/Tier 0 parity assertions. |
 | `tests/inline.rs` | `inline_tests.blood` | All 22 Rust test titles ported with plan/Tier 0 parity and adapter handling for the VM gap. |
@@ -61,7 +62,21 @@ safepoint/frame publication, and the ported test suite on top of the Blood
    collections, typed publication refusals, and exact deopt return of moved
    handles. Blood has no `Drop`, so roots are released explicitly with
    `Root.release` (frame deopt releases its own roots).
-6. **Dependency (`blood-engine/crates/ae-js-vm`) semantic gaps observed by tests.**
+6. **Script-tier installation is capability-recorded.** `configure_script_tier`
+   records/clears the Blood VM's loop-compiler flag; the VM has no executable
+   compiler hook or regional entry, so `eval_script` plans and evaluates
+   through the existing Tier 0/Tier 1/2/3 entry points and returns exact Tier 0
+   completions. `host_can_publish_native` follows `ae.codegen`'s W^X host
+   predicate while codegen executes leaves through its safe emulator.
+7. **New upstream deopt/tier2 property/negated/call-region cases are not
+   ported.** The 13 remaining upstream tests cover `LeafResult::Guard` /
+   `NegatedGuard` / `Deferred`, call/boundary regions, `only_live_write`,
+   guarded property reads, and postfix-resume behavior that depends on the
+   Rust VM's regional entry/telemetry hooks. Blood's existing 235 tests plus
+   the new script-tier test all pass; `cache_tests` and `deopt_tests` pc
+   expectations were updated to the new lazy `MakeArguments` bytecode layout
+   (matching upstream `80d9660b`).
+8. **Dependency (`blood-engine/crates/ae-js-vm`) semantic gaps observed by tests.**
    - Right shift (`>>`) is evaluated as a logical shift by the arena VM in the
      tested paths (`(0 - 8) >> 1` gives `2147483644` rather than `-4`).
    - Some function/script shapes containing `var` declarations, loops, and
@@ -75,7 +90,7 @@ safepoint/frame publication, and the ported test suite on top of the Blood
    assert parity with the actual Tier 0 evaluation (`Realm.eval`) instead, and
    assert the compiler's plan/guard/leaf invariants directly. Inputs and
    expected outcomes are never silently changed.
-7. **Blood language adaptations.** No `unsafe`, no `let mut`, explicit `mut`
+9. **Blood language adaptations.** No `unsafe`, no `let mut`, explicit `mut`
    argument conventions at receiver/call sites, explicit `needs { std.sys.Random }`
    on blinding-key/compile entry points with `provide { std.sys.Random.Live }`
    in tests, explicit `Root.release` instead of `Drop`, and `priv` helper
@@ -86,5 +101,6 @@ safepoint/frame publication, and the ported test suite on top of the Blood
 ## Verification snapshot
 
 - `blood check crates/ae-jit` — ok
-- `blood test crates/ae-jit` — 235 picked / 235 passed / 0 failed
+- `blood test crates/ae-jit` — 236 picked / 236 passed / 0 failed
+  (upstream Rust at `80d9660b`: 249 tests)
 - `blood check` (workspace from `blood-engine/`) — ok

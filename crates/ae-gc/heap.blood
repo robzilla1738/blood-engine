@@ -12,6 +12,9 @@ pub const DEFAULT_NURSERY_SEMI_SPACE_BYTES: u64 = 8 * 1024 * 1024
 /// Default number of minor scavenges a nursery object survives before promotion to Immix.
 pub const DEFAULT_TENURE_AGE: u8 = 2
 
+/// Default nursery external-byte trigger: 2 MiB of out-of-cage payloads.
+pub const DEFAULT_NURSERY_EXTERNAL_TRIGGER_BYTES: u64 = 2 * 1024 * 1024
+
 const MAX_EVACUATED_BLOCKS_PER_SWEEP: u64 = 1
 
 /// Heap sizing and generational configuration.
@@ -127,6 +130,7 @@ struct NamedRootEntry {
 
 struct PendingMajorSweep {
     dead_ptrs: Vec<CompressedPtr>
+    cursor: u64
 }
 
 @derive(Default)
@@ -158,9 +162,13 @@ pub struct GcHeapState {
     pub pending_major_sweep: Option<PendingMajorSweep>
     pub remark_scratch: RemarkScratch
     pub nursery_semi_space_bytes: u64
+    pub nursery_external_base_bytes: u64
+    pub nursery_external_trigger_bytes: u64
+    pub host_external_bytes: u64
     pub tenure_age: u8
     pub minor_collections: u64
     pub major_collections: u64
+    pub relocation_epoch: u64
 }
 
 /// Unified moving garbage-collected heap inside one 32 GiB compressed-pointer cage.
@@ -656,9 +664,21 @@ pub fn GcHeap.with_config(config: GcConfig) -> Result<GcHeap, GcError> {
         pending_major_sweep: .None
         remark_scratch: RemarkScratch {}
         nursery_semi_space_bytes: config.nursery_semi_space_bytes
+        nursery_external_base_bytes: if DEFAULT_NURSERY_EXTERNAL_TRIGGER_BYTES < config.nursery_semi_space_bytes {
+            DEFAULT_NURSERY_EXTERNAL_TRIGGER_BYTES
+        } else {
+            config.nursery_semi_space_bytes
+        }
+        nursery_external_trigger_bytes: if DEFAULT_NURSERY_EXTERNAL_TRIGGER_BYTES < config.nursery_semi_space_bytes {
+            DEFAULT_NURSERY_EXTERNAL_TRIGGER_BYTES
+        } else {
+            config.nursery_semi_space_bytes
+        }
+        host_external_bytes: 0
         tenure_age: config.tenure_age
         minor_collections: 0
         major_collections: 0
+        relocation_epoch: 1
     }
     let state_box = match std.hot.try_box_new<GcHeapState>(move state) {
         .Ok(handle) => handle
@@ -742,6 +762,20 @@ pub fn GcHeap.attach_dom_slot_allocator(
     }
 }
 
+priv fn update_nursery_external_trigger(mut state: GcHeapState) {
+    let live = state.trusted.nursery_external_bytes()
+    if live >= state.nursery_external_trigger_bytes {
+        let doubled = live.saturating_mul(2)
+        state.nursery_external_trigger_bytes = if doubled > state.nursery_external_base_bytes {
+            doubled
+        } else {
+            state.nursery_external_base_bytes
+        }
+    } else if live < state.nursery_external_base_bytes / 2 {
+        state.nursery_external_trigger_bytes = state.nursery_external_base_bytes
+    }
+}
+
 /// Inserts an out-of-cage resource into the type-tagged External Pointer Table.
 pub fn GcHeap.insert_external<T: std.Storable>(
     mut heap: GcHeap,
@@ -755,8 +789,9 @@ pub fn GcHeap.insert_external<T: std.Storable>(
         })
     }
     let drop_op = heap.external_drops.len().to_u32()
+    let byte_len = hot_box_vec_u8_len(handle_box)
     let result = with_state(heap.state_box) { mut state =>
-        state.external.insert(tag, handle_box, drop_op)
+        state.external.insert_sized(tag, handle_box, drop_op, byte_len)
     }
     match result {
         .Ok(handle) => {
@@ -769,6 +804,76 @@ pub fn GcHeap.insert_external<T: std.Storable>(
             std.hot.box_drop<T>(handle_box)
             .Err(GcError.External(err))
         }
+    }
+}
+
+/// Inserts an out-of-cage resource with an explicit heap byte charge.
+pub fn GcHeap.insert_external_sized<T: std.Storable>(
+    mut heap: GcHeap,
+    tag: ExternalTypeTag,
+    move value: T,
+    byte_len: u64,
+) -> Result<ExternalHandle, GcError> {
+    let handle_box = match std.hot.try_box_new<T>(move value) {
+        .Ok(raw) => raw
+        .Err(_value) => return .Err(GcError.OutOfMemory {
+            requested_bytes: std.mem.size_of<T>()
+        })
+    }
+    let drop_op = heap.external_drops.len().to_u32()
+    let result = with_state(heap.state_box) { mut state =>
+        state.external.insert_sized(tag, handle_box, drop_op, byte_len)
+    }
+    match result {
+        .Ok(handle) => {
+            heap.external_drops.push(ExternalDropOp {
+                drop_fn: { raw => std.hot.box_drop<T>(raw) }
+            })
+            .Ok(handle)
+        }
+        .Err(err) => {
+            std.hot.box_drop<T>(handle_box)
+            .Err(GcError.External(err))
+        }
+    }
+}
+
+/// Updates the tracked heap byte charge for a live external handle.
+pub fn GcHeap.update_external_bytes(
+    heap: GcHeap,
+    handle: ExternalHandle,
+    tag: ExternalTypeTag,
+    byte_len: u64,
+) -> Result<(), GcError> {
+    let result = with_state(heap.state_box) { mut state =>
+        state.external.update_bytes(handle, tag, byte_len)
+    }
+    match result {
+        .Ok(()) => .Ok(())
+        .Err(err) => .Err(GcError.External(err))
+    }
+}
+
+/// Records total embedder-owned external bytes for GC heap budgeting.
+pub fn GcHeap.set_host_external_bytes(heap: GcHeap, bytes: u64) {
+    with_state(heap.state_box) { mut state =>
+        state.host_external_bytes = bytes
+    }
+}
+
+/// Total out-of-cage heap bytes charged across cell payloads, external handles, and host bytes.
+pub fn GcHeap.external_bytes(heap: GcHeap) -> u64 {
+    with_state(heap.state_box) { mut state =>
+        state.trusted.total_external_bytes()
+            .saturating_add(state.external.total_bytes())
+            .saturating_add(state.host_external_bytes)
+    }
+}
+
+/// Out-of-cage heap bytes charged by cells currently residing in the nursery.
+pub fn GcHeap.nursery_external_bytes(heap: GcHeap) -> u64 {
+    with_state(heap.state_box) { mut state =>
+        state.trusted.nursery_external_bytes()
     }
 }
 
@@ -1015,6 +1120,7 @@ pub fn GcHeap.pause_stats(heap: GcHeap) -> PauseStats {
 pub fn GcHeap.should_collect_minor(heap: GcHeap) -> bool {
     with_state(heap.state_box) { mut state =>
         state.nursery.should_scavenge()
+            || state.trusted.nursery_external_bytes() >= state.nursery_external_trigger_bytes
     }
 }
 
@@ -1029,6 +1135,35 @@ pub fn GcHeap.is_marking_active(heap: GcHeap) -> bool {
 pub fn GcHeap.is_major_sweep_pending(heap: GcHeap) -> bool {
     with_state(heap.state_box) { mut state =>
         state.pending_major_sweep is .Some(_)
+    }
+}
+
+/// Returns `true` when a concurrent SATB marker worker has been spawned.
+pub fn GcHeap.is_satb_worker_spawned(heap: GcHeap) -> bool {
+    with_state(heap.state_box) { mut state =>
+        state.satb.is_worker_spawned()
+    }
+}
+
+/// Returns `true` when no SATB work is queued and no cycle is active.
+pub fn GcHeap.is_concurrent_marking_idle(heap: GcHeap) -> bool {
+    with_state(heap.state_box) { mut state =>
+        !state.satb.is_active()
+            || (state.satb.gray_queue.len() == 0 && state.satb.mutator_gray_queue.len() == 0)
+    }
+}
+
+/// Returns `true` when finished sweep chose blocks that still wait for compaction.
+/// This port compacts inside the sweep, so no compaction is left pending.
+pub fn GcHeap.is_compaction_pending(heap: GcHeap) -> bool {
+    let _ = heap
+    false
+}
+
+/// Advances at every step that moves cells.
+pub fn GcHeap.relocation_epoch(heap: GcHeap) -> u64 {
+    with_state(heap.state_box) { mut state =>
+        state.relocation_epoch
     }
 }
 
@@ -1234,6 +1369,7 @@ priv fn scope_alloc_value<T: Trace + std.Storable>(
         .Err(err) => return .Err(err)
     }
     let dom_slot = Trace.dom_node_slot(value)
+    let external_bytes = Trace.external_bytes(value)
     let old_tracer = Tracer.new()
     Trace.trace(value, mut old_tracer)
     let children = old_tracer.take()
@@ -1252,7 +1388,7 @@ priv fn scope_alloc_value<T: Trace + std.Storable>(
             .Ok(pair) => {
                 let (p, cell_region) = pair
                 match state.trusted.insert_cell(
-                    p, descriptor_id, cell_region, dom_slot, active_epoch, payload
+                    p, descriptor_id, cell_region, dom_slot, active_epoch, payload, external_bytes
                 ) {
                     .Ok(_slot) => {
                         record_allocation_edges(mut state, p, cell_region, children)
@@ -1741,8 +1877,9 @@ pub fn GcScope.insert_external<T: std.Storable>(
         std.hot.box_drop<T>(handle_box)
         return .Err(GcError.External(ExternalPointerError.TableExhausted))
     }
+    let byte_len = hot_box_vec_u8_len(handle_box)
     let result = with_state(scope.state_box) { mut state =>
-        state.external.insert(tag, handle_box, drop_op.to_u32())
+        state.external.insert_sized(tag, handle_box, drop_op.to_u32(), byte_len)
     }
     match result {
         .Ok(handle) => {
@@ -1755,6 +1892,57 @@ pub fn GcScope.insert_external<T: std.Storable>(
             std.hot.box_drop<T>(handle_box)
             .Err(GcError.External(err))
         }
+    }
+}
+
+/// Inserts an external resource with an explicit heap byte charge inside a scope.
+pub fn GcScope.insert_external_sized<T: std.Storable>(
+    mut scope: GcScope,
+    tag: ExternalTypeTag,
+    move value: T,
+    byte_len: u64,
+) -> Result<ExternalHandle, GcError> {
+    let handle_box = match std.hot.try_box_new<T>(move value) {
+        .Ok(raw) => raw
+        .Err(_value) => return .Err(GcError.OutOfMemory {
+            requested_bytes: std.mem.size_of<T>()
+        })
+    }
+    let drop_op = scope.base_ext.len() + scope.new_ext_drops.len()
+    if drop_op > std.u32.MAX.to_u64() {
+        std.hot.box_drop<T>(handle_box)
+        return .Err(GcError.External(ExternalPointerError.TableExhausted))
+    }
+    let result = with_state(scope.state_box) { mut state =>
+        state.external.insert_sized(tag, handle_box, drop_op.to_u32(), byte_len)
+    }
+    match result {
+        .Ok(handle) => {
+            scope.new_ext_drops.push(ExternalDropOp {
+                drop_fn: { raw => std.hot.box_drop<T>(raw) }
+            })
+            .Ok(handle)
+        }
+        .Err(err) => {
+            std.hot.box_drop<T>(handle_box)
+            .Err(GcError.External(err))
+        }
+    }
+}
+
+/// Updates the tracked heap byte charge for a live external handle inside a scope.
+pub fn GcScope.update_external_bytes(
+    scope: GcScope,
+    handle: ExternalHandle,
+    tag: ExternalTypeTag,
+    byte_len: u64,
+) -> Result<(), GcError> {
+    let result = with_state(scope.state_box) { mut state =>
+        state.external.update_bytes(handle, tag, byte_len)
+    }
+    match result {
+        .Ok(()) => .Ok(())
+        .Err(err) => .Err(GcError.External(err))
     }
 }
 
@@ -2434,6 +2622,7 @@ priv fn minor_body(
             return .Err(err)
         }
     }
+    state.relocation_epoch = state.relocation_epoch.saturating_add(1)
     let forwarding = evacuation.forwarding
     let promoted = evacuation.promoted
     if forwarding.len() > 0 {
@@ -2494,6 +2683,7 @@ priv fn collect_minor_main(
         .Ok(result) => {
             state.pause_stats.record(std.time.nanos(elapsed))
             state.minor_collections = std.u64.saturating_add(state.minor_collections, 1)
+            update_nursery_external_trigger(mut state)
             Result.Ok(MinorGcStats {
                 survivors_copied: result.survivors_copied
                 objects_promoted: result.objects_promoted
@@ -2546,6 +2736,7 @@ priv fn begin_major_impl(
     mut state: GcHeapState,
     catalog: OpsCatalog,
     roots_box: u64,
+    force_mutator_only: bool,
 ) -> Result<u32, GcError> {
     if state.satb.is_active() {
         return .Err(GcError.InvalidConfiguration("major SATB cycle already active"))
@@ -2555,6 +2746,9 @@ priv fn begin_major_impl(
     }
     let start = std.perf.now_ns()
     state.satb.pause_worker()
+    if !force_mutator_only {
+        state.satb.mark_worker_spawned()
+    }
     let epoch = state.satb.next_epoch()
     if epoch == 1 {
         state.trusted.mark_slab.clear_all()
@@ -2584,7 +2778,17 @@ pub fn GcHeap.begin_major_collection(mut heap: GcHeap) -> Result<u32, GcError> {
     let state_box = heap.state_box
     let roots_box = heap.roots_box
     with_state(state_box) { mut state =>
-        begin_major_impl(mut state, catalog, roots_box)
+        begin_major_impl(mut state, catalog, roots_box, false)
+    }
+}
+
+/// Starts a single-threaded incremental major cycle without spawning the marker worker.
+pub fn GcHeap.begin_major_collection_incremental(mut heap: GcHeap) -> Result<u32, GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    with_state(state_box) { mut state =>
+        begin_major_impl(mut state, catalog, roots_box, true)
     }
 }
 
@@ -2671,12 +2875,14 @@ pub fn GcHeap.wait_for_concurrent_marking(mut heap: GcHeap) {
     }
 }
 
-priv fn process_main_thread_marking_impl(
+priv fn process_main_thread_marking_budget_impl(
     mut state: GcHeapState,
     catalog: OpsCatalog,
-) -> Result<u64, GcError> {
-    if !state.satb.is_active() {
-        return .Ok(0)
+    max_cells: u64,
+) -> Result<(u64, bool), GcError> {
+    let idle = state.satb.gray_queue.len() == 0 && state.satb.mutator_gray_queue.len() == 0
+    if !state.satb.is_active() || max_cells == 0 {
+        return .Ok((0, !idle))
     }
     let epoch = state.satb.current_epoch()
     let pending = state.satb.take_mutator_gray()
@@ -2685,7 +2891,7 @@ priv fn process_main_thread_marking_impl(
         queue.push_back(pending[i])
     }
     let traced: u64 = 0
-    while queue.len() > 0 {
+    while queue.len() > 0 && traced < max_cells {
         let ptr = queue.pop_front() ?? CompressedPtr.NULL
         if state.trusted.color_of(ptr, epoch) != MarkColor.Gray {
             continue
@@ -2700,7 +2906,20 @@ priv fn process_main_thread_marking_impl(
         state.trusted.mark_black(ptr, epoch)
         traced += 1
     }
-    .Ok(traced)
+    let has_more = queue.len() > 0
+    while queue.len() > 0 {
+        let left = queue.pop_front() ?? CompressedPtr.NULL
+        state.satb.mutator_gray_queue.push_back(left)
+    }
+    .Ok((traced, has_more))
+}
+
+priv fn process_main_thread_marking_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+) -> Result<u64, GcError> {
+    let pair = process_main_thread_marking_budget_impl(mut state, catalog, std.u64.MAX)?
+    .Ok(pair.0)
 }
 
 pub fn GcHeap.process_main_thread_marking(mut heap: GcHeap) -> Result<u64, GcError> {
@@ -2708,6 +2927,19 @@ pub fn GcHeap.process_main_thread_marking(mut heap: GcHeap) -> Result<u64, GcErr
     let state_box = heap.state_box
     with_state(state_box) { mut state =>
         process_main_thread_marking_impl(mut state, catalog)
+    }
+}
+
+/// Traces up to `max_cells` queued pending objects on the owning mutator thread.
+/// Returns `(traced_count, has_more_mutator_gray)`.
+pub fn GcHeap.process_main_thread_marking_budget(
+    mut heap: GcHeap,
+    max_cells: u64,
+) -> Result<(u64, bool), GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    with_state(state_box) { mut state =>
+        process_main_thread_marking_budget_impl(mut state, catalog, max_cells)
     }
 }
 
@@ -2852,7 +3084,7 @@ priv fn finish_major_remark_impl(
     scratch.repair_queue = std.VecDeque.new<CompressedPtr>()
     scratch.children = children
     state.remark_scratch = scratch
-    state.pending_major_sweep = .Some(PendingMajorSweep { dead_ptrs: dead_ptrs })
+    state.pending_major_sweep = .Some(PendingMajorSweep { dead_ptrs: dead_ptrs, cursor: 0 })
     state.satb.finish_cycle()
     state.pause_stats.record(std.time.nanos(pause_ns))
     .Ok(stats)
@@ -2963,6 +3195,7 @@ priv fn evacuate_immix_block(
         completed.push((record.ptr, alloc.ptr, record.cell_region))
         forwarding.insert(record.ptr, alloc.ptr)
     }
+    state.relocation_epoch = state.relocation_epoch.saturating_add(1)
     let count = forwarding.len()
     let skip = Set.new<CompressedPtr>()
     update_all_object_pointers(mut state, catalog, forwarding, skip)
@@ -2971,33 +3204,8 @@ priv fn evacuate_immix_block(
     .Ok(count)
 }
 
-priv fn sweep_major_impl(
-    mut state: GcHeapState,
-    catalog: OpsCatalog,
-    roots_box: u64,
-) -> Result<MajorSweepStats, GcError> {
-    flush_orphaned_dom_slots(mut state)
-    let pending_dead: Vec<CompressedPtr> = match state.pending_major_sweep {
-        .Some(p) => p.dead_ptrs.clone()
-        .None => {
-            return .Ok(MajorSweepStats {
-                cells_swept: 0
-                immix: ImmixSweepStats {
-                    blocks_released_to_os: 0
-                    blocks_recycled: 0
-                    evacuation_candidates: 0
-                    full_blocks: 0
-                }
-                evacuated_objects: 0
-                evacuated_blocks: 0
-                large_object_bytes_released: 0
-                duration_ns: 0
-            })
-        }
-    }
-    state.pending_major_sweep = .None
-    let start = std.perf.now_ns()
-    let stats = MajorSweepStats {
+priv fn empty_major_sweep_stats() -> MajorSweepStats {
+    MajorSweepStats {
         cells_swept: 0
         immix: ImmixSweepStats {
             blocks_released_to_os: 0
@@ -3010,8 +3218,26 @@ priv fn sweep_major_impl(
         large_object_bytes_released: 0
         duration_ns: 0
     }
-    for i in 0..pending_dead.len() {
-        let ptr = pending_dead[i]
+}
+
+priv fn sweep_major_step_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+    max_cells: u64,
+) -> Result<(bool, MajorSweepStats), GcError> {
+    flush_orphaned_dom_slots(mut state)
+    let pending = match std.mem.take(mut state.pending_major_sweep) {
+        .Some(p) => p,
+        .None => return .Ok((true, empty_major_sweep_stats()))
+    }
+    let dead_ptrs = pending.dead_ptrs.clone()
+    let cursor = pending.cursor
+    let start = std.perf.now_ns()
+    let stats = empty_major_sweep_stats()
+    let processed: u64 = 0
+    while cursor < dead_ptrs.len() && processed < max_cells {
+        let ptr = dead_ptrs[cursor]
         let before = state.cage.committed_bytes()
         let swept = sweep_dead_cell(mut state, catalog, ptr)?
         if swept {
@@ -3021,7 +3247,19 @@ priv fn sweep_major_impl(
                 stats.large_object_bytes_released += before - after
             }
         }
+        cursor += 1
+        processed += 1
     }
+    if cursor < dead_ptrs.len() {
+        let now = std.perf.now_ns()
+        stats.duration_ns = now.saturating_sub(start)
+        state.pending_major_sweep = .Some(PendingMajorSweep {
+            dead_ptrs: dead_ptrs
+            cursor: cursor
+        })
+        return .Ok((false, stats))
+    }
+    state.pending_major_sweep = .None
     state.immix.begin_sweep()
     let live_records = state.trusted.cells_iter()
     for i in 0..live_records.len() {
@@ -3051,8 +3289,17 @@ priv fn sweep_major_impl(
     let now = std.perf.now_ns()
     stats.duration_ns = now.saturating_sub(start)
     state.major_collections = std.u64.saturating_add(state.major_collections, 1)
-    state.remark_scratch.dead = pending_dead
-    .Ok(stats)
+    state.remark_scratch.dead = dead_ptrs
+    .Ok((true, stats))
+}
+
+priv fn sweep_major_impl(
+    mut state: GcHeapState,
+    catalog: OpsCatalog,
+    roots_box: u64,
+) -> Result<MajorSweepStats, GcError> {
+    let pair = sweep_major_step_impl(mut state, catalog, roots_box, std.u64.MAX)?
+    .Ok(pair.1)
 }
 
 pub fn GcHeap.sweep_major(mut heap: GcHeap) -> Result<MajorSweepStats, GcError> {
@@ -3064,12 +3311,32 @@ pub fn GcHeap.sweep_major(mut heap: GcHeap) -> Result<MajorSweepStats, GcError> 
     }
 }
 
+/// Incrementally advances the lazy sweep by at most `max_cells` dead objects.
+pub fn GcHeap.sweep_major_step(
+    mut heap: GcHeap,
+    max_cells: u64,
+) -> Result<(bool, MajorSweepStats), GcError> {
+    let catalog = OpsCatalog.new(heap.ops, heap.empty_ops, heap.external_drops, heap.empty_ext)
+    let state_box = heap.state_box
+    let roots_box = heap.roots_box
+    with_state(state_box) { mut state =>
+        sweep_major_step_impl(mut state, catalog, roots_box, max_cells)
+    }
+}
+
+/// Evacuates old-space blocks selected by the last sweep.
+/// This port evacuates inside sweep, so nothing is left pending.
+pub fn GcHeap.compact_old_space(heap: GcHeap) -> Result<MajorSweepStats, GcError> {
+    let _ = heap
+    .Ok(empty_major_sweep_stats())
+}
+
 priv fn collect_major_impl(
     mut state: GcHeapState,
     catalog: OpsCatalog,
     roots_box: u64,
 ) -> Result<(MajorRemarkStats, MajorSweepStats), GcError> {
-    let _epoch = begin_major_impl(mut state, catalog, roots_box)?
+    let _epoch = begin_major_impl(mut state, catalog, roots_box, false)?
     drain_concurrent_marking(mut state, catalog)
     let _ = process_main_thread_marking_impl(mut state, catalog)?
     let remark = finish_major_remark_impl(mut state, catalog, roots_box)?
@@ -3341,7 +3608,7 @@ priv fn restore_snapshot_cell(
         .Err(err) => return .Err(SnapshotError.HeapError(std.text.show(err)))
     }
     match state.trusted.insert_cell(
-        cell.ptr, descriptor_id, cell_region, cell.dom_slot, .None, payload
+        cell.ptr, descriptor_id, cell_region, cell.dom_slot, .None, payload, 0
     ) {
         .Ok(_) => {}
         .Err(err) => return .Err(SnapshotError.HeapError(std.text.show(err)))
@@ -3520,6 +3787,11 @@ priv fn restore_inner_state(
 
     let catalog = OpsCatalog.new(base_ops, added_ops, base_ext, empty_ext)
     let records = state.trusted.cells_iter()
+    for i in 0..records.len() {
+        let record = records[i]
+        let bytes = catalog.external_bytes(record.descriptor_id, record.payload)
+        state.trusted.set_external_bytes(record.ptr, bytes)
+    }
     for i in 0..records.len() {
         let record = records[i]
         let children = trace_children(state, catalog, record.ptr)
