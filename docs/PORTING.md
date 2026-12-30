@@ -38,11 +38,12 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
 6. **Status must remain honest.** Update `PORT_STATUS.md`, [STATUS.md](STATUS.md),
    [PARITY.md](PARITY.md), [CRATE_MAP.md](CRATE_MAP.md), `README.md` counts,
    [CHANGELOG.md](../CHANGELOG.md), and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)
-   when behavior or gaps change. 20 packages currently carry `PORT_STATUS.md`
-   (`ae-a11y`, `ae-agent`, `ae-audio`, `ae-codec`, `ae-devtools`, `ae-embed`,
-   `ae-embed-ffi`, `ae-gpu`, `ae-jit`, `ae-js-vm`, `ae-net`, `ae-pdf`,
-   `ae-raster`, `ae-runtime`, `ae-sandbox`, `ae-shell`, `ae-shell-headless`,
-   `ae-testing`, `ae-text`, `ae-workers`); packages without one record limits
+   when behavior or gaps change. 26 packages currently carry `PORT_STATUS.md`
+   (`ae-a11y`, `ae-agent`, `ae-appkit`, `ae-audio`, `ae-codec`, `ae-devtools`,
+   `ae-embed`, `ae-embed-ffi`, `ae-gpu`, `ae-jit`, `ae-js-vm`, `ae-net`,
+   `ae-paint`, `ae-pdf`, `ae-raster`, `ae-runtime`, `ae-sandbox`, `ae-shader`,
+   `ae-shell`, `ae-shell-headless`, `ae-testing`, `ae-text`, `ae-webnn`,
+   `ae-webrtc`, `ae-workers`, `ae-xslt`); packages without one record limits
    in source comments and
    this documentation set. When a `PORT_STATUS.md` module map still describes a
    closed gap or an older test count, refresh that file alongside the docs

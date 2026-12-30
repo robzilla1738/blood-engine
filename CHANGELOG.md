@@ -585,7 +585,7 @@ The `ae-testing` test262 module-data wiring closed in T97.
   tests), `ae-devtools` (11 tests), `ae-shell` (46 tests),
   `ae-shell-headless` (189 tests), and `ae-testing` (285 tests) synchronize
   DOM snapshots, adapt script-dependent tests, and report `ERROR`/`UNSUPPORTED`
-  rows rather than fabricating passes; 20 packages carry `PORT_STATUS.md` files
+  rows rather than fabricating passes; 26 packages carry `PORT_STATUS.md` files
   (including `ae-a11y` and `ae-agent` from T122) recording adaptations and gaps
   (where a package snapshot lags, the measured
   snapshot in [docs/STATUS.md](docs/STATUS.md) is authoritative).

@@ -25,11 +25,12 @@ modules place `test "..."` blocks directly in the source file, matching the
 Rust `#[cfg(test)]` module. All package `version` fields are `0.1.0`; package
 dependencies and FFI declarations are in `package.blood`.
 
-`PORT_STATUS.md` files with detailed adaptation notes exist in 20 packages:
-`ae-a11y`, `ae-agent`, `ae-audio`, `ae-codec`, `ae-devtools`, `ae-embed`,
-`ae-embed-ffi`, `ae-gpu`, `ae-jit`, `ae-js-vm`, `ae-net`, `ae-pdf`,
-`ae-raster`, `ae-runtime`, `ae-sandbox`, `ae-shell`, `ae-shell-headless`,
-`ae-testing`, `ae-text`, and `ae-workers`. Other packages record limits in
+`PORT_STATUS.md` files with detailed adaptation notes exist in 26 packages:
+`ae-a11y`, `ae-agent`, `ae-appkit`, `ae-audio`, `ae-codec`, `ae-devtools`,
+`ae-embed`, `ae-embed-ffi`, `ae-gpu`, `ae-jit`, `ae-js-vm`, `ae-net`,
+`ae-paint`, `ae-pdf`, `ae-raster`, `ae-runtime`, `ae-sandbox`, `ae-shader`,
+`ae-shell`, `ae-shell-headless`, `ae-testing`, `ae-text`, `ae-webnn`,
+`ae-webrtc`, `ae-workers`, and `ae-xslt`. Other packages record limits in
 module comments and
 [PARITY.md](PARITY.md). Package test counts below are local non-skipped source
 declarations, matching the full workspace run.
@@ -117,10 +118,11 @@ Status values:
   per-file module paths, so Rust module-private helpers carry module prefixes
   (for example `block_layout_block` in `ae.layout`) and crate-root re-exports
   are replaced by direct qualified names.
-- 20 packages carry `PORT_STATUS.md`: `ae-a11y`, `ae-agent`, `ae-audio`,
-  `ae-codec`, `ae-devtools`, `ae-embed`, `ae-embed-ffi`, `ae-gpu`, `ae-jit`,
-  `ae-js-vm`, `ae-net`, `ae-pdf`, `ae-raster`, `ae-runtime`, `ae-sandbox`,
-  `ae-shell`, `ae-shell-headless`, `ae-testing`, `ae-text`, and `ae-workers`.
+- 26 packages carry `PORT_STATUS.md`: `ae-a11y`, `ae-agent`, `ae-appkit`,
+  `ae-audio`, `ae-codec`, `ae-devtools`, `ae-embed`, `ae-embed-ffi`, `ae-gpu`,
+  `ae-jit`, `ae-js-vm`, `ae-net`, `ae-paint`, `ae-pdf`, `ae-raster`,
+  `ae-runtime`, `ae-sandbox`, `ae-shader`, `ae-shell`, `ae-shell-headless`,
+  `ae-testing`, `ae-text`, `ae-webnn`, `ae-webrtc`, `ae-workers`, and `ae-xslt`.
 - `ae-gpu` documents its native-driver FFI boundaries in
   `crates/ae-gpu/metal/ffi.blood`, `crates/ae-gpu/metal/native.blood`,
   `crates/ae-gpu/metal_bridge.c`, `crates/ae-gpu/vulkan/ffi.blood`,

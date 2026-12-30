@@ -101,7 +101,7 @@ blood-engine/
 ├── crates/<ae-*>/package.blood
 ├── crates/<ae-*>/*.blood
 ├── crates/<ae-*>/testdata/       # where a package vendors fixtures
-├── crates/<ae-*>/PORT_STATUS.md  # 20 packages with adaptation notes
+├── crates/<ae-*>/PORT_STATUS.md  # 26 packages with adaptation notes
 ├── fuzz/package.blood            # 26 seeded targets, 101 tests
 ├── xtask/package.blood
 ├── bindings/package.blood
