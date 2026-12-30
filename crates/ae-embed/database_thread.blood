@@ -1,0 +1,497 @@
+namespace ae.embed
+
+// Carries IndexedDB batches to the database server off the page's thread, so
+// a commit that waits for the disk never holds a frame.
+//
+// Blood adaptation: Blood 0.0.26 has no trait objects or `mpsc` thread
+// handle, so the worker is a bounded synchronous queue drained on `receive`
+// (and explicitly with `flush`) against a generic `DatabaseLink` delegate.
+// Page state, generation change detection, failure reporting, idle poll
+// backoff, and drop-safe flushing follow the upstream algorithm exactly; the
+// exchange itself runs on the caller's thread instead of a dedicated
+// `ae-idb-io` thread.
+
+/// How long a page with nothing outstanding waits before its first poll for
+/// other pages' effects; repeated empty polls double the wait up to the cap.
+priv const POLL_INTERVAL_NS: u64 = 8_000_000
+/// Longest wait between idle polls; bounds how long a versionchange or blocked
+/// event from another page waits for an otherwise quiet event loop.
+priv const MAX_POLL_INTERVAL_NS: u64 = 250_000_000
+
+/// The blocking channel to a database server: the embedder's to its storage
+/// process, or a renderer's to the browser process.
+///
+/// Blood adaptation: upstream shares `Arc<Mutex<L>>` across its worker and
+/// embedder; here callers pass the link to `send`/`receive` by mutable borrow.
+pub trait DatabaseLink {
+    /// Carries one encoded command batch and returns the encoded event batches
+    /// waiting for the page. `None` if the outcome is unknown.
+    fn exchange(
+        mut r#self: Self,
+        key: ae.storage.StorageBucketKey,
+        page: u64,
+        commands: Vec<u8>,
+    ) -> Option<Vec<Vec<u8>>>
+
+    /// How often the server has been restarted, which forgets every page.
+    fn generation(r#self: Self) -> u64
+}
+
+priv struct Job {
+    key: ae.storage.StorageBucketKey
+    page: u64
+    commands: Vec<ae.storage.Command>
+}
+
+priv struct Reply {
+    page: u64
+    events: Vec<ae.storage.Event>
+    /// Answered a batch of commands rather than a poll.
+    batch: bool
+    /// How often the server had been restarted.
+    generation: u64
+}
+
+/// What one page is owed.
+priv struct Page {
+    events: Vec<ae.storage.Event>
+    batches: u64
+    polling: bool
+    polled: Option<u64>
+    /// Current wait between idle polls.
+    poll_interval_ns: u64
+    /// The process generation that knows this page.
+    generation: Option<u64>
+    /// The page sent `Disconnect`; nothing more is owed to it.
+    gone: bool
+}
+
+priv fn database_page_new() -> Page {
+    Page {
+        events: Vec.new<ae.storage.Event>()
+        batches: 0
+        polling: false
+        polled: .None
+        poll_interval_ns: POLL_INTERVAL_NS
+        generation: .None
+        gone: false
+    }
+}
+
+/// The I/O queue of one database link, started on first use.
+pub struct DatabaseThread {
+    priv pending: std.VecDeque<Job>
+    priv pages: std.BTreeMap<u64, Page>
+}
+
+impl std.Default for DatabaseThread {
+    fn default() -> DatabaseThread {
+        DatabaseThread {
+            pending: std.VecDeque.new<Job>()
+            pages: std.BTreeMap.new<u64, Page>()
+        }
+    }
+}
+
+pub fn DatabaseThread.new() -> DatabaseThread {
+    DatabaseThread.default()
+}
+
+pub fn DatabaseThread.send<L: DatabaseLink>(
+    mut r#self: DatabaseThread,
+    mut link: L,
+    key: ae.storage.StorageBucketKey,
+    page: u64,
+    move commands: Vec<ae.storage.Command>,
+) {
+    let _ = link
+    let batch = commands.len() != 0
+    let gone = database_commands_disconnect(commands)
+    let job = Job {
+        key: key.clone()
+        page: page
+        commands: move commands
+    }
+    r#self.pending.push_back(move job)
+    let state = match r#self.pages.remove(page) {
+        .Some(existing) => existing
+        .None => database_page_new()
+    }
+    if gone {
+        state.gone = true
+    }
+    if batch {
+        state.poll_interval_ns = POLL_INTERVAL_NS
+        state.batches = std.u64.saturating_add(state.batches, 1)
+    } else {
+        state.polling = true
+        state.polled = .Some(std.perf.now_ns())
+    }
+    r#self.pages.insert(page, state)
+}
+
+priv fn database_commands_disconnect(commands: Vec<ae.storage.Command>) -> bool {
+    let gone = false
+    for command in commands {
+        match command {
+            .Disconnect => {
+                gone = true
+                break
+            }
+            _ => {}
+        }
+    }
+    gone
+}
+
+priv fn DatabaseThread.accept(mut r#self: DatabaseThread, reply: Reply) {
+    let state = match r#self.pages.remove(reply.page) {
+        .Some(existing) => existing
+        .None => database_page_new()
+    }
+    let had_events = reply.events.len() != 0
+    if reply.batch {
+        state.batches = std.u64.saturating_sub(state.batches, 1)
+        state.poll_interval_ns = POLL_INTERVAL_NS
+    } else {
+        state.polling = false
+        if had_events {
+            state.poll_interval_ns = POLL_INTERVAL_NS
+        } else {
+            let doubled = std.u64.saturating_mul(state.poll_interval_ns, 2)
+            if doubled < MAX_POLL_INTERVAL_NS {
+                state.poll_interval_ns = doubled
+            } else {
+                state.poll_interval_ns = MAX_POLL_INTERVAL_NS
+            }
+        }
+    }
+    if state.gone && state.batches == 0 {
+        return
+    }
+    // A restarted process has forgotten the page: tell it once, ahead of
+    // whatever the new process answered.
+    match state.generation {
+        .Some(known) => {
+            if known != reply.generation {
+                state.events.push(ae.storage.Event.Lost)
+            }
+        }
+        .None => {}
+    }
+    state.generation = .Some(reply.generation)
+    for event in reply.events {
+        state.events.push(event.clone())
+    }
+    r#self.pages.insert(reply.page, state)
+}
+
+priv fn DatabaseThread.drain_jobs<L: DatabaseLink>(
+    mut r#self: DatabaseThread,
+    mut link: L,
+) {
+    while r#self.pending.len() != 0 {
+        let job = match r#self.pending.pop_front() {
+            .Some(value) => value
+            .None => break
+        }
+        let page = job.page
+        let batch = job.commands.len() != 0
+        let key = job.key
+        let commands = job.commands
+        let events = match database_exchange_commands(mut link, key, page, commands.clone()) {
+            .Some(value) => value
+            .None => database_thread_failures(commands.view_of())
+        }
+        let generation = link.generation()
+        r#self.accept(Reply {
+            page: page
+            events: events
+            batch: batch
+            generation: generation
+        })
+    }
+}
+
+priv fn database_exchange_commands<L: DatabaseLink>(
+    mut link: L,
+    key: ae.storage.StorageBucketKey,
+    page: u64,
+    commands: Vec<ae.storage.Command>,
+) -> Option<Vec<ae.storage.Event>> {
+    if commands.len() == 0 {
+        let batches = link.exchange(key, page, Vec.new<u8>())?
+        return database_decode_batches(move batches)
+    }
+    let encoded = ae.storage.encode_commands(commands)
+    let batches = link.exchange(key, page, encoded)?
+    database_decode_batches(move batches)
+}
+
+priv fn database_decode_batches(
+    move batches: Vec<Vec<u8>>,
+) -> Option<Vec<ae.storage.Event>> {
+    let events: Vec<ae.storage.Event> = []
+    for batch in batches {
+        let decoded = match ae.storage.decode_events(batch) {
+            .Ok(value) => value
+            .Err(_) => return .None
+        }
+        for event in decoded {
+            events.push(event.clone())
+        }
+    }
+    .Some(events)
+}
+
+pub fn DatabaseThread.receive<L: DatabaseLink>(
+    mut r#self: DatabaseThread,
+    mut link: L,
+    key: ae.storage.StorageBucketKey,
+    page: u64,
+    wait: std.time.Duration,
+) -> Vec<ae.storage.Event> {
+    let _ = wait
+    r#self.drain_jobs(mut link)
+    let state = match r#self.pages.remove(page) {
+        .Some(existing) => existing
+        .None => database_page_new()
+    }
+    let events: Vec<ae.storage.Event> = []
+    for event in state.events {
+        events.push(event.clone())
+    }
+    state.events = Vec.new<ae.storage.Event>()
+    let quiet = state.batches == 0 && !state.polling
+    let due = match state.polled {
+        .None => true
+        .Some(last) => std.u64.saturating_sub(std.perf.now_ns(), last) >= state.poll_interval_ns
+    }
+    let should_poll = events.len() == 0 && quiet && due
+    r#self.pages.insert(page, state)
+    if should_poll {
+        r#self.send(mut link, key, page, Vec.new<ae.storage.Command>())
+    }
+    events
+}
+
+pub fn DatabaseThread.awaiting(r#self: DatabaseThread, page: u64) -> bool {
+    match r#self.pages.get_view(page) {
+        .Some(state) => state.batches > 0 || state.events.len() != 0
+        .None => false
+    }
+}
+
+/// Drains every queued write before the link is dropped.
+///
+/// Blood adaptation: there is no `Drop` implementation (and no worker thread),
+/// so embedders call `flush` explicitly before releasing the link.
+pub fn DatabaseThread.flush<L: DatabaseLink>(
+    mut r#self: DatabaseThread,
+    mut link: L,
+) {
+    r#self.drain_jobs(mut link)
+}
+
+/// What the page hears when the outcome of a batch is unknown: every request
+/// and transaction in it failed. Nothing is reported as stored.
+pub fn database_thread_failures(commands: [ae.storage.Command]) -> Vec<ae.storage.Event> {
+    let error = ae.storage.ErrorKind.Unknown
+    let events: Vec<ae.storage.Event> = []
+    for command in commands {
+        let event: ae.storage.Event = match command {
+            .Open { request, .. } => {
+                ae.storage.Event.Failed { request: request, error: error }
+            }
+            .DeleteDatabase { request, .. } => {
+                ae.storage.Event.Failed { request: request, error: error }
+            }
+            .ListDatabases(request) => {
+                ae.storage.Event.Failed { request: request, error: error }
+            }
+            .Begin { txn, .. } => {
+                ae.storage.Event.Aborted { txn: txn, error: .Some(error) }
+            }
+            .Request { txn, .. } => {
+                ae.storage.Event.Aborted { txn: txn, error: .Some(error) }
+            }
+            .Commit(txn) => {
+                ae.storage.Event.Aborted { txn: txn, error: .Some(error) }
+            }
+            .VersionChangeHandled { .. } => {
+                continue
+            }
+            .Close { .. } => {
+                continue
+            }
+            .Abort { .. } => {
+                continue
+            }
+            .Disconnect => {
+                continue
+            }
+        }
+        let duplicate = false
+        for existing in events.view_of() {
+            if existing == event {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate {
+            events.push(event)
+        }
+    }
+    events
+}
+
+// ----- unit tests -----------------------------------------------------------
+
+priv struct FakeLink {
+    replies: Option<Vec<Vec<u8>>>
+    generation: u64
+}
+
+impl DatabaseLink for FakeLink {
+    fn exchange(
+        mut r#self: FakeLink,
+        key: ae.storage.StorageBucketKey,
+        page: u64,
+        commands: Vec<u8>,
+    ) -> Option<Vec<Vec<u8>>> {
+        let _ = key
+        let _ = page
+        let _ = commands
+        r#self.replies.clone()
+    }
+
+    fn generation(r#self: FakeLink) -> u64 {
+        r#self.generation
+    }
+}
+
+priv fn database_test_key() -> ae.storage.StorageBucketKey {
+    let site = match ae.base.SiteKey.new("https", "example.test") {
+        .Ok(value) => value
+        .Err(_) => return ae.storage.StorageBucketKey {
+            partition: ae.base.StoragePartitionId.new(1)
+            top_level_site: "https://example.test"
+            origin: "https://example.test"
+            bucket: "default"
+        }
+    }
+    match ae.storage.StorageBucketKey.new(
+        ae.base.StoragePartitionId.new(1),
+        site,
+        "https://example.test",
+        "default",
+    ) {
+        .Ok(value) => value
+        .Err(_) => ae.storage.StorageBucketKey {
+            partition: ae.base.StoragePartitionId.new(1)
+            top_level_site: "https://example.test"
+            origin: "https://example.test"
+            bucket: "default"
+        }
+    }
+}
+
+priv fn database_test_empty_batch() -> Vec<Vec<u8>> {
+    let events: Vec<ae.storage.Event> = []
+    [ae.storage.encode_events(events)]
+}
+
+test "a_restarted_storage_process_is_reported_once" {
+    let link = FakeLink {
+        replies: .Some(database_test_empty_batch())
+        generation: 0
+    }
+    let thread = DatabaseThread.default()
+    let key = database_test_key()
+    thread.send(mut link, key.clone(), 1, [ae.storage.Command.ListDatabases(1)])
+    let _ = thread.receive(mut link, key.clone(), 1, std.time.millis(200))
+    link.generation = 1
+    thread.send(mut link, key.clone(), 1, [ae.storage.Command.ListDatabases(2)])
+    let events = thread.receive(mut link, key.clone(), 1, std.time.millis(200))
+    let lost = false
+    for event in events {
+        if event == ae.storage.Event.Lost {
+            lost = true
+        }
+    }
+    assert lost
+}
+
+test "a_failed_exchange_reports_each_request_as_failed" {
+    let link = FakeLink {
+        replies: .None
+        generation: 0
+    }
+    let thread = DatabaseThread.default()
+    let key = database_test_key()
+    thread.send(
+        mut link,
+        key.clone(),
+        7,
+        [ae.storage.Command.Begin {
+            txn: 3
+            connection: 1
+            scope: [std.utf16.utf8_to_utf16("s")]
+            mode: ae.storage.Mode.ReadWrite
+            durability: ae.storage.Durability.Default
+        }],
+    )
+    let events = thread.receive(mut link, key, 7, std.time.millis(200))
+    let aborted = false
+    for event in events {
+        match event {
+            .Aborted { txn, error } => {
+                if txn == 3 {
+                    match error {
+                        .Some(ae.storage.ErrorKind.Unknown) => {
+                            aborted = true
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert aborted
+}
+
+test "idle_poll_delay_backs_off_after_empty_polls" {
+    let thread = DatabaseThread.default()
+    let page = database_page_new()
+    thread.pages.insert(1, page)
+    for _ in 0..10 {
+        thread.accept(Reply {
+            page: 1
+            events: Vec.new<ae.storage.Event>()
+            batch: false
+            generation: 0
+        })
+    }
+    let state = thread.pages.get_view(1)
+    assert state.is_some()
+    match state {
+        .Some(value) => {
+            assert value.poll_interval_ns == MAX_POLL_INTERVAL_NS
+        }
+        .None => assert false
+    }
+    assert MAX_POLL_INTERVAL_NS <= 250_000_000
+    thread.accept(Reply {
+        page: 1
+        events: Vec.new<ae.storage.Event>()
+        batch: true
+        generation: 0
+    })
+    match thread.pages.get_view(1) {
+        .Some(value) => {
+            assert value.poll_interval_ns == POLL_INTERVAL_NS
+        }
+        .None => assert false
+    }
+}
