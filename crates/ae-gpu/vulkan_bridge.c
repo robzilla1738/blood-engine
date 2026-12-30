@@ -623,11 +623,23 @@ _Static_assert(
         memcpy(&api->field, &symbol, sizeof(symbol));                             \
     } while (0)
 
-static int32_t ae_vk_api_load(ae_vk_api *api) {
+static int32_t ae_vk_api_load_path(ae_vk_api *api, const char *soname) {
     memset(api, 0, sizeof(*api));
-    api->library = dlopen("libvulkan.so.1", RTLD_NOW);
+    if (soname == NULL || soname[0] == '\0') {
+        soname = "libvulkan.so.1";
+    }
+    api->library = dlopen(soname, RTLD_NOW);
     if (api->library == NULL) {
-        ae_vk_set_error_text("libvulkan.so.1 is not installed or not loadable");
+        if (strcmp(soname, "libvulkan.so.1") == 0) {
+            ae_vk_set_error_text("libvulkan.so.1 is not installed or not loadable");
+        } else {
+            snprintf(
+                ae_vk_error_text,
+                sizeof(ae_vk_error_text),
+                "Vulkan loader %s is not installed or not loadable",
+                soname
+            );
+        }
         return 2;
     }
     AE_VK_LOAD(create_instance, "vkCreateInstance");
@@ -672,6 +684,10 @@ static int32_t ae_vk_api_load(ae_vk_api *api) {
     AE_VK_LOAD(queue_submit, "vkQueueSubmit");
     AE_VK_LOAD(queue_wait_idle, "vkQueueWaitIdle");
     return 0;
+}
+
+static int32_t ae_vk_api_load(ae_vk_api *api) {
+    return ae_vk_api_load_path(api, "libvulkan.so.1");
 }
 
 #undef AE_VK_LOAD
@@ -944,6 +960,48 @@ int32_t ae_gpu_vulkan_loader_probe(void) {
     ae_vk_clear_error();
     ae_vk_api api;
     int32_t result = ae_vk_api_load(&api);
+    if (result != 0) {
+        return result;
+    }
+    if (api.library != NULL) {
+        dlclose(api.library);
+    }
+    return 0;
+}
+
+int32_t ae_gpu_vulkan_loader_probe_path(
+    const uint8_t *path,
+    size_t path_len
+) {
+    ae_vk_clear_error();
+    if (path == NULL && path_len != 0) {
+        ae_vk_set_error_text("Vulkan loader path pointer is null");
+        return 1;
+    }
+    if (path_len == SIZE_MAX) {
+        ae_vk_set_error_text("Vulkan loader path length overflows");
+        return 1;
+    }
+    if (path == NULL || path_len == 0) {
+        return ae_gpu_vulkan_loader_probe();
+    }
+    char *soname = (char *)calloc(path_len + 1, 1);
+    if (soname == NULL) {
+        ae_vk_set_error_text("Vulkan loader path allocation out of memory");
+        return 1;
+    }
+    for (size_t index = 0; index < path_len; index++) {
+        if (path[index] == 0) {
+            free(soname);
+            ae_vk_set_error_text("Vulkan loader path contains NUL");
+            return 1;
+        }
+        soname[index] = (char)path[index];
+    }
+    soname[path_len] = '\0';
+    ae_vk_api api;
+    int32_t result = ae_vk_api_load_path(&api, soname);
+    free(soname);
     if (result != 0) {
         return result;
     }
@@ -1958,6 +2016,15 @@ uint64_t ae_gpu_vulkan_last_error(uint8_t *buf, size_t cap) {
 }
 
 int32_t ae_gpu_vulkan_loader_probe(void) {
+    return 2;
+}
+
+int32_t ae_gpu_vulkan_loader_probe_path(
+    const uint8_t *path,
+    size_t path_len
+) {
+    (void)path;
+    (void)path_len;
     return 2;
 }
 

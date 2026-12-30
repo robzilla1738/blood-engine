@@ -141,17 +141,25 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
   from the live device. Resource release ran on the success path. The
   portable `Device.new(BackendKind.Vulkan)` also created a live lavapipe device
   and compiled a WGSL shader module through `ae-shader`.
-- **ae-shader SPIR-V caveat (outside ae-gpu):** driving a portable
+- **Resolved ae-shader SPIR-V interface/loop emission:** driving a portable
   `Device.compile_wgsl` shader to `vkCreateComputePipelines` on lavapipe
-  returned `VkResult -13` because `ae-shader` emits SPIR-V 1.5 with a
-  storage-buffer interface variable omitted from `OpEntryPoint` (confirmed by
-  `spirv-val`). The native Vulkan bridge succeeds with valid SPIR-V, so this
-  is an `ae-shader` emission gap rather than a bridge/ABI failure.
-- **Remaining live-unverified Vulkan edges:** native x86_64 Vulkan runtime was
-  not run (host is arm64; the x86_64 ELF was built/run under Docker qemu
-  emulation only), non-coherent memory flush/invalidate paths were not forced
-  on lavapipe, and GPU render graphics/texture/render-pass behavior remains the
-  intentional compile-time milestone rather than an implementation.
+  previously returned `VkResult -13` because `ae-shader` omitted
+  statically-used storage/uniform/private globals from `OpEntryPoint`. The
+  emitter now lists all statically-used module-scope variables per entry point
+  (including through helper-call closure), `validate_spirv` rejects missing
+  interface variables, and the same pass fixed `OpLoopMerge` placement
+  (immediately before the branch terminator), fragment `@builtin(position)`
+  mapping to `FragCoord`, uniform matrix block decoration, and scalar-weight
+  `mix` splatting. Generated WGSL compute/render and GLSL vertex/fragment
+  SPIR-V validates with `spirv-val --target-env vulkan1.2`; the in-tree
+  `live linux vulkan portable device computes via wgsl spirv` test executes
+  `Device.new(BackendKind.Vulkan)` + `compile_wgsl` + compute pipeline +
+  dispatch + readback on x86_64 Ubuntu 24.04 lavapipe.
+- **Remaining live-unverified Vulkan edges:** physical Vulkan GPU hardware was
+  not run (live compute evidence is lavapipe on x86_64 Linux), non-coherent
+  memory flush/invalidate paths were not forced on lavapipe, and GPU render
+  graphics/texture/render-pass behavior remains the intentional compile-time
+  milestone rather than an implementation.
 - **Usage bits:** Metal texture usage maps `SHADER_READ`/`SHADER_WRITE`/
   `RENDER_TARGET` to Metal usage bits; `COPY_DST`/`COPY_SRC` rely on shared
   storage transfer exactly like the Rust backend. Native Vulkan maps all five
@@ -168,6 +176,13 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 - `blood test crates/ae-gpu` — 37 picked / 37 passed / 0 failed
 - `blood test crates/ae-pdf crates/ae-gpu crates/ae-sandbox` —
   picked=75 passed=75 failed=0 skipped=0 refused=0 (includes cached results)
+- **x86_64 Ubuntu 24.04 + Mesa lavapipe verification:** `blood test
+  crates/ae-shader crates/ae-gpu crates/ae-paint crates/ae-raster` —
+  picked=199 executed=199 passed=199 failed=0 skipped=31 refused=0; the
+  `live linux vulkan portable device computes via wgsl spirv` test was
+  re-run uncached and passed. `spirv-val --target-env vulkan1.2` returned 0
+  for the WGSL compute/render samples, GLSL vertex/fragment samples, and
+  `ae-raster` Tier A/Tier B shaders.
 - `blood check` (workspace) — ok
 - `clang -std=c11 -Wall -Wextra -Werror -c vulkan_bridge.c` (macOS stub path) — ok
 - `zig cc -target x86_64-linux-gnu -std=c11 -Wall -Wextra -Werror -c vulkan_bridge.c` — ok
