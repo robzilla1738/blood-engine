@@ -170,3 +170,69 @@ svg_path/walk.rs}` at commit `80d9660b`:
   `svg_img_decodes_and_paints_vector_pixels` remain skipped until the active
   ae-runtime SVG task (T192) wires the new collector. `ae-page` was not modified
   by T200.
+
+## T208 R13/R14 font/text/style wiring (source target `80d9660b`)
+
+Implemented in `used.blood`, `inline.blood`, `fragment.blood`, `tree.blood`,
+and the layout call sites in `block.blood`, `flex.blood`, `grid.blood`,
+`table.blood`, `math.blood`, `multicol.blood`, `marker.blood`,
+`svg/text.blood`:
+
+- **`ch` from the used font's `'0'` glyph advance** (upstream `e47fa48e2`):
+  `used_resolve_with_fonts` / `used_resolve_fonts` retain the layout `FontSet`
+  through inherited state calls and rewrite `ch` in sizing, margins, insets,
+  padding, and `text-indent` via `FontSet.ch_advance_px` only when a `ch` unit
+  is present. Added ported test `geometry: ch_unit_uses_font_zero_glyph_advance`.
+- **Font selection wiring** (upstream `73ce047b5`, `838b1f8d3`):
+  `font_variations`, `font_style_slant`, `synthesis_style_oblique_only`, and
+  `optical_sizing` are public layout helpers; `FontQuery` now carries parsed
+  `font-variation-settings`, `font-style: oblique <angle>` (`oblique_deg`),
+  `font-optical-sizing`, and `font-synthesis-style: oblique-only` fallback.
+  `font-variation-settings` is no longer rejected as unsupported.
+- **R14 used values** (upstream `bd5ed1617`, `15ed0ea8f`): `text-wrap-style`
+  (plus `text-wrap` aliases), `hyphens`, `hyphenate-character`,
+  `hyphenate-limit-chars`, `hyphenate-limit-lines`, `text-autospace`,
+  `initial-letter` (parsed, no longer rejected), `line-clamp` /
+  `-webkit-line-clamp` / `max-lines`, `block-ellipsis`, `text-emphasis-skip`,
+  and vertical writing-mode detection.
+- **Inline layout**:
+  - `text-autospace`: 1/8 em spacing inserted between ideographs and
+    letters/numbers per CSS Text 4 §4.2 for horizontal text, measured in fitting
+    and painting.
+  - Soft hyphen (U+00AD): zero-width hidden cluster, suppressed UAX break when
+    `hyphens: none`, hyphenated break when `hyphens: manual|auto`, and
+    `hyphenate-character` glyph painted at the broken line edge.
+  - `text-wrap-style: balance|pretty`: narrowed wrap target chosen by greedy
+    line-count simulation (balance up to 6 lines; pretty avoids short last
+    lines).
+  - `-webkit-line-clamp`/`line-clamp`: limits line count and appends
+    `block-ellipsis` (`…` or custom string) to the final line, trimming
+    overflowing glyphs to the available width.
+  - `initial-letter`: a `::first-letter` text run (`BoxPseudo.FirstLetter`) with
+    `initial-letter` is shaped at the size/sink specification, placed as a float
+    exclusion so following lines wrap beside it, and carries
+    `Fragment.initial_letter_font_size`; `Fragment.translate` and
+    `emphasis_marks` translation updated.
+  - `text-emphasis-skip`: eligible clusters record center-x positions in
+    `Fragment.emphasis_marks`.
+- Tests added to `geometry_tests_14.blood` (6 tests): ch advance, autospace,
+  manual soft-hyphen break/hyphen glyph, line-clamp/ellipsis,
+  text-wrap balance, and initial-letter placement. `ae-layout` local tests:
+  569 passed, 0 failed (upstream `crates/ae-layout` has 617 `#[test]`
+  declarations at `80d9660b`).
+- Remaining gaps (exact):
+  - Automatic hyphenation (`hyphens: auto`) requires a BCP-47 language tag in
+    `FontQuery`; Blood `used_resolve` still sets `lang: None` (no document
+    language source in this crate), so `auto` makes no dictionary/rule breaks;
+    manual soft-hyphen breaks are fully wired.
+  - `::first-letter` splitting into a `BoxPseudo.FirstLetter` text run is owned
+    by the runtime layout-tree task (T202); layout consumes such a run and
+    applies initial-letter, but does not itself split plain text.
+  - `initial-letter-align`/`initial-letter-wrap` remain unparsed beyond style
+    validation; the cap-height ratio is the upstream 0.8em approximation.
+  - `line-clamp` ellipsis trims/truncates only direct text children using the
+    upstream last-space preference approximation; nested inline/atomic content
+    ellipsis truncation is simplified.
+  - `@font-face` `font-display` load state and `unicode-range` face matching are
+    implemented in `ae-text`/font-loader APIs; layout only carries the matched
+    `FontSet` and does not implement webfont network load timers.

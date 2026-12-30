@@ -232,3 +232,48 @@ and the `SvgDraw.Path/Image/Group` variants:
 - `ae-page` renders through `ae-runtime`'s legacy rect-only SVG collector, so
   the skipped ae-page SVG effect tests remain skipped until runtime integration
   (T192) lands.
+
+## T208 R13/R14 text paint wiring (source target `80d9660b`)
+
+Implemented in `builder/text.blood`, `lower.blood`, and tests:
+
+- **Text shadows** (`CSS Text Decoration 4 §4`): `text-shadow` resolves
+  comma-separated layers (2/3 lengths, color, blur validation, currentColor),
+  carries `TextShadow` on `GlyphRun`, and lowers in reverse declaration order
+  behind glyphs/decorations; blurred shadows wrap in `BeginLayer`/`EndLayer`
+  with `LayerFilter.Blur` (`sigma = blur * 0.5 * scale`). Added ported test
+  `text_lowering: text_shadow_lowers_reverse_order_with_blur_layer`.
+- **Text emphasis** (`CSS Text Decoration 4 §3`): `text-emphasis-style`
+  / `text-emphasis` shorthand and color/position resolve into `TextEmphasis`
+  with filled/open `dot`, `circle`, `double-circle`, `triangle`, `sesame`, or
+  literal string marks; layout `emphasis_marks` centers are preferred with a
+  glyph-advance fallback. Lowering emits even-odd vector paths for all five
+  shapes and both fills, above or below the content box. Added ported test
+  `text_lowering: text_emphasis_lowers_all_shapes_and_fills_to_fill_path`.
+- **Font selection fields**: `FontFaceId` now carries `oblique_deg`,
+  `variations`, `optical_sizing`, `palette` (`FontPaletteMode`: normal/light/
+  dark/named dashed-ident/srgb `palette-mix`), and `synthesis`
+  (`FontSynthesisFlags` weight/style/italic-oblique fallback from
+  `font-synthesis-*` / `font-synthesis-style: oblique-only`). Builder tests
+  cover shadow/emphasis resolution and `font-palette: dark`.
+- **Initial-letter paint size**: `Fragment.initial_letter_font_size` overrides
+  the emitted face size for `initial-letter` runs.
+- **Color glyph consumption hook**: `TextProvider` gained upstream
+  `lower_color_glyph(face_key, glyph_id, size_px, origin, transform,
+  foreground, clip, commands)`; plain and outline text lowering call it per
+  glyph, flush pending glyph placements, and splice provider commands (COLR
+  v0/v1, sbix/CBDT, SVG-in-OT). Added test
+  `text_lowering: color_glyph_provider_commands_flush_glyph_run_and_emit_paths`.
+- `ae-paint` local tests: 158 passed, 0 failed (upstream `crates/ae-paint` has
+  209 `#[test]` declarations at `80d9660b`).
+- Remaining gaps (exact):
+  - Concrete COLR/CPAL/sbix/CBDT/SVG raster decoding stays with the embedder
+    provider (upstream `ae-page/src/color_glyph.rs`); `ae-paint` defines and
+    invokes the hook but does not own a font set or PNG/XML decoder.
+  - Synthetic bold emboldening and oblique slant application are represented by
+    `FontFaceId.synthesis` flags; the provider resolves and applies the
+    synthetic outline transform (`ae-text.SyntheticStyle`), matching upstream
+    `ae-paint`'s separation.
+  - Text-shadow lowering is implemented for glyph/mask and outline runs plus
+    decoration quads; rotated/blurred shadows go through the raster layer blur
+    path, not a paint-time shadow cache.
