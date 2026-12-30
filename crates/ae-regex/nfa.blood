@@ -1,19 +1,25 @@
 namespace ae.regex
 
-// Prioritized NFA for patterns without backreferences.
+// Linear-time ordered NFA for patterns without backreferences.
 //
 // Spec: ECMA-262 §22.2.2 (pattern matching is leftmost-first, with greedy
-// quantifiers tried before their shorter alternatives). A failure memo keyed
-// by `(state, code-unit index)` makes the search linear in the input for a
-// fixed pattern: without backreferences, whether a state can match from an
-// index does not depend on the capture history. Success is not memoized, so
-// the first successful path keeps ECMAScript priority. An epsilon re-entry
-// at the same `(state, index)` is skipped while that state is still on the
-// stack; it is not recorded as a permanent failure.
+// quantifiers tried before their shorter alternatives, and capture state
+// flowing through `RepeatMatcher` and assertions). The compiled program is
+// simulated with a prioritized Thompson/Pike VM: at each input position a
+// deduplicated ordered thread list performs epsilon closure in DFS priority
+// order, and only the highest-priority thread per program counter survives.
+// Each input position is processed once, so matching is `O(input * states)`
+// with no backtracking; an accept stops lower-priority threads in its closure
+// while higher-priority threads that were queued before it may still improve
+// the match, preserving leftmost-first greedy semantics.
 //
-// Quantifiers wider than `UNROLL_LIMIT` copies are declined (`None`) so the
-// caller can run the explicit-stack backtracker instead of expanding the
-// automaton into an input-independent blow-up.
+// Lookaround assertions run the same anchored VM recursively in their own
+// direction.
+//
+// Quantifiers wider than `UNROLL_LIMIT` copies or with nullable bodies that
+// need empty-iteration counting are declined (`None`) so the caller can run
+// the explicit-stack backtracker instead of expanding the automaton into an
+// input-independent blow-up.
 
 /// Copies of a quantifier body the NFA is willing to unroll. Wider bodies
 /// decline to the backtracker, which counts repetitions without cloning states.
@@ -22,7 +28,7 @@ priv const UNROLL_LIMIT: u32 = 16
 priv enum Pred {
     Char(u32)
     Dot
-    Class(Class)
+    Class(ClassMatcher)
 }
 
 priv enum State {
@@ -81,6 +87,7 @@ priv struct NfaCompiler {
     mods: u8
     backward: bool
     swap_caps: bool
+    depth: u64
 }
 
 /// Compiled linear automaton.
@@ -89,28 +96,51 @@ priv struct Nfa {
     start: u32
     flags: Flags
     slots: u64
+    empty_saves: Vec<Option<u64>>
 }
 
-priv struct NfaFrame {
-    state: u32
-    ip: u64
-    edge: u32
+priv struct NfaThread {
+    pc: u32
+    start: u64
     saves: Vec<Option<u64>>
-    entered: bool
+}
+
+priv struct NfaCapture {
+    start: u64
+    end: u64
+    saves: Vec<Option<u64>>
+}
+
+@derive(Copy)
+priv struct NfaBudget {
+    steps: u64
+    limit: u64
+}
+
+priv fn NfaBudget.tick(mut budget: NfaBudget) -> Result<(), RegexError> {
+    budget.steps = std.u64.saturating_add(budget.steps, 1)
+    if budget.steps > budget.limit {
+        return .Err(RegexError {
+            message: "linear automaton exceeded its step bound"
+            offset: .None
+        })
+    }
+    .Ok(())
 }
 
 priv fn Nfa.compile(node: Node, flags: Flags, groups: u16) -> Option<Nfa> {
     let compiler = NfaCompiler {
-        states: [],
-        flags,
-        mods: initial_mods(flags),
-        backward: false,
-        swap_caps: false,
+        states: []
+        flags: flags
+        mods: initial_mods(flags)
+        backward: false
+        swap_caps: false
+        depth: 0
     }
     let body_opt = compiler.node(node)
     let body = match body_opt {
-        .Some(value) => value,
-        .None => return .None,
+        .Some(value) => value
+        .None => return .None
     }
     let save0 = compiler.add(State.Save { slot: 0, next: std.u32.MAX })
     let save1 = compiler.add(State.Save { slot: 1, next: std.u32.MAX })
@@ -119,34 +149,21 @@ priv fn Nfa.compile(node: Node, flags: Flags, groups: u16) -> Option<Nfa> {
     compiler.patch(body.outs, save1)
     compiler.set_next(save1, accept)
     let slots = std.u64.saturating_mul(std.u64.saturating_add(groups.to_u64(), 1), 2)
+    let empty_saves: Vec<Option<u64>> = if slots > 2 {
+        Vec.filled(slots, .None)
+    } else {
+        []
+    }
     .Some(Nfa {
-        states: compiler.states,
-        start: save0,
-        flags,
-        slots,
+        states: compiler.states
+        start: save0
+        flags: flags
+        slots: slots
+        empty_saves: empty_saves
     })
 }
 
-priv fn Nfa.exec(p: Nfa, input: [u16], from: u64, sticky: bool) -> Result<Option<Match>, RegexError> {
-    if from > input.len() {
-        return .Ok(.None)
-    }
-    let failed = Set.new<(u32, u64)>()
-    let index = from
-    loop {
-        let saves: Vec<Option<u64>> = Vec.filled(p.slots, .None)
-        let run_result = p.run(input, p.start, index, saves, false, mut failed)?
-        if run_result is .Some(done) {
-            return .Ok(.Some(nfa_saves_to_match(input, done, index)))
-        }
-        if sticky || index == input.len() {
-            return .Ok(.None)
-        }
-        index = advance_index(input, index, unicode_mode(p.flags))
-    }
-}
-
-priv fn stack_pop(mut stack: Vec<NfaFrame>) -> Option<NfaFrame> {
+priv fn nfa_pop_thread(mut stack: Vec<NfaThread>) -> Option<NfaThread> {
     try {
         Option.Some(stack.pop()?)
     } catch {
@@ -154,244 +171,442 @@ priv fn stack_pop(mut stack: Vec<NfaFrame>) -> Option<NfaFrame> {
     }
 }
 
-priv fn bump_edge(mut stack: Vec<NfaFrame>) {
-    if stack.len() > 0 {
-        let last = stack.len() - 1
-        stack[last].edge = std.u32.saturating_add(stack[last].edge, 1)
-    }
-}
-
-priv fn mark_failed(
-    mut stack: Vec<NfaFrame>,
-    mut active: Set<(u32, u64)>,
-    mut failed: Set<(u32, u64)>,
-) {
-    match stack_pop(mut stack) {
-        .Some(frame) => {
-            let _ = active.remove((frame.state, frame.ip))
-            let _ = failed.insert((frame.state, frame.ip))
+priv fn nfa_next_generation(generation: u32, mut seen: Vec<u32>) -> u32 {
+    let next = std.u32.wrapping_add(generation, 1)
+    if next == 0 {
+        let i: u64 = 0
+        while i < seen.len() {
+            seen[i] = 0
+            i += 1
         }
-        .None => {}
+        1
+    } else {
+        next
     }
 }
 
-priv fn Nfa.run(
-    p: Nfa,
-    input: [u16],
-    start: u32,
-    ip: u64,
-    move saves_arg: Vec<Option<u64>>,
-    backward: bool,
-    mut failed: Set<(u32, u64)>,
-) -> Result<Option<Vec<Option<u64>>>, RegexError> {
-    let stack: Vec<NfaFrame> = [NfaFrame {
-        state: start,
-        ip,
-        edge: 0,
-        saves: saves_arg,
-        entered: false,
-    }]
-    let active = Set.new<(u32, u64)>()
-    let steps: u64 = 0
-    let limit = nfa_step_limit(p.states.len(), input.len())
-    loop {
-        steps = std.u64.saturating_add(steps, 1)
-        if steps > limit {
-            return .Err(RegexError {
-                message: "linear automaton exceeded its step bound",
-                offset: .None,
+priv fn Nfa.exec(p: Nfa, input: [u16], from: u64, sticky: bool) -> Result<Option<Match>, RegexError> {
+    if from > input.len() {
+        return .Ok(.None)
+    }
+    let budget = NfaBudget {
+        steps: 0
+        limit: nfa_step_limit(p.states.len(), input.len())
+    }
+    let seeds: Vec<NfaThread> = []
+    let ready: Vec<NfaThread> = []
+    let next_seeds: Vec<NfaThread> = []
+    let stack: Vec<NfaThread> = []
+    let seen: Vec<u32> = Vec.filled(if p.states.len() > 1 { p.states.len() } else { 1 }, 0)
+    let generation: u32 = 0
+    let matched: Option<NfaCapture> = .None
+    let ip = from
+    let multi_start: bool = false
+    seeds.push(NfaThread {
+        pc: p.start
+        start: ip
+        saves: p.empty_saves.clone()
+    })
+    let running = true
+    while running {
+        if multi_start && !sticky && matched.is_none() {
+            seeds.push(NfaThread {
+                pc: p.start
+                start: ip
+                saves: p.empty_saves.clone()
             })
         }
-        if stack.len() == 0 {
-            return .Ok(.None)
-        }
-        let last = stack.len() - 1
-        let state_id = stack[last].state
-        let at = stack[last].ip
-        let edge = stack[last].edge
-        let entered = stack[last].entered
-        let saves_now = stack[last].saves.clone()
-        if !entered {
-            let key = (state_id, at)
-            if failed.contains(key) || !active.insert(key) {
-                let _ = stack_pop(mut stack)
-                continue
+        multi_start = true
+        generation = nfa_next_generation(generation, mut seen)
+        ready.clear()
+        let accepted: Option<NfaCapture> = .None
+        let seed_count = seeds.len()
+        let si: u64 = 0
+        while si < seed_count {
+            if accepted.is_some() {
+                break
             }
-            stack[last].entered = true
+            let seed = seeds[si].clone()
+            stack.clear()
+            p.add_state(
+                seed,
+                input,
+                ip,
+                mut ready,
+                mut stack,
+                mut seen,
+                generation,
+                mut budget,
+                mut accepted,
+                0
+            )?
+            si += 1
         }
-        let state_opt: Option<State> = if state_id.to_u64() < p.states.len() {
-            Option.Some(p.states[state_id.to_u64()].clone())
-        } else {
-            Option.None
+        seeds.clear()
+        stack.clear()
+        match accepted {
+            .Some(found) => matched = .Some(found)
+            .None => {}
         }
-        let state = match state_opt {
-            .Some(value) => value,
+        next_seeds.clear()
+        let next_ip: Option<u64> = .None
+        let ri: u64 = 0
+        while ri < ready.len() {
+            let thread = ready[ri].clone()
+            let index = thread.pc.to_u64()
+            if index < p.states.len() {
+                match p.states[index] {
+                    .Consume { pred, next, mods } => {
+                        let advanced = advance(
+                            input,
+                            ip,
+                            pred,
+                            flags_with_mods(p.flags, mods),
+                            false
+                        )
+                        match advanced {
+                            .Some(new_ip) => {
+                                next_seeds.push(NfaThread {
+                                    pc: next
+                                    start: thread.start
+                                    saves: thread.saves.clone()
+                                })
+                                if next_ip.is_none() {
+                                    next_ip = .Some(new_ip)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ri += 1
+        }
+        ready.clear()
+        match next_ip {
+            .Some(advanced) => {
+                ip = advanced
+                let old_seeds = next_seeds.clone()
+                seeds.clear()
+                for item in old_seeds {
+                    seeds.push(item.clone())
+                }
+            }
             .None => {
-                mark_failed(mut stack, mut active, mut failed)
-                continue
+                match matched {
+                    .Some(found) => {
+                        return .Ok(.Some(nfa_saves_to_match(
+                            input,
+                            found.start,
+                            found.end,
+                            found.saves,
+                            p.slots
+                        )))
+                    }
+                    .None => {}
+                }
+                if sticky || ip >= input.len() {
+                    return .Ok(.None)
+                }
+                ip = advance_index(input, ip, unicode_mode(p.flags))
+                multi_start = true
             }
         }
-        match state {
-            .Accept => return .Ok(.Some(saves_now))
-            .Jump(next) => {
-                if edge == 0 {
-                    bump_edge(mut stack)
-                    stack.push(NfaFrame {
-                        state: next,
-                        ip: at,
-                        edge: 0,
-                        saves: saves_now,
-                        entered: false,
-                    })
-                } else {
-                    mark_failed(mut stack, mut active, mut failed)
-                }
+    }
+    .Ok(.None)
+}
+
+priv fn Nfa.add_state(
+    p: Nfa,
+    seed: NfaThread,
+    input: [u16],
+    ip: u64,
+    mut ready: Vec<NfaThread>,
+    mut stack: Vec<NfaThread>,
+    mut seen: Vec<u32>,
+    generation: u32,
+    mut budget: NfaBudget,
+    mut accepted: Option<NfaCapture>,
+    depth: u64,
+) -> Result<(), RegexError> {
+    stack.push(seed.clone())
+    while stack.len() > 0 {
+        let thread = match nfa_pop_thread(mut stack) {
+            .Some(value) => value
+            .None => break
+        }
+        budget.tick()?
+        let index = thread.pc.to_u64()
+        if index >= seen.len() {
+            continue
+        }
+        if seen[index] == generation {
+            continue
+        }
+        seen[index] = generation
+        if index >= p.states.len() {
+            continue
+        }
+        match p.states[index] {
+            .Accept => {
+                accepted = .Some(NfaCapture {
+                    start: thread.start
+                    end: ip
+                    saves: thread.saves
+                })
+                return .Ok(())
             }
-            .Split(edges) => {
-                let edge_index = edge.to_u64()
-                if edge_index >= edges.len() {
-                    mark_failed(mut stack, mut active, mut failed)
-                    continue
-                }
-                let next = edges[edge_index]
-                bump_edge(mut stack)
-                stack.push(NfaFrame {
-                    state: next,
-                    ip: at,
-                    edge: 0,
-                    saves: saves_now,
-                    entered: false,
+            .Jump(next) => {
+                stack.push(NfaThread {
+                    pc: next
+                    start: thread.start
+                    saves: thread.saves
                 })
             }
-            .Consume { pred, next, mods } => {
-                if edge == 0 {
-                    bump_edge(mut stack)
-                    let advanced = advance(
-                        input,
-                        at,
-                        pred,
-                        flags_with_mods(p.flags, mods),
-                        backward,
-                    )
-                    if advanced is .Some(new_ip) {
-                        stack.push(NfaFrame {
-                            state: next,
-                            ip: new_ip,
-                            edge: 0,
-                            saves: saves_now,
-                            entered: false,
-                        })
-                    }
-                } else {
-                    mark_failed(mut stack, mut active, mut failed)
+            .Split(edges) => {
+                let start = thread.start
+                let saves = thread.saves
+                let count = edges.len()
+                let ei = count
+                while ei > 0 {
+                    ei -= 1
+                    let next = edges[ei]
+                    stack.push(NfaThread {
+                        pc: next
+                        start: start
+                        saves: saves.clone()
+                    })
                 }
             }
-            .ClearCaps { low, high, next } => {
-                if edge == 0 {
-                    bump_edge(mut stack)
-                    let saves = saves_now
-                    let slot = low.to_u64() * 2
-                    let end = (high.to_u64() + 1) * 2
-                    let sc = slot
-                    while sc < end {
-                        if sc < saves.len() {
-                            saves[sc] = .None
-                        }
-                        sc += 1
-                    }
-                    stack.push(NfaFrame {
-                        state: next,
-                        ip: at,
-                        edge: 0,
-                        saves,
-                        entered: false,
-                    })
-                } else {
-                    mark_failed(mut stack, mut active, mut failed)
-                }
+            .Consume { .. } => {
+                ready.push(thread)
             }
             .Save { slot, next } => {
-                if edge == 0 {
-                    bump_edge(mut stack)
-                    let saves = saves_now
-                    if slot.to_u64() < saves.len() {
-                        saves[slot] = .Some(at)
+                let start = if slot == 0 { ip } else { thread.start }
+                let saves = thread.saves
+                if slot >= 2 {
+                    let slot_index = slot.to_u64()
+                    if slot_index < saves.len() {
+                        saves[slot_index] = .Some(ip)
                     }
-                    stack.push(NfaFrame {
-                        state: next,
-                        ip: at,
-                        edge: 0,
-                        saves,
-                        entered: false,
-                    })
-                } else {
-                    mark_failed(mut stack, mut active, mut failed)
                 }
+                stack.push(NfaThread {
+                    pc: next
+                    start: start
+                    saves: saves
+                })
+            }
+            .ClearCaps { low, high, next } => {
+                let low_slot = low.to_u64() * 2
+                let end_slot = (high.to_u64() + 1) * 2
+                let saves = thread.saves
+                let len = saves.len()
+                if low_slot < len && low_slot >= 2 {
+                    let last = if end_slot < len { end_slot } else { len }
+                    let slot = low_slot
+                    while slot < last {
+                        saves[slot] = .None
+                        slot += 1
+                    }
+                }
+                stack.push(NfaThread {
+                    pc: next
+                    start: thread.start
+                    saves: saves
+                })
             }
             .Anchor { kind, next, mods } => {
-                if edge == 0 {
-                    bump_edge(mut stack)
-                    if anchor_matches(kind, input, at, flags_with_mods(p.flags, mods)) {
-                        stack.push(NfaFrame {
-                            state: next,
-                            ip: at,
-                            edge: 0,
-                            saves: saves_now,
-                            entered: false,
-                        })
-                    }
-                } else {
-                    mark_failed(mut stack, mut active, mut failed)
+                if anchor_matches(kind, input, ip, flags_with_mods(p.flags, mods)) {
+                    stack.push(NfaThread {
+                        pc: next
+                        start: thread.start
+                        saves: thread.saves
+                    })
                 }
             }
             .Look { ahead, positive, sub, next } => {
-                if edge == 0 {
-                    bump_edge(mut stack)
-                    let found = p.run(
-                        input,
-                        sub,
-                        at,
-                        saves_now.clone(),
-                        !ahead,
-                        mut failed,
-                    )?
-                    let ok = found.is_some() == positive
-                    if ok {
-                        let saves = if positive {
-                            match found {
-                                .Some(value) => value,
-                                .None => saves_now,
-                            }
-                        } else {
-                            saves_now
-                        }
-                        stack.push(NfaFrame {
-                            state: next,
-                            ip: at,
-                            edge: 0,
-                            saves,
-                            entered: false,
+                let start = thread.start
+                let saves = thread.saves
+                let found = p.run_look(
+                    input,
+                    sub,
+                    ip,
+                    start,
+                    saves,
+                    !ahead,
+                    mut budget,
+                    depth + 1
+                )?
+                if positive {
+                    match found {
+                        .Some(done) => stack.push(NfaThread {
+                            pc: next
+                            start: start
+                            saves: done
                         })
+                        .None => {}
                     }
                 } else {
-                    mark_failed(mut stack, mut active, mut failed)
+                    match found {
+                        .None => stack.push(NfaThread {
+                            pc: next
+                            start: start
+                            saves: saves
+                        })
+                        .Some(_) => {}
+                    }
                 }
             }
+        }
+    }
+    .Ok(())
+}
+
+priv fn Nfa.run_look(
+    p: Nfa,
+    input: [u16],
+    sub: u32,
+    ip: u64,
+    start: u64,
+    saves: Vec<Option<u64>>,
+    backward: bool,
+    mut budget: NfaBudget,
+    depth: u64,
+) -> Result<Option<Vec<Option<u64>>>, RegexError> {
+    check_stack(depth)?
+    let seeds: Vec<NfaThread> = [NfaThread { pc: sub, start: start, saves: saves.clone() }]
+    let ready: Vec<NfaThread> = []
+    let next_seeds: Vec<NfaThread> = []
+    let stack: Vec<NfaThread> = []
+    let seen: Vec<u32> = Vec.filled(if p.states.len() > 1 { p.states.len() } else { 1 }, 0)
+    let generation: u32 = 0
+    let matched: Option<Vec<Option<u64>>> = .None
+    let at = ip
+    loop {
+        generation = nfa_next_generation(generation, mut seen)
+        ready.clear()
+        let accepted: Option<NfaCapture> = .None
+        let seed_count = seeds.len()
+        let si: u64 = 0
+        while si < seed_count {
+            if accepted.is_some() {
+                break
+            }
+            let seed = seeds[si].clone()
+            stack.clear()
+            p.add_state(
+                seed,
+                input,
+                at,
+                mut ready,
+                mut stack,
+                mut seen,
+                generation,
+                mut budget,
+                mut accepted,
+                depth
+            )?
+            si += 1
+        }
+        seeds.clear()
+        stack.clear()
+        match accepted {
+            .Some(found) => matched = .Some(found.saves)
+            .None => {}
+        }
+        next_seeds.clear()
+        let next_at: Option<u64> = .None
+        let ri: u64 = 0
+        while ri < ready.len() {
+            let thread = ready[ri].clone()
+            let index = thread.pc.to_u64()
+            if index < p.states.len() {
+                match p.states[index] {
+                    .Consume { pred, next, mods } => {
+                        let advanced = advance(
+                            input,
+                            at,
+                            pred,
+                            flags_with_mods(p.flags, mods),
+                            backward
+                        )
+                        match advanced {
+                            .Some(new_at) => {
+                                next_seeds.push(NfaThread {
+                                    pc: next
+                                    start: thread.start
+                                    saves: thread.saves.clone()
+                                })
+                                if next_at.is_none() {
+                                    next_at = .Some(new_at)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ri += 1
+        }
+        ready.clear()
+        match next_at {
+            .Some(advanced) => {
+                at = advanced
+                let old_seeds = next_seeds.clone()
+                seeds.clear()
+                for item in old_seeds {
+                    seeds.push(item.clone())
+                }
+            }
+            .None => return .Ok(matched)
         }
     }
 }
 
 priv fn advance(input: [u16], ip: u64, pred: Pred, flags: Flags, backward: bool) -> Option<u64> {
+    // Fast path for the common single-code-unit case: no Unicode code-point
+    // decoding and no case-folding table lookup are needed.
+    let single_unit = !unicode_mode(flags)
+    match pred {
+        .Char(cp) => {
+            if cp > 0xFFFF {
+                single_unit = false
+            }
+        }
+        _ => {}
+    }
+    if single_unit {
+        if backward {
+            if ip == 0 {
+                return .None
+            }
+            let previous = ip - 1
+            if previous >= input.len() {
+                return .None
+            }
+            let unit = input[previous].to_u32()
+            if !pred_ok(pred, unit, flags) {
+                return .None
+            }
+            return .Some(previous)
+        }
+        if ip >= input.len() {
+            return .None
+        }
+        let unit = input[ip].to_u32()
+        if !pred_ok(pred, unit, flags) {
+            return .None
+        }
+        return .Some(std.u64.saturating_add(ip, 1))
+    }
     if backward {
         let prev = prev_atom(input, ip, atom_unicode(pred, flags))?
         if !pred_ok(pred, prev.0, flags) {
             return .None
         }
-        return if ip >= prev.1 {
-            .Some(ip - prev.1)
-        } else {
-            .None
-        }
+        return if ip >= prev.1 { .Some(ip - prev.1) } else { .None }
     }
     let next = read_atom(input, ip, atom_unicode(pred, flags))?
     if !pred_ok(pred, next.0, flags) {
@@ -410,9 +625,15 @@ priv fn atom_unicode(pred: Pred, flags: Flags) -> bool {
 
 priv fn pred_ok(pred: Pred, cp: u32, flags: Flags) -> bool {
     match pred {
-        .Char(expected) => fold_eq(cp, expected, flags)
+        .Char(expected) => {
+            if !flags.ignore_case {
+                cp == expected
+            } else {
+                fold_eq(cp, expected, flags)
+            }
+        }
         .Dot => flags.dot_all || !is_line_terminator(cp)
-        .Class(class) => class_matches(class, cp, flags)
+        .Class(class) => class_matcher_accepts(class, cp, flags)
     }
 }
 
@@ -426,36 +647,55 @@ priv fn u16_units_vec(input: [u16], start: u64, end: u64) -> Vec<u16> {
     out
 }
 
-priv fn nfa_saves_to_match(input: [u16], saves: Vec<Option<u64>>, at: u64) -> Match {
-    let start = at
-    if saves.len() > 0 {
-        if saves[0] is .Some(value) {
-            start = value
-        }
-    }
-    let end = start
-    if saves.len() > 1 {
-        if saves[1] is .Some(value) {
-            end = value
-        }
-    }
+priv fn nfa_saves_to_match(
+    input: [u16],
+    start: u64,
+    end: u64,
+    saves: Vec<Option<u64>>,
+    slots: u64,
+) -> Match {
     let groups: Vec<Option<Vec<u16>>> = []
     let group_spans: Vec<Option<(u64, u64)>> = []
-    let index: u64 = 0
-    while index + 1 < saves.len() {
-        let left = saves[index]
-        let right = saves[index + 1]
-        let span = capture_span(input, left, right)
-        if span is .Some(pair) {
+    let full_span: Option<(u64, u64)> = .None
+    if start <= end && end <= input.len() {
+        full_span = .Some((start, end))
+    }
+    match full_span {
+        .Some(pair) => {
             groups.push(.Some(u16_units_vec(input, pair.0, pair.1)))
             group_spans.push(.Some(pair))
-        } else {
+        }
+        .None => {
             groups.push(.None)
             group_spans.push(.None)
         }
+    }
+    let index: u64 = 2
+    while index + 1 < slots {
+        let left = captures_slot(saves, index)
+        let right = captures_slot(saves, index + 1)
+        let span = capture_span(input, left, right)
+        match span {
+            .Some(pair) => {
+                groups.push(.Some(u16_units_vec(input, pair.0, pair.1)))
+                group_spans.push(.Some(pair))
+            }
+            .None => {
+                groups.push(.None)
+                group_spans.push(.None)
+            }
+        }
         index += 2
     }
-    Match { start, end, groups, group_spans }
+    Match { start: start, end: end, groups: groups, group_spans: group_spans }
+}
+
+priv fn captures_slot(saves: Vec<Option<u64>>, index: u64) -> Option<u64> {
+    if index < saves.len() {
+        saves[index]
+    } else {
+        .None
+    }
 }
 
 priv fn capture_span(
@@ -474,8 +714,8 @@ priv fn capture_span(
 priv fn nfa_step_limit(states: u64, input_len: u64) -> u64 {
     let count = if states > 1 { states } else { 1 }
     let span = std.u64.saturating_add(input_len, 1)
-    let scale = std.u64.saturating_mul(std.u64.saturating_mul(count, span), span)
-    std.u64.saturating_add(std.u64.saturating_mul(scale, 8), 10_000)
+    let scale = std.u64.saturating_mul(count, span)
+    std.u64.saturating_add(std.u64.saturating_mul(std.u64.saturating_mul(scale, span), 8), 10_000)
 }
 
 priv fn NfaCompiler.add(mut c: NfaCompiler, state: State) -> u32 {
@@ -536,12 +776,23 @@ priv fn NfaCompiler.patch(mut c: NfaCompiler, outs: Vec<Out>, target: u32) {
 }
 
 priv fn NfaCompiler.node(mut c: NfaCompiler, node: Node) -> Option<Frag> {
+    c.depth += 1
+    if check_stack(c.depth).is_err() {
+        c.depth -= 1
+        return .None
+    }
+    let result = c.node_inner(node)
+    c.depth -= 1
+    result
+}
+
+priv fn NfaCompiler.node_inner(mut c: NfaCompiler, node: Node) -> Option<Frag> {
     let owned_kind = node.kind.clone()
     match owned_kind {
         .Empty => .Some(c.empty())
         .Char(cp) => .Some(c.chars(cp))
         .Dot => .Some(c.consume(Pred.Dot))
-        .Class(class) => .Some(c.consume(Pred.Class(class)))
+        .Class(class) => .Some(c.consume(Pred.Class(class_matcher_compile(class))))
         .Anchor(kind) => {
             let state = c.add(State.Anchor { kind, next: std.u32.MAX, mods: c.mods })
             .Some(Frag { start: state, outs: [Out.Next(state)] })
