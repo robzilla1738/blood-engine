@@ -6,14 +6,14 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 
 | Rust source | Blood source | Status |
 |---|---|---|
-| `src/lib.rs` | `lib.blood` | Complete: backend/format enums, validation, ranges, usage bitsets, binding/pipeline compatibility, byte sizes, typed errors, portable `Device` API routed to native Metal on macOS arm64 and the pure-Blood software core on Vulkan |
-| `src/software` (Rust clean-room shader execution not in crate) | `software.blood` | Complete pure-Blood execution core over `ae-shader` IR: compute dispatch, rasterization, blending, sRGB, texture formats; used by the portability path |
+| `src/lib.rs` | `lib.blood` | Complete: backend/format enums, validation, ranges, usage bitsets, binding/pipeline compatibility, byte sizes, typed errors, portable `Device` API routed to native Metal on macOS arm64 and native Vulkan on Linux, with typed `BackendUnavailable`/`DeviceCreation` instead of a silent software fallback |
+| `src/software` (Rust clean-room shader execution not in crate) | `software.blood` | Complete pure-Blood execution core over `ae-shader` IR: compute dispatch, rasterization, blending, sRGB, texture formats; retained as a standalone no-FFI helper module (not consulted by portable `Device`) |
 | `src/metal/mod.rs` (portable Metal behavior) | `metal/mod.blood` | Portable `Device` Metal adapter over the native driver, validation, stage-in packing helpers, typed errors |
 | `src/metal/ffi.rs` + `src/metal/mod.rs` (native path) | `metal/ffi.blood`, `metal/native.blood`, `metal_bridge.c` | Native macOS arm64 Metal backend behind `MetalFfi`: device/queue, MSL shader library compilation, compute/render pipeline creation (including Metal `vertexAttributes` stage-in reflection/packing), shared buffers/textures, CPU read/write, compute dispatch, single-draw render pass, explicit release |
 | `src/metal/mod.rs` tests | `metal_tests.blood`, `native_tests.blood` | Stage-in packing tests, pure native Metal mapping/validation tests, and in-tree live Metal device/compute/render/stage-in/buffer/texture/error tests |
-| `src/vulkan/mod.rs` (portable behavior and native driver) | `vulkan/mod.blood` | Portable `Device` software fallback preserved: SPIR-V validation, host-visible buffer state, compute dispatch over the pure-Blood core; incomplete graphics/texture operations return the same typed milestone errors as the Rust compile-time backend |
-| `src/vulkan/mod.rs` (native path) | `vulkan/ffi.blood`, `vulkan/native.blood`, `vulkan_bridge.c` | Opt-in native Linux Vulkan 1.3 backend behind `VulkanFfi`: `libvulkan.so.1` dlopen/dlsym loader, device/queue creation, SPIR-V shader module, compute pipeline/layout, host-visible buffer create/write/read, compute dispatch, explicit release, and the Rust backend's typed milestone errors for graphics pipeline/texture/render pass |
-| `src/lib.rs` + `src/vulkan/mod.rs` tests | `lib_tests.blood`, `vulkan_tests.blood` | Existing tests retained; native Vulkan validation/config tests, typed-error tests, and bridge-stub symbol tests added |
+| `src/vulkan/mod.rs` (portable behavior) | `vulkan/mod.blood` | Portable `Device` Vulkan adapter over the native driver: SPIR-V validation via `VulkanDevice.compile_*`, host-visible buffers, compute dispatch and render-pass binding mapping through `VulkanFfi`, typed error mapping, and the Rust compile-time milestone errors for graphics pipeline/texture/render pass |
+| `src/vulkan/mod.rs` (native path) | `vulkan/ffi.blood`, `vulkan/native.blood`, `vulkan_bridge.c` | Native Linux Vulkan 1.3 backend behind `VulkanFfi`: `libvulkan.so.1` dlopen/dlsym loader, device/queue creation, SPIR-V shader module, compute pipeline/layout, host-visible buffer create/write/read, compute dispatch, explicit release, and the Rust backend's typed milestone errors for graphics pipeline/texture/render pass |
+| `src/lib.rs` + `src/vulkan/mod.rs` tests | `lib_tests.blood`, `vulkan_tests.blood` | Existing tests retained; native Vulkan validation/config tests, typed-error tests, bridge-stub symbol tests, and portable `Device` Vulkan unavailable/adapter error-mapping tests added |
 
 ## Native Metal backend
 
@@ -41,7 +41,7 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
   `MetalFfi` bridge. `Device.new(BackendKind.Metal)` returns
   `GpuError.BackendUnavailable` off macOS, matching Rust.
 
-## Native Vulkan backend (opt-in on Linux)
+## Native Vulkan backend (portable Device on Linux)
 
 - `vulkan_bridge.c` is the C shim mirroring the Rust `src/vulkan/mod.rs`
   backend. It loads `libvulkan.so.1` with `dlopen`/`dlsym` and declares the
@@ -83,38 +83,47 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 - `VulkanDevice.create_shader_library` validates the SPIR-V header words
   (`words.len() >= 5 && words[0] == SPIRV_MAGIC`) before calling the bridge,
   mirroring Rust `create_shader_module`.
+- The portable `Device` routes `Device.new(BackendKind.Vulkan)` to
+  `VulkanDevice.new()`, with no silent software fallback. On Linux it creates
+  the native device (missing `libvulkan.so.1` maps to
+  `GpuError.BackendUnavailable` with the Rust loader message; other creation
+  failures map to `GpuError.DeviceCreation`). Off Linux, including this macOS
+  arm64 host, `Device.new(BackendKind.Vulkan)` returns
+  `GpuError.BackendUnavailable`. On macOS `BackendKind.Metal` and
+  `Device.new_preferred()` remain on the native Metal path unchanged.
 
 ### Portable `Device` and capability wiring
 
-- `MetalFfi` remains an explicit capability as before. The workspace grants
-  `allow_ffi: true` on every dependency edge needed for root reachability to
-  `ae-gpu` and to packages whose tests or mains provide the service:
-  `ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell` all
-  already have `allow_ffi: true` on their `ae-gpu` (and transitive) edges, and
-  their roots currently provide only `ae.gpu.MetalFfi` (plus
-  `AppKitFfi`/`KernelSandbox` where applicable).
-- `VulkanFfi` is an explicit capability in Blood 0.0.26 as well. Native Vulkan
-  consumers declare `needs { VulkanFfi }` and provide
-  `provide { ae.gpu.VulkanFfi } { .. }` at the program/test root. The in-tree
-  `vulkan_tests.blood` tests provide it locally.
-- **Portable `Device` on Vulkan is intentionally not wired to `VulkanFfi` in
-  this change.** Adding `needs { VulkanFfi }` to the portable `Device`
-  entry points would force every existing consumer crate root
-  (`ae-raster`, `ae-paint`, `ae-compositor`, `ae-webgpu`, `ae-shell`, and
-  their tests/mains) to add `VulkanFfi` to its `provide` layer; editing those
-  crates is outside the `ae-gpu` change boundary. The portable `Device`
-  Vulkan path therefore remains on the pure-Blood software core so all
-  existing workspace checks/tests keep working. Native Vulkan is opt-in via
-  `VulkanDevice` and the `VulkanFfi` service until the consumer roots are
-  updated together.
+- `MetalFfi` and `VulkanFfi` are both explicit capabilities in Blood 0.0.26,
+  declared in the same `ae-gpu` `.Ffi` block. The portable `Device` methods and
+  the resource `release` functions carry `needs { MetalFfi, VulkanFfi }`
+  because their Metal/Vulkan branches are statically matched; the native
+  adapters in `metal/mod.blood` and `vulkan/mod.blood` declare their own
+  `needs { MetalFfi }` / `needs { VulkanFfi }` rows.
+- The workspace grants `allow_ffi: true` on every dependency edge needed for
+  root reachability to `ae-gpu`: `ae-raster`, `ae-compositor`, `ae-webgpu`,
+  `ae-paint`, and `ae-shell` (including transitive `ae-raster`,
+  `ae-compositor`, and `ae-paint` edges) already carry it from the Metal
+  wiring.
+- All callers that transitively reach the portable `Device` (`ae-raster`,
+  `ae-compositor`, `ae-webgpu`, `ae-paint`, `ae-shell` interactive/window
+  paths, and their tests/mains) now carry `ae.gpu.VulkanFfi` alongside
+  `ae.gpu.MetalFfi` in their `needs`/`provide` rows, and every root provides
+  both services (plus `AppKitFfi`/`KernelSandbox` where applicable). In-tree
+  `lib_tests.blood` and `vulkan_tests.blood` tests provide both services.
 
 ## Deliberate Blood adaptations / remaining gaps
 
-- **Software core retained for portable Vulkan Device:** `software.blood` has
-  no FFI and remains the execution path for portable `Device` on the Vulkan
-  surface and pure helper tests. It mirrors Metal fragment
+- **Software core is an explicit helper, not a Device fallback:**
+  `software.blood` has no FFI and remains a standalone pure helper core; the
+  portable `Device` no longer consults it. It mirrors Metal fragment
   `@builtin(position)` semantics for struct inputs so the shared shader corpus
-  is consistent across both backends.
+  remains consistent across both backends if a caller exercises the helpers
+  directly.
+- **Portable Vulkan on non-Linux hosts stays typed-unavailable:**
+  `Device.new(BackendKind.Vulkan)` routes to `VulkanDevice` on every host, so
+  macOS/non-Linux returns `GpuError.BackendUnavailable` (no software fallback).
+  On macOS `BackendKind.Metal` and `Device.new_preferred()` remain Metal.
 - **Native Vulkan graphics/texture features remain unimplemented:** matching
   the Rust crate's compile-time milestone, Vulkan render pipelines, textures,
   texture upload/readback, and render-pass execution return the same typed
@@ -143,12 +152,21 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
 ## Verification
 
 - `blood check crates/ae-gpu` — ok
-- `blood test crates/ae-gpu` — 34 picked / 34 passed / 0 failed
-  (24 pre-existing tests including live native Metal tests + 10 new native
-  Vulkan pure validation/config, bridge-stub, and typed-error mapping tests)
+- `blood lint crates/ae-gpu` — 0 findings
+- `blood test crates/ae-gpu` — 37 picked / 37 passed / 0 failed
+  (24 pre-existing tests including live native Metal tests + 10 native Vulkan
+  pure validation/config, bridge-stub, and typed-error mapping tests + 3 new
+  portable `Device` Vulkan unavailable/adapter error-mapping tests)
 - `blood check` (workspace) — ok
+- `blood test crates/ae-gpu crates/ae-raster crates/ae-compositor crates/ae-webgpu crates/ae-paint crates/ae-shell crates/ae-shell-headless crates/ae-testing` —
+  picked=710 passed=710 failed=0 skipped=0 refused=0
+- `blood test` (workspace) — picked=4412 passed=4412 failed=0 skipped=3
+  refused=0 on macOS arm64 (cached counts vary across reruns)
 - `clang -std=c11 -Wall -Wextra -Werror -c vulkan_bridge.c` (macOS stub path) — ok
 - `zig cc -target x86_64-linux-gnu -std=c11 -Wall -Wextra -Werror -c vulkan_bridge.c` — ok
 - `zig cc -target aarch64-linux-gnu -std=c11 -Wall -Wextra -Werror -c vulkan_bridge.c` — ok
-- `blood test` (workspace) — 4128 picked / 4128 passed / 0 failed
-  (3 pre-existing manual skips) on macOS arm64; unrelated crates unchanged
+- Verified on macOS arm64 host: workspace typecheck, portable Vulkan typed
+  unavailable/validation/error mapping tests, test suite, C bridge compile
+  (macOS stub + Linux x86-64/aarch64 cross-compile). Unverified: live Linux
+  `libvulkan.so.1` runtime/device/pipeline dispatch (no Linux Vulkan runtime on
+  this host).

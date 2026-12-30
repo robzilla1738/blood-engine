@@ -62,10 +62,10 @@ expose the required behavior.
   at the CLI root.
 - **`ae-gpu` capability.** Added `Dep { name: "ae-gpu", allow_ffi: true }`
   (plus `allow_ffi: true` on `ae-raster`, `ae-compositor`, and `ae-paint`) so
-  the portable `ae.gpu.Device` Metal path reaches the native driver through
-  `ae.gpu.MetalFfi`. Interactive browser methods, window sessions, and tests
-  that tick or drive the browser carry the capability and provide
-  `ae.gpu.MetalFfi` at their roots.
+  the portable `ae.gpu.Device` Metal and Vulkan paths reach their native
+  drivers through `ae.gpu.MetalFfi` and `ae.gpu.VulkanFfi`. Interactive
+  browser methods, window sessions, and tests that tick or drive the browser
+  carry both capabilities and provide both at their roots.
 - **Geometry / layout borrows.** `Document.transition_time_ms`,
   `RenderTree.build_scoped_with_options`, and `render_live_document_view`
   require mutable `Document` access in Blood; the port routes those through
