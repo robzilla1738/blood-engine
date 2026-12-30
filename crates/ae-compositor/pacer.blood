@@ -1,0 +1,403 @@
+namespace ae.compositor
+
+// Display-paced frame scheduler with visibility, motion, and in-flight gating.
+//
+// Spec: Aux Engine SPEC §13 (display-locked scheduling up to 120–240 Hz,
+// zero redundant wakeups at idle, bounded in-flight frames, reduced-motion
+// preservation).
+
+/// Maximum number of frames allowed in flight simultaneously.
+pub const MAX_IN_FLIGHT_FRAMES: u8 = 2
+
+/// Visibility state of the presenting surface or tab.
+@derive(Copy, Eq)
+pub enum PresentationVisibility {
+    /// Surface is visible on screen and eligible to present.
+    Visible
+    /// Tab is backgrounded in a multi-tab window.
+    Hidden
+    /// Window is minimized to the dock / taskbar.
+    Minimized
+    /// Window is completely occluded by other windows.
+    Occluded
+}
+
+/// Whether this surface is currently visible to the user.
+pub fn PresentationVisibility.is_visible(visibility: PresentationVisibility) -> bool {
+    match visibility {
+        .Visible => true
+        _ => false
+    }
+}
+
+/// User motion preference (`prefers-reduced-motion`).
+///
+/// Spec: Media Queries Level 5 §11.1 (`prefers-reduced-motion`).
+@derive(Copy, Eq)
+pub enum MotionPreference {
+    /// Standard continuous animations.
+    Full
+    /// Reduced motion: compositor animations snap to completion without
+    /// suppressing final completion events.
+    Reduced
+}
+
+/// Pending visual damage accumulated since the last presented frame.
+@derive(Copy, Eq)
+pub enum DamageKind {
+    /// Surface matches the current scene; no composition or upload is needed.
+    None
+    /// Only compositor-owned properties changed; retained layers can be
+    /// recomposited without a main-thread paint.
+    CompositorOnly
+    /// DOM, style, layout, or paint content changed; a content frame is needed.
+    FullContent
+}
+
+/// Combines two damage levels, keeping the stronger requirement.
+pub fn DamageKind.merge(damage: DamageKind, other: DamageKind) -> DamageKind {
+    match damage {
+        .FullContent => .FullContent
+        _ => match other {
+            .FullContent => .FullContent
+            .CompositorOnly => .CompositorOnly
+            .None => if damage == .CompositorOnly { .CompositorOnly } else { .None }
+        }
+    }
+}
+
+/// Outcome of polling `FramePacer.poll_frame` at a timestamp.
+@derive(Copy, Eq)
+pub enum FrameDecision {
+    /// No pending damage and no active animation.
+    SkipIdle
+    /// Surface is not visible; zero frames are painted or uploaded.
+    SkipHidden
+    /// In-flight frame budget is full.
+    DeferInFlight {
+        /// Currently submitted frames awaiting completion.
+        in_flight: u8
+        /// Configured upper bound.
+        max_in_flight: u8
+    }
+    /// Eligible compositor-only frame reusing retained layers.
+    CompositeOnly {
+        /// Scheduled display ticket.
+        ticket: FrameTicket
+        /// Whether pixels changed and require a surface upload.
+        upload_surface: bool
+    }
+    /// Full content frame required.
+    FullFrame {
+        /// Scheduled display ticket.
+        ticket: FrameTicket
+    }
+}
+
+/// Honest accounting counters reported by `FramePacer`.
+@derive(Copy, Eq, Default)
+pub struct PacerStats {
+    /// Total frames scheduled.
+    pub scheduled_frames: u64
+    /// Frames satisfied via the compositor-only fast path.
+    pub compositor_only_frames: u64
+    /// Polls skipped because there was no visual damage or active animation.
+    pub skipped_idle: u64
+    /// Polls skipped because the window/tab was hidden, minimized, or occluded.
+    pub skipped_hidden: u64
+    /// Polls deferred because the in-flight frame budget was full.
+    pub deferred_in_flight: u64
+    /// Surface uploads avoided when damage was empty.
+    pub surface_uploads_skipped: u64
+}
+
+/// Display-paced frame scheduler combining `FrameSchedule` with visibility,
+/// reduced-motion, damage, and bounded in-flight frame gating.
+@derive(Eq)
+pub struct FramePacer {
+    priv schedule: FrameSchedule
+    priv max_in_flight: u8
+    priv in_flight: u8
+    priv visibility: PresentationVisibility
+    priv motion: MotionPreference
+    priv pending_damage: DamageKind
+    priv needs_restore_frame: bool
+    priv has_active_animation: bool
+    priv next_animation_end_ns: Option<u64>
+    priv stats: PacerStats
+}
+
+/// Creates a new pacer aligned to `origin_ns` at `target_hz` (`1..=240`)
+/// with an in-flight bound (`1..=2`).
+pub fn FramePacer.new(
+    origin_ns: u64,
+    target_hz: u32,
+    max_in_flight: u8,
+) -> Result<FramePacer, CompositorError> {
+    if max_in_flight == 0 || max_in_flight > MAX_IN_FLIGHT_FRAMES {
+        return .Err(validation("max_in_flight must be 1..=${MAX_IN_FLIGHT_FRAMES}"))
+    }
+    let schedule = FrameSchedule.new(origin_ns, target_hz)?
+    .Ok(FramePacer {
+        schedule: schedule
+        max_in_flight: max_in_flight
+        in_flight: 0
+        visibility: .Visible
+        motion: .Full
+        pending_damage: .None
+        needs_restore_frame: false
+        has_active_animation: false
+        next_animation_end_ns: .None
+        stats: PacerStats {
+            scheduled_frames: 0
+            compositor_only_frames: 0
+            skipped_idle: 0
+            skipped_hidden: 0
+            deferred_in_flight: 0
+            surface_uploads_skipped: 0
+        }
+    })
+}
+
+/// Reconfigures the target display refresh rate anchored at `now_ns`.
+pub fn FramePacer.set_target_hz(
+    mut pacer: FramePacer,
+    now_ns: u64,
+    target_hz: u32,
+) -> Result<(), CompositorError> {
+    if pacer.schedule.target_hz() == target_hz {
+        return .Ok(())
+    }
+    pacer.schedule = FrameSchedule.new(now_ns, target_hz)?
+    .Ok(())
+}
+
+/// Configured target refresh rate in Hz.
+pub fn FramePacer.target_hz(pacer: FramePacer) -> u32 {
+    pacer.schedule.target_hz()
+}
+
+/// Current visibility state.
+pub fn FramePacer.visibility(pacer: FramePacer) -> PresentationVisibility {
+    pacer.visibility
+}
+
+/// Current motion preference.
+pub fn FramePacer.motion_preference(pacer: FramePacer) -> MotionPreference {
+    pacer.motion
+}
+
+/// Number of currently in-flight frames.
+pub fn FramePacer.in_flight(pacer: FramePacer) -> u8 {
+    pacer.in_flight
+}
+
+/// Configured in-flight frame cap.
+pub fn FramePacer.max_in_flight(pacer: FramePacer) -> u8 {
+    pacer.max_in_flight
+}
+
+/// Pending visual damage level.
+pub fn FramePacer.pending_damage(pacer: FramePacer) -> DamageKind {
+    pacer.pending_damage
+}
+
+/// Scheduler missed-deadline counter from the underlying schedule.
+pub fn FramePacer.dropped_deadlines(pacer: FramePacer) -> u64 {
+    pacer.schedule.dropped()
+}
+
+/// Honest accounting counters for diagnostics and tracing.
+pub fn FramePacer.stats(pacer: FramePacer) -> PacerStats {
+    pacer.stats
+}
+
+/// Updates surface visibility. Transitioning from any non-visible state back
+/// to `Visible` schedules an immediate restore frame.
+pub fn FramePacer.set_visibility(
+    mut pacer: FramePacer,
+    visibility: PresentationVisibility,
+) {
+    let was_visible = pacer.visibility.is_visible()
+    pacer.visibility = visibility
+    if !was_visible && visibility.is_visible() {
+        pacer.needs_restore_frame = true
+        pacer.pending_damage = pacer.pending_damage.merge(DamageKind.CompositorOnly)
+    }
+}
+
+/// Updates user reduced-motion preference.
+pub fn FramePacer.set_motion_preference(
+    mut pacer: FramePacer,
+    motion: MotionPreference,
+) {
+    pacer.motion = motion
+}
+
+/// Records new visual damage since the previous present.
+pub fn FramePacer.mark_damage(mut pacer: FramePacer, damage: DamageKind) {
+    pacer.pending_damage = pacer.pending_damage.merge(damage)
+}
+
+/// Updates active compositor animation state.
+pub fn FramePacer.set_active_animation(
+    mut pacer: FramePacer,
+    active: bool,
+    next_end_ns: Option<u64>,
+) {
+    pacer.has_active_animation = active
+    pacer.next_animation_end_ns = if active { next_end_ns } else { .None }
+}
+
+/// Marks one in-flight frame as completed by the presentation backend.
+pub fn FramePacer.complete_frame(mut pacer: FramePacer) -> Result<(), CompositorError> {
+    if pacer.in_flight == 0 {
+        return .Err(validation("cannot complete frame when none is in flight"))
+    }
+    pacer.in_flight -= 1
+    .Ok(())
+}
+
+/// Returns the next absolute nanosecond timestamp when the shell should wake.
+pub fn FramePacer.next_wake_ns(pacer: FramePacer, now_ns: u64) -> Option<u64> {
+    if !pacer.visibility.is_visible() {
+        return pacer.next_animation_end_ns
+    }
+    if pacer.in_flight >= pacer.max_in_flight {
+        return .None
+    }
+    let needs_frame = pacer.needs_restore_frame
+        || pacer.pending_damage != DamageKind.None
+        || pacer.has_active_animation
+    if !needs_frame {
+        return .None
+    }
+    if pacer.needs_restore_frame {
+        return .Some(now_ns)
+    }
+    let probe = pacer.schedule
+    match probe.begin_frame(now_ns) {
+        .Ok(ticket) => .Some(ticket.deadline_ns)
+        .Err(_) => .None
+    }
+}
+
+/// Decides whether a frame should be presented at `now_ns`.
+pub fn FramePacer.poll_frame(
+    mut pacer: FramePacer,
+    now_ns: u64,
+) -> Result<FrameDecision, CompositorError> {
+    if !pacer.visibility.is_visible() {
+        pacer.stats.skipped_hidden = std.u64.saturating_add(pacer.stats.skipped_hidden, 1)
+        pacer.stats.surface_uploads_skipped =
+            std.u64.saturating_add(pacer.stats.surface_uploads_skipped, 1)
+        return .Ok(FrameDecision.SkipHidden)
+    }
+    if pacer.in_flight >= pacer.max_in_flight {
+        pacer.stats.deferred_in_flight =
+            std.u64.saturating_add(pacer.stats.deferred_in_flight, 1)
+        return .Ok(FrameDecision.DeferInFlight {
+            in_flight: pacer.in_flight
+            max_in_flight: pacer.max_in_flight
+        })
+    }
+    let has_work = pacer.needs_restore_frame
+        || pacer.pending_damage != DamageKind.None
+        || pacer.has_active_animation
+    if !has_work {
+        pacer.stats.skipped_idle = std.u64.saturating_add(pacer.stats.skipped_idle, 1)
+        pacer.stats.surface_uploads_skipped =
+            std.u64.saturating_add(pacer.stats.surface_uploads_skipped, 1)
+        return .Ok(FrameDecision.SkipIdle)
+    }
+    let ticket = pacer.schedule.begin_frame(now_ns)?
+    pacer.in_flight += 1
+    pacer.stats.scheduled_frames = std.u64.saturating_add(pacer.stats.scheduled_frames, 1)
+    let damage = pacer.pending_damage
+    let restore = pacer.needs_restore_frame
+    pacer.pending_damage = .None
+    pacer.needs_restore_frame = false
+    if damage == .FullContent {
+        .Ok(FrameDecision.FullFrame { ticket: ticket })
+    } else {
+        pacer.stats.compositor_only_frames =
+            std.u64.saturating_add(pacer.stats.compositor_only_frames, 1)
+        let upload_surface =
+            restore || damage == DamageKind.CompositorOnly || pacer.has_active_animation
+        if !upload_surface {
+            pacer.stats.surface_uploads_skipped =
+                std.u64.saturating_add(pacer.stats.surface_uploads_skipped, 1)
+        }
+        .Ok(FrameDecision.CompositeOnly { ticket: ticket, upload_surface: upload_surface })
+    }
+}
+
+test "compositor idle pacer skips frames and returns no wake deadline" {
+    let pacer = FramePacer.new(0, 60, 2)?
+    assert pacer.next_wake_ns(0).is_none()
+    assert pacer.poll_frame(0)? == FrameDecision.SkipIdle
+    assert pacer.in_flight() == 0
+    assert pacer.stats().skipped_idle == 1
+    assert pacer.stats().surface_uploads_skipped == 1
+}
+
+test "compositor hidden and minimized surfaces skip paints and restore immediately" {
+    let pacer = FramePacer.new(0, 120, 2)?
+    pacer.mark_damage(DamageKind.FullContent)
+    pacer.set_active_animation(true, .Some(500_000_000))
+    pacer.set_visibility(PresentationVisibility.Minimized)
+    assert pacer.next_wake_ns(10_000_000) == .Some(500_000_000)
+    assert pacer.poll_frame(10_000_000)? == FrameDecision.SkipHidden
+    assert pacer.in_flight() == 0
+    assert pacer.stats().skipped_hidden == 1
+    pacer.set_visibility(PresentationVisibility.Visible)
+    assert pacer.next_wake_ns(20_000_000) == .Some(20_000_000)
+    let decision = pacer.poll_frame(20_000_000)?
+    match decision {
+        .FullFrame { .. } => {}
+        _ => assert false
+    }
+    assert pacer.in_flight() == 1
+    pacer.complete_frame()?
+    assert pacer.in_flight() == 0
+}
+
+test "compositor in flight bound defers extra frames until completion" {
+    let pacer = FramePacer.new(0, 60, 2)?
+    pacer.set_active_animation(true, .None)
+    match pacer.poll_frame(0)? {
+        .CompositeOnly { upload_surface, .. } => assert upload_surface
+        _ => assert false
+    }
+    match pacer.poll_frame(16_666_667)? {
+        .CompositeOnly { upload_surface, .. } => assert upload_surface
+        _ => assert false
+    }
+    assert pacer.next_wake_ns(33_333_334).is_none()
+    assert pacer.poll_frame(33_333_334)? == FrameDecision.DeferInFlight {
+        in_flight: 2
+        max_in_flight: 2
+    }
+    assert pacer.stats().deferred_in_flight == 1
+    pacer.complete_frame()?
+    assert pacer.next_wake_ns(33_333_334).is_some()
+    match pacer.poll_frame(33_333_334)? {
+        .CompositeOnly { .. } => {}
+        _ => assert false
+    }
+    pacer.complete_frame()?
+    pacer.complete_frame()?
+    assert pacer.complete_frame().is_err()
+}
+
+test "compositor rejects invalid in flight bounds and supports hz switch" {
+    assert FramePacer.new(0, 60, 0).is_err()
+    assert FramePacer.new(0, 60, 3).is_err()
+    let pacer = FramePacer.new(0, 60, 1)?
+    assert pacer.target_hz() == 60
+    pacer.set_target_hz(1_000_000, 120)?
+    assert pacer.target_hz() == 120
+    pacer.mark_damage(DamageKind.CompositorOnly)
+    let wake = pacer.next_wake_ns(1_000_000)
+    assert wake == .Some(1_000_000)
+}
