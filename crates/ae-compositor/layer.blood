@@ -1,0 +1,1092 @@
+namespace ae.compositor
+
+// Retained compositor layer tree, fast-path eligibility, hit testing, and CPU
+// layer composition fallback.
+//
+// Spec: Aux Engine SPEC §13 (retained layers/tiles for transform, opacity, and
+// scroll composition; preserved hit-testing and clipping; honest fallback when
+// effects require full rasterization).
+
+/// Default bounded byte budget for retained layer surfaces (`64 MiB`).
+pub const DEFAULT_LAYER_MEMORY_BUDGET: u64 = 64 * 1024 * 1024
+
+/// Maximum pixel count for a single retained layer surface (`16M` pixels = `64 MiB`).
+const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024
+
+/// Stable identifier for a retained compositor layer.
+@derive(Copy, Eq, Ord)
+pub struct LayerId {
+    /// Raw identifier value.
+    pub value: u64
+}
+
+/// Creates a layer identifier.
+pub fn LayerId.new(value: u64) -> LayerId {
+    LayerId { value: value }
+}
+
+/// Axis-aligned integer clip rectangle in viewport pixels.
+@derive(Copy, Eq)
+pub struct LayerClip {
+    /// Left edge in viewport pixels.
+    pub x: i32
+    /// Top edge in viewport pixels.
+    pub y: i32
+    /// Width in viewport pixels.
+    pub width: u32
+    /// Height in viewport pixels.
+    pub height: u32
+}
+
+/// Intersects this clip with `[0, viewport_w) x [0, viewport_h)`.
+pub fn LayerClip.clamp_to_viewport(
+    clip: LayerClip,
+    viewport_w: u32,
+    viewport_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let vw = viewport_w.to_u64().to_i64()
+    let vh = viewport_h.to_u64().to_i64()
+    let cx = clip.x.to_i64()
+    let cy = clip.y.to_i64()
+    let cw = clip.width.to_u64().to_i64()
+    let ch = clip.height.to_u64().to_i64()
+    let x0 = std.num.clamp(cx, 0, vw)
+    let y0 = std.num.clamp(cy, 0, vh)
+    let x1 = std.num.clamp(cx + cw, 0, vw)
+    let y1 = std.num.clamp(cy + ch, 0, vh)
+    if x1 <= x0 || y1 <= y0 {
+        return .None
+    }
+    .Some((x0.to_u64().to_u32(), y0.to_u64().to_u32(), x1.to_u64().to_u32(), y1.to_u64().to_u32()))
+}
+
+/// Retained `Rgba8Unorm` bitmap backing a compositor layer.
+@derive(Eq)
+pub struct LayerSurface {
+    priv width: u32
+    priv height: u32
+    priv pixels: Vec<u8>
+    priv content_revision: u64
+}
+
+/// Validates and constructs a tightly packed `Rgba8Unorm` layer surface.
+pub fn LayerSurface.new(
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    content_revision: u64,
+) -> Result<LayerSurface, CompositorError> {
+    if width == 0 || height == 0 || width > MAX_CONTENT_EXTENT || height > MAX_CONTENT_EXTENT {
+        return .Err(validation("layer surface edges must be 1..=${MAX_CONTENT_EXTENT}"))
+    }
+    let px_count = width.to_u64() * height.to_u64()
+    if px_count > MAX_LAYER_PIXELS {
+        return .Err(validation("layer surface exceeds ${MAX_LAYER_PIXELS} pixels"))
+    }
+    let expected_bytes = px_count * 4
+    if pixels.len() != expected_bytes {
+        return .Err(validation("layer pixel length ${pixels.len()} does not match ${expected_bytes}"))
+    }
+    .Ok(LayerSurface {
+        width: width
+        height: height
+        pixels: pixels.clone()
+        content_revision: content_revision
+    })
+}
+
+/// Surface width in pixels.
+pub fn LayerSurface.width(surface: LayerSurface) -> u32 {
+    surface.width
+}
+
+/// Surface height in pixels.
+pub fn LayerSurface.height(surface: LayerSurface) -> u32 {
+    surface.height
+}
+
+/// Tightly packed `Rgba8Unorm` bytes.
+pub fn LayerSurface.pixels(surface: LayerSurface) -> [u8] {
+    surface.pixels.view_of()
+}
+
+/// Monotonic content revision used to detect unchanged surface uploads.
+pub fn LayerSurface.content_revision(surface: LayerSurface) -> u64 {
+    surface.content_revision
+}
+
+/// Byte footprint of this layer's pixel buffer.
+pub fn LayerSurface.byte_len(surface: LayerSurface) -> u64 {
+    surface.pixels.len()
+}
+
+/// Compositor-mutable properties of a retained layer.
+@derive(Copy, Eq)
+pub struct LayerProps {
+    /// Base X position in content space (or viewport space if `!scroll_coupled`).
+    pub offset_x: f32
+    /// Base Y position in content space (or viewport space if `!scroll_coupled`).
+    pub offset_y: f32
+    /// CSS transform horizontal translation in pixels.
+    pub translate_x: f32
+    /// CSS transform vertical translation in pixels.
+    pub translate_y: f32
+    /// Axis-aligned horizontal scale (`> 0`).
+    pub scale_x: f32
+    /// Axis-aligned vertical scale (`> 0`).
+    pub scale_y: f32
+    /// Layer opacity in `[0.0, 1.0]`.
+    pub opacity: f32
+    /// Whether this layer scrolls with `ScrollPinch` (`false` for `position: fixed`).
+    pub scroll_coupled: bool
+    /// Optional axis-aligned clip in viewport pixels.
+    pub clip: Option<LayerClip>
+    /// Optional explicit reason this layer requires full CPU raster fallback.
+    pub fallback_reason: Option<LayerFallbackReason>
+}
+
+/// Default layer properties: identity transform, opaque, scroll-coupled.
+pub fn LayerProps.default() -> LayerProps {
+    LayerProps {
+        offset_x: 0.0
+        offset_y: 0.0
+        translate_x: 0.0
+        translate_y: 0.0
+        scale_x: 1.0
+        scale_y: 1.0
+        opacity: 1.0
+        scroll_coupled: true
+        clip: .None
+        fallback_reason: .None
+    }
+}
+
+/// Honest reason why a frame cannot take the retained-layer compositor fast path.
+@derive(Copy, Eq)
+pub enum LayerFallbackReason {
+    /// Viewport has zero width or height.
+    ZeroSizedViewport
+    /// Layer tree contains no retained layers.
+    EmptyLayerTree
+    /// A layer uses `backdrop-filter`.
+    BackdropFilter
+    /// A layer uses a non-axis-aligned clip or mask.
+    NonAxisClip
+    /// A layer uses a complex blend mode.
+    ComplexBlendMode
+    /// A layer uses rotation, skew, 3D, non-positive scale, or non-finite values.
+    UnsupportedTransform
+}
+
+/// Fast-path eligibility result for a `LayerTree`.
+@derive(Copy, Eq)
+pub enum LayerEligibility {
+    /// Every layer can be composited directly from retained surfaces.
+    Eligible
+    /// Full rasterization fallback is required for correctness.
+    CpuFallback(LayerFallbackReason)
+}
+
+/// Property animated on the compositor thread without main-thread restyle.
+@derive(Copy, Eq)
+pub enum AnimatedProperty {
+    /// Horizontal transform translation.
+    TranslateX
+    /// Vertical transform translation.
+    TranslateY
+    /// Layer opacity (`[0, 1]`).
+    Opacity
+}
+
+/// Compositor-driven scalar animation bound to a retained layer.
+@derive(Copy)
+pub struct LayerAnimation {
+    /// Target layer identifier.
+    pub layer_id: LayerId
+    /// Property driven by `scalar`.
+    pub property: AnimatedProperty
+    /// Linear animation timeline record.
+    pub scalar: ScalarAnimation
+    /// Whether completion has already been reported.
+    pub completed: bool
+}
+
+/// Completed compositor animation notification so the main thread preserves
+/// final CSS animation events (`animationend`).
+@derive(Copy, Eq)
+pub struct CompletedLayerAnimation {
+    /// Target layer identifier.
+    pub layer_id: LayerId
+    /// Completed property.
+    pub property: AnimatedProperty
+}
+
+/// One retained layer entry inside a `LayerTree`.
+pub struct RetainedLayer {
+    /// Stable layer identifier.
+    pub id: LayerId
+    /// Retained pixel surface.
+    pub surface: LayerSurface
+    /// Current compositor properties.
+    pub props: LayerProps
+}
+
+/// Output of compositing a `LayerTree` into a viewport RGBA8 buffer.
+@derive(Eq)
+pub struct CompositeOutput {
+    /// Viewport width in pixels.
+    pub width: u32
+    /// Viewport height in pixels.
+    pub height: u32
+    /// Tightly packed `Rgba8Unorm` pixels (row-major).
+    pub pixels: Vec<u8>
+    /// Number of retained layers composited.
+    pub layers_composited: u64
+    /// True when the scene signature matched the last present.
+    pub skipped_unchanged_upload: bool
+}
+
+/// Retained layer tree supporting bounded memory eviction, compositor-driven
+/// transform/opacity animations, exact hit-testing, and deterministic CPU
+/// composition.
+pub struct LayerTree {
+    priv layers: Vec<RetainedLayer>
+    priv animations: Vec<LayerAnimation>
+    priv max_bytes: u64
+    priv total_bytes: u64
+    priv last_signature: Option<u64>
+    priv last_frame: Option<Vec<u8>>
+    priv last_viewport_x: u32
+    priv last_viewport_y: u32
+}
+
+/// Creates an empty layer tree with the default byte budget.
+pub fn LayerTree.default() -> LayerTree {
+    LayerTree.new(DEFAULT_LAYER_MEMORY_BUDGET)
+}
+
+/// Creates an empty layer tree with an explicit byte budget for retained
+/// layer surfaces.
+pub fn LayerTree.new(max_bytes: u64) -> LayerTree {
+    LayerTree {
+        layers: Vec.new<RetainedLayer>()
+        animations: Vec.new<LayerAnimation>()
+        max_bytes: max_bytes
+        total_bytes: 0
+        last_signature: .None
+        last_frame: .None
+        last_viewport_x: 0
+        last_viewport_y: 0
+    }
+}
+
+/// Total retained pixel bytes across all layers in this tree.
+pub fn LayerTree.total_bytes(tree: LayerTree) -> u64 {
+    tree.total_bytes
+}
+
+/// Configured memory budget in bytes.
+pub fn LayerTree.max_bytes(tree: LayerTree) -> u64 {
+    tree.max_bytes
+}
+
+/// Current back-to-front ordered layers.
+pub fn LayerTree.layers(tree: LayerTree) -> [RetainedLayer] {
+    tree.layers.view_of()
+}
+
+/// Clears all retained layers, animations, and cached output.
+pub fn LayerTree.clear(mut tree: LayerTree) {
+    tree.layers.clear()
+    tree.animations.clear()
+    tree.total_bytes = 0
+    tree.last_signature = .None
+    tree.last_frame = .None
+    tree.last_viewport_x = 0
+    tree.last_viewport_y = 0
+}
+
+/// Inserts or replaces a retained layer while enforcing `max_bytes`.
+pub fn LayerTree.upsert_layer(
+    mut tree: LayerTree,
+    id: LayerId,
+    surface: LayerSurface,
+    props: LayerProps,
+) -> Result<(), CompositorError> {
+    validate_props_finite(props)?
+    let new_bytes = surface.byte_len()
+    if new_bytes > tree.max_bytes {
+        return .Err(validation("layer surface (${new_bytes} bytes) exceeds layer tree budget (${tree.max_bytes} bytes)"))
+    }
+    let found = for i in 0..tree.layers.len() {
+        if tree.layers[i].id == id {
+            let old_bytes = tree.layers[i].surface.byte_len()
+            tree.total_bytes = std.u64.saturating_sub(tree.total_bytes, old_bytes)
+            tree.layers[i].surface = surface.clone()
+            tree.layers[i].props = props
+            tree.total_bytes = std.u64.saturating_add(tree.total_bytes, new_bytes)
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        tree.layers.push(RetainedLayer { id: id, surface: surface.clone(), props: props })
+        tree.total_bytes = std.u64.saturating_add(tree.total_bytes, new_bytes)
+    }
+    tree.enforce_memory_budget(.Some(id))
+    .Ok(())
+}
+
+/// Updates only the compositor-owned properties of an existing retained layer.
+pub fn LayerTree.update_props(
+    mut tree: LayerTree,
+    id: LayerId,
+    props: LayerProps,
+) -> Result<(), CompositorError> {
+    validate_props_finite(props)?
+    for i in 0..tree.layers.len() {
+        if tree.layers[i].id == id {
+            tree.layers[i].props = props
+            return .Ok(())
+        }
+    }
+    .Err(validation("layer id not found in layer tree"))
+}
+
+/// Removes any layer whose id is not in `keep_ids`.
+pub fn LayerTree.retain_layers(mut tree: LayerTree, keep_ids: [LayerId]) {
+    let kept_layers = Vec.new<RetainedLayer>()
+    let bytes: u64 = 0
+    for i in 0..tree.layers.len() {
+        if id_in_list(tree.layers[i].id, keep_ids) {
+            bytes = std.u64.saturating_add(bytes, tree.layers[i].surface.byte_len())
+            kept_layers.push(tree.layers[i].clone())
+        }
+    }
+    let kept_animations = Vec.new<LayerAnimation>()
+    for i in 0..tree.animations.len() {
+        if id_in_list(tree.animations[i].layer_id, keep_ids) {
+            kept_animations.push(tree.animations[i])
+        }
+    }
+    tree.layers = kept_layers
+    tree.animations = kept_animations
+    tree.total_bytes = bytes
+}
+
+/// Registers a compositor-driven animation on `layer_id`.
+pub fn LayerTree.add_animation(mut tree: LayerTree, animation: LayerAnimation) {
+    let filtered = Vec.new<LayerAnimation>()
+    for i in 0..tree.animations.len() {
+        let existing = tree.animations[i]
+        if !(existing.layer_id == animation.layer_id && existing.property == animation.property) {
+            filtered.push(existing)
+        }
+    }
+    filtered.push(animation)
+    tree.animations = filtered
+}
+
+/// Whether any registered compositor animation is still unfinished.
+pub fn LayerTree.has_active_animations(tree: LayerTree) -> bool {
+    for i in 0..tree.animations.len() {
+        if !tree.animations[i].completed {
+            return true
+        }
+    }
+    false
+}
+
+/// Earliest completion deadline among unfinished compositor animations,
+/// relative to `clock_origin_ns`.
+pub fn LayerTree.next_animation_end_ns(
+    tree: LayerTree,
+    clock_origin_ns: u64,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..tree.animations.len() {
+        let anim = tree.animations[i]
+        if anim.completed {
+            continue
+        }
+        let start = anim.scalar.start_ns
+        let duration = anim.scalar.duration_ns
+        if start > std.u64.MAX - clock_origin_ns {
+            continue
+        }
+        let deadline = clock_origin_ns + start
+        if duration > std.u64.MAX - deadline {
+            continue
+        }
+        let deadline = deadline + duration
+        match best {
+            .Some(current) => if deadline < current { best = .Some(deadline) }
+            .None => best = .Some(deadline)
+        }
+    }
+    best
+}
+
+/// Advances all compositor animations at `now_ns`, applying updated
+/// transform/opacity values directly onto retained layers.
+pub fn LayerTree.tick_animations(
+    mut tree: LayerTree,
+    clock: AnimationClock,
+    now_ns: u64,
+    motion: MotionPreference,
+) -> Result<Vec<CompletedLayerAnimation>, CompositorError> {
+    match clock.elapsed_ns(now_ns) {
+        .Some(_) => {}
+        .None => return .Err(validation("timestamp is before the animation clock origin"))
+    }
+    let completed = Vec.new<CompletedLayerAnimation>()
+    for i in 0..tree.animations.len() {
+        let anim = tree.animations[i]
+        if anim.completed {
+            continue
+        }
+        let layer_idx = match layer_index(tree, anim.layer_id) {
+            .Some(index) => index
+            .None => {
+                tree.animations[i].completed = true
+                continue
+            }
+        }
+        let elapsed = match clock.elapsed_ns(now_ns) {
+            .Some(value) => value
+            .None => 0
+        }
+        let end_offset = std.u64.saturating_add(anim.scalar.start_ns, anim.scalar.duration_ns)
+        let value: f32 = 0.0
+        let finished = false
+        if motion == .Reduced {
+            if elapsed >= anim.scalar.start_ns {
+                value = anim.scalar.to
+                finished = true
+            } else {
+                value = anim.scalar.from
+                finished = false
+            }
+        } else {
+            let sampled = clock.sample(now_ns, anim.scalar)?
+            value = sampled
+            finished = elapsed >= end_offset
+        }
+        match anim.property {
+            .TranslateX => {
+                tree.layers[layer_idx].props.translate_x = value
+            }
+            .TranslateY => {
+                tree.layers[layer_idx].props.translate_y = value
+            }
+            .Opacity => {
+                tree.layers[layer_idx].props.opacity = std.num.clamp(value, 0.0, 1.0)
+            }
+        }
+        if finished {
+            tree.animations[i].completed = true
+            completed.push(CompletedLayerAnimation {
+                layer_id: anim.layer_id
+                property: anim.property
+            })
+        }
+    }
+    .Ok(completed)
+}
+
+/// Evaluates whether the entire layer tree can be composited via the
+/// retained-layer fast path without falling back to full rasterization.
+pub fn LayerTree.check_fast_path(
+    tree: LayerTree,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> LayerEligibility {
+    if viewport_width == 0 || viewport_height == 0 {
+        return LayerEligibility.CpuFallback(LayerFallbackReason.ZeroSizedViewport)
+    }
+    if tree.layers.len() == 0 {
+        return LayerEligibility.CpuFallback(LayerFallbackReason.EmptyLayerTree)
+    }
+    for i in 0..tree.layers.len() {
+        let p = tree.layers[i].props
+        match p.fallback_reason {
+            .Some(reason) => return LayerEligibility.CpuFallback(reason)
+            .None => {}
+        }
+        if !std.f32.is_finite(p.scale_x)
+            || !std.f32.is_finite(p.scale_y)
+            || p.scale_x <= 0.0
+            || p.scale_y <= 0.0
+            || !std.f32.is_finite(p.opacity)
+        {
+            return LayerEligibility.CpuFallback(LayerFallbackReason.UnsupportedTransform)
+        }
+    }
+    LayerEligibility.Eligible
+}
+
+/// Hit-tests `(viewport_x, viewport_y)` front-to-back across retained layers.
+pub fn LayerTree.hit_test(
+    tree: LayerTree,
+    viewport_x: f32,
+    viewport_y: f32,
+    scroll: ScrollPinch,
+) -> Result<Option<(LayerId, f32, f32)>, CompositorError> {
+    if !std.f32.is_finite(viewport_x) || !std.f32.is_finite(viewport_y) {
+        return .Err(validation("hit-test coordinates must be finite"))
+    }
+    let idx = tree.layers.len()
+    while idx > 0 {
+        idx -= 1
+        let layer = tree.layers[idx].clone()
+        let p = layer.props
+        match p.clip {
+            .Some(clip) => {
+                let vx = viewport_x.to_f64()
+                let vy = viewport_y.to_f64()
+                let left = clip.x.to_i64().to_f64()
+                let top = clip.y.to_i64().to_f64()
+                let right = left + clip.width.to_u64().to_f64()
+                let bottom = top + clip.height.to_u64().to_f64()
+                if vx < left || vx >= right || vy < top || vy >= bottom {
+                    continue
+                }
+            }
+            .None => {}
+        }
+        if p.scale_x <= 0.0 || p.scale_y <= 0.0 {
+            continue
+        }
+        let base_x: f32 = 0.0
+        let base_y: f32 = 0.0
+        if p.scroll_coupled {
+            let mapped = scroll.viewport_to_content(viewport_x, viewport_y)?
+            base_x = mapped.0
+            base_y = mapped.1
+        } else {
+            base_x = viewport_x
+            base_y = viewport_y
+        }
+        let local_x = (base_x - p.offset_x - p.translate_x) / p.scale_x
+        let local_y = (base_y - p.offset_y - p.translate_y) / p.scale_y
+        let w = extent_to_f32(layer.surface.width)
+        let h = extent_to_f32(layer.surface.height)
+        if local_x >= 0.0 && local_x < w && local_y >= 0.0 && local_y < h {
+            return .Ok(.Some((layer.id, local_x, local_y)))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Deterministic CPU compositor for retained layers.
+pub fn LayerTree.composite_cpu(
+    mut tree: LayerTree,
+    viewport_width: u32,
+    viewport_height: u32,
+    clear_rgba: [u8; 4],
+    scroll: ScrollPinch,
+) -> Result<CompositeOutput, CompositorError> {
+    match tree.check_fast_path(viewport_width, viewport_height) {
+        .CpuFallback(reason) => {
+            return .Err(validation("layer tree requires CPU raster fallback: ${fallback_name(reason)}"))
+        }
+        .Eligible => {}
+    }
+    let signature = tree.scene_signature(viewport_width, viewport_height, clear_rgba, scroll)
+    if tree.last_signature == .Some(signature)
+        && tree.last_viewport_x == viewport_width
+        && tree.last_viewport_y == viewport_height
+    {
+        match tree.last_frame {
+            .Some(cached) => {
+                return .Ok(CompositeOutput {
+                    width: viewport_width
+                    height: viewport_height
+                    pixels: cached.clone()
+                    layers_composited: 0
+                    skipped_unchanged_upload: true
+                })
+            }
+            .None => {}
+        }
+    }
+    let px_count = viewport_width.to_u64() * viewport_height.to_u64()
+    if px_count > MAX_LAYER_PIXELS {
+        return .Err(validation("viewport exceeds maximum compositor pixel count"))
+    }
+    let byte_len = px_count * 4
+    let pixels = Vec.filled<u8>(byte_len, 0)
+    let clear_i: u64 = 0
+    while clear_i + 4 <= byte_len {
+        pixels[clear_i] = clear_rgba[0]
+        pixels[clear_i + 1] = clear_rgba[1]
+        pixels[clear_i + 2] = clear_rgba[2]
+        pixels[clear_i + 3] = clear_rgba[3]
+        clear_i += 4
+    }
+    for i in 0..tree.layers.len() {
+        let layer = tree.layers[i].clone()
+        composite_layer_into(mut pixels, viewport_width, viewport_height, layer, scroll)
+    }
+    let layer_count = tree.layers.len()
+    tree.last_signature = .Some(signature)
+    tree.last_viewport_x = viewport_width
+    tree.last_viewport_y = viewport_height
+    tree.last_frame = .Some(pixels.clone())
+    .Ok(CompositeOutput {
+        width: viewport_width
+        height: viewport_height
+        pixels: pixels
+        layers_composited: layer_count
+        skipped_unchanged_upload: false
+    })
+}
+
+priv fn id_in_list(id: LayerId, ids: [LayerId]) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn layer_index(tree: LayerTree, id: LayerId) -> Option<u64> {
+    for i in 0..tree.layers.len() {
+        if tree.layers[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn fallback_name(reason: LayerFallbackReason) -> str {
+    match reason {
+        .ZeroSizedViewport => "ZeroSizedViewport"
+        .EmptyLayerTree => "EmptyLayerTree"
+        .BackdropFilter => "BackdropFilter"
+        .NonAxisClip => "NonAxisClip"
+        .ComplexBlendMode => "ComplexBlendMode"
+        .UnsupportedTransform => "UnsupportedTransform"
+    }
+}
+
+priv fn LayerTree.enforce_memory_budget(mut tree: LayerTree, protect: Option<LayerId>) {
+    while tree.total_bytes > tree.max_bytes {
+        let pos: Option<u64> = .None
+        for i in 0..tree.layers.len() {
+            let protected = match protect {
+                .Some(id) => tree.layers[i].id == id
+                .None => false
+            }
+            if !protected {
+                pos = .Some(i)
+                break
+            }
+        }
+        let target = match pos {
+            .Some(index) => index
+            .None => break
+        }
+        let removed = tree.layers[target].clone()
+        let kept = Vec.new<RetainedLayer>()
+        for i in 0..tree.layers.len() {
+            if i != target {
+                kept.push(tree.layers[i].clone())
+            }
+        }
+        tree.layers = kept
+        tree.total_bytes = std.u64.saturating_sub(tree.total_bytes, removed.surface.byte_len())
+        let kept_animations = Vec.new<LayerAnimation>()
+        for i in 0..tree.animations.len() {
+            if tree.animations[i].layer_id != removed.id {
+                kept_animations.push(tree.animations[i])
+            }
+        }
+        tree.animations = kept_animations
+    }
+}
+
+priv fn LayerTree.scene_signature(
+    tree: LayerTree,
+    viewport_width: u32,
+    viewport_height: u32,
+    clear_rgba: [u8; 4],
+    scroll: ScrollPinch,
+) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    h = std.u64.wrapping_mul(h ^ viewport_width.to_u64(), 0x0000_0100_0000_01b3)
+    h = std.u64.wrapping_mul(h ^ viewport_height.to_u64(), 0x0000_0100_0000_01b3)
+    let clear = clear_rgba[0].to_u64()
+        | (clear_rgba[1].to_u64() << 8)
+        | (clear_rgba[2].to_u64() << 16)
+        | (clear_rgba[3].to_u64() << 24)
+    h = std.u64.wrapping_mul(h ^ clear, 0x0000_0100_0000_01b3)
+    let scroll_pair = scroll.scroll()
+    h = std.u64.wrapping_mul(h ^ canonical_f32(scroll_pair.0).to_u64(), 0x0000_0100_0000_01b3)
+    h = std.u64.wrapping_mul(h ^ canonical_f32(scroll_pair.1).to_u64(), 0x0000_0100_0000_01b3)
+    h = std.u64.wrapping_mul(h ^ canonical_f32(scroll.scale()).to_u64(), 0x0000_0100_0000_01b3)
+    for i in 0..tree.layers.len() {
+        let layer = tree.layers[i].clone()
+        h = std.u64.wrapping_mul(h ^ layer.id.value, 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ layer.surface.content_revision, 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ layer.surface.width.to_u64(), 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ layer.surface.height.to_u64(), 0x0000_0100_0000_01b3)
+        let p = layer.props
+        h = std.u64.wrapping_mul(h ^ canonical_f32(p.offset_x).to_u64(), 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ canonical_f32(p.offset_y).to_u64(), 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ canonical_f32(p.translate_x).to_u64(), 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ canonical_f32(p.translate_y).to_u64(), 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ canonical_f32(p.scale_x).to_u64(), 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ canonical_f32(p.scale_y).to_u64(), 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ canonical_f32(p.opacity).to_u64(), 0x0000_0100_0000_01b3)
+        h = std.u64.wrapping_mul(h ^ if p.scroll_coupled { 1 } else { 0 }, 0x0000_0100_0000_01b3)
+        match p.clip {
+            .Some(c) => {
+                h = std.u64.wrapping_mul(h ^ 1, 0x0000_0100_0000_01b3)
+                h = std.u64.wrapping_mul(h ^ c.x.to_u32().to_u64(), 0x0000_0100_0000_01b3)
+                h = std.u64.wrapping_mul(h ^ c.y.to_u32().to_u64(), 0x0000_0100_0000_01b3)
+                h = std.u64.wrapping_mul(h ^ c.width.to_u64(), 0x0000_0100_0000_01b3)
+                h = std.u64.wrapping_mul(h ^ c.height.to_u64(), 0x0000_0100_0000_01b3)
+            }
+            .None => {
+                h = std.u64.wrapping_mul(h ^ 0, 0x0000_0100_0000_01b3)
+            }
+        }
+    }
+    h
+}
+
+priv fn composite_layer_into(
+    mut dst: [u8],
+    viewport_width: u32,
+    viewport_height: u32,
+    layer: RetainedLayer,
+    scroll: ScrollPinch,
+) {
+    let p = layer.props
+    let opacity = std.num.clamp(p.opacity, 0.0, 1.0)
+    if opacity <= 0.0 {
+        return
+    }
+    let clip_left: u32 = 0
+    let clip_top: u32 = 0
+    let clip_right: u32 = viewport_width
+    let clip_bottom: u32 = viewport_height
+    match p.clip {
+        .Some(clip) => match clip.clamp_to_viewport(viewport_width, viewport_height) {
+            .Some(rect) => {
+                clip_left = rect.0
+                clip_top = rect.1
+                clip_right = rect.2
+                clip_bottom = rect.3
+            }
+            .None => return
+        }
+        .None => {}
+    }
+    let scroll_pair = scroll.scroll()
+    let scroll_x = if p.scroll_coupled { scroll_pair.0 } else { 0.0 }
+    let scroll_y = if p.scroll_coupled { scroll_pair.1 } else { 0.0 }
+    let view_scale = if p.scroll_coupled { scroll.scale() } else { 1.0 }
+    let origin_x = (p.offset_x + p.translate_x - scroll_x) * view_scale
+    let origin_y = (p.offset_y + p.translate_y - scroll_y) * view_scale
+    let total_scale_x = p.scale_x * view_scale
+    let total_scale_y = p.scale_y * view_scale
+    if total_scale_x <= 0.0 || total_scale_y <= 0.0 {
+        return
+    }
+    let layer_w = extent_to_f32(layer.surface.width)
+    let layer_h = extent_to_f32(layer.surface.height)
+    let min_x = floor_clamp_u32(origin_x, clip_left, clip_right)
+    let min_y = floor_clamp_u32(origin_y, clip_top, clip_bottom)
+    let max_x = ceil_clamp_u32(origin_x + layer_w * total_scale_x, clip_left, clip_right)
+    let max_y = ceil_clamp_u32(origin_y + layer_h * total_scale_y, clip_top, clip_bottom)
+    if max_x <= min_x || max_y <= min_y {
+        return
+    }
+    let src_pixels = layer.surface.pixels()
+    let src_w = layer.surface.width
+    let src_h = layer.surface.height
+    let stride = viewport_width.to_u64()
+    let vy = min_y
+    while vy < max_y {
+        let local_y = (extent_to_f32(vy) + 0.5 - origin_y) / total_scale_y
+        if local_y >= 0.0 && local_y < layer_h {
+            let sy = std.num.min(std.f32.floor(local_y).to_u32(), src_h - 1)
+            let src_row = sy.to_u64() * src_w.to_u64() * 4
+            let dst_row = vy.to_u64() * stride * 4
+            let vx = min_x
+            while vx < max_x {
+                let local_x = (extent_to_f32(vx) + 0.5 - origin_x) / total_scale_x
+                if local_x >= 0.0 && local_x < layer_w {
+                    let sx = std.num.min(std.f32.floor(local_x).to_u32(), src_w - 1)
+                    let s_idx = src_row + sx.to_u64() * 4
+                    let d_idx = dst_row + vx.to_u64() * 4
+                    let src_px: [u8; 4] = [
+                        src_pixels[s_idx]
+                        src_pixels[s_idx + 1]
+                        src_pixels[s_idx + 2]
+                        src_pixels[s_idx + 3]
+                    ]
+                    let dst_px: [u8; 4] = [
+                        dst[d_idx]
+                        dst[d_idx + 1]
+                        dst[d_idx + 2]
+                        dst[d_idx + 3]
+                    ]
+                    let blended = blend_straight_rgba8(src_px, opacity, dst_px)
+                    dst[d_idx] = blended[0]
+                    dst[d_idx + 1] = blended[1]
+                    dst[d_idx + 2] = blended[2]
+                    dst[d_idx + 3] = blended[3]
+                }
+                vx += 1
+            }
+        }
+        vy += 1
+    }
+}
+
+/// Straight-alpha Porter-Duff `source-over` in gamma-encoded sRGB8 matching
+/// CSS Compositing and Blending Level 1 §5.1.
+priv fn blend_straight_rgba8(src: [u8; 4], opacity: f32, dst: [u8; 4]) -> [u8; 4] {
+    if src[3] == 0 {
+        return dst
+    }
+    if src[3] == 255 && opacity == 1.0 {
+        return src
+    }
+    let sa = (byte_f32(src[3]) / 255.0) * opacity
+    let da = byte_f32(dst[3]) / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.0 {
+        return [0, 0, 0, 0]
+    }
+    let r = blend_channel(src[0], dst[0], sa, da, out_a)
+    let g = blend_channel(src[1], dst[1], sa, da, out_a)
+    let b = blend_channel(src[2], dst[2], sa, da, out_a)
+    let a = round_unit_u8(out_a)
+    [r, g, b, a]
+}
+
+priv fn blend_channel(s: u8, d: u8, sa: f32, da: f32, out_a: f32) -> u8 {
+    let sf = byte_f32(s) / 255.0
+    let df = byte_f32(d) / 255.0
+    let out = (sf * sa + df * da * (1.0 - sa)) / out_a
+    round_unit_u8(out)
+}
+
+priv fn round_unit_u8(value: f32) -> u8 {
+    let bounded = std.num.clamp(value, 0.0, 1.0)
+    let floored = std.f32.floor(bounded * 255.0 + 0.5)
+    floored.to_u32().to_u8()
+}
+
+priv fn byte_f32(value: u8) -> f32 {
+    value.to_u64().to_f64().to_f32()
+}
+
+priv fn validate_props_finite(p: LayerProps) -> Result<(), CompositorError> {
+    if !std.f32.is_finite(p.offset_x)
+        || !std.f32.is_finite(p.offset_y)
+        || !std.f32.is_finite(p.translate_x)
+        || !std.f32.is_finite(p.translate_y)
+        || !std.f32.is_finite(p.scale_x)
+        || !std.f32.is_finite(p.scale_y)
+        || !std.f32.is_finite(p.opacity)
+    {
+        return .Err(validation("layer properties must be finite"))
+    }
+    .Ok(())
+}
+
+priv fn canonical_f32(value: f32) -> u32 {
+    if value == 0.0 {
+        0
+    } else {
+        value.to_bits()
+    }
+}
+
+priv fn extent_to_f32(value: u32) -> f32 {
+    value.to_u64().to_f64().to_f32()
+}
+
+priv fn floor_clamp_u32(value: f32, lo: u32, hi: u32) -> u32 {
+    if value <= extent_to_f32(lo) {
+        lo
+    } else if value >= extent_to_f32(hi) {
+        hi
+    } else {
+        std.num.clamp(std.f32.floor(value).to_u32(), lo, hi)
+    }
+}
+
+priv fn ceil_clamp_u32(value: f32, lo: u32, hi: u32) -> u32 {
+    if value <= extent_to_f32(lo) {
+        lo
+    } else if value >= extent_to_f32(hi) {
+        hi
+    } else {
+        std.num.clamp(std.f32.ceil(value).to_u32(), lo, hi)
+    }
+}
+
+priv fn solid_surface(
+    w: u32,
+    h: u32,
+    rgba: [u8; 4],
+    rev: u64,
+) -> Result<LayerSurface, CompositorError> {
+    let data = Vec.new<u8>()
+    for _ in 0..(w.to_u64() * h.to_u64()) {
+        data.push(rgba[0])
+        data.push(rgba[1])
+        data.push(rgba[2])
+        data.push(rgba[3])
+    }
+    LayerSurface.new(w, h, data, rev)
+}
+
+priv fn pixel_at(output: CompositeOutput, x: u32, y: u32) -> [u8; 4] {
+    let idx = (y.to_u64() * output.width.to_u64() + x.to_u64()) * 4
+    [
+        output.pixels[idx]
+        output.pixels[idx + 1]
+        output.pixels[idx + 2]
+        output.pixels[idx + 3]
+    ]
+}
+
+test "compositor retained layers composite scroll fixed clip and skip unchanged upload" {
+    let tree = LayerTree.default()
+    let body_props = LayerProps.default()
+    body_props.scroll_coupled = true
+    tree.upsert_layer(
+        LayerId.new(1),
+        solid_surface(16, 40, [0, 0, 255, 255], 1)?,
+        body_props,
+    )?
+    let header_props = LayerProps.default()
+    header_props.scroll_coupled = false
+    tree.upsert_layer(
+        LayerId.new(2),
+        solid_surface(16, 8, [255, 0, 0, 255], 1)?,
+        header_props,
+    )?
+    let scroll = ScrollPinch.new(16, 16, 16, 40)?
+    let frame1 = tree.composite_cpu(16, 16, [255, 255, 255, 255], scroll)?
+    assert !frame1.skipped_unchanged_upload
+    assert frame1.layers_composited == 2
+    assert pixel_at(frame1, 4, 4) == [255, 0, 0, 255]
+    assert pixel_at(frame1, 4, 12) == [0, 0, 255, 255]
+    let frame_same = tree.composite_cpu(16, 16, [255, 255, 255, 255], scroll)?
+    assert frame_same.skipped_unchanged_upload
+    assert frame_same.layers_composited == 0
+    assert frame_same.pixels == frame1.pixels
+    scroll.scroll_by(0.0, 20.0)?
+    let hit_header = tree.hit_test(4.0, 4.0, scroll)?
+    assert hit_header == .Some((LayerId.new(2), 4.0, 4.0))
+    let hit_body = tree.hit_test(4.0, 12.0, scroll)?
+    assert hit_body == .Some((LayerId.new(1), 4.0, 32.0))
+}
+
+test "compositor animations advance transform opacity respect reduced motion and report completion" {
+    let tree = LayerTree.default()
+    tree.upsert_layer(
+        LayerId.new(10),
+        solid_surface(8, 8, [0, 200, 0, 255], 1)?,
+        LayerProps.default(),
+    )?
+    tree.add_animation(LayerAnimation {
+        layer_id: LayerId.new(10)
+        property: AnimatedProperty.TranslateX
+        scalar: ScalarAnimation {
+            start_ns: 0
+            duration_ns: 1_000
+            from: 0.0
+            to: 10.0
+        }
+        completed: false
+    })
+    tree.add_animation(LayerAnimation {
+        layer_id: LayerId.new(10)
+        property: AnimatedProperty.Opacity
+        scalar: ScalarAnimation {
+            start_ns: 0
+            duration_ns: 1_000
+            from: 0.0
+            to: 1.0
+        }
+        completed: false
+    })
+    let clock = AnimationClock.new(100)
+    assert tree.next_animation_end_ns(100) == .Some(1_100)
+    let done_mid = tree.tick_animations(clock, 600, MotionPreference.Full)?
+    assert done_mid.len() == 0
+    assert std.f32.abs(tree.layers()[0].props.translate_x - 5.0) < 1e-4
+    assert std.f32.abs(tree.layers()[0].props.opacity - 0.5) < 1e-4
+    assert tree.has_active_animations()
+    let done_reduced = tree.tick_animations(clock, 700, MotionPreference.Reduced)?
+    assert done_reduced.len() == 2
+    assert std.f32.abs(tree.layers()[0].props.translate_x - 10.0) < 1e-4
+    assert std.f32.abs(tree.layers()[0].props.opacity - 1.0) < 1e-4
+    assert !tree.has_active_animations()
+}
+
+test "compositor ineligible effects report honest cpu fallback and budget evicts old layers" {
+    let tree = LayerTree.new(128)
+    tree.upsert_layer(
+        LayerId.new(1),
+        solid_surface(4, 4, [255, 0, 0, 255], 1)?,
+        LayerProps.default(),
+    )?
+    tree.upsert_layer(
+        LayerId.new(2),
+        solid_surface(4, 4, [0, 255, 0, 255], 1)?,
+        LayerProps.default(),
+    )?
+    assert tree.total_bytes() == 128
+    tree.upsert_layer(
+        LayerId.new(3),
+        solid_surface(4, 4, [0, 0, 255, 255], 1)?,
+        LayerProps.default(),
+    )?
+    assert tree.total_bytes() == 128
+    assert tree.layers().len() == 2
+    assert tree.layers()[0].id == LayerId.new(2)
+    let fallback = LayerProps.default()
+    fallback.fallback_reason = .Some(LayerFallbackReason.BackdropFilter)
+    tree.update_props(LayerId.new(3), fallback)?
+    assert tree.check_fast_path(16, 16) == LayerEligibility.CpuFallback(LayerFallbackReason.BackdropFilter)
+    let scroll = ScrollPinch.new(16, 16, 16, 16)?
+    assert tree.composite_cpu(16, 16, [0, 0, 0, 255], scroll).is_err()
+    tree.clear()
+    assert tree.total_bytes() == 0
+    assert tree.layers().len() == 0
+}
+
+test "compositor clip and opacity preserve hit testing and blending" {
+    let tree = LayerTree.default()
+    tree.upsert_layer(
+        LayerId.new(1),
+        solid_surface(16, 16, [0, 0, 200, 255], 1)?,
+        LayerProps.default(),
+    )?
+    let clipped = LayerProps.default()
+    clipped.opacity = 0.5
+    clipped.clip = .Some(LayerClip { x: 4, y: 4, width: 8, height: 8 })
+    tree.upsert_layer(
+        LayerId.new(2),
+        solid_surface(16, 16, [200, 0, 0, 255], 1)?,
+        clipped,
+    )?
+    let scroll = ScrollPinch.new(16, 16, 16, 16)?
+    let out = tree.composite_cpu(16, 16, [0, 0, 0, 255], scroll)?
+    assert pixel_at(out, 1, 1) == [0, 0, 200, 255]
+    assert tree.hit_test(1.0, 1.0, scroll)? == .Some((LayerId.new(1), 1.0, 1.0))
+    assert pixel_at(out, 6, 6) == [100, 0, 100, 255]
+    assert tree.hit_test(6.0, 6.0, scroll)? == .Some((LayerId.new(2), 6.0, 6.0))
+}

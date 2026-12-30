@@ -228,3 +228,26 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
   Vulkan GPU hardware was run, non-coherent memory flush/invalidate paths were
   not forced on lavapipe, and GPU render graphics/texture/render-pass behavior
   remains the intentional compile-time milestone rather than an implementation.
+
+## T177: 80d9660b shared-surface / swapchain delta
+
+- Added `surface.blood` porting `crates/ae-gpu/src/surface.rs`:
+  `MIN_SWAPCHAIN_BUFFERS`/`MAX_SWAPCHAIN_BUFFERS` (3..=4), `SharedSurfaceKind`,
+  `ExportedSurfaceHandle` (`IoSurfaceId`/`DmaBufFd`/`D3d12Shared`) with `kind`,
+  `SharedSurfaceDesc` (`render_target` usage bits, stride/overflow/size
+  validation), `SwapchainConfig` (`new`/`validate`), and `FencePoint`.
+  Ported Rust tests `swapchain_config_enforces_three_to_four_buffers_and_valid_dims`
+  and `shared_surface_desc_rejects_short_stride_and_overflow`.
+- Test comparison: Rust reference at `80d9660b` has 17 tests; Blood has 40
+  test declarations (39 runnable on macOS with 1 `@target(os: "linux")` live
+  Vulkan test skipped, including the 2 new surface tests and the existing
+  Metal/Vulkan/native/software tests). `blood test crates/ae-gpu` passed;
+  `blood lint crates/ae-gpu` 0 findings.
+- Remaining gaps for this delta: the native macOS `IOSurface`/`MTLSharedEvent`
+  shared-surface/timeline-fence API (`Device.create_shared_surface`,
+  `import_shared_surface`, `create_timeline_fence`,
+  `clear_shared_surface_and_signal`, `read_shared_surface`, `SharedSurface`,
+  `TimelineFence`) is not yet wired through `metal_bridge.c`/`metal/ffi.blood`;
+  only the portable descriptors, handle kinds, swapchain validation, and
+  `FencePoint` are implemented. Linux dmabuf and Windows D3D12 remain typed
+  `BackendUnavailable` as in Rust.
