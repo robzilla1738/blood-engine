@@ -1,7 +1,7 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194 + T203)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **463 tests** (463 passed in `blood test crates/ae-net`). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
+coverage, and now runs **479 tests** (479 passed in `blood test crates/ae-net`). T203 adds the two-tier disk cache, memory byte-budget LRU, deterministic stale-while-revalidate queue, cookie disk persistence, No-Vary-Search disk/partial lookup, and multipart 206 decomposition (see the T203 section below). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
 T151 makes certificate issuer verification the default on every product TLS
 path: `HttpClient.new`, `HttpClient.new_with_system_entropy`, encrypted DNS
 resolver defaults, HTTPS proxy defaults, and default CRL/OCSP revocation
@@ -82,6 +82,114 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 > remain gaps (see the T172 section below). TLS 1.3 has only the loopback
 > OpenSSL 3.6.3 CLI interop probes recorded in T135 below (not a full
 > interoperability suite); QUIC/HTTP3/DNS have no external interop evidence.
+
+## Implemented in T203 (two-tier disk cache, memory LRU, stale-while-revalidate, cookie persistence, No-Vary-Search, multipart 206)
+
+T203 closes the remaining T185/T194 cache/privacy gaps in Blood `ae-net` with real
+implementations and **16 new tests** (479 total; Rust `crates/ae-net` at
+`80d9660b` has 285 unit tests in `src` plus 11 integration tests = 296). The Rust
+tree is untouched.
+
+- **Per-entry disk cache (`cache_disk.blood`):** new `DiskCache` / `DiskCacheKey` /
+  `DiskEntryData` / `DiskIndexRecord` implement the upstream layout under a cache
+  directory: `entries/<sha256-hex>.entry` atomic checksummed entry files (magic
+  `AEDC`, version 1, bounded SHA-256 frame), `index.bin` checksummed metadata index
+  (magic `AEDI`), hash names derived only from canonical partition/method/URI/vary
+  bytes, 512 MiB default disk budget constant, LRU disk eviction by monotonic
+  sequence, oversize rejection without evicting existing entries, corrupt/missing
+  entry deletion, unexpected-stem rejection, and full `entries/*.entry` index
+  rebuild when `index.bin` is missing or fails checksum/format verification. All
+  writes use `tls12_write_atomic_private` (exclusive temp + durable rename).
+- **Two-tier `HttpCache` (`cache.blood`):** `HttpCache.with_max_bytes` enforces a
+  memory byte budget with LRU eviction across complete entries and partial sets
+  (`estimate_entry_bytes`, `current_bytes`, oversized entries dropped without
+  eviction); `HttpCache.with_disk` opens/preloads checksummed disk entries (also
+  restoring code-cache side entries), `HttpCache.lookup_with_disk` searches disk
+  index records with `No-Vary-Search` on memory miss, `HttpCache.flush_disk`
+  applies queued disk puts/removes atomically, `HttpCache.preload_disk_for`
+  promotes matching disk entries for the service fetch path, and
+  `HttpCache.freshen_validated` revalidates both in-memory and disk-only entries
+  (304 header merge, freshness recompute, disk rewrite; no stack overflow when
+  `max_memory_bytes == 0`). `lookup` remains the read-only compatibility view for
+  external callers (ae-kernel); `lookup_touch` records LRU recency and is used by
+  the client and service paths.
+- **Stale-while-revalidate (RFC 5861 §3):** `CacheDecision.StaleWhileRevalidate`
+  is returned for stale entries inside `stale-while-revalidate`, unless
+  `must-revalidate`/`proxy-revalidate`/`s-maxage` or request tightening
+  (`max-age`/`min-fresh`/`max-stale`/`no-cache`) applies. `HttpClient` serves the
+  stale entry immediately and queues a deterministic deduplicated refresh
+  (`background_revalidate`, `pending_background_refreshes`,
+  `poll_background_refreshes`, `wait_for_background_refreshes`,
+  `with_background_revalidate`); processing performs the conditional request with
+  stored `If-None-Match`/`If-Modified-Since` (stripping `Range`), applies 304
+  header merge or a fresh 200 store, persists response cookies, and supports the
+  synchronous fallback (`background_revalidate = false`). No worker thread is
+  used; refresh execution happens when the caller polls/waits.
+- **Cookie persistence (`cookies.blood`):** `CookieStore.encode`/`decode` use a
+  checksummed atomic format (magic `AECK`, version 1, SHA-256) preserving policy,
+  name/value/domain, host-only, path, Secure/HttpOnly/SameSite, expiry/session,
+  CHIPS partition key, and creation time; expired cookies are pruned and corrupt/
+  truncated/over-limit data is rejected. `CookieStore.save_to_path`/
+  `load_from_path` are atomic/private (missing = empty, corrupt = error);
+  `HttpClient.save_cookies`/`load_cookies` expose the hooks; `NetworkService`
+  with disk persistence loads/persists per-partition cookies under
+  `<dir>/cookies/<partition>.bin`.
+- **Service disk hooks:** `NetworkService.with_disk_cache` now opens
+  `<dir>/cache` via `HttpCache.with_disk`, keeps per-partition HSTS/cookie files,
+  preloads matching disk entries before fetching, flushes pending disk cache
+  operations after fetches and in `persist`, and loads persisted cookies on
+  partition creation.
+- **No-Vary-Search:** applied to disk index candidates
+  (`no_vary_search_header` in index/entry, exact + base-URI matching) and to
+  `HttpCache.partial_lookup` (scans partial keys for equivalent URIs). Existing
+  memory lookup continues to match `No-Vary-Search` entries.
+- **Multipart 206 decomposition:** `HttpClient` parses `multipart/byteranges` /
+  `x-byteranges` 206 responses, validates common complete length/range/body sizes
+  per RFC 9110 §15.3.7.2, and stores each part as a partial cache entry via
+  `store_partial`, allowing adjacent parts to combine into a complete cached
+  response (tested loopback: two parts combine to `HelloWorld` with no second
+  origin request).
+- **Ported test equivalents:** memory LRU/oversize, No-Vary-Search disk reload
+  and disk-only lookup, corrupt entry deletion + index rebuild, disk LRU/hash
+  naming/budget, code-cache persistence across 304/replacement/Clear-Site-Data,
+  disk-only 304 freshening, stale-while-revalidate windows/decision, partial
+  No-Vary-Search, SWR stale-serve/refresh/304 merge/coalesce/sync fallback,
+  multipart 206 combine, cookie persistence roundtrip/prune/corrupt, and service
+  cookie/disk-only-304 restart coverage.
+
+### T203 remaining gaps (honest)
+- **No background thread/reactor for SWR:** Blood's synchronous capability model
+  keeps refreshes in a deterministic queue processed by
+  `poll_background_refreshes`/`wait_for_background_refreshes`; a stale hit alone
+  does not autonomously dial the origin until the caller polls/waits (and
+  `NetworkService.pump` does not auto-drain the refresh queue). Refresh failures
+  simply drop the queued refresh without retry telemetry.
+- **Explicit disk flush boundary:** `HttpCache.store`/`freshen_validated_memory`
+  cannot call `std.sys.Fs` without adding the `Fs` capability to `HttpClient.fetch`
+  (which would break external callers), so they queue disk writes/removes that
+  `HttpCache.flush_disk` or the `NetworkService` disk hooks apply; direct
+  `HttpCache.with_disk` users must call `flush_disk` before dropping the cache.
+  `NetworkService` preflights disk entries into memory before fetch.
+- **Partials/code-cache disk edge cases:** only complete HTTP entries (plus
+  attached code-cache side entries) are persisted per-entry on disk; incomplete
+  206 partial sets remain memory-only until promoted, matching upstream, and a
+  multipart 206 that does not complete the representation is not persisted across
+  restart. Disk-only `store_code_cache` requires the owning entry to be in memory
+  or preloaded.
+- **Stale-if-error decision:** the `stale-if-error` directive is parsed in tests
+  but not yet wired as a cache-decision/fallback path (only RFC 5861 §3
+  `stale-while-revalidate` is implemented).
+- **No per-entry disk file checksum metadata in the index:** index records carry
+  sizes/LRU/budgets but each entry file is independently SHA-256 framed and
+  verified on read/rebuild; a valid index pointing at a missing file drops that
+  entry on startup.
+
+### T203 verification
+- `blood check crates/ae-net`: clean
+- `blood test crates/ae-net` (uncached): 479 executed, 479 passed, 0 skipped
+  (463 pre-existing + 16 new T203 tests)
+- `blood lint crates/ae-net`: 0 warnings, 0 errors, 15 advice (pre-existing baseline)
+- `blood check` workspace: clean
 
 ## Implemented in T194 (polled `NetworkService`/pool/resolver/cookie/disk core)
 
@@ -206,13 +314,13 @@ than a background reactor thread:
   already-sent H2 stream cannot emit a live `PRIORITY_UPDATE` frame (the
   request completes synchronously); `H2Connection.send_priority_update` and
   `H2Pool` waiter ordering provide the tested frame/queue primitives.
-- **Disk cache limits:** still one atomic T185 checksummed snapshot rather than
-  two-tier hash-named entry files; `max_memory_bytes` is stored but not
-  enforced (no in-memory byte-budget LRU eviction), no disk-only 304 promotion,
-  cookies are not persisted to disk, and background stale-while-revalidate
-  refresh remains absent. 304 revalidation is wired into the blocking client
-  but full Freshening of cache headers/partials edge cases beyond the warm
-  reload tests is limited.
+- **Disk cache limits (closed by T203):** the T194-era limits — one atomic
+  T185 snapshot instead of two-tier hash-named entry files, unenforced
+  `max_memory_bytes`, no disk-only 304 promotion, no cookie disk persistence,
+  and no background stale-while-revalidate — are implemented in T203 above;
+  the legacy `save_cache`/`load_cache` snapshot APIs remain for explicit
+  single-file snapshots. See T203 remaining gaps for the residual synchronous
+  flush/flush boundary and SWR polling caveats.
 - **Service tests count comparison:** upstream `crates/ae-net` at `80d9660b` has
   285 `#[test]` in `src` (27 in `service/**`: 19 integration-style service
   tests + 4 pool + 4 resolver) plus 11 integration tests in `tests/` (296
