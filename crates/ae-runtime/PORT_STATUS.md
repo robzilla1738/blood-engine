@@ -15,7 +15,7 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 | `src/event_loop.rs` | `event_loop.blood` | `PumpTurn`, `PumpReport`, `EventLoop.pump`/timer driver; ported tests in `lib_tests.blood`. |
 | `src/storage.rs` | `storage.blood`, `storage_tests.blood` | Complete Web Storage runtime, context/traversable ownership, revisioned events, UTF-16 quota handling; storage tests ported. |
 | `src/scripts.rs` | `scripts.blood` | Classic script collection/preparation, defer/async/module skipping, dynamic drain, fuel, live `document.currentScript` stack, trusted script load/error dispatch, `pending_script_sources` for loader-driven dynamic externals; scripted `dynamic_scripts_tests.blood` and host-visible tests pass. |
-| `src/dom.rs` snapshot bridge | `dom_sync.blood`, `dom_sync_tests.blood` | Host↔realm snapshot import/export, shadow-root/canvas/form/stylesheet/selection sync, minimal child reconciliation; 8 scripted end-to-end tests cover mutation, host-import, trusted events, shadow roots, forms, load events, fetch handler pointer, and canvas pixels. |
+| `src/dom.rs` snapshot bridge | `dom_sync.blood`, `dom_sync_tests.blood` | Host↔realm snapshot import/export, shadow-root/canvas/form/stylesheet/selection sync, minimal child reconciliation, and nested-frame `contentDocument`/`contentWindow.document` bridge helpers (`install_nested_frame_documents`, `frame_document_html`); 9 scripted end-to-end tests cover mutation, host-import, trusted events, shadow roots, forms, load events, fetch handler pointer, canvas pixels, and frame document mutation. |
 | `src/fetch.rs` bridge | `script_fetch.blood` | Host-driven `window.fetch()` queue for the arena realm: normalizes `Request` fields and headers into pending requests, settles them through `Response` objects with URL/status/headers/body/redirected state, and rejects transport errors with `TypeError`; wired into the headless renderer via `NetLoader.fetch_for_script`. |
 | `src/dom.rs` | `dom.blood` | `RuntimeDomHost` and all `DomHost` methods, handle packing, XML import, style invalidation, shared nested documents/overrides. |
 | `src/dom/hit_test.rs` | `dom/hit_test.blood` | `DocumentView`, `OfflineView`, `FileDocumentView`, CSSOM boxes/metrics, hit testing, intersection clip. |
@@ -23,7 +23,7 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 | `src/dom/replaced.rs` | `dom/replaced.blood` | Image sniff/decode, data URLs, intrinsic sizing and `ReplacedElement`; all 16 unit tests ported. |
 | `src/dom/selectors.rs` | `dom/selectors.blood` | Selector query adapter over `ae-style`/`ae-css`; unit tests ported. |
 | `src/dom/style_element.rs` | `dom/style_element.blood` | Live `ae.dom.Document` element projection onto `ae.style.Element`; unit tests ported. |
-| `src/dom/stylesheets.rs`, `src/dom/stylesheets/imports.rs` | `dom/stylesheets.blood`, `dom/stylesheets/imports.blood` | Stylesheet collection, loader abstraction, media, imports, color profiles; tests ported. |
+| `src/dom/stylesheets.rs`, `src/dom/stylesheets/imports.rs` | `dom/stylesheets.blood`, `dom/stylesheets/imports.blood` | Stylesheet collection, loader abstraction, media, imports, color profiles; tests ported plus `color_profile_sources` and `apply_color_profiles_from_bytes` for capability-holding loaders. |
 | `src/dom/svg.rs`, `src/dom/svg/effects.rs`, `src/dom/svg/text.rs` | `dom/svg.blood`, `dom/svg/effects.blood`, `dom/svg/text.blood` | SVG geometry attributes, viewports, paint/effects, text run placement. |
 | `tests/*.rs` | `*_tests.blood` | Layout tree integration suite ported directly; scripted DOM bridge/sync flow covered in `dom_sync_tests.blood` and `dynamic_scripts_tests.blood`; range/hit-test/client-rect/custom-element/focus/SPA/forms/shadow suites retain host-level assertions isolating runtime document algorithms while the JS wrappers are covered in `ae-js-vm/dom_tests.blood`. |
 
@@ -64,13 +64,19 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    installs it when `document.fonts.ready` is pending, binds host layout
    `offset*`/rect metrics into the realm before settlement, and exports
    `listStyleImage`/`display` animation samples onto the host document.
+   Nested frame `contentDocument`/`contentWindow.document` access and
+   serialization back to the renderer are provided by
+   `install_nested_frame_documents`/`frame_document_html` over arena
+   `DOMParser` child documents; the bridge does not expose the full child
+   `Window` API or child-realm script execution during parent evaluation.
    Remaining host seam gaps: general synchronous layout/cascade-backed geometry
    inside evaluation (`getComputedStyle` over the full shell cascade,
-   `elementFromPoint`, arbitrary script-time rect reads), frame
-   `contentWindow`/`contentDocument` bridging, stateful
-   `ConsoleHost`/`WebStorageHost` callbacks, and transition/animation event
-   dispatch into JS; see `ae-js-vm/PORT_STATUS.md` for the full platform gap
-   list.
+   `elementFromPoint`, arbitrary script-time rect reads; the current
+   `ae-js-vm` tree exposes no synchronous layout-query hook, so metrics remain
+   bound at font settlement and CSSOM/hit-test suites stay host-level until the
+   VM layout handler API is merged), stateful `ConsoleHost`/`WebStorageHost`
+   callbacks, and transition/animation event dispatch into JS; see
+   `ae-js-vm/PORT_STATUS.md` for the full platform gap list.
 3. **`DocumentRef` API shape.** Rust `Rc<RefCell<Document>>` borrow guards are
    replaced by the index token and callback/`view` accessors above;
    `WindowProxy.attach_nested_document` takes ownership of the child `Document`.
@@ -97,11 +103,11 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 ## Verification status
 
 - `blood check crates/ae-runtime` — ok
-- `blood test crates/ae-runtime` — 232 picked / 232 passed / 0 failed / 0
+- `blood test crates/ae-runtime` — 233 picked / 233 passed / 0 failed / 0
   skipped (all 223 Rust reference test functions are represented; the
-  `zz_scratch::dump_run_in` debug helper is omitted, and 9 added Blood tests
-  cover scripted DOM sync/bridge flows; layout/replaced/selector/style/
-  stylesheet/SVG suites are ported directly)
+  `zz_scratch::dump_run_in` debug helper is omitted, and 10 added Blood tests
+  cover scripted DOM sync/bridge flows including nested-frame document access;
+  layout/replaced/selector/style/stylesheet/SVG suites are ported directly)
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-runtime` — advisory/warning suggestions only (mostly
   needless string-literal clones and minor style advice); no lint errors
