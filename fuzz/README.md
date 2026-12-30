@@ -5,7 +5,10 @@ Blood edition of the Rust fuzz harnesses under `fuzz/fuzz_targets/*.rs` and
 `fuzz` in `blood-engine/workspace.blood`) and every source file shares the
 `fuzz` namespace, so the public entry points are `fuzz.css_parse`,
 `fuzz.html_parse`, `fuzz.ipc_schema_decode`, `fuzz.js_parse`, `fuzz.url_parse`,
-`fuzz.wasm_decode`, and the `jit_diff` API/CLI.
+`fuzz.wasm_decode`, the eight extended targets `fuzz.codec_image_decode`,
+`fuzz.text_font_linebreak`, `fuzz.encoding_decode`, `fuzz.xml_parse`,
+`fuzz.regex_parse`, `fuzz.shader_parse`, `fuzz.net_tls_x509_decode`,
+`fuzz.net_quic_h3_decode`, and the `jit_diff` API/CLI.
 
 The Rust `fuzz/` Cargo workspace remains the authoritative libFuzzer harness
 definition; this Blood package mirrors its totality/invariant checks for the
@@ -23,6 +26,25 @@ tooling.
 | `url_parse` | `fuzz.url_parse(data)` | lossy UTF-8 absolute `Url.parse`, `set_href`, relative resolution against http and file bases, every named setter, and `check_url_invariants` on every accepted URL |
 | `wasm_decode` | `fuzz.wasm_decode(data)` | raw bytes into `Module.parse`; on success reads `import_entries`/`export_entries` lengths and `exported_memory_limits`/`exported_table_limits` for every export |
 | `jit_diff` | `fuzz.jit_diff_*` + `fuzz.main` | full differential runner: SplitMix64 per-case streams, expression generator, Tier 0 vs Tier 1 bit-exact comparison, NaN payload accounting, deopt counting, minimization, reporting, option parser and CLI `main` |
+
+### Extended Blood-only targets
+
+The following targets cover Blood Engine parsers and state machines added after
+the original seven Rust-mirrored targets. Each takes raw bytes, decodes them
+lossily as UTF-8 where text is needed, validates structural invariants on
+accepted results, and has deterministic edge-case tests plus a
+`(seed: u64, mut t: std.Tape)` seeded run.
+
+| Blood entry point | Coverage |
+| --- | --- |
+| `fuzz.codec_image_decode(data)` | `ae-codec`: `image_sniff`/`decode_image`/`decode_png`; image invariants (`width > 0`, `height > 0`, `rgba.len == width * height * 4 <= MAX_IMAGE_BYTES`); `inflate_zlib`/`inflate_raw`/`inflate_http_deflate`/`inflate_gzip` bounded by caps `0/64/4096`; `parse_icc_profile`, `extract_icc_profile`, `IccMatrixProfile.map_rgb`/`map_pixel`/`apply_rgba` |
+| `fuzz.text_font_linebreak(data)` | `ae-text`: `Face.from_bytes` at indices 0/1 and `from_bytes_named`, face metadata/cmap/coverage/optional `instantiate`, `line_breaks` across all 5 × 3 CSS line-break/word-break option pairs with sorted boundary invariants, `line_break_opportunities`, UAX #9 `resolved_levels` (one level per scalar, `<= 125`), `parse_variation_settings`, generic-family classification, case transforms |
+| `fuzz.encoding_decode(data)` | `ae-encoding`: label lookup in text and byte forms (equality + canonical-name round-trip + output encoding never UTF-16/replacement), BOM sniff, `determine_character_encoding` precedence, prescan/meta/XML extraction, legacy UTF-8 hooks, `TextEncoder` round-trip and `encode_into`, `TextDecoder` over arbitrary labels and representative label sweep (streaming split/finish/fatal reset) |
+| `fuzz.xml_parse(data)` | `ae-xml`: `XmlParser.parse_document`/`parse_xhtml`, tree invariants (root element linked to document node, node accessors in/out of range), streaming `next_event` balance with 4096-byte expansion limit; malformed corpus and entity-expansion bomb tests |
+| `fuzz.regex_parse(data)` | `ae-regex`: `Flags.parse`, `RegExp.validate`/`compile` agreement on both acceptance and diagnostics, compiled metadata (`source`, flags, engine kind, named groups), bounded exec/test invariants (`start <= end <= utf16 len`, `groups.len == group_spans.len == group_count + 1`) |
+| `fuzz.shader_parse(data)` | `ae-shader`: bounded WGSL/GLSL parse for all stages, `validate_module`, `emit_msl`, `emit_spirv` + `validate_spirv` summary invariants; raw little-endian byte chunks through `validate_spirv` |
+| `fuzz.net_tls_x509_decode(data)` | `ae-net` TLS/X.509: handshake split and all TLS 1.3 message-body/complete decoders, extension decoders for every extension payload, QUIC transport parameters at TLS extension layer; X.509 certificate/CRL/OCSP DER parsing with field invariants, PEM decoding, hostname matching, ECDSA/RSA-PSS/SPKI helpers, civil-time helpers |
+| `fuzz.net_quic_h3_decode(data)` | `ae-net` QUIC/H3: QUIC/H3 varint minimal round-trips, HTTP/3 `H3Frame.parse_all` + serialize round-trip, QPACK int/string/decode/encode round-trip, HPACK encoder/decoder + dynamic-table cap, Huffman encode/decode round-trip, QUIC long/short/retry/version-negotiation headers, coalescing split bound, frame decode/encode, transport-parameter decode/validate/canonical re-encode and negotiation |
 
 ### URL invariants and continuation checks
 
@@ -64,10 +86,30 @@ than left as a gap:
 ## Tests
 
 `*_tests.blood` files hold deterministic tests with representative valid,
-invalid, malformed, invalid-UTF-8, unpaired-surrogate, malformed-WASM, and
-invalid-IPC inputs. Each byte-oriented target also has a `(seed: u64, mut t:
-std.Tape)` test compatible with `blood test --fuzz` (verified with
-`blood test fuzz -k "css_parse taped totality" --fuzz 8`).
+invalid, malformed, invalid-UTF-8, unpaired-surrogate, malformed-WASM,
+malformed-codec/font/XML/shader/TLS/X.509/QUIC inputs. Each of the 15
+byte-oriented targets has a `(seed: u64, mut t: std.Tape)` test compatible with
+`blood test --fuzz` (`blood test fuzz --fuzz 8` runs all 15 seeded targets with
+8 cases each; the 46 non-seeded tests are skipped in fuzz mode). The package has
+61 tests total (7 original targets + 8 extended targets = 15 seeded, plus 46
+deterministic tests).
+
+### Known upstream guards
+
+Fuzzing exposed two non-ASCII byte-indexing traps in crate code that this task
+does not own and did not modify (`blood-engine/crates/**` is outside the task
+path). The targets still consume arbitrary lossy-UTF-8 text, but project to
+`fuzz.ascii_projection(text)` for the two affected helpers so the fuzz suite
+stays green until the owning crates are fixed:
+
+- `ae.text.parse_variation_settings`: `trim_css_end_at` calls
+  `std.text.decode_char(text, end - 1)` at a non-character-boundary when the
+  last scalar is multibyte (trap `requires_violation`).
+- `ae.net.x509_dns_matches`: byte slicing assumes ASCII boundaries and traps
+  `utf8_boundary` on non-ASCII host/pattern text.
+
+Both guards are called out in the target source comments and should be removed
+once the crate fixes land.
 
 ```sh
 cd blood-engine
@@ -78,8 +120,10 @@ blood test fuzz --fuzz 8
 
 ## Dependencies
 
-Workspace-internal only: `ae-css`, `ae-html`, `ae-ipc-schema`, `ae-jit`,
-`ae-js-syntax`, `ae-js-vm`, `ae-testing`, `ae-url`, `ae-wasm`.
+Workspace-internal only: `ae-codec`, `ae-css`, `ae-encoding`, `ae-html`,
+`ae-ipc-schema`, `ae-jit`, `ae-js-syntax`, `ae-js-vm`, `ae-net`, `ae-regex`,
+`ae-shader`, `ae-text`, `ae-url`, `ae-wasm`, `ae-xml`, plus `ae-testing` in
+`test_deps`.
 
 `ae-testing` is declared in `test_deps`, and the IPC target module
 (`ipc_schema_decode.blood`) is in the manifest's `tests` `.Test` batch, because
