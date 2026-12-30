@@ -1,0 +1,1711 @@
+namespace ae.net
+
+// Deterministic tests for the Blood `NetworkService` polled core, H2Pool
+// coalescing/liveness/retry helpers, resolver coalescing, shared cookie
+// loader, and T185 disk-cache hooks. Loopback-only.
+
+priv const SVC_TEST_LM: str = "Sun, 06 Nov 1994 08:49:37 GMT"
+
+priv fn svc_test_verify(cert: [u8]) -> bool {
+    let expected = pem_block_bytes(TEST_CERT_PEM)
+    std.slice.eq(cert, expected.view_of())
+}
+
+priv fn svc_test_client_config() -> Result<ClientConfig, AuxTlsError> {
+    let alpn = Vec.new<str>()
+    alpn.push(ALPN_H2.clone())
+    alpn.push(ALPN_HTTP11.clone())
+    let config = client_config_with_verifier(alpn, svc_test_verify)?
+    let seed = Vec.with_capacity(64)
+    for _ in 0..64 {
+        seed.push(0x5A)
+    }
+    .Ok(config.with_entropy(seed))
+}
+
+priv fn svc_test_ua() -> UserAgent {
+    UserAgent.chromium_compatible(Platform.MacOs, 140)
+}
+
+priv fn svc_test_service() -> Result<NetworkService, ClientError> {
+    let config = match svc_test_client_config() {
+        .Ok(value) => value
+        .Err(e) => return .Err(.Tls(e))
+    }
+    .Ok(NetworkService.with_tls_config(svc_test_ua(), config))
+}
+
+priv fn svc_test_partition(
+    id: u64,
+    scheme: str,
+    host: str,
+) -> Result<NetworkPartitionKey, ae.base.SiteKeyError> {
+    let host_value = match ae.url.Host.parse(host, false) {
+        .Ok(value) => value
+        .Err(_) => ae.url.Host.Domain(host.clone())
+    }
+    let top = ae.base.SiteKey.new(scheme, host)?
+    let frame = ae.base.SiteKey.new(scheme, host)?
+    .Ok(NetworkPartitionKey.new(
+        ae.base.StoragePartitionId.new(id),
+        top,
+        frame,
+        ae.url.Origin.new_tuple(scheme, host_value, .None),
+    ))
+}
+
+priv struct SvcTestOutcome {
+    status: u16
+    from_cache: bool
+    url: str
+    body: Vec<u8>
+    ended: bool
+    failed: bool
+    cancelled: bool
+    redirects: u64
+    redirect_status: u16
+    redirect_location: str
+    redirect_next: str
+    protocol: Option<NegotiatedProtocol>
+}
+
+priv fn svc_test_outcome(events: Vec<LoadEvent>) -> SvcTestOutcome {
+    let outcome = SvcTestOutcome {
+        status: 0
+        from_cache: false
+        url: ""
+        body: Vec.new<u8>()
+        ended: false
+        failed: false
+        cancelled: false
+        redirects: 0
+        redirect_status: 0
+        redirect_location: ""
+        redirect_next: ""
+        protocol: .None
+    }
+    for i in 0..events.len() {
+        match events[i].clone() {
+            .Head { head, .. } => {
+                outcome.status = head.status
+                outcome.from_cache = head.from_cache
+                outcome.url = head.url.clone()
+                outcome.protocol = .Some(head.protocol)
+            }
+            .Data { chunk, .. } => outcome.body.push_bytes(chunk.view_of())
+            .End { .. } => outcome.ended = true
+            .Failed { error, .. } => {
+                outcome.failed = true
+                match error {
+                    .Cancelled => outcome.cancelled = true
+                    .Client(_) => {}
+                }
+            }
+            .Redirect { status, location, next_url, .. } => {
+                outcome.redirects = outcome.redirects.saturating_add(1)
+                outcome.redirect_status = status
+                outcome.redirect_location = location.clone()
+                outcome.redirect_next = next_url.clone()
+            }
+        }
+    }
+    outcome
+}
+
+priv fn svc_run(
+    mut service: NetworkService,
+    desc: RequestDescriptor,
+) -> Result<SvcTestOutcome, ClientError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
+    let id = service.start(desc)?
+    let _ = service.pump()?
+    .Ok(svc_test_outcome(service.drain_events(id)))
+}
+
+test "service idle pump blocks with zero iterations" {
+    provide { std.sys.Host } {
+        let service = svc_test_service()?
+        assert service.active_loads() == 0
+        assert service.poll_iterations() == 0
+        let _ = service.pump()?
+        let _ = service.pump()?
+        assert service.poll_iterations() == 0
+        assert service.active_loads() == 0
+    }
+}
+
+test "service cancel queued load emits cancelled without network" {
+    provide { std.sys.Host } {
+        let service = svc_test_service()?
+        let p = svc_test_partition(1, "http", "127.0.0.1")?
+        let desc = RequestDescriptor.get("http://127.0.0.1:1/never", p)
+        let id = service.start(desc)?
+        assert service.active_loads() == 1
+        service.cancel(id)?
+        let events = service.drain_events(id)
+        let outcome = svc_test_outcome(events)
+        assert outcome.failed && outcome.cancelled
+        assert service.active_loads() == 0
+        let _ = service.pump()?
+        assert service.poll_iterations() == 0
+    }
+}
+
+test "service credit backpressure and pause control delivery" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let payload = Vec.with_capacity(65_536)
+        for i in 0..65_536u64 {
+            payload.push((i % 251).to_u8())
+        }
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(payload.view_of()))
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(2, "http", "127.0.0.1")?
+        let mut_desc = RequestDescriptor.get(server.url("/stream"), p)
+        mut_desc.initial_credit = 0
+        let id = service.start(mut_desc)?
+        let _ = service.pump()?
+        let events = service.drain_events(id)
+        assert events.len() == 1
+        match events[0].clone() {
+            .Head { head, .. } => assert head.status == 200
+            _ => assert false
+        }
+        service.credit(id, 1024)?
+        let _ = service.pump()?
+        let first = service.drain_events(id)
+        assert first.len() == 1
+        let received = Vec.new<u8>()
+        match first[0].clone() {
+            .Data { chunk, .. } => {
+                assert chunk.len() == 1024
+                received.push_bytes(chunk.view_of())
+            }
+            _ => assert false
+        }
+        service.pause(id)?
+        let _ = service.pump()?
+        assert service.drain_events(id).len() == 0
+        service.credit(id, 70_000)?
+        let _ = service.pump()?
+        let rest = service.drain_events(id)
+        let mut_ended = false
+        for i in 0..rest.len() {
+            match rest[i].clone() {
+                .Data { chunk, .. } => received.push_bytes(chunk.view_of())
+                .End { .. } => mut_ended = true
+                _ => assert false
+            }
+        }
+        assert mut_ended
+        assert received.len() == payload.len()
+        assert std.slice.eq(received.view_of(), payload.view_of())
+        let recorded = server.finish()
+        assert recorded.len() == 1
+    }
+}
+
+test "service cancel delivering load emits failed cancelled" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"0123456789"))
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(3, "http", "127.0.0.1")?
+        let mut_desc = RequestDescriptor.get(server.url("/slow"), p)
+        mut_desc.initial_credit = 0
+        let id = service.start(mut_desc)?
+        let _ = service.pump()?
+        let head_events = service.drain_events(id)
+        assert head_events.len() == 1
+        service.cancel(id)?
+        let outcome = svc_test_outcome(service.drain_events(id))
+        assert outcome.failed && outcome.cancelled
+        assert service.active_loads() == 0
+        service.credit(id, 100)?
+        let _ = service.pump()?
+        assert service.drain_events(id).len() == 0
+        let _ = server.finish()
+    }
+}
+
+test "service total timeout budget fails before dialing" {
+    provide { std.sys.Host } {
+        let service = svc_test_service()?
+        let p = svc_test_partition(4, "http", "127.0.0.1")?
+        let mut_desc = RequestDescriptor.get("http://127.0.0.1:1/never", p)
+        mut_desc.timeouts.total = .Some(std.time.Duration { ns: 0 })
+        let outcome = svc_run(mut service, mut_desc)?
+        assert outcome.failed
+    }
+}
+
+test "service shared partition cookies and cross origin redirect isolation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l_a = test_listen_raw()?
+        let l_b = test_listen_raw()?
+        let port_a = l_a.1
+        let port_b = l_b.1
+        let addr_a: str = "127.0.0.1:"
+        std.text.push_u64(mut addr_a, port_a.to_u64())
+        let bounce_location: str = "http://127.0.0.1:"
+        std.text.push_u64(mut bounce_location, port_b.to_u64())
+        bounce_location.push("/echo")
+        let responses_a = Vec.new<ScriptedResponse>()
+        responses_a.push(
+            ScriptedResponse.ok(b"login")
+                .header("set-cookie", "sid=alpha; Path=/"),
+        )
+        responses_a.push(ScriptedResponse.ok(b"check1"))
+        responses_a.push(ScriptedResponse.ok(b"check2"))
+        responses_a.push(ScriptedResponse.redirect(302, bounce_location))
+        responses_a.push(ScriptedResponse.ok(b"pri"))
+        let server_a = match ScriptedServer.start_on_raw(l_a.0, port_a, responses_a) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server_a)
+        }
+        let responses_b = Vec.new<ScriptedResponse>()
+        responses_b.push(ScriptedResponse.ok(b"bounce-body"))
+        let server_b = match ScriptedServer.start_on_raw(l_b.0, port_b, responses_b) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server_b)
+        }
+        let p1 = svc_test_partition(10, "http", "127.0.0.1")?
+        let p2 = svc_test_partition(20, "http", "127.0.0.1")?
+        let service = svc_test_service()?
+        let login_url: str = "http://127.0.0.1:"
+        std.text.push_u64(mut login_url, port_a.to_u64())
+        login_url.push("/login")
+        let login = RequestDescriptor.get(login_url, p1)
+        login.client_origin = .Some(p1.origin.clone())
+        let out_login = svc_run(mut service, login)?
+        assert out_login.status == 200
+
+        let who_url: str = "http://127.0.0.1:"
+        std.text.push_u64(mut who_url, port_a.to_u64())
+        who_url.push("/whoami")
+        let check1 = RequestDescriptor.get(who_url, p1)
+        check1.client_origin = .Some(p1.origin.clone())
+        let _ = svc_run(mut service, check1)?
+        let check2 = RequestDescriptor.get(who_url, p2)
+        check2.client_origin = .Some(p2.origin.clone())
+        let _ = svc_run(mut service, check2)?
+
+        let now_unix = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+        assert service.select_cookies(
+            p1,
+            who_url,
+            .Some(p1.origin.clone()),
+            Vec.new<ae.base.SiteKey>(),
+            false,
+            "GET",
+            now_unix,
+        )? == .Some("sid=alpha")
+
+        let bounce_url: str = "http://127.0.0.1:"
+        std.text.push_u64(mut bounce_url, port_a.to_u64())
+        bounce_url.push("/Bounce")
+        let bounce = RequestDescriptor.get(bounce_url, p1)
+        bounce.client_origin = .Some(p1.origin.clone())
+        match bounce.headers.append_str("authorization", "Bearer secret") {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        let out_bounce = svc_run(mut service, bounce)?
+        assert out_bounce.redirects == 1
+        assert out_bounce.redirect_status == 302
+        assert out_bounce.redirect_next == bounce_location
+        assert out_bounce.ended
+        assert out_bounce.status == 200
+        assert std.slice.eq(out_bounce.body.view_of(), b"bounce-body")
+
+        let pri_url: str = "http://127.0.0.1:"
+        std.text.push_u64(mut pri_url, port_a.to_u64())
+        pri_url.push("/whoami")
+        let pri_desc = RequestDescriptor.get(pri_url, p2)
+        let pri_id = service.start(pri_desc)?
+        service.set_priority(pri_id, RequestPriority.new(0, true))?
+        let _ = service.pump()?
+        let pri_out = svc_test_outcome(service.drain_events(pri_id))
+        assert pri_out.status == 200
+        assert std.slice.eq(pri_out.body.view_of(), b"pri")
+
+        let rec_a = server_a.finish()
+        let rec_b = server_b.finish()
+        assert rec_a.len() == 5
+        assert rec_b.len() == 1
+        let r0 = rec_a[0]
+        assert r0.target == "/login"
+        let r1 = rec_a[1]
+        assert r1.header("cookie") == .Some("sid=alpha")
+        let r2 = rec_a[2]
+        assert r2.header("cookie").is_none()
+        let rb = rec_b[0]
+        assert rb.target == "/echo"
+        assert rb.header("authorization").is_none()
+        match rb.header("cookie") {
+            .Some(value) => assert value.contains("sid=alpha")
+            .None => assert false
+        }
+    }
+}
+
+test "service priority queue orders queued loads by urgency then fifo" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"high"))
+        responses.push(ScriptedResponse.ok(b"first"))
+        responses.push(ScriptedResponse.ok(b"low"))
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(30, "http", "127.0.0.1")?
+        let r1 = RequestDescriptor.get(server.url("/first"), p)
+        r1.priority = RequestPriority.new(3, false)
+        let r2 = RequestDescriptor.get(server.url("/low"), p)
+        r2.priority = RequestPriority.new(7, false)
+        let r3 = RequestDescriptor.get(server.url("/high"), p)
+        r3.priority = RequestPriority.new(0, false)
+        let id1 = service.start(r1)?
+        let id2 = service.start(r2)?
+        let id3 = service.start(r3)?
+        let _ = service.pump()?
+        let out1 = svc_test_outcome(service.drain_events(id1))
+        let out2 = svc_test_outcome(service.drain_events(id2))
+        let out3 = svc_test_outcome(service.drain_events(id3))
+        assert std.slice.eq(out3.body.view_of(), b"high")
+        assert std.slice.eq(out1.body.view_of(), b"first")
+        assert std.slice.eq(out2.body.view_of(), b"low")
+        let recorded = server.finish()
+        assert recorded.len() == 3
+        assert recorded[0].target == "/high"
+        assert recorded[1].target == "/first"
+        assert recorded[2].target == "/low"
+    }
+}
+
+test "service set priority updates queued order" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"a"))
+        responses.push(ScriptedResponse.ok(b"b"))
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(31, "http", "127.0.0.1")?
+        let first = RequestDescriptor.get(server.url("/low"), p)
+        first.priority = RequestPriority.new(7, false)
+        let second = RequestDescriptor.get(server.url("/mid"), first.partition)
+        second.priority = RequestPriority.new(3, false)
+        let id_low = service.start(first)?
+        let _ = service.start(second)?
+        service.set_priority(id_low, RequestPriority.new(0, false))?
+        let _ = service.pump()?
+        let recorded = server.finish()
+        assert recorded.len() == 2
+        assert recorded[0].target == "/low"
+        assert recorded[1].target == "/mid"
+    }
+}
+
+priv fn new_urgency(value: u8) -> u8 {
+    value
+}
+
+test "service sends rfc9218 priority header" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"prio"))
+        responses.push(ScriptedResponse.ok(b"plain"))
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(32, "http", "127.0.0.1")?
+        let desc = RequestDescriptor.get(server.url("/prio"), p)
+        desc.priority = RequestPriority.new(2, true)
+        let out = svc_run(mut service, desc)?
+        assert out.status == 200
+        let plain = RequestDescriptor.get(server.url("/plain"), p)
+        let out2 = svc_run(mut service, plain)?
+        assert out2.status == 200
+        let recorded = server.finish()
+        assert recorded.len() == 2
+        let r0 = recorded[0]
+        assert r0.header("priority") == .Some("u=2, i")
+        let r1 = recorded[1]
+        assert r1.header("priority").is_none()
+    }
+}
+
+test "service redirect events preserve query string across hops" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.redirect(302, "/hop-2?secret=1"))
+        responses.push(ScriptedResponse.ok(b"ok"))
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(33, "http", "127.0.0.1")?
+        let desc = RequestDescriptor.get(server.url("/hop-1?a=1"), p)
+        let id = service.start(desc)?
+        let _ = service.pump()?
+        let events = service.drain_events(id)
+        let outcome = svc_test_outcome(events)
+        assert outcome.redirects == 1
+        assert outcome.redirect_status == 302
+        assert outcome.redirect_next.ends_with("/hop-2?secret=1")
+        assert outcome.status == 200
+        assert outcome.ended
+        assert std.slice.eq(outcome.body.view_of(), b"ok")
+        let recorded = server.finish()
+        assert recorded.len() == 2
+        assert recorded[0].target == "/hop-1?a=1"
+        assert recorded[1].target == "/hop-2?secret=1"
+    }
+}
+
+test "service does not leak revalidation validators across redirects" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"initial")
+                .header("cache-control", "max-age=0")
+                .header("etag", "\"orig\""),
+        )
+        responses.push(ScriptedResponse.redirect(302, "/target"))
+        responses.push(ScriptedResponse.ok(b"target-body"))
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(34, "http", "127.0.0.1")?
+        let url = server.url("/redir")
+        let out1 = svc_run(mut service, RequestDescriptor.get(url, p))?
+        assert std.slice.eq(out1.body.view_of(), b"initial")
+        let out2 = svc_run(mut service, RequestDescriptor.get(url, p))?
+        assert std.slice.eq(out2.body.view_of(), b"target-body")
+        let recorded = server.finish()
+        assert recorded.len() == 3
+        let r1 = recorded[1]
+        assert r1.target == "/redir"
+        assert r1.header("if-none-match") == .Some("\"orig\"")
+        let r2 = recorded[2]
+        assert r2.target == "/target"
+        assert r2.header("if-none-match").is_none()
+        assert r2.header("if-modified-since").is_none()
+    }
+}
+
+test "service disk cache warm reload sends zero fresh and 304 for stale" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"body{color:black}")
+                .header("cache-control", "max-age=3600"),
+        )
+        responses.push(
+            ScriptedResponse.ok(b"console.log(1);")
+                .header("cache-control", "max-age=0")
+                .header("etag", "\"etag-v1\""),
+        )
+        responses.push(
+            ScriptedResponse.ok(b"last-modified-body")
+                .header("cache-control", "no-cache")
+                .header("last-modified", SVC_TEST_LM),
+        )
+        responses.push(
+            ScriptedResponse.ok(b"{\"ok\":true}")
+                .header("cache-control", "no-store"),
+        )
+        responses.push(
+            ScriptedResponse.with_status(304, b"")
+                .header("cache-control", "max-age=3600")
+                .header("etag", "\"etag-v1\""),
+        )
+        responses.push(
+            ScriptedResponse.with_status(304, b"")
+                .header("cache-control", "max-age=3600")
+                .header("last-modified", SVC_TEST_LM),
+        )
+        responses.push(
+            ScriptedResponse.ok(b"{\"ok\":true}")
+                .header("cache-control", "no-store"),
+        )
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let dir = std.test.TempDir.with_prefix("ae-net-svc-warm")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cfg = match svc_test_client_config() {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let p = svc_test_partition(35, "http", "127.0.0.1")?
+        let svc1 = match NetworkService.with_disk_cache(
+            svc_test_ua(),
+            cfg,
+            dir.path(),
+            1024 * 1024,
+            4 * 1024 * 1024,
+        ) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let paths = ["/fresh.css", "/stale.js", "/lm.txt", "/nostore.json"]
+        let bodies = Vec.new<Vec<u8>>()
+        let body_fresh = Vec.new<u8>()
+        body_fresh.push_bytes(b"body{color:black}")
+        bodies.push(body_fresh)
+        let body_stale = Vec.new<u8>()
+        body_stale.push_bytes(b"console.log(1);")
+        bodies.push(body_stale)
+        let body_lm = Vec.new<u8>()
+        body_lm.push_bytes(b"last-modified-body")
+        bodies.push(body_lm)
+        let body_nostore = Vec.new<u8>()
+        body_nostore.push_bytes(b"{\"ok\":true}")
+        bodies.push(body_nostore)
+        for i in 0..4 {
+            let url = server.url(paths[i])
+            let out = svc_run(mut svc1, RequestDescriptor.get(url, p))?
+            assert out.status == 200
+            assert !out.from_cache
+            assert std.slice.eq(out.body.view_of(), bodies[i].view_of())
+        }
+        let svc2 = match NetworkService.with_disk_cache(
+            svc_test_ua(),
+            cfg,
+            dir.path(),
+            1024 * 1024,
+            4 * 1024 * 1024,
+        ) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let expect_cache = [true, true, true, false]
+        for i in 0..4 {
+            let url = server.url(paths[i])
+            let out = svc_run(mut svc2, RequestDescriptor.get(url, p))?
+            assert out.status == 200
+            assert out.from_cache == expect_cache[i]
+            assert std.slice.eq(out.body.view_of(), bodies[i].view_of())
+        }
+        let recorded = server.finish()
+        assert recorded.len() == 7
+        let warm_count: u64 = 0
+        for i in 4..recorded.len() {
+            let rec = recorded[i]
+            if rec.target == "/fresh.css" {
+                assert false
+            }
+            if rec.target == "/stale.js" {
+                assert rec.header("if-none-match") == .Some("\"etag-v1\"")
+            }
+            if rec.target == "/lm.txt" {
+                assert rec.header("if-modified-since") == .Some(SVC_TEST_LM)
+            }
+            if rec.target == "/nostore.json" {
+                warm_count += 1
+            }
+        }
+        assert warm_count == 1
+    }
+}
+
+test "service clear site data clears origin cache and cookies" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"secret-cached")
+                .header("cache-control", "max-age=3600")
+                .header("set-cookie", "sid=1; Path=/"),
+        )
+        responses.push(
+            ScriptedResponse.ok(b"")
+                .header("clear-site-data", "\"cache\", \"cookies\""),
+        )
+        responses.push(
+            ScriptedResponse.ok(b"secret-cached")
+                .header("cache-control", "max-age=3600"),
+        )
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(36, "http", "127.0.0.1")?
+        let cached_url = server.url("/cached.txt")
+        let out1 = svc_run(mut service, RequestDescriptor.get(cached_url, p))?
+        assert !out1.from_cache
+        let out2 = svc_run(mut service, RequestDescriptor.get(cached_url, p))?
+        assert out2.from_cache
+        let logout_url = server.url("/logout")
+        let out_logout = svc_run(mut service, RequestDescriptor.get(logout_url, p))?
+        assert out_logout.status == 200
+        let out3 = svc_run(mut service, RequestDescriptor.get(cached_url, p))?
+        assert !out3.from_cache
+        let recorded = server.finish()
+        assert recorded.len() == 3
+        let last = recorded[2]
+        assert last.target == "/cached.txt"
+        assert last.header("cookie").is_none()
+    }
+}
+
+test "service normalizes fragment uri for cache and invalidation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"frag-cached").header("cache-control", "max-age=3600"),
+        )
+        responses.push(ScriptedResponse.ok(b"posted"))
+        responses.push(
+            ScriptedResponse.ok(b"frag-cached").header("cache-control", "max-age=3600"),
+        )
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(37, "http", "127.0.0.1")?
+        let url1 = server.url("/frag.txt#sec")
+        let out1 = svc_run(mut service, RequestDescriptor.get(url1, p))?
+        assert !out1.from_cache
+        let out2 = svc_run(mut service, RequestDescriptor.get(url1, p))?
+        assert out2.from_cache
+        let post = RequestDescriptor.get(server.url("/frag.txt#other"), p)
+        post.method = "POST"
+        let _ = svc_run(mut service, post)?
+        let out3 = svc_run(
+            mut service,
+            RequestDescriptor.get(server.url("/frag.txt#again"), p),
+        )?
+        assert !out3.from_cache
+        let recorded = server.finish()
+        assert recorded.len() == 3
+        assert recorded[0].target == "/frag.txt"
+        assert recorded[1].method == "POST"
+        assert recorded[2].target == "/frag.txt"
+    }
+}
+
+test "service clear partition clears cookies cache and pool" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(
+            ScriptedResponse.ok(b"one").header("cache-control", "max-age=3600"),
+        )
+        responses.push(
+            ScriptedResponse.ok(b"two").header("cache-control", "max-age=3600"),
+        )
+        let server = ScriptedServer.start(responses) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        errdefer {
+            ScriptedServer.close_quiet(move server)
+        }
+        let service = svc_test_service()?
+        let p = svc_test_partition(38, "http", "127.0.0.1")?
+        let url = server.url("/part.txt")
+        let out1 = svc_run(mut service, RequestDescriptor.get(url, p))?
+        assert !out1.from_cache
+        let out2 = svc_run(mut service, RequestDescriptor.get(url, p))?
+        assert out2.from_cache
+        let cookie = parse_set_cookie("k=v; Path=/", "127.0.0.1", "/", false, 1000)?
+        service.store_cookie(
+            p.storage_partition,
+            cookie,
+            .Some("http://127.0.0.1"),
+            1000,
+            false,
+        )?
+        let before = service.select_cookies(
+            p,
+            url,
+            .Some(p.origin.clone()),
+            Vec.new<ae.base.SiteKey>(),
+            false,
+            "GET",
+            1001,
+        )?
+        assert before == .Some("k=v")
+        service.clear_partition(p)?
+        let after = service.select_cookies(
+            p,
+            url,
+            .Some(p.origin.clone()),
+            Vec.new<ae.base.SiteKey>(),
+            false,
+            "GET",
+            1001,
+        )?
+        assert after.is_none()
+        let out3 = svc_run(mut service, RequestDescriptor.get(url, p))?
+        assert !out3.from_cache
+        assert std.slice.eq(out3.body.view_of(), b"two")
+        let recorded = server.finish()
+        assert recorded.len() == 2
+    }
+}
+
+test "service pool key separates scheme port credentials and proxy" {
+    let p = svc_test_partition(40, "https", "example.com")?
+    let base = PoolKey.new(p, "https", 443, true, .None)
+    let uncred = PoolKey.new(p, "https", 443, false, .None)
+    let alt_port = PoolKey.new(p, "https", 8443, true, .None)
+    let proxied = PoolKey.new(p, "https", 443, true, .Some("http://proxy:8080"))
+    assert base != uncred
+    assert base != alt_port
+    assert base != proxied
+    assert base == PoolKey.new(svc_test_partition(40, "https", "example.com")?, "HTTPS", 443, true, .None)
+}
+
+test "service cert san matches localhost fixture and rejects mismatches" {
+    let der = pem_block_bytes(TEST_CERT_PEM)
+    assert cert_matches_host(der.view_of(), "localhost")
+    assert cert_matches_host(der.view_of(), "LOCALHOST")
+    assert cert_matches_host(der.view_of(), "localhost.local")
+    assert cert_matches_host(der.view_of(), "127.0.0.1")
+    assert !cert_matches_host(der.view_of(), "sub.localhost")
+    assert !cert_matches_host(der.view_of(), "evil.test")
+    assert !cert_matches_host(der.view_of(), "::1")
+    assert !cert_matches_host(der.view_of()[0..10], "localhost")
+    let empty = Vec.new<u8>()
+    assert !cert_matches_host(empty.view_of(), "localhost")
+}
+
+test "service dns wildcard matching enforces rfc6125 rules" {
+    assert dns_name_matches("*.example.com", "api.example.com")
+    assert dns_name_matches("*.EXAMPLE.COM", "Assets.Example.Com")
+    assert !dns_name_matches("*.example.com", "example.com")
+    assert !dns_name_matches("*.example.com", "a.b.example.com")
+    assert !dns_name_matches("*.com", "example.com")
+    assert !dns_name_matches("*.example.com", "*.example.com")
+    assert !dns_name_matches("a.*.example.com", "a.b.example.com")
+}
+
+test "service priority waiter queue orders by urgency then fifo" {
+    let queue = PriorityQueue.new()
+    queue.push(LoadId.from_raw(1), RequestPriority.new(5, false), 1)
+    queue.push(LoadId.from_raw(2), RequestPriority.new(1, true), 3)
+    queue.push(LoadId.from_raw(3), RequestPriority.new(1, false), 2)
+    assert queue.peek_best_id() == .Some(LoadId.from_raw(3))
+    assert queue.pop_best() == .Some(LoadId.from_raw(3))
+    assert queue.len() == 2
+    assert queue.contains(LoadId.from_raw(1))
+    assert queue.update_priority(LoadId.from_raw(1), RequestPriority.new(0, false))
+    assert queue.pop_best() == .Some(LoadId.from_raw(1))
+    assert queue.pop_best() == .Some(LoadId.from_raw(2))
+    assert queue.pop_best().is_none()
+    assert queue.is_empty()
+}
+
+test "service h2 pool coalesces matching san origins and isolates partitions" {
+    let limits = PoolLimits.default()
+    let pool = H2Pool.new(limits)
+    let p1 = svc_test_partition(41, "https", "localhost")?
+    let p2 = svc_test_partition(42, "https", "localhost")?
+    let key1 = PoolKey.new(p1, "https", 443, true, .None)
+    let key2 = PoolKey.new(p2, "https", 443, true, .None)
+    let ips = Vec.new<std.sys.IpAddr>()
+    ips.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])))
+    let der = pem_block_bytes(TEST_CERT_PEM)
+    let id = pool.register_h2_connection(
+        key1,
+        "localhost",
+        ips,
+        der,
+        1_000,
+    )?
+    assert pool.find_established_match(
+        key1,
+        "localhost",
+        ips.view_of(),
+        false,
+    ) == .Some((id, false))
+    assert pool.find_established_match(
+        key1,
+        "127.0.0.1",
+        ips.view_of(),
+        false,
+    ) == .Some((id, true))
+    assert pool.find_established_match(
+        key1,
+        "evil.test",
+        ips.view_of(),
+        false,
+    ).is_none()
+    assert pool.find_established_match(
+        key2,
+        "127.0.0.1",
+        ips.view_of(),
+        false,
+    ).is_none()
+    assert pool.find_established_match(
+        key1,
+        "127.0.0.1",
+        ips.view_of(),
+        true,
+    ).is_none()
+    pool.open_stream(id, true, 2_000)?
+    pool.close_stream(id, 3_000)?
+    pool.open_stream(id, false, 4_000)?
+    pool.close_stream(id, 5_000)?
+    let stats = pool.snapshot_stats()
+    assert stats.tcp_tls_handshakes == 1
+    assert stats.h2_connections_established == 1
+    assert stats.streams_opened == 2
+    assert stats.streams_reused == 1
+    assert stats.streams_coalesced == 1
+    assert stats.h2_idle_connections == 1
+    pool.disallow_host(id, "127.0.0.1")?
+    assert pool.find_established_match(
+        key1,
+        "127.0.0.1",
+        ips.view_of(),
+        false,
+    ).is_none()
+    let id2 = pool.register_h2_connection(key2, "localhost", ips, pem_block_bytes(TEST_CERT_PEM), 6_000)?
+    assert id2 != id
+    assert pool.connection_count() == 2
+    assert pool.find_pending_match(PoolKey.new(svc_test_partition(42, "https", "localhost")?, "https", 443, true, .None), "127.0.0.1", ips.view_of(), false) == .Some(id2)
+}
+
+test "service h2 pool liveness ping closes unresponsive connection" {
+    let limits = PoolLimits.new()
+    limits.idle_ping_interval = std.time.millis(50)
+    limits.ping_timeout = std.time.millis(80)
+    limits.max_idle_lifetime = std.time.millis(10_000)
+    let pool = H2Pool.new(limits)
+    let p = svc_test_partition(43, "https", "localhost")?
+    let key = PoolKey.new(p, "https", 443, true, .None)
+    let ips = Vec.new<std.sys.IpAddr>()
+    ips.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])))
+    let der = pem_block_bytes(TEST_CERT_PEM)
+    let conn_id = pool.register_h2_connection(key, "localhost", ips, der, 1_000)?
+    pool.open_stream(conn_id, false, 1_000)?
+    pool.close_stream(conn_id, 1_000)?
+    pool.service_liveness(1_060_000_000)
+    assert pool.stats.liveness_pings_sent == 1
+    match pool.connection(conn_id) {
+        .Some(conn) => assert conn.pending_ping.is_some()
+        .None => assert false
+    }
+    assert pool.snapshot_stats().h2_idle_connections == 1
+    pool.service_liveness(1_160_000_000)
+    assert pool.stats.liveness_timeouts == 1
+    assert pool.connection_count() == 0
+    assert pool.snapshot_stats().h2_idle_connections == 0
+    let conn_ack = pool.register_h2_connection(key, "localhost", ips, der, 2_000_000_000)?
+    pool.open_stream(conn_ack, false, 2_000_000_000)?
+    pool.close_stream(conn_ack, 2_000_000_000)?
+    pool.service_liveness(2_060_000_000)
+    assert pool.stats.liveness_pings_sent == 2
+    pool.ack_ping(conn_ack, 2_070_000_000)?
+    pool.service_liveness(2_160_000_000)
+    assert pool.stats.liveness_timeouts == 1
+    assert pool.connection_count() == 1
+    let earliest = pool.next_liveness_deadline_ns()
+    assert earliest.is_some()
+}
+
+test "service h2 retry eligibility and stats record 421 goaway refused stale" {
+    assert should_retry_misdirected(true, 421, 0, 2)
+    assert !should_retry_misdirected(false, 421, 0, 2)
+    assert !should_retry_misdirected(true, 421, 2, 2)
+    assert should_retry_misdirected(true, 421, 1, 2)
+    assert is_idempotent_method("GET")
+    assert is_idempotent_method("head")
+    assert !is_idempotent_method("POST")
+    let pool = H2Pool.new(PoolLimits.default())
+    pool.record_retry(RetryKind.GoAway)
+    pool.record_retry(RetryKind.RefusedStream)
+    pool.record_retry(RetryKind.Misdirected)
+    pool.record_retry(RetryKind.StaleReuse)
+    let p1 = svc_test_partition(44, "https", "localhost")?
+    let p2 = svc_test_partition(45, "https", "localhost")?
+    let key1 = PoolKey.new(p1, "https", 443, true, .None)
+    let key2 = PoolKey.new(p2, "https", 443, true, .None)
+    let ips = Vec.new<std.sys.IpAddr>()
+    ips.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])))
+    let der = pem_block_bytes(TEST_CERT_PEM)
+    let id1 = pool.register_h2_connection(key1, "localhost", ips, der, 100)?
+    let id2 = pool.register_h2_connection(key2, "localhost", ips, der, 100)?
+    pool.mark_goaway(id1)?
+    assert pool.find_established_match(key1, "localhost", Vec.new<std.sys.IpAddr>().view_of(), false).is_none()
+    assert pool.open_stream(id1, false, 200).is_err()
+    assert pool.clear_partition(p2) == 1
+    assert pool.connection(id2).is_none()
+    assert pool.open_stream(id2, false, 200).is_err()
+    let stats = pool.snapshot_stats()
+    assert stats.streams_retried_goaway == 1
+    assert stats.streams_retried_refused == 1
+    assert stats.streams_retried_misdirected == 1
+    assert stats.streams_retried_stale == 1
+}
+
+test "service resolver coalesces in-flight and caches positive and negative" {
+    let resolver = ResolverCoalescer.new()
+    let p1 = ae.base.StoragePartitionId.new(1)
+    let p2 = ae.base.StoragePartitionId.new(2)
+    let now: u64 = 1_000_000_000
+    let d1 = resolver.lookup_or_enqueue(LoadId.from_raw(1), p1, "slow.example", 80, "http", now)?
+    match d1 {
+        .Pending => {}
+        _ => assert false
+    }
+    assert resolver.stats.cache_misses == 1
+    assert resolver.waiter_count(p1, "slow.example") == 1
+    let d2 = resolver.lookup_or_enqueue(LoadId.from_raw(2), p1, "SLOW.example", 443, "https", now)?
+    match d2 {
+        .Pending => {}
+        _ => assert false
+    }
+    assert resolver.stats.coalesced == 1
+    assert resolver.waiter_count(p1, "slow.example") == 2
+    assert resolver.in_flight_count() == 1
+    let resp = DnsResponse.empty()
+    resp.min_ttl = 60
+    resp.ipv4.push(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+    let completed = resolver.complete_lookup(p1, "slow.example", .Some(resp), now)
+    assert completed.len() == 2
+    assert completed[0].load_id == LoadId.from_raw(1)
+    assert completed[0].candidates.len() == 1
+    assert completed[0].candidates[0].addr == std.sys.SocketAddr.v4(
+        std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
+        80,
+    )
+    assert completed[1].load_id == LoadId.from_raw(2)
+    assert completed[1].candidates[0].addr == std.sys.SocketAddr.v4(
+        std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
+        443,
+    )
+    assert resolver.stats.worker_queries == 1
+    assert resolver.cache_len() == 1
+    assert resolver.in_flight_count() == 0
+    let cached = resolver.lookup_or_enqueue(LoadId.from_raw(3), p1, "slow.example", 80, "http", now + 1_000_000_000)?
+    match cached {
+        .Ready(candidates) => assert candidates.len() == 1
+        _ => assert false
+    }
+    assert resolver.stats.cache_hits == 1
+    assert resolver.stats.worker_queries == 1
+    let isolated = resolver.lookup_or_enqueue(LoadId.from_raw(4), p2, "slow.example", 80, "http", now)?
+    match isolated {
+        .Pending => {}
+        _ => assert false
+    }
+    assert resolver.stats.cache_misses == 2
+    let negative = resolver.complete_lookup(p2, "slow.example", .None, now)
+    assert negative.len() == 1
+    assert negative[0].candidates.len() == 0
+    let neg_hit = resolver.lookup_or_enqueue(LoadId.from_raw(5), p2, "slow.example", 80, "http", now + 1_000_000_000)?
+    match neg_hit {
+        .CachedNegative => {}
+        _ => assert false
+    }
+    let literal = resolver.lookup_or_enqueue(LoadId.from_raw(6), p1, "127.0.0.1", 8080, "http", now)?
+    match literal {
+        .Ready(candidates) => {
+            assert candidates.len() == 1
+            assert candidates[0].addr.port() == 8080
+        }
+        _ => assert false
+    }
+    let local = resolver.lookup_or_enqueue(LoadId.from_raw(7), p1, "localhost", 80, "http", now)?
+    match local {
+        .Ready(candidates) => assert candidates.len() == 2
+        _ => assert false
+    }
+    let fail_begin = resolver.lookup_or_enqueue(LoadId.from_raw(8), p1, "fail.example", 80, "http", now)?
+    match fail_begin {
+        .Pending => {}
+        _ => assert false
+    }
+    let failed = resolver.fail_lookup(p1, "fail.example")
+    assert failed.len() == 1
+    assert failed[0].candidates.len() == 0
+    assert resolver.in_flight_count() == 0
+}
+
+test "service resolver selects h3 before tcp fallback" {
+    let resp = DnsResponse.empty()
+    resp.min_ttl = 60
+    resp.ipv4.push(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+    let v6 = std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    resp.ipv6.push(v6)
+    let rec = SvcbRecord {
+        priority: 1
+        target: "example.com"
+        alpn: Vec.new<str>()
+        no_default_alpn: false
+        port: .Some(8443)
+        ipv4hint: Vec.new<Vec<u8>>()
+        ipv6hint: Vec.new<Vec<u8>>()
+        ech: .Some({
+            let bytes = Vec.new<u8>()
+            bytes.push(1)
+            bytes.push(2)
+            bytes.push(3)
+            bytes
+        })
+        has_unknown_mandatory: false
+    }
+    rec.alpn.push("h3")
+    rec.alpn.push("h2")
+    resp.https.push(rec)
+    let cands = happy_eyeballs_v3_candidates(resp, 443, "https")
+    assert cands.len() >= 4
+    match select_initial_transport(cands.view_of()) {
+        .Some(.Http3(candidate)) => {
+            assert candidate.prefer_h3
+            assert candidate.addr.port() == 8443
+            assert candidate.ech.is_some()
+        }
+        _ => assert false
+    }
+    let resp2 = DnsResponse.empty()
+    resp2.min_ttl = 60
+    resp2.ipv4.push(std.sys.Ipv4Addr.from_octets([192, 0, 2, 9]))
+    let bad = SvcbRecord {
+        priority: 1
+        target: "example.com"
+        alpn: Vec.new<str>()
+        no_default_alpn: false
+        port: .None
+        ipv4hint: Vec.new<Vec<u8>>()
+        ipv6hint: Vec.new<Vec<u8>>()
+        ech: .None
+        has_unknown_mandatory: true
+    }
+    bad.alpn.push("h3")
+    resp2.https.push(bad)
+    let cands2 = happy_eyeballs_v3_candidates(resp2, 443, "https")
+    match select_initial_transport(cands2.view_of()) {
+        .Some(.Tcp(_)) => {}
+        _ => assert false
+    }
+}
+
+test "service cookie loader same site and shared selection" {
+    let p = svc_test_partition(46, "https", "example.com")?
+    let host = match ae.url.Host.parse("example.com", false) {
+        .Ok(value) => value
+        .Err(_) => ae.url.Host.Domain("example.com")
+    }
+    let origin = ae.url.Origin.new_tuple("https", host, .None)
+    let target = ae.url.Url.parse("https://example.com/a/b?x=1")?
+    assert is_same_site_for_cookies(
+        p,
+        .Some(origin.clone()),
+        Vec.new<ae.base.SiteKey>(),
+        target,
+    )
+    let other_site = ae.base.SiteKey.new("https", "other.example")?
+    let ancestors = Vec.new<ae.base.SiteKey>()
+    ancestors.push(other_site)
+    assert !is_same_site_for_cookies(
+        p,
+        .Some(origin.clone()),
+        ancestors,
+        target,
+    )
+    assert !is_same_site_for_cookies(p, .None, Vec.new<ae.base.SiteKey>(), target)
+    let other_target = ae.url.Url.parse("https://other.example/x")?
+    assert !is_same_site_for_cookies(
+        p,
+        .Some(origin.clone()),
+        Vec.new<ae.base.SiteKey>(),
+        other_target,
+    )
+    let store = CookieStore.default()
+    let headers = Headers.new()
+    match headers.append_str("set-cookie", "sid=beta; Path=/") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    store_response_cookies(mut store, p, true, "example.com", "/a/b?x=1", true, headers, 1000)
+    let selection = CookieSelection {
+        include_credentials: true
+        is_top_level_navigation: false
+        method: "GET"
+        host: "example.com"
+        target: "/a/b?x=1"
+        secure: true
+        same_site_for_cookies: true
+        now_unix: 1001
+    }
+    assert select_cookie_header(store, p, selection) == .Some("sid=beta")
+    let denied = CookieSelection {
+        include_credentials: false
+        is_top_level_navigation: false
+        method: "GET"
+        host: "example.com"
+        target: "/a/b?x=1"
+        secure: true
+        same_site_for_cookies: true
+        now_unix: 1001
+    }
+    assert select_cookie_header(store, p, denied).is_none()
+    let empty_store = CookieStore.default()
+    store_response_cookies(mut empty_store, svc_test_partition(47, "https", "example.com")?, false, "example.com", "/", true, headers, 1000)
+    assert empty_store.is_empty()
+}
+
+priv struct SvcH2ServerArg {
+    listener_raw: i32
+    server_config: ServerConfig
+    responses: u64
+    mode: u8
+}
+
+priv fn svc_h2_close(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn svc_h2_accept(listener_raw: i32) -> Option<i32> needs { std.sys.Net } {
+    let fd = std.os.from_raw(listener_raw)
+    match try std.sys.Net.accept(fd) {
+        .Ok(conn) => {
+            let raw = std.os.into_raw(conn)
+            std.sys.Net.close_quiet(fd)
+            .Some(raw)
+        }
+        .Err(_) => {
+            std.sys.Net.close_quiet(fd)
+            .None
+        }
+    }
+}
+
+priv fn svc_h2_recv(raw: i32, want: u64) -> Vec<u8> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, want)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(got) => {
+            if got == 0 {
+                Vec.new<u8>()
+            } else {
+                buf.into_vec()
+            }
+        }
+        .Err(_) => Vec.new<u8>()
+    }
+}
+
+priv fn svc_h2_send(raw: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn svc_h2_conn_read(raw: i32, mut conn: ServerConnection, want: u64) -> Vec<u8>
+    needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome = conn.read_some(fd, want)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(chunk) => chunk
+        .Err(_) => Vec.new<u8>()
+    }
+}
+
+priv fn svc_h2_conn_write(raw: i32, mut conn: ServerConnection, bytes: [u8]) -> bool
+    needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome = conn.write_all(fd, bytes)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn svc_h2_conn_close_notify(raw: i32, mut conn: ServerConnection) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    match conn.send_close_notify(fd) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let _ = std.os.into_raw(fd)
+}
+
+priv fn svc_h2_serve_conn(
+    raw: i32,
+    server_config: ServerConfig,
+    responses: u64,
+) -> u64 needs { std.sys.Net, std.sys.Random } {
+    let server_conn = match ServerConnection.new(server_config) {
+        .Ok(value) => value
+        .Err(_) => return 0
+    }
+    let fd = std.os.from_raw(raw)
+    let outcome = ServerConnection.complete_io(mut server_conn, fd)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => {}
+        .Err(_) => return 0
+    }
+    let h2 = H2Connection.new(H2Role.Server)
+    let initial = h2.take_output()
+    let _ = svc_h2_conn_write(raw, mut server_conn, initial.view_of())
+    let served: u64 = 0
+    while served < responses {
+        let chunk = svc_h2_conn_read(raw, mut server_conn, 16_384)
+        if chunk.len() == 0 {
+            break
+        }
+        let events = match h2.receive(chunk.view_of()) {
+            .Ok(value) => value
+            .Err(_) => break
+        }
+        for i in 0..events.len() {
+            match events[i].clone() {
+                .Headers { stream_id, fields, .. } => {
+                    let has_method = {
+                        let found = false
+                        for j in 0..fields.len() {
+                            if std.slice.eq(fields[j].name.view_of(), b":method") {
+                                found = true
+                            }
+                        }
+                        found
+                    }
+                    if has_method {
+                        served += 1
+                        let resp_fields = Vec.new<HpackField>()
+                        resp_fields.push(HpackField.new(b":status", b"200"))
+                        resp_fields.push(HpackField.new(b"content-length", b"7"))
+                        match h2.send_headers(stream_id, resp_fields, false, false) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        match h2.send_data(stream_id, b"h2-body", true) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let out = h2.take_output()
+        if out.len() > 0 {
+            let _ = svc_h2_conn_write(raw, mut server_conn, out.view_of())
+        }
+    }
+    svc_h2_conn_close_notify(raw, mut server_conn)
+    served
+}
+
+priv fn svc_h2_server_run(arg: SvcH2ServerArg) -> u64 needs { std.sys.Net, std.sys.Random } {
+    let listener = arg.listener_raw
+    let conn_opt = svc_h2_accept(listener)
+    let raw = match conn_opt {
+        .Some(value) => value
+        .None => {
+            svc_h2_close(listener)
+            return 0
+        }
+    }
+    let served = svc_h2_serve_conn(raw, arg.server_config, arg.responses)
+    svc_h2_close(raw)
+    svc_h2_close(listener)
+    served
+}
+
+test "service h2 multiplexes requests on one connection and reports pool stats" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let chain = Vec.new<Vec<u8>>()
+        chain.push(pem_block_bytes(TEST_CERT_PEM))
+        let server_config = match ServerConfig.new(chain, pem_block_bytes(TEST_KEY_PEM)) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let alpn = Vec.new<str>()
+        alpn.push("h2")
+        alpn.push("http/1.1")
+        server_config.alpn_protocols = alpn
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+        let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {
+            reuse_addr: true
+            reuse_port: false
+            backlog: 16
+            v6_only: .None
+        }) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(value) => value
+            .Err(_) => {
+                std.sys.Net.close_quiet(listener)
+                assert false
+                return
+            }
+        }
+        let listener_raw = std.os.into_raw(listener)
+        let arg = SvcH2ServerArg {
+            listener_raw: listener_raw
+            server_config: server_config
+            responses: 3
+            mode: 0
+        }
+        let spawned = std.sys.Thread.spawn(arg, { move a => svc_h2_server_run(a) })
+        let handle = match spawned {
+            .Ok(value) => value
+            .Err(_) => {
+                std.sys.Net.close_quiet(std.os.from_raw(listener_raw))
+                assert false
+                return
+            }
+        }
+        errdefer {
+            let ignored = std.sys.Thread.join(move handle)
+            let _ = ignored
+        }
+        let cfg = match svc_test_client_config() {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let service = NetworkService.with_tls_config(svc_test_ua(), cfg)
+        let p = svc_test_partition(50, "https", "127.0.0.1")?
+        let base: str = "https://127.0.0.1:"
+        std.text.push_u64(mut base, port.to_u64())
+        let ids = Vec.new<LoadId>()
+        for i in 0..3 {
+            let url = base.clone()
+            url.push("/s-")
+            std.text.push_u64(mut url, i)
+            let id = service.start(RequestDescriptor.get(url, p))?
+            ids.push(id)
+        }
+        let _ = service.pump()?
+        for i in 0..3 {
+            let out = svc_test_outcome(service.drain_events(ids[i]))
+            assert out.status == 200
+            assert out.protocol == .Some(NegotiatedProtocol.Http2)
+            assert std.slice.eq(out.body.view_of(), b"h2-body")
+        }
+        let stats = service.pool_stats()?
+        assert stats.h2_connections_established == 1
+        assert stats.streams_opened == 3
+        assert stats.streams_reused == 2
+        assert stats.h2_idle_connections == 1
+        let served = std.sys.Thread.join(move handle)
+        assert served == 3
+    }
+}
+
+priv struct SvcH2RetryArg {
+    listener_raw: i32
+    server_config: ServerConfig
+}
+
+priv fn svc_h2_accept_keep(listener_raw: i32) -> Option<i32> needs { std.sys.Net } {
+    let fd = std.os.from_raw(listener_raw)
+    let outcome: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(fd)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(conn) => .Some(std.os.into_raw(conn))
+        .Err(_) => .None
+    }
+}
+
+priv fn svc_h2_send_response(
+    mut h2: H2Connection,
+    stream_id: u32,
+    status: [u8],
+    body: str,
+) {
+    let fields = Vec.new<HpackField>()
+    fields.push(HpackField.new(b":status", status))
+    let len_text: str = ""
+    std.text.push_u64(mut len_text, body.len())
+    fields.push(HpackField.new(b"content-length", std.bytes.of_str(len_text).view_of()))
+    match h2.send_headers(stream_id, fields, false, false) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    match h2.send_data(stream_id, std.bytes.of_str(body).view_of(), true) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn svc_h2_serve_retry_script(
+    raw: i32,
+    server_config: ServerConfig,
+    mode: u8,
+) -> u64 needs { std.sys.Net, std.sys.Random } {
+    let server_conn = match ServerConnection.new(server_config) {
+        .Ok(value) => value
+        .Err(_) => return 0
+    }
+    let fd = std.os.from_raw(raw)
+    let outcome = ServerConnection.complete_io(mut server_conn, fd)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => {}
+        .Err(_) => return 0
+    }
+    let h2 = H2Connection.new(H2Role.Server)
+    let initial = h2.take_output()
+    let _ = svc_h2_conn_write(raw, mut server_conn, initial.view_of())
+    let want: u64 = if mode == 0 { 1 } else { 2 }
+    let served: u64 = 0
+    while served < want {
+        let chunk = svc_h2_conn_read(raw, mut server_conn, 16_384)
+        if chunk.len() == 0 {
+            break
+        }
+        let events = match h2.receive(chunk.view_of()) {
+            .Ok(value) => value
+            .Err(_) => break
+        }
+        for i in 0..events.len() {
+            match events[i].clone() {
+                .Headers { stream_id, fields, .. } => {
+                    let has_method = {
+                        let found = false
+                        for j in 0..fields.len() {
+                            if std.slice.eq(fields[j].name.view_of(), b":method") {
+                                found = true
+                            }
+                        }
+                        found
+                    }
+                    if has_method {
+                        if mode == 0 {
+                            svc_h2_send_response(mut h2, stream_id, b"200", "ok:/a")
+                        } else if served == 0 {
+                            svc_h2_send_response(mut h2, stream_id, b"421", "misdirected")
+                        } else {
+                            svc_h2_send_response(mut h2, stream_id, b"200", "retried:/b")
+                        }
+                        served += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+        let out = h2.take_output()
+        if out.len() > 0 {
+            let _ = svc_h2_conn_write(raw, mut server_conn, out.view_of())
+        }
+    }
+    svc_h2_conn_close_notify(raw, mut server_conn)
+    served
+}
+
+priv fn svc_h2_retry_server_run(arg: SvcH2RetryArg) -> u64 needs { std.sys.Net, std.sys.Random } {
+    let listener = arg.listener_raw
+    let conn1 = match svc_h2_accept_keep(listener) {
+        .Some(value) => value
+        .None => {
+            svc_h2_close(listener)
+            return 0
+        }
+    }
+    let served1 = svc_h2_serve_retry_script(conn1, arg.server_config, 0)
+    svc_h2_close(conn1)
+    let conn2 = match svc_h2_accept_keep(listener) {
+        .Some(value) => value
+        .None => {
+            svc_h2_close(listener)
+            return served1
+        }
+    }
+    let served2 = svc_h2_serve_retry_script(conn2, arg.server_config, 1)
+    svc_h2_close(conn2)
+    svc_h2_close(listener)
+    served1 + served2
+}
+
+test "service h2 retries 421 misdirected uncoalesced and updates stats" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let chain = Vec.new<Vec<u8>>()
+        chain.push(pem_block_bytes(TEST_CERT_PEM))
+        let server_config = match ServerConfig.new(chain, pem_block_bytes(TEST_KEY_PEM)) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let alpn = Vec.new<str>()
+        alpn.push("h2")
+        alpn.push("http/1.1")
+        server_config.alpn_protocols = alpn
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+        let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {
+            reuse_addr: true
+            reuse_port: false
+            backlog: 16
+            v6_only: .None
+        }) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(value) => value
+            .Err(_) => {
+                std.sys.Net.close_quiet(listener)
+                assert false
+                return
+            }
+        }
+        let listener_raw = std.os.into_raw(listener)
+        let arg = SvcH2RetryArg {
+            listener_raw: listener_raw
+            server_config: server_config
+        }
+        let spawned = std.sys.Thread.spawn(arg, { move a => svc_h2_retry_server_run(a) })
+        let handle = match spawned {
+            .Ok(value) => value
+            .Err(_) => {
+                std.sys.Net.close_quiet(std.os.from_raw(listener_raw))
+                assert false
+                return
+            }
+        }
+        errdefer {
+            let ignored = std.sys.Thread.join(move handle)
+            let _ = ignored
+        }
+        let cfg = match svc_test_client_config() {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let service = NetworkService.with_tls_config(svc_test_ua(), cfg)
+        let p = svc_test_partition(51, "https", "localhost")?
+        let url_a: str = "https://localhost:"
+        std.text.push_u64(mut url_a, port.to_u64())
+        url_a.push("/a")
+        let out_a = svc_run(mut service, RequestDescriptor.get(url_a, p))?
+        assert out_a.status == 200
+        assert std.slice.eq(out_a.body.view_of(), b"ok:/a")
+        let url_b: str = "https://127.0.0.1:"
+        std.text.push_u64(mut url_b, port.to_u64())
+        url_b.push("/b")
+        let out_b = svc_run(mut service, RequestDescriptor.get(url_b, p))?
+        assert out_b.status == 200
+        assert std.slice.eq(out_b.body.view_of(), b"retried:/b")
+        let stats = service.pool_stats()?
+        assert stats.streams_retried_misdirected == 1
+        let served = std.sys.Thread.join(move handle)
+        assert served == 3
+    }
+}

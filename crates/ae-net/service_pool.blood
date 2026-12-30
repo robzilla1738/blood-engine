@@ -1,0 +1,989 @@
+namespace ae.net
+
+// Polled HTTP/2 connection pool model for the Blood `NetworkService`:
+// RFC 9113 §9.1.1 SAN-based origin coalescing, RFC 9113 §6.8/§8.7 retry
+// eligibility (GOAWAY/REFUSED_STREAM/421), PING liveness tracking, RFC 9218
+// priority-ordered waiter queues, and per-partition isolation.
+//
+// Spec: RFC 9113 §5.1.1, §6.5.2, §6.7, §6.8, §8.7, §9.1.1, §9.1.2;
+// RFC 6125 §6.4.3; RFC 9218 §4–§7; RFC 9218 §7.2.
+
+/// Pool sizing, liveness, and retry limits for [`NetworkService`].
+@derive(Copy, Eq)
+pub struct PoolLimits {
+    /// Maximum concurrent connections for one `(PoolKey, host)` pair.
+    pub max_connections_per_host: u64
+    /// Maximum total pooled connections across all partitions and origins.
+    pub max_total_connections: u64
+    /// Client-side cap on simultaneous active HTTP/2 streams per connection.
+    pub max_streams_per_connection: u64
+    /// Idle interval before sending an HTTP/2 keep-alive `PING`.
+    pub idle_ping_interval: std.time.Duration
+    /// Maximum time to wait for a matching `PING` ACK.
+    pub ping_timeout: std.time.Duration
+    /// Idle lifetime after which an unused connection is evicted.
+    pub max_idle_lifetime: std.time.Duration
+    /// Maximum automatic retries per load for unprocessed rejections.
+    pub max_stream_retries: u8
+}
+
+pub fn PoolLimits.new() -> PoolLimits {
+    PoolLimits {
+        max_connections_per_host: 6
+        max_total_connections: 256
+        max_streams_per_connection: 128
+        idle_ping_interval: std.time.millis(30_000)
+        ping_timeout: std.time.millis(10_000)
+        max_idle_lifetime: std.time.millis(90_000)
+        max_stream_retries: 2
+    }
+}
+
+impl std.Default for PoolLimits {
+    fn default() -> PoolLimits {
+        PoolLimits.new()
+    }
+}
+
+/// Snapshot of pool counters exposed by [`NetworkService::pool_stats`].
+@derive(Copy, Eq)
+pub struct PoolStats {
+    /// TLS/HTTP/2 connection attempts initiated.
+    pub tcp_tls_handshakes: u64
+    /// Connections that negotiated ALPN `h2`.
+    pub h2_connections_established: u64
+    /// Established HTTP/2 connections currently carrying streams or waiters.
+    pub h2_active_connections: u64
+    /// Established HTTP/2 connections currently idle.
+    pub h2_idle_connections: u64
+    /// Total HTTP/2 streams opened.
+    pub streams_opened: u64
+    /// Streams opened on an already-established connection (stream #2+).
+    pub streams_reused: u64
+    /// Streams coalesced onto a connection opened for another authority host.
+    pub streams_coalesced: u64
+    /// Streams retried after `GOAWAY(stream_id > last_stream_id)`.
+    pub streams_retried_goaway: u64
+    /// Streams retried after `RST_STREAM(REFUSED_STREAM)`.
+    pub streams_retried_refused: u64
+    /// Coalesced streams retried uncoalesced after 421.
+    pub streams_retried_misdirected: u64
+    /// Idempotent streams retried after a reused connection closed before HEAD.
+    pub streams_retried_stale: u64
+    /// Liveness `PING` probes transmitted.
+    pub liveness_pings_sent: u64
+    /// Connections closed after a liveness `PING` timed out.
+    pub liveness_timeouts: u64
+    /// Idle connections evicted for LRU cap or idle lifetime.
+    pub connections_evicted: u64
+}
+
+pub fn PoolStats.new() -> PoolStats {
+    PoolStats {
+        tcp_tls_handshakes: 0
+        h2_connections_established: 0
+        h2_active_connections: 0
+        h2_idle_connections: 0
+        streams_opened: 0
+        streams_reused: 0
+        streams_coalesced: 0
+        streams_retried_goaway: 0
+        streams_retried_refused: 0
+        streams_retried_misdirected: 0
+        streams_retried_stale: 0
+        liveness_pings_sent: 0
+        liveness_timeouts: 0
+        connections_evicted: 0
+    }
+}
+
+impl std.Default for PoolStats {
+    fn default() -> PoolStats {
+        PoolStats.new()
+    }
+}
+
+/// Reason a stream is retried automatically.
+@derive(Copy, Eq)
+pub enum RetryKind {
+    /// `GOAWAY` with `stream_id > last_stream_id`.
+    GoAway
+    /// `RST_STREAM(REFUSED_STREAM)`.
+    RefusedStream
+    /// `421 Misdirected Request` on a coalesced stream.
+    Misdirected
+    /// Idempotent request on a reused connection that closed before HEAD.
+    StaleReuse
+}
+
+/// Isolation key for pooling and RFC 9113 §9.1.1 coalescing.
+///
+/// Connections never cross storage partitions, top-level sites, frame sites,
+/// requesting origins, schemes, ports, credentials modes, or proxies.
+@derive(Eq)
+pub struct PoolKey {
+    pub partition: NetworkPartitionKey
+    pub scheme: str
+    pub port: u16
+    pub include_credentials: bool
+    pub proxy: Option<str>
+}
+
+pub fn PoolKey.new(
+    partition: NetworkPartitionKey,
+    scheme: str,
+    port: u16,
+    include_credentials: bool,
+    proxy: Option<str>,
+) -> PoolKey {
+    PoolKey {
+        partition: partition.clone()
+        scheme: std.text.ascii_lower_str(scheme)
+        port: port
+        include_credentials: include_credentials
+        proxy: proxy.clone()
+    }
+}
+
+/// One priority-ordered waiter entry (RFC 9218 urgency then FIFO sequence).
+@derive(Copy, Eq)
+pub struct PriorityWaiter {
+    pub id: LoadId
+    pub priority: RequestPriority
+    pub seq: u64
+}
+
+/// Deterministic RFC 9218 priority queue: lowest urgency first, then FIFO.
+pub struct PriorityQueue {
+    priv entries: Vec<PriorityWaiter>
+}
+
+pub fn PriorityQueue.new() -> PriorityQueue {
+    PriorityQueue { entries: Vec.new<PriorityWaiter>() }
+}
+
+impl std.Default for PriorityQueue {
+    fn default() -> PriorityQueue {
+        PriorityQueue.new()
+    }
+}
+
+pub fn PriorityQueue.push(mut queue: PriorityQueue, id: LoadId, priority: RequestPriority, seq: u64) {
+    for i in 0..queue.entries.len() {
+        if queue.entries[i].id == id {
+            let existing = queue.entries[i]
+            queue.entries[i] = PriorityWaiter { id: id, priority: priority, seq: existing.seq }
+            return
+        }
+    }
+    queue.entries.push(PriorityWaiter { id: id, priority: priority, seq: seq })
+}
+
+pub fn PriorityQueue.update_priority(
+    mut queue: PriorityQueue,
+    id: LoadId,
+    priority: RequestPriority,
+) -> bool {
+    for i in 0..queue.entries.len() {
+        if queue.entries[i].id == id {
+            let existing = queue.entries[i]
+            queue.entries[i] = PriorityWaiter {
+                id: id
+                priority: priority
+                seq: existing.seq
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn PriorityQueue.remove(mut queue: PriorityQueue, id: LoadId) -> bool {
+    let kept = Vec.new<PriorityWaiter>()
+    let removed = false
+    for i in 0..queue.entries.len() {
+        if queue.entries[i].id == id {
+            removed = true
+        } else {
+            kept.push(queue.entries[i])
+        }
+    }
+    queue.entries = kept
+    removed
+}
+
+pub fn PriorityQueue.pop_best(mut queue: PriorityQueue) -> Option<LoadId> {
+    if queue.entries.len() == 0 {
+        return .None
+    }
+    let best_idx: u64 = 0
+    let best_urgency = queue.entries[0].priority.urgency
+    let best_seq = queue.entries[0].seq
+    for i in 1..queue.entries.len() {
+        let entry = queue.entries[i]
+        let better = entry.priority.urgency < best_urgency
+            || (entry.priority.urgency == best_urgency && entry.seq < best_seq)
+        if better {
+            best_idx = i
+            best_urgency = entry.priority.urgency
+            best_seq = entry.seq
+        }
+    }
+    let picked = queue.entries[best_idx].id
+    let kept = Vec.new<PriorityWaiter>()
+    for i in 0..queue.entries.len() {
+        if i != best_idx {
+            kept.push(queue.entries[i])
+        }
+    }
+    queue.entries = kept
+    .Some(picked)
+}
+
+pub fn PriorityQueue.peek_best_id(queue: PriorityQueue) -> Option<LoadId> {
+    if queue.entries.len() == 0 {
+        return .None
+    }
+    let best_idx: u64 = 0
+    let best_urgency = queue.entries[0].priority.urgency
+    let best_seq = queue.entries[0].seq
+    for i in 1..queue.entries.len() {
+        let entry = queue.entries[i]
+        let better = entry.priority.urgency < best_urgency
+            || (entry.priority.urgency == best_urgency && entry.seq < best_seq)
+        if better {
+            best_idx = i
+            best_urgency = entry.priority.urgency
+            best_seq = entry.seq
+        }
+    }
+    .Some(queue.entries[best_idx].id)
+}
+
+pub fn PriorityQueue.len(queue: PriorityQueue) -> u64 {
+    queue.entries.len()
+}
+
+pub fn PriorityQueue.is_empty(queue: PriorityQueue) -> bool {
+    queue.entries.len() == 0
+}
+
+pub fn PriorityQueue.contains(queue: PriorityQueue, id: LoadId) -> bool {
+    for i in 0..queue.entries.len() {
+        if queue.entries[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// One established HTTP/2 connection tracked by [`H2Pool`].
+pub struct PooledH2Connection {
+    pub id: u64
+    pub key: PoolKey
+    pub primary_host: str
+    pub target_ips: Vec<std.sys.IpAddr>
+    pub cert_der: Vec<u8>
+    pub disallowed_hosts: Vec<str>
+    pub waiters: PriorityQueue
+    pub active_streams: u64
+    pub streams_opened: u64
+    pub goaway: bool
+    pub ever_completed_stream: bool
+    pub last_activity_ns: u64
+    pub pending_ping: Option<(Vec<u8>, u64)>
+    pub next_ping_at_ns: u64
+}
+
+/// Manages TLS/HTTP/2 pooled connections and their liveness/retry state.
+pub struct H2Pool {
+    pub limits: PoolLimits
+    pub stats: PoolStats
+    priv conns: Map<u64, PooledH2Connection>
+    priv next_conn_id: u64
+    priv next_ping_seq: u64
+    priv next_waiter_seq: u64
+}
+
+pub fn H2Pool.new(limits: PoolLimits) -> H2Pool {
+    H2Pool {
+        limits: limits
+        stats: PoolStats.new()
+        conns: Map.new<u64, PooledH2Connection>()
+        next_conn_id: 1
+        next_ping_seq: 1
+        next_waiter_seq: 1
+    }
+}
+
+impl std.Default for H2Pool {
+    fn default() -> H2Pool {
+        H2Pool.new(PoolLimits.default())
+    }
+}
+
+priv fn svc_pool_duration_ns(value: std.time.Duration) -> u64 {
+    if value.ns <= 0 {
+        0
+    } else {
+        value.ns.to_u64()
+    }
+}
+
+pub fn H2Pool.next_fifo_seq(mut pool: H2Pool) -> u64 {
+    let seq = pool.next_waiter_seq
+    pool.next_waiter_seq = seq.saturating_add(1)
+    seq
+}
+
+pub fn H2Pool.next_ping_opaque(mut pool: H2Pool) -> Vec<u8> {
+    let seq = pool.next_ping_seq
+    pool.next_ping_seq = seq.saturating_add(1)
+    let out = Vec.with_capacity(8)
+    for i in 0..8 {
+        let shift = (7 - i) * 8
+        out.push(((seq >> shift) & 0xFF).to_u8())
+    }
+    out
+}
+
+pub fn H2Pool.count_for_host(pool: H2Pool, key: PoolKey, host: str) -> u64 {
+    let count: u64 = 0
+    let ids = pool.conns.keys_view().to_vec()
+    for i in 0..ids.len() {
+        match pool.conns.lookup(ids[i]) {
+            .Some(conn) => {
+                if conn.key == key && std.text.eq_ignore_ascii_case(conn.primary_host, host) {
+                    count += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    count
+}
+
+pub fn H2Pool.connection_count(pool: H2Pool) -> u64 {
+    pool.conns.len()
+}
+
+pub fn H2Pool.connection(pool: H2Pool, conn_id: u64) -> Option<PooledH2Connection> {
+    pool.conns.lookup(conn_id)
+}
+
+pub fn H2Pool.connection_is_idle(pool: H2Pool, conn_id: u64) -> bool {
+    match pool.conns.lookup(conn_id) {
+        .Some(conn) => conn.active_streams == 0 && conn.waiters.is_empty()
+        .None => false
+    }
+}
+
+pub fn H2Pool.can_open_stream(pool: H2Pool, conn_id: u64) -> bool {
+    match pool.conns.lookup(conn_id) {
+        .Some(conn) => !conn.goaway
+            && conn.active_streams < pool.limits.max_streams_per_connection
+        .None => false
+    }
+}
+
+pub fn H2Pool.can_coalesce_host(
+    pool: H2Pool,
+    conn_id: u64,
+    host: str,
+    resolved_ips: [std.sys.IpAddr],
+    disallow_coalescing: bool,
+) -> bool {
+    let conn = match pool.conns.lookup(conn_id) {
+        .Some(value) => value
+        .None => return false
+    }
+    if std.text.eq_ignore_ascii_case(conn.primary_host, host) {
+        return true
+    }
+    if disallow_coalescing {
+        return false
+    }
+    for i in 0..conn.disallowed_hosts.len() {
+        if std.text.eq_ignore_ascii_case(conn.disallowed_hosts[i], host) {
+            return false
+        }
+    }
+    let ip_match = false
+    for i in 0..resolved_ips.len() {
+        for j in 0..conn.target_ips.len() {
+            if resolved_ips[i] == conn.target_ips[j] {
+                ip_match = true
+            }
+        }
+    }
+    if !ip_match {
+        return false
+    }
+    cert_matches_host(conn.cert_der.view_of(), host)
+}
+
+pub fn H2Pool.matches_pending_host(
+    pool: H2Pool,
+    conn_id: u64,
+    host: str,
+    resolved_ips: [std.sys.IpAddr],
+    disallow_coalescing: bool,
+) -> bool {
+    let conn = match pool.conns.lookup(conn_id) {
+        .Some(value) => value
+        .None => return false
+    }
+    if std.text.eq_ignore_ascii_case(conn.primary_host, host) {
+        return true
+    }
+    if disallow_coalescing {
+        return false
+    }
+    for i in 0..conn.disallowed_hosts.len() {
+        if std.text.eq_ignore_ascii_case(conn.disallowed_hosts[i], host) {
+            return false
+        }
+    }
+    for i in 0..resolved_ips.len() {
+        for j in 0..conn.target_ips.len() {
+            if resolved_ips[i] == conn.target_ips[j] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Finds an established HTTP/2 connection for `key`/`host`, preferring exact
+/// host matches then RFC 9113 §9.1.1 coalescing candidates.
+pub fn H2Pool.find_established_match(
+    pool: H2Pool,
+    key: PoolKey,
+    host: str,
+    resolved_ips: [std.sys.IpAddr],
+    disallow_coalescing: bool,
+) -> Option<(u64, bool)> {
+    let ids = pool.conns.keys_view().to_vec()
+    let exact_id: u64 = 0
+    let exact_load: u64 = 0
+    let exact_found = false
+    let coal_id: u64 = 0
+    let coal_load: u64 = 0
+    let coal_found = false
+    for i in 0..ids.len() {
+        let conn = match pool.conns.lookup(ids[i]) {
+            .Some(value) => value
+            .None => continue
+        }
+        if conn.key != key || conn.goaway {
+            continue
+        }
+        let load = conn.active_streams + conn.waiters.len()
+        if std.text.eq_ignore_ascii_case(conn.primary_host, host) {
+            if !exact_found || load < exact_load {
+                exact_id = conn.id
+                exact_load = load
+                exact_found = true
+            }
+        } else if pool.can_coalesce_host(conn.id, host, resolved_ips, disallow_coalescing) {
+            if !coal_found || load < coal_load {
+                coal_id = conn.id
+                coal_load = load
+                coal_found = true
+            }
+        }
+    }
+    if exact_found {
+        return .Some((exact_id, false))
+    }
+    if coal_found {
+        return .Some((coal_id, true))
+    }
+    .None
+}
+
+pub fn H2Pool.find_pending_match(
+    pool: H2Pool,
+    key: PoolKey,
+    host: str,
+    resolved_ips: [std.sys.IpAddr],
+    disallow_coalescing: bool,
+) -> Option<u64> {
+    let ids = pool.conns.keys_view().to_vec()
+    let ip_match: Option<u64> = .None
+    for i in 0..ids.len() {
+        let conn = match pool.conns.lookup(ids[i]) {
+            .Some(value) => value
+            .None => continue
+        }
+        if conn.key != key || conn.goaway {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(conn.primary_host, host) {
+            return .Some(conn.id)
+        }
+        if ip_match.is_none()
+            && pool.matches_pending_host(conn.id, host, resolved_ips, disallow_coalescing)
+        {
+            ip_match = .Some(conn.id)
+        }
+    }
+    ip_match
+}
+
+pub fn H2Pool.find_lru_idle_to_evict(pool: H2Pool) -> Option<u64> {
+    if pool.conns.len() < pool.limits.max_total_connections {
+        return .None
+    }
+    let ids = pool.conns.keys_view().to_vec()
+    let best_id: u64 = 0
+    let best_activity: u64 = 0
+    let found = false
+    for i in 0..ids.len() {
+        let conn = match pool.conns.lookup(ids[i]) {
+            .Some(value) => value
+            .None => continue
+        }
+        if conn.active_streams != 0 || !conn.waiters.is_empty() {
+            continue
+        }
+        if !found || conn.last_activity_ns < best_activity {
+            best_id = conn.id
+            best_activity = conn.last_activity_ns
+            found = true
+        }
+    }
+    if found {
+        .Some(best_id)
+    } else {
+        .None
+    }
+}
+
+/// Registers a newly established HTTP/2 connection, enforcing pool limits.
+pub fn H2Pool.register_h2_connection(
+    mut pool: H2Pool,
+    key: PoolKey,
+    primary_host: str,
+    target_ips: Vec<std.sys.IpAddr>,
+    cert_der: Vec<u8>,
+    now_ns: u64,
+) -> Result<u64, ClientError> {
+    if pool.count_for_host(key, primary_host) >= pool.limits.max_connections_per_host {
+        return .Err(.Transport("HTTP/2 per-host connection limit reached"))
+    }
+    if pool.conns.len() >= pool.limits.max_total_connections {
+        match pool.find_lru_idle_to_evict() {
+            .Some(evict_id) => {
+                let _ = pool.conns.remove(evict_id)
+                pool.stats.connections_evicted = pool.stats.connections_evicted.saturating_add(1)
+            }
+            .None => return .Err(.Transport("HTTP/2 connection pool exhausted"))
+        }
+    }
+    let id = pool.next_conn_id
+    pool.next_conn_id = id.saturating_add(1)
+    let idle_ns = svc_pool_duration_ns(pool.limits.idle_ping_interval)
+    let conn = PooledH2Connection {
+        id: id
+        key: key.clone()
+        primary_host: primary_host.clone()
+        target_ips: target_ips.clone()
+        cert_der: cert_der.clone()
+        disallowed_hosts: Vec.new<str>()
+        waiters: PriorityQueue.new()
+        active_streams: 0
+        streams_opened: 0
+        goaway: false
+        ever_completed_stream: false
+        last_activity_ns: now_ns
+        pending_ping: .None
+        next_ping_at_ns: now_ns.saturating_add(idle_ns)
+    }
+    pool.conns.insert(id, conn)
+    pool.stats.tcp_tls_handshakes = pool.stats.tcp_tls_handshakes.saturating_add(1)
+    pool.stats.h2_connections_established = pool.stats.h2_connections_established.saturating_add(1)
+    .Ok(id)
+}
+
+/// Records a non-pooled TCP/TLS connection attempt in the handshake counter.
+pub fn H2Pool.note_handshake_attempt(mut pool: H2Pool) {
+    pool.stats.tcp_tls_handshakes = pool.stats.tcp_tls_handshakes.saturating_add(1)
+}
+
+/// Opens one stream on a pooled connection and updates reuse/coalescing stats.
+pub fn H2Pool.open_stream(
+    mut pool: H2Pool,
+    conn_id: u64,
+    coalesced: bool,
+    now_ns: u64,
+) -> Result<u64, ClientError> {
+    let conn = match pool.conns.lookup(conn_id) {
+        .Some(value) => value
+        .None => return .Err(.Transport("unknown pooled connection"))
+    }
+    if conn.goaway {
+        return .Err(.Transport("pooled connection is draining"))
+    }
+    pool.stats.streams_opened = pool.stats.streams_opened.saturating_add(1)
+    if conn.streams_opened > 0 {
+        pool.stats.streams_reused = pool.stats.streams_reused.saturating_add(1)
+    }
+    if coalesced {
+        pool.stats.streams_coalesced = pool.stats.streams_coalesced.saturating_add(1)
+    }
+    conn.streams_opened = conn.streams_opened.saturating_add(1)
+    conn.active_streams = conn.active_streams.saturating_add(1)
+    conn.last_activity_ns = now_ns
+    let seq = conn.streams_opened
+    pool.conns.insert(conn_id, conn)
+    .Ok(seq)
+}
+
+/// Completes one stream on a pooled connection.
+pub fn H2Pool.close_stream(mut pool: H2Pool, conn_id: u64, now_ns: u64) -> Result<(), ClientError> {
+    let conn = match pool.conns.lookup(conn_id) {
+        .Some(value) => value
+        .None => return .Err(.Transport("unknown pooled connection"))
+    }
+    if conn.active_streams > 0 {
+        conn.active_streams = conn.active_streams - 1
+    }
+    conn.ever_completed_stream = true
+    conn.last_activity_ns = now_ns
+    pool.conns.insert(conn_id, conn)
+    .Ok(())
+}
+
+pub fn H2Pool.mark_goaway(mut pool: H2Pool, conn_id: u64) -> Result<(), ClientError> {
+    match pool.conns.lookup(conn_id) {
+        .Some(conn) => {
+            conn.goaway = true
+            pool.conns.insert(conn_id, conn)
+            .Ok(())
+        }
+        .None => .Err(.Transport("unknown pooled connection"))
+    }
+}
+
+pub fn H2Pool.disallow_host(mut pool: H2Pool, conn_id: u64, host: str) -> Result<(), ClientError> {
+    match pool.conns.lookup(conn_id) {
+        .Some(conn) => {
+            for i in 0..conn.disallowed_hosts.len() {
+                if std.text.eq_ignore_ascii_case(conn.disallowed_hosts[i], host) {
+                    return .Ok(())
+                }
+            }
+            conn.disallowed_hosts.push(host.clone())
+            pool.conns.insert(conn_id, conn)
+            .Ok(())
+        }
+        .None => .Err(.Transport("unknown pooled connection"))
+    }
+}
+
+pub fn H2Pool.enqueue_waiter(
+    mut pool: H2Pool,
+    conn_id: u64,
+    id: LoadId,
+    priority: RequestPriority,
+) -> Result<(), ClientError> {
+    let conn = match pool.conns.lookup(conn_id) {
+        .Some(value) => value
+        .None => return .Err(.Transport("unknown pooled connection"))
+    }
+    let seq = pool.next_waiter_seq
+    pool.next_waiter_seq = seq.saturating_add(1)
+    conn.waiters.push(id, priority, seq)
+    pool.conns.insert(conn_id, conn)
+    .Ok(())
+}
+
+pub fn H2Pool.take_best_waiter(mut pool: H2Pool, conn_id: u64) -> Result<Option<LoadId>, ClientError> {
+    let conn = match pool.conns.lookup(conn_id) {
+        .Some(value) => value
+        .None => return .Err(.Transport("unknown pooled connection"))
+    }
+    if conn.goaway || conn.active_streams >= pool.limits.max_streams_per_connection {
+        return .Ok(.None)
+    }
+    let waiters = conn.waiters
+    let picked = waiters.pop_best()
+    conn.waiters = waiters
+    pool.conns.insert(conn_id, conn)
+    .Ok(picked)
+}
+
+pub fn H2Pool.record_retry(mut pool: H2Pool, kind: RetryKind) {
+    match kind {
+        .GoAway => {
+            pool.stats.streams_retried_goaway =
+                pool.stats.streams_retried_goaway.saturating_add(1)
+        }
+        .RefusedStream => {
+            pool.stats.streams_retried_refused =
+                pool.stats.streams_retried_refused.saturating_add(1)
+        }
+        .Misdirected => {
+            pool.stats.streams_retried_misdirected =
+                pool.stats.streams_retried_misdirected.saturating_add(1)
+        }
+        .StaleReuse => {
+            pool.stats.streams_retried_stale = pool.stats.streams_retried_stale.saturating_add(1)
+        }
+    }
+}
+
+/// Sends liveness PING probes, times out unresponsive connections, and evicts
+/// idle connections past their lifetime at `now_ns`.
+pub fn H2Pool.service_liveness(mut pool: H2Pool, now_ns: u64) {
+    let ping_timeout_ns = svc_pool_duration_ns(pool.limits.ping_timeout)
+    let idle_lifetime_ns = svc_pool_duration_ns(pool.limits.max_idle_lifetime)
+    let ping_interval_ns = svc_pool_duration_ns(pool.limits.idle_ping_interval)
+    let ids = pool.conns.keys_view().to_vec()
+    let to_timeout = Vec.new<u64>()
+    let to_evict = Vec.new<u64>()
+    let to_ping = Vec.new<u64>()
+    for i in 0..ids.len() {
+        let conn = match pool.conns.lookup(ids[i]) {
+            .Some(value) => value
+            .None => continue
+        }
+        match conn.pending_ping {
+            .Some(pair) => {
+                if now_ns >= pair.1.saturating_add(ping_timeout_ns) {
+                    to_timeout.push(conn.id)
+                }
+            }
+            .None => {
+                let idle = conn.active_streams == 0 && conn.waiters.is_empty()
+                if idle && now_ns >= conn.last_activity_ns.saturating_add(idle_lifetime_ns) {
+                    to_evict.push(conn.id)
+                } else if now_ns >= conn.next_ping_at_ns {
+                    to_ping.push(conn.id)
+                }
+            }
+        }
+    }
+    for i in 0..to_ping.len() {
+        let conn_id = to_ping[i]
+        let opaque = pool.next_ping_opaque()
+        let conn = match pool.conns.lookup(conn_id) {
+            .Some(value) => value
+            .None => continue
+        }
+        conn.pending_ping = .Some((opaque, now_ns))
+        conn.next_ping_at_ns = now_ns.saturating_add(ping_interval_ns)
+        pool.conns.insert(conn_id, conn)
+        pool.stats.liveness_pings_sent = pool.stats.liveness_pings_sent.saturating_add(1)
+    }
+    for i in 0..to_timeout.len() {
+        let _ = pool.conns.remove(to_timeout[i])
+        pool.stats.liveness_timeouts = pool.stats.liveness_timeouts.saturating_add(1)
+    }
+    for i in 0..to_evict.len() {
+        let _ = pool.conns.remove(to_evict[i])
+        pool.stats.connections_evicted = pool.stats.connections_evicted.saturating_add(1)
+    }
+}
+
+pub fn H2Pool.ack_ping(mut pool: H2Pool, conn_id: u64, now_ns: u64) -> Result<(), ClientError> {
+    let conn = match pool.conns.lookup(conn_id) {
+        .Some(value) => value
+        .None => return .Err(.Transport("unknown pooled connection"))
+    }
+    conn.pending_ping = .None
+    let interval_ns = svc_pool_duration_ns(pool.limits.idle_ping_interval)
+    conn.next_ping_at_ns = now_ns.saturating_add(interval_ns)
+    pool.conns.insert(conn_id, conn)
+    .Ok(())
+}
+
+pub fn H2Pool.next_liveness_deadline_ns(pool: H2Pool) -> Option<u64> {
+    let ping_timeout_ns = svc_pool_duration_ns(pool.limits.ping_timeout)
+    let idle_lifetime_ns = svc_pool_duration_ns(pool.limits.max_idle_lifetime)
+    let ids = pool.conns.keys_view().to_vec()
+    let earliest: Option<u64> = .None
+    for i in 0..ids.len() {
+        let conn = match pool.conns.lookup(ids[i]) {
+            .Some(value) => value
+            .None => continue
+        }
+        let candidate: u64 = 0
+        match conn.pending_ping {
+            .Some(pair) => candidate = pair.1.saturating_add(ping_timeout_ns)
+            .None => {
+                candidate = conn.next_ping_at_ns
+                if conn.active_streams == 0 && conn.waiters.is_empty() {
+                    let idle_deadline = conn.last_activity_ns.saturating_add(idle_lifetime_ns)
+                    if idle_deadline < candidate {
+                        candidate = idle_deadline
+                    }
+                }
+            }
+        }
+        match earliest {
+            .Some(prev) => {
+                if candidate < prev {
+                    earliest = .Some(candidate)
+                }
+            }
+            .None => earliest = .Some(candidate)
+        }
+    }
+    earliest
+}
+
+pub fn H2Pool.snapshot_stats(pool: H2Pool) -> PoolStats {
+    let stats = pool.stats
+    let active: u64 = 0
+    let idle: u64 = 0
+    let ids = pool.conns.keys_view().to_vec()
+    for i in 0..ids.len() {
+        match pool.conns.lookup(ids[i]) {
+            .Some(conn) => {
+                if conn.active_streams == 0 && conn.waiters.is_empty() {
+                    idle += 1
+                } else {
+                    active += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    stats.h2_active_connections = active
+    stats.h2_idle_connections = idle
+    stats
+}
+
+pub fn H2Pool.clear_partition(mut pool: H2Pool, partition: NetworkPartitionKey) -> u64 {
+    let ids = pool.conns.keys_view().to_vec()
+    let removed: u64 = 0
+    for i in 0..ids.len() {
+        match pool.conns.lookup(ids[i]) {
+            .Some(conn) => {
+                if conn.key.partition == partition {
+                    let _ = pool.conns.remove(ids[i])
+                    removed += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    removed
+}
+
+/// Returns whether `method` is safe to retry once on a stale reused connection.
+pub fn is_idempotent_method(method: str) -> bool {
+    let upper = std.text.ascii_upper_str(method)
+    upper == "GET" || upper == "HEAD" || upper == "OPTIONS" || upper == "TRACE"
+}
+
+/// Returns whether a 421 Misdirected Request on a coalesced stream may retry.
+pub fn should_retry_misdirected(
+    coalesced: bool,
+    status: u16,
+    retries: u8,
+    max_retries: u8,
+) -> bool {
+    coalesced && status == 421 && retries < max_retries
+}
+
+/// RFC 6125 §6.4.3 DNS-ID matching with strict single-leftmost-label wildcards.
+pub fn dns_name_matches(pattern: str, host: str) -> bool {
+    let p = std.text.ascii_lower_str(pattern)
+    let h = std.text.ascii_lower_str(host)
+    if p.len() == 0 || h.len() == 0 || std.text.contains(h, "*") {
+        return false
+    }
+    if p == h {
+        return true
+    }
+    if !p.starts_with("*.") {
+        return false
+    }
+    let suffix = p[2..p.len()].clone()
+    if suffix.len() == 0 || !std.text.contains(suffix, ".") || std.text.contains(suffix, "*") {
+        return false
+    }
+    let dot_suffix_len = suffix.len() + 1
+    if h.len() <= dot_suffix_len {
+        return false
+    }
+    let split = h.len() - dot_suffix_len
+    let prefix = h[0..split].clone()
+    let tail = h[split..h.len()].clone()
+    prefix.len() > 0
+        && !std.text.contains(prefix, ".")
+        && tail.starts_with(".")
+        && std.text.eq_ignore_ascii_case(tail[1..tail.len()].clone(), suffix)
+}
+
+priv fn svc_pool_host_ip_bytes(host: str) -> Option<(Vec<u8>, bool)> {
+    let bare = host.clone()
+    if bare.len() >= 2 && bare.starts_with("[") && bare.ends_with("]") {
+        bare = bare[1..bare.len() - 1].clone()
+    }
+    match try std.sys.IpAddr.parse(bare) {
+        .Ok(ip) => {
+            match ip {
+                .V4(addr) => {
+                    let octets = std.sys.Ipv4Addr.octets(addr)
+                    let out = Vec.with_capacity(4)
+                    for i in 0..4 {
+                        out.push(octets[i])
+                    }
+                    .Some((out, true))
+                }
+                .V6(addr) => {
+                    let octets = std.sys.Ipv6Addr.octets(addr)
+                    let out = Vec.with_capacity(16)
+                    for i in 0..16 {
+                        out.push(octets[i])
+                    }
+                    .Some((out, true))
+                }
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Verifies whether the leaf certificate DER's Subject Alternative Name
+/// covers `host` for RFC 9113 §9.1.1 connection coalescing. Fails closed on
+/// malformed DER, missing SAN entries, or non-matching DNS/IP names (CN
+/// fallback is intentionally not used for coalescing).
+pub fn cert_matches_host(cert_der: [u8], host: str) -> bool {
+    if cert_der.len() == 0 || host.len() == 0 {
+        return false
+    }
+    let cert = match x509_parse_certificate(cert_der) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    if cert.dns_names.len() == 0 && cert.ip_addresses.len() == 0 {
+        return false
+    }
+    let host_ip = svc_pool_host_ip_bytes(host)
+    match host_ip {
+        .Some(parsed) => {
+            let want = parsed.0
+            for i in 0..cert.ip_addresses.len() {
+                if cert.ip_addresses[i].len() == want.len()
+                    && std.slice.eq(cert.ip_addresses[i].view_of(), want.view_of())
+                {
+                    return true
+                }
+            }
+            false
+        }
+        .None => {
+            for i in 0..cert.dns_names.len() {
+                if dns_name_matches(cert.dns_names[i], host) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
