@@ -1,7 +1,15 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **358 tests** (358 passed in `blood test crates/ae-net`).
+coverage, and now runs **366 tests** (366 passed in `blood test crates/ae-net`).
+T135 adds dedicated proxy TLS trust configuration (`ProxySettings.tls_config` /
+`ProxySettings.with_tls_config`, client-level `HttpClient.with_proxy_tls_config`
+override, and proxy-aware pool identities), IPv6 CIDR bypass matching, DoT
+resolver proxying through HTTP/HTTPS/SOCKS5 CONNECT tunnels
+(`ResolverOptions.dot_proxy`, including reuse), and loopback OpenSSL 3.6.3 CLI
+interoperability probes (Blood client against `openssl s_server`, `openssl
+s_client` against a Blood TLS server, TLS 1.2 rejection, wrong-pin rejection);
+see the T135 section and verification evidence below.
 T130 adds `https://` (TLS) proxy support: HTTPS proxy URL parsing/default port
 443, TLS 1.3 connection to the proxy with proxy-host SNI, HTTP CONNECT over
 that TLS tunnel for both plain HTTP and HTTPS targets, and nested TLS-in-TLS
@@ -56,8 +64,9 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 > path was exercised on macOS. Platform trust loading still reads standard
 > distribution PEM bundles behind the existing testable provider abstraction.
 > Default `client_config` still performs only structural certificate checks,
-> not trust-anchor authentication. The TLS and QUIC implementations are not
-> interoperability-tested against external stacks.
+> not trust-anchor authentication. TLS 1.3 has only the loopback OpenSSL 3.6.3
+> CLI interop probes recorded in T135 below (not a full interoperability
+> suite); QUIC/HTTP3/DNS have no external interop evidence.
 
 ## Implemented in T85 (in addition to T81/T76/earlier work)
 
@@ -774,6 +783,80 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   (two queries over two tunnels); and `https://` URL/identity units. All
   loopback only.
 
+## Implemented in T135
+
+### Dedicated proxy TLS trust configuration
+- `ProxySettings` carries optional `tls_config: Option<ClientConfig>`
+  (`ProxySettings.with_tls_config`, `ProxySettings.proxy_tls_config`).
+  For `https://` proxies that configuration verifies the proxy certificate
+  independently of the target TLS configuration (its own pin/roots/entropy);
+  `None` preserves the prior behavior of using the client's target TLS config.
+  `ProxySettings.identity()` marks dedicated-trust HTTPS proxies
+  (`|tls=separate`) so pooled connections with and without dedicated proxy
+  trust do not mix.
+- `HttpClient.with_proxy_tls_config(config)` / `without_proxy_tls_config()` /
+  `proxy_tls_config()` provide a client-level override that takes precedence
+  over `ProxySettings.tls_config`; origin-server TLS still uses the client's
+  target `tls_config`. `ProxySettings` still implements `Eq` (presence of a
+  dedicated proxy config participates) and `ResolverOptions` keeps `Eq`.
+- `HttpClient.open_proxy_tunnel(target_host, target_port, settings, deadline)`
+  exposes the existing proxy CONNECT/SOCKS5/TLS-proxy tunnel logic as a typed
+  `ProxyTunnel { raw, outer: Option<ClientTlsStream> }` for non-HTTP protocols.
+
+### IPv6 CIDR bypass
+- `ProxySettings.should_bypass` now matches IPv6 CIDR entries
+  (`2001:db8::/32`, `fd00:1234::/64`, `::1/128`, `::/0`, bracketed hosts)
+  in addition to IPv4 CIDR, with prefix bounds `0..=128` and malformed entries
+  ignored. IPv4 behavior is unchanged.
+
+### DoT resolver proxy support
+- `ResolverOptions.dot_proxy: Option<ProxySettings>` routes DNS-over-TLS
+  through `http://`, `https://`, or `socks5://` CONNECT tunnels before the
+  DoT TLS handshake (ALPN `dot`). It applies to one-shot queries, reused DoT
+  connections (`dot_reuse`), and resumed connections (`dot_resume`). For
+  HTTPS proxies the DoT handshake is nested inside the proxy TLS stream using
+  `ClientConnection.complete_io_nested`; dedicated proxy TLS trust from
+  `ProxySettings.tls_config` applies automatically. Loopback tests cover DoT
+  through HTTP proxy with Basic auth, HTTPS proxy, SOCKS5 relay, and DoT
+  connection reuse over one proxy CONNECT tunnel.
+- DoQ and plaintext DNS still have no proxy option (documented below).
+
+### External OpenSSL 3.6.3 loopback interop probes (not in default suite)
+- Standalone probe sources were kept outside the repo in
+  `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/`
+  (`openssl_probe.blood`, `openssl_probe_server.blood`) and temporarily copied
+  into `crates/ae-net` for filtered runs only, then removed. Fixtures were
+  extracted from `test_tls_fixture.blood` into `test_cert.pem`/`test_key.pem`
+  under the same temp directory.
+- Blood client against `openssl s_server` (TLS 1.3, `-alpn http/1.1 -www`,
+  `127.0.0.1:18843`): handshake succeeded with ALPN `http/1.1`, pinned peer
+  certificate matched `TEST_CERT_PEM`, and a TLS-protected
+  `GET / HTTP/1.1` received `HTTP/1.0 200 ok`; a second connection with the
+  wrong pin (`TEST_PROXY_CERT_PEM`) failed closed (`Err`).
+- Blood client against `openssl s_server -tls1_2` (`127.0.0.1:18844`): TLS 1.3
+  handshake failed closed with `TLS alert: protocol_version`.
+- `openssl s_client` (`-tls1_3 -servername localhost -CAfile test_cert.pem
+  -alpn http/1.1 -verify_return_error -ign_eof`) against a Blood
+  `ServerConnection` (`127.0.0.1:18845`, `TEST_CERT_PEM`/`TEST_KEY_PEM`):
+  `Verification: OK`, `Protocol: TLSv1.3`, `Cipher is
+  TLS_AES_128_GCM_SHA256`, `Peer signature type: rsa_pss_rsae_sha256`,
+  `ALPN protocol: http/1.1`, `Verify return code: 0 (ok)`, and the Blood
+  server's `HTTP/1.1 200 OK` response body `ok` was received.
+- Exact commands: extract fixtures with Python from `test_tls_fixture.blood`
+  to `$T` (the temp dir above), run
+  `openssl s_server -accept 127.0.0.1:18843 -cert $T/test_cert.pem -key
+  $T/test_key.pem -tls1_3 -alpn http/1.1 -www -quiet` and
+  `openssl s_server -accept 127.0.0.1:18844 -cert $T/test_cert.pem -key
+  $T/test_key.pem -tls1_2 -www -quiet`, then
+  `BLOOD_NO_VERDICT_CACHE=1 blood test crates/ae-net -k "openssl interop probe"
+  --show-output` (2 executed, 2 passed). For the reverse direction copy
+  `openssl_probe_server.blood` into `crates/ae-net` and run the same command
+  with `-k "openssl interop probe openssl client"` (1 executed, 1 passed).
+  OpenSSL version: `OpenSSL 3.6.3 9 Jun 2026 (Library: OpenSSL 3.6.3 9 Jun
+  2026)`; all servers/clients were loopback-only.
+- No external QUIC/HTTP3/DNS interop was attempted; only TLS 1.3/HTTP/1.1
+  loopback interoperability against the local OpenSSL CLI is evidenced.
+
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
@@ -812,8 +895,9 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   encoding is not attempted. Server rejection skip defaults remain 16 records /
   64 KiB (now configurable) rather than the full ticket-advertised allowance.
 - CRL/OCSP/PSS/ECDSA fixtures are generated locally; only offline OpenSSL CLI
-  parsing was checked, with no live TLS interop tests against
-  OpenSSL/BoringSSL/etc.
+  parsing and the T135 loopback OpenSSL 3.6.3 TLS 1.3/HTTP 1.1 interop probes
+  were checked. There are still no BoringSSL/NSS/Schannel or public-endpoint
+  interop suites, and no external client-certificate/OCSP/CRL interop tests.
 
 ### QUIC
 - Still a compact protected state machine rather than full RFC 9000/9001/9002:
@@ -874,22 +958,29 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   Basic proxy auth); T127 extends the same transport to SOCKS5 proxies
   (`socks5://`/`socks5h://`, RFC 1928 no-auth and RFC 1929 userpass) for plain
   HTTP, HTTPS, and DoH (loopback-tested), and adds IPv4 CIDR and
-  `host:*`/`*:port` bypass rules. HTTP/3/QUIC through a proxy
+  `host:*`/`*:port` bypass rules. T135 adds IPv6 CIDR bypass entries
+  (`2001:db8::/32` etc.), dedicated proxy TLS trust configuration independent
+  of the target trust configuration (`ProxySettings.tls_config` /
+  `HttpClient.with_proxy_tls_config`), and `ResolverOptions.dot_proxy` DoT
+  routing over HTTP/HTTPS/SOCKS5 CONNECT tunnels (including `dot_reuse`;
+  loopback-tested). HTTP/3/QUIC through a proxy
   (MASQUE/CONNECT-UDP) is not implemented and DoH with `doh_proxy` still falls
   back to the TCP CONNECT path with `h2`/`http/1.1`, bypassing the custom
   HTTP/1.1 DoH `doh_resume` path. Proxy transport supports HTTP and HTTPS
   (`https://`, TLS to the proxy with CONNECT) proxy URLs, only HTTP Basic proxy
   auth for HTTP/HTTPS proxies (no Digest/NTLM/Negotiate), and only SOCKS5
   CONNECT with no-auth or username/password auth (no GSSAPI, BIND, or UDP
-  ASSOCIATE); CIDR bypass supports IPv4 only (no IPv6 CIDR). There is no PAC
+  ASSOCIATE). CIDR bypass supports IPv4 and IPv6; there is still no PAC
   fetching or in-client `PacEvaluator` invocation (only
-  `ProxySettings.from_pac_result` parsing of a host-provided result). DoT, DoQ,
-  and plaintext resolver transports have no proxy option. HTTPS proxy TLS uses
-  the `HttpClient` client TLS configuration (same verifier/roots/entropy) with
-  no separate proxy trust configuration, forces ALPN `http/1.1` to the proxy,
-  and does not use proxy TLS session resumption or 0-RTT over the nested tunnel;
-  nested TLS target early data is not attempted (requests are resent over
-  1-RTT). Plain HTTP proxy 407 responses are returned
+  `ProxySettings.from_pac_result` parsing of a host-provided result). DoQ and
+  plaintext resolver transports have no proxy option; DoT supports
+  `ResolverOptions.dot_proxy` for HTTP/HTTPS/SOCKS5 proxies (T135). HTTPS proxy
+  TLS uses `ProxySettings.tls_config` (or the `HttpClient` client TLS
+  configuration when not set; `HttpClient.with_proxy_tls_config` overrides
+  both), forces ALPN `http/1.1` to the proxy, and does not use proxy TLS
+  session resumption or 0-RTT over the nested tunnel; nested TLS target early
+  data is not attempted (requests are resent over 1-RTT). Plain HTTP proxy 407
+  responses are returned
   as normal HTTP responses with status 407; only CONNECT non-2xx statuses are
   surfaced as `ClientError.Proxy(ProxyError.HttpStatus)`. The direct HTTP/1.1
   DoH path still opens a new TLS connection per query. DoH `Content-Encoding`
@@ -906,20 +997,28 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   tokens. The retry policy is opt-in (default `resolve_with` remains
   single-attempt) and retries only the same transport/endpoint with no
   cross-transport fallback. EDNS(0) OPT helpers remain manual; no DNSSEC/TSIG
-  or external interop tests.
+  or external DNS interop tests.
 - The caller timeout bounds connect, query exchange, and response reads, but
   the in-crate TLS handshake after TCP connect uses blocking record reads and
   is not individually bounded by the socket timeout; DoQ handshake polling is
   bounded by the shared deadline.
-- Only loopback tests exist against the in-crate stacks; there are no external
-  DoH/DoT/DoQ interoperability tests (for example against public resolvers or
-  independent TLS/QUIC implementations). No external network tests were run.
+- Only loopback tests exist against the in-crate stacks; T135 adds loopback
+  TLS 1.3/HTTP/1.1 interoperability against the local OpenSSL 3.6.3 CLI, but
+  there are no external DoH/DoT/DoQ interoperability tests (for example against
+  public resolvers or independent DNS/TLS/QUIC stacks). No external network
+  tests were run.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net` (uncached): 358 executed, 358 passed
+- `blood test crates/ae-net` (uncached): 366 executed, 366 passed
 - `blood lint crates/ae-net`: 0 warnings, 0 errors (12 advice findings, unchanged baseline)
 - `blood check` workspace: clean
 - Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
+- OpenSSL 3.6.3 loopback interop probes (T135, standalone outside repo):
+  Blood client vs `openssl s_server` TLS 1.3/HTTP 1.1 handshake + pinned cert +
+  `HTTP/1.0 200 ok`, wrong-pin rejection, TLS 1.2-only rejection
+  (`TLS alert: protocol_version`); `openssl s_client` vs Blood server TLS 1.3
+  (`Verify return code: 0 (ok)`, `TLS_AES_128_GCM_SHA256`,
+  `rsa_pss_rsae_sha256`, ALPN `http/1.1`, `HTTP/1.1 200 OK`)
 - `clang -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/ae-net/keychain_bridge.c`: ok (macOS and `-U__APPLE__` stub branch)
 - Standalone fixture copy outside repo (not committed): isolated keychain live store/update/load/delete + availability probe passed; `security list-keychains` unchanged
