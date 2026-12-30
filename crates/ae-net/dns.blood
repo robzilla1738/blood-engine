@@ -1,7 +1,45 @@
 namespace ae.net
 
-// DNS wire-format codec (RFC 1035), encrypted resolver transport configuration
-// for DoH/DoT/DoQ (RFC 8484/7858/9250), and Happy Eyeballs v2 ordering (RFC 8305).
+/// DNS A resource record type (RFC 1035 §3.2.2).
+pub const RR_A: u16 = 1
+/// DNS AAAA resource record type (RFC 3596 §2.1).
+pub const RR_AAAA: u16 = 28
+/// DNS SVCB resource record type (RFC 9460 §2).
+pub const RR_SVCB: u16 = 64
+/// DNS HTTPS resource record type (RFC 9460 §9).
+pub const RR_HTTPS: u16 = 65
+
+/// Default maximum DNS message size over TCP/DoT/DoH (RFC 1035 §4.2.2).
+pub const MAX_DNS_MESSAGE_BYTES: u64 = 65_535
+/// RFC 8305 §5 / Happy Eyeballs v3 resolution delay waiting for AAAA/HTTPS after A.
+pub const HAPPY_EYEBALLS_RESOLUTION_DELAY: std.time.Duration =
+    std.time.Duration { ns: 50_000_000 }
+/// RFC 8305 §5 / Happy Eyeballs v3 delay before starting the next connection race.
+pub const HAPPY_EYEBALLS_ATTEMPT_DELAY: std.time.Duration =
+    std.time.Duration { ns: 250_000_000 }
+/// Default maximum cached DNS entries across all partitions.
+pub const MAX_CACHE_ENTRIES: u64 = 1024
+/// Default negative-cache TTL for `NXDOMAIN`.
+pub const DEFAULT_NEGATIVE_TTL: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+/// Upper clamp on cached positive TTL (24 hours).
+const MAX_POSITIVE_TTL_SECS: u64 = 86_400
+/// Lower clamp on cached non-zero positive TTL (1 second).
+const MIN_POSITIVE_TTL_SECS: u64 = 1
+/// Maximum compression pointer jumps allowed while decoding a single name.
+const MAX_COMPRESSION_JUMPS: u64 = 32
+
+const SVCB_KEY_MANDATORY: u16 = 0
+const SVCB_KEY_ALPN: u16 = 1
+const SVCB_KEY_NO_DEFAULT_ALPN: u16 = 2
+const SVCB_KEY_PORT: u16 = 3
+const SVCB_KEY_IPV4HINT: u16 = 4
+const SVCB_KEY_ECH: u16 = 5
+const SVCB_KEY_IPV6HINT: u16 = 6
+
+// DNS wire-format codec (RFC 1035), SVCB/HTTPS records (RFC 9460), encrypted
+// resolver transport configuration for DoH/DoT/DoQ (RFC 8484/7858/9250),
+// partition-scoped TTL caching, and Happy Eyeballs v3 ordering
+// (draft-ietf-happy-happyeyeballs-v3 / RFC 8305).
 //
 // The wire codec is clean-room: query construction for A/AAAA, response parsing
 // with compression-pointer resolution and loop/depth limits.
@@ -737,12 +775,279 @@ priv fn encode_name(name: str, mut out: Vec<u8>) -> Result<(), DnsError> {
     .Ok(())
 }
 
+/// Full parsed DNS response including A, AAAA, HTTPS, and SVCB records.
+@derive(Eq)
+pub struct DnsResponse {
+    /// A records.
+    pub ipv4: Vec<std.sys.Ipv4Addr>
+    /// AAAA records.
+    pub ipv6: Vec<std.sys.Ipv6Addr>
+    /// HTTPS (type 65) records sorted by ascending priority.
+    pub https: Vec<SvcbRecord>
+    /// SVCB (type 64) records sorted by ascending priority.
+    pub svcb: Vec<SvcbRecord>
+    /// Minimum TTL across parsed records (seconds).
+    pub min_ttl: u32
+    /// Header `RCODE` (0 = `NOERROR`).
+    pub rcode: u8
+    /// Whether the `TC` (truncated) header bit was set.
+    pub truncated: bool
+}
+
+/// Empty `NOERROR` response.
+pub fn DnsResponse.empty() -> DnsResponse {
+    DnsResponse {
+        ipv4: Vec.new<std.sys.Ipv4Addr>()
+        ipv6: Vec.new<std.sys.Ipv6Addr>()
+        https: Vec.new<SvcbRecord>()
+        svcb: Vec.new<SvcbRecord>()
+        min_ttl: 0
+        rcode: 0
+        truncated: false
+    }
+}
+
+/// Returns `true` if any usable ServiceMode HTTPS record advertises `h3`.
+pub fn DnsResponse.prefers_h3(response: DnsResponse) -> bool {
+    for i in 0..response.https.len() {
+        if response.https[i].is_usable_service_mode()
+            && response.https[i].supports_h3()
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// One ordered connection target produced by Happy Eyeballs v3 + RFC 9460 HTTPS selection.
+@derive(Eq)
+pub struct ConnectionCandidate {
+    /// Destination socket address (incorporating any HTTPS `port` override).
+    pub addr: std.sys.SocketAddr
+    /// `true` when selected from an HTTPS ServiceMode record advertising `h3`.
+    pub prefer_h3: bool
+    /// ALPN protocols from the matching HTTPS record, if any.
+    pub alpn: Vec<str>
+    /// ECHConfigList bytes from the matching HTTPS record, if any.
+    pub ech: Option<Vec<u8>>
+}
+
+@derive(Eq)
+priv struct DnsCacheEntry {
+    expires_at: u64
+    response: Option<DnsResponse>
+}
+
+/// Bounded, partition-isolated TTL DNS cache (positive + negative caching).
+///
+/// Timestamps are monotonic nanosecond instants (for example from
+/// `std.sys.Clock.now()`), mirroring Rust's `Instant`.
+pub struct DnsCache {
+    priv entries: Map<str, DnsCacheEntry>
+    priv order: Vec<str>
+    priv max_entries: u64
+    priv negative_ttl_ns: u64
+}
+
+impl std.Default for DnsCache {
+    fn default() -> DnsCache {
+        DnsCache.new(MAX_CACHE_ENTRIES, DEFAULT_NEGATIVE_TTL)
+    }
+}
+
+priv fn dns_cache_key(partition: ae.base.StoragePartitionId, host: str) -> str {
+    let key: str = ""
+    std.text.push_u64(mut key, ae.base.StoragePartitionId.raw(partition))
+    key.push("|")
+    key.push(std.text.ascii_lower_str(host))
+    key
+}
+
+/// Creates a cache bounded to `max_entries`.
+pub fn DnsCache.new(max_entries: u64, negative_ttl: std.time.Duration) -> DnsCache {
+    let negative_ns: u64 = if negative_ttl.ns <= 0 {
+        0
+    } else {
+        negative_ttl.ns.to_u64()
+    }
+    DnsCache {
+        entries: Map.new<str, DnsCacheEntry>()
+        order: Vec.new<str>()
+        max_entries: if max_entries < 1 { 1 } else { max_entries }
+        negative_ttl_ns: negative_ns
+    }
+}
+
+/// Looks up a cached entry for `(partition, host)` at `now`.
+/// Returns `Some(Ok(response))` on positive hit, `Some(Err(()))` on negative
+/// `NXDOMAIN` hit, or `None` on miss/expiry.
+pub fn DnsCache.get(
+    mut cache: DnsCache,
+    partition: ae.base.StoragePartitionId,
+    host: str,
+    now: u64,
+) -> Option<Result<DnsResponse, ()>> {
+    let key = dns_cache_key(partition, host)
+    let entry_opt = cache.entries.lookup(key.clone())
+    match entry_opt {
+        .Some(entry) => {
+            if now < entry.expires_at {
+                return match entry.response {
+                    .Some(resp) => .Some(.Ok(resp))
+                    .None => .Some(.Err(()))
+                }
+            }
+            let _ = cache.entries.remove(key.clone())
+            let filtered = Vec.new<str>()
+            for i in 0..cache.order.len() {
+                if cache.order[i] != key {
+                    filtered.push(cache.order[i].clone())
+                }
+            }
+            cache.order = filtered
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Inserts a positive DNS response honoring its clamped `min_ttl`.
+/// Zero-TTL responses are not cached.
+pub fn DnsCache.insert(
+    mut cache: DnsCache,
+    partition: ae.base.StoragePartitionId,
+    host: str,
+    response: DnsResponse,
+    now: u64,
+) {
+    if response.min_ttl == 0 {
+        return
+    }
+    let raw = response.min_ttl.to_u64()
+    let secs = if raw < MIN_POSITIVE_TTL_SECS {
+        MIN_POSITIVE_TTL_SECS
+    } else if raw > MAX_POSITIVE_TTL_SECS {
+        MAX_POSITIVE_TTL_SECS
+    } else {
+        raw
+    }
+    let expires_at = now.saturating_add(secs.saturating_mul(1_000_000_000))
+    let entry = DnsCacheEntry {
+        expires_at: expires_at
+        response: .Some(response.clone())
+    }
+    cache.insert_entry(partition, host, entry, now)
+}
+
+/// Inserts a negative `NXDOMAIN` cache entry capped at `negative_ttl`.
+pub fn DnsCache.insert_negative(
+    mut cache: DnsCache,
+    partition: ae.base.StoragePartitionId,
+    host: str,
+    now: u64,
+) {
+    if cache.negative_ttl_ns == 0 {
+        return
+    }
+    let entry = DnsCacheEntry {
+        expires_at: now.saturating_add(cache.negative_ttl_ns)
+        response: .None
+    }
+    cache.insert_entry(partition, host, entry, now)
+}
+
+priv fn DnsCache.insert_entry(
+    mut cache: DnsCache,
+    partition: ae.base.StoragePartitionId,
+    host: str,
+    entry: DnsCacheEntry,
+    now: u64,
+) {
+    let key = dns_cache_key(partition, host)
+    if cache.entries.lookup(key.clone()).is_some() {
+        let filtered = Vec.new<str>()
+        for i in 0..cache.order.len() {
+            if cache.order[i] != key {
+                filtered.push(cache.order[i].clone())
+            }
+        }
+        cache.order = filtered
+    } else if cache.entries.len() >= cache.max_entries {
+        cache.evict_expired(now)
+        while cache.entries.len() >= cache.max_entries {
+            if cache.order.len() == 0 {
+                break
+            }
+            let oldest = cache.order[0].clone()
+            cache.order = cache.order.slice(1, cache.order.len())
+            let _ = cache.entries.remove(oldest)
+        }
+    }
+    cache.order.push(key.clone())
+    cache.entries.insert(key, entry.clone())
+}
+
+priv fn DnsCache.evict_expired(mut cache: DnsCache, now: u64) {
+    let keys = cache.entries.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let expired = match cache.entries.lookup(key.clone()) {
+            .Some(entry) => now >= entry.expires_at
+            .None => false
+        }
+        if expired {
+            let _ = cache.entries.remove(key)
+        }
+    }
+    let kept = Vec.new<str>()
+    for i in 0..cache.order.len() {
+        if cache.entries.lookup(cache.order[i].clone()).is_some() {
+            kept.push(cache.order[i].clone())
+        }
+    }
+    cache.order = kept
+}
+
+/// Current cached entry count.
+pub fn DnsCache.len(cache: DnsCache) -> u64 {
+    cache.entries.len()
+}
+
+/// Whether the cache has zero entries.
+pub fn DnsCache.is_empty(cache: DnsCache) -> bool {
+    cache.entries.len() == 0
+}
+
+/// Drops all cached entries.
+pub fn DnsCache.clear(mut cache: DnsCache) {
+    cache.entries.clear()
+    cache.order = Vec.new<str>()
+}
+
 /// Parses a response message, extracting A/AAAA answers with compression support.
 /// Spec: RFC 1035 §4.1.4 (compression) — pointer loops are rejected.
 ///
 /// # Errors
 /// Returns malformed/compression errors or nonzero RCODE failures.
 pub fn parse_response(message: [u8], expected_id: u16) -> Result<DnsAnswers, DnsError> {
+    let full = parse_response_full(message, expected_id, ".")?
+    .Ok(DnsAnswers {
+        ipv4: full.ipv4
+        ipv6: full.ipv6
+        min_ttl: full.min_ttl
+    })
+}
+
+/// Parses a full DNS response extracting `A`, `AAAA`, `HTTPS` (65), and `SVCB`
+/// (64) records. Spec: RFC 1035 §4.1.4 and RFC 9460 §2.2.
+///
+/// # Errors
+/// Returns malformed/compression errors or nonzero RCODE failures.
+pub fn parse_response_full(
+    message: [u8],
+    expected_id: u16,
+    owner: str,
+) -> Result<DnsResponse, DnsError> {
     if message.len() < 12 {
         return .Err(.Malformed)
     }
@@ -751,9 +1056,12 @@ pub fn parse_response(message: [u8], expected_id: u16) -> Result<DnsAnswers, Dns
         return .Err(.Malformed)
     }
     let flags = (message[2].to_u16() << 8) | message[3].to_u16()
+    // RFC 1035 §4.1.1: QR must be set — a message without it is a QUERY, and
+    // parsing reflected queries as answers is a cache-poisoning primitive.
     if flags & 0x8000 == 0 {
         return .Err(.Malformed)
     }
+    let truncated = flags & 0x0200 != 0
     let rcode = (flags & 0x0F).to_u8()
     if rcode != 0 {
         return .Err(.Rcode(rcode))
@@ -768,10 +1076,14 @@ pub fn parse_response(message: [u8], expected_id: u16) -> Result<DnsAnswers, Dns
             return .Err(.Malformed)
         }
     }
-    let answers = DnsAnswers {
+    let resp = DnsResponse {
         ipv4: Vec.new<std.sys.Ipv4Addr>()
         ipv6: Vec.new<std.sys.Ipv6Addr>()
+        https: Vec.new<SvcbRecord>()
+        svcb: Vec.new<SvcbRecord>()
         min_ttl: 4_294_967_295
+        rcode: rcode
+        truncated: truncated
     }
     for _ in 0..ancount {
         mut_pos = skip_name(message, mut_pos)?
@@ -791,24 +1103,432 @@ pub fn parse_response(message: [u8], expected_id: u16) -> Result<DnsAnswers, Dns
             return .Err(.Malformed)
         }
         let rdata = message[mut_pos..rend]
-        if ttl < answers.min_ttl {
-            answers.min_ttl = ttl
+        if ttl < resp.min_ttl {
+            resp.min_ttl = ttl
         }
-        if rtype == 1 && rdlen == 4 {
-            answers.ipv4.push(std.sys.Ipv4Addr.from_octets([rdata[0], rdata[1], rdata[2], rdata[3]]))
-        } else if rtype == 28 && rdlen == 16 {
+        if rtype == RR_A && rdlen == 4 {
+            resp.ipv4
+                .push(std.sys.Ipv4Addr.from_octets([rdata[0], rdata[1], rdata[2], rdata[3]]))
+        } else if rtype == RR_AAAA && rdlen == 16 {
             let octets: [u8; 16] = [
                 rdata[0], rdata[1], rdata[2], rdata[3], rdata[4], rdata[5], rdata[6], rdata[7],
-                rdata[8], rdata[9], rdata[10], rdata[11], rdata[12], rdata[13], rdata[14], rdata[15],
+                rdata[8], rdata[9], rdata[10], rdata[11], rdata[12], rdata[13], rdata[14],
+                rdata[15],
             ]
-            answers.ipv6.push(std.sys.Ipv6Addr.from_octets(octets))
+            resp.ipv6.push(std.sys.Ipv6Addr.from_octets(octets))
+        } else if rtype == RR_HTTPS {
+            resp.https.push(parse_svcb_rdata(rdata, owner)?)
+        } else if rtype == RR_SVCB {
+            resp.svcb.push(parse_svcb_rdata(rdata, owner)?)
         }
         mut_pos = rend
     }
-    if answers.min_ttl == 4_294_967_295 {
-        answers.min_ttl = 0
+    resp.https.sort_by { a, b => a.priority.cmp(b.priority) }
+    resp.svcb.sort_by { a, b => a.priority.cmp(b.priority) }
+    if resp.min_ttl == 4_294_967_295 {
+        resp.min_ttl = 0
     }
-    .Ok(answers)
+    .Ok(resp)
+}
+
+/// Parses SVCB/HTTPS RDATA per RFC 9460 §2.2.
+///
+/// TargetName inside SVCB/HTTPS RDATA MUST NOT use compression pointers, and
+/// SvcParamKeys MUST appear in strictly ascending numeric order.
+pub fn parse_svcb_rdata(rdata: [u8], owner: str) -> Result<SvcbRecord, DnsError> {
+    if rdata.len() < 3 {
+        return .Err(.Malformed)
+    }
+    let priority = (rdata[0].to_u16() << 8) | rdata[1].to_u16()
+    let decoded = decode_uncompressed_name(rdata, 2)?
+    let raw_target = decoded.0
+    let mut_pos = decoded.1
+    let target: str = if raw_target == "." {
+        if owner.ends_with(".") {
+            owner[0..owner.len() - 1].clone()
+        } else {
+            owner.clone()
+        }
+    } else {
+        raw_target
+    }
+    let record = SvcbRecord {
+        priority: priority
+        target: target
+        alpn: Vec.new<str>()
+        no_default_alpn: false
+        port: .None
+        ipv4hint: Vec.new<Vec<u8>>()
+        ech: .None
+        ipv6hint: Vec.new<Vec<u8>>()
+        has_unknown_mandatory: false
+    }
+    let prev_key: Option<u16> = .None
+    let mandatory_keys = Vec.new<u16>()
+    let seen_keys = Vec.new<u16>()
+    while mut_pos < rdata.len() {
+        let hdr_end = mut_pos + 4
+        if hdr_end > rdata.len() {
+            return .Err(.Malformed)
+        }
+        let key = (rdata[mut_pos].to_u16() << 8) | rdata[mut_pos + 1].to_u16()
+        let vlen = ((rdata[mut_pos + 2].to_u16() << 8) | rdata[mut_pos + 3].to_u16()).to_u64()
+        match prev_key {
+            .Some(prev) => {
+                if key <= prev {
+                    // RFC 9460 §2.2: keys must be strictly increasing (no duplicates/reordering).
+                    return .Err(.Malformed)
+                }
+            }
+            .None => {}
+        }
+        prev_key = .Some(key)
+        seen_keys.push(key)
+        let val_end = hdr_end + vlen
+        if val_end > rdata.len() {
+            return .Err(.Malformed)
+        }
+        let val = rdata[hdr_end..val_end]
+        parse_svcb_param(mut record, key, val, mut mandatory_keys)?
+        mut_pos = val_end
+    }
+    for i in 0..mandatory_keys.len() {
+        let req = mandatory_keys[i]
+        let supported = req == SVCB_KEY_ALPN
+            || req == SVCB_KEY_NO_DEFAULT_ALPN
+            || req == SVCB_KEY_PORT
+            || req == SVCB_KEY_IPV4HINT
+            || req == SVCB_KEY_ECH
+            || req == SVCB_KEY_IPV6HINT
+        let mut_seen = false
+        for j in 0..seen_keys.len() {
+            if seen_keys[j] == req {
+                mut_seen = true
+            }
+        }
+        if !supported || !mut_seen {
+            record.has_unknown_mandatory = true
+        }
+    }
+    .Ok(record)
+}
+
+priv fn parse_svcb_param(
+    mut record: SvcbRecord,
+    key: u16,
+    val: [u8],
+    mut mandatory_keys: Vec<u16>,
+) -> Result<(), DnsError> {
+    if key == SVCB_KEY_MANDATORY {
+        if val.is_empty() || val.len() % 2 != 0 {
+            return .Err(.Malformed)
+        }
+        let i: u64 = 0
+        while i < val.len() {
+            let req = (val[i].to_u16() << 8) | val[i + 1].to_u16()
+            if req == SVCB_KEY_MANDATORY {
+                return .Err(.Malformed)
+            }
+            mandatory_keys.push(req)
+            i += 2
+        }
+    } else if key == SVCB_KEY_ALPN {
+        if val.is_empty() {
+            return .Err(.Malformed)
+        }
+        let i: u64 = 0
+        while i < val.len() {
+            let len = val[i].to_u64()
+            i += 1
+            if len == 0 {
+                return .Err(.Malformed)
+            }
+            let end = i + len
+            if end > val.len() {
+                return .Err(.Malformed)
+            }
+            let proto = val[i..end]
+            let s = std.text.from_utf8_slice(proto) catch {
+                _ => return .Err(.Malformed)
+            }
+            record.alpn.push(s)
+            i = end
+        }
+    } else if key == SVCB_KEY_NO_DEFAULT_ALPN {
+        if !val.is_empty() {
+            return .Err(.Malformed)
+        }
+        record.no_default_alpn = true
+    } else if key == SVCB_KEY_PORT {
+        if val.len() != 2 {
+            return .Err(.Malformed)
+        }
+        record.port = .Some((val[0].to_u16() << 8) | val[1].to_u16())
+    } else if key == SVCB_KEY_IPV4HINT {
+        if val.is_empty() || val.len() % 4 != 0 {
+            return .Err(.Malformed)
+        }
+        let i: u64 = 0
+        while i < val.len() {
+            record.ipv4hint.push(std.slice.to_vec(val[i..i + 4]))
+            i += 4
+        }
+    } else if key == SVCB_KEY_ECH {
+        if val.is_empty() {
+            return .Err(.Malformed)
+        }
+        record.ech = .Some(std.slice.to_vec(val))
+    } else if key == SVCB_KEY_IPV6HINT {
+        if val.is_empty() || val.len() % 16 != 0 {
+            return .Err(.Malformed)
+        }
+        let i: u64 = 0
+        while i < val.len() {
+            record.ipv6hint.push(std.slice.to_vec(val[i..i + 16]))
+            i += 16
+        }
+    }
+    .Ok(())
+}
+
+priv fn decode_uncompressed_name(buf: [u8], pos_in: u64) -> Result<(str, u64), DnsError> {
+    let mut_pos = pos_in
+    let labels = Vec.new<str>()
+    let labels_bytes = Vec.new<Vec<u8>>()
+    let wire_len: u64 = 0
+    loop {
+        if mut_pos >= buf.len() {
+            return .Err(.Malformed)
+        }
+        let len = buf[mut_pos]
+        mut_pos += 1
+        wire_len += 1
+        if len == 0 {
+            if labels_bytes.len() == 0 {
+                return .Ok((".", mut_pos))
+            }
+            let joined: str = ""
+            for i in 0..labels.len() {
+                if i > 0 {
+                    joined.push(".")
+                }
+                joined.push(labels[i])
+            }
+            return .Ok((joined, mut_pos))
+        }
+        if (len & 0xC0) != 0 || len > 63 {
+            return .Err(.Malformed)
+        }
+        let end = mut_pos + len.to_u64()
+        wire_len += len.to_u64()
+        if wire_len > 255 {
+            return .Err(.TooLong)
+        }
+        if end > buf.len() {
+            return .Err(.Malformed)
+        }
+        let slice = buf[mut_pos..end]
+        let label = std.text.from_utf8_slice(slice) catch {
+            _ => return .Err(.Malformed)
+        }
+        labels.push(label)
+        labels_bytes.push(std.slice.to_vec(slice))
+        mut_pos = end
+    }
+}
+
+/// Decodes a wire-format DNS name with compression-pointer cycle and depth guards.
+/// Spec: RFC 1035 §4.1.4.
+pub fn decode_name(message: [u8], pos: u64) -> Result<(str, u64), DnsError> {
+    let labels = Vec.new<str>()
+    let seen = Vec.new<u64>()
+    let mut_cursor = pos
+    let end_offset: Option<u64> = .None
+    let jumps: u64 = 0
+    let wire_len: u64 = 0
+    loop {
+        for i in 0..seen.len() {
+            if seen[i] == mut_cursor {
+                return .Err(.CompressionLoop)
+            }
+        }
+        seen.push(mut_cursor)
+        if mut_cursor >= message.len() {
+            return .Err(.Malformed)
+        }
+        let len = message[mut_cursor]
+        if len == 0 {
+            let next = match end_offset {
+                .Some(value) => value
+                .None => mut_cursor + 1
+            }
+            if labels.len() == 0 {
+                return .Ok((".", next))
+            }
+            let joined: str = ""
+            for i in 0..labels.len() {
+                if i > 0 {
+                    joined.push(".")
+                }
+                joined.push(labels[i])
+            }
+            return .Ok((joined, next))
+        }
+        if (len & 0xC0) == 0xC0 {
+            jumps += 1
+            if jumps > MAX_COMPRESSION_JUMPS {
+                return .Err(.CompressionLoop)
+            }
+            if mut_cursor + 1 >= message.len() {
+                return .Err(.Malformed)
+            }
+            let second = message[mut_cursor + 1]
+            let target = ((len & 0x3F).to_u64() << 8) | second.to_u64()
+            if target >= message.len() {
+                return .Err(.Malformed)
+            }
+            match end_offset {
+                .None => end_offset = .Some(mut_cursor + 2)
+                .Some(_) => {}
+            }
+            mut_cursor = target
+            continue
+        }
+        if (len & 0xC0) != 0 || len > 63 {
+            return .Err(.Malformed)
+        }
+        let start = mut_cursor + 1
+        let end = start + len.to_u64()
+        wire_len += 1 + len.to_u64()
+        if wire_len > 255 {
+            return .Err(.TooLong)
+        }
+        if end > message.len() {
+            return .Err(.Malformed)
+        }
+        let slice = message[start..end]
+        let label = std.text.from_utf8_slice(slice) catch {
+            _ => return .Err(.Malformed)
+        }
+        labels.push(label)
+        mut_cursor = end
+    }
+}
+
+priv fn decode_name_at(message: [u8], pos: u64) -> Result<(str, u64), DnsError> {
+    decode_name(message, pos)
+}
+
+priv fn happy_eyeballs_v3_push(
+    mut out: Vec<ConnectionCandidate>,
+    cand: ConnectionCandidate,
+) {
+    for i in 0..out.len() {
+        if out[i].addr == cand.addr && out[i].prefer_h3 == cand.prefer_h3 {
+            return
+        }
+    }
+    out.push(cand.clone())
+}
+
+/// Happy Eyeballs v3 candidate ordering with RFC 9460 HTTPS/SVCB preference.
+///
+/// For `https` origins, usable ServiceMode `HTTPS` records advertising `h3`
+/// produce `prefer_h3 = true` candidates first (using any `port` override and
+/// carrying `ech`), interleaved IPv6/IPv4 per RFC 8305 §4 / Happy Eyeballs v3.
+/// Remaining resolved `AAAA`/`A` addresses follow as standard TCP/TLS fallback
+/// candidates.
+pub fn happy_eyeballs_v3_candidates(
+    response: DnsResponse,
+    default_port: u16,
+    scheme: str,
+) -> Vec<ConnectionCandidate> {
+    let out = Vec.new<ConnectionCandidate>()
+    let resolved_ips = Vec.new<std.sys.IpAddr>()
+    for i in 0..response.ipv6.len() {
+        resolved_ips.push(std.sys.IpAddr.V6(response.ipv6[i]))
+    }
+    for i in 0..response.ipv4.len() {
+        resolved_ips.push(std.sys.IpAddr.V4(response.ipv4[i]))
+    }
+    let ordered_resolved = happy_eyeballs_order(resolved_ips.view_of())
+    if std.text.eq_ignore_ascii_case(scheme, "https") {
+        for i in 0..response.https.len() {
+            let rec = response.https[i]
+            if !rec.is_usable_service_mode() {
+                continue
+            }
+            let prefer_h3 = rec.supports_h3()
+            let port = match rec.port {
+                .Some(value) => value
+                .None => default_port
+            }
+            let rec_ips = Vec.new<std.sys.IpAddr>()
+            for j in 0..rec.ipv6hint.len() {
+                let octets = rec.ipv6hint[j]
+                if octets.len() == 16 {
+                    rec_ips.push(std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([
+                        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5],
+                        octets[6], octets[7], octets[8], octets[9], octets[10], octets[11],
+                        octets[12], octets[13], octets[14], octets[15],
+                    ])))
+                }
+            }
+            for j in 0..rec.ipv4hint.len() {
+                let octets = rec.ipv4hint[j]
+                if octets.len() == 4 {
+                    rec_ips.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([
+                        octets[0], octets[1], octets[2], octets[3],
+                    ])))
+                }
+            }
+            let merged = Vec.new<std.sys.IpAddr>()
+            if ordered_resolved.len() == 0 {
+                for j in 0..rec_ips.len() {
+                    merged.push(rec_ips[j])
+                }
+            } else {
+                for j in 0..ordered_resolved.len() {
+                    merged.push(ordered_resolved[j])
+                }
+                for j in 0..rec_ips.len() {
+                    let mut_present = false
+                    for k in 0..merged.len() {
+                        if merged[k] == rec_ips[j] {
+                            mut_present = true
+                        }
+                    }
+                    if !mut_present {
+                        merged.push(rec_ips[j])
+                    }
+                }
+            }
+            let ordered_ips = happy_eyeballs_order(merged.view_of())
+            for j in 0..ordered_ips.len() {
+                happy_eyeballs_v3_push(
+                    mut out,
+                    ConnectionCandidate {
+                        addr: std.sys.SocketAddr.from_ip(ordered_ips[j], port)
+                        prefer_h3: prefer_h3
+                        alpn: rec.alpn.clone()
+                        ech: rec.ech.clone()
+                    },
+                )
+            }
+        }
+    }
+    for i in 0..ordered_resolved.len() {
+        happy_eyeballs_v3_push(
+            mut out,
+            ConnectionCandidate {
+                addr: std.sys.SocketAddr.from_ip(ordered_resolved[i], default_port)
+                prefer_h3: false
+                alpn: Vec.new<str>()
+                ech: .None
+            },
+        )
+    }
+    out
 }
 
 priv fn skip_name(message: [u8], pos: u64) -> Result<u64, DnsError> {
@@ -3634,4 +4354,119 @@ test "dns retry policy shape bounded" {
     assert options.doh_method == DohMethod.Post
     assert !options.doh_http2 && !options.doh_http3 && !options.dot_reuse
     assert options.retry.max_attempts == 1
+}
+
+priv fn dns_test_push_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value >> 8).to_u8())
+    out.push((value & 0xFF).to_u8())
+}
+
+priv fn dns_test_push_svcb_param(mut out: Vec<u8>, key: u16, val: [u8]) {
+    dns_test_push_u16(mut out, key)
+    if val.len() > 65535 {
+        dns_test_push_u16(mut out, 0)
+    } else {
+        dns_test_push_u16(mut out, val.len().to_u16())
+    }
+    out.push_bytes(val)
+}
+
+test "dns svcb https parses alpn port hints and ech and normalizes dot" {
+    let rdata = Vec.new<u8>()
+    dns_test_push_u16(mut rdata, 1)
+    rdata.push(0)
+    dns_test_push_svcb_param(mut rdata, 1, b"\x02h3\x02h2")
+    dns_test_push_u16(mut rdata, 8443)
+    // Rebuild port param properly: key 3 + length 2 + 8443.
+    let rdata2 = Vec.new<u8>()
+    dns_test_push_u16(mut rdata2, 1)
+    rdata2.push(0)
+    dns_test_push_svcb_param(mut rdata2, SVCB_KEY_ALPN, b"\x02h3\x02h2")
+    dns_test_push_svcb_param(mut rdata2, SVCB_KEY_PORT, b"\x20\xFB")
+    dns_test_push_svcb_param(mut rdata2, SVCB_KEY_IPV4HINT, b"\xC0\x00\x02\x0A")
+    dns_test_push_svcb_param(mut rdata2, SVCB_KEY_ECH, b"\xFE\x0D\x00\x01")
+    let v6: [u8; 16] = [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42]
+    dns_test_push_svcb_param(mut rdata2, SVCB_KEY_IPV6HINT, v6)
+
+    let msg = build_query(0x4242, "example.test", RR_HTTPS)?
+    msg[2] = 0x81
+    msg[3] = 0x80
+    msg[7] = 1
+    msg.push_bytes([0xC0, 0x0C])
+    dns_test_push_u16(mut msg, RR_HTTPS)
+    dns_test_push_u16(mut msg, 1)
+    msg.push_bytes([0, 0, 0, 120])
+    dns_test_push_u16(mut msg, rdata2.len().to_u16())
+    msg.push_bytes(rdata2.view_of())
+
+    let parsed = parse_response_full(msg.view_of(), 0x4242, "example.test")?
+    assert parsed.prefers_h3()
+    assert parsed.https.len() == 1
+    let rec = parsed.https[0]
+    assert rec.target == "example.test"
+    assert rec.alpn.len() == 2
+    assert rec.alpn[0] == "h3" && rec.alpn[1] == "h2"
+    assert rec.port == .Some(8443)
+    assert rec.ipv4hint.len() == 1
+    assert std.slice.eq(rec.ipv4hint[0].view_of(), b"\xC0\x00\x02\x0A")
+    assert rec.ipv6hint.len() == 1
+    assert std.slice.eq(rec.ipv6hint[0].view_of(), v6)
+    assert rec.ech.is_some()
+    match rec.ech {
+        .Some(ech) => assert std.slice.eq(ech.view_of(), b"\xFE\x0D\x00\x01")
+        .None => assert false
+    }
+    assert !rec.has_unknown_mandatory
+    let cands = happy_eyeballs_v3_candidates(parsed, 443, "https")
+    assert cands.len() == 2
+    assert cands[0].prefer_h3
+    let v6_addr = std.sys.Ipv6Addr.from_octets(v6)
+    assert cands[0].addr == std.sys.SocketAddr.from_ip(std.sys.IpAddr.V6(v6_addr), 8443)
+    let _ = rdata
+}
+
+test "dns svcb rejects out of order duplicate keys and compressed target" {
+    let bad_order = Vec.new<u8>()
+    dns_test_push_u16(mut bad_order, 1)
+    bad_order.push(0)
+    dns_test_push_svcb_param(mut bad_order, SVCB_KEY_PORT, b"\x01\xBB")
+    dns_test_push_svcb_param(mut bad_order, SVCB_KEY_ALPN, b"\x02h3")
+    assert parse_svcb_rdata(bad_order.view_of(), "a.test") == .Err(DnsError.Malformed)
+    let compressed: [u8; 4] = [0, 1, 0xC0, 0x0C]
+    assert parse_svcb_rdata(compressed, "a.test") == .Err(DnsError.Malformed)
+}
+
+test "dns svcb marks unknown mandatory param unusable" {
+    let rdata = Vec.new<u8>()
+    dns_test_push_u16(mut rdata, 1)
+    rdata.push(0)
+    dns_test_push_svcb_param(mut rdata, SVCB_KEY_MANDATORY, b"\x00\x63")
+    dns_test_push_svcb_param(mut rdata, SVCB_KEY_ALPN, b"\x02h3")
+    dns_test_push_svcb_param(mut rdata, 99, b"\x01\x02\x03")
+    let rec = parse_svcb_rdata(rdata.view_of(), "example.test")?
+    assert rec.has_unknown_mandatory
+    assert !rec.is_usable_service_mode()
+}
+
+test "dns cache isolates partitions expires ttl and caches nxdomain" {
+    let p1 = ae.base.StoragePartitionId.new(1)
+    let p2 = ae.base.StoragePartitionId.new(2)
+    let now: u64 = 1_000_000_000
+    let cache = DnsCache.new(2, std.time.Duration { ns: 30_000_000_000 })
+
+    let resp = DnsResponse.empty()
+    resp.ipv4.push(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]))
+    resp.min_ttl = 10
+    cache.insert(p1, "Example.Test", resp, now)
+
+    assert cache.get(p1, "example.test", now).is_some()
+    assert cache.get(p2, "example.test", now).is_none()
+    assert cache.get(p1, "example.test", now + 11_000_000_000).is_none()
+
+    cache.insert_negative(p1, "missing.test", now)
+    match cache.get(p1, "missing.test", now) {
+        .Some(result) => assert result.is_err()
+        .None => assert false
+    }
+    assert cache.get(p1, "missing.test", now + 31_000_000_000).is_none()
 }
