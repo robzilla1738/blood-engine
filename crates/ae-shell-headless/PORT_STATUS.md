@@ -11,12 +11,14 @@ behavior.
 | Rust source | Blood source | Status |
 |---|---|---|
 | `src/lib.rs` | `lib.blood` | Marker `CRATE_NAME` exported; public items live in the flat `ae.shell.headless` namespace as in the other Blood ports. |
-| `src/main.rs` | `main.blood` | CLI `run`, `render_command`, `serve_command`/`serve_text`, report helpers, request/JSON escaping, `parse_size`, and all 7 unit tests ported; the two `tests/cli.rs` integration cases are ported through `serve_text` and the in-process CLI path. `main()` returns the process exit status. |
+| `src/main.rs` | `main.blood` | CLI `run`, `render_command`, `serve_command`/`serve_text`, report helpers, request/JSON escaping, `parse_size`, and all 7 unit tests ported plus the two active `tests/cli.rs` cases. Ported 80d9660b CLI deltas: `--trace <path.json>`, `--js-tier <0..3|label>`, `--probe-interactions`, the expanded report fields (`script_tier`, native/interp script timing, script error/cutoff/console/resource messages, `post_load_budget_reached`, `interaction_probe`, `phase_trace`), the `INCOMPLETE` script-cutoff CLI suffix, and explicit `webdriver` mode rejection documenting the missing `ae-devtools` classic WebDriver server/backend gap. `main()` returns the process exit status. |
 | `src/page_loader.rs` | `page_loader.blood` | `ResourceFailure`, `ResourceFailureReason`, `SubdocumentLoad`, `FilePageLoader` ported. The Rust `PageLoader` trait becomes the concrete `OpenedLoader` enum in `render_resources.blood`; service-using file reads declare `needs { std.sys.Fs }`. |
 | `src/net_loader.rs` | `net_loader.blood` | `FetchedDocument`, `NetworkError`, `NetworkPolicy`, `NetLoader`, all fetch/document/script/resolve/MIME/decode helpers, `fetch_for_script`, and all 5 Rust unit tests ported plus five adaptation tests (`script_header_allowed`, bad-URL rejection without network, `system_tls_entropy_seeds` independence, `open_with_seeds` entropy storage, and seeded POST/script fetch completion). `NetLoader.open`/`open_with_seeds` seed the ordered client, prefetch workers, script fetch, and subdocuments with OS TLS entropy drawn from `std.sys.Random`; `render_url` seeds `RenderOptions.tls_entropy_seeds` through `RenderOptions.with_system_entropy`. Network tests use `ae.net.ScriptedServer` for status, redirect, charset, and MIME checks. |
-| `src/render.rs` | `render.blood`, `render_resources.blood`, `render_layout.blood`, `png.blood` | Public options/types/errors/live frame, render entry points, stylesheet collection, fonts, images, layout, paint style keying, glyph text provider, selection, reftest wait, scroll clamping, nested-frame child rasterization, and the deterministic PNG encoder ported. Render uses the window's live `RuntimeDomHost` document after script execution, installs the host-driven `fetch()` queue, loads dynamically inserted external classic scripts through the active loader, fires trusted `DOMContentLoaded`/`load`, then pumps animation frames. Unit tests plus static fixture probes ported in `render_tests.blood` and `golden_tests.blood` (including XHTML script, inline rAF paint, opacity transition/reftest-wait, script-built list, decoration face offsets, and the 32-frame animation-loop single-cascade invariant); nested-frame and WPT reftest cases in `replaced_tests.blood` and `wpt_render_tests.blood`. |
+| `src/render.rs` | `render.blood`, `render_resources.blood`, `render_layout.blood`, `png.blood` | Public options/types/errors/live frame, render entry points, stylesheet collection, fonts, images, layout, paint style keying, glyph text provider, selection, reftest wait, scroll clamping, nested-frame child rasterization, and the deterministic PNG encoder ported. 80d9660b deltas: `RenderOptions.probe_interactions`/`script_tier`, `RenderDiagnostics.script_cutoffs`/`post_load_budget_reached`/`unsupported_layout_values`, tolerant layout fallback (`layout_tolerant`), `RenderedPage.script_error_messages`/`script_cutoff_messages`/`console_messages`/`interaction_probe`/`phase_trace`, always-on measured phase spans/marks (parse, script prep/run, style, layout, paint, raster, idle wait, fetch for URLs) and `phase_trace_receipt_json` emitting the full `aux-engine/phase-trace@1` receipt schema (including the 14 per-phase count/total/max/self entries, spans, marks, timings). Interaction probing reuses `ae-page`'s bounded `run_interaction_probe`. Render uses the window's live `RuntimeDomHost` document after script execution, installs the host-driven `fetch()` queue, loads dynamically inserted external classic scripts through the active loader, fires trusted `DOMContentLoaded`/`load`, then pumps animation frames. Unit tests plus static fixture probes ported in `render_tests.blood` and `golden_tests.blood` (including XHTML script, inline rAF paint, opacity transition/reftest-wait, script-built list, decoration face offsets, and the 32-frame animation-loop single-cascade invariant); nested-frame and WPT reftest cases in `replaced_tests.blood` and `wpt_render_tests.blood`. |
+| `src/webdriver_backend.rs` | — | **Gap.** Upstream's `HeadlessWebDriverBackend` runs `ae_embed::Embed` on an 8 MiB worker thread and implements `ae_devtools::webdriver::WebDriverBackend` for `WebDriverServerState`/`serve_blocking`. Blood `ae-devtools` exposes only the WebDriver BiDi `Session.bidi` command (no classic `webdriver` module/backend trait/server); the CLI `webdriver` subcommand therefore returns a typed error naming the missing `ae-devtools` dependency instead of starting a stub server. |
 | `src/web_animation_paint.rs` | `web_animation_paint_tests.blood` | Test ported directly: paused property-indexed `backgroundColor` keyframes interpolate and resolve `currentColor` into inline style so script `getComputedStyle(ref).backgroundColor` copies the same pixels as `color-mix`. |
-| `package.blood` | — | Adds `ae-js-vm` as a direct dependency so host-side geometry/computed-style tests can call `ae.js.vm.DomHost` methods (`bounding_client_rect`, `client_rects`, `computed_property_value`) returned by `ae.runtime.RuntimeDomHost`. |
+| 80d9660b new tests | `ported_delta_tests.blood`, `upstream_static_delta_tests.blood` | Feasible new shell-headless tests ported: `cli.rs` explicit viewport clip (pass), `phase_trace.rs` offline + CLI receipts (pass) and HTTP trace (`@skip`: ae-net has no hop timing hooks), `page_script_tiers.rs` all three cases (pass with honest no-native-publication boundary) plus invalid-tier rejection, `full_page_capture.rs` both cases (pass; default-root-height assertion adapted to Blood layout), `list_marker_inline_block.rs` (pass), `r01_resilience.rs` unsupported-layout fallback (pass) and 10k-deep stack helper (`@skip`), `bounded_hydration.rs` (`@skip`: no MessageChannel task queue), `css_transforms_context.rs` (3 `@skip`: 3D context flattening gaps), `nested_filter_budget.rs` (`@skip`: Blood paint timeout/no filter fallback), and `r14_text_layout.rs` (2 `@skip`: text-shadow/emphasis/autospace/hyphenation/wrap-style/initial-letter/line-clamp gaps). Extra coverage: `--probe-interactions` report, trace path collision validation, `webdriver` gap error, and JSON string-array escaping. |
+| `package.blood` | — | Adds `ae-js-vm` as a direct dependency so host-side geometry/computed-style tests can call `ae.js.vm.DomHost` methods, and `ae-page` for the shared `ScriptTier`/`PhaseTrace`/`InteractionProbe` types and bounded interaction probe. |
 
 ## Blood adaptations
 
@@ -210,16 +212,53 @@ behavior.
 
 ## Tests
 
-`blood test crates/ae-shell-headless` runs **189 passing tests plus 1 skipped
-maintenance helper** (190 declarations). All 162 Rust reference
-`#[test]`/`#[ignore]` functions are represented here (some renamed or adapted
-as noted; `regenerate_goldens` matches upstream `#[ignore]` with an `@skip`
-helper), so 161 active reference tests pass. The 28 additional passing Blood
-tests come from splitting the single 100-app top-sites test into 20 batches
-(+19), five `net_loader` adaptation tests, two `@color-profile` tests (file
-and network), one nested-frame `contentWindow`/load-event test, and one direct
-`font_ready` settlement test; the skipped maintenance helper is the 190th
-declaration.
+`blood test crates/ae-shell-headless` runs **207 passing tests plus 10 skipped
+declarations** (217 declarations). The original 192 passing tests plus the 1
+skipped `regenerate_goldens` helper are preserved; the 80d9660b port adds 24
+declarations: 15 passing tests (10 upstream new tests plus 5 added CLI/report
+coverage) and 9 `@skip` tests carrying explicit dependency-gap reasons. All 162
+Rust reference `#[test]`/`#[ignore]` functions from the pre-80d9660b shell suite
+remain represented (some renamed or adapted as noted; `regenerate_goldens`
+matches upstream `#[ignore]` with an `@skip` helper), and 10 of the 111 new
+upstream 80d9660b shell-headless tests now pass directly, 9 are represented as
+`@skip`, and 92 remain unported with the crate gaps listed below. Additional
+passing Blood tests beyond the active reference tests come from splitting the single 100-app top-sites
+test into 20 batches (+19), five `net_loader` adaptation tests, two
+`@color-profile` tests (file and network), one nested-frame
+`contentWindow`/load-event test, one direct `font_ready` settlement test, and
+the 15 new 80d9660b/flags tests; the skipped maintenance helper plus the 9 new
+gap-skipped tests are the 10 skipped declarations.
+
+### Upstream 80d9660b shell-headless test delta (111 new Rust tests)
+
+| Upstream test file | New | Ported/pass | Skipped | Unported | Gap |
+|---|---:|---:|---:|---:|---|
+| `cli.rs` | 1 | 1 | 0 | 0 | `render_explicit_height_clips_to_the_requested_viewport` ported. |
+| `phase_trace.rs` | 3 | 2 | 1 | 0 | Offline + CLI receipt pass via `phase_trace_receipt_json`; HTTP test skipped because Blood `ae-net.HttpClient` has no per-hop DNS/connect/TLS hooks (render records `Fetch` + `page_url`). |
+| `page_script_tiers.rs` | 3 | 3 | 0 | 0 | All three pass with the honest no-native-publication boundary: selected label is recorded, interpreter time/steps are measured, native time/calls stay zero, and all tiers render byte-identically. |
+| `full_page_capture.rs` | 2 | 2 | 0 | 0 | Both pass; the default full-page test adapts the root-height assertion because Blood `ae-layout` puts overflowing content in `layout_root.height` (1200) while the full-page canvas is still 320x1200. |
+| `list_marker_inline_block.rs` | 1 | 1 | 0 | 0 | Marker center vs first text line passes. |
+| `r01_resilience.rs` | 2 | 1 | 1 | 0 | Unsupported layout fallback passes via `layout_tolerant` + `unsupported_values`; 10k-deep 8 MiB test skipped (no per-thread stack-size spawn helper in Blood `std.sys.Thread`). |
+| `bounded_hydration.rs` | 1 | 0 | 1 | 0 | Skipped: Blood `ae-js-vm`/`ae-runtime` has no `MessageChannel` task queue, so the post-load hydration callback never runs. |
+| `css_transforms_context.rs` | 3 | 0 | 3 | 0 | Skipped: Blood `ae-layout` lacks 3D rendering-context propagation through inline boxes, perspective boundaries, and implied table row groups. |
+| `nested_filter_budget.rs` | 1 | 0 | 1 | 0 | Skipped: 6000x400 nested 3D blur groups time out in Blood `ae-paint`; no lower-resolution filter fallback. |
+| `r14_text_layout.rs` | 2 | 0 | 2 | 0 | Skipped: Blood `ae-style`/`ae-paint` lack text-shadow, text-emphasis, autospace, hyphenation, text-wrap-style, initial-letter, and line-clamp. |
+| `cssom_view.rs` | 6 | 0 | 0 | 6 | Nested-frame scrollTop/elementFromPoint/scrolled-rect/frame viewport/huge-nested-document metrics require scripted frame layout metrics and viewport-clipped child painting not exposed by the Blood shell renderer. |
+| `navigation_reliability.rs` | 8 | 0 | 0 | 8 | Requires upstream `fetch_document_navigation`/`fetch_document_post_navigation` redirect-chain/typed-failure APIs in the shell net loader (Blood shell has the older `NetworkError`/`FetchedDocument` shapes) plus full WebView navigation timing; the Blood `ae-embed` coordinator exists but the shell fetch/navigation wrapper is not ported. |
+| `network_page.rs` | 3 | 0 | 0 | 3 | Shared-subresource-cache reuse, stylesheet-base relative URLs, and dynamic stylesheet load/error over HTTP need `SharedSubresourceCache` and scripted link load/error + CSSOM rules in the shell renderer (present in `ae-page`, not wired through this older render pipeline). |
+| `network_prefetch.rs` | 6 | 0 | 0 | 6 | ES module graph fetching (level-by-level, inline/preload, dynamic import, mapped/quoted imports, deep chains, import failure) is unimplemented in Blood `ae-runtime` modules. |
+| `progressive_loading.rs` | 7 | 0 | 0 | 7 | Progressive first-paint/delayed-font/streaming navigation events rely on the async `NetworkService` reactor and async fetch host absent from Blood `ae-net`/`ae-runtime`; Blood `ae-page` progressive loading is synchronous. |
+| `svg_effects.rs` | 46 | 0 | 0 | 46 | New SVG filters/masks/dash/marker/orientation/SMIL effect coverage needs Blood `ae-layout`/`ae-paint` vector filter, mask, gradient, path/use/symbol, and SVG-in-image support beyond inline rect/text. |
+| `svg_scopes.rs` | 2 | 0 | 0 | 2 | New scope/transform cases need SVG reference-shadow-tree resolution and CSS transform support not present in Blood `ae-layout` SVG layout. |
+| `svg_smil.rs` | 14 | 0 | 0 | 14 | SMIL `set`/`animate` timeline sampling and transform/geometry/viewBox animation are unimplemented in Blood `ae-layout`/`ae-paint`. |
+
+Also not changed: `dynamic_scripts.rs` now expects module scripts to execute
+after classic scripts (`scripts_executed == 2`); Blood `ae-runtime` still skips
+module scripts as unexecuted (`scripts_executed == 1`), so the existing Blood
+test keeps the documented runtime module gap. `widget_controls.rs` added only
+an assertion to an existing test; the existing Blood `widget_controls` port
+does not include auto-sized submit-button expansion because Blood widget
+intrinsic sizing is unchanged.
 
 - 9 CLI tests (`main.blood`): the 7 `src/main.rs` unit tests plus the two
   active `tests/cli.rs` cases (serve JSON-RPC lines via `serve_text` and binary
