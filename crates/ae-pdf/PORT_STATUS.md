@@ -3,6 +3,38 @@
 This package is the Blood 0.0.26 edition of `crates/ae-pdf`
 (namespace `ae.pdf`).
 
+Rendering and display lists (parity with upstream `render.rs` at `80d9660b`):
+
+- `page_count`, `page_display_list`, and `render_page` expose `DisplayList`,
+  `DrawOp`, `Path`, `PathCommand`, `Point`, `RasterPage`, `TextRun`, and the
+  `MAX_RASTER_EDGE` / `MAX_RASTER_PIXELS` / `MAX_DISPLAY_ITEMS` constants in
+  namespace `ae.pdf`.
+- Content interpretation: graphics-state stack (`q`/`Q`), CTM (`cm`), line
+  width (`w`), paths (`m`, `l`, `c`, `v`, `y`, `re`, `h`), painting
+  (`f`/`F`/`f*`/`S`/`s`/`B`/`B*`/`b`/`b*`/`n` with nonzero/even-odd fills),
+  color (`g`/`G`/`rg`/`RG`/`k`/`K`/`sc`/`scn`/`SC`/`SCN`, CMYK to RGB),
+  text objects (`BT`, `Tf`, `Tc`, `Tw`, `Tz`, `TL`, `Td`, `TD`, `Tm`, `T*`,
+  `Tj`, `'`, `"`, `TJ`) with positioned runs and approximate advances,
+  clipping markers (`W`/`W*` counted in `clips_ignored`), and Form/Image
+  `XObject` dispatch (`Do`; Form recursion depth 8 with `/Matrix` and path
+  restore; Image XObjects counted in `images_skipped`). Inline images
+  (`BI`/`ID`/`EI`) are rejected as `Unsupported("inline image")`, and
+  content dictionaries as `Unsupported("content dictionary")`, matching
+  upstream.
+- Page geometry: page-tree `/MediaBox` inheritance, `/CropBox` intersection,
+  normalized `/Rotate` (`0`/`90`/`180`/`270`), visible dimensions after
+  rotation, cycle/depth/pages bounds, and typed `PdfError` failures.
+- Rasterizer: straight RGBA8 white background, deterministic scanline fills
+  (nonzero and even-odd), cubic Bezier flattening, round pixel-coverage
+  stroke approximation, page rotation mapping, and edge/area limits.
+- Document value support: PDF real numbers (`Value.Real(f64)`) now parse for
+  object dictionaries/arrays and page boxes alongside integers, without
+  changing existing text extraction behavior.
+- Tests: 33 passing (26 prior tests preserved + 5 upstream render tests + 2
+  additional Blood tests for images/clips/limits, CMYK/CropBox/multi-page).
+  The Rust reference at `80d9660b` carries 7 tests total (`content` 1,
+  `document` 6, `render` 5).
+
 Implemented beyond the Rust reference crate scope:
 
 - Classic cross-reference tables, incremental `/Prev` chains, and PDF 1.5
@@ -69,16 +101,26 @@ Honest gaps:
 - Simple fonts with no `/Encoding` use a WinAnsi fallback rather than a
   subtype-specific built-in encoding; Type0 fonts without `ToUnicode` decode
   valid 2-byte codes as scalar Unicode values (no CID/CFF map lookup).
-- Form `/Matrix` is accepted but ignored (no geometry/layout).
+- Form `/Matrix` is accepted but ignored by text extraction (there is no
+  text layout); the renderer applies it to Form XObject geometry.
 - Indirect `/Length` on an xref stream is resolved only if the referenced
   integer object is a direct `id gen obj INT endobj` written at a line
   boundary; compressed or unusual length objects are rejected.
-- Encryption, linearization, and rendering are out of scope.
+- Image `XObjects` are skipped by text extraction and the renderer (counted in
+  `images_skipped`), inline images are rejected by the display-list builder
+  (matching upstream), and shading/pattern/soft-mask/transparency operators are
+  not rasterized. Text runs are emitted as positioned strings only; embedded
+  font widths and glyph outlines are not interpreted. Clipping operators are
+  counted (`clips_ignored`) but do not restrict rasterization.
+- Encryption and linearization are out of scope.
 
-Tests: 26 passing tests covering the original reference cases (updated where
+Tests: 33 passing tests covering the original reference cases (updated where
 filter/predictor rejection became supported behavior), generated xref-stream,
 object-stream, predictor, filter-chain, incremental/hybrid, indirect xref
 length, content/font/Form fixtures, inline image skipping, Standard/MacRoman
 encoding and indirect encoding dictionaries, direct and named/Form
-`/ActualText` properties, DCT JPEG filter decode plus DCT Image XObject skipping, and generated
-CCITT Group 3/4 fax fixtures plus libtiff-compatible G3/G4 strips.
+`/ActualText` properties, DCT JPEG filter decode plus DCT Image XObject skipping, generated
+CCITT Group 3/4 fax fixtures plus libtiff-compatible G3/G4 strips, and the
+renderer display-list/rasterization cases (paths/colors/text, raster
+transforms, rotation, Form XObject with even-odd fill, strokes/defaults,
+image/clip counters and bounds, CMYK/CropBox/multi-page).
