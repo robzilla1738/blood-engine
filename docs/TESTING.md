@@ -33,16 +33,17 @@ accepts `PATH|SYM...` targets. `blood lint` accepts `NAME|FILE...` targets and
 A scoped `blood test crates/<name>` query is graph-scoped: it picks the
 package's local tests plus transitive tests from test dependencies (reported as
 `omitted=...` for the rest of the workspace). For example
-`blood test crates/ae-raster` picks 127 tests (51 local `ae.raster.*` plus
-transitive `ae.paint`, `ae.shell`, and `ae.testing` tests), while the full
-`blood test` runs each local declaration once. Package-attached test counts in
-the documentation are local non-skipped source declarations, which is also what
-the `xtask status` numeric-claim audit checks.
+`blood test crates/ae-testing` picks 369 tests (368 passed / 1 skipped) while
+its local non-skipped declarations are 368, and the full `blood test` runs each
+local declaration once. Package-attached test counts in the documentation are
+local non-skipped source declarations, which is also what the `xtask status`
+numeric-claim audit checks.
 
-### Recorded verification snapshot (2026-12-30)
+### Recorded verification snapshot (2026-12-30, current main through T210)
 
-Taken in a fresh `blood-engine/` worktree (`sg/T147`, from current `main`
-including T134–T146) on macOS arm64 with Blood 0.0.26:
+Taken in worktree `worktrees/T216/blood-engine` from current `main` at
+`65a8be8c5` (includes T149–T210; active T211–T215 pending) on macOS arm64 with
+Blood 0.0.26:
 
 ```text
 $ blood check
@@ -50,70 +51,129 @@ ok: check
 
 $ blood test
 ...
-ok listed=0 picked=4587 executed=4587 passed=4587 failed=0 skipped=5 refused=0
+ok listed=0 picked=5691 executed=5691 passed=5685 failed=6 skipped=47 refused=0
+
+# Second (warm-cache) run under concurrent host load:
+ok listed=0 picked=5691 executed=3748 passed=5685 failed=6 skipped=47 refused=0 cached=1943
+
+# Every failure from both runs passed individually on rerun, including:
+#   ae.shell.cli binary replays canonical journey across surfaces (timeout 30s)
+#   ae.shell.shell run replay executes across surfaces and emits json (timeout 30s)
+#   ae.shell.headless.integration network_page color_profile_fetches_icc_bytes_for_color_function (assert)
+#   ae.shell.headless.integration network_page failed_subresources_are_recorded_and_not_painted (assert)
+#   ae.shell.headless.integration network_prefetch a_hanging_resource_records_a_deadline_failure_and_the_page_renders (assert)
+#   ae.shell.headless.integration network_prefetch sheet_and_script_order_is_unchanged_by_prefetch (assert)
+#   ae.shell.headless.integration network_prefetch a_prefetch_after_script_time_gets_a_fresh_network_budget (assert)
+#   ae.testing.sandbox_renderer.first frame 5120x2880 arrives from sandboxed child (timeout)
+#   ae.testing.wpt_dom.wpt_dom external_script_guard_refuses_escapes_and_remote_includes (timeout)
+#   ae.testing.wpt_dom.wpt_dom smoke_adapted_executes_the_curated_subset_deterministically (timeout)
 
 $ blood test fuzz --fuzz 8   # abridged
-fuzz.codec_image_decode taped totality ...
-  pass cases=8 corpus=4 edges=371 milestones=0
-... 25 more seeded targets pass cases=8 ...
-ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=75 refused=0
+... 36 seeded targets each pass cases=8 ...
+ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=95 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":76,"errors":0,"warnings":46,"advice":30,...}
+{"schema_version":1,"count":1647,"errors":0,"warnings":129,"advice":1518,...}
 (exit status 1 because warnings/advice exist)
 ```
 
-A separate live x86_64 Ubuntu 24.04 full `blood test` on the latest merged tree
-(before the final lint-only T146 and layout `for-else` commits) reported
-4,542 passed / 0 failed / 37 macOS-only skips / 0 refused. The Linux-only
+A separate live x86_64 Ubuntu 24.04 full `blood test` at a pre-wave commit
+(before T207/T188 and T149–T210) reported 4,542 passed / 0 failed / 37
+macOS-only skips / 0 refused. The Linux-only
 `ae.gpu.live linux vulkan portable device computes via wgsl spirv` test passed
-there on lavapipe. T138 cross-target Blood builds for x86_64/aarch64 Linux via
-zig `BLOOD_CC` wrappers succeeded (`cli`, `ae-shell` with C bridges, sandbox
-probe), with live aarch64 Docker lavapipe Vulkan compute and seccomp/Landlock
-probes. T142's associated Linux verification recorded 96 passed / 1 skipped,
-with the macOS-only `ae-appkit` test gated.
+there on lavapipe. T138/T141 cross-target Blood builds and aarch64 Docker
+lavapipe/seccomp/Landlock probes succeeded. No full Linux run was repeated for
+the T149–T210 wave; T188 added live macOS Metal IOSurface shared-surface/
+timeline-fence tests and did not re-run Linux.
 
-If the test verdict store is warm, `executed` is smaller and a `cached` count is
-reported; picked/passed/failed/skipped are the tracked numbers. The current
-snapshot numbers are also in [STATUS.md](STATUS.md).
+The 6 failures in each full run were transient timeouts/network assertions while
+other workers were compiling/testing concurrently; all affected tests passed
+individually on rerun (no persistent failure is known on this base). If the test
+verdict store is warm, `executed` is smaller and a `cached` count is reported;
+picked/passed/failed/skipped are the tracked numbers. The current snapshot
+numbers are also in [STATUS.md](STATUS.md).
 
-### Intentional skips (5)
+### Intentional/document gaps skips
 
-| Fully qualified test | Reason |
-| --- | --- |
-| `ae.render.tree.tests paired cached versus uncached timing` | `manual measurement: paired cached vs uncached build timing` |
-| `ae.render.tree.timing resolve cost grid full` | `full 100/1k/10k × 5/20/50 grid; run with --release for reportable ns/node` |
-| `ae.style.wpt_cascade wpt_scope_specificity_relative_selector_adds_no_specificity` | `relative scoped selectors gain :scope specificity in ae-css desugaring` |
-| `ae.shell.headless.golden_pages regenerate_goldens` | `writes testdata/golden; run manually to regenerate` |
-| `ae.gpu.live linux vulkan portable device computes via wgsl spirv` | `target os mismatch (requires linux)` |
+`blood test` reports 47 skipped tests on macOS arm64:
 
-The first two mirror Rust `#[ignore]` manual timing harnesses. The third keeps
-a known upstream residual visible as a skipped row instead of deleting the
-expectation. The fourth preserves the upstream `#[ignore]` golden-regeneration
-maintenance helper as an explicit skipped row. The fifth is the Linux-only live
-Vulkan compute test, skipped on macOS by its `@target(os: "linux")` gate and
-passed on the x86_64 Linux run. `ae-shell` omits the two Rust `#[ignore]`
-macOS WindowServer CLI smoke tests entirely (see `crates/ae-shell/PORT_STATUS.md`),
-so they do not appear in the skip count. All five skips are excluded from the
-picked/passed counts.
+| Package | Test | Reason |
+| --- | --- | --- |
+| `ae.gpu` | `ae.gpu.live linux vulkan portable device computes via wgsl spirv` | target os mismatch (requires linux) |
+| `ae.page` | `ae.page.a_body_nobody_consumes_stops_at_the_delivery_window` | Blood ae-net has no NetworkService reactor/credit-window delivery; ae-page fetch host executes synchronously |
+| `ae.page` | `ae.page.a_large_streamed_fetch_body_arrives_whole` | requires streaming fetch body delivery through async NetworkServiceFetchHost |
+| `ae.page` | `ae.page.a_unitless_zero_underline_offset_keeps_the_underline` | ae-style 0.0.26 does not normalize unitless zero for text-underline-offset to the same computed value as 0px |
+| `ae.page` | `ae.page.a_vertical_underline_takes_its_side_from_the_language_and_the_property` | ae-layout/ae-paint do not implement vertical-writing-mode underline side selection from language/property |
+| `ae.page` | `ae.page.abort_controller_cancels_in_flight_fetch_and_closes_socket` | requires async NetworkServiceFetchHost cancellation and AbortController event-loop integration |
+| `ae.page` | `ae.page.an_unread_fetch_body_stops_the_producer_at_the_credit_window` | requires NetworkService delivery-credit backpressure window |
+| `ae.page` | `ae.page.async_xhr_emits_headers_loading_progress_and_done_events` | requires async XMLHttpRequest progress/readystatechange delivery through async fetch host |
+| `ae.page` | `ae.page.cloned_edges_count_in_shrink_to_fit_widths` | ae-style 0.0.26 box-decoration-break accepts only slice; clone is unsupported |
+| `ae.page` | `ae.page.cloned_inline_edges_take_room_on_every_line` | ae-style 0.0.26 box-decoration-break accepts only slice; clone is unsupported |
+| `ae.page` | `ae.page.combobox_select_renders_only_selected_option_not_all_options` | ae-layout select rendering paints every option rather than only the selected option |
+| `ae.page` | `ae.page.css_mask_image_collects_and_masks_background` | ae-paint 0.0.26 has no CSS mask-image application |
+| `ae.page` | `ae.page.decorations_stop_at_floats_out_of_flow_boxes_and_atomic_inlines` | ae-paint text-decoration propagation across atomic-inline/float/absolute boundaries differs from the Rust engine |
+| `ae.page` | `ae.page.descendants_do_not_move_or_replace_an_ancestors_lines` | ae-paint does not propagate distinct ancestor text-decoration lines through inline descendants |
+| `ae.page` | `ae.page.golden_pages regenerate_goldens` | writes testdata/golden; run manually to regenerate |
+| `ae.page` | `ae.page.inline_svg_paths_shapes_use_and_linear_gradient_paint` | ae-layout SVG layout supports only rect/text; path, use, symbol, and line are unsupported |
+| `ae.page` | `ae.page.light_dom_selection_paints_cleanly_alongside_shadow_dom_text` | ae-dom selection range construction rejects shadow-tree boundaries in mixed light/shadow trees |
+| `ae.page` | `ae.page.login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls` | requires ae-net NetworkService reactor session pooling, cookie jar, TLS/H2 fixture wiring not present in Blood ae-net |
+| `ae.page` | `ae.page.path2d_svg_path_fills_canvas_with_context_transform` | ae-js-vm 0.0.26 has no Path2D global |
+| `ae.page` | `ae.page.prefetch_work_queue_does_not_serialize_behind_slow_resources` | concurrency timing fixture requires a custom multi-connection loopback server; ae-net ScriptedServer is single-connection |
+| `ae.page` | `ae.page.prepare_live_scene_throttles_offscreen_infinite_animation_but_not_fixed_or_finite` | Blood ae-dom 0.0.26 has no tracked-animation bounds/deadline APIs |
+| `ae.page` | `ae.page.render_html_fires_ready_state_dom_content_loaded_and_body_onload` | ae-runtime/ae-js-vm report document.readyState as complete and do not dispatch readystatechange transitions |
+| `ae.page` | `ae.page.render_html_window_named_access_covers_canonical_numeric_ids` | ae-js-vm 0.0.26 has no numeric Window named-property access for element ids |
+| `ae.page` | `ae.page.send_beacon_is_non_blocking_and_enforces_keepalive_budget` | requires async keepalive/sendBeacon budget integration in ae-runtime |
+| `ae.page` | `ae.page.serial_sync_fetch_host_exceeds_single_rtt_negative_control` | requires stateless synchronous fetch handler timing semantics not present in Blood ae-runtime fetch bridge |
+| `ae.page` | `ae.page.streaming_reader_observes_first_chunk_before_second_chunk_arrives` | requires streaming ReadableStream fetch bodies delivered through async NetworkServiceFetchHost |
+| `ae.page` | `ae.page.svg_img_decodes_and_paints_vector_pixels` | ae-page has no standalone SVG image rasterizer; ae-layout supports inline rect/text only |
+| `ae.page` | `ae.page.svg_rect_opacity_scales_fill_alpha` | ae-layout SvgFill ignores SVG element opacity/fill-opacity attributes |
+| `ae.page` | `ae.page.twenty_concurrent_100ms_fetches_take_the_time_of_one_while_raf_fires` | requires asynchronous NetworkServiceFetchHost polling and ae-runtime async fetch integration |
+| `ae.page` | `ae.page.twenty_fetches_are_in_flight_together` | requires asynchronous NetworkServiceFetchHost polling and ae-runtime async fetch integration |
+| `ae.page` | `ae.page.woff2_font_face_installs_and_renders_glyphs` | Blood ae-codec 0.0.26 has no Brotli decoder; WOFF2 cannot be unpacked |
+| `ae.render` | `ae.render.tree.tests paired cached versus uncached timing` | manual measurement: paired cached vs uncached build timing |
+| `ae.render` | `ae.render.tree.timing resolve cost grid full` | full 100/1k/10k × 5/20/50 grid; run with --release for reportable ns/node |
+| `ae.shell` | `ae.shell.headless.bounded_hydration budgeted_hydration_mutations_complete_without_rescanning_the_document` | Blood ae-js-vm/ae-runtime has no MessageChannel task queue; the post-load hydration callback never fires |
+| `ae.shell` | `ae.shell.headless.css_transforms_context block_inside_inline_is_flattened_by_the_inline_parent` | Blood ae-layout does not propagate 3D rendering contexts through inline boxes |
+| `ae.shell` | `ae.shell.headless.css_transforms_context implied_tbody_remains_a_flat_rendering_context_boundary` | Blood ae-layout does not treat implied table row groups as flat 3D rendering context boundaries |
+| `ae.shell` | `ae.shell.headless.css_transforms_context perspective_does_not_cross_a_plain_inline_parent` | Blood ae-layout applies perspective across plain inline parents |
+| `ae.shell` | `ae.shell.headless.golden_pages regenerate_goldens` | writes testdata/golden; run manually to regenerate |
+| `ae.shell` | `ae.shell.headless.nested_filter_budget wide_nested_3d_blur_groups_fall_back_instead_of_failing` | 6000x400 nested 3D blur groups exceed the 30s dev timeout in Blood ae-paint; no lower-resolution filter fallback yet |
+| `ae.shell` | `ae.shell.headless.phase_trace http_page_records_network_and_render_phases` | Blood ae-net HttpClient exposes no per-hop DNS/connect/TLS timing hooks; render_url records only the Fetch span and page_url |
+| `ae.shell` | `ae.shell.headless.r01 deep_10k_documents_render_without_layout_error_or_abort_on_8mib_stack` | 8 MiB thread stack helper and 10k-deep parser/layout recursion are not exposed through Blood std.sys.Thread spawn stack sizes |
+| `ae.shell` | `ae.shell.headless.r14_text_layout r14_autospace_hyphens_wrap_style_initial_letter_and_line_clamp_render` | Blood ae-style/ae-paint do not implement text-shadow, text-emphasis, autospace, hyphenation, text-wrap-style, initial-letter, or line-clamp |
+| `ae.shell` | `ae.shell.headless.r14_text_layout r14_text_shadow_and_emphasis_change_rendered_pixels` | Blood ae-style/ae-paint do not implement text-shadow, text-emphasis, autospace, hyphenation, text-wrap-style, initial-letter, or line-clamp |
+| `ae.storage` | `ae.storage.kv.crash wal crash recovery 100k points` | 100,000 crash points gate; run with --release -- --ignored |
+| `ae.storage` | `ae.storage.kv.scaling commit cost 1mib vs 1gib within 10 percent` | writes a 1 GiB database; run with --release -- --ignored |
+| `ae.style` | `ae.style.wpt_cascade wpt_scope_specificity_relative_selector_adds_no_specificity` | relative scoped selectors gain :scope specificity in ae-css desugaring |
+| `ae.testing` | `ae.testing.r03_renderer.element scroll top changes pixels in child renderer` | Blood ae-js-vm Element.scrollTop getter/setter is a no-op and ae-layout has no nested scrollport element scroll offset |
+
+All skips are excluded from picked/passed totals. `ae-page` accounts for 30
+dependency-gap skips (including WOFF2 until page wiring consumes the T210
+Brotli decoder), `ae-shell-headless` for 10 skipped declarations (the manual
+`regenerate_goldens` helper plus 9 documented 80d9660b dependency gaps), and
+`ae-storage-kv` for 2 upstream `#[ignore]` heavy gates.
 
 ## Fuzz targets
 
 The `fuzz` package (`blood-engine/fuzz/`, workspace member `fuzz`) ports the
 seven original Rust-mirrored targets (`css_parse`, `html_parse`,
 `ipc_schema_decode`, `js_parse`, `url_parse`, `wasm_decode`, and the `jit_diff`
-differential harness) and adds 19 extended Blood-only parser/codec/network
-targets: `codec_image_decode`, `text_font_linebreak`, `encoding_decode`,
-`xml_parse`, `regex_parse`, `shader_parse`, `net_tls_x509_decode`,
-`net_quic_h3_decode`, `css_selector_match`, `net_http1_h2_decode`,
-`net_mime_cookie_decode`, `pdf_extract`, `webidl_parse`, plus T140's
-`codec_exif_meta`, `text_color_tables`, `net_proxy_decode`, `net_dns_decode`,
-`net_ocsp_crl_decode`, and `pdf_filter_chain`. It contains 101 tests total: 26
-seed-parameterized/fuzz targets (25 `(seed: u64, mut t: std.Tape)` total-decoder
-targets plus `jit_diff`'s tape-driven expression generator) and 75
-deterministic non-seeded tests. See
-[`../fuzz/README.md`](../fuzz/README.md) for the target-to-entry-point table
-and URL structural invariants.
+differential harness) and adds 29 extended Blood-only parser/codec/network
+targets through T180 round 4: `codec_image_decode`, `text_font_linebreak`,
+`encoding_decode`, `xml_parse`, `regex_parse`, `shader_parse`,
+`net_tls_x509_decode`, `net_quic_h3_decode`, `css_selector_match`,
+`net_http1_h2_decode`, `net_mime_cookie_decode`, `pdf_extract`,
+`webidl_parse`, T140's `codec_exif_meta`, `text_color_tables`,
+`net_proxy_decode`, `net_dns_decode`, `net_ocsp_crl_decode`, `pdf_filter_chain`,
+and T180 round-4 targets including `codec_bmp_ico_cmyk_gainmap`,
+`text_woff_colrv1`, `regex_linear_heavy`, `idl_parse_validate_generate`,
+`ipc_v6_codec`, `extensions_manifest_match`, `storage_idb_wire`,
+`net_tls_ct_crlite_ech`, `pdf_render_parse`, and `css_shape_parse`. It contains
+131 tests total: 36 seeded targets (35 `(seed: u64, mut t: std.Tape)`
+total-decoder targets plus `jit_diff`'s tape-driven expression generator) and
+95 deterministic non-seeded tests. See
+[`../fuzz/README.md`](../fuzz/README.md) for the complete target-to-entry-point
+table and URL structural invariants.
 
 ```sh
 blood check fuzz
@@ -125,7 +185,7 @@ blood test fuzz -k "css_parse taped totality" --fuzz 8
 `--fuzz N|Ns` runs a VM candidate search (`N`) or timed search (`Ns`) over tests
 that take a seed/tape; it requires the VM engine (the default). The workspace
 suite (`blood test`) includes the deterministic `fuzz` tests; the explicit
-`--fuzz` run exercises all 26 seeded targets for 8 cases each and skips the 75
+`--fuzz` run exercises all 36 seeded targets for 8 cases each and skips the 95
 non-seeded tests. The `fuzz` manifest keeps `ae-testing` in `test_deps` and
 places `ipc_schema_decode.blood` in its `Test` batch so `ae-testing`'s
 program-root capability rules stay satisfied while the IPC target still calls
@@ -203,10 +263,11 @@ checkout (which worktrees do not have); corpus slices are either embedded in
 | Package | Vendored fixtures / embedded corpora |
 | --- | --- |
 | `ae-style` | `crates/ae-style/testdata/wpt/css/css-cascade/` and `crates/ae-style/testdata/wpt/css/selectors/` (WPT cascade and selector cases) |
-| `ae-testing` | `testdata/wpt-dom/`, `testdata/wpt-dom-external/`, `testdata/wpt-wasm/`, `testdata/wpt/css/selectors/`, `testdata/idlharness/` (curated DOM/WASM/selector/idlharness fixtures) |
+| `ae-testing` | `testdata/wpt-dom/`, `testdata/wpt-dom-external/`, `testdata/wpt-wasm/`, `testdata/wpt/css/selectors/`, `testdata/idlharness/`, `testdata/receipt-v2/`, `testdata/replay-corpus/` (curated DOM/WASM/selector/idlharness/receipt/replay fixtures) |
 | `ae-shell-headless` | `testdata/pages/` HTML fixtures, `testdata/golden/` PNG goldens, `testdata/codec/` image samples, `testdata/fonts/` Ahem-metric face + CSS, `testdata/color-profile/swap.icc` synthetic ICC fixture, and `testdata/wpt/` vendored selection/filters reftest fixtures and common scripts |
 | `ae-css` | `testdata/css-syntax/` WPT CSS Syntax slices |
-| `ae-encoding` | `testdata/encoding/` html5lib encoding slices; regenerated tables and vectors from `encoding_rs` 0.8.44 |
+| `ae-encoding` | `testdata/encoding/` html5lib slices and `testdata/wpt_encoding/` (encodings.js/single-byte-decoder.js for the 3,889-row WPT runner); tables/vectors from `encoding_rs` 0.8.44 |
+| `ae-a11y` | `accname_wpt_data.blood` and `wpt_a11y_corpus_data.blood` (143 embedded WPT a11y rows) |
 | `ae-net` | `testdata/wpt/mimesniff/mime-types/` MIME type slice |
 | `ae-text` | `testdata/fonts/` generated OpenType/CFF/CFF2/GSUB/GPOS/Variation fixture fonts plus inline outline bytes |
 
@@ -256,55 +317,71 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint` currently reports **0 errors** and **76 findings**: 46 warnings
-and 30 advice entries on current main at this snapshot. Behavior-neutral
-cleanup passes T110/T111/T112/T115/T116/T126/T132/T146 removed all mechanical
-debt (`needless_clone`, `clone_in_loop`, `shadowed_param`, `unused_needs`,
-`unused_fails`, `silent_catch`, `while_push_grow`, etc.; `ae-pdf` is at 0,
-`ae-net` at 12 advice-only, `ae-js-vm` at 6 advice). T146 reduced 95 findings
-to 76 (`Interp.transport_tasks` as a `VecDeque`, private
-`dom_make_event_instance`) with no lint config disables. All 76 remaining
-findings are intentional and left to avoid API/interface churn:
-`unwired_export` (46: 27 public fuzz target entry points, 17 `ae-testing`
-public harness/utility exports, 2 `ae-shell-headless` public wrappers) and
-public-API advice (`bool_param_flag` 19, `swappable_str_params` 5,
-`unmarked_copy` 3, `large_copy_struct` 3). By tier: correctness 46, style 27,
-perf 3. By package: `fuzz` 27, `ae-testing` 17, `ae-net` 12, `ae-js-vm` 6,
-`ae-js-bytecode` 3, `ae-layout` 2, `ae-shell-headless` 2, with single advice
-findings in `ae-css`, `ae-dom`, `ae-js-syntax`, `ae-paint`, `ae-runtime`,
-`ae-storage`, and `ae-wasm`; `ae-pdf`, `ae-gpu`, `ae-text`, `ae-codec`, and
-most others are at 0. Exit status is 1 because findings exist.
+`blood lint --json` currently reports **0 errors** and **1,647 findings**:
+129 warnings and 1,518 advice entries on current main at this snapshot (through
+T210). Exit status is 1 because findings exist. This is measurable debt from the
+T149–T210 parity wave; check/test remain green and no lint config disables were
+added.
+
+| Rule | Severity | Count | Notes |
+| --- | --- | ---: | --- |
+| `needless_clone` | advice (1 warning) | 1,271 | Value-semantics clones in ports |
+| `unwired_export` | warning | 76 | Public test/fuzz/harness/CLI exports |
+| `unmarked_copy` | advice | 70 | Public copyable API shape |
+| `shadowed_param` | advice | 63 | Nested parameter names |
+| `bool_param_flag` | advice | 37 | Public bool-parameter API shape |
+| `clone_in_loop` | warning | 27 | Mechanical clone cleanup |
+| `manual_for_else` | advice | 20 | Loop/else style |
+| `redundant_self_copy` | warning | 19 | Mechanical self-copy |
+| `unused_needs` | advice | 17 | Service rows |
+| `large_copy_struct` | advice | 16 | Public API shape |
+| `swappable_str_params` | advice | 8 | Public API shape |
+| `clone_then_clear` | advice | 6 | Mechanical clone cleanup |
+| `while_push_grow` | advice | 5 | Mechanical loop cleanup |
+| `unused_fails` | advice | 5 | Failure sets |
+| `silent_catch` | warning | 4 | Catch handling |
+| `empty_catch_swallow` | warning | 2 | Catch handling |
+| `needless_get_cloned` | advice | 1 | Mechanical clone cleanup |
+
+By tier: correctness 82, style 220, perf 1,345. By package: `ae-testing` 261,
+`ae-shell` 253, `ae-page` 169, `ae-storage` 152, `ae-js-vm` 127, `ae-layout`
+108, `fuzz` 91, `ae-ipc-schema` 85, `ae-paint` 83, `ae-text` 82, `ae-embed`
+75, `ae-css` 62, `ae-style` 31, `ae-specgen` 19, `ae-shell-headless` 18,
+`ae-net` 15, `ae-appkit` 3, `ae-js-bytecode` 3, `ae-extensions` 2,
+`ae-sandbox` 2, and single findings in `ae-dom`, `ae-js-syntax`, `ae-raster`,
+`ae-renderer`, `ae-runtime`. `ae-pdf` and many others are at 0.
 
 Notes:
 
 - There is no `blood-lint.json` configuration in the workspace. Blood supports
-  an optional `blood-lint.json` (at the manifest root or cwd) with `allow`,
-  `affine`, `lexicon`, and `cache_keys` settings; adding one is a policy change,
-  not part of routine porting.
+  an optional `blood-lint.json` with `allow`, `affine`, `lexicon`, and
+  `cache_keys` settings; adding one is a policy change, not part of routine
+  porting.
 - `blood lint --fix` exists but was not applied wholesale. Cleanup remains a
   focused per-package effort, non-test source first, leaving generated data
   tables, adapted test harnesses, and test blocks alone unless a change is
   behavior-neutral.
 - `blood lint` findings do not fail `blood check` or `blood test`. Still re-run
   `blood lint <changed package>` after edits and avoid introducing new errors
-  or findings in non-test source.
+  in non-test source. The lint snapshot must be refreshed after T211–T215.
 
 ## Documentation links
 
 Release checks verify that every relative Markdown link and heading anchor in
 `blood-engine/README.md`, `blood-engine/CHANGELOG.md`,
 `blood-engine/fuzz/README.md`, and `blood-engine/docs/*.md` resolves; the
-current tree has 207 Markdown links (including 28 anchor links, relative
-links, and absolute links to the upstream Aux Engine repository) and all local
-relative links and anchors resolve.
+current tree has 218 Markdown links/anchors and the local checker
+reports 0 broken relative links or anchors (absolute upstream links are
+checked by format/shape, not fetched).
 The link checker is a small local/temporary script and is not committed; run
 it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 4,587
-local declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 59
-entries: 54 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and `cli`. The
+claims against non-skipped source `test "..."` declarations (currently 5,692
+non-skipped declarations). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all
+61 entries: 56 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and
+`cli`. The
 upstream Aux Engine repository's
 [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md)
 links to this Blood Engine edition.

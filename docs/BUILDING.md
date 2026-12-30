@@ -12,12 +12,13 @@ Rust build instructions separate.
 - **Blood 0.0.26** (pinned in [`../workspace.blood`](../workspace.blood) as
   `toolchain: "0.0.26"`).
 - A POSIX shell and macOS or Linux host. The primary recorded verification
-  snapshot is from **macOS arm64** (Darwin); a separate live **x86_64 Ubuntu
-  24.04** run of the full suite recorded 4,542 passed / 0 failed / 37
-  macOS-only skips / 0 refused (before the final lint-only T146 and layout
-  `for-else` commits), with live lavapipe Vulkan compute and aarch64
-  seccomp/Landlock probes. Many live Linux features remain unverified. The
-  `ae-appkit` live window path and the native `ae-gpu` Metal backend are
+  snapshot is from **macOS arm64** (Darwin) on current main through T210
+  (active T211–T215 pending). The last full live **x86_64 Ubuntu 24.04** run
+  was at a pre-wave commit (before T207/T188 and T149–T210) and recorded
+  4,542 passed / 0 failed / 37 macOS-only skips / 0 refused, with live lavapipe
+  Vulkan compute and aarch64 seccomp/Landlock probes. No full Linux run was
+  repeated for the T149–T210 wave; many live Linux features remain unverified.
+  The `ae-appkit` live window path and the native `ae-gpu` Metal backend are
   macOS-only.
 - No network access or corpus provisioning is needed for the Blood workspace:
   test fixtures are committed under package `testdata/` directories or embedded
@@ -81,17 +82,22 @@ Expected results for the recorded 0.0.26 snapshot:
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test` | `4,587 passed, 0 failed, 0 refused, 5 skipped` (`picked=4587 executed=4587 passed=4587 failed=0 skipped=5 refused=0`) |
-| `blood test fuzz --fuzz 8` | picked=26 executed=26 passed=26 failed=0 skipped=75 refused=0 — 26 seeded targets × 8 cases; 75 non-seeded tests skipped in fuzz mode |
-| `blood lint` | Exit 1 with 0 errors, 46 warnings, 30 advice (76 intentional findings; not a build failure) |
+| `blood test` | `5685 passed, 6 transient failed, 0 refused, 47 skipped` (`picked=5691 executed=5691 passed=5685 failed=6 skipped=47 refused=0`; all 6 failing cases were 30 s timeouts/network assertions under concurrent host load and passed individually on rerun; a second full run repeated 6 transient failures with all affected tests passing individually) |
+| `blood test fuzz --fuzz 8` | picked=36 executed=36 passed=36 failed=0 skipped=95 refused=0 — 36 seeded targets × 8 cases; 95 non-seeded tests skipped in fuzz mode |
+| `blood lint` | Exit 1 with 0 errors, 129 warnings, 1,518 advice (1,647 findings; not a build failure) |
 
-The five macOS skips are the two render-tree timing harnesses, the style WPT
-relative-specificity residual, the shell-headless `regenerate_goldens`
-maintenance helper, and the Linux-only live Vulkan test
+The 47 macOS skips are documented platform/upstream `@skip`
+declarations: 30 `ae-page` skipped declarations (29 dependency gaps including WOFF2 pending
+page wiring to the T210 Brotli decoder, plus the manual golden helper), 10 `ae-shell-headless` skipped declarations
+(manual `regenerate_goldens` plus 9 80d dependency gaps), 2 `ae-storage-kv`
+upstream heavy gates, 2 render-tree timing harnesses, the style WPT
+relative-specificity residual, the Linux-only live Vulkan test, and 1
+`ae-testing` R03 renderer `scrollTop` skip
 (`ae.gpu.live linux vulkan portable device computes via wgsl spirv`) skipped on
-macOS because it requires Linux. See [TESTING.md](TESTING.md) for scoped
-commands, fuzz details, and the lint policy, and [STATUS.md](STATUS.md) for the
-full snapshot.
+macOS because it requires Linux (and the macOS-only `@target(os: "macos")`
+tests skipped on Linux). See [TESTING.md](TESTING.md) for scoped commands, fuzz
+details, skip list, and lint policy, and [STATUS.md](STATUS.md) for the full
+snapshot.
 
 ## Workspace and package layout
 
@@ -101,8 +107,8 @@ blood-engine/
 ├── crates/<ae-*>/package.blood
 ├── crates/<ae-*>/*.blood
 ├── crates/<ae-*>/testdata/       # where a package vendors fixtures
-├── crates/<ae-*>/PORT_STATUS.md  # 26 packages with adaptation notes
-├── fuzz/package.blood            # 26 seeded targets, 101 tests
+├── crates/<ae-*>/PORT_STATUS.md  # 48 packages with adaptation notes
+├── fuzz/package.blood            # 36 seeded targets, 131 tests
 ├── xtask/package.blood
 ├── bindings/package.blood
 ├── devtools-ui/package.blood
@@ -272,10 +278,11 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
-  76 intentional findings (46 warnings, 30 advice) measured on current main;
-  exit 1 on findings is Blood's lint behavior; see
+  1,647 findings (129 warnings, 1,518 advice) measured on current main through
+  T210; exit 1 on findings is Blood's lint behavior; see
   [TESTING.md](TESTING.md#lint-status). Tests and checks are not blocked by
-  this.
+  this. Mechanical `needless_clone`/`unmarked_copy`/`shadowed_param` debt grew
+  with the 80d parity wave and is deferred for focused cleanup.
 - **`blood test` cache counts** — a clean store executes all tests; a warm store
   may report fewer executed and a `cached` count. Passed/failed/skipped totals
   are consistent.
@@ -291,12 +298,15 @@ the Blood Engine verification runner and does not build Blood packages. Use
   roots, alongside `ae.gpu.VulkanFfi`); other hosts return
   `BackendUnavailable`.
 - **Native Vulkan on Linux** — `ae-gpu` ships `VulkanDevice`/`VulkanFfi`
-  over `vulkan_bridge.c` (`libvulkan.so.1` dlopen/dlsym). It is cross-compiled
-  for Linux x86_64/aarch64 and live-verified for compute on lavapipe (x86_64
-  Ubuntu 24.04 in-tree test returning `[7, 11, 17, 27]`; native aarch64 Docker
-  probe returning 42). No physical GPU was exercised, non-coherent memory paths
-  were not forced, many live Linux features remain unverified, and
-  graphics/texture/render-pass entries remain typed milestone errors. Callers
+  over `vulkan_bridge.c` (`libvulkan.so.1` dlopen/dlsym; 2,302 lines). It is
+  cross-compiled for Linux x86_64/aarch64 and was live-verified for compute on
+  lavapipe in T138/T141 (x86_64 Ubuntu 24.04 in-tree test returning
+  `[7, 11, 17, 27]`; native aarch64 Docker probe returning 42); Linux was not
+  re-run after T207/T188. T188 added live macOS Metal IOSurface shared surfaces
+  and `MTLSharedEvent` timeline fences (`metal_bridge.c`, 2,462 lines). No
+  physical GPU was exercised, non-coherent memory paths were not forced, many
+  live Linux features remain unverified, and graphics/texture/render-pass
+  entries remain typed milestone errors. Callers
   provide `ae.gpu.VulkanFfi` at the root and grant `allow_ffi: true`. Portable
   `Device` on Vulkan routes to native `VulkanDevice` on every host with no
   silent software fallback: Linux creates the native device (missing

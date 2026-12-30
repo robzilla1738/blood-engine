@@ -17,13 +17,15 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (4,587 passed, 0 failed, 5 skipped at the
-  recorded macOS snapshot) verify the ported API surface and ported test suite.
-  A separate live x86_64 Ubuntu 24.04 full run on the latest merged tree
-  (before the final lint-only T146 and layout `for-else` commits) reported
-  4,542 passed / 0 failed / 37 macOS-only skips / 0 refused. `blood test fuzz
-  --fuzz 8` runs 26 seeded fuzz targets for 8 cases each and skips 75
-  non-seeded tests; it is a local determinism/totality check, not a
+- `blood check` and `blood test` (5685 passed, 6 transient failures that all
+  passed individually on rerun, 47 skipped at the recorded macOS snapshot on
+  current main through T210; active T211–T215 pending) verify the ported API
+  surface and ported test suite. The
+  last full live x86_64 Ubuntu 24.04 run was at a pre-wave commit (before
+  T207/T188 and T149–T210) and reported 4,542 passed / 0 failed / 37
+  macOS-only skips / 0 refused; no full Linux run was repeated for this wave.
+  `blood test fuzz --fuzz 8` runs 36 seeded fuzz targets for 8 cases each and
+  skips 95 non-seeded tests; it is a local determinism/totality check, not a
   coverage-guided fuzzing campaign. None of these are a security audit or full
   conformance run. Test fixtures are curated slices and embedded corpora, not
   complete WPT/Test262 runs.
@@ -61,7 +63,17 @@ architecture, not a certified implementation.
   SOCKS5 CONNECT, and ran standalone loopback interop probes against OpenSSL
   3.6.3 (Blood client ↔ `openssl s_server` TLS 1.3 ALPN `http/1.1`/pinned TLS
   GET/wrong-pin rejection/TLS 1.2 fail-closed; `openssl s_client` ↔ Blood
-  server Verification OK/TLS 1.3/AES-128-GCM/rsa_pss/ALPN/HTTP 200). However
+  server Verification OK/TLS 1.3/AES-128-GCM/rsa_pss/ALPN/HTTP 200). T151 made
+  certificate issuer verification the default on every product TLS path; T172
+  added typed certificate errors, strong-crypto chain checks, CT SCT
+  verification, CRLite cascading Bloom filters, a partition-isolated session/
+  KX-hint store, certificate exceptions/interstitials, ECH config/acceptance,
+  and client-certificate import/selection; T185/T194/T203 added Clear-Site-
+  Data, persistent HSTS/cookies, two-tier disk cache/memory LRU/SWR,
+  No-Vary-Search, byte ranges/206 partial cache, 304 revalidation, and a
+  polled `NetworkService`/H2 pool; T190 added SVCB/HTTPS DNS/Happy Eyeballs
+  v3, H3 SETTINGS validation, 64 KiB HTTP/1.1 header lines, MIME/CSP/CORS
+  fixes. These remain **unaudited** and loopback-only. However
   the crypto/TLS stack is **unaudited**, external interop evidence is limited
   to those loopback TLS 1.3/HTTP/1.1 probes (no external QUIC/HTTP/3/DNS
   interop), and it has the specific gaps in
@@ -191,8 +203,12 @@ architecture, not a certified implementation.
   still enforce only `prctl(PR_SET_NO_NEW_PRIVS)`. `ae-renderer`'s
   forbidden-read check returns true on non-macOS without testing anything.
   seccomp-BPF and Landlock remain **policy models** on this default path.
+  T159 adds per-role macOS Seatbelt profiles (renderer/decoder/network/storage/
+  gpu/extension-host), scoped-profile validation/rejection, and scoped
+  `SandboxScope` directory/environment validation on the spawn path; namespace
+  isolation remains a policy model.
 - **Opt-in Linux kernel enforcement (`LinuxSandboxFfi`):** T103 added
-  `sandbox_bridge.c` (833 lines) behind the `LinuxSandboxFfi` extern service.
+  `sandbox_bridge.c` (1,185 lines) behind the `LinuxSandboxFfi` extern service.
   `apply_linux_seccomp` installs a seccomp-BPF deny-list filter (audit
   architecture x86_64/aarch64, x32 range blocked, forbidden categories return
   `EPERM`, allow baseline); `apply_linux_landlock` probes Landlock ABI and
@@ -231,15 +247,19 @@ architecture, not a certified implementation.
 
 Blood source has no `unsafe`, but native calls and C code exist:
 
-- **`ae-appkit`:** a 486-line C/Objective-C shim (`appkit_bridge.c`) makes
+- **`ae-appkit`:** a 510-line C/Objective-C shim (`appkit_bridge.c`) makes
   monomorphic `objc_msgSend` calls into AppKit/Foundation/CoreGraphics/
   CoreFoundation and uploads CPU RGBA frames as `CGImage`. It is not memory-safe
   Rust-style code; bugs in the C shim or AppKit interactions are native risks.
-  The window requires the main thread; misuse of `Window` handles or omitted
-  `Window.release` can leak native resources.
+  T179/T196 add rich input/IME/patch/surface state. The window requires the
+  main thread; misuse of `Window` handles or omitted `Window.release` can leak
+  native resources.
 - **`ae-gpu` native Metal:** the portable `Device` Metal backend and the
-  explicit `MetalDevice` API use a 1,724-line C shim (`metal_bridge.c`) behind
-  the safe `MetalFfi` service to call Metal/Foundation on macOS arm64.
+  explicit `MetalDevice` API use a 2,462-line C shim (`metal_bridge.c`) behind
+  the safe `MetalFfi` service to call Metal/Foundation/CoreFoundation/IOSurface
+  on macOS arm64. T188 adds IOSurface shared surfaces and `MTLSharedEvent`
+  timeline fences (live-tested same-process on macOS; cross-process handoff,
+  asynchronous fence waits, and non-coherent paths are untested).
   Workspace manifests grant `Dep { allow_ffi: true }` on `ae-gpu` in
   `ae-raster`, `ae-compositor`, `ae-webgpu`, and `ae-paint`, and `ae-shell`
   grants `allow_ffi: true` on `ae-gpu`, `ae-raster`, `ae-compositor`, and
@@ -253,7 +273,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
   only, while T141 live Vulkan compute is verified on lavapipe (x86_64 Ubuntu
   24.04 in-tree test returning `[7, 11, 17, 27]`; native aarch64 Docker probe
   returning 42), with no physical GPU and non-coherent paths untested.
-- **`ae-gpu` native Vulkan:** `vulkan_bridge.c` (2,235 lines) loads
+- **`ae-gpu` native Vulkan:** `vulkan_bridge.c` (2,302 lines) loads
   `libvulkan.so.1` via `dlopen`/`dlsym` and declares Vulkan 1.3 ABI structs/
   functions directly, behind the safe `VulkanFfi` service and `VulkanDevice`
   API. It was cross-compiled cleanly for Linux x86_64/aarch64 and its macOS
@@ -272,7 +292,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
   `software.blood` is retained only as a helper module.
 - **`ae-sandbox`:** imports `sandbox_init`, `sandbox_free_error`, `prctl`,
   `strlen`, `memcpy`, `dup2`, `fcntl`, and `close` through `OsSandbox`, plus
-  opt-in Linux seccomp/Landlock helpers in `sandbox_bridge.c` (833 lines)
+  opt-in Linux seccomp/Landlock helpers in `sandbox_bridge.c` (1,185 lines)
   through `LinuxSandboxFfi`. Wrong profile strings/arguments, fd races, or
   caller misuse can weaken or break isolation; treat both as minimal audited
   surfaces, not a hardened sandbox stack.
@@ -303,7 +323,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (229 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (264 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
@@ -337,30 +357,36 @@ Blood source has no `unsafe`, but native calls and C code exist:
   `import.meta` `SyntaxError`, WebAssembly start functions calling imported JS
   through a hidden resumable export, multi-value `CreateListFromArrayLike`
   arity, ShadowRealm source-phase/non-source dependency resolution,
-  `FormData`/`requestSubmit`/`formdata` events, and ARIA string/element
-  reference reflection. T145 adds Worker/WebSocket interfaces (isolated
-  in-process arena-realm Workers with structured-clone messages/Blob URLs,
-  WebSocket state machine/events/host transport hooks) and weak-GC root
-  tracing for transport payloads/WebSocket/Blob URL registries/wasm externref
-  intern seeds; curated WPT DOM fixtures report 20 PASS / 3 deliberate FAIL /
+  `FormData`/`requestSubmit`/`formdata` events, form submission encodings/form
+  state restoration, scoped custom-element registries, and ARIA string/element
+  reference reflection. T145/T149 add Worker/WebSocket interfaces (isolated
+  in-process arena-realm classic and module Workers with module graphs,
+  `importScripts`, `WorkerLocation`, realm-switched timers, structured-clone
+  messages/Blob URLs, WebSocket state machine/events/host transport hooks) and
+  weak-GC root tracing for transport payloads/WebSocket/Blob URL registries/
+  wasm externref intern seeds. T153 adds explicit mark-and-sweep reclamation of
+  unreachable objects and interned strings into reuse free lists (still no
+  background/concurrent GC or moving compaction). T161 hardens stack safety and
+  Array `map`; T183/T192 add XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/
+  Performance/MessageChannel/requestIdleCallback/FontFace, DOM XPath/
+  XSLTProcessor, HTML extras, rejection events, and in-memory IndexedDB JS
+  bindings. Curated WPT DOM fixtures report 20 PASS / 3 deliberate FAIL /
   0 UNSUPPORTED (deliberate failure-reporting fixtures).
   Remaining gaps include: without a handler, layout reads keep host-bound
   samples or empty defaults; same-evaluation mutation-then-layout reads observe
   the pre-evaluation snapshot; `Element.animate`/`listStyleImage` animated
   computed styles keep the VM fallback; `document.fonts.check` lacks
   glyph-coverage shaping; pseudo-element CSSOM only `::before`/`::after`;
-  Workers are single-threaded cooperative in-process realms (no module worker
-  scripts/`importScripts`/`WorkerLocation`); WebSocket transport is host-driven
-  with no bundled TCP client; externref tracing is not sweeping; full form
-  submission encodings/`formStateRestoreCallback`, scoped registries and full
-  custom-element reaction timing; XHTML non-streaming; stateful host trait
-  objects not retained (snapshot sync used instead; fetch is a stateless
-  function pointer), some exotic stream edges, deterministic per-realm crypto
-  randomness and storage-limited RSA key parameters, deterministic
-  English/Western Intl/Temporal subset with legacy accessor leniency, weak
-  sweeps not reclaiming arena cells, metadata-only JIT/GC hooks, and
-  ShadowRealm host `$262` source-phase hooks outside `importValue`. Do not rely
-  on incomplete features for isolation or correctness.
+  Workers are single-threaded cooperative in-process realms (no OS threads);
+  WebSocket transport is host-driven with no bundled TCP client; full
+  custom-element reaction timing and IndexedDB host/race corners remain
+  partial; XHTML non-streaming; stateful host trait objects not retained
+  (snapshot sync used instead; fetch is a stateless function pointer), some
+  exotic stream edges, deterministic per-realm crypto randomness and
+  storage-limited RSA key parameters, deterministic English/Western Intl/
+  Temporal subset with legacy accessor leniency, metadata-only JIT/GC hooks,
+  and ShadowRealm host `$262` source-phase hooks outside `importValue`. Do not
+  rely on incomplete features for isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
   treated as executing trusted/controlled test scripts. There is no moving-GC/
   JIT deopt security model, and missing host retention is not a security
@@ -401,11 +427,16 @@ Blood source has no `unsafe`, but native calls and C code exist:
   written to be total and bounds-checked with explicit size limits (for example
   `MAX_IMAGE_BYTES` 64 MiB, `MAX_PDF_BYTES` 8 MiB, decompressed stream caps,
   HTML/XML nesting limits), and `fuzz` mirrors totality/invariant checks across
-  26 seeded targets (including codec/text/encoding/XML/regex/shader/TLS-X.509/
-  QUIC-H3/selector/HTTP1-H2/MIME-PDF-WebIDL/Exif/COLR-CPAL/proxy/DNS/OCSP-CRL/
-  PDF-filter-chain coverage). They have not been
-  independently audited and the Blood `fuzz` package is not a coverage-guided
-  fuzzing campaign. Malformed input is processed at your own risk.
+  36 seeded targets (including codec/BMP-ICO-CMYK-gainmap/WOFF-COLRv1/encoding/
+  XML/regex-linear/linear-engine/shader/TLS-X.509/TLS-CT-CRLite-ECH/QUIC-H3/
+  selector/HTTP1-H2/MIME/PDF-extract-filter-render/WebIDL/IDL/Exif/COLR-CPAL/
+  proxy/DNS/OCSP-CRL/IPC-v6/extensions/storage-IDB-wire/shape coverage). They
+  have not been independently audited and the Blood `fuzz` package is not a
+  coverage-guided fuzzing campaign. Malformed input is processed at your own
+  risk. T210 added a full clean-room RFC 7932 Brotli decoder (unaudited);
+  `ae-pdf` now decodes image XObjects/inline images and renders display lists/
+  vector shadings in software — these are additional untrusted-input parsers
+  and are not independently audited.
 - `ae-codegen`/`ae-jit`/`ae-wasm` do not map executable pages in Blood; leaves
   execute through safe byte-stream emulators. This avoids native W^X risks but
   is not equivalent to the Rust JIT's performance or verified execution model.
