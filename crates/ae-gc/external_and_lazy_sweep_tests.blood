@@ -1,0 +1,368 @@
+namespace ae.gc
+
+// Ported from `crates/ae-gc/tests/external_and_lazy_sweep.rs`.
+//
+// Blood has no borrow-returning accessors or `Drop`, so roots are released
+// explicitly and cell payloads are read through `GcHeap.read_cell` callbacks.
+// External byte totals are exposed through `GcHeap.external_bytes` and
+// `GcHeap.nursery_external_bytes` because the shared `GcHeapStats` struct is
+// constructed directly by other crates in the workspace.
+
+const EXT_ONE_MIB: u64 = 1024 * 1024
+
+pub struct ExtPayload {
+    pub bytes: Vec<u8>
+}
+
+impl Trace for ExtPayload {
+    fn trace(value: ExtPayload, mut tracer: Tracer) {
+        let _ = value
+        let _ = tracer
+    }
+    fn update_pointers(mut value: ExtPayload, updater: PointerUpdater) {
+        let _ = value
+        let _ = updater
+    }
+    fn external_bytes(value: ExtPayload) -> u64 {
+        value.bytes.len()
+    }
+    fn type_name() -> str {
+        "test.external.ExtPayload"
+    }
+}
+
+pub struct ExtLocalNode {
+    pub child: GcField<ExtLocalNode>
+    pub value: std.cell.Cell<u64>
+}
+
+pub fn ext_local_node_new(value: u64) -> ExtLocalNode {
+    ExtLocalNode {
+        child: GcField.null<ExtLocalNode>()
+        value: std.cell.Cell.new<u64>(value)
+    }
+}
+
+impl Trace for ExtLocalNode {
+    fn trace(node: ExtLocalNode, mut tracer: Tracer) {
+        tracer.mark_field(node.child)
+    }
+    fn update_pointers(mut node: ExtLocalNode, updater: PointerUpdater) {
+        updater.update_field(node.child)
+    }
+    fn type_name() -> str {
+        "test.external.ExtLocalNode"
+    }
+}
+
+test "external bytes charge release and trigger minor safepoint" {
+    let heap = GcHeap.with_config(GcConfig {
+        reserved_bytes: 64 * EXT_ONE_MIB
+        nursery_semi_space_bytes: 2 * EXT_ONE_MIB
+        tenure_age: 2
+    })?
+
+    assert heap.external_bytes() == 0
+    assert !heap.should_collect_minor()
+
+    let alloc_result = heap.mutate { mut scope =>
+        let failed: Option<GcError> = .None
+        for _ in 0..3 {
+            match scope.alloc(ExtPayload { bytes: Vec.filled(EXT_ONE_MIB, 0xAA) }) {
+                .Ok(_dead) => {}
+                .Err(err) => failed = .Some(err)
+            }
+        }
+        match failed {
+            .Some(err) => Result.Err(err)
+            .None => Result.Ok(())
+        }
+    }
+    alloc_result?
+    assert heap.nursery_external_bytes() >= 3 * EXT_ONE_MIB
+    assert heap.should_collect_minor()
+
+    let _ = heap.collect_minor()?
+    assert heap.nursery_external_bytes() == 0
+    assert heap.external_bytes() == 0
+    assert !heap.should_collect_minor()
+    heap.audit()?
+    heap.close()
+}
+
+test "external table tracks vec sized and host bytes" {
+    let heap = GcHeap.with_config(GcConfig {
+        reserved_bytes: 64 * EXT_ONE_MIB
+        nursery_semi_space_bytes: EXT_ONE_MIB
+        tenure_age: 2
+    })?
+
+    let vec_handle = heap.insert_external(ExternalTypeTag.BACKING_STORE, Vec.filled<u8>(4096, 0))?
+    assert heap.external_bytes() == 4096
+
+    let sized_handle = heap.insert_external_sized(ExternalTypeTag.DOM_NATIVE, 7u32, 8192)?
+    assert heap.external_bytes() == 4096 + 8192
+
+    heap.update_external_bytes(sized_handle, ExternalTypeTag.DOM_NATIVE, 16_384)?
+    assert heap.external_bytes() == 4096 + 16_384
+
+    heap.set_host_external_bytes(32_768)
+    assert heap.external_bytes() == 4096 + 16_384 + 32_768
+
+    let _ = heap.remove_external<Vec<u8>>(vec_handle, ExternalTypeTag.BACKING_STORE)?
+    let _ = heap.remove_external<u32>(sized_handle, ExternalTypeTag.DOM_NATIVE)?
+    heap.set_host_external_bytes(0)
+    assert heap.external_bytes() == 0
+    heap.close()
+}
+
+test "live nursery external bytes ratchet without thrashing then reset on promotion" {
+    let heap = GcHeap.with_config(GcConfig {
+        reserved_bytes: 64 * EXT_ONE_MIB
+        nursery_semi_space_bytes: 2 * EXT_ONE_MIB
+        tenure_age: 2
+    })?
+
+    let root = heap.mutate { mut scope =>
+        match scope.alloc(ExtPayload { bytes: Vec.filled(3 * EXT_ONE_MIB, 1) }) {
+            .Err(err) => Result.Err(err)
+            .Ok(cell) => scope.root(cell)
+        }
+    }?
+    assert heap.should_collect_minor()
+
+    // After 1st minor scavenge the 3 MiB cell survives at age 1 in nursery; trigger ratchets up.
+    let _ = heap.collect_minor()?
+    assert heap.nursery_external_bytes() >= 3 * EXT_ONE_MIB
+    assert !heap.should_collect_minor()
+
+    // After 2nd minor scavenge the cell promotes to old space; nursery external drops to 0.
+    let _ = heap.collect_minor()?
+    assert heap.nursery_external_bytes() == 0
+    assert heap.external_bytes() >= 3 * EXT_ONE_MIB
+    root.release()
+    let _ = heap.collect_major()?
+    assert heap.external_bytes() == 0
+    heap.audit()?
+    heap.close()
+}
+
+test "lazy sweep advances incrementally and preserves live objects" {
+    let heap = GcHeap.with_config(GcConfig {
+        reserved_bytes: 64 * EXT_ONE_MIB
+        nursery_semi_space_bytes: EXT_ONE_MIB
+        tenure_age: 1
+    })?
+
+    let live_root_box: Vec<Root<ExtPayload>> = heap.mutate { mut scope =>
+        match scope.alloc(ExtPayload { bytes: Vec.filled(1024, 42) }) {
+            .Err(err) => Result.Err(err)
+            .Ok(keeper) => match scope.root(keeper) {
+                .Err(err) => Result.Err(err)
+                .Ok(keeper_root) => {
+                    let out: Vec<Root<ExtPayload>> = []
+                    out.push(keeper_root)
+                    let failed: Option<GcError> = .None
+                    for i in 0..10u64 {
+                        match scope.alloc(ExtPayload { bytes: Vec.filled(1024, i.to_u8()) }) {
+                            .Err(err) => failed = .Some(err)
+                            .Ok(garbage) => match scope.root(garbage) {
+                                .Err(err) => failed = .Some(err)
+                                .Ok(groot) => out.push(groot)
+                            }
+                        }
+                    }
+                    match failed {
+                        .Some(err) => Result.Err(err)
+                        .None => Result.Ok(out)
+                    }
+                }
+            }
+        }
+    }?
+    let live_root = live_root_box[0]
+    let _ = heap.collect_minor()?
+    for i in 1..live_root_box.len() {
+        let dead = live_root_box[i]
+        dead.release()
+    }
+
+    let before_major = heap.stats().major_collections
+    let _ = heap.begin_major_collection()?
+    heap.wait_for_concurrent_marking()
+    let _ = heap.process_main_thread_marking_budget(std.u64.MAX)?
+    let remark = heap.finish_major_remark()?
+    assert remark.dead_objects_pending_sweep >= 10
+    assert heap.is_major_sweep_pending()
+
+    // Allocate mid-sweep: mutator remains valid while dead cells wait for lazy sweep steps.
+    let mid_root = heap.mutate { mut scope =>
+        match scope.alloc(ExtPayload { bytes: Vec.filled(512, 99) }) {
+            .Err(err) => Result.Err(err)
+            .Ok(cell) => scope.root(cell)
+        }
+    }?
+
+    let steps: u64 = 0
+    let swept_total: u64 = 0
+    let done = false
+    while !done {
+        let pair = heap.sweep_major_step(3)?
+        let step_done = pair.0
+        let step = pair.1
+        swept_total += step.cells_swept
+        steps += 1
+        if step_done {
+            done = true
+        } else {
+            assert heap.is_major_sweep_pending()
+        }
+    }
+
+    assert steps >= 3
+    assert swept_total >= 10
+    assert !heap.is_major_sweep_pending()
+    assert heap.stats().major_collections == before_major + 1
+    let keeper_ptr = Root.compressed(live_root) ?? CompressedPtr.NULL
+    let keeper_byte = heap.read_cell<ExtPayload, u8>(keeper_ptr) { cell => cell.bytes[0] }?
+    assert keeper_byte == 42
+    let mid_ptr = Root.compressed(mid_root) ?? CompressedPtr.NULL
+    let mid_byte = heap.read_cell<ExtPayload, u8>(mid_ptr) { cell => cell.bytes[0] }?
+    assert mid_byte == 99
+    live_root.release()
+    mid_root.release()
+    heap.audit()?
+    heap.close()
+}
+
+priv fn build_ext_local_chain(mut scope: GcScope) -> Result<Root<ExtLocalNode>, GcError> {
+    let head = scope.alloc_local(ext_local_node_new(0))?
+    for i in 1..8u64 {
+        let node = scope.alloc_local(ext_local_node_new(i))?
+        scope.write_field<ExtLocalNode, ExtLocalNode>(
+            node, { n => n.child }, Option.Some(head)
+        )?
+        head = node
+    }
+    scope.root(head)
+}
+
+test "budgeted main thread marking preserves local chain" {
+    let heap = GcHeap.with_config(GcConfig {
+        reserved_bytes: 64 * EXT_ONE_MIB
+        nursery_semi_space_bytes: EXT_ONE_MIB
+        tenure_age: 2
+    })?
+
+    let root = heap.mutate { mut scope =>
+        build_ext_local_chain(mut scope)
+    }?
+
+    let _ = heap.begin_major_collection()?
+    heap.wait_for_concurrent_marking()
+    let total_traced: u64 = 0
+    let finished = false
+    while !finished {
+        let pair = heap.process_main_thread_marking_budget(2)?
+        let traced = pair.0
+        let has_more = pair.1
+        total_traced += traced
+        if !has_more && heap.is_concurrent_marking_idle() {
+            finished = true
+        } else if traced == 0 && !has_more {
+            heap.wait_for_concurrent_marking()
+        }
+    }
+    assert total_traced >= 8
+    let _ = heap.finish_major_remark()?
+    let _ = heap.sweep_major()?
+
+    let cur = Root.compressed(root)
+    let count: u64 = 0
+    let walking = true
+    while walking {
+        match cur {
+            .None => walking = false
+            .Some(ptr) => {
+                if CompressedPtr.is_null(ptr) {
+                    walking = false
+                } else {
+                    let next = heap.read_cell<ExtLocalNode, CompressedPtr>(ptr) { node => GcField.raw(node.child) }?
+                    count += 1
+                    if CompressedPtr.is_null(next) {
+                        cur = .None
+                    } else {
+                        cur = .Some(next)
+                    }
+                }
+            }
+        }
+    }
+    assert count == 8
+    heap.audit()?
+    root.release()
+    heap.close()
+}
+
+test "pause stats ring buffer remains bounded over many samples" {
+    let stats = PauseStats.new()
+    for i in 1..=10_000u64 {
+        stats.record(std.time.nanos(i * 1000))
+    }
+    assert PauseStats.count(stats) == 10_000
+    assert PauseStats.max(stats) >= std.time.nanos(10_000 * 1000)
+    assert PauseStats.p99(stats) >= std.time.nanos(9_900 * 1000)
+    assert PauseStats.p50(stats) >= std.time.nanos(7_500 * 1000)
+}
+
+test "incremental cycles never spawn marker worker until concurrent cycle" {
+    for _ in 0..64 {
+        let heap = GcHeap.with_config(GcConfig {
+            reserved_bytes: 16 * EXT_ONE_MIB
+            nursery_semi_space_bytes: EXT_ONE_MIB
+            tenure_age: 2
+        })?
+        assert !heap.is_satb_worker_spawned()
+        heap.close()
+    }
+
+    let heap = GcHeap.with_config(GcConfig {
+        reserved_bytes: 32 * EXT_ONE_MIB
+        nursery_semi_space_bytes: EXT_ONE_MIB
+        tenure_age: 2
+    })?
+    let root = heap.mutate { mut scope =>
+        match scope.alloc(42u64) {
+            .Err(err) => Result.Err(err)
+            .Ok(cell) => scope.root(cell)
+        }
+    }?
+    assert !heap.is_satb_worker_spawned()
+
+    let _ = heap.begin_major_collection_incremental()?
+    let _ = heap.process_main_thread_marking_budget(std.u64.MAX)?
+    let _ = heap.finish_major_remark()?
+    let _ = heap.sweep_major()?
+    assert !heap.is_satb_worker_spawned()
+    let ptr = Root.compressed(root) ?? CompressedPtr.NULL
+    let value = heap.read_cell<u64, u64>(ptr) { cell => cell }?
+    assert value == 42
+
+    // Concurrent cycle spawns the worker once and reuses it across cycles.
+    let _ = heap.begin_major_collection()?
+    assert heap.is_satb_worker_spawned()
+    heap.wait_for_concurrent_marking()
+    let _ = heap.process_main_thread_marking()?
+    let _ = heap.finish_major_remark()?
+    let _ = heap.sweep_major()?
+
+    let _ = heap.begin_major_collection()?
+    assert heap.is_satb_worker_spawned()
+    heap.wait_for_concurrent_marking()
+    let _ = heap.process_main_thread_marking()?
+    let _ = heap.finish_major_remark()?
+    let _ = heap.sweep_major()?
+    heap.audit()?
+    root.release()
+    heap.close()
+}
