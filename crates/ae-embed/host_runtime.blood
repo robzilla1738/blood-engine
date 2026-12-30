@@ -1,0 +1,3804 @@
+namespace ae.embed.host
+
+//! Host runtime: partition/view generations, commands and terminal events,
+//! surface and frame state machines, input, delegates, and diagnostics.
+//!
+//! Spec: Aux Engine SPEC §21; Moonshot 03 contract table and node C.
+//!
+//! Blood adaptations: the host is generic over its delegate type `D:
+//! HostDelegate` and clock type `C: Clock` (no trait objects), views live in a
+//! vector keyed by slot identity, and `Embed` owns the realm/document pair.
+
+/// Host configuration.
+@derive(Copy, Eq)
+pub struct HostConfig {
+    /// In-flight frames allowed per view. Two lets a present lag one submission
+    /// without stalling the producer; zero is clamped to one.
+    pub max_in_flight_frames: u8
+    /// Retained event capacity.
+    pub event_capacity: u64
+    /// Retained diagnostic record capacity.
+    pub diagnostic_capacity: u64
+    /// Whether diagnostic records are retained at all.
+    pub record_diagnostics: bool
+}
+
+/// Builds a configuration with explicit bounds.
+pub fn HostConfig.new(
+    max_in_flight_frames: u8,
+    event_capacity: u64,
+    diagnostic_capacity: u64,
+    record_diagnostics: bool,
+) -> HostConfig {
+    HostConfig {
+        max_in_flight_frames: max_in_flight_frames
+        event_capacity: event_capacity
+        diagnostic_capacity: diagnostic_capacity
+        record_diagnostics: record_diagnostics
+    }
+}
+
+impl std.Default for HostConfig {
+    fn default() -> HostConfig {
+        HostConfig {
+            max_in_flight_frames: DEFAULT_IN_FLIGHT
+            event_capacity: DEFAULT_EVENT_CAPACITY
+            diagnostic_capacity: DEFAULT_DIAG_CAPACITY
+            record_diagnostics: true
+        }
+    }
+}
+
+/// Result of one `Host.tick`.
+@derive(Copy, Eq)
+pub struct TickOutcome {
+    /// Command that settled the tick.
+    pub command: CommandId
+    /// Whether a timer or animation callback actually ran.
+    pub ran: bool
+}
+
+/// Ordered, bounded event queue.
+pub struct EventBus {
+    queue: std.VecDeque<Event>
+    capacity: u64
+    next_serial: u64
+}
+
+/// Builds a bus with `capacity` retained events (at least one).
+pub fn EventBus.new(capacity: u64) -> EventBus {
+    EventBus {
+        queue: std.VecDeque.new<Event>()
+        capacity: capacity
+        next_serial: 1
+    }
+}
+
+/// Queues `event`, dropping the oldest when full and counting the loss.
+pub fn EventBus.push(
+    mut r#self: EventBus,
+    event: Event,
+    mut diag: Diagnostics,
+) {
+    let stored = event.clone()
+    stored.serial = r#self.next_serial
+    r#self.next_serial = r#self.next_serial.saturating_add(1)
+    diag.count_event()
+    let cap = if r#self.capacity < 1 { 1 } else { r#self.capacity }
+    if r#self.queue.len() >= cap {
+        let _ = r#self.queue.pop_front()
+        diag.bump(OutcomeClass.DroppedMessage)
+    }
+    r#self.queue.push_back(move stored)
+}
+
+/// Number of queued events.
+pub fn EventBus.len(r#self: EventBus) -> u64 {
+    r#self.queue.len()
+}
+
+/// Whether the queue is empty.
+pub fn EventBus.is_empty(r#self: EventBus) -> bool {
+    r#self.queue.is_empty()
+}
+
+/// Queued events, oldest first.
+pub fn EventBus.events(r#self: EventBus) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    let index: u64 = 0
+    while r#self.queue.get(index) is .Some(event) {
+        out.push(event.to_owned())
+        index += 1
+    }
+    out
+}
+
+/// Drains the event queue.
+pub fn EventBus.drain(mut r#self: EventBus) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    while r#self.queue.pop_front() is .Some(event) {
+        out.push(event)
+    }
+    out
+}
+
+priv struct PartitionSlot {
+    generation: PartitionGeneration
+    scope: StorageScope
+    name: str
+    live: bool
+}
+
+priv struct ViewSlot {
+    generation: ViewGeneration
+    live: bool
+    revoke: Option<RevokeReason>
+    state: ViewState
+}
+
+priv struct PromptEntry {
+    id: PromptId
+    view: ViewHandle
+    answered: Option<PromptOutcome>
+}
+
+/// Result of starting a navigation.
+priv enum NavResult {
+    /// Committed; the command settles at first paint.
+    Committed {
+        document: u64
+        empty: bool
+    }
+    /// Already ended; settle with this outcome now.
+    Settled(NavigationOutcome)
+}
+
+/// The navigation a view is currently painting.
+@derive(Copy, Eq)
+priv struct ActiveNavigation {
+    command: CommandId
+    navigation: NavigationId
+    empty: bool
+}
+
+/// A history operation.
+@derive(Copy, Eq)
+pub enum Traversal {
+    /// One entry backwards.
+    Back
+    /// One entry forwards.
+    Forward
+    /// Re-load the current entry.
+    Reload
+}
+
+/// History delta this operation applies.
+pub fn Traversal.delta(r#self: Traversal) -> i64 {
+    match r#self {
+        .Back => -1
+        .Forward => 1
+        .Reload => 0
+    }
+}
+
+/// Typed rejection used when the operation has no target.
+pub fn Traversal.exhausted(r#self: Traversal) -> HostError {
+    match r#self {
+        .Back => HostError.NoBackEntry
+        .Forward => HostError.NoForwardEntry
+        .Reload => HostError.NoReloadEntry
+    }
+}
+
+/// Label for the failure terminal.
+pub fn Traversal.label(r#self: Traversal) -> str {
+    match r#self {
+        .Back => "no_back_entry"
+        .Forward => "no_forward_entry"
+        .Reload => "no_reload_entry"
+    }
+}
+
+/// Health of a view's document.
+@derive(Copy, Eq)
+pub enum ViewHealth {
+    /// Nothing is lost; the view accepts work.
+    Live
+    /// The owning renderer exited. The view is recoverable, not usable.
+    RendererLost(LossState)
+}
+
+/// Details of a renderer exit.
+@derive(Copy, Eq)
+pub struct LossState {
+    /// Renderer process that exited.
+    pub pid: u32
+    /// Host-monotonic microseconds at the loss.
+    pub since_us: u64
+    /// Navigation generation that was live at the loss.
+    pub navigation_generation: u64
+}
+
+/// Whether the view is usable without recovery.
+pub fn ViewHealth.is_live(r#self: ViewHealth) -> bool {
+    match r#self {
+        .Live => true
+        .RendererLost(_) => false
+    }
+}
+
+/// Renderer that exited, when lost.
+pub fn ViewHealth.lost_pid(r#self: ViewHealth) -> Option<u32> {
+    match r#self {
+        .Live => .None
+        .RendererLost(state) => .Some(state.pid)
+    }
+}
+
+/// Who may mutate the live document.
+@derive(Copy, Eq)
+pub enum DocumentOwner {
+    /// Nobody has committed a document yet.
+    Empty
+    /// The host process owns it: in-process evaluation is legal.
+    Host
+    /// A renderer process owns it: host-side mutation is refused.
+    Renderer(u32)
+}
+
+/// Label for diagnostics.
+pub fn DocumentOwner.label(r#self: DocumentOwner) -> str {
+    match r#self {
+        .Empty => "empty"
+        .Host => "host"
+        .Renderer(_) => "renderer"
+    }
+}
+
+priv struct ViewState {
+    id: ViewId
+    partition: PartitionId
+    scope: StorageScope
+    partition_generation: PartitionGeneration
+    generation: ViewGeneration
+    embed: ae.embed.Embed
+    coordinator: ae.embed.NavigationCoordinator
+    surface: SurfaceTable
+    frames: FrameTable
+    owner: DocumentOwner
+    health: ViewHealth
+    last_surface_reject: Option<SurfaceReject>
+    composition: Option<str>
+    focus: Option<HitTarget>
+    capture: bool
+    shortcuts: Vec<(str, ShortcutAction)>
+    pending: Vec<CommandId>
+    active_navigation: Option<ActiveNavigation>
+    site: str
+    url: str
+    history_html: Vec<(u64, str)>
+}
+
+/// One host process's engine.
+///
+/// Created once per host process on the UI thread. Every entry point checks
+/// the creating thread and returns `HostError.WrongThread` instead of touching
+/// state. Blood adaptation: the per-view delegate type is `D` and the clock
+/// type is `C`; `new`/`with_clock` use `PermissiveDelegate` and
+/// `MonotonicClock`/the supplied clock.
+pub struct Host<D: HostDelegate = PermissiveDelegate, C: Clock = MonotonicClock> {
+    config: HostConfig
+    owner_thread: u64
+    clock: C
+    partitions: Vec<PartitionSlot>
+    views: Vec<ViewSlot>
+    delegates: Vec<Option<D>>
+    next_partition: u32
+    next_view: u32
+    next_command: u64
+    next_request: u64
+    pending: Vec<PendingCommand>
+    settled: std.VecDeque<CommandId>
+    prompts: Vec<PromptEntry>
+    events: EventBus
+    diag: Diagnostics
+    appearance: AppearanceNotice
+    shutdown: bool
+}
+
+/// Creates a host.
+pub fn Host.new(config: HostConfig) -> Result<Host<PermissiveDelegate, MonotonicClock>, HostError> {
+    Host.with_clock(config, MonotonicClock.new())
+}
+
+/// Creates a host with an explicit clock (tests, trace replay).
+pub fn Host.with_clock<C: Clock>(
+    config: HostConfig,
+    move clock: C,
+) -> Result<Host<PermissiveDelegate, C>, HostError> {
+    let diag = Diagnostics.new(config.diagnostic_capacity, config.record_diagnostics)
+    .Ok(Host<PermissiveDelegate, C> {
+        config: config
+        owner_thread: std.perf.thread_id()
+        clock: clock
+        partitions: Vec.new<PartitionSlot>()
+        views: Vec.new<ViewSlot>()
+        delegates: Vec.new<Option<PermissiveDelegate>>()
+        next_partition: 0
+        next_view: 0
+        next_command: 0
+        next_request: 0
+        pending: Vec.new<PendingCommand>()
+        settled: std.VecDeque.new<CommandId>()
+        prompts: Vec.new<PromptEntry>()
+        events: EventBus.new(config.event_capacity)
+        diag: diag
+        appearance: AppearanceNotice.new()
+        shutdown: false
+    })
+}
+
+/// Creates a host whose views use delegate type `D`.
+pub fn Host.with_clock_and_delegate<D: HostDelegate, C: Clock>(
+    config: HostConfig,
+    move clock: C,
+    template: D,
+) -> Result<Host<D, C>, HostError> {
+    let _ = template
+    let diag = Diagnostics.new(config.diagnostic_capacity, config.record_diagnostics)
+    .Ok(Host<D, C> {
+        config: config
+        owner_thread: std.perf.thread_id()
+        clock: clock
+        partitions: Vec.new<PartitionSlot>()
+        views: Vec.new<ViewSlot>()
+        delegates: Vec.new<Option<D>>()
+        next_partition: 0
+        next_view: 0
+        next_command: 0
+        next_request: 0
+        pending: Vec.new<PendingCommand>()
+        settled: std.VecDeque.new<CommandId>()
+        prompts: Vec.new<PromptEntry>()
+        events: EventBus.new(config.event_capacity)
+        diag: diag
+        appearance: AppearanceNotice.new()
+        shutdown: false
+    })
+}
+
+// ---- thread affinity ------------------------------------------------------
+
+/// Whether the caller is on the host's owner thread.
+pub fn Host.is_owner_thread<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+) -> bool {
+    std.perf.thread_id() == r#self.owner_thread
+}
+
+priv fn Host.check_thread<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+) -> Result<(), HostError> {
+    if r#self.shutdown {
+        return .Err(HostError.Shutdown)
+    }
+    if !r#self.is_owner_thread() {
+        return .Err(HostError.WrongThread)
+    }
+    .Ok(())
+}
+
+/// Configuration.
+pub fn Host.config<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+) -> HostConfig {
+    r#self.config
+}
+
+// ---- partitions -----------------------------------------------------------
+
+/// Mints a partition. Ephemeral and persistent partitions never share a
+/// storage namespace.
+pub fn Host.partition<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    spec: ae.embed.PartitionSpec,
+) -> Result<PartitionHandle, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    r#self.next_partition = r#self.next_partition.saturating_add(1)
+    let id = PartitionId.new(r#self.next_partition)
+    let generation = PartitionGeneration.new(1)
+    let scope = if spec.persistent {
+        StorageScope.Persistent
+    } else {
+        StorageScope.Ephemeral
+    }
+    r#self.partitions.push(PartitionSlot {
+        generation: generation
+        scope: scope
+        name: spec.name.clone()
+        live: true
+    })
+    .Ok(PartitionHandle.new(id, generation, scope))
+}
+
+priv fn Host.partition_index<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    handle: PartitionHandle,
+) -> Result<u64, HostError> {
+    let raw = handle.id().raw()
+    if raw == 0 || raw.to_u64() > r#self.partitions.len() {
+        return .Err(HostError.StaleHandle {
+            used: handle.generation().raw()
+            live: 0
+        })
+    }
+    let index = raw.to_u64() - 1
+    let slot = r#self.partitions[index].clone()
+    if slot.generation != handle.generation() {
+        return .Err(HostError.StaleHandle {
+            used: handle.generation().raw()
+            live: slot.generation.raw()
+        })
+    }
+    .Ok(index)
+}
+
+/// Partition name as minted.
+pub fn Host.partition_name<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    handle: PartitionHandle,
+) -> Result<str, HostError> {
+    let index = match r#self.partition_index(handle) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.partitions[index].name.clone())
+}
+
+/// Storage scope of a partition.
+pub fn Host.partition_scope<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    handle: PartitionHandle,
+) -> Result<StorageScope, HostError> {
+    let index = match r#self.partition_index(handle) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.partitions[index].scope)
+}
+
+/// Sets the host appearance (theme accent, auto-dark, translucency).
+pub fn Host.set_appearance<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    move notice: AppearanceNotice,
+) {
+    r#self.appearance = notice
+}
+
+/// Current appearance.
+pub fn Host.appearance<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+) -> AppearanceNotice {
+    r#self.appearance.clone()
+}
+
+/// Gesture context the host would attach to an event for this view.
+pub fn Host.gesture_context<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    modifiers: Modifiers,
+    source: InputSource,
+) -> Result<GestureContext, HostError> {
+    let _ = r#self.clock.now_us()
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.gesture(modifiers, source))
+}
+
+/// Destroys a partition and revokes every view under it.
+pub fn Host.destroy_partition<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    handle: PartitionHandle,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.partition_index(handle) {
+        .Ok(value) => value
+        .Err(error) => {
+            r#self.diag.bump(OutcomeClass.Stale)
+            return .Err(error)
+        }
+    }
+    if !r#self.partitions[index].live {
+        r#self.diag.bump(OutcomeClass.Stale)
+        return .Err(HostError.StaleHandle {
+            used: handle.generation().raw()
+            live: r#self.partitions[index].generation.raw()
+        })
+    }
+    let doomed = Vec.new<ViewHandle>()
+    let at: u64 = 0
+    while at < r#self.views.len() {
+        if r#self.views[at].live && r#self.views[at].state.partition == handle.id() {
+            doomed.push(r#self.views[at].state.build_handle(ViewId.new(at.to_u32() + 1)))
+        }
+        at += 1
+    }
+    for view in doomed {
+        let _ = r#self.destroy_view(view, RevokeReason.Destroyed)
+    }
+    r#self.partitions[index].live = false
+    .Ok(())
+}
+
+// ---- views ----------------------------------------------------------------
+
+/// Creates a view in `partition`.
+pub fn Host.create_view<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    partition: PartitionHandle,
+    move delegate: Option<D>,
+) -> Result<ViewHandle, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let pindex = match r#self.partition_index(partition) {
+        .Ok(value) => value
+        .Err(error) => {
+            r#self.diag.bump(OutcomeClass.Stale)
+            return .Err(error)
+        }
+    }
+    if !r#self.partitions[pindex].live {
+        r#self.diag.bump(OutcomeClass.Stale)
+        return .Err(HostError.StaleHandle {
+            used: partition.generation().raw()
+            live: r#self.partitions[pindex].generation.raw()
+        })
+    }
+    r#self.next_view = r#self.next_view.saturating_add(1)
+    let id = ViewId.new(r#self.next_view)
+    let generation = ViewGeneration.new(1)
+    let embed = match ae.embed.Embed.empty() {
+        .Ok(value) => value
+        .Err(error) => {
+            return .Err(HostError.Engine(std.text.show(error)))
+        }
+    }
+    let state = ViewState {
+        id: id
+        partition: partition.id()
+        scope: partition.scope()
+        partition_generation: partition.generation()
+        generation: generation
+        embed: embed
+        coordinator: ae.embed.NavigationCoordinator.new(id.raw().to_u64())
+        surface: SurfaceTable.new()
+        frames: FrameTable.new(max_u8(r#self.config.max_in_flight_frames, 1))
+        owner: DocumentOwner.Empty
+        health: ViewHealth.Live
+        last_surface_reject: .None
+        composition: .None
+        focus: .None
+        capture: false
+        shortcuts: default_shortcuts()
+        pending: Vec.new<CommandId>()
+        active_navigation: .None
+        site: ""
+        url: ""
+        history_html: Vec.new<(u64, str)>()
+    }
+    r#self.views.push(ViewSlot {
+        generation: generation
+        live: true
+        revoke: .None
+        state: state
+    })
+    r#self.delegates.push(delegate)
+    let handle = ViewHandle.new(partition, id, generation)
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(handle)
+        ts_us: ts
+        kind: EventKind.View(ViewEvent.Created {
+            partition: partition.id().raw()
+        })
+        site: ""
+    }
+    r#self.push_event(event)
+    .Ok(handle)
+}
+
+/// Replaces the delegate of a view slot and mints a new generation.
+pub fn Host.replace_view<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    move delegate: Option<D>,
+) -> Result<ViewHandle, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    if r#self.views[index].state.health.lost_pid().is_some() {
+        return r#self.recover_view(view, delegate)
+    }
+    r#self.revoke_pending(view, RevokeReason.Replaced, .None)
+    let generation = ViewGeneration.new(
+        r#self.views[index].generation.raw().saturating_add(1)
+    )
+    r#self.views[index].generation = generation
+    r#self.views[index].live = true
+    r#self.views[index].state.generation = generation
+    r#self.delegates[index] = delegate
+    .Ok(view.with_generation(generation))
+}
+
+/// Destroys a view, retiring its surface, frames, prompts and commands.
+pub fn Host.destroy_view<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    reason: RevokeReason,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    r#self.revoke_pending(view, reason.clone(), .None)
+    let raw = view.view_id().raw()
+    if raw == 0 || raw.to_u64() > r#self.views.len() {
+        r#self.diag.bump(OutcomeClass.Stale)
+        return .Err(HostError.Revoked { view: view })
+    }
+    let index = raw.to_u64() - 1
+    if !r#self.views[index].live
+        || r#self.views[index].generation != view.generation()
+    {
+        r#self.diag.bump(OutcomeClass.Stale)
+        return .Err(HostError.StaleHandle {
+            used: view.generation().raw()
+            live: r#self.views[index].generation.raw()
+        })
+    }
+    r#self.views[index].live = false
+    r#self.views[index].generation = ViewGeneration.new(
+        r#self.views[index].generation.raw().saturating_add(1)
+    )
+    r#self.views[index].revoke = .Some(reason.clone())
+    let _ = r#self.views[index].state.frames.retire_all()
+    r#self.views[index].state.frames.prune()
+    r#self.views[index].state.surface.revoke()
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.View(ViewEvent.Destroyed { reason: reason.clone() })
+        site: ""
+    }
+    r#self.push_event(event)
+    .Ok(())
+}
+
+/// Whether the handle still addresses a live view.
+pub fn Host.is_live<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> bool {
+    let raw = view.view_id().raw()
+    if raw == 0 || raw.to_u64() > r#self.views.len() {
+        return false
+    }
+    let index = raw.to_u64() - 1
+    r#self.views[index].live
+        && r#self.views[index].generation == view.generation()
+}
+
+/// Current generation for a slot, live or revoked.
+pub fn Host.generation_of<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewId,
+) -> Option<ViewGeneration> {
+    let raw = view.raw()
+    if raw == 0 || raw.to_u64() > r#self.views.len() {
+        return .None
+    }
+    .Some(r#self.views[raw.to_u64() - 1].generation)
+}
+
+/// Owner of the view's document.
+pub fn Host.document_owner<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<DocumentOwner, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.owner)
+}
+
+/// Committed document identity.
+pub fn Host.committed_document<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<Option<u64>, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.committed())
+}
+
+/// Current surface generation.
+pub fn Host.surface_generation<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<SurfaceGeneration, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.surface.generation())
+}
+
+/// Current surface state.
+pub fn Host.surface_state<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<SurfaceState, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.surface.state())
+}
+
+/// Attaches a renderer process as document owner.
+pub fn Host.attach_renderer<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    pid: u32,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match r#self.views[index].state.health.lost_pid() {
+        .Some(lost) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            return .Err(HostError.RendererLost { pid: lost })
+        }
+        .None => {}
+    }
+    r#self.views[index].state.owner = DocumentOwner.Renderer(pid)
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.View(ViewEvent.RendererAttached { pid: pid })
+        site: ""
+    }
+    r#self.push_event(event)
+    .Ok(())
+}
+
+/// Detaches the renderer, returning the document to host ownership.
+pub fn Host.detach_renderer<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let pid = match r#self.views[index].state.owner {
+        .Renderer(value) => value
+        _ => 0
+    }
+    r#self.views[index].state.owner = DocumentOwner.Host
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.View(ViewEvent.RendererDetached { pid: pid })
+        site: ""
+    }
+    r#self.push_event(event)
+    .Ok(())
+}
+
+/// Health of the view's document.
+pub fn Host.health<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<ViewHealth, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.health)
+}
+
+/// Last rejected surface request, cleared by the next success.
+pub fn Host.surface_last_reject<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<Option<SurfaceReject>, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.last_surface_reject.clone())
+}
+
+/// Replaces a lost view with a fresh realm in the same slot.
+pub fn Host.recover_view<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    move delegate: Option<D>,
+) -> Result<ViewHandle, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let pid = match r#self.views[index].state.health.lost_pid() {
+        .Some(value) => value
+        .None => return .Err(HostError.NotLost)
+    }
+    r#self.revoke_pending(view, RevokeReason.RendererRestart, .Some(pid))
+    let embed = match ae.embed.Embed.empty() {
+        .Ok(value) => value
+        .Err(error) => {
+            return .Err(HostError.Engine(std.text.show(error)))
+        }
+    }
+    let generation = ViewGeneration.new(
+        r#self.views[index].generation.raw().saturating_add(1)
+    )
+    r#self.views[index].generation = generation
+    let view_id = r#self.views[index].state.id
+    let frame_limit = r#self.views[index].state.frames.limit()
+    let frame_epoch = r#self.views[index].state.frames.epoch()
+    r#self.views[index].state.generation = generation
+    r#self.views[index].state.embed = embed
+    r#self.views[index].state.coordinator =
+        ae.embed.NavigationCoordinator.new(view_id.raw().to_u64())
+    r#self.views[index].state.owner = DocumentOwner.Empty
+    r#self.views[index].state.health = ViewHealth.Live
+    r#self.views[index].state.focus = .None
+    r#self.views[index].state.capture = false
+    r#self.views[index].state.composition = .None
+    r#self.views[index].state.active_navigation = .None
+    r#self.views[index].state.history_html.clear()
+    let next_frames = FrameTable.next_epoch(frame_limit, frame_epoch)
+    r#self.views[index].state.frames = next_frames
+    r#self.views[index].state.pending.clear()
+    r#self.views[index].state.last_surface_reject = .None
+    let suspended = r#self.views[index].state.surface.state()
+        == SurfaceState.Suspended
+    let descriptor = r#self.views[index].state.surface.descriptor()
+    let surface_gen = match descriptor {
+        .Some(desc) => match r#self.views[index].state.surface.rebind(desc, suspended) {
+            .Ok(gen) => gen
+            .Err(_) => SurfaceGeneration.new(0)
+        }
+        .None => SurfaceGeneration.new(0)
+    }
+    match delegate {
+        .Some(value) => {
+            r#self.delegates[index] = .Some(value)
+        }
+        .None => {}
+    }
+    let handle = view.with_generation(generation)
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(handle)
+        ts_us: ts
+        kind: EventKind.View(ViewEvent.Recovered {
+            pid: pid
+            surface: surface_gen
+        })
+        site: ""
+    }
+    r#self.push_event(event)
+    .Ok(handle)
+}
+
+/// Reports a renderer loss: retires frames, cancels pending work, marks the
+/// view `ViewHealth.RendererLost`, and asks the delegate.
+pub fn Host.report_renderer_loss<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    pid: u32,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    r#self.revoke_pending(view, RevokeReason.RendererRestart, .Some(pid))
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    r#self.report_crash_at(index, view, pid)
+    .Ok(())
+}
+
+priv fn Host.report_crash_at<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+    view: ViewHandle,
+    pid: u32,
+) {
+    if r#self.views[index].state.health.lost_pid().is_some() {
+        return
+    }
+    let ts = r#self.clock.now_us()
+    let report = CrashReport {
+        view: view
+        pid: pid
+        reason: RevokeReason.RendererRestart
+        ts_us: ts
+    }
+    match r#self.delegates[index] {
+        .Some(delegate) => delegate.on_crash(report)
+        .None => {}
+    }
+    r#self.views[index].state.owner = DocumentOwner.Empty
+    let held_bytes = r#self.views[index].state.frames.bytes_in_flight()
+    let retired = r#self.views[index].state.frames.retire_all()
+    r#self.views[index].state.frames.prune()
+    let generation = r#self.views[index]
+        .state
+        .coordinator
+        .navigation_generation()
+    r#self.views[index].state.health = ViewHealth.RendererLost(LossState {
+        pid: pid
+        since_us: ts
+        navigation_generation: generation
+    })
+    r#self.views[index].state.focus = .None
+    let had_capture = r#self.views[index].state.capture
+    r#self.views[index].state.capture = false
+    let had_composition = r#self.views[index].state.composition.is_some()
+    r#self.views[index].state.composition = .None
+    let ts2 = r#self.clock.now_us()
+    let retired_event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts2
+        kind: EventKind.Frame(FrameEvent.Retired {
+            count: retired
+            reason: RevokeReason.RendererRestart
+            bytes: held_bytes
+        })
+        site: ""
+    }
+    r#self.push_event(retired_event)
+    if had_capture {
+        let event = Event {
+            serial: 0
+            correlation: Correlation.of_view(view)
+            ts_us: ts2
+            kind: EventKind.Input(InputRecord.CaptureReleased)
+            site: ""
+        }
+        r#self.push_event(event)
+    }
+    if had_composition {
+        let event = Event {
+            serial: 0
+            correlation: Correlation.of_view(view)
+            ts_us: ts2
+            kind: EventKind.Input(InputRecord.CompositionCancelled {
+                reason: "renderer_loss"
+            })
+            site: ""
+        }
+        r#self.push_event(event)
+    }
+    let ts3 = r#self.clock.now_us()
+    let lost_event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts3
+        kind: EventKind.View(ViewEvent.RenderLost { pid: pid })
+        site: ""
+    }
+    r#self.push_event(lost_event)
+}
+
+priv fn Host.push_event<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    move event_in: Event,
+) {
+    let event = event_in
+    event.serial = r#self.events.next_serial
+    r#self.events.next_serial = r#self.events.next_serial.saturating_add(1)
+    r#self.diag.count_event()
+    let cap = if r#self.events.capacity < 1 { 1 } else { r#self.events.capacity }
+    if r#self.events.queue.len() >= cap {
+        let _ = r#self.events.queue.pop_front()
+        r#self.diag.bump(OutcomeClass.DroppedMessage)
+    }
+    r#self.events.queue.push_back(move event)
+}
+
+priv fn max_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+// ---- surfaces -------------------------------------------------------------
+
+/// Binds a surface.
+pub fn Host.bind_surface<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    descriptor: SurfaceDescriptor,
+) -> Result<SurfaceGeneration, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let generation = match r#self.views[index].state.surface.bind(descriptor) {
+        .Ok(gen) => {
+            r#self.views[index].state.last_surface_reject = .None
+            gen
+        }
+        .Err(reject) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            r#self.views[index].state.last_surface_reject = .Some(reject.clone())
+            return .Err(HostError.Surface(reject))
+        }
+    }
+    r#self.views[index].state.frames.reset_sequence()
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Surface(SurfaceEvent.Bound {
+            generation: generation
+            extent: descriptor.pixel_extent
+            scale_milli: scale_milli(descriptor.device_scale)
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(event)
+    .Ok(generation)
+}
+
+/// Resizes the bound surface.
+pub fn Host.resize_surface<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    descriptor: SurfaceDescriptor,
+) -> Result<SurfaceGeneration, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let generation = match r#self.views[index].state.surface.resize(descriptor) {
+        .Ok(gen) => {
+            r#self.views[index].state.last_surface_reject = .None
+            gen
+        }
+        .Err(reject) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            r#self.views[index].state.last_surface_reject = .Some(reject.clone())
+            return .Err(HostError.Surface(reject))
+        }
+    }
+    r#self.views[index].state.frames.reset_sequence()
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Surface(SurfaceEvent.Resized {
+            generation: generation
+            extent: descriptor.pixel_extent
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(event)
+    .Ok(generation)
+}
+
+/// Suspends the surface.
+pub fn Host.suspend_surface<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match r#self.views[index].state.surface.suspend() {
+        .Ok(()) => {}
+        .Err(reject) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            r#self.views[index].state.last_surface_reject = .Some(reject.clone())
+            return .Err(HostError.Surface(reject))
+        }
+    }
+    r#self.views[index].state.last_surface_reject = .None
+    let held = r#self.views[index].state.frames.bytes_in_flight()
+    let retired = r#self.views[index].state.frames.retire_all()
+    let ts = r#self.clock.now_us()
+    let retired_event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Frame(FrameEvent.Retired {
+            count: retired
+            reason: RevokeReason.Cancelled("suspend")
+            bytes: held
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(retired_event)
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Surface(SurfaceEvent.Suspended)
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(event)
+    .Ok(())
+}
+
+/// Reattaches a suspended surface.
+pub fn Host.reattach_surface<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    descriptor: SurfaceDescriptor,
+) -> Result<SurfaceGeneration, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let generation = match r#self.views[index].state.surface.reattach(descriptor) {
+        .Ok(gen) => {
+            r#self.views[index].state.last_surface_reject = .None
+            gen
+        }
+        .Err(reject) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            r#self.views[index].state.last_surface_reject = .Some(reject.clone())
+            return .Err(HostError.Surface(reject))
+        }
+    }
+    r#self.views[index].state.frames.reset_sequence()
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Surface(SurfaceEvent.Reattached {
+            generation: generation
+            extent: descriptor.pixel_extent
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(event)
+    .Ok(generation)
+}
+
+/// Detaches the surface.
+pub fn Host.detach_surface<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match r#self.views[index].state.surface.detach() {
+        .Ok(()) => {}
+        .Err(reject) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            r#self.views[index].state.last_surface_reject = .Some(reject.clone())
+            return .Err(HostError.Surface(reject))
+        }
+    }
+    r#self.views[index].state.last_surface_reject = .None
+    let held = r#self.views[index].state.frames.bytes_in_flight()
+    let retired = r#self.views[index].state.frames.retire_all()
+    let ts = r#self.clock.now_us()
+    let retired_event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Frame(FrameEvent.Retired {
+            count: retired
+            reason: RevokeReason.Cancelled("detach")
+            bytes: held
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(retired_event)
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Surface(SurfaceEvent.Detached)
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(event)
+    .Ok(())
+}
+
+// ---- commands / navigation ------------------------------------------------
+
+/// Starts a navigation.
+pub fn Host.navigate<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    request: NavigateRequest,
+    html: Option<str>,
+) -> Result<CommandId, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    match r#self.require_view(view) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let command = r#self.mint_command()
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match r#self.views[index].state.active_navigation {
+        .Some(previous) => {
+            r#self.settle(previous.command, NavigationOutcome.Superseded)
+        }
+        .None => {}
+    }
+    r#self.views[index].state.pending.push(command)
+    let result = r#self.navigate_at(index, view, command, request, html)
+    r#self.pending.push(PendingCommand.new(
+        view,
+        CommandKind.Navigation,
+        command,
+    ))
+    match result {
+        .Ok(NavResult.Committed { document, empty }) => {
+            r#self.views[index].state.active_navigation = .Some(ActiveNavigation {
+                command: command
+                navigation: NavigationId.new(document)
+                empty: empty
+            })
+            .Ok(command)
+        }
+        .Ok(NavResult.Settled(outcome)) => {
+            r#self.settle(command, outcome)
+            .Ok(command)
+        }
+        .Err(error) => {
+            let outcome = NavigationOutcome.Failed {
+                label: error.label()
+                detail: std.text.show(error)
+            }
+            r#self.settle(command, outcome)
+            .Err(error)
+        }
+    }
+}
+
+priv fn Host.navigate_at<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+    view: ViewHandle,
+    command: CommandId,
+    request: NavigateRequest,
+    html: Option<str>,
+) -> Result<NavResult, HostError> {
+    if r#self.views[index].state.health.lost_pid() is .Some(pid) {
+        r#self.diag.bump(OutcomeClass.Error)
+        return .Err(HostError.RendererLost { pid: pid })
+    }
+    if r#self.views[index].state.owner is .Renderer(pid) {
+        r#self.diag.bump(OutcomeClass.Error)
+        return .Err(HostError.OwnedByRenderer { pid: pid })
+    }
+    let same_document = request.same_document
+        || fragment_only(r#self.views[index].state.url, request.url)
+    let redacted = redact_url(request.url)
+    let verdict = r#self.ask_navigate(index, request.clone())
+    let ts = r#self.clock.now_us()
+    if verdict == NavigationDecision.Cancel {
+        let navigation = NavigationId.new(
+            r#self.views[index].state.coordinator.navigation_generation()
+        )
+        let event = Event {
+            serial: 0
+            correlation: Correlation.of_view(view).with_command(command)
+            ts_us: ts
+            kind: EventKind.Navigation(NavigationRecord {
+                command: command
+                navigation: navigation
+                document: .None
+                step: NavigationStep.Started {
+                    same_document: same_document
+                    url_redacted: redacted
+                    renderer_pid: renderer_pid(r#self.views[index].state.owner)
+                }
+            })
+            site: r#self.views[index].state.site.clone()
+        }
+        r#self.push_event(event)
+        return .Ok(NavResult.Settled(NavigationOutcome.Cancelled {
+            reason: RevokeReason.Cancelled("delegate")
+        }))
+    }
+    let token = match r#self.views[index].state.coordinator.begin(
+        request.url,
+        ae.embed.NavigationMethod.Get,
+    ) {
+        .Ok(value) => value
+        .Err(_) => {
+            let navigation = NavigationId.new(
+                r#self.views[index].state.coordinator.navigation_generation()
+            )
+            let event = Event {
+                serial: 0
+                correlation: Correlation.of_view(view).with_command(command)
+                ts_us: ts
+                kind: EventKind.Navigation(NavigationRecord {
+                    command: command
+                    navigation: navigation
+                    document: .None
+                    step: NavigationStep.Started {
+                        same_document: same_document
+                        url_redacted: redacted.clone()
+                        renderer_pid: renderer_pid(r#self.views[index].state.owner)
+                    }
+                })
+                site: ""
+            }
+            r#self.push_event(event)
+            return .Ok(NavResult.Settled(NavigationOutcome.Closed))
+        }
+    }
+    let navigation = NavigationId.new(token.navigation_generation)
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view).with_command(command)
+        ts_us: ts
+        kind: EventKind.Navigation(NavigationRecord {
+            command: command
+            navigation: navigation
+            document: .None
+            step: NavigationStep.Started {
+                same_document: same_document
+                url_redacted: redacted.clone()
+                renderer_pid: renderer_pid(r#self.views[index].state.owner)
+            }
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(event)
+    r#self.diag.count_navigation()
+    if same_document {
+        let document = r#self.views[index].state.committed() ?? 0
+        let _ = r#self.views[index].state.coordinator.accept_stage(
+            token,
+            ae.embed.NavigationStage.Parsed,
+            request.url,
+        )
+        r#self.views[index].state.url = request.url.clone()
+        r#self.views[index].state.site = site_of(request.url)
+        let _ = r#self.views[index].state.embed.set_url_base(request.url)
+        match ae.url.Url.parse(request.url) {
+            .Ok(parsed) => {
+                let _ = r#self.views[index].state.embed.set_document_url_live(parsed)
+            }
+            .Err(_) => {}
+        }
+        let ts2 = r#self.clock.now_us()
+        let same_event = Event {
+            serial: 0
+            correlation: Correlation.of_view(view).with_command(command)
+            ts_us: ts2
+            kind: EventKind.Navigation(NavigationRecord {
+                command: command
+                navigation: navigation
+                document: .Some(document)
+                step: NavigationStep.SameDocument { url_redacted: redacted }
+            })
+            site: r#self.views[index].state.site.clone()
+        }
+        r#self.push_event(same_event)
+        return .Ok(NavResult.Settled(NavigationOutcome.CommittedOnly))
+    }
+    let empty = true
+    if html is .Some(value) {
+        empty = false
+        match r#self.views[index].state.embed.load_html(value) {
+            .Ok(()) => {}
+            .Err(error) => {
+                return .Err(HostError.Engine(std.text.show(error)))
+            }
+        }
+        match ae.url.Url.parse(request.url) {
+            .Ok(parsed) => {
+                let _ = r#self.views[index].state.embed.set_document_url_live(parsed)
+            }
+            .Err(_) => {}
+        }
+        let _ = r#self.views[index].state.embed.set_url_base(request.url)
+    }
+    let committed = match r#self.views[index].state.coordinator.commit(
+        token,
+        request.url,
+        200,
+        ae.embed.NavigationMethod.Get,
+    ) {
+        .Ok(value) => value
+        .Err(_) => {
+            return .Ok(NavResult.Settled(NavigationOutcome.Failed {
+                label: "commit"
+                detail: "commit rejected"
+            }))
+        }
+    }
+    r#self.views[index].state.owner = DocumentOwner.Host
+    r#self.views[index].state.focus = .None
+    r#self.views[index].state.capture = false
+    let _ = r#self.views[index].state.frames.retire_all()
+    r#self.views[index].state.frames.reset_sequence()
+    r#self.views[index].state.url = request.url.clone()
+    r#self.views[index].state.site = site_of(request.url)
+    if html is .Some(value) {
+        r#self.views[index].state.history_html.push((
+            committed.history_index,
+            value.clone()
+        ))
+    }
+    let ts2 = r#self.clock.now_us()
+    let committed_event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view).with_command(command)
+        ts_us: ts2
+        kind: EventKind.Navigation(NavigationRecord {
+            command: command
+            navigation: navigation
+            document: .Some(committed.document_id)
+            step: NavigationStep.Committed {
+                document: committed.document_id
+                url_redacted: redacted
+                empty: empty
+            }
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(committed_event)
+    .Ok(NavResult.Committed {
+        document: committed.document_id
+        empty: empty
+    })
+}
+
+priv fn Host.ask_navigate<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+    request: NavigateRequest,
+) -> NavigationDecision {
+    match r#self.delegates[index] {
+        .Some(delegate) => delegate.on_navigate(request)
+        .None => NavigationDecision.Allow
+    }
+}
+
+/// Navigates and runs the committed document's scripts in one call.
+pub fn Host.navigate_with_scripts<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    request: NavigateRequest,
+    html: str,
+    resolve: (str) -> Option<str>,
+) -> Result<(CommandId, ae.embed.ScriptRunReport), HostError> {
+    let command = match r#self.navigate(view, request, .Some(html.clone())) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let report = match r#self.run_scripts(view, resolve) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok((command, report))
+}
+
+/// Goes back one history entry.
+pub fn Host.back<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<CommandId, HostError> {
+    r#self.traverse(view, Traversal.Back)
+}
+
+/// Goes forward one history entry.
+pub fn Host.forward<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<CommandId, HostError> {
+    r#self.traverse(view, Traversal.Forward)
+}
+
+/// Reloads the current document.
+pub fn Host.reload<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<CommandId, HostError> {
+    r#self.traverse(view, Traversal.Reload)
+}
+
+priv fn Host.traverse<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    traversal: Traversal,
+) -> Result<CommandId, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    match r#self.require_view(view) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let command = r#self.mint_command()
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match r#self.views[index].state.active_navigation {
+        .Some(previous) => {
+            r#self.settle(previous.command, NavigationOutcome.Superseded)
+        }
+        .None => {}
+    }
+    r#self.views[index].state.pending.push(command)
+    let result = r#self.traverse_at(index, view, command, traversal)
+    r#self.pending.push(PendingCommand.new(
+        view,
+        CommandKind.Navigation,
+        command,
+    ))
+    match result {
+        .Ok(NavResult.Committed { document, empty }) => {
+            r#self.views[index].state.active_navigation = .Some(ActiveNavigation {
+                command: command
+                navigation: NavigationId.new(document)
+                empty: empty
+            })
+            .Ok(command)
+        }
+        .Ok(NavResult.Settled(outcome)) => {
+            r#self.settle(command, outcome)
+            .Ok(command)
+        }
+        .Err(error) => {
+            let outcome = NavigationOutcome.Failed {
+                label: error.label()
+                detail: std.text.show(error)
+            }
+            r#self.settle(command, outcome)
+            .Err(error)
+        }
+    }
+}
+
+priv fn Host.traverse_at<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+    view: ViewHandle,
+    command: CommandId,
+    traversal: Traversal,
+) -> Result<NavResult, HostError> {
+    if r#self.views[index].state.health.lost_pid() is .Some(pid) {
+        r#self.diag.bump(OutcomeClass.Error)
+        return .Err(HostError.RendererLost { pid: pid })
+    }
+    if r#self.views[index].state.owner is .Renderer(pid) {
+        r#self.diag.bump(OutcomeClass.Error)
+        return .Err(HostError.OwnedByRenderer { pid: pid })
+    }
+    let generation = r#self.views[index]
+        .state
+        .coordinator
+        .navigation_generation()
+    let navigation = NavigationId.new(generation)
+    let ts = r#self.clock.now_us()
+    let started_event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view).with_command(command)
+        ts_us: ts
+        kind: EventKind.Navigation(NavigationRecord {
+            command: command
+            navigation: navigation
+            document: .None
+            step: NavigationStep.Started {
+                same_document: false
+                url_redacted: redact_url(r#self.views[index].state.url)
+                renderer_pid: renderer_pid(r#self.views[index].state.owner)
+            }
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(started_event)
+    if traversal == Traversal.Reload {
+        let current = r#self.views[index].state.coordinator.history_index()
+        let has_body = false
+        match current {
+            .Some(history_index) => {
+                if history_body(r#self.views[index].state.history_html, history_index) is .Some(_) {
+                    has_body = true
+                }
+            }
+            .None => {}
+        }
+        if !has_body {
+            return .Err(Traversal.Reload.exhausted())
+        }
+    }
+    let target = match r#self.views[index].state.coordinator.traverse_history(traversal.delta()) {
+        .Ok(.Some(value)) => value
+        .Ok(.None) => return .Err(traversal.exhausted())
+        .Err(_) => return .Ok(NavResult.Settled(NavigationOutcome.Closed))
+    }
+    let html = history_body(
+        r#self.views[index].state.history_html,
+        target.history_index,
+    )
+    if html is .None && traversal == Traversal.Reload {
+        return .Err(Traversal.Reload.exhausted())
+    }
+    if html is .Some(value) {
+        match r#self.views[index].state.embed.load_html(value) {
+            .Ok(()) => {}
+            .Err(error) => {
+                return .Err(HostError.Engine(std.text.show(error)))
+            }
+        }
+        match ae.url.Url.parse(target.final_url) {
+            .Ok(parsed) => {
+                let _ = r#self.views[index].state.embed.set_document_url_live(parsed)
+            }
+            .Err(_) => {}
+        }
+        let _ = r#self.views[index].state.embed.set_url_base(target.final_url)
+    }
+    r#self.views[index].state.owner = DocumentOwner.Host
+    r#self.views[index].state.focus = .None
+    r#self.views[index].state.capture = false
+    let _ = r#self.views[index].state.frames.retire_all()
+    r#self.views[index].state.frames.reset_sequence()
+    r#self.views[index].state.url = target.final_url.clone()
+    r#self.views[index].state.site = site_of(target.final_url)
+    let ts2 = r#self.clock.now_us()
+    let committed_event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view).with_command(command)
+        ts_us: ts2
+        kind: EventKind.Navigation(NavigationRecord {
+            command: command
+            navigation: navigation
+            document: .Some(target.document_id)
+            step: NavigationStep.Committed {
+                document: target.document_id
+                url_redacted: redact_url(target.final_url)
+                empty: html is .None
+            }
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(committed_event)
+    .Ok(NavResult.Committed {
+        document: target.document_id
+        empty: html is .None
+    })
+}
+
+/// Closes a view: same as destroying it with `RevokeReason.Closed`.
+pub fn Host.close_view<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<(), HostError> {
+    r#self.destroy_view(view, RevokeReason.Closed)
+}
+
+/// Finds a hit target by accessible name.
+pub fn Host.find_target<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+    name: str,
+) -> Result<Option<HitTarget>, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.find_target(name))
+}
+
+/// Accessible names of the committed document.
+pub fn Host.accessible_names<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<Vec<str>, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.embed.accessible_names())
+}
+
+/// Accessible nodes with live targets, flattened in tree order, for a
+/// platform accessibility bridge.
+pub fn Host.accessible_handles<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<Vec<AccessibleHandle>, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.accessible_handles())
+}
+
+/// Asks the engine what frame the producer should make next.
+pub fn Host.frame_request<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<FrameRequest, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    r#self.views[index].state.frame_request()
+}
+
+/// Submits the frame described by `request` with `bytes`, using the request's
+/// full damage rectangle.
+pub fn Host.submit_requested_frame<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    request: FrameRequest,
+    bytes: [u8],
+) -> Result<SubmitOutcome, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let required = request.required_len()
+    if bytes.len() != required {
+        r#self.diag.bump(OutcomeClass.Error)
+        return .Err(HostError.Frame(FrameReject.LengthMismatch {
+            length: bytes.len()
+            required: required
+        }))
+    }
+    let damage = Vec.new<DamageRect>()
+    damage.push(request.damage)
+    let desc = request.describe(bytes).damage(damage.view_of())
+    r#self.submit_frame(view, desc)
+}
+
+/// Evaluates `source` and returns the value without event polling.
+pub fn Host.evaluate_now<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    source: str,
+) -> Result<str, HostError> {
+    let command = match r#self.evaluate(view, source) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let queued = r#self.events.events()
+    for event in queued {
+        match event.kind {
+            .Page(page) => {
+                match page {
+                    .Evaluated { command: id, value, truncated } => {
+                        if id == command {
+                            if truncated {
+                                let out = value.clone()
+                                out.push("...")
+                                return .Ok(out)
+                            }
+                            return .Ok(value.clone())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    .Err(HostError.Engine("evaluation result was not retained"))
+}
+
+/// Runs the committed document's scripts.
+pub fn Host.run_scripts<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    resolve: (str) -> Option<str>,
+) -> Result<ae.embed.ScriptRunReport, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    if r#self.views[index].state.health.lost_pid() is .Some(pid) {
+        return .Err(HostError.RendererLost { pid: pid })
+    }
+    match r#self.views[index].state.embed.run_document_scripts(resolve) {
+        .Ok(report) => .Ok(report)
+        .Err(error) => .Err(HostError.Engine(std.text.show(error)))
+    }
+}
+
+/// Evaluates `source` in the view.
+pub fn Host.evaluate<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    source: str,
+) -> Result<CommandId, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    match r#self.require_view(view) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let command = r#self.mint_command()
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    r#self.views[index].state.pending.push(command)
+    let result = r#self.evaluate_at(index, view, command, source)
+    remove_command(mut r#self.views[index].state.pending, command)
+    r#self.pending.push(PendingCommand.new(
+        view,
+        CommandKind.Evaluate,
+        command,
+    ))
+    match result {
+        .Ok(()) => {
+            r#self.settle_ok(command, .None)
+            .Ok(command)
+        }
+        .Err(error) => {
+            r#self.settle_err(command, error.clone())
+            .Err(error)
+        }
+    }
+}
+
+priv fn Host.evaluate_at<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+    view: ViewHandle,
+    command: CommandId,
+    source: str,
+) -> Result<(), HostError> {
+    match r#self.views[index].state.health.lost_pid() {
+        .Some(pid) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            return .Err(HostError.RendererLost { pid: pid })
+        }
+        .None => {}
+    }
+    if r#self.views[index].state.owner is .Renderer(pid) {
+        r#self.diag.bump(OutcomeClass.Error)
+        return .Err(HostError.OwnedByRenderer { pid: pid })
+    }
+    match r#self.views[index].state.embed.eval_js(source) {
+        .Ok(value) => {
+            let total = char_count(value)
+            let truncated = total > MAX_VALUE_CHARS
+            let shown = if truncated {
+                take_chars(value, MAX_VALUE_CHARS)
+            } else {
+                value.clone()
+            }
+            let ts = r#self.clock.now_us()
+            let event = Event {
+                serial: 0
+                correlation: Correlation.of_view(view).with_command(command)
+                ts_us: ts
+                kind: EventKind.Page(PageEvent.Evaluated {
+                    command: command
+                    value: shown
+                    truncated: truncated
+                })
+                site: r#self.views[index].state.site.clone()
+            }
+            r#self.push_event(event)
+            .Ok(())
+        }
+        .Err(error) => {
+            let text = std.text.show(error)
+            let deadline = text.contains("deadline")
+            let ts = r#self.clock.now_us()
+            if deadline {
+                let event = Event {
+                    serial: 0
+                    correlation: Correlation.of_view(view).with_command(command)
+                    ts_us: ts
+                    kind: EventKind.Page(PageEvent.DeadlineExited {
+                        command: command
+                        budget_ms: 8_000
+                    })
+                    site: r#self.views[index].state.site.clone()
+                }
+                r#self.push_event(event)
+                let correlation = Correlation.of_view(view)
+                    .with_command(command)
+                r#self.diag.record(
+                    ts,
+                    correlation,
+                    r#self.views[index].state.site,
+                    .None,
+                    OutcomeClass.DeadlineExit,
+                    "evaluate",
+                )
+            }
+            .Err(HostError.Engine(text))
+        }
+    }
+}
+
+/// Runs timers and animation frames at `now_ms`.
+pub fn Host.tick<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    now_ms: i64,
+) -> Result<TickOutcome, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    match r#self.require_view(view) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let command = r#self.mint_command()
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    r#self.views[index].state.pending.push(command)
+    let result = r#self.tick_at(index, view, now_ms)
+    remove_command(mut r#self.views[index].state.pending, command)
+    r#self.pending.push(PendingCommand.new(
+        view,
+        CommandKind.Tick,
+        command,
+    ))
+    match result {
+        .Ok(ran) => {
+            r#self.settle_ok(command, .Some(ran))
+            .Ok(TickOutcome { command: command, ran: ran })
+        }
+        .Err(error) => {
+            r#self.settle_err(command, error.clone())
+            .Err(error)
+        }
+    }
+}
+
+priv fn Host.tick_at<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+    view: ViewHandle,
+    now_ms: i64,
+) -> Result<bool, HostError> {
+    match r#self.views[index].state.health.lost_pid() {
+        .Some(pid) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            return .Err(HostError.RendererLost { pid: pid })
+        }
+        .None => {}
+    }
+    if r#self.views[index].state.owner is .Renderer(pid) {
+        r#self.diag.bump(OutcomeClass.Error)
+        return .Err(HostError.OwnedByRenderer { pid: pid })
+    }
+    let _ = view
+    match r#self.views[index].state.embed.tick(now_ms) {
+        .Ok(ran) => .Ok(ran)
+        .Err(error) => .Err(HostError.Engine(std.text.show(error)))
+    }
+}
+
+/// Settles `command` explicitly. Used by the renderer path and by hosts that
+/// complete asynchronously.
+pub fn Host.complete_command<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    command: CommandId,
+    outcome: NavigationOutcome,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    if !has_pending_command(r#self.pending, command) {
+        if settled_contains(r#self.settled, command) {
+            r#self.diag.bump(OutcomeClass.Stale)
+            return .Err(HostError.AlreadySettled { command: command })
+        }
+        return .Err(HostError.UnknownCommand { command: command })
+    }
+    r#self.settle(command, outcome)
+    .Ok(())
+}
+
+/// Cancels a pending command.
+pub fn Host.cancel_command<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    command: CommandId,
+    reason: RevokeReason,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    if !has_pending_command(r#self.pending, command) {
+        return .Err(HostError.UnknownCommand { command: command })
+    }
+    r#self.settle(command, NavigationOutcome.Cancelled { reason: reason.clone() })
+    .Ok(())
+}
+
+/// Pending commands for a view, oldest first.
+pub fn Host.pending_commands<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Vec<CommandId> {
+    let raw = view.view_id().raw()
+    if raw == 0 || raw.to_u64() > r#self.views.len() {
+        return Vec.new<CommandId>()
+    }
+    let index = raw.to_u64() - 1
+    if !r#self.views[index].live
+        || r#self.views[index].generation != view.generation()
+    {
+        return Vec.new<CommandId>()
+    }
+    r#self.views[index].state.pending.clone()
+}
+
+// ---- frames ---------------------------------------------------------------
+
+/// Submits a frame.
+pub fn Host.submit_frame<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    desc: FrameDesc,
+) -> Result<SubmitOutcome, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let triplet = r#self.views[index].state.binding_triplet()
+    let committed = r#self.views[index].state.committed()
+    let lost = r#self.views[index].state.health.lost_pid()
+    let validated = r#self.views[index]
+        .state
+        .frames
+        .validate(desc.clone(), triplet, committed, lost)
+    if validated is .Err(reject) {
+        let stale = reject.is_stale()
+        let class = if stale {
+            OutcomeClass.Stale
+        } else {
+            OutcomeClass.Error
+        }
+        r#self.diag.bump(class)
+        let ts = r#self.clock.now_us()
+        let correlation = Correlation.of_view(view)
+        let site = r#self.views[index].state.site.clone()
+        r#self.diag.record(
+            ts,
+            correlation,
+            site,
+            renderer_pid(r#self.views[index].state.owner),
+            class,
+            std.text.show(reject),
+        )
+        let event = Event {
+            serial: 0
+            correlation: correlation
+            ts_us: ts
+            kind: EventKind.Frame(FrameEvent.Rejected {
+                surface: desc.surface_generation()
+                reject: reject.clone()
+            })
+            site: site
+        }
+        r#self.push_event(event)
+        return .Err(HostError.Frame(reject))
+    }
+    let outcome = match r#self.views[index].state.frames.push(view, desc.clone()) {
+        .Ok(value) => value
+        .Err(reject) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            return .Err(HostError.Frame(reject))
+        }
+    }
+    let ts = r#self.clock.now_us()
+    match outcome {
+        .Accepted(lease) => {
+            let event = Event {
+                serial: 0
+                correlation: Correlation.of_view(view)
+                    .with_document(desc.document())
+                ts_us: ts
+                kind: EventKind.Frame(FrameEvent.Accepted {
+                    id: lease.frame()
+                    document: desc.document()
+                    damage: desc.damage_rects().len()
+                    bytes: lease.bytes()
+                })
+                site: r#self.views[index].state.site.clone()
+            }
+            r#self.push_event(event)
+            r#self.diag.count_frame()
+            .Ok(SubmitOutcome.Accepted(lease))
+        }
+        .Coalesced { into, damage } => {
+            let event = Event {
+                serial: 0
+                correlation: Correlation.of_view(view)
+                    .with_document(desc.document())
+                ts_us: ts
+                kind: EventKind.Frame(FrameEvent.Coalesced {
+                    into: into
+                    damage: damage
+                })
+                site: r#self.views[index].state.site.clone()
+            }
+            r#self.push_event(event)
+            r#self.diag.bump(OutcomeClass.Coalesced)
+            r#self.diag.count_frame()
+            .Ok(SubmitOutcome.Coalesced { into: into, damage: damage })
+        }
+    }
+}
+
+/// Marks a frame presented. The first presented frame of a document settles
+/// its navigation as painted.
+pub fn Host.present_frame<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    frame: FrameId,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match r#self.views[index].state.health.lost_pid() {
+        .Some(pid) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            return .Err(HostError.RendererLost { pid: pid })
+        }
+        .None => {}
+    }
+    let record = match r#self.views[index].state.frames.get(frame) {
+        .Some(value) => value
+        .None => {
+            r#self.diag.bump(OutcomeClass.Stale)
+            let committed = r#self.views[index].state.committed()
+            return .Err(HostError.Frame(FrameReject.StaleDocument {
+                document: 0
+                committed: committed
+            }))
+        }
+    }
+    let document = record.document()
+    let surface = record.surface_generation()
+    let committed = r#self.views[index].state.committed()
+    if committed != .Some(document) {
+        r#self.diag.bump(OutcomeClass.Stale)
+        return .Err(HostError.Frame(FrameReject.StaleDocument {
+            document: document
+            committed: committed
+        }))
+    }
+    let live_surface = r#self.views[index].state.surface.generation()
+    if live_surface != surface {
+        r#self.diag.bump(OutcomeClass.Stale)
+        return .Err(HostError.Frame(FrameReject.StaleSurface {
+            used: surface
+            live: .Some(live_surface)
+        }))
+    }
+    let life = r#self.views[index].state.frames.presented(frame)
+    let settle_active = false
+    if life == .Some(FrameLife.InFlight) || life == .Some(FrameLife.Presented) {
+        let presented_count = r#self.diag.counters().presented
+        let presentation_raw = max_u64(presented_count.saturating_add(1), frame.raw())
+        let presentation = PresentationId.new(presentation_raw)
+        let ts = r#self.clock.now_us()
+        let correlation = Correlation.of_view(view)
+            .with_document(document)
+            .with_frame(frame)
+            .with_presentation(presentation)
+        let event = Event {
+            serial: 0
+            correlation: correlation
+            ts_us: ts
+            kind: EventKind.Frame(FrameEvent.Presented {
+                id: frame
+                presentation: presentation
+            })
+            site: r#self.views[index].state.site.clone()
+        }
+        r#self.push_event(event)
+        if !r#self.views[index]
+            .state
+            .coordinator
+            .has_first_visible_paint()
+        {
+            let recorded = r#self.views[index]
+                .state
+                .coordinator
+                .record_first_visible_paint(document, frame.raw())
+            if recorded is .Ok(_) {
+                let generation = r#self.views[index]
+                    .state
+                    .coordinator
+                    .navigation_generation()
+                let command = CommandId.new(generation)
+                let paint_event = Event {
+                    serial: 0
+                    correlation: Correlation.of_view(view)
+                        .with_document(document)
+                    ts_us: ts
+                    kind: EventKind.Navigation(NavigationRecord {
+                        command: command
+                        navigation: NavigationId.new(generation)
+                        document: .Some(document)
+                        step: NavigationStep.FirstPaint { frame: frame }
+                    })
+                    site: r#self.views[index].state.site.clone()
+                }
+                r#self.push_event(paint_event)
+            }
+        }
+        let first = r#self.views[index]
+            .state
+            .coordinator
+            .has_first_visible_paint()
+        r#self.diag.count_presented()
+        if first {
+            match r#self.views[index].state.active_navigation {
+                .Some(active) => {
+                    if active.command.raw() > 0 {
+                        if active.document_matches(document)
+                            || active.navigation.raw() == document
+                        {
+                            settle_active = true
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if settle_active {
+        // The active navigation settles only when this frame is its first
+        // paint. The caller's active navigation is tracked by the view state.
+        let active = r#self.views[index].state.active_navigation
+        match active {
+            .Some(value) => {
+                let outcome = if value.empty {
+                    NavigationOutcome.CommittedEmpty
+                } else {
+                    NavigationOutcome.Painted
+                }
+                r#self.settle(value.command, outcome)
+            }
+            .None => {}
+        }
+    }
+    .Ok(())
+}
+
+/// Releases one lease. Bytes retire with the last lease.
+pub fn Host.release_frame<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    move lease: FrameLease,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let frame = lease.frame()
+    let epoch = lease.epoch()
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let freed = r#self.views[index].state.frames.release(frame, epoch)
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view).with_frame(frame)
+        ts_us: ts
+        kind: EventKind.Frame(FrameEvent.Released {
+            id: frame
+            freed_bytes: freed ?? 0
+        })
+        site: ""
+    }
+    r#self.push_event(event)
+    .Ok(())
+}
+
+/// Number of frame records released exactly once for `view`.
+pub fn Host.frame_released_count<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<u64, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.frames.released_count())
+}
+
+/// Number of zero-copy GPU-backed frames accepted for `view`.
+pub fn Host.zero_copy_frame_count<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<u64, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.frames.zero_copy_frames())
+}
+
+/// Frames still in flight for a view.
+pub fn Host.frames_in_flight<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<u64, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.frames.in_flight())
+}
+
+/// Bytes held by in-flight frames for a view.
+pub fn Host.frame_bytes_in_flight<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<u64, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.frames.bytes_in_flight())
+}
+
+/// Retires presented frames. Called by the host after it presented.
+pub fn Host.retire_presented<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<u64, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.frames.retire_presented())
+}
+
+// ---- input ----------------------------------------------------------------
+
+/// Delivers one input event.
+pub fn Host.dispatch_input<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    event: InputEvent,
+) -> Result<InputReport, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let report = r#self.dispatch_input_at(index, view, event)
+    if report is .Err(error) {
+        let ts = r#self.clock.now_us()
+        let label = error.label()
+        let rejected = Event {
+            serial: 0
+            correlation: Correlation.of_view(view)
+            ts_us: ts
+            kind: EventKind.Input(InputRecord.Rejected { label: label })
+            site: ""
+        }
+        r#self.push_event(rejected)
+    }
+    report
+}
+
+priv fn Host.dispatch_input_at<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+    view: ViewHandle,
+    event: InputEvent,
+) -> Result<InputReport, HostError> {
+    match r#self.views[index].state.health.lost_pid() {
+        .Some(pid) => {
+            r#self.diag.bump(OutcomeClass.Error)
+            return .Err(HostError.RendererLost { pid: pid })
+        }
+        .None => {}
+    }
+    let report = InputReport.idle()
+    report.capture_held = r#self.views[index].state.capture
+    match event {
+        .PointerDown { target, x, y, button } => {
+            let target = match target {
+                .Some(value) => value
+                .None => {
+                    r#self.diag.bump(OutcomeClass.Error)
+                    return .Err(HostError.Input(InputReject.NoTarget))
+                }
+            }
+            if !r#self.views[index].state.surface_visible() {
+                r#self.diag.bump(OutcomeClass.Error)
+                return .Err(HostError.Input(InputReject.SurfaceHidden))
+            }
+            let allowed = match r#self.views[index].state.embed.fire_mouse_event(
+                target.to_slot(),
+                ae.js.vm.HostMouseEvent.Down,
+                x.to_f64(),
+                y.to_f64(),
+                button.dom_button(),
+            ) {
+                .Ok(value) => value
+                .Err(error) => {
+                    return .Err(HostError.Engine(std.text.show(error)))
+                }
+            }
+            report.prevented = !allowed
+            if allowed {
+                r#self.views[index].state.focus = .Some(target)
+            }
+        }
+        .PointerMove { .. } => {}
+        .PointerUp { x, y, button } => {
+            let target = match r#self.views[index].state.focus {
+                .Some(value) => value
+                .None => {
+                    r#self.diag.bump(OutcomeClass.Error)
+                    return .Err(HostError.Input(InputReject.NoTarget))
+                }
+            }
+            let allowed = match r#self.views[index].state.embed.fire_mouse_event(
+                target.to_slot(),
+                ae.js.vm.HostMouseEvent.Up,
+                x.to_f64(),
+                y.to_f64(),
+                button.dom_button(),
+            ) {
+                .Ok(value) => value
+                .Err(error) => {
+                    return .Err(HostError.Engine(std.text.show(error)))
+                }
+            }
+            if allowed && button == PointerButton.Primary {
+                let clicked = match r#self.views[index].state.embed.fire_mouse_event(
+                    target.to_slot(),
+                    ae.js.vm.HostMouseEvent.Click,
+                    x.to_f64(),
+                    y.to_f64(),
+                    button.dom_button(),
+                ) {
+                    .Ok(value) => value
+                    .Err(error) => {
+                        return .Err(HostError.Engine(std.text.show(error)))
+                    }
+                }
+                report.prevented = !clicked
+            } else {
+                report.prevented = !allowed
+            }
+        }
+        .PointerCancel => {
+            r#self.views[index].state.capture = false
+            let ts = r#self.clock.now_us()
+            let released = Event {
+                serial: 0
+                correlation: Correlation.of_view(view)
+                ts_us: ts
+                kind: EventKind.Input(InputRecord.CaptureReleased)
+                site: r#self.views[index].state.site.clone()
+            }
+            r#self.push_event(released)
+        }
+        .Text { text } => {
+            match r#self.insert_text_at(index, report_text(text)) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+        }
+        .Key { key, modifiers } => {
+            if key == "Backspace" {
+                match r#self.delete_back_at(index) {
+                    .Ok(()) => {}
+                    .Err(error) => return .Err(error)
+                }
+            } else {
+                match r#self.match_shortcut_at(index, key, modifiers) {
+                    .Some(action) => {
+                        report.shortcut = .Some(action.clone())
+                        let ts = r#self.clock.now_us()
+                        let shortcut_event = Event {
+                            serial: 0
+                            correlation: Correlation.of_view(view)
+                            ts_us: ts
+                            kind: EventKind.Input(InputRecord.Shortcut {
+                                action: action
+                            })
+                            site: r#self.views[index].state.site.clone()
+                        }
+                        r#self.push_event(shortcut_event)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .ImeStart => {
+            r#self.views[index].state.composition = .Some("")
+            let ts = r#self.clock.now_us()
+            let started = Event {
+                serial: 0
+                correlation: Correlation.of_view(view)
+                ts_us: ts
+                kind: EventKind.Input(InputRecord.CompositionStarted)
+                site: r#self.views[index].state.site.clone()
+            }
+            r#self.push_event(started)
+        }
+        .ImeUpdate { text } => {
+            match r#self.views[index].state.composition {
+                .Some(_) => {
+                    r#self.views[index].state.composition = .Some(text.clone())
+                    report.marked_text = .Some(text.clone())
+                    let ts = r#self.clock.now_us()
+                    let marked = Event {
+                        serial: 0
+                        correlation: Correlation.of_view(view)
+                        ts_us: ts
+                        kind: EventKind.Input(InputRecord.MarkedText {
+                            text: text.clone()
+                        })
+                        site: r#self.views[index].state.site.clone()
+                    }
+                    r#self.push_event(marked)
+                }
+                .None => {
+                    r#self.diag.bump(OutcomeClass.Error)
+                    return .Err(HostError.Input(InputReject.NoComposition))
+                }
+            }
+        }
+        .ImeCommit => {
+            let marked = r#self.views[index].state.composition.clone()
+            r#self.views[index].state.composition = .None
+            match marked {
+                .Some(text) => {
+                    if !text.is_empty() {
+                        match r#self.insert_text_at(index, text) {
+                            .Ok(()) => {}
+                            .Err(error) => return .Err(error)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            let ts = r#self.clock.now_us()
+            let committed = Event {
+                serial: 0
+                correlation: Correlation.of_view(view)
+                ts_us: ts
+                kind: EventKind.Input(InputRecord.CompositionCommitted)
+                site: r#self.views[index].state.site.clone()
+            }
+            r#self.push_event(committed)
+        }
+        .ImeCancel => {
+            let had = false
+            match r#self.views[index].state.composition {
+                .Some(text) => {
+                    if !text.is_empty() {
+                        had = true
+                    }
+                }
+                .None => {}
+            }
+            r#self.views[index].state.composition = .None
+            if !had {
+                r#self.diag.bump(OutcomeClass.Error)
+                return .Err(HostError.Input(InputReject.NoComposition))
+            }
+            let ts = r#self.clock.now_us()
+            let cancelled = Event {
+                serial: 0
+                correlation: Correlation.of_view(view)
+                ts_us: ts
+                kind: EventKind.Input(InputRecord.CompositionCancelled {
+                    reason: "host"
+                })
+                site: r#self.views[index].state.site.clone()
+            }
+            r#self.push_event(cancelled)
+        }
+        .Select { start, start_offset, end, end_offset } => {
+            match r#self.views[index].state.embed.host_set_selection(
+                start.to_slot(),
+                start_offset,
+                end.to_slot(),
+                end_offset,
+            ) {
+                .Ok(_) => {}
+                .Err(error) => {
+                    return .Err(HostError.Engine(std.text.show(error)))
+                }
+            }
+        }
+        .Focus { target } => {
+            match target {
+                .Some(value) => {
+                    r#self.views[index].state.focus = .Some(value)
+                }
+                .None => {
+                    r#self.views[index].state.focus = .None
+                }
+            }
+        }
+    }
+    report.capture_held = r#self.views[index].state.capture
+    .Ok(report)
+}
+
+// ---- prompts and downloads ------------------------------------------------
+
+/// Raises a prompt. The delegate answers inside this call and the answer is
+/// also queued as events; `answer_prompt` can override it later.
+pub fn Host.request_prompt<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    kind: PromptKind,
+    subject: str,
+) -> Result<PromptId, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    match r#self.require_view(view) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    r#self.next_request = r#self.next_request.saturating_add(1)
+    let id = PromptId.new(r#self.next_request)
+    r#self.prompts.push(PromptEntry { id: id, view: view, answered: .None })
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let outcome = r#self.raise_prompt_at(index, view, id, kind, subject)
+    let prompt_index = r#self.prompts.len() - 1
+    r#self.prompts[prompt_index].answered = .Some(outcome)
+    .Ok(id)
+}
+
+priv fn Host.raise_prompt_at<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+    view: ViewHandle,
+    id: PromptId,
+    kind: PromptKind,
+    subject: str,
+) -> PromptOutcome {
+    let ts = r#self.clock.now_us()
+    let request = PromptRequest {
+        id: id
+        view: view
+        kind: kind
+        subject: subject.clone()
+        origin: origin_of(r#self.views[index].state.url)
+        navigation: NavigationGeneration {
+            raw: r#self.views[index].state.coordinator.navigation_generation()
+        }
+        renderer_pid: renderer_pid(r#self.views[index].state.owner)
+        ts_us: ts
+    }
+    let requested = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Prompt(PromptEvent.Requested {
+            id: id
+            kind: kind
+            subject: subject.clone()
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(requested)
+    let decision = match r#self.delegates[index] {
+        .Some(delegate) => delegate.on_prompt(request)
+        .None => PromptDecision.Deny
+    }
+    let outcome = if decision.is_grant() {
+        PromptOutcome.Granted
+    } else {
+        PromptOutcome.Denied
+    }
+    let answered = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Prompt(PromptEvent.AutoAnswered {
+            id: id
+            outcome: outcome
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(answered)
+    outcome
+}
+
+/// Answers a prompt. The first answer wins.
+pub fn Host.answer_prompt<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    id: PromptId,
+    decision: PromptDecision,
+) -> Result<PromptOutcome, HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let prompt_index = match find_prompt(r#self.prompts, id) {
+        .Some(value) => value
+        .None => {
+            return .Err(HostError.UnknownCommand {
+                command: CommandId.new(id.raw())
+            })
+        }
+    }
+    if r#self.prompts[prompt_index].answered.is_some() {
+        r#self.diag.bump(OutcomeClass.Stale)
+        return .Err(HostError.AlreadySettled {
+            command: CommandId.new(id.raw())
+        })
+    }
+    let view = r#self.prompts[prompt_index].view
+    let outcome = if decision.is_grant() {
+        PromptOutcome.Granted
+    } else {
+        PromptOutcome.Denied
+    }
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Prompt(PromptEvent.Answered {
+            id: id
+            outcome: outcome
+        })
+        site: ""
+    }
+    r#self.prompts[prompt_index].answered = .Some(outcome)
+    r#self.push_event(event)
+    .Ok(outcome)
+}
+
+/// Outcome of a prompt, when answered.
+pub fn Host.prompt_outcome<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    id: PromptId,
+) -> Option<PromptOutcome> {
+    match find_prompt(r#self.prompts, id) {
+        .Some(index) => r#self.prompts[index].answered
+        .None => .None
+    }
+}
+
+/// Raises a download request. The delegate answers inside this call.
+pub fn Host.request_download<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    url_redacted: str,
+    suggested_name: Option<str>,
+) -> Result<(DownloadId, bool), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    match r#self.require_view(view) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    r#self.next_request = r#self.next_request.saturating_add(1)
+    let id = DownloadId.new(r#self.next_request)
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let ts = r#self.clock.now_us()
+    let request = DownloadRequest {
+        id: id
+        view: view
+        url_redacted: url_redacted.clone()
+        suggested_name: suggested_name.clone()
+        origin: origin_of(r#self.views[index].state.url)
+        gesture: .None
+        ts_us: ts
+    }
+    let requested = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Download(DownloadEvent.Requested {
+            id: id
+            url_redacted: url_redacted.clone()
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(requested)
+    let decision = match r#self.delegates[index] {
+        .Some(delegate) => delegate.on_download(request)
+        .None => DownloadDecision.Accept
+    }
+    let accepted = match decision {
+        .Discard => false
+        _ => true
+    }
+    let decided = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Download(DownloadEvent.Decided {
+            id: id
+            accepted: accepted
+        })
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(decided)
+    .Ok((id, accepted))
+}
+
+/// Cancels every prompt owned by a view. Returns how many were cancelled.
+pub fn Host.cancel_prompts_for<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> u64 {
+    let cancelled: u64 = 0
+    let index: u64 = 0
+    while index < r#self.prompts.len() {
+        if r#self.prompts[index].view == view
+            && r#self.prompts[index].answered.is_none()
+        {
+            let id: PromptId = prompt_id_for_index(r#self.prompts, index)
+            r#self.prompts[index].answered = .Some(PromptOutcome.Cancelled)
+            cancelled += 1
+            let ts = r#self.clock.now_us()
+            let event = Event {
+                serial: 0
+                correlation: Correlation.of_view(view)
+                ts_us: ts
+                kind: EventKind.Prompt(PromptEvent.Answered {
+                    id: id
+                    outcome: PromptOutcome.Cancelled
+                })
+                site: ""
+            }
+            r#self.push_event(event)
+        }
+        index += 1
+    }
+    cancelled
+}
+
+/// Takes pointer capture for `view` if no other view holds it.
+pub fn Host.claim_pointer_capture<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let at: u64 = 0
+    while at < r#self.views.len() {
+        if r#self.views[at].live && r#self.views[at].state.capture {
+            let owner = r#self.views[at]
+                .state
+                .build_handle(ViewId.new(at.to_u32() + 1))
+            if owner != view {
+                r#self.diag.bump(OutcomeClass.Error)
+                return .Err(HostError.Input(InputReject.CaptureHeld {
+                    owner: owner
+                }))
+            }
+        }
+        at += 1
+    }
+    let ts = r#self.clock.now_us()
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    r#self.views[index].state.capture = true
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Input(InputRecord.CaptureClaimed)
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(event)
+    .Ok(())
+}
+
+/// Releases pointer capture.
+pub fn Host.release_pointer_capture<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let ts = r#self.clock.now_us()
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    r#self.views[index].state.capture = false
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view)
+        ts_us: ts
+        kind: EventKind.Input(InputRecord.CaptureReleased)
+        site: r#self.views[index].state.site.clone()
+    }
+    r#self.push_event(event)
+    .Ok(())
+}
+
+/// Binds a shortcut chord (`"meta+r"`, `"escape"`, ...).
+pub fn Host.bind_shortcut<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    chord: str,
+    action: ShortcutAction,
+) -> Result<(), HostError> {
+    match r#self.check_thread() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let lowered = ascii_lower(chord)
+    let replaced = false
+    let at: u64 = 0
+    while at < r#self.views[index].state.shortcuts.len() {
+        if r#self.views[index].state.shortcuts[at].0 == lowered {
+            r#self.views[index].state.shortcuts[at] =
+                (lowered.clone(), action.clone())
+            replaced = true
+        }
+        at += 1
+    }
+    if !replaced {
+        r#self.views[index].state.shortcuts.push((lowered, action.clone()))
+    }
+    .Ok(())
+}
+
+// ---- diagnostics ----------------------------------------------------------
+
+/// Counter snapshot.
+pub fn Host.counters<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+) -> Counters {
+    r#self.diag.counters()
+}
+
+/// Retained diagnostic records.
+pub fn Host.diagnostic_records<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+) -> Vec<DiagRecord> {
+    r#self.diag.records()
+}
+
+/// Site of the committed document.
+pub fn Host.site<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<str, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.site.clone())
+}
+
+/// Current URL.
+pub fn Host.url<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<str, HostError> {
+    let index = match r#self.view_index(view) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(r#self.views[index].state.url.clone())
+}
+
+/// Queued events.
+pub fn Host.events<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+) -> Vec<Event> {
+    r#self.events.events()
+}
+
+/// Queued event count.
+pub fn Host.event_count<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+) -> u64 {
+    r#self.events.len()
+}
+
+/// Drains the event queue.
+pub fn Host.drain_events<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+) -> Vec<Event> {
+    r#self.events.drain()
+}
+
+/// Shuts the host down, revoking every view.
+pub fn Host.shutdown<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+) {
+    if r#self.shutdown {
+        return
+    }
+    let views = Vec.new<ViewHandle>()
+    let at: u64 = 0
+    while at < r#self.views.len() {
+        if r#self.views[at].live {
+            views.push(r#self.views[at]
+                .state
+                .build_handle(ViewId.new(at.to_u32() + 1)))
+        }
+        at += 1
+    }
+    for view in views {
+        let _ = r#self.destroy_view(view, RevokeReason.Shutdown)
+    }
+    r#self.shutdown = true
+}
+
+// ---- internals ------------------------------------------------------------
+
+priv fn Host.mint_command<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+) -> CommandId {
+    r#self.next_command = r#self.next_command.saturating_add(1)
+    CommandId.new(r#self.next_command)
+}
+
+priv fn Host.settle<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    command: CommandId,
+    outcome: NavigationOutcome,
+) {
+    let pending_index = match find_pending(r#self.pending, command) {
+        .Some(value) => value
+        .None => return
+    }
+    let pending = r#self.pending[pending_index]
+    remove_pending(mut r#self.pending, pending_index)
+    if r#self.settled.len() >= SETTLED_MEMORY {
+        let _ = r#self.settled.pop_front()
+    }
+    r#self.settled.push_back(command)
+    let view = pending.view()
+    let site = ""
+    let document: Option<u64> = .None
+    let navigation_generation: u64 = 0
+    match r#self.view_index(view) {
+        .Ok(index) => {
+            site = r#self.views[index].state.site.clone()
+            document = r#self.views[index].state.committed()
+            navigation_generation = r#self.views[index]
+                .state
+                .coordinator
+                .navigation_generation()
+        }
+        .Err(_) => {}
+    }
+    match outcome {
+        .Cancelled { .. } => r#self.diag.bump(OutcomeClass.Cancellation)
+        .RendererLost { .. } => r#self.diag.bump(OutcomeClass.RendererLoss)
+        _ => {
+            if outcome.is_failure() {
+                r#self.diag.bump(OutcomeClass.Error)
+            }
+        }
+    }
+    match outcome {
+        .CommittedOnly | .Painted | .CommittedEmpty => {
+            r#self.diag.bump(OutcomeClass.Commit)
+        }
+        _ => {}
+    }
+    let ts = r#self.clock.now_us()
+    let correlation = Correlation.of_view(view).with_command(command)
+    match document {
+        .Some(value) => {
+            correlation = correlation.with_document(value)
+        }
+        .None => {}
+    }
+    let class = outcome_class(outcome.clone())
+    r#self.diag.record(
+        ts,
+        correlation,
+        site,
+        .None,
+        class,
+        outcome.label(),
+    )
+    let event = Event {
+        serial: 0
+        correlation: correlation
+        ts_us: ts
+        kind: EventKind.Navigation(NavigationRecord {
+            command: command
+            navigation: NavigationId.new(navigation_generation)
+            document: document
+            step: NavigationStep.Terminal { outcome: outcome.clone() }
+        })
+        site: site
+    }
+    r#self.push_event(event)
+    match r#self.view_index(view) {
+        .Ok(index) => {
+            remove_command(mut r#self.views[index].state.pending, command)
+            match r#self.views[index].state.active_navigation {
+                .Some(active) => {
+                    if active.command == command {
+                        r#self.views[index].state.active_navigation = .None
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn Host.settle_ok<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    command: CommandId,
+    ran: Option<bool>,
+) {
+    r#self.settled_terminal(command, .None, ran)
+}
+
+priv fn Host.settle_err<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    command: CommandId,
+    error: HostError,
+) {
+    r#self.settled_terminal(command, .Some(std.text.show(error)), .None)
+}
+
+priv fn Host.settled_terminal<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    command: CommandId,
+    failure: Option<str>,
+    ran: Option<bool>,
+) {
+    let pending_index = match find_pending(r#self.pending, command) {
+        .Some(value) => value
+        .None => return
+    }
+    let pending = r#self.pending[pending_index]
+    remove_pending(mut r#self.pending, pending_index)
+    if r#self.settled.len() >= SETTLED_MEMORY {
+        let _ = r#self.settled.pop_front()
+    }
+    r#self.settled.push_back(command)
+    if failure is .Some(_) {
+        r#self.diag.bump(OutcomeClass.Error)
+    }
+    let view = pending.view()
+    match r#self.view_index(view) {
+        .Ok(index) => {
+            remove_command(mut r#self.views[index].state.pending, command)
+        }
+        .Err(_) => {}
+    }
+    let ts = r#self.clock.now_us()
+    let event = Event {
+        serial: 0
+        correlation: Correlation.of_view(view).with_command(command)
+        ts_us: ts
+        kind: EventKind.Command(CommandTerminal {
+            command: command
+            kind: pending.kind()
+            failure: failure.clone()
+            ran: ran
+        })
+        site: ""
+    }
+    r#self.push_event(event)
+}
+
+priv fn Host.revoke_pending<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    view: ViewHandle,
+    reason: RevokeReason,
+    pid: Option<u32>,
+) {
+    let commands = Vec.new<CommandId>()
+    for pending in r#self.pending {
+        if pending.view() == view {
+            commands.push(pending.command())
+        }
+    }
+    for command in commands {
+        let outcome = match reason {
+            .RendererRestart => NavigationOutcome.RendererLost {
+                pid: pid ?? 0
+            }
+            .Shutdown | .Destroyed | .Replaced => NavigationOutcome.Closed
+            _ => NavigationOutcome.Cancelled { reason: reason.clone() }
+        }
+        r#self.settle(command, outcome)
+    }
+    match r#self.view_index(view) {
+        .Ok(index) => {
+            r#self.views[index].state.pending.clear()
+        }
+        .Err(_) => {}
+    }
+    let _ = r#self.cancel_prompts_for(view)
+}
+
+priv fn Host.view_index<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<u64, HostError> {
+    let raw = view.view_id().raw()
+    if raw == 0 || raw.to_u64() > r#self.views.len() {
+        return .Err(HostError.Revoked { view: view })
+    }
+    let index = raw.to_u64() - 1
+    if !r#self.views[index].live {
+        return .Err(HostError.Revoked { view: view })
+    }
+    if r#self.views[index].generation != view.generation() {
+        return .Err(HostError.StaleHandle {
+            used: view.generation().raw()
+            live: r#self.views[index].generation.raw()
+        })
+    }
+    .Ok(index)
+}
+
+priv fn Host.require_view<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    view: ViewHandle,
+) -> Result<(), HostError> {
+    match r#self.view_index(view) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn ViewState.build_handle(r#self: ViewState, id: ViewId) -> ViewHandle {
+        ViewHandle.new(
+            PartitionHandle.new(
+                r#self.partition,
+                r#self.partition_generation,
+                r#self.scope,
+            ),
+            id,
+            r#self.generation,
+        )
+    }
+
+priv fn ViewState.committed(r#self: ViewState) -> Option<u64> {
+        r#self.coordinator.committed_document_id()
+    }
+
+priv fn ViewState.binding_triplet(
+        r#self: ViewState,
+    ) -> Option<(SurfaceGeneration, SurfaceDescriptor, SurfaceState)> {
+        match r#self.surface.descriptor() {
+            .Some(descriptor) => .Some((
+                r#self.surface.generation(),
+                descriptor,
+                r#self.surface.state()
+            ))
+            .None => .None
+        }
+    }
+
+priv fn ViewState.surface_visible(r#self: ViewState) -> bool {
+        match r#self.surface.descriptor() {
+            .Some(descriptor) => {
+                descriptor.visible && r#self.surface.state().accepts_frames()
+            }
+            .None => false
+        }
+    }
+
+priv fn ViewState.gesture(
+        r#self: ViewState,
+        modifiers: Modifiers,
+        source: InputSource,
+    ) -> GestureContext {
+        GestureContext {
+            origin: origin_of(r#self.url)
+            document: r#self.committed() ?? 0
+            surface_generation: r#self.surface.generation()
+            modifiers: modifiers
+            source: source
+        }
+    }
+
+priv fn ViewState.find_target(r#self: ViewState, name: str) -> Option<HitTarget> {
+    let handles = r#self.accessible_handles()
+    for handle in handles {
+        if handle.name == name {
+            return .Some(handle.target)
+        }
+    }
+    .None
+}
+
+priv fn ViewState.accessible_handles(r#self: ViewState) -> Vec<AccessibleHandle> {
+        let out = Vec.new<AccessibleHandle>()
+        let nodes = match r#self.embed.accessibility_tree_with_slots() {
+            .Ok(value) => value
+            .Err(_) => return out
+        }
+        let (tree, slots) = nodes
+        let stack = Vec.new<(ae.a11y.AccessibleNode, u16)>()
+        let reversed = Vec.new<ae.a11y.AccessibleNode>()
+        for node in move tree {
+            reversed.push(move node)
+        }
+        reversed.reverse()
+        for node in move reversed {
+            stack.push((node.clone(), 0))
+        }
+        while stack.try_pop() is .Some(pair) {
+            let (node, depth) = pair
+            match slots.get_cloned(node.id) {
+                .Some(slot) => {
+                    out.push(AccessibleHandle {
+                        target: HitTarget.new(slot.raw_index(), slot.generation())
+                        depth: depth
+                        role: node.role.name()
+                        name: node.name.clone()
+                        description: node.description.clone()
+                    })
+                }
+                .None => {}
+            }
+            let children = node.children
+            let reversed_children = Vec.new<ae.a11y.AccessibleNode>()
+            for child in move children {
+                reversed_children.push(move child)
+            }
+            reversed_children.reverse()
+            for child in move reversed_children {
+                stack.push((child.clone(), depth.saturating_add(1)))
+            }
+        }
+        out
+    }
+
+priv fn ViewState.frame_request(r#self: ViewState) -> Result<FrameRequest, HostError> {
+        match r#self.health.lost_pid() {
+            .Some(pid) => return .Err(HostError.RendererLost { pid: pid })
+            .None => {}
+        }
+        let triplet = match r#self.binding_triplet() {
+            .Some(value) => value
+            .None => {
+                return .Err(HostError.Frame(FrameReject.SurfaceInactive {
+                    state: SurfaceState.Unbound.label()
+                }))
+            }
+        }
+        let (generation, descriptor, state) = triplet
+        if !state.accepts_frames() {
+            return .Err(HostError.Frame(FrameReject.SurfaceInactive {
+                state: state.label()
+            }))
+        }
+        let document = match r#self.committed() {
+            .Some(value) => value
+            .None => {
+                return .Err(HostError.Frame(FrameReject.StaleDocument {
+                    document: 0
+                    committed: .None
+                }))
+            }
+        }
+        .Ok(FrameRequest {
+            document: document
+            surface: generation
+            sequence: r#self.frames.newest_sequence().saturating_add(1)
+            extent: descriptor.pixel_extent
+            format: PixelFormat.Rgba8
+            colour_space: descriptor.colour_space
+            damage: DamageRect.full(descriptor.pixel_extent)
+        })
+    }
+
+priv fn ViewState.insert_text(
+        mut r#self: ViewState,
+        text: str,
+    ) -> Result<(), HostError> {
+        let target = match r#self.focus {
+            .Some(value) => value
+            .None => return .Err(HostError.Input(InputReject.NoFocus))
+        }
+        let slot = target.to_slot()
+        match r#self.embed.host_insert_text(slot, text.clone()) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(HostError.Engine(std.text.show(error)))
+        }
+    }
+
+priv fn ViewState.delete_back(mut r#self: ViewState) -> Result<(), HostError> {
+        let target = match r#self.focus {
+            .Some(value) => value
+            .None => return .Err(HostError.Input(InputReject.NoFocus))
+        }
+        let slot = target.to_slot()
+        match r#self.embed.host_delete_back(slot) {
+            .Ok(_) => .Ok(())
+            .Err(error) => .Err(HostError.Engine(std.text.show(error)))
+        }
+    }
+
+priv fn ViewState.match_shortcut(
+        r#self: ViewState,
+        key: str,
+        modifiers: Modifiers,
+    ) -> Option<ShortcutAction> {
+        let chord = ""
+        if modifiers.meta {
+            chord.push("meta+")
+        }
+        if modifiers.control {
+            chord.push("ctrl+")
+        }
+        if modifiers.alt {
+            chord.push("alt+")
+        }
+        if modifiers.shift {
+            chord.push("shift+")
+        }
+        chord.push(ascii_lower(key))
+        for entry in r#self.shortcuts {
+            if entry.0 == chord {
+                return .Some(entry.1.clone())
+            }
+        }
+        .None
+    }
+priv fn ActiveNavigation.document_matches(
+    r#self: ActiveNavigation,
+    document: u64,
+) -> bool {
+    r#self.navigation.raw() == document
+}
+
+// Helpers used by `Host.dispatch_input_at`, which manipulates the slot's
+// state through the host index (so these wrappers take the index and view).
+priv fn Host.insert_text_at<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+    text: str,
+) -> Result<(), HostError> {
+    r#self.views[index].state.insert_text(text)
+}
+
+priv fn Host.delete_back_at<D: HostDelegate, C: Clock>(
+    mut r#self: Host<D, C>,
+    index: u64,
+) -> Result<(), HostError> {
+    r#self.views[index].state.delete_back()
+}
+
+priv fn Host.match_shortcut_at<D: HostDelegate, C: Clock>(
+    r#self: Host<D, C>,
+    index: u64,
+    key: str,
+    modifiers: Modifiers,
+) -> Option<ShortcutAction> {
+    r#self.views[index].state.match_shortcut(key, modifiers)
+}
+
+priv fn report_text(text: str) -> str {
+    text.clone()
+}
+
+priv fn default_shortcuts() -> Vec<(str, ShortcutAction)> {
+    let list = Vec.new<(str, ShortcutAction)>()
+    for prefix in ["meta+", "ctrl+"] {
+        list.push(("${prefix}arrowleft", ShortcutAction.Back))
+        list.push(("${prefix}arrowright", ShortcutAction.Forward))
+        list.push(("${prefix}r", ShortcutAction.Reload))
+        list.push(("${prefix}l", ShortcutAction.FocusAddress))
+        list.push(("${prefix}w", ShortcutAction.Close))
+    }
+    list.push(("escape", ShortcutAction.Stop))
+    list
+}
+
+priv fn history_body(history: Vec<(u64, str)>, index: u64) -> Option<str> {
+    for entry in history {
+        if entry.0 == index {
+            return .Some(entry.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn remove_command(mut pending: Vec<CommandId>, command: CommandId) {
+    let kept = Vec.new<CommandId>()
+    for item in pending {
+        if item != command {
+            kept.push(item)
+        }
+    }
+    pending = kept
+}
+
+priv fn remove_pending(
+    mut pending: Vec<PendingCommand>,
+    index: u64,
+) {
+    let kept = Vec.new<PendingCommand>()
+    let at: u64 = 0
+    while at < pending.len() {
+        if at != index {
+            kept.push(pending[at])
+        }
+        at += 1
+    }
+    pending = kept
+}
+
+priv fn has_pending_command(
+    pending: Vec<PendingCommand>,
+    command: CommandId,
+) -> bool {
+    for item in pending {
+        if item.command() == command {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_pending(
+    pending: Vec<PendingCommand>,
+    command: CommandId,
+) -> Option<u64> {
+    let at: u64 = 0
+    while at < pending.len() {
+        if pending[at].command() == command {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn settled_contains(
+    settled: std.VecDeque<CommandId>,
+    command: CommandId,
+) -> bool {
+    let at: u64 = 0
+    while at < settled.len() {
+        match settled.get(at) {
+            .Some(value) => {
+                if value.to_owned() == command {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn find_prompt(prompts: Vec<PromptEntry>, id: PromptId) -> Option<u64> {
+    let at: u64 = 0
+    while at < prompts.len() {
+        if prompts[at].id == id {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn prompt_id_for_index(prompts: Vec<PromptEntry>, index: u64) -> PromptId {
+    prompts[index].id
+}
+
+priv fn renderer_pid(owner: DocumentOwner) -> Option<u32> {
+    match owner {
+        .Renderer(pid) => .Some(pid)
+        _ => .None
+    }
+}
+
+priv fn scale_milli(scale: f64) -> u32 {
+    let scaled = std.f64.round(scale * 1000.0)
+    if !std.f64.is_finite(scaled) || scaled <= 0.0 {
+        return 0
+    }
+    if scaled >= std.u32.MAX.to_f64() {
+        return std.u32.MAX
+    }
+    scaled.to_u32()
+}
+
+priv fn outcome_class(outcome: NavigationOutcome) -> OutcomeClass {
+    match outcome {
+        .Painted | .CommittedOnly | .CommittedEmpty => OutcomeClass.Commit
+        .Failed { .. } => OutcomeClass.Error
+        .RendererLost { .. } => OutcomeClass.RendererLoss
+        .Superseded => OutcomeClass.Stale
+        .Cancelled { .. } | .Closed => OutcomeClass.Cancellation
+    }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = ""
+    for character in text.chars() {
+        if character >= 65 && character <= 90 {
+            out.push_scalar(character + 32)
+        } else {
+            out.push_scalar(character)
+        }
+    }
+    out
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _character in text.chars() {
+        count += 1
+    }
+    count
+}
+
+priv fn take_chars(text: str, limit: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for character in text.chars() {
+        if count >= limit {
+            break
+        }
+        out.push_scalar(character)
+        count += 1
+    }
+    out
+}
+
+priv fn drop_last_char(text: str) -> str {
+    let total = char_count(text)
+    if total == 0 {
+        return ""
+    }
+    take_chars(text, total - 1)
+}
+
