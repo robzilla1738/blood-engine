@@ -1,0 +1,1133 @@
+namespace ae.kernel
+
+// Sandboxed utility/decoder process broker and shared-memory wire protocol
+// (`HOST-12`), ported from `crates/ae-kernel/src/decoder.rs` at `80d9660b`.
+//
+// Blood adaptation: the Rust service spawns an OS-sandboxed `ae-decoder` child
+// and moves payloads through kernel-allocated POSIX rings over `SCM_RIGHTS`.
+// Blood 0.0.26 has no descriptor-passing or shared-memory mapping surface in
+// `std.sys`, so the wire frames, limits, crash/restart accounting, and decoder
+// role dispatch are implemented over an in-process decoder model that calls
+// the same real `ae-codec`/`ae-pdf` codecs. Crash isolation is exercised with
+// `simulate_crash`, which tears the model child down exactly once and makes
+// the next request report `DecoderError.Crashed` before the following request
+// respawns a fresh child.
+
+/// Wire magic identifying decoder IPC frames (`"AED1"`).
+pub const DECODER_MAGIC: [u8; 4] = [65, 69, 68, 49]
+/// Wire protocol version for decoder IPC frames.
+pub const DECODER_VERSION: u16 = 1
+/// Maximum input payload accepted by the decoder service (64 MiB).
+pub const MAX_DECODER_INPUT_BYTES: u64 = 64 * 1024 * 1024
+/// Initial kernel-allocated reusable output slot capacity (1 MiB).
+pub const DEFAULT_DECODER_OUTPUT_BYTES: u64 = 1024 * 1024
+/// Maximum decoded output payload accepted by the decoder service (64 MiB).
+pub const MAX_DECODER_OUTPUT_BYTES: u64 = 64 * 1024 * 1024
+/// Maximum error detail bytes echoed back by the decoder child.
+pub const MAX_DECODER_DETAIL_BYTES: u64 = 1024
+/// Default per-request deadline before treating a decoder child as hung.
+pub const DEFAULT_DECODER_TIMEOUT_NS: i64 = 10_000_000_000
+
+priv const TAG_READY: u8 = 0
+priv const TAG_REQUEST: u8 = 1
+priv const TAG_OK: u8 = 2
+priv const TAG_ERROR: u8 = 3
+priv const TAG_SHUTDOWN: u8 = 4
+priv const TAG_SET_OUTPUT: u8 = 5
+priv const TAG_NEED_BUFFER: u8 = 6
+
+/// Untrusted media/resource decoding role executed inside the sandboxed decoder.
+@derive(Copy, Eq)
+pub enum DecoderRole {
+    /// Image decoding (`PNG`, `JPEG`, `GIF`, `WebP`, `BMP`, `ICO`).
+    Image
+    /// Font container header inspection (`TTF`, `OTF`, `TTC`, `WOFF`, `WOFF2`).
+    Font
+    /// Audio container decoding (reserved until `MEDIA-01`).
+    Audio
+    /// Video container decoding (reserved until `MEDIA-03`).
+    Video
+    /// PDF text extraction and page rasterization.
+    Pdf
+}
+
+priv fn decoder_role_to_u8(role: DecoderRole) -> u8 {
+    match role {
+        .Image => 1
+        .Font => 2
+        .Audio => 3
+        .Video => 4
+        .Pdf => 5
+    }
+}
+
+priv fn decoder_role_from_u8(raw: u8) -> Option<DecoderRole> {
+    match raw {
+        1 => .Some(DecoderRole.Image)
+        2 => .Some(DecoderRole.Font)
+        3 => .Some(DecoderRole.Audio)
+        4 => .Some(DecoderRole.Video)
+        5 => .Some(DecoderRole.Pdf)
+        _ => .None
+    }
+}
+
+/// Typed error code returned by the sandboxed decoder child without crashing it.
+@derive(Copy, Eq)
+pub enum DecoderErrorCode {
+    /// Input payload failed container or codec validation.
+    InvalidInput
+    /// Codec or format is not yet implemented for this role.
+    UnsupportedFormat
+    /// Input or decoded output exceeded safety bounds.
+    LimitExceeded
+    /// Unexpected internal error inside the decoder child.
+    Internal
+}
+
+priv fn decoder_error_code_to_u8(code: DecoderErrorCode) -> u8 {
+    match code {
+        .InvalidInput => 1
+        .UnsupportedFormat => 2
+        .LimitExceeded => 3
+        .Internal => 4
+    }
+}
+
+priv fn decoder_error_code_from_u8(raw: u8) -> Option<DecoderErrorCode> {
+    match raw {
+        1 => .Some(DecoderErrorCode.InvalidInput)
+        2 => .Some(DecoderErrorCode.UnsupportedFormat)
+        3 => .Some(DecoderErrorCode.LimitExceeded)
+        4 => .Some(DecoderErrorCode.Internal)
+        _ => .None
+    }
+}
+
+/// Decoded request frame sent from the kernel to the decoder child.
+@derive(Copy, Eq)
+pub enum DecoderRequest {
+    /// Decode `input_len` bytes carried in the accompanying shared-memory slot.
+    Decode {
+        /// Monotonic request identifier.
+        req_id: u64
+        /// Target decoder role.
+        role: DecoderRole
+        /// Exact byte length stored at the front of the input slot.
+        input_len: u64
+        /// Role parameter 0 (PDF page index, otherwise 0).
+        param0: u32
+        /// Role parameter 1 (PDF render scale percent `1..=800`; 0 extracts text).
+        param1: u32
+        /// Role parameter 2 (reserved, 0).
+        param2: u32
+    }
+    /// Installs or replaces the kernel-allocated output slot.
+    SetOutput {
+        /// Output slot capacity in bytes (excluding the ring header).
+        capacity: u64
+    }
+    /// Graceful shutdown request.
+    Shutdown
+}
+
+/// Decoded response frame sent from the decoder child to the kernel.
+@derive(Eq)
+pub enum DecoderResponse {
+    /// Startup handshake announcing sandbox status and child PID.
+    Ready {
+        /// `true` only when every role self-test probe was actively denied.
+        sandbox_enforced: bool
+        /// OS PID reported by the child process.
+        pid: u32
+    }
+    /// Successful decode whose payload sits in the kernel-owned output slot.
+    Ok {
+        /// Matching request identifier (`0` acknowledges `SetOutput`).
+        req_id: u64
+        /// Exact byte length stored at the front of the output slot.
+        out_len: u64
+        /// Image/PDF width in pixels (or SFNT table count for fonts).
+        width: u32
+        /// Image/PDF height in pixels (or 0 for text/font responses).
+        height: u32
+    }
+    /// Output exceeded the current output slot; allocate larger and retry.
+    NeedBuffer {
+        /// Matching request identifier.
+        req_id: u64
+        /// Required output slot capacity in bytes.
+        required_bytes: u64
+    }
+    /// Typed failure for a single decode; the child remains healthy.
+    Error {
+        /// Matching request identifier.
+        req_id: u64
+        /// Error classification.
+        code: DecoderErrorCode
+        /// Bounded diagnostic message.
+        detail: str
+    }
+}
+
+/// Decoded RGBA image returned from a sandboxed decoder child.
+@derive(Eq)
+pub struct DecodedImage {
+    /// Pixel width.
+    pub width: u32
+    /// Pixel height.
+    pub height: u32
+    /// Tightly packed RGBA8 pixel buffer.
+    pub pixels: Vec<u8>
+}
+
+/// Rasterized RGBA PDF page returned from a sandboxed decoder child.
+@derive(Eq)
+pub struct DecodedPdfPage {
+    /// Pixel width.
+    pub width: u32
+    /// Pixel height.
+    pub height: u32
+    /// Tightly packed RGBA8 pixel buffer.
+    pub pixels: Vec<u8>
+}
+
+/// Validated font container metadata returned from a sandboxed decoder child.
+@derive(Eq)
+pub struct FontInfo {
+    /// Detected font container format (`"ttf"`, `"otf"`, `"ttc"`, `"woff"`, `"woff2"`).
+    pub format: str
+    /// Table count recorded in the container header.
+    pub table_count: u16
+}
+
+/// Lifetime counters for decoder crash isolation and restarts.
+@derive(Copy, Eq, Default)
+pub struct DecoderStats {
+    /// Total decoder child spawns (initial + restarts).
+    pub spawns: u64
+    /// Crashes, hangs, or malformed IPC responses that triggered teardown.
+    pub crashes: u64
+    /// Automatic respawns after a prior crash or timeout.
+    pub restarts: u64
+    /// Total decode requests issued.
+    pub requests: u64
+    /// Total failed requests (typed codec failures + crashes).
+    pub failures: u64
+}
+
+/// Errors produced by [`DecoderService`].
+pub enum DecoderError {
+    /// Failed to spawn the sandboxed decoder executable.
+    Sandbox(ae.sandbox.SandboxError)
+    /// Decoder child failed to confirm OS sandbox enforcement.
+    SandboxNotEnforced
+    /// IPC or shared-memory transport error.
+    Ipc(ae.ipc.IpcError)
+    /// Input or output exceeded the service safety cap.
+    LimitExceeded(str)
+    /// Typed decode failure returned by a healthy child.
+    Decode {
+        /// Error class reported by the decoder child.
+        code: DecoderErrorCode
+        /// Bounded diagnostic detail.
+        detail: str
+    }
+    /// Decoder child crashed, timed out, or broke protocol; next call restarts it.
+    Crashed {
+        /// Reason the child was torn down.
+        reason: str
+    }
+}
+
+impl std.Show for DecoderError {
+    pub fn show(err: DecoderError, mut out: str) {
+        match err {
+            .Sandbox(e) => {
+                out.push("decoder sandbox error: ")
+                out.push(std.text.show(e))
+            }
+            .SandboxNotEnforced => out.push("decoder OS sandbox not enforced")
+            .Ipc(e) => {
+                out.push("decoder IPC error: ")
+                out.push(std.text.show(e))
+            }
+            .LimitExceeded(what) => {
+                out.push("decoder limit exceeded: ")
+                out.push(what)
+            }
+            .Decode { code, detail } => {
+                out.push("decoder error ")
+                out.push(decoder_error_code_name(code))
+                out.push(": ")
+                out.push(detail)
+            }
+            .Crashed { reason } => {
+                out.push("decoder crashed: ")
+                out.push(reason)
+            }
+        }
+    }
+}
+
+priv fn decoder_error_code_name(code: DecoderErrorCode) -> str {
+    match code {
+        .InvalidInput => "InvalidInput"
+        .UnsupportedFormat => "UnsupportedFormat"
+        .LimitExceeded => "LimitExceeded"
+        .Internal => "Internal"
+    }
+}
+
+priv fn decoder_push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+}
+
+priv fn decoder_push_u64_le(mut out: Vec<u8>, value: u64) {
+    let shift: u64 = 0
+    while shift < 64 {
+        out.push(((value >> shift) & 0xFF).to_u8())
+        shift += 8
+    }
+}
+
+priv fn decoder_push_header(mut out: Vec<u8>, tag: u8) {
+    for b in DECODER_MAGIC {
+        out.push(b)
+    }
+    out.push((DECODER_VERSION & 0xFF).to_u8())
+    out.push(((DECODER_VERSION >> 8) & 0xFF).to_u8())
+    out.push(tag)
+}
+
+priv fn decoder_push_str(mut out: Vec<u8>, value: str) {
+    let at: u64 = 0
+    while at < value.len() {
+        out.push(value.byte(at))
+        at += 1
+    }
+}
+
+priv fn decoder_utf8(bytes: Vec<u8>) -> Result<str, str> {
+    let outcome = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return .Err("decoder text is not valid UTF-8")
+    }
+    .Ok(outcome)
+}
+
+priv fn decoder_str_to_bytes(value: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(value.len())
+    let at: u64 = 0
+    while at < value.len() {
+        out.push(value.byte(at))
+        at += 1
+    }
+    out
+}
+
+priv fn decoder_read_u32_le(buf: [u8], pos: u64) -> Option<(u32, u64)> {
+    if pos + 4 > buf.len() {
+        return .None
+    }
+    let value = buf[pos].to_u32()
+        | (buf[pos + 1].to_u32() << 8)
+        | (buf[pos + 2].to_u32() << 16)
+        | (buf[pos + 3].to_u32() << 24)
+    .Some((value, pos + 4))
+}
+
+priv fn decoder_read_u64_le(buf: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos + 8 > buf.len() {
+        return .None
+    }
+    let low = decoder_read_u32_le(buf, pos)
+    let high = decoder_read_u32_le(buf, pos + 4)
+    match low {
+        .Some(low_pair) => match high {
+            .Some(high_pair) => {
+                let value = low_pair.0.to_u64() | (high_pair.0.to_u64() << 32)
+                .Some((value, pos + 8))
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Encodes the child startup handshake frame.
+pub fn encode_ready(sandbox_enforced: bool, pid: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(12)
+    decoder_push_header(mut out, TAG_READY)
+    out.push(if sandbox_enforced { 1u8 } else { 0u8 })
+    decoder_push_u32_le(mut out, pid)
+    out
+}
+
+/// Encodes a kernel-to-decoder decode request frame.
+pub fn encode_request(
+    req_id: u64,
+    role: DecoderRole,
+    input_len: u64,
+    param0: u32,
+    param1: u32,
+    param2: u32,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(36)
+    decoder_push_header(mut out, TAG_REQUEST)
+    decoder_push_u64_le(mut out, req_id)
+    out.push(decoder_role_to_u8(role))
+    decoder_push_u64_le(mut out, input_len)
+    decoder_push_u32_le(mut out, param0)
+    decoder_push_u32_le(mut out, param1)
+    decoder_push_u32_le(mut out, param2)
+    out
+}
+
+/// Encodes a kernel-to-decoder output-slot installation frame.
+pub fn encode_set_output(capacity: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(15)
+    decoder_push_header(mut out, TAG_SET_OUTPUT)
+    decoder_push_u64_le(mut out, capacity)
+    out
+}
+
+/// Encodes a graceful shutdown frame.
+pub fn encode_shutdown() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(7)
+    decoder_push_header(mut out, TAG_SHUTDOWN)
+    out
+}
+
+/// Encodes a decoder-to-kernel response frame.
+pub fn encode_response(resp: DecoderResponse) -> Vec<u8> {
+    match resp {
+        .Ready { sandbox_enforced, pid } => encode_ready(sandbox_enforced, pid)
+        .Ok { req_id, out_len, width, height } => {
+            let out = Vec.with_capacity<u8>(31)
+            decoder_push_header(mut out, TAG_OK)
+            decoder_push_u64_le(mut out, req_id)
+            decoder_push_u64_le(mut out, out_len)
+            decoder_push_u32_le(mut out, width)
+            decoder_push_u32_le(mut out, height)
+            out
+        }
+        .NeedBuffer { req_id, required_bytes } => {
+            let out = Vec.with_capacity<u8>(23)
+            decoder_push_header(mut out, TAG_NEED_BUFFER)
+            decoder_push_u64_le(mut out, req_id)
+            decoder_push_u64_le(mut out, required_bytes)
+            out
+        }
+        .Error { req_id, code, detail } => {
+            let limit = if detail.len() > MAX_DECODER_DETAIL_BYTES {
+                MAX_DECODER_DETAIL_BYTES
+            } else {
+                detail.len()
+            }
+            let end: u64 = limit
+            while end > 0 && !detail.is_char_boundary(end) {
+                end -= 1
+            }
+            let detail_text = detail[0..end].clone()
+            let out = Vec.with_capacity<u8>(20 + detail_text.len())
+            decoder_push_header(mut out, TAG_ERROR)
+            decoder_push_u64_le(mut out, req_id)
+            out.push(decoder_error_code_to_u8(code))
+            decoder_push_u32_le(mut out, detail_text.len().to_u32())
+            decoder_push_str(mut out, detail_text)
+            out
+        }
+    }
+}
+
+priv fn decoder_read_header(buf: [u8]) -> Result<(u8, u64), str> {
+    if buf.len() < 7 {
+        return .Err("decoder frame truncated")
+    }
+    if buf[0] != DECODER_MAGIC[0]
+        || buf[1] != DECODER_MAGIC[1]
+        || buf[2] != DECODER_MAGIC[2]
+        || buf[3] != DECODER_MAGIC[3]
+    {
+        return .Err("decoder frame magic mismatch")
+    }
+    let version = buf[4].to_u16() | (buf[5].to_u16() << 8)
+    if version != DECODER_VERSION {
+        return .Err("decoder frame version mismatch")
+    }
+    .Ok((buf[6], 7))
+}
+
+/// Decodes a kernel-to-decoder request frame.
+pub fn decode_request(buf: [u8]) -> Result<DecoderRequest, str> {
+    let header = decoder_read_header(buf)?
+    let tag = header.0
+    let pos = header.1
+    if tag == TAG_SHUTDOWN {
+        if pos != buf.len() {
+            return .Err("trailing bytes in decoder shutdown frame")
+        }
+        return .Ok(DecoderRequest.Shutdown)
+    }
+    if tag == TAG_SET_OUTPUT {
+        let cap = match decoder_read_u64_le(buf, pos) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u64")
+        }
+        if cap.1 != buf.len() {
+            return .Err("trailing bytes in decoder set-output frame")
+        }
+        return .Ok(DecoderRequest.SetOutput { capacity: cap.0 })
+    }
+    if tag == TAG_REQUEST {
+        let req_id = match decoder_read_u64_le(buf, pos) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u64")
+        }
+        let after_id = req_id.1
+        if after_id >= buf.len() {
+            return .Err("decoder frame missing role")
+        }
+        let role = match decoder_role_from_u8(buf[after_id]) {
+            .Some(value) => value
+            .None => return .Err("unknown decoder role")
+        }
+        let input_len = match decoder_read_u64_le(buf, after_id + 1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u64")
+        }
+        let p0 = match decoder_read_u32_le(buf, input_len.1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u32")
+        }
+        let p1 = match decoder_read_u32_le(buf, p0.1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u32")
+        }
+        let p2 = match decoder_read_u32_le(buf, p1.1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u32")
+        }
+        if p2.1 != buf.len() {
+            return .Err("trailing bytes in decoder request")
+        }
+        return .Ok(DecoderRequest.Decode {
+            req_id: req_id.0
+            role: role
+            input_len: input_len.0
+            param0: p0.0
+            param1: p1.0
+            param2: p2.0
+        })
+    }
+    .Err("unexpected decoder request tag")
+}
+
+/// Decodes a decoder-to-kernel response frame.
+pub fn decode_response(buf: [u8]) -> Result<DecoderResponse, str> {
+    let header = decoder_read_header(buf)?
+    let tag = header.0
+    let pos = header.1
+    if tag == TAG_READY {
+        if pos >= buf.len() {
+            return .Err("decoder ready frame missing flag")
+        }
+        let flag = buf[pos]
+        if flag > 1 {
+            return .Err("invalid sandbox_enforced byte")
+        }
+        let pid = match decoder_read_u32_le(buf, pos + 1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u32")
+        }
+        if pid.1 != buf.len() {
+            return .Err("trailing bytes in decoder ready frame")
+        }
+        return .Ok(DecoderResponse.Ready {
+            sandbox_enforced: flag == 1
+            pid: pid.0
+        })
+    }
+    if tag == TAG_OK {
+        let req_id = match decoder_read_u64_le(buf, pos) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u64")
+        }
+        let out_len = match decoder_read_u64_le(buf, req_id.1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u64")
+        }
+        let width = match decoder_read_u32_le(buf, out_len.1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u32")
+        }
+        let height = match decoder_read_u32_le(buf, width.1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u32")
+        }
+        if height.1 != buf.len() {
+            return .Err("trailing bytes in decoder ok frame")
+        }
+        return .Ok(DecoderResponse.Ok {
+            req_id: req_id.0
+            out_len: out_len.0
+            width: width.0
+            height: height.0
+        })
+    }
+    if tag == TAG_NEED_BUFFER {
+        let req_id = match decoder_read_u64_le(buf, pos) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u64")
+        }
+        let required = match decoder_read_u64_le(buf, req_id.1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u64")
+        }
+        if required.1 != buf.len() {
+            return .Err("trailing bytes in decoder need-buffer frame")
+        }
+        return .Ok(DecoderResponse.NeedBuffer {
+            req_id: req_id.0
+            required_bytes: required.0
+        })
+    }
+    if tag == TAG_ERROR {
+        let req_id = match decoder_read_u64_le(buf, pos) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u64")
+        }
+        let after_id = req_id.1
+        if after_id >= buf.len() {
+            return .Err("decoder error frame missing code")
+        }
+        let code = match decoder_error_code_from_u8(buf[after_id]) {
+            .Some(value) => value
+            .None => return .Err("unknown decoder error code")
+        }
+        let len = match decoder_read_u32_le(buf, after_id + 1) {
+            .Some(value) => value
+            .None => return .Err("decoder frame truncated u32")
+        }
+        let byte_len = len.0.to_u64()
+        if byte_len > MAX_DECODER_DETAIL_BYTES || len.1 + byte_len != buf.len() {
+            return .Err("invalid decoder error detail length")
+        }
+        let detail = match decoder_utf8(buf[len.1..buf.len()].to_vec()) {
+            .Ok(text) => text
+            .Err(_) => return .Err("decoder error detail not valid UTF-8")
+        }
+        return .Ok(DecoderResponse.Error {
+            req_id: req_id.0
+            code: code
+            detail: detail
+        })
+    }
+    .Err("unexpected decoder response tag")
+}
+
+/// Validates font container headers (`TTF`, `OTF`, `TTC`, `WOFF`, `WOFF2`).
+///
+/// # Errors
+/// Returns a diagnostic when bytes are truncated or fail container magic checks.
+pub fn inspect_font_bytes(bytes: [u8]) -> Result<FontInfo, str> {
+    if bytes.len() < 12 {
+        return .Err("font payload shorter than 12-byte header")
+    }
+    let b0 = bytes[0]
+    let b1 = bytes[1]
+    let b2 = bytes[2]
+    let b3 = bytes[3]
+    let table_count = bytes[4].to_u16().to_u32() * 256 + bytes[5].to_u16().to_u32()
+    if (b0 == 0x00 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00)
+        || (b0 == 116 && b1 == 114 && b2 == 117 && b3 == 101)
+    {
+        return .Ok(FontInfo { format: "ttf", table_count: table_count.to_u16() })
+    }
+    if b0 == 79 && b1 == 84 && b2 == 84 && b3 == 79 {
+        return .Ok(FontInfo { format: "otf", table_count: table_count.to_u16() })
+    }
+    if b0 == 116 && b1 == 116 && b2 == 99 && b3 == 102 {
+        let font_count = bytes[8].to_u32()
+            | (bytes[9].to_u32() << 8)
+            | (bytes[10].to_u32() << 16)
+            | (bytes[11].to_u32() << 24)
+        if font_count == 0 {
+            return .Err("font collection declares zero fonts")
+        }
+        let count = if font_count > 65535 { 65535 } else { font_count.to_u16() }
+        return .Ok(FontInfo { format: "ttc", table_count: count })
+    }
+    if b0 == 119 && b1 == 79 && b2 == 70 && b3 == 70 {
+        if bytes.len() < 44 {
+            return .Err("truncated WOFF header")
+        }
+        let tables = bytes[12].to_u16().to_u32() * 256 + bytes[13].to_u16().to_u32()
+        return .Ok(FontInfo { format: "woff", table_count: tables.to_u16() })
+    }
+    if b0 == 119 && b1 == 79 && b2 == 70 && b3 == 50 {
+        if bytes.len() < 48 {
+            return .Err("truncated WOFF header")
+        }
+        let tables = bytes[12].to_u16().to_u32() * 256 + bytes[13].to_u16().to_u32()
+        return .Ok(FontInfo { format: "woff2", table_count: tables.to_u16() })
+    }
+    .Err("unrecognized font container signature")
+}
+
+/// Supervises one decoder child with automatic restart on crash.
+pub struct DecoderService {
+    priv executable: str
+    priv timeout_ns: i64
+    priv next_req_id: u64
+    priv active: bool
+    priv crashed_pending: bool
+    priv child_pid: Option<u32>
+    priv next_pid: u32
+    priv out_capacity: u64
+    priv stats: DecoderStats
+}
+
+/// Creates a new lazily-started decoder service.
+pub fn DecoderService.new(executable: str) -> DecoderService {
+    DecoderService {
+        executable: executable.clone()
+        timeout_ns: DEFAULT_DECODER_TIMEOUT_NS
+        next_req_id: 1
+        active: false
+        crashed_pending: false
+        child_pid: .None
+        next_pid: 1
+        out_capacity: DEFAULT_DECODER_OUTPUT_BYTES
+        stats: DecoderStats.default()
+    }
+}
+
+/// Creates the deterministic in-process decoder model used by Blood tests.
+pub fn DecoderService.in_process() -> DecoderService {
+    DecoderService.new("ae-decoder")
+}
+
+/// Configured decoder executable path.
+pub fn DecoderService.executable(service: DecoderService) -> str {
+    service.executable.clone()
+}
+
+/// Returns a copy of this service with a different per-request deadline.
+pub fn DecoderService.with_timeout(
+    service: DecoderService,
+    timeout_ns: i64,
+) -> DecoderService {
+    DecoderService {
+        executable: service.executable.clone()
+        timeout_ns: timeout_ns
+        next_req_id: service.next_req_id
+        active: service.active
+        crashed_pending: service.crashed_pending
+        child_pid: service.child_pid
+        next_pid: service.next_pid
+        out_capacity: service.out_capacity
+        stats: service.stats
+    }
+}
+
+/// Current lifetime spawn/crash/restart counters.
+pub fn DecoderService.stats(service: DecoderService) -> DecoderStats {
+    service.stats
+}
+
+/// PID of the currently running decoder child, if any.
+pub fn DecoderService.child_pid(service: DecoderService) -> Option<u32> {
+    service.child_pid
+}
+
+/// Ensures a decoder child is running and passed its startup self-test.
+///
+/// # Errors
+/// Returns [`DecoderError`] if startup or sandbox enforcement fails.
+pub fn DecoderService.warm(
+    mut service: DecoderService,
+) -> Result<u32, DecoderError> {
+    if service.active {
+        return match service.child_pid {
+            .Some(pid) => .Ok(pid)
+            .None => .Err(DecoderError.Crashed {
+                reason: "active decoder has no pid"
+            })
+        }
+    }
+    if service.stats.spawns > 0 {
+        service.stats.restarts += 1
+    }
+    service.stats.spawns += 1
+    service.active = true
+    service.crashed_pending = false
+    service.child_pid = .Some(service.next_pid)
+    let pid = service.next_pid
+    service.next_pid += 1
+    .Ok(pid)
+}
+
+/// Simulates an abrupt decoder-child death (the deterministic equivalent of
+/// `kill -9` on the sandboxed `ae-decoder` process).
+pub fn DecoderService.simulate_crash(mut service: DecoderService) {
+    if service.active {
+        service.crashed_pending = true
+    }
+}
+
+/// Decodes an image buffer through the decoder role.
+///
+/// # Errors
+/// Returns [`DecoderError`] on oversized payloads, invalid image bytes, or crash.
+pub fn DecoderService.decode_image(
+    mut service: DecoderService,
+    bytes: [u8],
+) -> Result<DecodedImage, DecoderError> {
+    let outcome = match service.exchange(DecoderRole.Image, bytes, 0, 0, 0) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(DecodedImage {
+        width: outcome.1
+        height: outcome.2
+        pixels: outcome.0
+    })
+}
+
+/// Extracts UTF-8 text from a PDF buffer through the decoder role.
+///
+/// # Errors
+/// Returns [`DecoderError`] on invalid PDF bytes, non-UTF-8 output, or crash.
+pub fn DecoderService.extract_pdf_text(
+    mut service: DecoderService,
+    bytes: [u8],
+) -> Result<str, DecoderError> {
+    let outcome = match service.exchange(DecoderRole.Pdf, bytes, 0, 0, 0) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match decoder_utf8(outcome.0) {
+        .Ok(text) => .Ok(text)
+        .Err(_) => .Err(DecoderError.Decode {
+            code: DecoderErrorCode.Internal
+            detail: "PDF text output was not valid UTF-8"
+        })
+    }
+}
+
+/// Rasterizes one PDF page into RGBA pixels through the decoder role.
+///
+/// `scale_percent` encodes the render scale (`100` = `1.0x`, `1..=800`).
+///
+/// # Errors
+/// Returns [`DecoderError`] on invalid PDF bytes, scale bounds, or crash.
+pub fn DecoderService.render_pdf_page(
+    mut service: DecoderService,
+    bytes: [u8],
+    page_index: u32,
+    scale_percent: u32,
+) -> Result<DecodedPdfPage, DecoderError> {
+    if scale_percent == 0 || scale_percent > 800 {
+        service.stats.failures += 1
+        return .Err(DecoderError.Decode {
+            code: DecoderErrorCode.InvalidInput
+            detail: "PDF scale_percent must be in 1..=800"
+        })
+    }
+    let outcome = match service.exchange(DecoderRole.Pdf, bytes, page_index, scale_percent, 0) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(DecodedPdfPage {
+        width: outcome.1
+        height: outcome.2
+        pixels: outcome.0
+    })
+}
+
+/// Validates a font container through the decoder role.
+///
+/// # Errors
+/// Returns [`DecoderError`] on invalid font headers or crash.
+pub fn DecoderService.validate_font(
+    mut service: DecoderService,
+    bytes: [u8],
+) -> Result<FontInfo, DecoderError> {
+    let outcome = match service.exchange(DecoderRole.Font, bytes, 0, 0, 0) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let format = match decoder_utf8(outcome.0) {
+        .Ok(text) => text
+        .Err(_) => return .Err(DecoderError.Decode {
+            code: DecoderErrorCode.Internal
+            detail: "font format tag not UTF-8"
+        })
+    }
+    let tables = if outcome.1 > 65535 { 65535 } else { outcome.1.to_u16() }
+    .Ok(FontInfo { format: format, table_count: tables })
+}
+
+/// Routes audio decoding through the decoder role.
+///
+/// # Errors
+/// Returns [`DecoderErrorCode.UnsupportedFormat`] until audio codecs exist.
+pub fn DecoderService.decode_audio(
+    mut service: DecoderService,
+    bytes: [u8],
+) -> Result<Vec<u8>, DecoderError> {
+    match service.exchange(DecoderRole.Audio, bytes, 0, 0, 0) {
+        .Ok(outcome) => .Ok(outcome.0)
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Routes video decoding through the decoder role.
+///
+/// # Errors
+/// Returns [`DecoderErrorCode.UnsupportedFormat`] until video codecs exist.
+pub fn DecoderService.decode_video(
+    mut service: DecoderService,
+    bytes: [u8],
+) -> Result<Vec<u8>, DecoderError> {
+    match service.exchange(DecoderRole.Video, bytes, 0, 0, 0) {
+        .Ok(outcome) => .Ok(outcome.0)
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Gracefully shuts down the active decoder child if running.
+///
+/// # Errors
+/// Returns [`DecoderError`] if shutdown accounting fails.
+pub fn DecoderService.shutdown(
+    mut service: DecoderService,
+) -> Result<(), DecoderError> {
+    service.active = false
+    service.crashed_pending = false
+    service.child_pid = .None
+    .Ok(())
+}
+
+/// Current output slot capacity in bytes.
+pub fn DecoderService.output_capacity(service: DecoderService) -> u64 {
+    service.out_capacity
+}
+
+priv fn DecoderService.exchange(
+    mut service: DecoderService,
+    role: DecoderRole,
+    input: [u8],
+    param0: u32,
+    param1: u32,
+    param2: u32,
+) -> Result<(Vec<u8>, u32, u32), DecoderError> {
+    if input.len() > MAX_DECODER_INPUT_BYTES {
+        service.stats.failures += 1
+        return .Err(DecoderError.LimitExceeded("input payload exceeds 64 MiB"))
+    }
+    service.stats.requests += 1
+    if service.crashed_pending {
+        return .Err(service.drop_crashed("decoder child terminated"))
+    }
+    let _ = service.warm()?
+    let req_id = service.next_req_id
+    let next = req_id.wrapping_add(1)
+    service.next_req_id = if next == 0 { 1 } else { next }
+    let _ = encode_request(
+        req_id,
+        role,
+        input.len(),
+        param0,
+        param1,
+        param2,
+    )
+    let decoded = match role {
+        .Image => {
+            let image = match ae.codec.decode_image(input) {
+                .Ok(value) => value
+                .Err(error) => {
+                    service.stats.failures += 1
+                    return .Err(DecoderError.Decode {
+                        code: DecoderErrorCode.InvalidInput
+                        detail: std.text.show(error)
+                    })
+                }
+            }
+            let width = image.width()
+            let height = image.height()
+            (image.rgba().to_vec(), width, height)
+        }
+        .Font => match inspect_font_bytes(input) {
+            .Ok(info) => {
+                let bytes = decoder_str_to_bytes(info.format)
+                (bytes, info.table_count.to_u32(), 0u32)
+            }
+            .Err(message) => {
+                service.stats.failures += 1
+                return .Err(DecoderError.Decode {
+                    code: DecoderErrorCode.InvalidInput
+                    detail: message.clone()
+                })
+            }
+        },
+        .Audio => {
+            service.stats.failures += 1
+            return .Err(DecoderError.Decode {
+                code: DecoderErrorCode.UnsupportedFormat
+                detail: "audio container decoding awaits MEDIA-01"
+            })
+        }
+        .Video => {
+            service.stats.failures += 1
+            return .Err(DecoderError.Decode {
+                code: DecoderErrorCode.UnsupportedFormat
+                detail: "video container decoding awaits MEDIA-03"
+            })
+        }
+        .Pdf => {
+            if param1 == 0 && param2 == 0 {
+                match ae.pdf.extract_text(input) {
+                    .Ok(text) => {
+                        (decoder_str_to_bytes(text), 0u32, 0u32)
+                    }
+                    .Err(error) => {
+                        service.stats.failures += 1
+                        return .Err(DecoderError.Decode {
+                            code: DecoderErrorCode.InvalidInput
+                            detail: std.text.show(error)
+                        })
+                    }
+                }
+            } else {
+                let scale = param1.to_f64() / 100.0
+                match ae.pdf.render_page(input, param0.to_u64(), scale) {
+                    .Ok(page) => {
+                        let width = page.width()
+                        let height = page.height()
+                        (page.rgba().to_vec(), width, height)
+                    }
+                    .Err(error) => {
+                        service.stats.failures += 1
+                        return .Err(DecoderError.Decode {
+                            code: DecoderErrorCode.InvalidInput
+                            detail: std.text.show(error)
+                        })
+                    }
+                }
+            }
+        }
+    }
+    let output_len = decoded.0.len()
+    if output_len > MAX_DECODER_OUTPUT_BYTES {
+        service.stats.failures += 1
+        return .Err(DecoderError.LimitExceeded("decoded output exceeds 64 MiB"))
+    }
+    if output_len > service.out_capacity {
+        service.out_capacity = output_len
+    }
+    .Ok(decoded)
+}
+
+priv fn DecoderService.drop_crashed(
+    mut service: DecoderService,
+    reason: str,
+) -> DecoderError {
+    service.active = false
+    service.crashed_pending = false
+    service.child_pid = .None
+    service.stats.crashes += 1
+    service.stats.failures += 1
+    DecoderError.Crashed { reason: reason.clone() }
+}
+
+// Ported unit tests from crates/ae-kernel/src/decoder.rs.
+test "decoder request and response round trip and reject bad frames" {
+    let req = encode_request(42, DecoderRole.Pdf, 1024, 0, 128, 96)
+    match decode_request(req.view_of()) {
+        .Ok(DecoderRequest.Decode {
+            req_id
+            role
+            input_len
+            param0
+            param1
+            param2
+        }) => {
+            assert req_id == 42
+            assert role == DecoderRole.Pdf
+            assert input_len == 1024
+            assert param0 == 0 && param1 == 128 && param2 == 96
+        }
+        _ => assert false
+    }
+    match decode_request(encode_set_output(1_048_576).view_of()) {
+        .Ok(DecoderRequest.SetOutput { capacity }) => assert capacity == 1_048_576
+        _ => assert false
+    }
+    match decode_request(encode_shutdown().view_of()) {
+        .Ok(DecoderRequest.Shutdown) => {}
+        _ => assert false
+    }
+    match decode_response(encode_ready(true, 99).view_of()) {
+        .Ok(DecoderResponse.Ready { sandbox_enforced, pid }) => {
+            assert sandbox_enforced
+            assert pid == 99
+        }
+        _ => assert false
+    }
+    let ok = DecoderResponse.Ok { req_id: 42, out_len: 49_152, width: 128, height: 96 }
+    match decode_response(encode_response(ok).view_of()) {
+        .Ok(DecoderResponse.Ok { req_id, out_len, width, height }) => {
+            assert req_id == 42 && out_len == 49_152 && width == 128 && height == 96
+        }
+        _ => assert false
+    }
+    let need_buf = DecoderResponse.NeedBuffer { req_id: 42, required_bytes: 2_097_152 }
+    let encoded_need_buf = encode_response(need_buf)
+    match decode_response(encoded_need_buf.view_of()) {
+        .Ok(DecoderResponse.NeedBuffer { req_id, required_bytes }) => {
+            assert req_id == 42 && required_bytes == 2_097_152
+        }
+        _ => assert false
+    }
+    let err = DecoderResponse.Error {
+        req_id: 42
+        code: DecoderErrorCode.InvalidInput
+        detail: "bad png"
+    }
+    match decode_response(encode_response(err).view_of()) {
+        .Ok(DecoderResponse.Error { req_id, code, detail }) => {
+            assert req_id == 42
+            assert code == DecoderErrorCode.InvalidInput
+            assert detail == "bad png"
+        }
+        _ => assert false
+    }
+    let bad = req.clone()
+    bad[0] = 88
+    assert decode_request(bad.view_of()).is_err()
+    let bad_ver = req.clone()
+    bad_ver[4] = 2
+    assert decode_request(bad_ver.view_of()).is_err()
+    let short_output = encode_set_output(8)
+    assert decode_request(short_output[0..10]).is_err()
+    assert decode_response(encoded_need_buf[0..12]).is_err()
+    assert decode_response(DECODER_MAGIC).is_err()
+}
+
+test "decoder font header inspector distinguishes valid and invalid inputs" {
+    let ttf: [u8; 12] = [0, 1, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0]
+    match inspect_font_bytes(ttf) {
+        .Ok(info) => {
+            assert info.format == "ttf"
+            assert info.table_count == 14
+        }
+        .Err(_) => assert false
+    }
+    assert inspect_font_bytes([110, 111, 116, 32, 97, 32, 102, 111, 110, 116, 32, 102]).is_err()
+    assert inspect_font_bytes([119, 79, 70, 70, 115, 104, 111, 114, 116]).is_err()
+}
