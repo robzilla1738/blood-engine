@@ -1,11 +1,11 @@
 # Architecture
 
-Blood Engine is a source-level Blood port of Aux Engine. It keeps the reference
-engine's crate boundaries and pipeline, but replaces Rust-only mechanisms
-(`unsafe`, trait objects, `Rc<RefCell<_>>`, `Drop`, threads, external codec and
-crypto crates) with Blood 0.0.26 equivalents. This document describes the
-pipeline, the package layers, and the main adaptations. For crate-by-crate
-coverage see [CRATE_MAP.md](CRATE_MAP.md); for known gaps see
+Blood Engine 0.1.0 (`blood-engine/`) is a source-level Blood 0.0.26 port of Aux
+Engine. It keeps the reference engine's crate boundaries and pipeline, but
+replaces Rust-only mechanisms (`unsafe`, trait objects, `Rc<RefCell<_>>`,
+`Drop`, threads, external codec and crypto crates) with Blood equivalents. This
+document describes the pipeline, the package layers, and the main adaptations.
+For crate-by-crate coverage see [CRATE_MAP.md](CRATE_MAP.md); for known gaps see
 [PARITY.md](PARITY.md).
 
 ## Engine pipeline
@@ -14,7 +14,8 @@ The browser pipeline follows the Rust reference:
 
 ```text
 navigation / URL
-  ae-url ──► ae-net (HTTP/1.1, HTTP/2, HTTP/3 codecs; TLS control plane; cache, cookies, partitions)
+  ae-url ──► ae-net (HTTP/1.1, HTTP/2, HTTP/3 codecs; TLS 1.3 wire handshake/records,
+               protected QUIC, X.509; cache, cookies, partitions)
                │
                ▼
   ae-encoding / ae-codec ──► ae-html / ae-xml ──► ae-dom (+ ae-gc, ae-webidl)
@@ -40,12 +41,15 @@ Host / system
   ae-storage + ae-storage-kv (IDB/OPFS/Web Storage/Cache, durable partitions, WebCrypto)
   ae-embed + ae-embed-ffi + ae-devtools + ae-agent + ae-extensions
   ae-a11y, ae-workers, ae-audio, ae-webnn, ae-webrtc, ae-pdf
-  ae-specgen, ae-shader, ae-testing, ae-base
+  ae-specgen, ae-shader, ae-testing, ae-base, fuzz
 ```
 
 `ae-webgpu` validates compute WGSL through `ae-shader` and submits one optional
 compute dispatch through the `ae-gpu` HAL. `ae-specgen` and `ae-webidl` generate
-and validate spec-derived tables and IDL descriptors at the library level.
+and validate spec-derived tables and IDL descriptors at the library level. The
+`fuzz` package mirrors the Rust fuzz harnesses (`css_parse`, `html_parse`,
+`ipc_schema_decode`, `js_parse`, `url_parse`, `wasm_decode`, `jit_diff`) for
+local totality/invariant/differential checks.
 
 ## Package dependency layers
 
@@ -56,33 +60,54 @@ edges noted in the package files. The main layers are:
 | Layer | Packages | Notes |
 | --- | --- | --- |
 | Foundation | `ae-base`, `ae-ipc-schema`, `ae-ipc` | Generational slots, interned atoms, site/partition IDs, framed IPC wire protocol and Unix-socket channels |
-| Data and parsing | `ae-encoding`, `ae-url`, `ae-regex`, `ae-text`, `ae-codec`, `ae-pdf`, `ae-xml`, `ae-xslt`, `ae-css`, `ae-html`, `ae-specgen`, `ae-webidl` | Clean-room decoders and parsers; generated Unicode/spec tables |
+| Data and parsing | `ae-encoding`, `ae-url`, `ae-regex`, `ae-text`, `ae-codec`, `ae-pdf`, `ae-xml`, `ae-xslt`, `ae-css`, `ae-html`, `ae-specgen`, `ae-webidl` | Clean-room decoders and parsers; generated Unicode/spec tables and embedded corpora |
 | JS and execution | `ae-gc`, `ae-js-syntax`, `ae-js-bytecode`, `ae-js-vm`, `ae-jit-masm`, `ae-codegen`, `ae-jit`, `ae-wasm`, `ae-shader` | Arena JavaScript VM, bytecode, plans/compilers, safe code generation and emulation, Wasm interpreter, shader compilers |
-| Graphics and rendering | `ae-gpu`, `ae-raster`, `ae-paint`, `ae-compositor`, `ae-webgpu`, `ae-style`, `ae-render-tree`, `ae-layout`, `ae-a11y` | Safe GPU HAL with software backend; CPU rasterizer; style/layout/paint; accessibility tree |
-| Runtime and platform | `ae-dom`, `ae-storage-kv`, `ae-storage`, `ae-net`, `ae-sandbox`, `ae-kernel`, `ae-renderer`, `ae-runtime`, `ae-extensions`, `ae-workers`, `ae-audio`, `ae-webnn`, `ae-webrtc` | DOM host, event loop, storage, networking, sandbox/IPC, child renderer, extension/worker/media models |
+| Graphics and rendering | `ae-gpu`, `ae-raster`, `ae-paint`, `ae-compositor`, `ae-webgpu`, `ae-style`, `ae-render-tree`, `ae-layout`, `ae-a11y` | Safe GPU HAL with software core and opt-in native Metal backend; CPU rasterizer; style/layout/paint; accessibility tree |
+| Runtime and platform | `ae-dom`, `ae-storage-kv`, `ae-storage`, `ae-net`, `ae-sandbox`, `ae-kernel`, `ae-renderer`, `ae-runtime`, `ae-extensions`, `ae-workers`, `ae-audio`, `ae-webnn`, `ae-webrtc` | DOM host, event loop, storage, TLS/QUIC/networking, sandbox/IPC, child renderer, extension/worker/media models |
 | Shell and embedding | `ae-appkit`, `ae-shell-headless`, `ae-shell`, `ae-embed`, `ae-embed-ffi`, `ae-devtools`, `ae-agent` | Headless renderer CLI, interactive shell, native macOS window bridge, embedding API/C ABI, CDP/BiDi devtools, agent primitives |
-| Verification | `ae-testing`, `xtask`, `bindings`, `devtools-ui` | Conformance runners and fixtures, workspace tooling, binding contract model, accessibility panel renderer |
+| Verification | `ae-testing`, `xtask`, `bindings`, `devtools-ui`, `fuzz` | Conformance runners and fixtures, workspace tooling, binding contract model, accessibility panel renderer, fuzz harnesses |
 
 Some Blood dependency edges differ in shape from the Rust build because Blood
 has no conditional features or trait-object sinks. For example, `ae-gpu`
 depends on `ae-shader` (software execution over shader IR), `ae-raster` and
 `ae-compositor` depend on `ae-gpu`, and `ae-shell` enables `ae-appkit` with
 `allow_ffi: true`. `ae-net` declares `ae-specgen` as a dependency (its MIME-type
-tests use `ae.specgen.parse_json`). Always treat `package.blood` as
-authoritative.
+tests use `ae.specgen.parse_json`). `ae-gpu`'s native Metal bridge is also
+behind an explicit `allow_ffi` root requirement; see below. Always treat
+`package.blood` as authoritative.
 
 ## Blood adaptations
 
 ### Arena JavaScript VM (`ae-js-vm`)
 
 The Rust VM uses NaN-boxed values, GC cells, trait-object host sinks, and a
-four-tier JIT pipeline. The Blood port (`ae.js.vm`) uses a safe arena:
+four-tier JIT pipeline. The Blood port (`ae.js.vm`, 152 tests) uses a safe arena
+and has grown well beyond the initial core:
 
 - Values are a typed `JsValue` enum; objects, strings, environments, and
   functions live in `Vec` arenas addressed by IDs. No `unsafe`, no NaN boxing,
-  and no moving collector.
-- Arena IDs replace `Gc<T>` handles. `Realm.heap_stats` reports the fixed 32 GiB
-  reservation with zero collection counters; `Realm.collect_*` are no-ops.
+  and no moving collector. Arena IDs replace `Gc<T>` handles; `Realm.collect_*`
+  are no-ops and collection counters are zero.
+- Implemented language/runtime surfaces include real Symbols and symbol-keyed
+  properties, `Map`/`Set`/`WeakMap`/`WeakSet` and live iterators, typed arrays/
+  `ArrayBuffer`/`SharedArrayBuffer`/`DataView`/`Atomics`, classes/private fields/
+  `super`, generators and async functions/async generators, `Proxy`/`Reflect`,
+  module graph linking with live bindings, TLA, dynamic `import()`, import
+  attributes, JSON/text/bytes modules, the WebAssembly JS API, broad
+  `crypto.subtle`, Intl constructors and Temporal basics, `Array[Symbol.species]`,
+  `WeakRef`/`FinalizationRegistry`, `Blob`/`File`, `ShadowRealm`, and many pure
+  DOM helper modules.
+- Remaining gaps are honest: async-generator `yield*` delegation does not await
+  delegated promises; Promise species is absent; deferred/source-phase module
+  edge cases, `import.meta.resolve`, and `eval('import.meta')` are limited;
+  Proxy invariants are partial; WebAssembly rejects imported JS functions,
+  replays instances per call without persistent internal state, and does not
+  bridge non-null `externref` or tags; default crypto CSPRNG is deterministic
+  per realm and wrap/unwrap supports AES-KW; Intl/Temporal is a deterministic
+  English/Western subset; host storage/console callbacks are not retained; GC is
+  a no-op for WeakRef/FinalizationRegistry; streams, fetch, and DOM/window
+  globals are absent; array-species edges are simplified; JIT/GC tiering hooks
+  are metadata-only; ShadowRealm shares caller intrinsics.
 - Blood cannot store capturing trait objects. Host installers accept generic
   `H: Host` bounds and record capability installation or use in-memory arena
   state. `Realm` does not retain a `DomHost`, `FetchHost`, `ConsoleHost`, or
@@ -93,7 +118,9 @@ four-tier JIT pipeline. The Blood port (`ae.js.vm`) uses a safe arena:
   properties use a NUL-prefixed internal key in the string-keyed property map.
 - Tiering metadata (`JitState`, plan/report types, property cache) is ported,
   but the VM exposes no region-entry, OSR, deopt, or telemetry hooks. See
-  [PARITY.md](PARITY.md#ae-js-vm-the-partial-crate) for the partial status.
+  [PARITY.md](PARITY.md#ae-js-vm-the-partial-crate) and
+  [`../crates/ae-js-vm/PORT_STATUS.md`](../crates/ae-js-vm/PORT_STATUS.md) for
+  the complete gap list.
 
 ### Safe code generation and execution (`ae-codegen`, `ae-jit`, `ae-wasm`)
 
@@ -120,14 +147,37 @@ four-tier JIT pipeline. The Blood port (`ae.js.vm`) uses a safe arena:
   dispatch skeleton assembler that never maps or executes bytes; there is no
   x86-64 backend.
 
-### Software GPU HAL (`ae-gpu`, `ae-raster`, `ae-paint`, `ae-compositor`, `ae-webgpu`)
+### GPU HAL and native Metal (`ae-gpu`, `ae-raster`, `ae-paint`, `ae-compositor`, `ae-webgpu`)
 
 - `ae-gpu` preserves the safe HAL: backend kinds, formats, extents, usage
   bitsets, validation, buffers, textures, pipelines, command encoding, errors,
-  and limits. `metal/mod.blood`, `metal/ffi.blood`, and `vulkan/mod.blood`
-  retain the Metal/Vulkan validation behavior and ABI value shapes, but both
-  backends execute over `software.blood`: a pure-Blood execution core over the
-  clean-room `ae-shader` IR. No Metal or Vulkan driver is loaded in Blood.
+  and limits. The portable `Device` API and its `metal/mod.blood`,
+  `metal/ffi.blood`, and `vulkan/mod.blood` validation behavior execute over
+  `software.blood`: a pure-Blood execution core over the clean-room `ae-shader`
+  IR. Portable `Device` carries no capability requirement, so all existing
+  callers keep their service rows.
+- Native macOS arm64 Metal is available through an explicit opt-in API:
+  `metal_bridge.c` (1,724 lines of C calling the Objective-C runtime without
+  Objective-C source; compiles to stubs off Apple platforms) is wrapped by the
+  safe `MetalFfi` extern service (`metal/ffi.blood`) and
+  `metal/native.blood` (`MetalDevice`, `MetalShaderLibrary`,
+  `MetalComputePipeline`, `MetalRenderPipeline`, `MetalBuffer`, `MetalTexture`,
+  dispatch/render descriptors). Every native entry point carries
+  `needs { MetalFfi }` and preserves HAL validation/error variants. Off macOS
+  `MetalDevice.new` returns `BackendUnavailable`.
+- Blood 0.0.26 computes `.Ffi` capability from workspace-root reachability along
+  `allow_ffi: true` edges. Because `ae-raster`, `ae-compositor`, and `ae-webgpu`
+  depend on `ae-gpu` without `allow_ffi: true`, portable `Device` cannot acquire
+  a `MetalFfi` requirement and stays on the software core; `ae-gpu`'s own
+  tests also cannot provide `MetalFfi` without such a root. The native path was
+  verified live (device creation, compute COPY, triangle render, stage-in draw,
+  transfers, error paths) in a standalone workspace copy that adds
+  `Dep { name: "ae-gpu", allow_ffi: true }` and
+  `provide { ae.gpu.MetalFfi }`. Wiring portable `Device` to native Metal
+  requires propagating `allow_ffi: true` across those downstream manifests.
+- Native Vulkan (`libvulkan.so.1` dlopen/dlsym) is not implemented: it faces the
+  same capability-authority constraint and was not validated on this macOS host.
+  `vulkan/mod.blood` preserves the documented typed-error/software behavior.
 - `ae-shader` supplies WGSL/GLSL parsing, validation, and MSL 3.x / SPIR-V 1.5
   emission.
 - `ae-raster` has the CPU scanline/sample rasterizer and a hybrid GPU pipeline
@@ -150,6 +200,7 @@ blocks, `extern service` declarations, and `allow_ffi: true` dependency edges.
 | `ae-appkit` | `appkit_bridge.c` (486-line C shim) reached through the safe `AppKitFfi` service; links `objc`, `AppKit`, `Foundation`, `CoreGraphics`, `CoreFoundation` on macOS | Live macOS window display/events (CPU RGBA frames uploaded as `CGImage`), main-thread checks, explicit `Window.release`. `CAMetalLayer`, `IOSurface`, and `CVDisplayLink` pacing are out of scope. |
 | `ae-sandbox` | `OsSandbox` extern service: `sandbox_init`/`sandbox_free_error` (macOS), `prctl` (Linux), `strlen`, `memcpy`, `dup2`, `fcntl`, `close` | macOS applies a strict Seatbelt profile (`(deny default) (allow sysctl-read)`). Linux applies `PR_SET_NO_NEW_PRIVS` only; seccomp-BPF/Landlock are policy models, not enforced. Child fd inheritance binds fd 3 around spawn (no `pre_exec` hook). |
 | `ae-embed-ffi` | Package exports `aux_engine_abi_version` and `aux_engine_eval`; tests add `malloc`/`free` | Validates null pointers, UTF-8, and lengths; reports truncation; each eval creates a fresh realm. `out_len` is `*mut u64` (ABI-compatible with `size_t *` on 64-bit targets; header spells `uint64_t *`). |
+| `ae-gpu` | `metal_bridge.c` (1,724-line C shim) behind the safe `MetalFfi` service; `ffi.symbols` lists bridge symbols; links `objc`, `Metal`, `Foundation` on macOS; off-Apple builds stubs | Opt-in native macOS arm64 Metal device/queue, MSL library compilation, compute/render pipelines with stage-in reflection, shared buffers/textures, CPU transfer, compute dispatch, one-draw render pass, explicit release. Requires a consumer root with `Dep { allow_ffi: true }` + `provide { MetalFfi }`; portable `Device` stays software; native Vulkan absent. |
 | `ae-kernel` | `KernelSandbox` service with `KernelSandbox.Live` and `KernelSandbox.InProcess` layers | Isolates the FFI-bearing child launcher from the kernel package. `ae-kernel` and `ae-renderer` declare `ae-sandbox` with `allow_ffi: true`; `ae-shell` enables `ae-appkit` with `allow_ffi: true`. |
 | `bindings` | `Native` service with `Native.CAbi` layer and deterministic test providers | Models the C ABI contract (status codes, truncation retry, UTF-8 validation, error formatting) from the repository-root bindings. |
 
@@ -164,22 +215,23 @@ implementations:
 
 | Area | Replacement | Known limits |
 | --- | --- | --- |
-| Encoding (`ae-encoding`) | Label resolution, BOM sniff, HTML meta prescan, streaming decoders; UTF-8/UTF-16, single-byte, Shift_JIS, EUC-JP, Big5 | GBK, GB18030, EUC-KR, and ISO-2022-JP labels resolve, but non-ASCII decoding emits U+FFFD |
-| URL (`ae-url`) | WHATWG parser/setters, host/IP, IDNA/UTS46, Punycode, PSL, origins, `URLSearchParams`; generated Unicode 16.0 IDNA/NFC tables and embedded PSL rules | IDNA/NFC tables are Unicode 16.0; corpus validation matched 2,671/2,675 IdnaTestV2 rows (4 mismatches from the Unicode 16 vs. 17 table version) and 976 urltestdata cases |
+| Encoding (`ae-encoding`) | Full WHATWG label resolution, BOM sniffing, HTML meta prescan, encoding-change algorithm, streaming encoders/decoders; UTF-8/UTF-16, all single-byte encodings, Shift_JIS, EUC-JP, Big5, GBK, gb18030 (two/four-byte ranges, GB18030-2022 overrides), EUC-KR, and ISO-2022-JP; tables and vectors from `encoding_rs` 0.8.44 | No known WHATWG encoding decoder gap; clean-room implementation is not externally audited |
+| URL (`ae-url`) | WHATWG parser/setters, host/IP/IPv6, IDNA/UTS46, Punycode, PSL, origins, `URLSearchParams`; Unicode 18.0 IDNA/NFC tables and latest PSL (10,637 rules); embedded full WPT corpora (2,675 IdnaTestV2 rows, 976 urltestdata rows, percent-encoding rows, 93 toascii rows) | Corpus slices are embedded snapshots; URL test suite is not a live WPT corpus run |
 | Regex (`ae-regex`) | ECMA-262 parser, prioritized NFA, backtracker, class sets, Unicode 17 property tables | Unicode 17 deltas over ICU4X 2.4 data |
-| Text (`ae-text`) | Face parser (cmap, metrics, `glyf`, `fvar`/`hvar`/`mvar` deltas), bidi UAX #9, line breaking UAX #14, grapheme clusters, GSUB single/ligature, GPOS mark-to-base, builtin fonts, filesystem font discovery | Composite glyph outlines, `gvar` outline interpolation, CFF, and many GSUB/GPOS lookup types are not implemented; macOS font discovery scans system font directories by filename rather than using CoreText |
-| Codecs (`ae-codec`) | Bounded inflate; non-interlaced PNG; baseline/progressive JPEG (Exif orientation); GIF first frame; WebP lossless/lossy + first animation frame; ICC validation | PNG rejects interlaced/unsupported bit depths; JPEG rejects CMYK/YCCK and 16-bit; WebP lossy omits loop filtering and uses nearest chroma upsampling, and WebP color profiles/Exif orientation are not applied; animated GIF/WebP return only the first frame |
-| Storage crypto (`ae-storage`) | Pure-Blood SHA/HMAC/HKDF/PBKDF2, AES-GCM/CBC/CTR/KW, Ed25519, X25519, ECDSA P-256/P-384/P-521, RSA-OAEP/PSS/PKCS1; WebAuthn software authenticator; FedCM mediation | Service-level primitives are present, but the JS `crypto.subtle` bridge in `ae-js-vm` wires only digest and HMAC; crypto is unaudited |
+| Text (`ae-text`) | Face parser (cmap 4/12/14, metrics, simple and composite `glyf`, `gvar` outline interpolation and phantom metrics, `fvar`/`hvar`/`mvar` deltas, CFF/CFF2 charstrings with INDEX/DICT/FDSelect/subroutines/CFF2 blends), bidi UAX #9, line breaking UAX #14 (Unicode 16 default LB rules with CSS `line-break`/`word-break`), grapheme clusters, GSUB types 1–6/8 + extension 7, GPOS types 1–8 + extension 9 (reverse chaining, cursive, mark-to-ligature/mark, contextual/chaining, feature variations, VariationIndex/device adjustments, lookup flags), builtin fonts, filesystem font discovery | No AAT/color-font tables (COLR/CPAL/SVG, `morx`/`kerx`); complex-script shaping is bounded by the ported GSUB/GPOS/bidi paths; macOS font discovery scans system directories by filename rather than CoreText |
+| Codecs (`ae-codec`) | Bounded inflate; non-interlaced PNG (8-bit plus 1/2/4-bit indexed); baseline/progressive 8/12-bit JPEG plus lossless Huffman (predictors 1–7, point transforms), Exif orientation and ICC APP2; GIF first frame; WebP VP8 lossy with loop filter and bilinear chroma upsampling, VP8L lossless, extended/ALPH filtering, first animation frame; ICC validation | PNG rejects interlaced/unsupported bit depths; JPEG rejects CMYK/YCCK, arithmetic-coded, and hierarchical frames; WebP extended color profiles/Exif orientation are not applied; GIF/WebP animation decodes only the first frame; ICC only supports matrix RGB display profiles |
+| Storage crypto (`ae-storage`) | Pure-Blood SHA/HMAC/HKDF/PBKDF2, AES-GCM/CBC/CTR/KW, Ed25519, X25519, ECDSA P-256/P-384/P-521, RSA-OAEP/PSS/PKCS1; WebAuthn software authenticator; FedCM mediation | Crypto primitives are unaudited; JS `crypto.subtle` in `ae-js-vm` bridges the broad surface but defaults to a deterministic per-realm CSPRNG and supports AES-KW-only wrap/unwrap; service-level algorithm normalization/JWK/JS exception mapping stays outside `ae.storage.crypto` |
 | PDF (`ae-pdf`) | Classic-xref reader, content-stream text extraction, bounded Flate | No rendering, forms, remote files, or xref streams |
-| Shaders (`ae-shader`) | WGSL/GLSL parser, validator, MSL 3.x and SPIR-V 1.5 emitters | Compilation/validation only; execution runs through `ae-gpu` software core |
+| Shaders (`ae-shader`) | WGSL/GLSL parser, validator, MSL 3.x and SPIR-V 1.5 emitters | Compilation/validation only; execution runs through `ae-gpu` software core or opt-in native Metal |
 
 ### Ownership, resources, and services
 
 - **No destructors (`Drop`).** Linear resources are released explicitly:
   `std.os.Fd` values are closed (`defer close(move fd)` where appropriate),
   `ae-gc` roots use `Root.release`/`GcHeap.close`, AppKit windows use
-  `Window.release`, and `PublishedLeaves` owns its batch. Tests and callers must
-  not assume Rust drop semantics.
+  `Window.release`, native GPU objects have explicit release calls, and
+  `PublishedLeaves` owns its batch. Tests and callers must not assume Rust drop
+  semantics.
 - **No `Rc<RefCell<_>>`/`Arc` sharing in application code.** Blood has no stored
   mutable references. Shared mutable state uses `std.hot` generation-tagged
   boxes (for example storage partitions, style invalidation flags) or copyable
@@ -189,35 +241,43 @@ implementations:
 - **Host services.** Side effects are explicit `needs { ... }` service rows:
   `std.sys.Fs`, `Net`, `Clock`, `Dns`, `Random`, `Env`, `Process`, `Unix`,
   `Stdio`, `Host`, plus the package-defined services (`OsSandbox`, `AppKitFfi`,
-  `KernelSandbox`, `Native`). Tests provide service implementations (for
-  example `std.sys.Host` or `std.sys.MemFs`).
+  `KernelSandbox`, `MetalFfi`, `Native`). Tests provide service implementations
+  (for example `std.sys.Host` or `std.sys.MemFs`).
 - **Errors, not panics.** Fallible operations return `Result` and use `fails`
   for failure sets. The codebase contains no `todo!`, `unimplemented!`, or
   `dbg!`; the only occurrences are strings in `xtask/ledger_tests.blood` that
   test the anti-slop scanner.
-- **Configuration.** `workspace.blood` pins toolchain `0.0.26` and members
-  `crates/*`, `devtools-ui`, `xtask`, and `bindings`.
+- **Configuration and version.** `workspace.blood` pins toolchain `0.0.26` and
+  members `crates/*`, `devtools-ui`, `xtask`, `bindings`, and `fuzz`. Blood
+  Engine 0.1.0 is the standalone workspace identity; every Blood package is
+  version `0.1.0`. The Rust reference workspace at the repository root is
+  separate and untouched.
 
 ### Host integration boundary
 
-The arena VM does not retain installed host traits or install DOM/platform
-globals. The runtime layer still implements the complete host APIs:
+The arena VM has broad ECMAScript support but still does not retain installed
+host traits or install DOM/platform globals. The runtime layer implements the
+complete host APIs:
 
 - `ae-runtime` owns the live `ae.dom.Document` through `RuntimeDomHost` and
   drives style, layout, storage, timers, animation frames, and script
   preparation from `WindowProxy`. `DomHost` is implemented in full, but
   `Realm.eval` scripts cannot see `document`, `Element`, DOM events,
-  `MutationObserver`, CSSOM objects, or Web Animations until `ae-js-vm` wires
-  hosts.
+  `MutationObserver`, CSSOM objects, or Web Animations until `ae-js-vm` retains
+  host bindings.
 - `ae-embed` owns `RuntimeDomHost` directly and answers CDP `DOM.*` commands
   from the live tree; `ae-devtools` carries the optional `DocumentBridge` as a
   type parameter (`Session<NoDocument>` or `Session<C>`).
-- `ae-shell-headless` renders static and host-driven pages; `ae-shell` runs
+- `ae-shell-headless` renders static and host-driven pages (131 tests,
+  including 52 static integration and 3 shadow-render tests); `ae-shell` runs
   interactive flows with host-side focus/toggling/navigation and the AppKit
   window pump. Scripts that require DOM globals are adapted or documented as
-  unported in the relevant `PORT_STATUS.md` and `crates/ae-shell-headless/`.
+  unported in the relevant `PORT_STATUS.md` and
+  [`../crates/ae-shell-headless/PORT_STATUS.md`](../crates/ae-shell-headless/PORT_STATUS.md).
 - `ae-testing` runners execute real scripts against the arena VM and report
   honest `ERROR`/`UNSUPPORTED` rows instead of fabricating passes.
+- The `fuzz` package exercises parser/decoder totality and the JIT differential
+  harness locally; it complements, not replaces, the Rust libFuzzer workspace.
 
 The Rust reference's [SPEC.md](../../SPEC.md) and
 [docs/STATUS.md](../../docs/STATUS.md) describe the reference architecture and

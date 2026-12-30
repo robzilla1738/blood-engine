@@ -1,10 +1,10 @@
 # Porting Guide
 
 This guide describes how the Rust reference crates were ported into Blood
-Engine and how to continue a partial crate or fix a gap. Read
-[CONVENTIONS.md](CONVENTIONS.md) first for Blood 0.0.26 idioms and FFI rules,
-and use the installed toolchain's `blood guide` topics as the language
-reference.
+Engine 0.1.0 (under `blood-engine/`, pinned to Blood 0.0.26) and how to
+continue a partial crate or fix a gap. Read [CONVENTIONS.md](CONVENTIONS.md)
+first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
+`blood guide` topics as the language reference.
 
 ## Ground rules
 
@@ -30,8 +30,13 @@ reference.
 5. **Port tests with the code.** Keep test inputs and intent. Record every
    adaptation and omission. Do not fabricate passes for missing bridge surfaces.
 6. **Status must remain honest.** Update `PORT_STATUS.md`, [STATUS.md](STATUS.md),
-   [PARITY.md](PARITY.md), [CRATE_MAP.md](CRATE_MAP.md), `README.md` counts, and
-   [CHANGELOG.md](../CHANGELOG.md) when behavior or gaps change.
+   [PARITY.md](PARITY.md), [CRATE_MAP.md](CRATE_MAP.md), `README.md` counts,
+   [CHANGELOG.md](../CHANGELOG.md), and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)
+   when behavior or gaps change. Eleven packages currently carry
+   `PORT_STATUS.md` (`ae-devtools`, `ae-embed`, `ae-embed-ffi`, `ae-gpu`,
+   `ae-jit`, `ae-js-vm`, `ae-net`, `ae-runtime`, `ae-shell`,
+   `ae-shell-headless`, `ae-testing`); packages without one record limits in
+   source comments and this documentation set.
 
 ## Step-by-step: porting a Rust module
 
@@ -95,7 +100,14 @@ reference.
 - **Fixtures:** vendor a small slice under `crates/<crate>/testdata/` or embed
   it as generated `.blood` constants. Paths are relative to `blood-engine/`
   (for example `crates/ae-style/testdata/...`). Never depend on untracked
-  `.corpora/`.
+  `.corpora/`. Recent ports embed full WPT corpora directly where practical
+  (`ae-url` IdnaTestV2, urltestdata, and percent-encoding rows; `ae-text`
+  generated font fixtures under `testdata/fonts/`).
+- **Fuzz-seeded totality tests:** for byte-oriented decoders/parsers, add a
+  deterministic totality test plus a `(seed: u64, mut t: std.Tape)` test where
+  the fuzz package covers that surface. Keep the `fuzz` package manifest
+  (`fuzz/package.blood`) in sync and record coverage in
+  [`../fuzz/README.md`](../fuzz/README.md).
 
 ### 4. Adapting tests to Blood limits
 
@@ -126,11 +138,14 @@ blood test crates/<crate>
 blood lint crates/<crate>
 blood check
 blood test
+blood test fuzz --fuzz 8
 ```
 
 - Fix type/ownership errors before running full tests.
 - Run the **whole** workspace `blood test` before hand-off, especially after
-  `ae-js-vm` or shared crate changes.
+  `ae-js-vm` or shared crate changes. Run `blood test fuzz --fuzz 8` when
+  touching decoders/parsers, the `fuzz` package, or `ae-js-vm`/`ae-jit`
+  behavior used by the JIT differential harness.
 - `blood lint crates/<crate>` should have no errors; warnings/advice are
   tracked debt, but avoid adding new ones in non-test code where practical.
 - If a test fails only under a warm cache, verify with `blood test crates/<crate>`
@@ -174,6 +189,31 @@ dispatch, and other `ae-js-vm` fixes changed previously adapted expectations in
 See `blood guide traps`, `blood guide ownership`, and `blood guide effects` for
 the full current diagnostic list.
 
+## Fuzz targets and parity corpora
+
+The `fuzz` package is a workspace member (`blood-engine/fuzz/`, namespace
+`fuzz`) mirroring the Rust fuzz targets: `css_parse`, `html_parse`,
+`ipc_schema_decode`, `js_parse`, `url_parse`, `wasm_decode`, and `jit_diff`. It
+runs as part of the whole workspace suite and supports Blood's tape/fuzz mode.
+See [`../fuzz/README.md`](../fuzz/README.md) for the Rust-target-to-Blood
+mapping and [TESTING.md](TESTING.md#fuzz-targets) for commands.
+
+When adding a parser/decoder surface or closing a gap backed by an upstream
+corpus, prefer committed/embedded fixtures over untracked `.corpora/` paths:
+
+- **Embedded corpora:** `ae-url` carries the full WPT IdnaTestV2 (2,675 rows),
+  urltestdata (976 rows) and percent-encoding corpus tests plus 93 `toascii`
+  rows; `ae-encoding` revised tables from `encoding_rs` 0.8.44.
+- **Vendored fixture directories:** `ae-style` WPT cascade/selectors,
+  `ae-testing` WPT DOM/WASM/selectors/idlharness, `ae-shell-headless` pages,
+  goldens, codec samples and generated Ahem-metric fonts, `ae-css` WPT CSS
+  Syntax, `ae-encoding` html5lib encoding slices, `ae-net` MIME-type slice,
+  and `ae-text` generated OpenType/CFF fixture fonts.
+
+Document the exact corpus snapshot (Unicode/PSL/WPT revision or table source)
+in the generated `.blood` header or `testdata` note, and record any known
+remaining mismatch in [PARITY.md](PARITY.md) rather than weakening assertions.
+
 ## Porting checklist
 
 - [ ] Read Rust module, tests, and `Cargo.toml` features.
@@ -184,7 +224,10 @@ the full current diagnostic list.
 - [ ] Port tests; adapt with documented honest assertions; vendor fixtures.
 - [ ] `blood check crates/<crate>` and `blood test crates/<crate>` pass.
 - [ ] `blood lint crates/<crate>` has 0 errors and no obvious new debt.
-- [ ] Whole-workspace `blood check` and `blood test` pass.
+- [ ] Whole-workspace `blood check` and `blood test` pass; run
+      `blood test fuzz --fuzz 8` when touching fuzz targets or shared
+      parser/VM behavior.
 - [ ] Update `PORT_STATUS.md` (if present or needed), [STATUS.md](STATUS.md),
       [PARITY.md](PARITY.md), [CRATE_MAP.md](CRATE_MAP.md), `README.md`
-      numbers, and [CHANGELOG.md](../CHANGELOG.md).
+      numbers, and [CHANGELOG.md](../CHANGELOG.md). Follow
+      [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for release snapshots.

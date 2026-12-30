@@ -1,6 +1,6 @@
 # Testing
 
-Blood Engine uses Blood's built-in test runner (`test "..."` blocks) and
+Blood Engine 0.1.0 uses Blood's built-in test runner (`test "..."` blocks) and
 workspace-wide `blood check` / `blood test` / `blood lint` commands. Run all
 commands from `blood-engine/` so workspace-relative fixture paths resolve.
 
@@ -12,6 +12,8 @@ cd blood-engine
 
 blood check                        # typecheck & ownership for whole workspace
 blood test                         # whole workspace test suite
+blood test fuzz                    # fuzz package tests
+blood test fuzz --fuzz 8           # fuzz package tests + VM fuzz search
 blood lint                         # style/soundness/dead-code lints
 
 blood check crates/ae-net          # one package
@@ -24,7 +26,7 @@ blood lint --json                  # machine-readable findings
 
 `blood test` accepts multiple `TARGET...` paths, `-k TEXT` (repeatable),
 `--exact`, `--list`, `--failed`, `--last`, `--seed`/`--seeds`/`--fuzz` for
-property tests, and other flags shown by `blood test --help`. `blood check`
+property/fuzz tests, and other flags shown by `blood test --help`. `blood check`
 accepts `PATH|SYM...` targets. `blood lint` accepts `NAME|FILE...` targets and
 `--json`, `--fix [--dry-run]`, and `--dead`.
 
@@ -38,17 +40,22 @@ ok: check
 
 $ blood test
 ...
-ok listed=0 picked=3815 executed=3815 passed=3815 failed=0 skipped=3 refused=0
+ok listed=0 picked=4077 executed=4077 passed=4077 failed=0 skipped=3 refused=0
+
+$ blood test fuzz --fuzz 8   # abridged
+fuzz.css_parse taped totality (depth 0, Direct) vm
+  pass cases=8 corpus=4 edges=2248 milestones=0
+... 6 more seeded targets pass cases=8 ...
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=24 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":4991,"errors":0,"warnings":2522,"advice":2469,...}
+{"schema_version":1,"count":1943,"errors":0,"warnings":885,"advice":1058,...}
 (exit status 1 because warnings/advice exist)
 ```
 
 If the test verdict store is warm, `executed` is smaller and a `cached` count is
-reported; picked/passed/failed/skipped are the tracked numbers. A previous warm
-snapshot recorded `executed=2381 passed=3815 failed=0 skipped=3 refused=0
-cached=1434`. The current snapshot numbers are also in [STATUS.md](STATUS.md).
+reported; picked/passed/failed/skipped are the tracked numbers. The current
+snapshot numbers are also in [STATUS.md](STATUS.md).
 
 ### Intentional skips (3)
 
@@ -62,7 +69,33 @@ The first two mirror Rust `#[ignore]` manual timing harnesses. The third keeps
 a known upstream residual visible as a skipped row instead of deleting the
 expectation. `ae-shell` omits the two Rust `#[ignore]` macOS WindowServer CLI
 smoke tests entirely (see `crates/ae-shell/PORT_STATUS.md`), so they do not
-appear in the skip count.
+appear in the skip count. All three skips are excluded from the picked/passed
+counts.
+
+## Fuzz targets
+
+The `fuzz` package (`blood-engine/fuzz/`, workspace member `fuzz`) ports the
+Rust fuzz targets: `css_parse`, `html_parse`, `ipc_schema_decode`, `js_parse`,
+`url_parse`, `wasm_decode`, and the `jit_diff` differential harness. It contains
+31 tests, including 7 seed-parameterized property/fuzz tests: six
+`(seed: u64, mut t: std.Tape)` total-decoder tests plus the JIT expression
+generator test. See [`../fuzz/README.md`](../fuzz/README.md) for the
+target-to-entry-point table and URL structural invariants.
+
+```sh
+blood check fuzz
+blood test fuzz
+blood test fuzz --fuzz 8
+blood test fuzz -k "css_parse taped totality" --fuzz 8
+```
+
+`--fuzz N|Ns` runs a VM candidate search (`N`) or timed search (`Ns`) over tests
+that take a seed/tape; it requires the VM engine (the default). The workspace
+suite (`blood test`) includes the deterministic `fuzz` tests; the explicit
+`--fuzz` run exercises the seeded search path as well. The `fuzz` manifest keeps
+`ae-testing` in `test_deps` and places `ipc_schema_decode.blood` in its `Test`
+batch so `ae-testing`'s program-root capability rules stay satisfied while the
+IPC target still calls `ae.testing.ipc_fuzz.mutate_valid_frame_structured`.
 
 ## Test conventions
 
@@ -71,9 +104,9 @@ appear in the skip count.
   `*_tests.blood` siblings. Test-only shared helpers live in `test_support.blood`
   (for example `ae-a11y`, `ae-layout`) or at the bottom of the test file.
 - **Namespace.** Every `.blood` file starts with `namespace <package namespace>`
-  (for `ae-testing` submodules use `ae.testing.<module>`). Tests inherit the
-  file's namespace; the runner reports qualified names such as
-  `ae.render.tree.tests ...`.
+  (for `ae-testing` submodules use `ae.testing.<module>`; `fuzz` files share
+  `namespace fuzz`). Tests inherit the file's namespace; the runner reports
+  qualified names such as `ae.render.tree.tests ...`.
 - **Titles.** Use a unique, descriptive `test "..."` title. Ported tests keep
   the Rust test's intent and, where practical, its name; adapted tests state
   why they differ in a comment or in the package `PORT_STATUS.md`.
@@ -97,7 +130,11 @@ appear in the skip count.
 
   Filesystem tests use `std.sys.MemFs` or `provide { std.sys.Host } { ... }`;
   live loopback tests provide `std.sys.Net`, `std.sys.Clock`, `std.sys.Dns`,
-  and `std.sys.Threads` as needed.
+  and `std.sys.Threads` as needed. Native `ae-gpu` tests/programs require an
+  `allow_ffi: true` root and `provide { ae.gpu.MetalFfi }`.
+- **Seeded/tape tests.** `(seed: u64)` runs seeds 0–7; `(seed: u64, mut t:
+  std.Tape)` draws from the tape and supports `--fuzz`/`--replay`/shrinking.
+  Keep tape-based tests deterministic and bounded.
 - **Adapted tests.** Where the arena VM, missing host retention, or trait-object
   limits prevent asserting Rust's exact JS result, tests assert host-level
   equivalents, direct compiler/leaf invariants, or parity with actual Tier 0
@@ -116,26 +153,37 @@ Blood tests are self-contained. They never require an untracked `.corpora/`
 checkout (which worktrees do not have); corpus slices are either embedded in
 `.blood` data files or committed under package `testdata/` directories.
 
-| Package | Vendored fixtures |
+| Package | Vendored fixtures / embedded corpora |
 | --- | --- |
 | `ae-style` | `crates/ae-style/testdata/wpt/css/css-cascade/` and `crates/ae-style/testdata/wpt/css/selectors/` (WPT cascade and selector cases) |
 | `ae-testing` | `testdata/wpt-dom/`, `testdata/wpt-dom-external/`, `testdata/wpt-wasm/`, `testdata/wpt/css/selectors/`, `testdata/idlharness/` (curated DOM/WASM/selector/idlharness fixtures) |
-| `ae-shell-headless` | `testdata/pages/` HTML fixtures and `testdata/golden/` PNG goldens |
+| `ae-shell-headless` | `testdata/pages/` HTML fixtures, `testdata/golden/` PNG goldens, `testdata/codec/` image samples, and `testdata/fonts/` Ahem-metric face + CSS |
 | `ae-css` | `testdata/css-syntax/` WPT CSS Syntax slices |
-| `ae-encoding` | `testdata/encoding/` html5lib encoding slices |
+| `ae-encoding` | `testdata/encoding/` html5lib encoding slices; regenerated tables and vectors from `encoding_rs` 0.8.44 |
 | `ae-net` | `testdata/wpt/mimesniff/mime-types/` MIME type slice |
+| `ae-text` | `testdata/fonts/` generated OpenType/CFF/CFF2/GSUB/GPOS/Variation fixture fonts plus inline outline bytes |
 
-Other large data sets are embedded directly as generated `.blood` constants:
+Other large data sets are embedded directly as generated `.blood` constants or
+inline test-corpora arrays:
 
-- `ae-url`: `idna_data.blood`, `nfc_data.blood`, `psl_data.blood`,
-  `toascii_corpus_tests.blood` (93 embedded rows), setter/whatwg edge corpora.
-- `ae-regex`: `unicode_data.blood`, `unicode17.blood`, emoji sequences.
-- `ae-text`: `unicode_data.blood`, builtin font tables.
-- `ae-encoding`: `encoding_data.blood`.
+- `ae-url`: `idna_data.blood` and `nfc_data.blood` (Unicode 18.0),
+  `psl_data.blood` (latest PSL, 10,637 rules), full WPT corpora in
+  `idna_corpus_tests.blood` (2,675 IdnaTestV2 rows),
+  `urltestdata_corpus_tests.blood` (976 rows),
+  `percent_encoding_corpus_tests.blood`, and `toascii_corpus_tests.blood` (93
+  embedded rows).
+- `ae-regex`: `unicode_data.blood`, `unicode17.blood`, emoji sequences
+  (Unicode 17 property data).
+- `ae-text`: `unicode_data.blood` (Unicode 18.0 case/grapheme tables), builtin
+  font tables, and `testdata/fonts/`.
+- `ae-encoding`: `encoding_data.blood` (encoding_rs 0.8.44 derived WHATWG
+  tables for single-byte, Big5, Shift_JIS, EUC-JP, GBK/gb18030, EUC-KR, and
+  ISO-2022-JP).
 - `ae-js-vm`: `intl/cldr49/data.blood`, `native.blood`/`native_stdlib.blood`.
 - `ae-a11y`: `accname_wpt_data.blood`.
 - `ae-net`: `hpack_huffman_table.blood`, `hpack_static_table.blood`,
-  `h3_qpack_static.blood`, `wpt_fetch_rows.blood`.
+  `h3_qpack_static.blood`, `wpt_fetch_rows.blood`, and
+  `test_tls_fixture_ext.blood` X.509/TLS test fixtures.
 
 Guidelines for fixtures:
 
@@ -143,7 +191,8 @@ Guidelines for fixtures:
   should be relative to `blood-engine/` (for example
   `crates/ae-style/testdata/...`).
 - Prefer small, curated slices that exercise the ported behavior; do not make
-  tests depend on external downloads, `/tmp` state, or `.corpora`.
+  tests depend on external downloads, `/tmp` state, or `.corpora`. Full
+  embedded corpora (URL/IDNA) are committed as `.blood` data.
 - Keep upstream notices/licenses with copied fixtures; the root
   [`THIRD_PARTY.md`](../../THIRD_PARTY.md) records third-party data and WPT/
   html5lib terms.
@@ -154,19 +203,13 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint` currently reports **0 errors** and **4,991 findings**:
-2,522 warnings and 2,469 advice entries. Exit status is 1 because warnings
-exist. This debt is deliberately deferred rather than mechanically rewritten
-across ~585k lines of ported code.
+`blood lint` currently reports **0 errors** and **1,943 findings**:
+885 warnings and 1,058 advice entries
+(down from the earlier 4,991 snapshot after cleanup passes). Exit status is 1
+because findings exist. The remaining debt is deliberately deferred rather than
+mechanically rewritten across the tree.
 
-Observed categories include:
-
-- `needless_clone`, `clone_in_loop`, `clone_then_clear`: copies passed to
-  read-borrow parameters or inside loops, widespread in ported code.
-- `manual_for_else`, `shadowed_param`, `unmarked_copy`, `large_copy_struct`:
-  style/ownership suggestions.
-- `silent_catch`, `conditional_assert`, `redundant_overflow_wrap`: deliberate
-  patterns, some in adapted tests.
+Observed categories include: `needless_clone` (1,306), `unmarked_copy` (135), `silent_catch` (101), `unused_local` (70), `clone_in_loop` (68), `conditional_assert` (47), `large_copy_struct` (30), `unwired_export` (28), plus smaller counts of `empty_catch_swallow`, `shadowed_param`, and other style/adaptation findings.
 
 Notes:
 
@@ -174,11 +217,24 @@ Notes:
   an optional `blood-lint.json` (at the manifest root or cwd) with `allow`,
   `affine`, `lexicon`, and `cache_keys` settings; adding one is a policy change,
   not part of routine porting.
-- `blood lint --fix` exists but was not applied. A focused cleanup should work
-  per package, non-test source first, leaving generated data tables, adapted
-  test harnesses, and test blocks alone unless a change is behavior-neutral.
+- `blood lint --fix` exists but was not applied wholesale. Cleanup remains a
+  focused per-package effort, non-test source first, leaving generated data
+  tables, adapted test harnesses, and test blocks alone unless a change is
+  behavior-neutral.
 - `blood lint` findings do not fail `blood check` or `blood test`. Still re-run
-  `blood lint <changed package>` after edits and avoid introducing new errors.
+  `blood lint <changed package>` after edits and avoid introducing new errors
+  or findings in non-test source.
+
+## Documentation links
+
+Release checks verify that every relative Markdown link and heading anchor in
+`blood-engine/README.md`, `blood-engine/CHANGELOG.md`,
+`blood-engine/fuzz/README.md`, and `blood-engine/docs/*.md` resolves. The link
+checker is a small local/temporary script and is not committed; run it before
+hand-off and fix any broken path or renamed heading (for example anchor links
+into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). Also confirm
+[CRATE_MAP.md](CRATE_MAP.md) lists all 54 crates plus `xtask`, `bindings`,
+`devtools-ui`, and `fuzz`.
 
 ## Verification checklist
 
@@ -189,10 +245,14 @@ Before handing off a change:
    for fast iteration.
 3. `blood test` for the whole workspace — required after `ae-js-vm` or shared
    package changes because adapted tests are sensitive to VM behavior.
-4. `blood lint` (or scoped `blood lint crates/<changed-crate>`): confirm 0
+4. `blood test fuzz --fuzz 8` when touching decoders/parsers, `fuzz`,
+   `ae-js-vm`, or `ae-jit` behavior used by the JIT differential harness.
+5. `blood lint` (or scoped `blood lint crates/<changed-crate>`): confirm 0
    errors and no unexpected new violations.
-5. Update the relevant `PORT_STATUS.md`, `docs/STATUS.md`, `docs/PARITY.md`,
-   `docs/CRATE_MAP.md`, `README.md` numbers, and `CHANGELOG.md` as needed.
+6. Update the relevant `PORT_STATUS.md`, `docs/STATUS.md`, `docs/PARITY.md`,
+   `docs/CRATE_MAP.md`, `README.md` numbers, and `CHANGELOG.md` as needed; run
+   the Markdown link/anchor check; follow
+   [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for a release snapshot.
 
 The Rust reference verification (`cargo xtask verify`) is separate and is not
 part of Blood Engine's check/test commands. The Blood `xtask` package mirrors the
@@ -205,3 +265,5 @@ Rust CLI/tests but shells out to Cargo/Node for Rust gates; see
 - [PARITY.md](PARITY.md) — known gaps and why some tests are adapted/omitted.
 - [PORTING.md](PORTING.md) — adding/adapting tests while porting.
 - [BUILDING.md](BUILDING.md) — toolchain setup and commands.
+- [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — release verification flow.
+- [`../fuzz/README.md`](../fuzz/README.md) — fuzz target details.

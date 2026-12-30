@@ -1,18 +1,21 @@
 # Building and Running
 
-Blood Engine is a standalone Blood workspace. You do **not** need Cargo, rustc,
-or a Rust build to check, test, or inspect the Blood tree. The Rust workspace at
-the repository root is only the reference implementation.
+Blood Engine 0.1.0 is a standalone Blood workspace (`blood-engine/`). You do
+**not** need Cargo, rustc, or a Rust build to check, test, or inspect the Blood
+tree. The Rust workspace at the repository root is only the reference
+implementation and is not modified by Blood Engine.
 
 ## Requirements
 
-- **Blood 0.0.26** (pinned in `workspace.blood` as `toolchain: "0.0.26"`).
+- **Blood 0.0.26** (pinned in [`../workspace.blood`](../workspace.blood) as
+  `toolchain: "0.0.26"`).
 - A POSIX shell and macOS or Linux host. The recorded verification snapshot is
   from **macOS arm64** (Darwin); Linux native verification of Blood Engine is
-  not claimed by that snapshot. The `ae-appkit` live window path is macOS-only.
+  not claimed by that snapshot. The `ae-appkit` live window path and the native
+  `ae-gpu` Metal backend are macOS-only.
 - No network access or corpus provisioning is needed for the Blood workspace:
   test fixtures are committed under package `testdata/` directories or embedded
-  in `.blood` files.
+  in `.blood` files (including the full embedded URL/IDNA corpora).
 - The Rust reference tools (Cargo/Node/pnpm/cargo-deny and `.corpora`) are only
   needed if you deliberately run `xtask verify` against the Rust workspace; see
   the repository-root [`README.md`](../../README.md#verify-changes). They are
@@ -37,18 +40,21 @@ The expected version line starts with:
 blood 0.0.26
 ```
 
-The workspace manifest `blood-engine/workspace.blood` pins the same version for
-all package commands:
+The workspace manifest [`../workspace.blood`](../workspace.blood) pins the same
+version for all package commands:
 
 ```text
 Workspace {
-    members: ["crates/*", "devtools-ui", "xtask", "bindings"]
+    members: ["crates/*", "devtools-ui", "xtask", "bindings", "fuzz"]
     toolchain: "0.0.26"
 }
 ```
 
 Use `blood toolchain use 0.0.26` inside the workspace if another toolchain is
-active. Upgrade only by updating the pin and re-running the full checks.
+active. Upgrade only by updating the pin and re-running the full checks. Blood
+Engine release identity is tracked in
+[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md): version **0.1.0** for every Blood
+package, built with Blood **0.0.26**.
 
 ## Quick start
 
@@ -60,6 +66,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 cd blood-engine
 blood check
 blood test
+blood test fuzz --fuzz 8
 blood lint
 ```
 
@@ -68,11 +75,12 @@ Expected results for the recorded 0.0.26 snapshot:
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test` | 3,815 passed, 0 failed, 0 refused, 3 skipped |
-| `blood lint` | Exit 1 with 0 errors, 2,522 warnings, 2,469 advice (deferred debt, not a build failure) |
+| `blood test` | `4,077 passed, 0 failed, 0 refused, 3 skipped` (`picked=4077 executed=4077 passed=4077 failed=0 skipped=3 refused=0`) |
+| `blood test fuzz --fuzz 8` | picked=7 executed=7 passed=7 failed=0 skipped=24 refused=0 — 7 seeded targets × 8 cases; 24 non-seeded tests skipped in fuzz mode |
+| `blood lint` | Exit 1 with 0 errors, 885 warnings, 1,058 advice (deferred debt, not a build failure) |
 
-See [TESTING.md](TESTING.md) for scoped commands and the lint policy, and
-[STATUS.md](STATUS.md) for the full snapshot.
+See [TESTING.md](TESTING.md) for scoped commands, fuzz details, and the lint
+policy, and [STATUS.md](STATUS.md) for the full snapshot.
 
 ## Workspace and package layout
 
@@ -82,32 +90,40 @@ blood-engine/
 ├── crates/<ae-*>/package.blood
 ├── crates/<ae-*>/*.blood
 ├── crates/<ae-*>/testdata/       # where a package vendors fixtures
-├── crates/<ae-*>/PORT_STATUS.md  # nine packages with adaptation notes
+├── crates/<ae-*>/PORT_STATUS.md  # 11 packages with adaptation notes
+├── fuzz/package.blood            # 7 targets, 31 tests
 ├── xtask/package.blood
 ├── bindings/package.blood
 └── devtools-ui/package.blood
 ```
 
 - **`workspace.blood`** lists members with globs: `crates/*`, `devtools-ui`,
-  `xtask`, `bindings`. It is the only workspace manifest; do not look for
-  `Cargo.toml` files in this tree.
+  `xtask`, `bindings`, `fuzz`. It is the only workspace manifest; do not look
+  for `Cargo.toml` files in this tree.
 - **`package.blood`** declares each package's `name`, `version`, `deps` (and
-  `test_deps`), optional `entry` (for `xtask`), and optional `ffi: Ffi` blocks.
-  Examples:
+  `test_deps`), optional `entry` (for `xtask`), optional batches (used by
+  `fuzz`), and optional `ffi: Ffi` blocks. Examples:
   - `ae-base`: no dependencies.
   - `ae-jit`: depends on `ae-codegen`, `ae-gc`, `ae-js-bytecode`,
     `ae-js-syntax`, `ae-js-vm`.
   - `ae-shell`: includes `Dep { name: "ae-appkit", allow_ffi: true }`.
+  - `ae-gpu`: declares Metal bridge symbols, `c_sources: ["metal_bridge.c"]`,
+    and macOS `libs`/`frameworks`; its portable `Device` needs no capability,
+    while native `MetalDevice` entry points require a consumer root with
+    `allow_ffi: true` and `provide { ae.gpu.MetalFfi }`.
   - `ae-appkit`: declares FFI symbols, `c_sources: ["appkit_bridge.c"]`, and
     macOS `libs`/`frameworks`.
   - `ae-embed-ffi`: declares exported `aux_engine_abi_version`,
     `aux_engine_eval` (and test-only `malloc`/`free`).
+  - `fuzz`: workspace member with `test_deps` on `ae-testing` and `fuzz`/`tests`
+    batches; see [`../fuzz/README.md`](../fuzz/README.md).
   - `xtask`: declares `entry: "xtask.main"`.
 - **Package names equal Rust crate names** (hyphens allowed), while namespaces
   use dots (for example package `ae-render-tree`, namespace `ae.render.tree`).
+  Ancillary namespaces are `xtask`, `bindings`, `devtools.ui`, and `fuzz`.
 - **No build step for generated data.** Unicode tables, CLDR 49 data, spec
-  snapshots, fixtures, and goldens are committed in the tree. The Blood
-  toolchain loads them directly during check/test.
+  snapshots, embedded corpora, fixtures, and goldens are committed in the tree.
+  The Blood toolchain loads them directly during check/test.
 - **Ignored paths** in `blood-engine/.gitignore`: `/target`, `/.blood/`, `*.swp`,
   `.DS_Store`.
 
@@ -127,8 +143,11 @@ From `blood-engine/`:
 ```sh
 blood check                               # whole workspace
 blood check crates/ae-js-vm               # one package/path
+blood check fuzz                          # fuzz package
 blood test                                # whole workspace
 blood test crates/ae-runtime              # one package
+blood test fuzz                           # fuzz package tests
+blood test fuzz --fuzz 8                  # fuzz tests + VM fuzz search
 blood test -k "idna"                      # filter test titles by text
 blood test --list                         # list selected tests without running
 blood lint                                # whole workspace (exit 1 with warnings)
@@ -137,11 +156,11 @@ blood lint --json                         # machine-readable findings
 ```
 
 `blood test` accepts `TARGET...` paths and `-k TEXT` (repeatable), `--exact`,
-`--list`, `--failed`, `--last`, and other flags from `blood test --help`.
-`blood lint` accepts package/file names and `--json`/`--fix`. Treat paths as
-relative to `blood-engine/`: tests open fixtures with workspace-relative paths
-such as `crates/ae-style/testdata/...`, so running from the repository root
-instead of `blood-engine/` will break fixture lookups.
+`--list`, `--failed`, `--last`, `--seed`/`--seeds`/`--fuzz`, and other flags from
+`blood test --help`. `blood lint` accepts package/file names and `--json`/`--fix`.
+Treat paths as relative to `blood-engine/`: tests open fixtures with
+workspace-relative paths such as `crates/ae-style/testdata/...`, so running from
+the repository root instead of `blood-engine/` will break fixture lookups.
 
 ### What about `xtask`?
 
@@ -161,9 +180,9 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not the repository root or a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
-  thousands of warnings/advice findings. Exit 1 on warnings is Blood's lint
-  behavior; see [TESTING.md](TESTING.md#lint-status). Tests and checks are not
-  blocked by this.
+  1,943 warnings/advice findings. Exit 1 on findings is Blood's
+  lint behavior; see [TESTING.md](TESTING.md#lint-status). Tests and checks are
+  not blocked by this.
 - **`blood test` cache counts** — a clean store executes all tests; a warm store
   may report fewer executed and a `cached` count. Passed/failed/skipped totals
   are consistent.
@@ -171,6 +190,10 @@ the Blood Engine verification runner and does not build Blood packages. Use
   the `allow_ffi: true` edge (`ae-shell` in this workspace) and on macOS builds;
   other hosts return typed unavailable errors rather than pretending a window
   exists.
+- **Native Metal on macOS** — `ae-gpu`'s portable `Device` stays on the pure-Blood
+  software core. To use `MetalDevice`, depend on `ae-gpu` with
+  `allow_ffi: true` and provide `ae.gpu.MetalFfi`; other hosts return
+  `BackendUnavailable`.
 - **Do not add `Cargo.toml`/Rust code to this tree.** Rust files belong to the
   reference workspace at the repository root; Blood Engine changes stay in
   `.blood`, `package.blood`, `workspace.blood`, or docs/fixtures.
@@ -178,7 +201,10 @@ the Blood Engine verification runner and does not build Blood packages. Use
 ## Related documents
 
 - [STATUS.md](STATUS.md) — verification results and coverage.
-- [TESTING.md](TESTING.md) — testing workflow, skips, fixtures, lint debt.
+- [TESTING.md](TESTING.md) — testing workflow, fuzz commands, skips, fixtures,
+  lint debt.
 - [CONVENTIONS.md](CONVENTIONS.md) — Blood 0.0.26 language and package idioms.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — engine structure and adaptations.
+- [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — release identity and checks.
+- [`../fuzz/README.md`](../fuzz/README.md) — fuzz target mapping.
 - [`../../README.md`](../../README.md) — Rust reference build instructions.

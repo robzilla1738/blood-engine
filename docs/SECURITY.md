@@ -1,11 +1,11 @@
 # Security Posture
 
 > **Experimental, pre-alpha software — not for production use.**
-> Blood Engine is a research port of Aux Engine to the pre-alpha Blood 0.0.26
-> language. Use controlled test pages and inputs in an isolated development
-> environment. Do not expose it to untrusted web content, use it with sensitive
-> accounts or credentials, or rely on it for confidentiality, integrity, or
-> isolation guarantees.
+> Blood Engine 0.1.0 is a research port of Aux Engine to the pre-alpha Blood
+> 0.0.26 language. Use controlled test pages and inputs in an isolated
+> development environment. Do not expose it to untrusted web content, use it
+> with sensitive accounts or credentials, or rely on it for confidentiality,
+> integrity, or isolation guarantees.
 
 The Rust reference's policy is in [`../../SECURITY.md`](../../SECURITY.md);
 this page records the additional and changed risks specific to Blood Engine.
@@ -17,10 +17,13 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (3,815 passed, 0 failed, 3 skips at the
-  recorded snapshot) verify the ported API surface and ported test suite. They
-  are **not** a security audit or full conformance run. Test fixtures are
-  curated slices, not complete WPT/Test262 corpora.
+- `blood check` and `blood test` (4,077 passed, 0 failed, 3 skipped
+  at the recorded snapshot) verify the ported API surface and ported test
+  suite. `blood test fuzz --fuzz 8` runs 7 seeded fuzz targets for 8 cases each;
+  it is a local determinism/totality check, not a coverage-guided fuzzing
+  campaign. None of these are a security audit or full conformance run. Test
+  fixtures are curated slices and embedded corpora, not complete WPT/Test262
+  runs.
 - The Rust reference's proof artifacts (Verus/Kani models, SMT checks, Miri
   runs, fuzzing) did not certify Blood Engine. `ae-gc` and `ae-url` mirror some
   Kani/Verus proof obligations as ordinary Blood tests over concrete witnesses
@@ -33,21 +36,35 @@ architecture, not a certified implementation.
 
 ## Networking and transport assumptions
 
-- **TLS is not an encrypted channel in this port.** `ae-net`'s TLS module
-  implements a clean-room control plane (ALPN negotiation, SNI/server-name
-  validation, certificate decision policy, root store, verifier hook) with an
-  **unencrypted in-band handshake**. Record encryption, key exchange, and
-  X.509 chain validation are absent (see
-  `crates/ae-net/tls.blood` and [PARITY.md](PARITY.md#networking-ae-net)).
-  Never send secrets over an `https://` fetch in Blood Engine; the scheme does
-  not provide transport security here.
-- **QUIC and HTTP/3 are in-memory models.** There is no UDP socket, TLS 1.3
-  record protection, or dynamic QPACK table; encrypted DNS transports
-  (DoH/DoT/DoQ) are absent and only plaintext DNS resolution exists.
+- **TLS 1.3 is now implemented in clean-room Blood, but is not production
+  security.** `ae-net` provides RFC 8446 wire messages and a client/server
+  handshake state machine, record protection (AES-128/256-GCM,
+  ChaCha20-Poly1305), X.509 PEM/DER validation with roots, name constraints,
+  EKU, CRL/OCSP material, client authentication, live PSK resumption/0-RTT
+  early-data primitives, and P-521. However the crypto/TLS stack is
+  **unaudited**, has no external interoperability tests, and has the specific
+  gaps in [PARITY.md](PARITY.md#networking-ae-net): default `client_config` is
+  structural-only (not trust-anchor authentication), there is no native
+  keychain, OCSP responder signatures are not verified, and key material is not
+  automatically zeroized (explicit `TlsTrafficKeys.zeroize` only). Do not send
+  secrets over an `https://` fetch in Blood Engine or rely on its transport for
+  confidentiality or integrity.
+- **QUIC and HTTP/3 are protected but compact models.** `quic_protection`,
+  `quic_state`, `quic_udp`, and `h3_protected` provide packet protection,
+  header protection, handshake/state/recovery subsets, a loopback UDP adapter,
+  and an HTTP/3 request/response adapter over protected QUIC. They are not full
+  RFC 9000/9001/9002 implementations: no QUIC 0-RTT packets, no server-side
+  address migration, no outgoing ECN marking, no complete CID retirement/active
+  limit rotation, no dynamic QPACK, no HTTP/3 server push/GOAWAY/cancellation/
+  `HttpClient` integration, and no external interop tests. Treat them as
+  unaudited experimental code.
+- **Encrypted DNS transports (DoH/DoT/DoQ) are absent.** Only plaintext DNS
+  resolution exists; `ResolverTransport` deliberately omits the encrypted
+  variants.
 - **HTTP/2 and HTTP/3 wire codecs are clean-room ports** with validation and
-  limits, but have not been fuzzed or audited in Blood Engine. Client timeouts
-  exist to bound blocking fetches, not to make hostile servers safe.
-- **Test servers are loopback/scripted.** `ScriptedServer` and TLS loopback
+  limits, but have not been fuzzed or audited against hostile peers. Client
+  timeouts exist to bound blocking fetches, not to make hostile servers safe.
+- **Test servers are loopback/scripted.** `ScriptedServer` and TLS/QUIC loopback
   tests bind loopback sockets; they do not exercise live internet peers.
 
 ## Cryptography
@@ -56,11 +73,18 @@ architecture, not a certified implementation.
   HMAC, HKDF, PBKDF2, AES-GCM/CBC/CTR/KW, Ed25519, X25519, ECDSA P-256/384/521,
   and RSA-OAEP/PSS/PKCS1-v1_5 in pure Blood. These implementations are not
   externally audited, have not been checked for constant-time behavior or
-  side-channel resistance, and have no FIPS or hardware-backed key storage
-  claims. Assume no production-grade security.
-- **JS WebCrypto coverage is partial.** The `ae-js-vm` `crypto.subtle` bridge
-  wires only `digest` (SHA-1/256/384/512) and HMAC; AES/ECC/RSA/derive/
-  `getRandomValues`/`randomUUID` are not wired into JS.
+  side-channel resistance, have no automatic key zeroization, and have no FIPS
+  or hardware-backed key storage claims. Assume no production-grade security.
+- **JS WebCrypto is broad but not secure randomness by default.** The
+  `ae-js-vm` `crypto.subtle` bridge now covers digest/HMAC, AES-GCM/CBC/CTR/KW,
+  HKDF/PBKDF2, ECDSA/ECDH, RSA-OAEP/PSS/PKCS1-v1_5, Ed25519, X25519,
+  import/export (raw/JWK/SPKI/PKCS8), derive/sign/verify/encrypt/decrypt/
+  wrap/unwrap, `getRandomValues`, and `randomUUID`. Its default per-realm
+  CSPRNG is deterministically seeded from realm state because `std.sys.Random`
+  capabilities cannot be propagated through the native call path; tests can
+  seed with `Interp.seed_crypto_random()`. Do not rely on `getRandomValues` or
+  `randomUUID` for secrecy in this port. `wrapKey`/`unwrapKey` support AES-KW
+  only.
 - **WebAuthn is a software test authenticator.** It is an in-process ceremony
   state machine with P-256 ES256 signatures; it does not open a platform
   dialog, speak CTAP, or emit a CBOR attestation object, and must not be treated
@@ -68,10 +92,11 @@ architecture, not a certified implementation.
 - **FedCM and device APIs are mediation models.** FedCM returns credentials
   only after embedder mediation; device reads remain hidden until the embedder
   grants them.
-- **Randomness.** Tests/tools that need entropy use explicit `std.sys.Random`
-  services. `ae-wasm`'s JIT leaf path uses a deterministic fallback blinding key
-  because the Blood `Instance` API has no `Random` service; this is a
-  compile-time constant blinding measure, not a security boundary.
+- **Blinding/randomness.** Tests/tools that need entropy use explicit
+  `std.sys.Random` services. `ae-wasm`'s JIT leaf path uses a deterministic
+  fallback blinding key because the Blood `Instance` API has no `Random`
+  service; this is a compile-time constant blinding measure, not a security
+  boundary.
 
 ## Sandboxing and process isolation
 
@@ -107,6 +132,16 @@ Blood source has no `unsafe`, but native calls and C code exist:
   Rust-style code; bugs in the C shim or AppKit interactions are native risks.
   The window requires the main thread; misuse of `Window` handles or omitted
   `Window.release` can leak native resources.
+- **`ae-gpu` native Metal:** an opt-in native backend uses a 1,724-line C shim
+  (`metal_bridge.c`) behind the safe `MetalFfi` service to call Metal/Foundation
+  on macOS arm64. It is only reachable when a consuming program root grants
+  `Dep { name: "ae-gpu", allow_ffi: true }` and provides `ae.gpu.MetalFfi`;
+  off Apple platforms the shim compiles to stubs. When enabled it adds native
+  driver/buffer lifetime risk (explicit release required), and its live path
+  has only been verified on this macOS arm64 host. The portable `ae-gpu.Device`
+  remains a pure-Blood software core with no GPU driver attack surface; native
+  Vulkan is absent and `vulkan/mod.blood` preserves typed-error/software
+  behavior.
 - **`ae-sandbox`:** imports `sandbox_init`, `sandbox_free_error`, `prctl`,
   `strlen`, `memcpy`, `dup2`, `fcntl`, and `close` through the safe
   `OsSandbox` extern service. Wrong profile strings/arguments, fd races, or
@@ -128,36 +163,41 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is a **partial** arena interpreter. Missing language/runtime
-  features (generators/async, Proxy/Reflect, modules, WebAssembly JS API, full
-  WebCrypto, DOM/fetch/streams, etc.) mean scripts can fail, behave differently
-  from the Rust reference, or observe incomplete semantics. Do not rely on
-  incomplete features for isolation or correctness.
-- The arena VM is not a hardened JavaScript sandbox. It has no moving GC or JIT
-  hook parity, limited host integration, and no moving-GC/JIT deopt security
-  model. `Realm.eval` should be treated as executing trusted/controlled test
-  scripts.
+- `ae-js-vm` is still a **partial** arena interpreter (152 tests). It now
+  implements generators/async, Proxy/Reflect, module linking/TLA/dynamic
+  import, a WebAssembly JS API, broad WebCrypto, Intl/Temporal, Blob/File,
+  WeakRef/FinalizationRegistry, and ShadowRealm, but it retains the gaps in
+  [PARITY.md](PARITY.md#ae-js-vm-the-partial-crate): partial Proxy invariants,
+  Wasm imported-JS-function rejection and per-call instance replay, deterministic
+  per-realm crypto randomness, a deterministic English/Western Intl/Temporal
+  subset, no streams/fetch, no DOM/window/document globals, no-op weak GC, and
+  no moving GC/JIT deopt security model. Do not rely on incomplete features for
+  isolation or correctness.
+- The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
+  treated as executing trusted/controlled test scripts. There is no moving-GC/
+  JIT deopt security model, and missing host retention is not a security
+  isolation feature.
 - Blood has compile/runtime budget traps (`step_budget_exceeded`,
   `heap_budget_exceeded`, `buffer_copy_budget_exceeded`) and the crate uses
   bounds checks, but resource-exhaustion resistance under adversarial pages is
   not established.
 - Web platform globals (`document`, DOM events, fetch/streams, Web Animations,
-  CSSOM) are absent from the arena VM; host surfaces (`RuntimeDomHost`,
-  `ae-embed`, `ae-devtools`) are driven directly in tests. Missing host
-  retention is not a security isolation feature.
+  CSSOM) remain absent from the arena VM; host surfaces (`RuntimeDomHost`,
+  `ae-embed`, `ae-devtools`) are driven directly in tests.
 
 ## Graphics, codecs, and parsers
 
-- `ae-gpu` executes shaders on a pure-Blood software core over `ae-shader` IR.
-  Native Metal/Vulkan drivers are not linked (no GPU driver attack surface in
-  this port, and no native GPU acceleration). Hardware/process isolation
-  assumptions from the Rust reference do not carry over.
+- `ae-gpu` executes shaders on a pure-Blood software core over `ae-shader` IR
+  by default; native Metal is opt-in behind `MetalFfi` as described above. No
+  Vulkan native driver is linked.
 - Clean-room parsers/codecs (`ae-html`, `ae-css`, `ae-xml`, `ae-url`,
   `ae-encoding`, `ae-codec`, `ae-pdf`, `ae-shader`, `ae-wasm`, `ae-js-vm`) are
-  written to be total and bounds-checked with explicit size limits (for
-  example `MAX_IMAGE_BYTES` 64 MiB, `MAX_PDF_BYTES` 8 MiB, decompressed stream
-  caps, HTML/XML nesting limits), but they have not been fuzzed or audited in
-  Blood Engine. Malformed input is processed at your own risk.
+  written to be total and bounds-checked with explicit size limits (for example
+  `MAX_IMAGE_BYTES` 64 MiB, `MAX_PDF_BYTES` 8 MiB, decompressed stream caps,
+  HTML/XML nesting limits), and `fuzz` mirrors totality/invariant checks for
+  several decoders. They have not been independently audited and the Blood
+  `fuzz` package is not a coverage-guided fuzzing campaign. Malformed input is
+  processed at your own risk.
 - `ae-codegen`/`ae-jit`/`ae-wasm` do not map executable pages in Blood; leaves
   execute through safe byte-stream emulators. This avoids native W^X risks but
   is not equivalent to the Rust JIT's performance or verified execution model.
@@ -171,15 +211,17 @@ Follow the Rust reference [security policy](../../SECURITY.md):
   contact the maintainer privately through the contact information on
   [the maintainer's profile](https://github.com/robzilla1738). If no private
   channel is available, request one in an issue without disclosing details.
-- Include the affected revision (Blood Engine commit, Blood toolchain version
-  0.0.26, OS/architecture), expected versus actual behavior, impact, and a
-  minimal reproduction with credentials and personal data removed.
+- Include the affected revision (Blood Engine commit, release **0.1.0**, Blood
+  toolchain version **0.0.26**, OS/architecture), expected versus actual
+  behavior, impact, and a minimal reproduction with credentials and personal
+  data removed.
 - There are no supported release branches; development targets `main`.
 
 ## Related documents
 
 - [PARITY.md](PARITY.md) — full gap and adaptation detail.
 - [STATUS.md](STATUS.md) — verification snapshot and coverage.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — arena VM, software GPU, FFI bridges.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — arena VM, GPU/native Metal, FFI bridges.
 - [`../../SECURITY.md`](../../SECURITY.md) — Rust reference security policy.
 - [`../../docs/STATUS.md`](../../docs/STATUS.md) — Rust reference status.
+- [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — release verification flow.
