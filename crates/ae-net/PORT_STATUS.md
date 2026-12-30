@@ -1,7 +1,7 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **380 tests** (380 passed in `blood test crates/ae-net`). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
+coverage, and now runs **408 tests** (408 passed in `blood test crates/ae-net`). T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
 T151 makes certificate issuer verification the default on every product TLS
 path: `HttpClient.new`, `HttpClient.new_with_system_entropy`, encrypted DNS
 resolver defaults, HTTPS proxy defaults, and default CRL/OCSP revocation
@@ -1186,5 +1186,141 @@ T172 ports the feasible NET-12 completion/hardening surface into Blood
   10 integration/unit tests)
 - `blood lint crates/ae-net`: 0 warnings, 0 errors (12 advice findings,
   unchanged baseline)
+- `blood check` workspace: clean
+
+## Implemented in T185 (NET-08 network privacy/state deltas)
+
+T185 ports the feasible NET-08 network privacy/state surface from upstream
+`80d9660b` into Blood `ae-net` with 28 new tests (408 total).
+
+### Clear-Site-Data
+- `ClearSiteData` (`parse`, `any`) parses exact case-sensitive quoted
+  `"cache"`, `"cookies"`, `"storage"`, `"executionContexts"`, and `"*"`
+  directives across all `Clear-Site-Data` fields; unquoted/unrecognized tokens
+  are ignored.
+- `is_potentially_trustworthy_host(secure, host)` gates enforcement on secure
+  contexts (loopback `127.0.0.0/8`, `::1`, `localhost`, `*.localhost`, or any
+  HTTPS origin). `HttpClient.fetch_once` honors `"cache"` via
+  `HttpCache.clear_origin(storage_partition, scheme, host, port)` and
+  `"cookies"` via `CookieStore.clear_origin(host)` (cookie clear still fires
+  after `Set-Cookie` processing, matching upstream ordering).
+- `SecurityOrigin.potentially_trustworthy` now also treats `file` and all
+  loopback IPv4/IPv6 literals as potentially trustworthy.
+
+### HSTS persistence and parsing
+- RFC 6797 §6.1 strict directive parsing: case-insensitive token directives,
+  quoted-string unescaping, duplicate-directive rejection, malformed
+  `max-age`/valued `includeSubDomains` rejection, unknown-directive syntax
+  validation, and `max-age=0` removal.
+- RFC 6797 §8/§10 host canonicalization: IDNA (UTS #46 via
+  `ae.url.domain_to_ascii`), ASCII lowercase, single trailing root-dot
+  equivalence, label-by-label superdomain matching, and IP-literal rejection
+  (IP hosts are never noted or matched).
+- `HstsStore.entries/encode/decode/save_to_path/load_from_path`: `AEHS` v1
+  SHA-256-checksummed binary format (bounded 4096 entries / 1 MiB), expired
+  entry pruning on encode/decode, atomic `0o600` saves through the shared
+  `std.sys.AtomicFile` helper (`tls12_write_atomic_private`), empty store on
+  `NotFound`, and error on corruption. `HttpClient.save_hsts` /
+  `HttpClient.load_hsts` expose explicit client persistence hooks.
+
+### Cookies (RFC 6265bis policy and retrieval)
+- `SameSite.Default` distinguishes missing/invalid SameSite from explicit
+  `Lax` (last attribute wins; invalid final value yields `Default`).
+- `CookiePolicy` (`lax_allowing_unsafe`, `lax_allowing_unsafe_seconds=120`,
+  `third_party: ThirdPartyCookiePolicy`) and
+  `samesite_allows_with_policy`: `SameSite=Default` cookies created within the
+  120 s window allow top-level unsafe navigation (`Lax-allowing-unsafe`),
+  while explicit `Lax` never does; policy can disable the window.
+- Cookie replacement preserves the original `creation_unix` (RFC 6265bis §5.6
+  step 23.3); `CookieStore` keys include `host_only`, so host-only and domain
+  cookies cannot collide; partitioned (CHIPS) cookies are never stored when no
+  partition key is supplied; unpartitioned cross-site cookies honor
+  `ThirdPartyCookiePolicy.BlockUnpartitioned` while CHIPS partition matches
+  still resolve; public-suffix `Domain` equal to the request host becomes
+  host-only; retrieval host/domain matching is ASCII case-insensitive.
+- Strict cookie-value quoting (matching DQUOTE pair only; stray quote is
+  invalid) and strict `Max-Age` grammar (`[ "-" ] 1*DIGIT`, no `+`, overflow
+  clamps to `i64::MAX`, `-0` expires); `default_path` requires an absolute
+  `/`-prefixed request path; `CookieStore.clear_origin` supports
+  Clear-Site-Data.
+
+### HTTP cache, No-Vary-Search, code cache, ranges/206 partials
+- `NoVarySearch` RFC 8941 dictionary parser (`key-order`, `params=?1/?0`,
+  `params=("...")`, `params, except=("...")`), combined-header parsing,
+  percent/plus query decoding, query order sorting, and base/query/fragment
+  splitting; `uri_without_query_or_fragment`; `HttpCache.lookup` resolves
+  both exact-URI and `No-Vary-Search`-equivalent stored variants within the
+  same partition/method.
+- `CodeCacheKind` (`JsBytecode`, `WasmModule`, `Other`) and
+  `HttpCache.store_code_cache` / `lookup_code_cache` for `(kind, tag)` side
+  entries attached to an existing HTTP cache entry (tag mismatch returns
+  `None`, replacement/invalidation/clear-origin drop side entries, bounded to
+  8 entries per URI / 64 MiB); preserved in cache snapshots.
+- RFC 9110 byte-range module (`range.blood`): `parse_range_header`
+  (`RangeSpec` int/suffix/other, overflow-safe decimal parsing, byte-unit
+  rejection of `other-range`), `resolve_byte_ranges` (satisfiable clamping,
+  suffix ranges, unsatisfiable, unsupported unit), `ContentRange.parse` /
+  `byte_range` / `unsatisfied_byte_length`, `format_content_range`,
+  `format_unsatisfied_range`, and `multipart/byteranges` serialize/parse with
+  strict Content-Range/body-length validation.
+- `is_partial_storable` / `partial_response_store_allowed` gate 206 storage
+  (GET only, identity coding, no-store rejection, valid bytes Content-Range
+  with known complete length); `is_storable` no longer stores 206/304/1xx as
+  complete responses.
+- `HttpCache.store_partial` stores 206 segments, merges overlapping ranges
+  preferring newer bytes, coalesces adjacent segments, merges stored headers
+  per upstream rules, requires identical strong validator (strong ETag or
+  strong Last-Modified with `Date >= LM + 1`), supersedes differing validators,
+  and promotes full coverage to a complete 200 entry (`Content-Length` set,
+  `Content-Range` stripped, freshness recomputed). `partial_lookup` returns
+  `PartialCacheView` (`covers`, `slice`, decision logic, Vary matching) and
+  `partial_count`.
+- `HttpClient.fetch_once` honors caller `Range` on cached complete entries
+  (single-range 206 with `Content-Range`, multi-range 206 multipart,
+  unsatisfiable 416 with `bytes */complete`), serves covered ranges from
+  fresh stored partials without replaying them as 200, and stores storable
+  206 responses from the network.
+- Cache snapshots: `HttpCache.encode/decode/save_to_path/load_from_path`
+  (`AECH` v1 SHA-256 checksummed snapshot covering entries, partials, and code
+  cache; atomic `0o600` save; corrupt rejection; empty on missing) and
+  explicit `HttpClient.save_cache` / `HttpClient.load_cache` hooks.
+
+### T185 remaining gaps (honest)
+- Persistent cache/HSTS are explicit snapshot save/load hooks
+  (`HttpClient.save_cache/load_cache/save_hsts/load_hsts`); automatic
+  load-on-construct/save-after-fetch (upstream `with_disk_cache`) is not wired
+  because adding `std.sys.Fs` to `HttpClient.fetch` would change the effect
+  signature of cross-crate callers outside this task's file scope.
+- Upstream's per-entry two-tier disk cache (`cache_disk.rs`: 512 MiB disk LRU
+  budget, separate hash-named entry files, capped disk index with
+  checksum-verified rebuild after index corruption, corrupt-entry deletion,
+  disk-only 304 promotion) and memory byte-budget LRU eviction
+  (`DEFAULT_MAX_MEMORY_BYTES`) are not ported; Blood persists one atomic
+  checksummed snapshot and remains unbounded in-memory.
+- Background stale-while-revalidate refresh (`0f7594d35`) and full 304
+  revalidation/freshening remain absent from the Blood client; code-cache
+  survival across 304 is therefore not exercised (it is preserved across
+  cache snapshot reload and dropped on replacement/invalidate/clear-origin).
+- `Clear-Site-Data` `"storage"` and `"executionContexts"` are parsed and
+  exposed via `ClearSiteData`, but ae-net only enforces cache+cookie clearing
+  (storage/execution context clearing belongs to the storage/kernel layer);
+  upstream clearing ordering also keeps the Clear-Site-Data response itself
+  storable when cacheable, which Blood mirrors.
+- No-Vary-Search matching is wired into complete-response `lookup` only (not
+  partial sets or snapshot disk indexing); partial storage validates single
+  byte `Content-Range` only (multipart 206 responses are not decomposed into
+  partial segments).
+- `samesite_allows_with_policy` adds one new `bool_param_flag` lint advice
+  (API matches upstream bool parameters); all other advice is the pre-existing
+  baseline.
+
+### T185 verification
+- `blood check crates/ae-net`: clean
+- `blood test crates/ae-net` (uncached): 408 executed, 408 passed, 0 skipped
+  (380 pre-existing + 28 new: 8 cookie policy/grammar, 4 HSTS/trustworthy/
+  clear-site-data/persistence, 4 range/multipart, 8 cache NVS/code/partial/
+  snapshot, 4 client Clear-Site-Data/range/206/persistence)
+- `blood lint crates/ae-net`: 0 warnings, 0 errors (13 advice = 12 pre-existing
+  baseline + 1 new `samesite_allows_with_policy` bool-parameter advice)
 - `blood check` workspace: clean
 
