@@ -340,3 +340,13 @@ Blood edition of the Rust crate `crates/ae-gpu`, namespace `ae.gpu`.
   - Linux dmabuf and Windows D3D12 shared surfaces/timeline fences remain
     typed `BackendUnavailable`, matching Rust. The non-Apple C stub path was
     cross-compiled with `zig cc` but not run on a Linux host in T188.
+
+## T220 upstream 80d9660b audit
+
+The complete `47e5ce48..80d9660b` Rust delta for `crates/ae-gpu` is the
+`SharedSurface`/`SharedSurfaceDesc`/`SwapchainConfig`/`FencePoint` portable
+surface API plus the Metal `IOSurface`/`MTLSharedEvent` FFI bridge; both were
+already ported and live-verified in T177/T188 above (40 test declarations, 39
+runnable on macOS with 1 Linux-only live Vulkan test skipped). No additional
+upstream `ae-gpu` code changes remained for T220; no `ae-gpu` files were
+modified.
