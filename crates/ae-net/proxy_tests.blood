@@ -1,0 +1,642 @@
+namespace ae.net
+
+// Loopback HTTP proxy transport tests for `HttpClient`: absolute-form plain
+// HTTP forwarding, CONNECT tunnels to a loopback TLS origin, Basic proxy auth,
+// 407/502 typed failures, malformed/stalled proxy responses, bypass rules, and
+// proxy-aware connection-key separation. No external network is used.
+
+priv fn pt_verify_test_cert(cert: [u8]) -> bool {
+    let expected = pem_block_bytes(TEST_CERT_PEM)
+    std.slice.eq(cert, expected.view_of())
+}
+
+priv fn pt_tls_client_config() -> Result<ClientConfig, AuxTlsError> needs { std.sys.Random } {
+    let alpn = Vec.new<str>()
+    alpn.push(ALPN_HTTP11.clone())
+    let seed = std.sys.Random.bytes(64) catch {
+        _ => return .Err(.VerifierBuild("entropy unavailable"))
+    }
+    let config = client_config_with_verifier(alpn, pt_verify_test_cert)?
+    .Ok(config.with_entropy(seed))
+}
+
+priv fn pt_partition(scheme: str, host: str) -> Result<NetworkPartitionKey, ae.base.SiteKeyError> {
+    let host_value = match ae.url.Host.parse(host, false) {
+        .Ok(value) => value
+        .Err(_) => ae.url.Host.Domain(host.clone())
+    }
+    let top = ae.base.SiteKey.new(scheme.clone(), host.clone())?
+    let frame = ae.base.SiteKey.new(scheme.clone(), host.clone())?
+    .Ok(NetworkPartitionKey.new(
+        ae.base.StoragePartitionId.new(1),
+        top,
+        frame,
+        ae.url.Origin.new_tuple(scheme, host_value, .None),
+    ))
+}
+
+priv fn pt_url(scheme: str, port: u16, path: str) -> str {
+    let out: str = scheme.clone()
+    out.push("://127.0.0.1:")
+    std.text.push_u64(mut out, port.to_u64())
+    out.push(path)
+    out
+}
+
+priv fn pt_proxy_url(username: str, password: str, port: u16) -> str {
+    let out: str = "http://"
+    if !username.is_empty() {
+        out.push(username)
+        if !password.is_empty() {
+            out.push(":")
+            out.push(password)
+        }
+        out.push("@")
+    }
+    out.push("127.0.0.1:")
+    std.text.push_u64(mut out, port.to_u64())
+    out
+}
+
+priv fn pt_authority(port: u16) -> str {
+    let out: str = "127.0.0.1:"
+    std.text.push_u64(mut out, port.to_u64())
+    out
+}
+
+priv fn pt_proxy_settings(username: str, password: str, port: u16) -> ProxySettings {
+    ProxySettings {
+        config: .HttpConnect { host: "127.0.0.1", port: port }
+        username: username.clone()
+        password: password.clone()
+        bypass: Vec.new<str>()
+    }
+}
+
+priv fn pt_test_close(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn pt_test_set_nonblocking(raw: i32, on: bool) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, on)
+    let _ = std.os.into_raw(fd)
+    outcome
+}
+
+priv struct PtTlsOriginArg {
+    listener_raw: i32
+    server_config: ServerConfig
+    body: Vec<u8>
+}
+
+priv struct PtTlsOriginHarness {
+    port: u16
+    handle: std.sys.Thread<u64>
+}
+
+priv fn PtTlsOriginHarness.finish(move harness: PtTlsOriginHarness) -> u64 {
+    std.sys.Thread.join(move harness.handle)
+}
+
+priv fn pt_tls_origin_read(raw: i32, mut conn: ServerConnection, want: u64) -> Vec<u8> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome = conn.read_some(fd, want)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(chunk) => chunk
+        .Err(_) => Vec.new<u8>()
+    }
+}
+
+priv fn pt_tls_origin_write(raw: i32, mut conn: ServerConnection, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome = conn.write_all(fd, bytes)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn pt_tls_origin_run(arg: PtTlsOriginArg) -> u64
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let listener = arg.listener_raw
+    if pt_test_set_nonblocking(listener, true) is .Err(_) {
+        pt_test_close(listener)
+        return 0
+    }
+    let last = std.sys.Clock.now()
+    let accepted_raw: Option<i32> = .None
+    while accepted_raw.is_none() && std.sys.Clock.now() < last + 3_000_000_000 {
+        let fd = std.os.from_raw(listener)
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(fd)
+        let _ = std.os.into_raw(fd)
+        match accepted {
+            .Ok(conn) => accepted_raw = .Some(std.os.into_raw(move conn))
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.nanos(1_000_000))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let raw_conn = match accepted_raw {
+        .Some(value) => value
+        .None => {
+            pt_test_close(listener)
+            return 0
+        }
+    }
+    let _ = pt_test_set_nonblocking(raw_conn, false)
+    let server_conn = match ServerConnection.new(arg.server_config) {
+        .Ok(value) => value
+        .Err(_) => {
+            pt_test_close(raw_conn)
+            pt_test_close(listener)
+            return 0
+        }
+    }
+    let fd = std.os.from_raw(raw_conn)
+    let handshake = ServerConnection.complete_io(mut server_conn, fd)
+    let _ = std.os.into_raw(fd)
+    match handshake {
+        .Ok(_) => {}
+        .Err(_) => {
+            pt_test_close(raw_conn)
+            pt_test_close(listener)
+            return 0
+        }
+    }
+    let pending = Vec.new<u8>()
+    let head_seen = false
+    while !head_seen {
+        let chunk = pt_tls_origin_read(raw_conn, mut server_conn, 8192)
+        if chunk.len() == 0 {
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        match parse_request_head(pending.view_of()) {
+            .Ok(.Some(_)) => head_seen = true
+            .Ok(.None) => {}
+            .Err(_) => break
+        }
+    }
+    let headers = Headers.new()
+    match headers.set_str("content-type", "text/plain") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let length_text: str = ""
+    std.text.push_u64(mut length_text, arg.body.len())
+    match headers.set_str("content-length", length_text) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    match headers.set_str("connection", "close") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let wire = serialize_response_head(ResponseHead {
+        version: HttpVersion.Http11
+        status: 200
+        reason: "OK"
+        headers: headers
+    })
+    wire.push_bytes(arg.body.view_of())
+    let _ = pt_tls_origin_write(raw_conn, mut server_conn, wire.view_of())
+    let fd2 = std.os.from_raw(raw_conn)
+    match server_conn.send_close_notify(fd2) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let _ = std.os.into_raw(fd2)
+    pt_test_close(raw_conn)
+    pt_test_close(listener)
+    1
+}
+
+priv fn pt_start_tls_origin(body: [u8]) -> Result<PtTlsOriginHarness, std.sys.IoError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 8
+        v6_only: .None
+    }
+    let listener = match try std.sys.Net.listen(addr, opts) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Net.close_quiet(listener)
+            return .Err(e)
+        }
+    }
+    let listener_raw = std.os.into_raw(listener)
+    let chain = Vec.new<Vec<u8>>()
+    chain.push(pem_block_bytes(TEST_CERT_PEM))
+    let server_cfg = match ServerConfig.new(chain, pem_block_bytes(TEST_KEY_PEM)) {
+        .Ok(value) => value
+        .Err(_) => {
+            pt_test_close(listener_raw)
+            return .Err(std.sys.IoError {
+                kind: std.sys.IoKind.Other { code: 0 }
+                path: "server config failed"
+            })
+        }
+    }
+    let alpn_list = Vec.new<str>()
+    alpn_list.push(ALPN_HTTP11.clone())
+    server_cfg.alpn_protocols = alpn_list
+    let body_vec = Vec.new<u8>()
+    body_vec.push_bytes(body)
+    let arg = PtTlsOriginArg {
+        listener_raw: listener_raw
+        server_config: server_cfg
+        body: body_vec
+    }
+    let handle = match std.sys.Thread.spawn(arg, { move a => pt_tls_origin_run(a) }) {
+        .Ok(value) => value
+        .Err(_) => {
+            pt_test_close(listener_raw)
+            return .Err(std.sys.IoError {
+                kind: std.sys.IoKind.Other { code: 0 }
+                path: "thread spawn failed"
+            })
+        }
+    }
+    .Ok(PtTlsOriginHarness { port: port, handle: handle })
+}
+
+test "proxy plain http absolute form forwards with basic auth" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = pt_partition("http", "127.0.0.1")?
+        let base_http = HttpClient.new(UserAgent.chromium_compatible(Platform.Linux, 131))?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"origin-body"))
+        let origin = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let origin_port = origin.port
+        let origin_url = origin.url("/proxied?x=1")
+        let proxy = match pt_start_proxy(PT_PROXY_FORWARD, "Basic dXNlcjpwYXNz", 1) {
+            .Ok(value) => value
+            .Err(_) => {
+                origin.close_quiet()
+                assert false
+                return
+            }
+        }
+        let proxy_port = proxy.port
+        let settings = pt_proxy_settings("user", "pass", proxy_port)
+        let http = base_http.with_proxy(settings)
+        let result = http.fetch(FetchRequest.get(origin_url.clone(), p))
+        let records = proxy.finish()
+        let origin_records = origin.finish()
+        match result {
+            .Ok(response) => {
+                assert response.status == 200
+                assert std.slice.eq(response.body.view_of(), b"origin-body")
+            }
+            .Err(_) => assert false
+        }
+        assert records.len() == 1
+        if records.len() == 1 {
+            assert records[0].method == "GET"
+            assert records[0].target == origin_url
+            assert records[0].header("host") == .Some(pt_authority(origin_port))
+            assert records[0].header("proxy-authorization") == .Some("Basic dXNlcjpwYXNz")
+        }
+        assert origin_records.len() == 1
+        if origin_records.len() == 1 {
+            assert origin_records[0].target == "/proxied?x=1"
+            assert origin_records[0].header("host") == .Some(pt_authority(origin_port))
+            assert !origin_records[0].has_header("proxy-authorization")
+        }
+    }
+}
+
+test "proxy connect tunnel carries tls with basic auth" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = pt_partition("https", "127.0.0.1")?
+        let config = pt_tls_client_config()?
+        let base_http = HttpClient.with_tls_config(
+            UserAgent.chromium_compatible(Platform.Linux, 131),
+            config,
+        )
+        let origin = match pt_start_tls_origin(b"tunneled-tls") {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let origin_port = origin.port
+        let proxy = match pt_start_proxy(PT_PROXY_TUNNEL, "Basic YWxpY2U6c2VjcmV0", 1) {
+            .Ok(value) => value
+            .Err(_) => {
+                let _ = origin.finish()
+                assert false
+                return
+            }
+        }
+        let proxy_port = proxy.port
+        let settings = pt_proxy_settings("alice", "secret", proxy_port)
+        let http = base_http.with_proxy(settings)
+        let url = pt_url("https", origin_port, "/secure")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let records = proxy.finish()
+        let served = origin.finish()
+        match result {
+            .Ok(response) => {
+                assert response.status == 200
+                assert std.slice.eq(response.body.view_of(), b"tunneled-tls")
+            }
+            .Err(_) => assert false
+        }
+        assert served == 1
+        assert records.len() == 1
+        if records.len() == 1 {
+            assert records[0].method == "CONNECT"
+            assert records[0].target == pt_authority(origin_port)
+            assert records[0].header("host") == .Some(pt_authority(origin_port))
+            assert records[0].header("proxy-authorization") == .Some("Basic YWxpY2U6c2VjcmV0")
+        }
+    }
+}
+
+test "proxy connect 407 returns typed proxy status" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = pt_partition("https", "127.0.0.1")?
+        let config = pt_tls_client_config()?
+        let base_http = HttpClient.with_tls_config(
+            UserAgent.chromium_compatible(Platform.Linux, 131),
+            config,
+        )
+        let proxy = match pt_start_proxy(PT_PROXY_TUNNEL, "Basic YWxpY2U6c2VjcmV0", 1) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let proxy_port = proxy.port
+        let settings = pt_proxy_settings("", "", proxy_port)
+        let http = base_http.with_proxy(settings)
+        let url = pt_url("https", 443, "/secure")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let records = proxy.finish()
+        match result {
+            .Err(ClientError.Proxy(ProxyError.HttpStatus(code))) => assert code == 407
+            _ => assert false
+        }
+        assert records.len() == 1
+        if records.len() == 1 {
+            assert records[0].method == "CONNECT"
+            assert records[0].target == "127.0.0.1:443"
+            assert !records[0].has_header("proxy-authorization")
+        }
+    }
+}
+
+test "proxy connect upstream failure returns typed 502" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = pt_partition("https", "127.0.0.1")?
+        let config = pt_tls_client_config()?
+        let base_http = HttpClient.with_tls_config(
+            UserAgent.chromium_compatible(Platform.Linux, 131),
+            config,
+        )
+        let dead = match test_listen_raw() {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let dead_port = dead.1
+        pt_test_close(dead.0)
+        let proxy = match pt_start_proxy(PT_PROXY_TUNNEL, "", 1) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let proxy_port = proxy.port
+        let settings = pt_proxy_settings("", "", proxy_port)
+        let http = base_http.with_proxy(settings)
+        let url = pt_url("https", dead_port, "/secure")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let records = proxy.finish()
+        match result {
+            .Err(ClientError.Proxy(ProxyError.HttpStatus(code))) => assert code == 502
+            _ => assert false
+        }
+        assert records.len() == 1
+        if records.len() == 1 {
+            assert records[0].method == "CONNECT"
+            assert records[0].target == pt_authority(dead_port)
+        }
+    }
+}
+
+test "proxy bypass list connects directly" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = pt_partition("http", "127.0.0.1")?
+        let base_http = HttpClient.new(UserAgent.chromium_compatible(Platform.Linux, 131))?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"direct-body"))
+        let origin = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let proxy = match pt_start_proxy(PT_PROXY_FORWARD, "", 0) {
+            .Ok(value) => value
+            .Err(_) => {
+                origin.close_quiet()
+                assert false
+                return
+            }
+        }
+        let proxy_port = proxy.port
+        let _ = proxy.finish()
+        let settings = pt_proxy_settings("", "", proxy_port).with_bypass("127.0.0.1")
+        let http = base_http.with_proxy(settings)
+        assert http.proxy_settings("127.0.0.1", 80).is_none()
+        assert http.proxy_settings("other.example", 80).is_some()
+        let url = origin.url("/bypass")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let origin_records = origin.finish()
+        match result {
+            .Ok(response) => {
+                assert response.status == 200
+                assert std.slice.eq(response.body.view_of(), b"direct-body")
+            }
+            .Err(_) => assert false
+        }
+        assert origin_records.len() == 1
+    }
+}
+
+test "proxy partial connect response is malformed proxy error" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = pt_partition("https", "127.0.0.1")?
+        let config = pt_tls_client_config()?
+        let base_http = HttpClient.with_tls_config(
+            UserAgent.chromium_compatible(Platform.Linux, 131),
+            config,
+        )
+        let raw = match pt_start_raw(PT_RAW_PAYLOAD, b"HTTP/1.1 200 Connection", 0) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let raw_port = raw.port
+        let settings = pt_proxy_settings("", "", raw_port)
+        let http = base_http.with_proxy(settings)
+        let url = pt_url("https", 443, "/secure")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let _ = raw.finish()
+        match result {
+            .Err(ClientError.Proxy(ProxyError.MalformedResponse)) => {}
+            _ => assert false
+        }
+    }
+}
+
+test "proxy connect response timeout is connect timeout" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = pt_partition("https", "127.0.0.1")?
+        let config = pt_tls_client_config()?
+        let base_http = HttpClient.with_tls_config(
+            UserAgent.chromium_compatible(Platform.Linux, 131),
+            config,
+        )
+        let raw = match pt_start_raw(PT_RAW_STALL, b"", 400) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let raw_port = raw.port
+        let settings = pt_proxy_settings("", "", raw_port)
+        let http = base_http.with_proxy(settings)
+        http.timeouts = Timeouts {
+            connect: std.time.millis(100)
+            read: std.time.seconds(5)
+            write: std.time.seconds(5)
+            total: .Some(std.time.seconds(5))
+        }
+        let url = pt_url("https", 443, "/secure")
+        let result = http.fetch(FetchRequest.get(url, p))
+        let _ = raw.finish()
+        match result {
+            .Err(ClientError.Timeout(TimeoutStage.Connect)) => {}
+            _ => assert false
+        }
+    }
+}
+
+test "proxy connection keys separate proxied and direct pools" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = pt_partition("http", "127.0.0.1")?
+        let client = HttpClient.new(UserAgent.chromium_compatible(Platform.Linux, 131))?
+        let responses = Vec.new<ScriptedResponse>()
+        responses.push(ScriptedResponse.ok(b"direct"))
+        let origin = match ScriptedServer.start(responses) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let url = origin.url("/mix")
+        let proxy = match pt_start_proxy(PT_PROXY_KEEPALIVE, "", 1) {
+            .Ok(value) => value
+            .Err(_) => {
+                origin.close_quiet()
+                assert false
+                return
+            }
+        }
+        let settings = pt_proxy_settings("", "", proxy.port)
+        let proxied = client.with_proxy(settings)
+        let first = proxied.fetch(FetchRequest.get(url.clone(), p.clone()))
+        match first {
+            .Ok(response) => assert std.slice.eq(response.body.view_of(), b"proxied-first")
+            .Err(_) => assert false
+        }
+        let direct_client = proxied.without_proxy()
+        let second = direct_client.fetch(FetchRequest.get(url.clone(), p.clone()))
+        match second {
+            .Ok(response) => assert std.slice.eq(response.body.view_of(), b"direct")
+            .Err(_) => assert false
+        }
+        let proxy_records = proxy.finish()
+        let origin_records = origin.finish()
+        assert proxy_records.len() == 1
+        if proxy_records.len() == 1 {
+            assert proxy_records[0].target == url
+        }
+        assert origin_records.len() == 1
+        if origin_records.len() == 1 {
+            assert origin_records[0].target == "/mix"
+        }
+    }
+}
+
+test "proxy socks5 selection reports unsupported scheme without dialing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let p = pt_partition("http", "127.0.0.1")?
+        let settings = ProxySettings {
+            config: .Socks5 { host: "127.0.0.1", port: 1080 }
+            username: ""
+            password: ""
+            bypass: Vec.new<str>()
+        }
+        let http = HttpClient.new(UserAgent.chromium_compatible(Platform.Linux, 131))?
+            .with_proxy(settings)
+        let result = http.fetch(FetchRequest.get("http://127.0.0.1:9/x", p))
+        match result {
+            .Err(ClientError.Proxy(ProxyError.UnsupportedScheme(scheme))) => assert scheme == "socks5"
+            _ => assert false
+        }
+    }
+}
+
+test "proxy with_http_proxy parses url and rejects bad schemes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let client = HttpClient.new(UserAgent.chromium_compatible(Platform.Linux, 131))?
+        let configured = client.with_http_proxy("http://user:pass@127.0.0.1:8080")?
+        let settings = configured.proxy_settings("example.test", 80)
+        match settings {
+            .Some(value) => {
+                assert value.username == "user"
+                assert value.password == "pass"
+            }
+            .None => assert false
+        }
+        let result = configured.with_http_proxy("https://proxy.example:443")
+        match result {
+            .Err(ClientError.Proxy(ProxyError.UnsupportedScheme(scheme))) => assert scheme == "https"
+            _ => assert false
+        }
+    }
+}

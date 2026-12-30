@@ -1,7 +1,11 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **329 tests** (329 passed in `blood test crates/ae-net`).
+coverage, and now runs **342 tests** (342 passed in `blood test crates/ae-net`).
+T123 adds real HTTP proxy transport support to `HttpClient` (plain HTTP
+absolute-form forwarding and HTTPS CONNECT tunneling with Basic proxy auth,
+typed proxy errors, bypass rules, proxy-aware `ConnectionKey` identities, and
+`ResolverOptions.doh_proxy` DoH routing); see the T123 section below.
 T119 adds OCSP request `requestorName` encoding, OCSP response nonce
 extraction/echo/freshness verification and verified fetch helpers, per-plan TLS
 config wiring (`X509RevocationRefreshPlan.with_client_config` and
@@ -618,6 +622,62 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   H2 DoH and revocation fetches use the in-crate TLS/HTTP stacks and test-only
   fixtures; revocation fetch loopback is cleartext HTTP.
 
+## Implemented in T123
+
+### HTTP proxy transport for `HttpClient` and DoH
+- `proxy.blood` adds `ProxySettings` (`config: ProxyConfig`, Basic
+  `username`/`password`, `bypass: Vec<str>`) with `direct`, `http`,
+  `from_url` (`http://[user[:pass]@]host[:port]`, percent-decoded userinfo,
+  IPv6 bracket support, default port 80), `from_pac_result` (reuses
+  `parse_pac_result`), `with_basic_auth`, `with_bypass`, `with_bypass_csv`,
+  `should_bypass` (wildcard, exact host, host:port, domain/leading-dot suffix,
+  case-insensitive), `identity` (normalized endpoint plus username and a
+  SHA-256 auth digest, never the plaintext password), and
+  `basic_authorization` (RFC 7617 `Basic` header). `ProxyError` adds typed
+  `HttpStatus(u16)` (any non-2xx HTTPS CONNECT response, including 407),
+  `InvalidUrl(str)`, and `UnsupportedScheme(str)` variants; `ClientError` adds
+  `Proxy(ProxyError)`.
+- `HttpClient.with_proxy(settings)`, `with_http_proxy(url)` (parses and rejects
+  bad/unsupported URLs), `without_proxy()`, and `proxy_settings(host, port)`
+  configure the transport. `fetch_once` resolves bypass rules, keys the pool
+  with `ConnectionKey.proxy = Some(identity)` (or `None` for direct/bypassed
+  requests), so proxied and direct pooled connections cannot mix even when the
+  same client toggles proxying. Redirects recompute proxy selection per hop.
+- Plain `http://` requests through a selected HTTP proxy connect to the proxy
+  and send absolute-form request targets (`GET http://host[:port]/path`) with
+  the origin `Host` header and `Proxy-Authorization: Basic ...` when configured;
+  the proxy strips/forwards to the origin in loopback tests and client response
+  parsing is unchanged. A plain proxy 407 surfaces as an HTTP response status
+  407 (not a tunnel error).
+- `https://` requests through a selected HTTP proxy open a TCP connection to
+  the proxy, send `CONNECT target:port HTTP/1.1` with `Host` and optional
+  `Proxy-Authorization`, parse the response head bytewise within the connect
+  budget (handling 1xx, non-2xx -> `ClientError.Proxy(ProxyError.HttpStatus)`,
+  early EOF/partial head -> `MalformedResponse`, timeout -> `Timeout(Connect)`),
+  then run the existing TLS 1.3 handshake and HTTP/1.1 or HTTP/2 flow over the
+  tunnel. When a proxy is active, ALPN `h3` is filtered out and the HTTP/3 /
+  Alt-Svc paths are skipped so TLS traffic uses the TCP CONNECT tunnel over
+  `h2`/`http/1.1` (HTTP/3/MASQUE proxying is not implemented). SOCKS5 selection
+  returns typed `ProxyError.UnsupportedScheme("socks5")` instead of dialing
+  direct.
+- `ResolverOptions.doh_proxy: Option<ProxySettings>` routes DoH through the
+  in-crate `HttpClient` (`h2` + `http/1.1` ALPN, GET/POST, existing TLS
+  verifier/entropy config) with the configured proxy, including CONNECT
+  tunneling for the HTTPS resolver endpoint. This applies to DoH HTTP/2 and
+  HTTP/3 options when a proxy is configured (the HTTP/3 request falls back to
+  the TCP CONNECT tunnel; no QUIC proxy transport). Because `ResolverOptions`
+  now carries `Option<ProxySettings>`, it is no longer `Copy` (it derives
+  `Eq`); callers that previously relied on implicit copies should clone.
+- Loopback tests (`proxy_tests.blood`, `proxy_test_server.blood`,
+  `dns_loopback_tests.blood`, and `proxy.blood`) cover: plain HTTP absolute-form
+  forwarding with Basic auth and origin request rewrite; CONNECT tunnel to a
+  loopback TLS origin with target/Host/auth assertions; 407 typed rejection;
+  upstream tunnel failure 502; malformed partial CONNECT response; stalled
+  CONNECT timeout; bypass-list direct fetch; proxy-aware pool-key separation
+  across `with_proxy` -> `without_proxy`; SOCKS5 typed rejection; URL parsing
+  and bypass/PAC helper units; and DoH-over-proxy loopback resolution (two
+  queries over two CONNECT tunnels with proxy auth). All loopback only.
+
 ## Remaining gaps (honest list)
 
 ### TLS/X.509
@@ -712,24 +772,32 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 - DoH supports HTTP/1.1 POST/GET, an opt-in HTTP/2 path through the in-crate
   `HttpClient` pool (HTTP/2 GET loopback-tested with connection reuse), and an
   opt-in HTTP/3 path (`ResolverOptions.doh_http3` / `resolve_doh_http3`,
-  loopback-tested GET and pinned-config POST over protected QUIC). There is no
-  proxy support for DoH/HttpClient (the in-crate `HttpClient` has no proxy
-  transport configuration; `proxy.blood` provides CONNECT/SOCKS5/PAC codecs
-  only), and HTTP/1.1 paths still open a new TLS connection per query. DoH
-  `Content-Encoding` gzip/deflate decoding is now covered by a dedicated
-  loopback test. DoT connection reuse is available via `resolve_dot_reused`
-  (loopback-tested); T119 adds PSK session resumption between the two DoT
-  connections via `ResolverOptions.dot_resume` / `resolve_dot_resumed`
-  (loopback-tested), while default resolution still opens a new TLS connection
-  per query. HTTP/1.1 DoH still opens a new TLS connection per query (no
-  connection reuse) but T119 adds PSK session resumption between the two
-  connections via `ResolverOptions.doh_resume` (loopback-tested). DoQ fails
-  over across endpoint addresses (explicit-address loopback-tested) and reuses
-  one QUIC connection across A/AAAA queries, but still has no 0-RTT/resumption
-  or retry tokens. The in-crate `HttpClient` still has no proxy transport
-  configuration: `ConnectionKey.proxy` exists but `fetch_once` always passes
-  `None`, and `proxy.blood` provides only CONNECT/SOCKS5/PAC codecs, so DoH
-  proxy tunneling is not implemented. The retry policy is opt-in (default `resolve_with` remains
+  loopback-tested GET and pinned-config POST over protected QUIC). T123 adds
+  HTTP proxy support for `HttpClient` and opt-in `ResolverOptions.doh_proxy`
+  DoH routing through `HttpClient` over CONNECT tunnels (loopback-tested with
+  Basic proxy auth); HTTP/3/QUIC through a proxy (MASQUE/CONNECT-UDP) is not
+  implemented and DoH with `doh_proxy` falls back to the TCP CONNECT path with
+  `h2`/`http/1.1`, bypassing the custom HTTP/1.1 DoH `doh_resume` path. Proxy
+  transport supports only HTTP proxies (`https://` proxy URLs rejected), only
+  Basic proxy auth (no Digest/NTLM/Negotiate), no PAC fetching or in-client
+  `PacEvaluator` invocation (only `ProxySettings.from_pac_result` parsing of a
+  host-provided result), no CIDR/port-wildcard bypass rules, and SOCKS5 config
+  returns typed `UnsupportedScheme("socks5")`. DoT, DoQ, and plaintext resolver
+  transports have no proxy option. Plain HTTP proxy 407 responses are returned
+  as normal HTTP responses with status 407; only CONNECT non-2xx statuses are
+  surfaced as `ClientError.Proxy(ProxyError.HttpStatus)`. The direct HTTP/1.1
+  DoH path still opens a new TLS connection per query. DoH `Content-Encoding`
+  gzip/deflate decoding is now covered by a dedicated loopback test. DoT
+  connection reuse is available via `resolve_dot_reused` (loopback-tested);
+  T119 adds PSK session resumption between the two DoT connections via
+  `ResolverOptions.dot_resume` / `resolve_dot_resumed` (loopback-tested),
+  while default resolution still opens a new TLS connection per query.
+  HTTP/1.1 DoH still opens a new TLS connection per query (no connection reuse)
+  but T119 adds PSK session resumption between the two connections via
+  `ResolverOptions.doh_resume` (loopback-tested). DoQ fails over across
+  endpoint addresses (explicit-address loopback-tested) and reuses one QUIC
+  connection across A/AAAA queries, but still has no 0-RTT/resumption or retry
+  tokens. The retry policy is opt-in (default `resolve_with` remains
   single-attempt) and retries only the same transport/endpoint with no
   cross-transport fallback. EDNS(0) OPT helpers remain manual; no DNSSEC/TSIG
   or external interop tests.
@@ -743,8 +811,8 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net` (uncached): 329 executed, 329 passed
-- `blood lint crates/ae-net`: 0 warnings, 0 errors (pre-existing advice findings only)
+- `blood test crates/ae-net` (uncached): 342 executed, 342 passed
+- `blood lint crates/ae-net`: 0 warnings, 0 errors (advice findings only)
 - `blood check` workspace: clean
 - Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
 - `clang -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/ae-net/keychain_bridge.c`: ok (macOS and `-U__APPLE__` stub branch)
