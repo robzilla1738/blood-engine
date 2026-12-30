@@ -48,8 +48,9 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    arena DOM before script/event execution and export mutations back afterward.
    The realm installs the full arena DOM platform (`document`, Element/Node
    wrappers, events, forms, CSSOM inline/sheets, canvas 2D, DOMParser, Range/
-   Selection, MutationObserver, shadow roots, basic customElements) through
-   `Realm.install_dom`/`install_dom_standalone`. `WindowProxy.eval`,
+   Selection, MutationObserver, shadow roots, and the `customElements`
+   registry/lifecycle) through `Realm.install_dom`/`install_dom_standalone`.
+   `WindowProxy.eval`,
    `run_due_timers`, `update_rendering`, script collection/drain/load/error
    paths, host trust events, and `fire_trusted_dom_content_loaded_and_load`
    synchronize snapshots; canvas pixels, shadow roots, and Selection ranges
@@ -77,20 +78,25 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    ported dependencies; gaps caused by missing dependency APIs are stated here
    and in module comments rather than hidden behind placeholders.
 
-6. **`:has-slotted` matcher workaround.** The current Blood `ae-style`
-   matcher accepts a `<slot>` with no flattened assignments for `:has-slotted`
-   (and the functional form's empty-assignment case). Because this task may not
-   edit `ae-style`, selector queries whose list mentions `:has-slotted` project
-   with `StyleElement.new_guarded`, which makes an unassigned slot's tag name
-   fail the matcher's `tag_name() == "slot"` check. Assigned slots keep normal
-   matching; the upstream matcher bug remains for style-sheet resolution.
+6. **`:has-slotted` projection guard.** The `ae-style` matcher now implements
+   CSS Shadow 1 §3.2.5 flattened-assignment semantics (bare `:has-slotted`
+   requires at least one flattened assigned node; functional
+   `:has-slotted(list)` requires both an assigned node and every flattened
+   assigned node to match), and `ae-render-tree` flattening follows
+   `SlotAssignments.any_flattened`, so style-sheet resolution no longer needs a
+   workaround. The runtime still projects selector-query candidates whose
+   selector list mentions `:has-slotted` with `StyleElement.new_guarded`
+   (unassigned slots report a non-`slot` tag name); assigned slots keep normal
+   matching, and `dom/selectors.blood` covers renaming/reprojection.
 
 ## Verification status
 
 - `blood check crates/ae-runtime` — ok
-- `blood test crates/ae-runtime` — 232 picked / 232 passed (all Rust
-  unit/integration test titles ported; scripted DOM sync suites plus host-level
-  algorithm checks as described above)
+- `blood test crates/ae-runtime` — 232 picked / 232 passed / 0 failed / 0
+  skipped (all 223 Rust reference test functions are represented; the
+  `zz_scratch::dump_run_in` debug helper is omitted, and 9 added Blood tests
+  cover scripted DOM sync/bridge flows; layout/replaced/selector/style/
+  stylesheet/SVG suites are ported directly)
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-runtime` — advisory/warning suggestions only (mostly
   needless string-literal clones and minor style advice); no lint errors

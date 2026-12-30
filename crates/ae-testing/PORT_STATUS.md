@@ -20,19 +20,19 @@ Binary entry points live under `ae.testing.bin.<runner>`.
 | `src/html5lib.rs` | `html5lib.blood`, `html5lib_tests.blood` | Complete; 11 tests. |
 | `src/html5lib_reconciliation.rs` | `html5lib_reconciliation.blood` | Complete reconciliation tables/matchers. Blood cannot store borrowed slices in const struct arrays, so `tree_count()`/`tree_canonical()` return owned `Vec` tables (27 and 8 entries) with the same content. |
 | `src/test262.rs` | `test262.blood`, `test262_tests.blood` | Complete; 12 tests. |
-| `src/test262_vm.rs` | `test262_vm.blood`, `test262_vm_tests.blood` | Complete (arena VM/JIT adaptations); 35 tests. Module graphs are preloaded into an executor cache and injected through `Realm.set_module_source_data`/`set_module_text_data`/`set_module_json_data`/`set_module_byte_data`, closing the bytes/text/JSON module loader gap; the Test262 host prelude installs `$262` and supplies cooperative `Atomics.wait`/`notify`/`waitAsync` fallbacks while the agent runner compiles rewritten generator callbacks through `eval` because the arena `Function` constructor rejects dynamic bodies. |
+| `src/test262_vm.rs` | `test262_vm.blood`, `test262_vm_tests.blood` | Complete (arena VM/JIT adaptations); 35 tests (34 Rust tests plus one added module-source text/JSON test). Module graphs are preloaded into an executor cache and injected through `Realm.set_module_source_data`/`set_module_text_data`/`set_module_json_data`/`set_module_byte_data`, closing the bytes/text/JSON module loader gap (the bytes test loads raw file bytes through the host loader and asserts the source-phase value); the Test262 host prelude installs `$262` and supplies cooperative `Atomics.wait`/`notify`/`waitAsync` fallbacks while the agent runner compiles rewritten generator callbacks through `eval` because the arena `Function` constructor rejects dynamic bodies. |
 | `src/wpt.rs` | `wpt.blood`, `wpt_tests.blood` | Complete; 4 tests. |
 | `src/url_suite.rs` | `url_suite.blood`, `url_suite_tests.blood` | Complete; 3 tests. |
-| `src/wpt_dom.rs` | `wpt_dom.blood`, `wpt_dom_prelude.blood`, `wpt_dom_tests.blood` | Complete over the arena DOM platform; 49 tests plus the 3 `tests/wpt_dom_smoke.rs` integration tests ported there. Curated WPT DOM fixtures report 18 pass / 3 fail / 2 unsupported (only Worker/WebSocket absent); corpus `fetch()` stays host-lexical because the stateful `FetchHost` cannot capture `std.sys.Fs`. |
+| `src/wpt_dom.rs` | `wpt_dom.blood`, `wpt_dom_prelude.blood`, `wpt_dom_tests.blood` | Complete over the arena DOM platform; 52 tests (49 unit tests plus the 3 `tests/wpt_dom_smoke.rs` integration cases adapted there). Curated WPT DOM fixtures report 18 pass / 3 fail / 2 unsupported (only Worker/WebSocket APIs absent); corpus `fetch()` installs the lexical `CorpusFetchHost`, which validates origin/boundaries and refuses file reads because the pure `FetchHost::fetch` cannot require `std.sys.Fs`. |
 | `src/wpt_wasm.rs` | `wpt_wasm.blood`, `wpt_wasm_tests.blood` | Complete (arena VM JS API gap); 4 tests. |
 | `src/wasm_suite.rs` | `wasm_suite.blood`, `wasm_suite_tests.blood` | Complete; 12 tests. |
 | `src/wasm_suite/wat.rs` | `wasm_suite/wat.blood`, `wasm_suite/wat_tests.blood` | Complete; 8 tests. |
 | `src/wasm_suite/ae_wasm_executor.rs` | `wasm_suite/ae_wasm_executor.blood` | Complete real `ae.wasm` adapter. |
 | `src/perf.rs` | `perf.blood`, `perf_tests.blood` | Complete; 13 tests. |
 | `src/repeatability.rs` | `repeatability.blood`, `repeatability_tests.blood` | Complete; 7 tests. |
-| `src/idlharness.rs` | `idlharness.blood` | Complete (main-checkout addition). |
-| `src/bin/*.rs` | `bin/*.blood` + `bin/*_tests.blood` | CLI runners + ported unit tests. |
-| `tests/*.rs` | `*_tests.blood` | Integration tests ported/adapted. |
+| `src/idlharness.rs` | `idlharness.blood` | Complete main-checkout addition (untracked in the reference checkout); fixtures under `testdata/idlharness/`. |
+| `src/bin/*.rs` | `bin/*.blood` + `bin/*_tests.blood` | CLI runners + ported unit tests (72 tests across `jit_bench` 9, `jit_diff` 13, `perf_harness` 5, `perf_lab` 2, `repeatability_runner` 4, `test262_runner` 6, `wpt_dom_runner` 4, `wpt_idlharness_runner` 3, `wpt_reftest_runner` 26). |
+| `tests/*.rs` | `*_tests.blood` | Integration tests ported/adapted: `wpt_dom_smoke` 3 (counted in `wpt_dom` above), `wpt_wasm_smoke` 2, `wasm_ae_executor` 27, `sandbox_renderer` 2, `selectors_live` 1. |
 
 ## Fixtures
 
@@ -87,9 +87,10 @@ these surfaces:
 8. **JavaScript arena VM gaps.** The `ae.js.vm` Blood port is an arena
    interpreter with the DOM platform globals installed (`document`, `Element`,
    events, `DOMParser`, `MutationObserver`, `FileReader`, CSSOM, canvas 2D,
-   Selection/Range, shadow roots, basic `customElements`) plus async/module/
-   Atomics execution, while real machine-code JIT compilation still reports
-   unavailable tiers. Remaining limits relevant to the conformance harnesses:
+   Selection/Range, shadow roots, `customElements` registry/lifecycle) plus
+   async/module/Atomics execution, while real machine-code JIT compilation
+   still reports unavailable tiers. Remaining limits relevant to the
+   conformance harnesses:
    - `wpt_dom` / `wpt_wasm` / `idlharness` execute real scripts through
      `WindowProxy`/`Realm`, classify honest `ERROR`/`FAIL`/`UNSUPPORTED` rows,
      and never fabricate `PASS` rows for missing surfaces. The curated WPT DOM
@@ -114,16 +115,18 @@ these surfaces:
    public shutdown; `startup.sample_spare_assign` drives the equivalent
    pre-warmed/assigned cycle through `IsolatedSession`, which consumes and
    shuts down the pool.
-10. **IDL harness addition.** The main checkout carries uncommitted
+10. **IDL harness addition.** The reference main checkout carries untracked
     `idlharness.rs`, `bin/wpt_idlharness_runner.rs`, and
     `idlharness/*.idlharness.any.js` additions plus `wpt_dom` support
     (`pub run_file`, `corpus_server_rewrite`, `idl` content type). Those are
-    included in this package (fixtures under `testdata/idlharness/`).
+    included in this package with committed fixtures under `testdata/idlharness/`.
 
 ## Verification
 
 - `blood check crates/ae-testing` — ok
-- `blood test crates/ae-testing` — 285 picked, 285 passed, 0 failed, 0 refused
+- `blood test crates/ae-testing` — 285 picked / 285 passed / 0 failed / 0
+  skipped / 0 refused (all 284 Rust reference test functions are represented
+  plus one added `test262_vm` module-source test)
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-testing` — warnings/advice only (mostly needless clones;
   no lint errors)

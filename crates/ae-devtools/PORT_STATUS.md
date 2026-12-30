@@ -8,7 +8,7 @@ exposed from namespace `ae.devtools`.
 | Rust source | Blood source | Status |
 |---|---|---|
 | `src/json.rs` | `json.blood` | Complete; crate-private `json::parse` / `json::stringify` are free helpers `json_parse` / `json_stringify` because Blood has no per-file module paths. Exact RFC 8259 grammar, depth cap 64, error messages/offsets, and compact writer preserved. |
-| `src/lib.rs` | `lib.blood` | Complete public API (`RuntimeNode`, `DocumentBridge`, `Session`, `SessionError`, protocol constants), all CDP/BiDi commands, and `Session.fire_mouse_event` trusted mouse-event dispatch through the realm DOM. |
+| `src/lib.rs` | `lib.blood` | Complete public API (`RuntimeNode`, `DocumentBridge`, `Session`, `SessionError`, protocol constants), all CDP/BiDi commands, `Session.tick` timer/rendering-frame pumping, and `Session.fire_mouse_event` trusted mouse-event dispatch through the realm DOM. |
 | `src/lib.rs` `mod tests` (11 tests) | `lib_tests.blood` | All 11 Rust unit tests ported; 11/11 pass. |
 
 ## Blood adaptations

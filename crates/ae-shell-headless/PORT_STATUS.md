@@ -13,7 +13,7 @@ behavior.
 | `src/lib.rs` | `lib.blood` | Marker `CRATE_NAME` exported; public items live in the flat `ae.shell.headless` namespace as in the other Blood ports. |
 | `src/main.rs` | `main.blood` | CLI `run`, `render_command`, `serve_command`/`serve_text`, report helpers, request/JSON escaping, `parse_size`, and all 7 unit tests ported; the two `tests/cli.rs` integration cases are ported through `serve_text` and the in-process CLI path. `main()` returns the process exit status. |
 | `src/page_loader.rs` | `page_loader.blood` | `ResourceFailure`, `ResourceFailureReason`, `SubdocumentLoad`, `FilePageLoader` ported. The Rust `PageLoader` trait becomes the concrete `OpenedLoader` enum in `render_resources.blood`; service-using file reads declare `needs { std.sys.Fs }`. |
-| `src/net_loader.rs` | `net_loader.blood` | `FetchedDocument`, `NetworkError`, `NetworkPolicy`, `NetLoader`, all fetch/document/script/resolve/MIME/decode helpers, `fetch_for_script`, and all 6 unit tests ported. Network tests use `ae.net.ScriptedServer` for status, redirect, charset, and MIME checks. |
+| `src/net_loader.rs` | `net_loader.blood` | `FetchedDocument`, `NetworkError`, `NetworkPolicy`, `NetLoader`, all fetch/document/script/resolve/MIME/decode helpers, `fetch_for_script`, and all 5 Rust unit tests ported plus two adaptation tests (`script_header_allowed`, `document_fetch_rejects_bad_urls_without_network`). Network tests use `ae.net.ScriptedServer` for status, redirect, charset, and MIME checks. |
 | `src/render.rs` | `render.blood`, `render_resources.blood`, `render_layout.blood`, `png.blood` | Public options/types/errors/live frame, render entry points, stylesheet collection, fonts, images, layout, paint style keying, glyph text provider, selection, reftest wait, scroll clamping, nested-frame child rasterization, and the deterministic PNG encoder ported. Render uses the window's live `RuntimeDomHost` document after script execution, installs the host-driven `fetch()` queue, loads dynamically inserted external classic scripts through the active loader, fires trusted `DOMContentLoaded`/`load`, then pumps animation frames. Unit tests plus static fixture probes ported in `render_tests.blood` and `golden_tests.blood`; nested-frame and WPT reftest cases in `replaced_tests.blood` and `wpt_render_tests.blood`. |
 | `src/web_animation_paint.rs` | `web_animation_paint_tests.blood` | Test-only file (renamed from `web_animation_paint.blood` so the production loader does not resolve private test helpers); adapted to static `color-mix` / `currentColor` pixel equivalence because arena `getComputedStyle` does not fold paused Web Animations into the shell cascade. |
 | `package.blood` | — | Adds `ae-js-vm` as a direct dependency so host-side geometry/computed-style tests can call `ae.js.vm.DomHost` methods (`bounding_client_rect`, `client_rects`, `computed_property_value`) returned by `ae.runtime.RuntimeDomHost`. |
@@ -155,19 +155,27 @@ behavior.
 
 ## Tests
 
-`blood test crates/ae-shell-headless` runs **172 passing tests**:
+`blood test crates/ae-shell-headless` runs **172 passing tests**. The Rust
+reference crate has 162 `#[test]`/`#[ignore]` functions; 150 are represented
+here (some renamed or adapted as noted), and 12 are not yet ported (6
+`src/render.rs` tests plus 6 integration/maintenance cases listed below). The
+higher Blood count comes from splitting the single 100-app top-sites test into
+20 batches (+19), adding two `net_loader` adaptation tests, and adding one
+nested-frame child-viewport test.
 
-- 9 CLI tests (`main.blood`): expression evaluation, missing/thrown rejection
-  (including unbound identifier `ReferenceError`), serve JSON-RPC lines via
-  `serve_text`, binary value/error output, serve argument validation, JSON-RPC
-  request/escape parsing, JSON string escaping, PNG render/report output, and
-  typed render error reports.
-- 7 net-loader tests (`net_loader.blood`): 6 unit tests plus the
-  scripted-server document fetch test.
-- 21 render pipeline unit/static tests in `render_tests.blood`.
-- 4 golden tests in `golden_tests.blood` (strict ink columns for Aux Sans/Aux
-  Mono, deterministic repeated renders, and CLI render output equality; goldens
-  are byte-exact, including `inline`).
+- 9 CLI tests (`main.blood`): the 7 `src/main.rs` unit tests plus the two
+  active `tests/cli.rs` cases (serve JSON-RPC lines via `serve_text` and binary
+  value/error output; the two `#[ignore]` macOS WindowServer tests are omitted
+  like upstream), including unbound-identifier `ReferenceError` rejection.
+- 7 net-loader tests (`net_loader.blood`): all 5 Rust tests plus two adaptation
+  tests (`script_header_allowed`, bad-URL rejection without network).
+- 21 render pipeline/static probe tests in `render_tests.blood`: 18 adapted
+  `src/render.rs` tests, the exact committed-golden comparison for
+  block/inline/flex-grid, hello ink-column probes, and family-list layout/paint
+  probes.
+- 4 golden tests in `golden_tests.blood`: strict ink columns for Aux Sans/Aux
+  Mono, deterministic byte-identical repeated renders, and CLI render output
+  equality with the committed goldens (byte-exact, including `inline.png`).
 - 27 static integration tests in `integration_tests.blood` ported from
   `table_paint`, `table_spacing`, `contents_text`, `text_decoration`,
   `fieldset_geometry` (pixel assertions), `widget_controls`, `canvas_background`
@@ -189,9 +197,9 @@ behavior.
   loading through the CLI and renderer.
 - 2 WPT reftest tests in `wpt_render_tests.blood`: selection highlight
   reference match and filters under `will-change: opacity` reference pixel.
-- 21 top-sites tests in `driver_tests.blood` (100 synthetic web apps split into
-  twenty batches of five variants each so each test stays inside the default
-  timeout while covering every archetype/variant) plus the daily-driver
+- 20 top-sites batch tests in `driver_tests.blood` (100 synthetic web apps
+  split into twenty batches of five variants each so each test stays inside the
+  default timeout while covering every archetype/variant) plus 1 daily-driver
   certification smoke test.
 - 17 shadow render tests in `shadow_render_tests.blood` (static/shadow-tree
   cases including the three `:has-slotted` cases, the closed script root
@@ -210,8 +218,23 @@ behavior.
   `svg_text_tests.blood` (all `svg_text` cases with the vendored synthetic
   Ahem-metric face).
 
-### Remaining unported integration tests (with reasons)
+### Remaining unported Rust tests (with reasons)
 
+- `src/render.rs` (6 not ported):
+  - `animation_frame_loop_paints_final_text_without_per_frame_restyle` — the
+    32-frame loop/`style_builds` invariant and timing assertion is not ported;
+    `ae-runtime` covers no-recascade rendering updates separately.
+  - `xhtml_inline_script_runs_before_layout` — no `render_xhtml` inline-script
+    paint test is ported.
+  - `inline_script_animation_frame_paints_the_assigned_background` — no shell
+    test drives script `requestAnimationFrame` style mutation before paint.
+  - `opacity_transition_end_clears_reftest_wait` — needs JS `transitionend`
+    dispatch plus layout-backed `elementFromPoint` and `reftest-wait` removal.
+  - `script_built_element_list_still_paints` — the 800-element script-built
+    page-height assertion is not ported.
+  - `decorations_paint_at_their_face_offsets` — the exact underline/overline/
+    line-through face-offset geometry assertion is not ported
+    (`integration_tests.blood` covers decoration paint patterns only).
 - `font_ready`: `ready_drives_paint_for_loaded_and_missing_faces` — needs
   layout-backed `offsetHeight` and `document.fonts.ready` settlement after host
   font-face loading (plus the upstream Ahem face); layout-after-style behavior
@@ -224,11 +247,28 @@ behavior.
 - `network_prefetch`: `independent_images_are_fetched_concurrently_and_stay_bounded`
   — Blood prefetch is sequential by documented adaptation, so at most one
   connection is ever in flight.
-- `replaced_elements`: the scripted `contentWindow.document` mutation inside
-  `nested_iframe_and_object_preserve_child_dom_across_display_change` — the
-  child document viewport painting and display change are ported, but parent
-  scripts cannot cross into the child realm synchronously; frame `onload`
-  dispatch and `contentWindow`/`contentDocument` bridging remain arena gaps.
 - `golden_pages`: `regenerate_goldens` is an `#[ignore]` maintenance helper
-  rather than a test expectation. `fixtures_match_their_goldens` is covered by
-  the exact byte-equality golden test for all three fixtures.
+  rather than a test expectation.
+
+### Adapted Rust tests worth noting
+
+- `contents_text_inherits_without_the_containers_box_properties`,
+  `dotted_and_dashed_underlines_paint_patterns_instead_of_refusing`,
+  `link_colors_reach_each_resource_and_use_the_primitive_current_color`,
+  `date_time_fields_show_a_pattern_instead_of_failing_the_page`, and
+  `render_live_document_rasterizes_a_live_document` use shortened titles with
+  the same assertions.
+- `fixtures_match_their_goldens` is covered by the exact byte-equality golden
+  comparison in `render_tests.blood` and the CLI golden test; `reftest_wait_is_reported_only_when_the_class_survives_idle`
+  is reduced to class presence/absence (its rAF-removal half is not asserted).
+- `local_classic_script_and_window_onload_paint_before_layout` is covered
+  across `scripted_dom_tests.blood` (`onload` style mutation) and the
+  local/dynamic external script tests, not as one combined test.
+- `authored_font_face_uses_the_declared_family_and_size` is partially covered
+  by the external network-page font-face test and media system-font tests; the
+  Ahem glyph-size comparison is not ported.
+- `replaced_elements`: `nested_iframe_and_object_preserve_child_dom_across_display_change`
+  is adapted host-side (display-change child rasterization); its scripted
+  `f.onload` + `contentWindow.document` mutation is not ported because parent
+  scripts cannot synchronously cross into the child realm, and parent nested
+  frame `onload` dispatch remains an arena gap.
