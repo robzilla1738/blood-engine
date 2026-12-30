@@ -64,7 +64,7 @@ toolchain's own guides are authoritative and worth reading before a port:
 | Struct fields | Struct literals use newline-separated `Field { a: 1, b }` (no commas required); defaults allowed (`x: u64 = 1`); `Row { ..old }` fills the rest | `Define` structs in every crate |
 | `match` / `is` | `match` is exhaustive; `if x is .Some(v)`; `let .Some(v) = expr else { continue }`; guards are read-only; no range/slice patterns; `is` binds tighter than `??` | `let .Some(value) = map.shift_remove(key) else { continue }` |
 | Loops | `for i in 0..n` / `1..=n`; `for x in vec` borrows, `for x in mut vec` edits, `for x in move vec` consumes. `loop (state...) { continue(...) }`. No guaranteed tail calls — use loops for deep recursion (XPath/XSLT use an explicit stack backstop) | `ae-xslt` uses `STACK_PROTECTION_LIMIT` and cycle detection |
-| No `unsafe` | Blood code contains no `unsafe` blocks or raw executable pointers; safe FFI goes through `ffi: Ffi` + `extern service`/`@export` | All 887 `.blood` files |
+| No `unsafe` | Blood code contains no `unsafe` blocks or raw executable pointers; safe FFI goes through `ffi: Ffi` + `extern service`/`@export` | All 899 `.blood` files |
 | No `dyn` / trait objects | No `Box<dyn Trait>`, no associated types or generic trait methods. Use generics (`<E: Executor>`), enums of concrete cases (`OpenedLoader`, `RuntimeView`), type parameters with defaults (`Session<B = NoDocument>`), or services with layers | `ae-devtools.Session<B>`, `ae-testing` generic executors |
 | No stored capturing closures | Capturing closures go directly into calls; stored callbacks are plain `fn(...) -> ...` pointers | `ae-gpu`/`ae-paint` image resolver is a bare function pointer; perf clock uses `fn() -> f64` |
 | No `Rc`/`RefCell`/`Arc` in app code | Own values; `std.hot` generation-tagged boxes for shared mutable state; copyable index/handle tokens with callback accessors; explicit clones where a view cannot cross an API boundary | `RuntimeDomHost` + `DocumentRef`, storage `Partition` handle, style invalidation cells |
@@ -103,7 +103,10 @@ Blood has no `unsafe`; native calls are declared, not written inline.
 - **Declare symbols first.** `package.blood` carries `ffi: Ffi { symbols: [...] }`
   listing every imported/exported symbol. External FFI dependencies (even
   indirect) need `Dep { allow_ffi: true }` or a root `Grant`/`provide`:
-  - `ae-shell` has `Dep { name: "ae-appkit", allow_ffi: true }`.
+  - `ae-shell` has `Dep { name: "ae-appkit", allow_ffi: true }` and grants
+    `allow_ffi: true` to `ae-gpu`, `ae-raster`, `ae-compositor`, and
+    `ae-paint`; `ae-raster`, `ae-compositor`, `ae-webgpu`, and `ae-paint` each
+    declare `Dep { name: "ae-gpu", allow_ffi: true }` for `ae.gpu.MetalFfi`.
   - `ae-kernel` has `Dep { name: "ae-sandbox", allow_ffi: true }`;
     `ae-renderer`/`ae-shell` carry the chain.
   - `ae-embed-ffi` lists exported `aux_engine_abi_version`, `aux_engine_eval`
@@ -117,6 +120,14 @@ Blood has no `unsafe`; native calls are declared, not written inline.
   `common: Link { c_sources: ["metal_bridge.c"] }` plus macOS
   `libs: ["objc"]`, `frameworks: ["Metal", "Foundation"]`; off macOS the C shim
   compiles to stubs so the crate still links.
+- **Propagate capabilities when a public API gains `needs`.** Portable
+  `ae-gpu.Device` now carries `needs { ae.gpu.MetalFfi }` for its macOS Metal
+  backend, so every workspace consumer that calls it grants `allow_ffi: true`
+  on its `ae-gpu` edge and provides `MetalFfi` at test/`main` roots
+  (`ae-raster`, `ae-compositor`, `ae-webgpu`, `ae-paint`, and `ae-shell`).
+  The pure-Blood `software.blood` core remains the no-capability path for
+  Vulkan portability and pure helper tests; do not add a silent software
+  fallback for a missing Metal capability.
 - **Extern services.** `extern service OsSandbox { @target(os: "macos") fn sandbox_init(...) = "sandbox_init" ... }`;
   functions returning negative errno declare `fails { std.os.Errno }`. Use
   `Option<MutPtr<T>>` for nullable raw pointer parameters where needed.
@@ -137,10 +148,13 @@ Blood has no `unsafe`; native calls are declared, not written inline.
   non-FFI layers.
 - **Native FFI surfaces are explicit and opt-in.** `ae-appkit`, `ae-sandbox`,
   `ae-embed-ffi`, and `ae-gpu`'s native Metal path are the only native bridges;
-  `ae-gpu` requires an `allow_ffi: true` consumer root for `MetalDevice`, and
-  native Vulkan remains unimplemented. `ae-net` keeps TLS 1.3, X.509, QUIC,
-  and HTTP/3 in pure Blood with no native TLS FFI (the crypto/TLS stack is
-  unaudited). See [PARITY.md](PARITY.md) and [SECURITY.md](SECURITY.md).
+  `ae-gpu` requires `allow_ffi: true` on consumer edges plus a root that
+  provides `ae.gpu.MetalFfi` for its portable Metal `Device` backend and
+  explicit `MetalDevice` API. The pure-Blood `software.blood` core remains for
+  the Vulkan portability path and helper tests, and native Vulkan remains
+  unimplemented. `ae-net` keeps TLS 1.3, X.509, QUIC, and HTTP/3 in pure Blood
+  with no native TLS FFI (the crypto/TLS stack is unaudited). See
+  [PARITY.md](PARITY.md) and [SECURITY.md](SECURITY.md).
 
 ## Rust → Blood mapping summary
 

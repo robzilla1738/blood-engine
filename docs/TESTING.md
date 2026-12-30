@@ -40,7 +40,7 @@ ok: check
 
 $ blood test
 ...
-ok listed=0 picked=4077 executed=4077 passed=4077 failed=0 skipped=3 refused=0
+ok listed=0 picked=4118 executed=4118 passed=4118 failed=0 skipped=3 refused=0
 
 $ blood test fuzz --fuzz 8   # abridged
 fuzz.css_parse taped totality (depth 0, Direct) vm
@@ -49,7 +49,7 @@ fuzz.css_parse taped totality (depth 0, Direct) vm
 ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=24 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":1943,"errors":0,"warnings":885,"advice":1058,...}
+{"schema_version":1,"count":2099,"errors":0,"warnings":881,"advice":1218,...}
 (exit status 1 because warnings/advice exist)
 ```
 
@@ -131,7 +131,10 @@ IPC target still calls `ae.testing.ipc_fuzz.mutate_valid_frame_structured`.
   Filesystem tests use `std.sys.MemFs` or `provide { std.sys.Host } { ... }`;
   live loopback tests provide `std.sys.Net`, `std.sys.Clock`, `std.sys.Dns`,
   and `std.sys.Threads` as needed. Native `ae-gpu` tests/programs require an
-  `allow_ffi: true` root and `provide { ae.gpu.MetalFfi }`.
+  `allow_ffi: true` root and `provide { ae.gpu.MetalFfi }`; workspace manifests
+  grant `allow_ffi: true` on `ae-gpu` in `ae-raster`, `ae-compositor`,
+  `ae-webgpu`, and `ae-paint`, and on `ae-gpu`/`ae-raster`/`ae-compositor`/
+  `ae-paint` in `ae-shell`, whose test/`main` roots provide `MetalFfi`.
 - **Seeded/tape tests.** `(seed: u64)` runs seeds 0–7; `(seed: u64, mut t:
   std.Tape)` draws from the tape and supports `--fuzz`/`--replay`/shrinking.
   Keep tape-based tests deterministic and bounded.
@@ -203,13 +206,25 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint` currently reports **0 errors** and **1,943 findings**:
-885 warnings and 1,058 advice entries
-(down from the earlier 4,991 snapshot after cleanup passes). Exit status is 1
-because findings exist. The remaining debt is deliberately deferred rather than
-mechanically rewritten across the tree.
+`blood lint` currently reports **0 errors** and **2,099 findings**:
+881 warnings and 1,218 advice entries (down from the earlier 4,991 snapshot
+before cleanup passes; T74/T80/T86-style work cleared `clone_in_loop` copies,
+`shadowed_param`/`manual_for_else` findings, and mechanical clones across safe
+non-network crates, while recent `ae-js-vm` and `ae-net` feature code added
+new suggestions). Exit status is 1 because findings exist. The remaining debt
+is deliberately deferred rather than mechanically rewritten across the tree.
 
-Observed categories include: `needless_clone` (1,306), `unmarked_copy` (135), `silent_catch` (101), `unused_local` (70), `clone_in_loop` (68), `conditional_assert` (47), `large_copy_struct` (30), `unwired_export` (28), plus smaller counts of `empty_catch_swallow`, `shadowed_param`, and other style/adaptation findings.
+Observed categories include: `needless_clone` (1,587), `clone_in_loop` (83),
+`unused_local` (79), `unmarked_copy` (69), `silent_catch` (61),
+`shadowed_param` (44), `empty_catch_swallow` (37), `unwired_export` (27),
+`bool_param_flag` (20), `silent_try_discard` (17), `unused_fails` (15),
+`large_copy_struct` (12), `redundant_self_copy` (12), plus smaller counts of
+other style/adaptation findings. By tier: perf 1,708, correctness 231, style
+160. Most remaining findings live in `ae-js-vm` (1,345) and `ae-net` (587),
+followed by `ae-testing` (72), `ae-shell-headless` (17), `ae-gpu` (14), and
+`ae-shell` (14). These are intentional/justified behavior, fuzz/adapted-test,
+and API-shape items (for example `bool_param_flag` and `unwired_export`) or
+deferred clone/style debt, not correctness errors.
 
 Notes:
 
@@ -229,12 +244,14 @@ Notes:
 
 Release checks verify that every relative Markdown link and heading anchor in
 `blood-engine/README.md`, `blood-engine/CHANGELOG.md`,
-`blood-engine/fuzz/README.md`, and `blood-engine/docs/*.md` resolves. The link
-checker is a small local/temporary script and is not committed; run it before
-hand-off and fix any broken path or renamed heading (for example anchor links
-into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). Also confirm
-[CRATE_MAP.md](CRATE_MAP.md) lists all 54 crates plus `xtask`, `bindings`,
-`devtools-ui`, and `fuzz`.
+`blood-engine/fuzz/README.md`, and `blood-engine/docs/*.md` resolves; the
+current tree has 190+ relative links (including anchor links) and all resolve.
+The link checker is a small local/temporary script and is not committed; run
+it before hand-off and fix any broken path or renamed heading (for example
+anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). Also
+confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 58 entries: 54 crates plus
+`xtask`, `bindings`, `devtools-ui`, and `fuzz`. The repository-root
+[`../../README.md`](../../README.md) links to this Blood Engine edition.
 
 ## Verification checklist
 

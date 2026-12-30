@@ -16,7 +16,12 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    version `0.1.0`) and `namespace <dotted>` files matching the Rust module
    tree. Add dependencies (and `test_deps`) to `package.blood`; add
    `allow_ffi: true` only when the FFI design justifies it (see
-   [CONVENTIONS.md](CONVENTIONS.md#ffi-and-c-abi-conventions)).
+   [CONVENTIONS.md](CONVENTIONS.md#ffi-and-c-abi-conventions)). When a public
+   API gains an FFI `needs` row (as `ae-gpu`'s portable `Device` did with
+   `MetalFfi`), also propagate `allow_ffi: true` to every workspace consumer
+   and provide the service in their test/`main` roots. The current tree has
+   899 `.blood` files (690,881 lines) across 54 crate packages and four
+   ancillary packages.
 3. **Preserve public API and semantics.** Keep public type, constant, error
    variant, and function names. Map Rust constructs to Blood equivalents
    (`std.Show` for `Display`, `Result`/`fails` for errors/panics, `u64` for
@@ -36,7 +41,9 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    `PORT_STATUS.md` (`ae-devtools`, `ae-embed`, `ae-embed-ffi`, `ae-gpu`,
    `ae-jit`, `ae-js-vm`, `ae-net`, `ae-runtime`, `ae-shell`,
    `ae-shell-headless`, `ae-testing`); packages without one record limits in
-   source comments and this documentation set.
+   source comments and this documentation set. When a `PORT_STATUS.md` module
+   map still describes a closed gap or an older test count, refresh that file
+   alongside the docs rather than copying its stale snapshot forward.
 
 ## Step-by-step: porting a Rust module
 
@@ -76,7 +83,12 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
 - **Unsafe FFI:** only through `package.blood`'s `ffi: Ffi` block, `extern
   service`, `@export`, and `allow_ffi` edges; see the FFI section in
   [CONVENTIONS.md](CONVENTIONS.md#ffi-and-c-abi-conventions). Prefer a C shim
-  (like `ae-appkit/appkit_bridge.c`) over complex Blood ABI declarations.
+  (like `ae-appkit/appkit_bridge.c` or `ae-gpu/metal_bridge.c`) over complex
+  Blood ABI declarations. Native Metal in `ae-gpu` is now reached by both the
+  portable `Device` Metal backend and the explicit `MetalDevice` API; keep
+  `allow_ffi: true` grants and `provide { ae.gpu.MetalFfi }` roots in sync when
+  adding a caller, and keep the pure-Blood `software.blood` core for the Vulkan
+  portability path rather than introducing unverified native bindings.
 
 ### 3. Port the code and tests
 
