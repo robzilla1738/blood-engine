@@ -31,6 +31,7 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 | `exec/text_codec.rs` | `exec/text_codec.blood` | `TextEncoder`/`TextDecoder` implemented over `ae.encoding` (labels, BOM, fatal errors, streaming replay, `encodeInto` into Uint8Array views); all 6 Rust tests ported and passing |
 | `exec/structured_clone.rs` | `exec/structured_clone.blood` | Arena `structuredClone` plus Date/RegExp/boxed primitives/Error/Map/Set/ArrayBuffer/typed-array/DataView cloning and ArrayBuffer transfer; 10 existing tests plus extended coverage pass |
 | `exec/web_url.rs` | `exec/web_url.blood` | `URL`/`URLSearchParams` implementation + all 9 ported tests pass over `ae.url`; `Symbol.iterator` key uses the well-known symbol |
+| `exec/transport*` (HTML Worker/WebSocket) | `exec/transport.blood` | Real `Worker`/`WebSocket` EventTarget subclasses with `MessageEvent`/`CloseEvent`/`ErrorEvent`, in-process isolated-realm Worker execution over `Realm.set_worker_script_loader`/`Realm.set_worker_handler`, cross-realm structured-clone message delivery, Blob URL resolution via `URL.createObjectURL`/`revokeObjectURL`, WebSocket state machine, host transport hook `Realm.set_websocket_handler` (`HostWebSocketRequest`/`HostWebSocketResponse`), and inbound event injection `Realm.websocket_*`; module workers and OS threads remain gaps; plus arena weak-GC root tracing for transport registries and wasm externref values; 8 tests pass |
 | `exec/web_storage.rs` | `exec/web_storage.blood` | UTF-16 key/value bridges, error mapping, generic `WebStorageHost` wrappers, `Storage` interface, and `install_web_storage` globals (`localStorage`/`sessionStorage`) backed by an arena property map; host persistence/quota/broadcast cannot be stored as a Blood trait object |
 | `exec/collections.rs` (Rust core collections) | `exec/collections.blood` | `Map`/`Set`/`WeakMap`/`WeakSet` constructors/methods, live insertion-order iterators, `getOrInsert`, `getOrInsertComputed`, weak-key validation with registered-symbol rejection, and live `forEach` semantics implemented and tested |
 | `exec/typed_array.rs`-class semantics | `exec/typed_array.blood` | `ArrayBuffer`/`SharedArrayBuffer`/11 typed arrays/`DataView`/`Atomics` operations, endianness, BigInt elements, resize/transfer, `Uint8Clamped` rounding, sort/map/reduce/find/index/copy/iterators implemented and tested |
@@ -297,8 +298,15 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   `FormData`, `requestSubmit`/`formdata` events, and ARIA string/element
   reference reflection on `Element`/`ElementInternals`; full form submission
   encodings, `formStateRestoreCallback` settlement, scoped registries, and
-  full custom-element reaction timing remain partial); Worker/WebSocket
-  interfaces remain absent;
+  full custom-element reaction timing remain partial); Worker and WebSocket
+  are real EventTarget subclasses (`exec/transport.blood`): Workers run classic
+  scripts in isolated in-process realms addressed through
+  `Realm.set_worker_script_loader`/`Realm.set_worker_handler` with
+  structured-clone message delivery and Blob URL support, and WebSockets
+  implement the CONNECTING/OPEN/CLOSING/CLOSED state machine, MessageEvent/
+  CloseEvent/ErrorEvent, and a stateless host transport
+  (`Realm.set_websocket_handler` plus `Realm.websocket_*` inbound injection);
+  module worker scripts and OS-thread isolation remain gaps;
   stateful `DomHost`/`ConsoleHost`/`WebStorageHost` trait delivery (snapshot
   sync is used instead). `Blob`/`File` are implemented standalone. A
   DOM host trait-object bridge is not feasible without a larger API redesign.
@@ -348,7 +356,7 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 ## Verification snapshot
 
 - `blood check crates/ae-js-vm` — ok
-- `blood test crates/ae-js-vm` — 212 picked / 212 passed / 0 failed (new coverage: 3 layout-host hook tests, FormData/requestSubmit, ARIA element-reference reflection, WebAssembly start import and multi-value list semantics, ShadowRealm non-source/source-phase dependencies, and import.meta module identity/eval-goal regression)
+- `blood test crates/ae-js-vm` — 220 picked / 220 passed / 0 failed (new coverage: 8 transport/GC-root tests for Worker isolated-realm messaging/loader/Blob URLs and WebSocket state machine/events/host transport, plus prior layout-host hook, FormData/requestSubmit, ARIA element-reference reflection, WebAssembly start import and multi-value list semantics, ShadowRealm non-source/source-phase dependencies, and import.meta module identity/eval-goal regression)
 - New arena DOM coverage: 11 tests in `dom_tests.blood` (wrappers/tree/selectors/
   innerHTML/events/observers/forms/CSSOM/canvas/parser/range-selection-shadow-
   customElements/snapshot binding); T96 adds `followup_tests.blood` (13 tests
