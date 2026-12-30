@@ -1,0 +1,324 @@
+namespace ae.sandbox
+
+// Opt-in Linux kernel enforcement boundary for `ae-sandbox`.
+//
+// The portable policy model in `lib.blood` maps each [`SandboxProfile`] to a
+// seccomp-BPF filter kind and a Landlock filesystem scope. This file turns
+// those staged records into real kernel restrictions through the C bridge
+// `sandbox_bridge.c`:
+//
+//   * `apply_linux_seccomp(profile)` installs the profile's seccomp-BPF filter
+//     (`PR_SET_NO_NEW_PRIVS` followed by
+//     `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)`).
+//   * `apply_linux_landlock(profile, paths)` installs a Landlock ruleset with
+//     no filesystem rules (`.NoFilesystem`) or path-beneath read/write rules
+//     for the storage profile's partition directories (`.PartitionReadWrite`).
+//   * `apply_linux_kernel_sandbox(profile, paths)` applies Landlock first and
+//     then seccomp, the full Linux kernel enforcement sequence.
+//
+// `LinuxSandboxFfi` is an explicit capability: only the three opt-in entry
+// points below carry `needs { LinuxSandboxFfi }`. Existing APIs, including
+// `apply_current_process_sandbox` (macOS Seatbelt plus Linux
+// `PR_SET_NO_NEW_PRIVS`) and `spawn_sandboxed_child`, stay on `OsSandbox` and
+// need no manifest change. A caller that uses the Linux enforcement API
+// declares `Dep { name: "ae-sandbox", allow_ffi: true }` (or a workspace grant),
+// lists `"ae_sandbox_linux_seccomp_apply"` and
+// `"ae_sandbox_linux_landlock_apply"` in its own `Ffi.symbols` when it builds
+// a dependent root, and provides the service with
+// `provide { LinuxSandboxFfi } { ... }`.
+//
+// Non-Linux builds compile the bridge as a stub (`errno = ENOSYS`, return -1);
+// the Blood wrappers also reject non-Linux hosts before touching the service.
+// Nothing here ever invokes seccomp or Landlock on macOS.
+//
+// Spec: Aux Engine SPEC §4 (OS sandboxes; Linux namespaces, seccomp-BPF,
+// Landlock; Wayland as the Linux display protocol).
+
+/// Typed failure from the opt-in Linux kernel sandbox APIs.
+@derive(Eq)
+pub enum LinuxSandboxError {
+    /// The host is not Linux or the running kernel lacks the facility
+    /// (`ENOSYS` / `EOPNOTSUPP`) or the bridge was built for an unsupported
+    /// Linux architecture.
+    Unavailable(str)
+    /// Policy input or kernel ABI validation rejected the request
+    /// (`EINVAL` / `E2BIG`, unknown scope, or malformed path encoding).
+    Invalid(str)
+    /// The kernel refused to install the restriction (`EPERM`, `EACCES`,
+    /// `ENOENT`, or another syscall failure); carries the raw errno code.
+    KernelRejected(i32, str)
+}
+
+impl std.Show for LinuxSandboxError {
+    pub fn show(err: LinuxSandboxError, mut out: str) {
+        match err {
+            .Unavailable(msg) => {
+                out.push("linux sandbox unavailable: ")
+                out.push(msg)
+            }
+            .Invalid(msg) => {
+                out.push("linux sandbox invalid policy: ")
+                out.push(msg)
+            }
+            .KernelRejected(code, msg) => {
+                out.push("linux sandbox kernel rejected policy (errno ${code}): ")
+                out.push(msg)
+            }
+        }
+    }
+}
+
+/// Safe foreign-function boundary for the Linux seccomp/Landlock bridge.
+///
+/// Backed by `sandbox_bridge.c`; opt-in so existing `ae-sandbox` consumers
+/// keep their current capability set.
+pub extern service LinuxSandboxFfi {
+    /// Builds the seccomp-BPF program for `filter_kind` and installs it on the
+    /// current process after setting `PR_SET_NO_NEW_PRIVS`.
+    ///
+    /// `filter_kind`: `0` Strict, `1` NetworkBroker, `2` DisplayBroker.
+    /// Returns 0 on success, or fails with `std.os.Errno` (`ENOSYS` on
+    /// non-Linux builds, `EINVAL` for an unknown kind, or the kernel errno).
+    fn seccomp_apply(filter_kind: i32) -> i32 fails { std.os.Errno } = "ae_sandbox_linux_seccomp_apply"
+
+    /// Builds and installs a Landlock ruleset on the current process.
+    ///
+    /// `scope`: `0` NoFilesystem, `1` PartitionReadWrite. `paths` is the
+    /// NUL-terminated NUL-separated path blob produced by
+    /// `encode_landlock_paths` (empty for `.NoFilesystem`).
+    fn landlock_apply(scope: i32, paths: [u8]) -> i32 fails { std.os.Errno } = "ae_sandbox_linux_landlock_apply"
+}
+
+/// Mirrors the C bridge's `filter_kind` code for a [`SeccompFilter`].
+priv fn seccomp_filter_code(filter: SeccompFilter) -> i32 {
+    match filter {
+        .Strict => 0
+        .NetworkBroker => 1
+        .DisplayBroker => 2
+    }
+}
+
+/// Mirrors the C bridge's `scope` code for a [`LandlockScope`].
+priv fn landlock_scope_code(scope: LandlockScope) -> i32 {
+    match scope {
+        .NoFilesystem => 0
+        .PartitionReadWrite => 1
+    }
+}
+
+/// Pure, testable planning view of one [`SeccompFilter`] policy.
+///
+/// The C bridge is a deny-list over capability categories: everything not
+/// denied stays allowed as the baseline runtime (read/write/close on the
+/// inherited IPC socket, memory management, futex, signals, clocks, timers,
+/// polling, and existing-descriptor recvmsg/sendmsg). These flags describe
+/// exactly which categories the filter returns `EPERM` for.
+@derive(Copy, Eq, Show)
+pub struct SeccompPolicyPlan {
+    /// Deny socket creation/connection syscalls (`socket`, `socketpair`,
+    /// `connect`, `bind`, `listen`, `accept`, `accept4`).
+    pub deny_network: bool
+    /// Deny `execve` and `execveat` after the sandbox is installed.
+    pub deny_exec: bool
+    /// Deny privileged, cross-process, module, namespace, keyring, BPF, and
+    /// io_uring attack-surface syscalls.
+    pub deny_kernel_attack: bool
+    /// Allow only `AF_UNIX` sockets while leaving other socket syscalls alone
+    /// (the display broker's Wayland socket path).
+    pub unix_sockets_only: bool
+    /// The allow baseline for normal sandboxed runtime syscalls is retained.
+    pub allow_baseline_runtime: bool
+}
+
+/// Returns the pure seccomp policy plan for `filter`.
+pub fn seccomp_policy_plan(filter: SeccompFilter) -> SeccompPolicyPlan {
+    match filter {
+        .Strict => SeccompPolicyPlan {
+            deny_network: true
+            deny_exec: true
+            deny_kernel_attack: true
+            unix_sockets_only: false
+            allow_baseline_runtime: true
+        }
+        .NetworkBroker => SeccompPolicyPlan {
+            deny_network: false
+            deny_exec: true
+            deny_kernel_attack: true
+            unix_sockets_only: false
+            allow_baseline_runtime: true
+        }
+        .DisplayBroker => SeccompPolicyPlan {
+            deny_network: false
+            deny_exec: true
+            deny_kernel_attack: true
+            unix_sockets_only: true
+            allow_baseline_runtime: true
+        }
+    }
+}
+
+/// Pure, testable planning view of one [`LandlockScope`] policy.
+@derive(Copy, Eq, Show)
+pub struct LandlockPolicyPlan {
+    /// The ruleset handles the filesystem access mask even with no allow rules.
+    pub restrict_filesystem: bool
+    /// PATH_BENEATH rules may be installed for supplied partition directories.
+    pub allow_partition_paths: bool
+    /// Execute is excluded from the partition allow mask.
+    pub partition_allows_execute: bool
+    /// Device-node creation and device ioctl rights are excluded from the
+    /// partition allow mask.
+    pub partition_allows_device_nodes: bool
+}
+
+/// Returns the pure Landlock policy plan for `scope`.
+pub fn landlock_policy_plan(scope: LandlockScope) -> LandlockPolicyPlan {
+    match scope {
+        .NoFilesystem => LandlockPolicyPlan {
+            restrict_filesystem: true
+            allow_partition_paths: false
+            partition_allows_execute: false
+            partition_allows_device_nodes: false
+        }
+        .PartitionReadWrite => LandlockPolicyPlan {
+            restrict_filesystem: true
+            allow_partition_paths: true
+            partition_allows_execute: false
+            partition_allows_device_nodes: false
+        }
+    }
+}
+
+/// Linux `E2BIG` (argument list too long), absent from `std.os` constants.
+priv const LINUX_E2BIG: i32 = 7
+/// Linux `EOPNOTSUPP` / `ENOTSUP`, accepted alongside `ENOSYS` for kernels
+/// with Landlock compiled out or disabled at boot.
+priv const LINUX_EOPNOTSUPP: i32 = 95
+
+/// Maps a bridge errno to the typed Linux sandbox error.
+priv fn linux_errno_error(operation: str, err: std.os.Errno) -> LinuxSandboxError {
+    let message = std.os.Errno.message(err)
+    if err.code == std.os.ENOSYS || err.code == std.os.ENOTSUP || err.code == LINUX_EOPNOTSUPP {
+        return LinuxSandboxError.Unavailable("${operation} kernel facility unavailable: ${message}")
+    }
+    if err.code == std.os.EINVAL || err.code == LINUX_E2BIG {
+        return LinuxSandboxError.Invalid("${operation} rejected policy input: ${message}")
+    }
+    LinuxSandboxError.KernelRejected(err.code, "${operation} failed: ${message}")
+}
+
+/// Encodes partition directory paths as a NUL-terminated NUL-separated blob
+/// for the C Landlock bridge.
+priv fn encode_landlock_paths(paths: [str]) -> Result<Vec<u8>, LinuxSandboxError> {
+    let encoded: Vec<u8> = []
+    for path in paths {
+        if path.is_empty() {
+            return .Err(LinuxSandboxError.Invalid("landlock path must not be empty"))
+        }
+        for i in 0..path.len() {
+            let byte = path.byte(i)
+            if byte == 0 {
+                return .Err(LinuxSandboxError.Invalid("landlock path contains NUL"))
+            }
+            encoded.push(byte)
+        }
+        encoded.push(0)
+    }
+    .Ok(encoded)
+}
+
+/// Installs the seccomp-BPF filter staged for `profile` on the current process.
+///
+/// Must be called once at child startup after `PR_SET_NO_NEW_PRIVS` (the C
+/// bridge sets it itself, so calling this directly is self-contained). The
+/// profile-to-filter mapping is [`linux_restrictions`]'s `seccomp` field:
+/// `.Strict` for renderers, decoders, storage, and extension hosts,
+/// `.NetworkBroker` for the network process, and `.DisplayBroker` for GPU.
+///
+/// On non-Linux hosts this returns [`LinuxSandboxError.Unavailable`] without
+/// touching the bridge or any seccomp API.
+///
+/// # Capability
+/// Requires `needs { LinuxSandboxFfi }`; see the file header for manifest
+/// requirements.
+pub fn apply_linux_seccomp(profile: SandboxProfile) -> Result<(), LinuxSandboxError> needs { LinuxSandboxFfi } {
+    let is_linux = std.os.target() is .Linux
+    if !is_linux {
+        return .Err(LinuxSandboxError.Unavailable("seccomp-BPF requires a Linux kernel"))
+    }
+    let filter = linux_restrictions(profile).seccomp
+    let code = seccomp_filter_code(filter)
+    let rc = LinuxSandboxFfi.seccomp_apply(code) catch {
+        e => return .Err(linux_errno_error("seccomp", e))
+    }
+    if rc != 0 {
+        return .Err(LinuxSandboxError.KernelRejected(-1, "seccomp bridge returned nonzero"))
+    }
+    .Ok(())
+}
+
+/// Installs the Landlock filesystem restriction staged for `profile` on the
+/// current process.
+///
+/// The ruleset scope comes from [`linux_restrictions`]'s `landlock` field:
+/// `.PartitionReadWrite` only for `.Storage` (using `paths` as the allowed
+/// partition directories), `.NoFilesystem` for every other profile (which
+/// denies all handled filesystem access and requires `paths` to be empty).
+/// A `.PartitionReadWrite` profile called with no paths installs a ruleset
+/// with no allow rules, which is the safe deny-all default.
+///
+/// On non-Linux hosts this returns [`LinuxSandboxError.Unavailable`] without
+/// touching the bridge or any Landlock API.
+///
+/// # Capability
+/// Requires `needs { LinuxSandboxFfi }`; see the file header for manifest
+/// requirements.
+pub fn apply_linux_landlock(
+    profile: SandboxProfile,
+    paths: [str],
+) -> Result<(), LinuxSandboxError> needs { LinuxSandboxFfi } {
+    let is_linux = std.os.target() is .Linux
+    if !is_linux {
+        return .Err(LinuxSandboxError.Unavailable("Landlock requires a Linux kernel"))
+    }
+    let scope = linux_restrictions(profile).landlock
+    if scope == LandlockScope.NoFilesystem && paths.len() != 0 {
+        return .Err(LinuxSandboxError.Invalid("profile has no Landlock filesystem scope"))
+    }
+    let encoded = encode_landlock_paths(paths)?
+    let code = landlock_scope_code(scope)
+    let rc = LinuxSandboxFfi.landlock_apply(code, encoded.slice(0, encoded.len())) catch {
+        e => return .Err(linux_errno_error("landlock", e))
+    }
+    if rc != 0 {
+        return .Err(LinuxSandboxError.KernelRejected(-1, "landlock bridge returned nonzero"))
+    }
+    .Ok(())
+}
+
+/// Applies the full Linux kernel sandbox policy for `profile` to the current
+/// process: Landlock filesystem scope first, then the seccomp-BPF filter.
+///
+/// This is the Linux enforcement counterpart to
+/// [`apply_current_process_sandbox`], which keeps its existing portable
+/// behavior (macOS Seatbelt and Linux `PR_SET_NO_NEW_PRIVS` only) so existing
+/// callers need no new capability. Call both once at child startup before
+/// decoding untrusted input; seccomp installation is irreversible.
+///
+/// On non-Linux hosts this returns [`LinuxSandboxError.Unavailable`] without
+/// touching the bridge or any seccomp/Landlock API.
+///
+/// # Capability
+/// Requires `needs { LinuxSandboxFfi }`; see the file header for manifest
+/// requirements.
+pub fn apply_linux_kernel_sandbox(
+    profile: SandboxProfile,
+    paths: [str],
+) -> Result<(), LinuxSandboxError> needs { LinuxSandboxFfi } {
+    let is_linux = std.os.target() is .Linux
+    if !is_linux {
+        return .Err(LinuxSandboxError.Unavailable("Linux kernel sandbox requires a Linux kernel"))
+    }
+    apply_linux_landlock(profile, paths)?
+    apply_linux_seccomp(profile)
+}
