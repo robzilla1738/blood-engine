@@ -97,6 +97,18 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 3. **`DocumentRef` API shape.** Rust `Rc<RefCell<Document>>` borrow guards are
    replaced by the index token and callback/`view` accessors above;
    `WindowProxy.attach_nested_document` takes ownership of the child `Document`.
+
+4. **Explicit hot-box lifecycle release.** Blood `std.hot` handles have no
+   implicit destructor, so `RuntimeDomHost.release_hot_boxes`/`close` and
+   `WindowProxy.release` explicitly drop layout snapshot (`LayoutHostBox`),
+   style-invalidation and console boxes, and `ae.dom.Document.close` releases a
+   document's GC heap cells and slot-allocator box. `ae-shell-headless` closes
+   temporary parse documents, taken live documents, and windows around each
+   render so repeated reftest renders in one process do not exhaust the
+   65,536-slot process table (the former `std.hot.box_new_shared` trap in
+   `css-color`). `dom_sync` also mirrors focus state between realm and host so
+   scripted `element.focus()` / `blur()` drive host `:focus`/`:focus-within`
+   styling.
 4. **Trait receiver and companion-function syntax.** Inherent Rust `impl` blocks
    are Blood companion functions (`Type.method(...)`); trait methods use
    `mut r#self: Self` receivers; shared mutable runtime state that is `Storable`
