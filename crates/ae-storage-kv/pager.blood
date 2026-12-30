@@ -1,0 +1,605 @@
+// Paged copy-on-write file (`data.db`) with double-buffered meta pages,
+// per-page CRC32C checksums, bounded Clock page cache, and deferred freelist.
+
+namespace ae.storage.kv
+
+priv const PAGE_SIZE: u64 = 16_384
+priv const HEADER_LEN: u64 = 24
+priv const TRAILER_LEN: u64 = 4
+priv const BODY_END: u64 = PAGE_SIZE - TRAILER_LEN
+
+priv const MAGIC_META: [u8; 4] = [65, 69, 80, 77]
+priv const MAGIC_LEAF: [u8; 4] = [65, 69, 66, 76]
+priv const MAGIC_BRANCH: [u8; 4] = [65, 69, 66, 66]
+priv const MAGIC_FREELIST: [u8; 4] = [65, 69, 70, 76]
+
+priv const FORMAT_VERSION: u32 = 2
+priv const MAX_USER_META: u64 = 256
+priv const META_HEADER_LEN: u64 = 96
+priv const FREELIST_HEADER_LEN: u64 = HEADER_LEN + 8
+priv const FREELIST_ENTRY_LEN: u64 = 16
+priv const FREELIST_CAP: u64 = (BODY_END - FREELIST_HEADER_LEN) / FREELIST_ENTRY_LEN
+priv const FIRST_DATA_PAGE: u64 = 2
+
+/// Persistent header stored alternatingly in page 0 and page 1 of `data.db`.
+priv struct Meta {
+    priv store_id: u64
+    priv tx_id: u64
+    priv root_page: u64
+    priv page_count: u64
+    priv free_list_head: u64
+    priv next_blob_id: u64
+    priv wal_checkpoint_rev: u64
+    priv wal_min_segment: u64
+    priv entry_count: u64
+    priv logical_bytes: u64
+    priv user_meta: Vec<u8>
+}
+
+pub fn Meta.new(store_id: u64, move user_meta: Vec<u8>) -> Result<Meta, KvError> {
+    if user_meta.len() > MAX_USER_META {
+        return .Err(KvError.LengthOverflow)
+    }
+    .Ok(Meta {
+        store_id: store_id
+        tx_id: 0
+        root_page: 0
+        page_count: FIRST_DATA_PAGE
+        free_list_head: 0
+        next_blob_id: 1
+        wal_checkpoint_rev: 0
+        wal_min_segment: 1
+        entry_count: 0
+        logical_bytes: 0
+        user_meta: user_meta
+    })
+}
+
+pub fn Meta.encode(meta: Meta) -> Result<Vec<u8>, KvError> {
+    if meta.user_meta.len() > MAX_USER_META {
+        return .Err(KvError.LengthOverflow)
+    }
+    let page = vec_filled(PAGE_SIZE, 0)
+    copy_slice_into(mut page, 0, MAGIC_META)?
+    put_u32_le_at(mut page, 4, FORMAT_VERSION)?
+    put_u32_le_at(mut page, 8, PAGE_SIZE.to_u32())?
+    put_u64_le_at(mut page, 12, meta.store_id)?
+    put_u64_le_at(mut page, 20, meta.tx_id)?
+    put_u64_le_at(mut page, 28, meta.root_page)?
+    put_u64_le_at(mut page, 36, meta.page_count)?
+    put_u64_le_at(mut page, 44, meta.free_list_head)?
+    put_u64_le_at(mut page, 52, meta.next_blob_id)?
+    put_u64_le_at(mut page, 60, meta.wal_checkpoint_rev)?
+    put_u64_le_at(mut page, 68, meta.wal_min_segment)?
+    put_u64_le_at(mut page, 76, meta.entry_count)?
+    put_u64_le_at(mut page, 84, meta.logical_bytes)?
+    put_u32_le_at(mut page, 92, meta.user_meta.len().to_u32())?
+    if !meta.user_meta.is_empty() {
+        copy_slice_into(mut page, META_HEADER_LEN, meta.user_meta.view_of())?
+    }
+    seal_page(mut page)?
+    .Ok(page)
+}
+
+pub fn Meta.decode(page: [u8]) -> Result<Meta, KvError> {
+    if page.len() != PAGE_SIZE {
+        return .Err(KvError.Corrupt)
+    }
+    verify_crc(page)?
+    if !bytes_eq(slice_checked(page, 0, 4, PAGE_SIZE)?, MAGIC_META) {
+        return .Err(KvError.Corrupt)
+    }
+    let version = read_u32_le_at(page, 4)?
+    let page_size = read_u32_le_at(page, 8)?
+    if version != FORMAT_VERSION || page_size != PAGE_SIZE.to_u32() {
+        return .Err(KvError.Corrupt)
+    }
+    let store_id = read_u64_le_at(page, 12)?
+    let tx_id = read_u64_le_at(page, 20)?
+    let root_page = read_u64_le_at(page, 28)?
+    let page_count = read_u64_le_at(page, 36)?
+    let free_list_head = read_u64_le_at(page, 44)?
+    let next_blob_id = read_u64_le_at(page, 52)?
+    let wal_checkpoint_rev = read_u64_le_at(page, 60)?
+    let wal_min_segment = read_u64_le_at(page, 68)?
+    let entry_count = read_u64_le_at(page, 76)?
+    let logical_bytes = read_u64_le_at(page, 84)?
+    let user_meta_len = read_u32_le_at(page, 92)?.to_u64()
+    if user_meta_len > MAX_USER_META
+        || page_count < FIRST_DATA_PAGE
+        || root_page >= page_count
+        || free_list_head >= page_count
+        || next_blob_id == 0
+    {
+        return .Err(KvError.Corrupt)
+    }
+    let end = match checked_add_u64(META_HEADER_LEN, user_meta_len) {
+        .Some(value) => value
+        .None => return .Err(KvError.Corrupt)
+    }
+    let user_meta = slice_checked(page, META_HEADER_LEN, user_meta_len, end)?
+    .Ok(Meta {
+        store_id: store_id
+        tx_id: tx_id
+        root_page: root_page
+        page_count: page_count
+        free_list_head: free_list_head
+        next_blob_id: next_blob_id
+        wal_checkpoint_rev: wal_checkpoint_rev
+        wal_min_segment: wal_min_segment
+        entry_count: entry_count
+        logical_bytes: logical_bytes
+        user_meta: user_meta
+    })
+}
+
+priv struct CacheSlot {
+    priv page_id: u64
+    priv page: Vec<u8>
+    priv referenced: bool
+}
+
+priv struct PageCache {
+    priv slots: Vec<Option<CacheSlot>>
+    priv index: std.BTreeMap<u64, u64>
+    priv hand: u64
+    priv occupied: u64
+    priv hits: u64
+    priv misses: u64
+}
+
+pub fn PageCache.new(capacity: u64) -> PageCache {
+    let cap = if capacity < 4 { 4 } else { capacity }
+    let slots: Vec<Option<CacheSlot>> = []
+    for _ in 0..cap {
+        slots.push(.None)
+    }
+    PageCache {
+        slots: slots
+        index: std.BTreeMap.new<u64, u64>()
+        hand: 0
+        occupied: 0
+        hits: 0
+        misses: 0
+    }
+}
+
+pub fn PageCache.get(mut cache: PageCache, page_id: u64) -> Option<Vec<u8>> {
+    let slot_idx = match cache.index.get_view(page_id) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if slot_idx >= cache.slots.len() {
+        return .None
+    }
+    let slot_opt = cache.slots[slot_idx].clone()
+    let existing = match slot_opt {
+        .Some(slot) => slot
+        .None => return .None
+    }
+    let slot = existing
+    slot.referenced = true
+    cache.slots[slot_idx] = .Some(slot.clone())
+    cache.hits = std.u64.saturating_add(cache.hits, 1)
+    .Some(slot.page)
+}
+
+pub fn PageCache.insert(mut cache: PageCache, page_id: u64, move page: Vec<u8>) {
+    let index_slot = cache.index.get_view(page_id)
+    if index_slot is .Some(slot_idx_view) {
+        let slot_idx = slot_idx_view
+        if slot_idx < cache.slots.len() {
+            let existing_opt = cache.slots[slot_idx].clone()
+            if existing_opt is .Some(existing_slot) {
+                let replaced = CacheSlot {
+                    page_id: page_id
+                    page: page
+                    referenced: true
+                }
+                cache.slots[slot_idx] = .Some(replaced)
+                return
+            }
+        }
+    }
+    let cap = cache.slots.len()
+    if cap == 0 {
+        return
+    }
+    while true {
+        let idx = cache.hand
+        cache.hand = (idx + 1) % cap
+        let slot_opt = cache.slots[idx].clone()
+        match slot_opt {
+            .Some(existing) => {
+                if existing.referenced {
+                    let cleared = CacheSlot {
+                        page_id: existing.page_id
+                        page: existing.page
+                        referenced: false
+                    }
+                    cache.slots[idx] = .Some(cleared)
+                } else {
+                    let _ = cache.index.remove(existing.page_id)
+                    cache.occupied = std.u64.saturating_sub(cache.occupied, 1)
+                    let fresh = CacheSlot {
+                        page_id: page_id
+                        page: page
+                        referenced: true
+                    }
+                    cache.slots[idx] = .Some(fresh)
+                    cache.index.insert(page_id, idx)
+                    cache.occupied = std.u64.saturating_add(cache.occupied, 1)
+                    return
+                }
+            }
+            .None => {
+                let fresh = CacheSlot {
+                    page_id: page_id
+                    page: page
+                    referenced: true
+                }
+                cache.slots[idx] = .Some(fresh)
+                cache.index.insert(page_id, idx)
+                cache.occupied = std.u64.saturating_add(cache.occupied, 1)
+                return
+            }
+        }
+    }
+}
+
+/// Shared handle to `data.db` and its bounded page cache. Descriptors are
+/// opened per operation so the pager owns no linear OS resource.
+priv struct Pager {
+    priv path: str
+    priv cache: PageCache
+    priv blobs: std.BTreeMap<u64, Vec<u8>>
+}
+
+pub fn Pager.create(
+    path: str,
+    meta: Meta,
+    cache_bytes: u64,
+) -> Result<Pager, KvError> needs { std.sys.Fs } {
+    let encoded = Meta.encode(meta)?
+    let full = vec_filled(PAGE_SIZE * 2, 0)
+    copy_slice_into(mut full, 0, encoded.view_of())?
+    copy_slice_into(mut full, PAGE_SIZE, encoded.view_of())?
+    fs_write(path, full.view_of())?
+    fs_sync_path(path, .Stable)?
+    .Ok(Pager {
+        path: path.clone()
+        cache: PageCache.new(cache_bytes / PAGE_SIZE)
+        blobs: std.BTreeMap.new<u64, Vec<u8>>()
+    })
+}
+
+pub fn Pager.open(path: str, cache_bytes: u64) -> Result<(Pager, Meta), KvError> needs { std.sys.Fs } {
+    let exists = fs_exists(path)?
+    if !exists {
+        return .Err(KvError.NotFound)
+    }
+    let file_len = fs_stat_len(path)?
+    let meta = read_best_meta(path, file_len)?
+    .Ok((Pager {
+        path: path.clone()
+        cache: PageCache.new(cache_bytes / PAGE_SIZE)
+        blobs: std.BTreeMap.new<u64, Vec<u8>>()
+    }, meta))
+}
+
+pub fn Pager.for_view(path: str, move blobs: std.BTreeMap<u64, Vec<u8>>) -> Pager {
+    Pager {
+        path: path.clone()
+        cache: PageCache.new(4)
+        blobs: blobs
+    }
+}
+
+pub fn Pager.read_blob(
+    pager: Pager,
+    store_dir: str,
+    blob_ref: BlobRef,
+) -> Result<Vec<u8>, KvError> needs { std.sys.Fs } {
+    let captured = pager.blobs.get_view(blob_ref.id)
+    if captured is .Some(bytes) {
+        return .Ok(bytes.to_owned())
+    }
+    read_blob(store_dir, blob_ref)
+}
+
+pub fn Pager.read_page(mut pager: Pager, page_id: u64) -> Result<Vec<u8>, KvError> needs { std.sys.Fs } {
+    if page_id < FIRST_DATA_PAGE {
+        return .Err(KvError.Corrupt)
+    }
+    let cached = PageCache.get(mut pager.cache, page_id)
+    if cached is .Some(page_view) {
+        return .Ok(page_view.clone())
+    }
+    pager.cache.misses = std.u64.saturating_add(pager.cache.misses, 1)
+    let offset = match checked_mul_u64(page_id, PAGE_SIZE) {
+        .Some(value) => value
+        .None => return .Err(KvError.Corrupt)
+    }
+    let buf = fs_read_at(pager.path, offset, PAGE_SIZE)?
+    verify_page(buf.view_of(), page_id)?
+    PageCache.insert(mut pager.cache, page_id, buf.clone())
+    .Ok(buf)
+}
+
+pub fn Pager.write_page_raw(
+    pager: Pager,
+    page_id: u64,
+    page: [u8],
+) -> Result<(), KvError> needs { std.sys.Fs } {
+    if page_id < FIRST_DATA_PAGE {
+        return .Err(KvError.Corrupt)
+    }
+    let offset = match checked_mul_u64(page_id, PAGE_SIZE) {
+        .Some(value) => value
+        .None => return .Err(KvError.LengthOverflow)
+    }
+    fs_write_at(pager.path, offset, page)
+}
+
+pub fn Pager.cache_page(mut pager: Pager, page_id: u64, move page: Vec<u8>) {
+    PageCache.insert(mut pager.cache, page_id, move page)
+}
+
+pub fn Pager.sync_data(pager: Pager) -> Result<(), KvError> needs { std.sys.Fs } {
+    fs_sync_path(pager.path, .Ordered)
+}
+
+/// The other meta slot when it holds a different valid generation.
+pub fn Pager.stale_meta(pager: Pager, current: Meta) -> Option<Meta> needs { std.sys.Fs } {
+    let slot = std.u64.wrapping_add(current.tx_id, 1) % 2
+    let offset = match checked_mul_u64(slot, PAGE_SIZE) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let buf = match fs_read_at(pager.path, offset, PAGE_SIZE) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .None
+    }
+    let meta = match Meta.decode(buf) {
+        .Ok(meta) => meta
+        .Err(_) => return .None
+    }
+    if meta.store_id == current.store_id && meta.tx_id != current.tx_id {
+        .Some(meta)
+    } else {
+        .None
+    }
+}
+
+pub fn Pager.write_meta(pager: Pager, meta: Meta) -> Result<(), KvError> needs { std.sys.Fs } {
+    let encoded = Meta.encode(meta)?
+    let slot = meta.tx_id % 2
+    let offset = match checked_mul_u64(slot, PAGE_SIZE) {
+        .Some(value) => value
+        .None => return .Err(KvError.LengthOverflow)
+    }
+    fs_write_at(pager.path, offset, encoded.view_of())?
+    fs_sync_path(pager.path, .Ordered)
+}
+
+pub fn Pager.file_len(pager: Pager) -> Result<u64, KvError> needs { std.sys.Fs } {
+    fs_stat_len(pager.path)
+}
+
+pub fn Pager.cache_stats(pager: Pager) -> (u64, u64, u64, u64) {
+    (pager.cache.occupied, pager.cache.slots.len(), pager.cache.hits, pager.cache.misses)
+}
+
+/// Manages `CoW` page allocation and deferred freelist persistence during a
+/// checkpoint commit. Freed pages are never reused in place so older paged
+/// snapshots keep reading their committed roots without pin tracking.
+priv struct PageAllocator {
+    priv page_count: u64
+    priv free_list_head: u64
+    priv tx_id: u64
+    priv safe_tx: u64
+    priv loaded_free: Vec<(u64, u64)>
+    priv reusable: Vec<u64>
+    priv newly_freed: Vec<u64>
+}
+
+pub fn PageAllocator.new(mut pager: Pager, meta: Meta, new_tx_id: u64) -> Result<PageAllocator, KvError> needs { std.sys.Fs } {
+    let alloc = PageAllocator {
+        page_count: meta.page_count
+        free_list_head: meta.free_list_head
+        tx_id: new_tx_id
+        safe_tx: std.u64.saturating_sub(meta.tx_id, 1)
+        loaded_free: []
+        reusable: []
+        newly_freed: []
+    }
+    load_one_freelist_page(mut pager, mut alloc)?
+    .Ok(alloc)
+}
+
+pub fn PageAllocator.alloc(mut alloc: PageAllocator) -> Result<u64, KvError> {
+    if alloc.reusable.len() > 0 {
+        let page_id = alloc.reusable.pop() catch { std.NotFound { .. } => return .Err(KvError.Corrupt) }
+        return .Ok(page_id)
+    }
+    let id = alloc.page_count
+    alloc.page_count = match checked_add_u64(id, 1) {
+        .Some(value) => value
+        .None => return .Err(KvError.LengthOverflow)
+    }
+    .Ok(id)
+}
+
+pub fn PageAllocator.free_later(mut alloc: PageAllocator, page_id: u64) {
+    if page_id >= FIRST_DATA_PAGE {
+        alloc.newly_freed.push(page_id)
+    }
+}
+
+pub fn PageAllocator.finish(
+    mut alloc: PageAllocator,
+    pager: Pager,
+) -> Result<(u64, u64), KvError> needs { std.sys.Fs } {
+    let entries = alloc.loaded_free.clone()
+    for page_id in alloc.reusable {
+        entries.push((0, page_id))
+    }
+    for page_id in alloc.newly_freed {
+        entries.push((alloc.tx_id, page_id))
+    }
+    let head = alloc.free_list_head
+    let offset: u64 = 0
+    while offset < entries.len() {
+        let end = if offset + FREELIST_CAP < entries.len() {
+            offset + FREELIST_CAP
+        } else {
+            entries.len()
+        }
+        let count = end - offset
+        let page_id = alloc.page_count
+        alloc.page_count = match checked_add_u64(page_id, 1) {
+            .Some(value) => value
+            .None => return .Err(KvError.LengthOverflow)
+        }
+        let page = vec_filled(PAGE_SIZE, 0)
+        write_header(mut page, MAGIC_FREELIST, 0, count.to_u16(), page_id, alloc.tx_id)?
+        put_u64_le_at(mut page, HEADER_LEN, head)?
+        for index in 0..count {
+            let entry = entries[offset + index]
+            let pos = FREELIST_HEADER_LEN + index * FREELIST_ENTRY_LEN
+            put_u64_le_at(mut page, pos, entry.0)?
+            put_u64_le_at(mut page, pos + 8, entry.1)?
+        }
+        seal_page(mut page)?
+        Pager.write_page_raw(pager, page_id, page.view_of())?
+        head = page_id
+        offset = end
+    }
+    .Ok((alloc.page_count, head))
+}
+
+priv fn load_one_freelist_page(mut pager: Pager, mut alloc: PageAllocator) -> Result<(), KvError> needs { std.sys.Fs } {
+    if alloc.free_list_head == 0 {
+        return .Ok(())
+    }
+    let head = alloc.free_list_head
+    let page = Pager.read_page(mut pager, head)?
+    if page.len() != PAGE_SIZE || !bytes_eq(slice_checked(page.view_of(), 0, 4, PAGE_SIZE)?, MAGIC_FREELIST) {
+        return .Err(KvError.Corrupt)
+    }
+    let count = read_u16_le_at(page, 6)?.to_u64()
+    let next = read_u64_le_at(page, HEADER_LEN)?
+    if count > FREELIST_CAP || next >= alloc.page_count {
+        return .Err(KvError.Corrupt)
+    }
+    let kept: Vec<(u64, u64)> = []
+    for i in 0..count {
+        let pos = FREELIST_HEADER_LEN + i * FREELIST_ENTRY_LEN
+        let freed_at = read_u64_le_at(page, pos)?
+        let free_id = read_u64_le_at(page, pos + 8)?
+        if free_id < FIRST_DATA_PAGE || free_id >= alloc.page_count {
+            return .Err(KvError.Corrupt)
+        }
+        if freed_at <= alloc.safe_tx {
+            alloc.reusable.push(free_id)
+        } else {
+            kept.push((freed_at, free_id))
+        }
+    }
+    alloc.loaded_free = kept
+    alloc.free_list_head = next
+    alloc.newly_freed.push(head)
+    .Ok(())
+}
+
+priv fn write_header(
+    mut page: Vec<u8>,
+    magic: [u8; 4],
+    flags: u16,
+    count: u16,
+    page_id: u64,
+    tx_id: u64,
+) -> Result<(), KvError> {
+    if page.len() != PAGE_SIZE {
+        return .Err(KvError.Corrupt)
+    }
+    copy_slice_into(mut page, 0, magic)?
+    put_u16_le_at(mut page, 4, flags)?
+    put_u16_le_at(mut page, 6, count)?
+    put_u64_le_at(mut page, 8, page_id)?
+    put_u64_le_at(mut page, 16, tx_id)?
+    .Ok(())
+}
+
+priv fn seal_page(mut page: Vec<u8>) -> Result<(), KvError> {
+    if page.len() != PAGE_SIZE {
+        return .Err(KvError.Corrupt)
+    }
+    let body = slice_checked(page.view_of(), 0, BODY_END, PAGE_SIZE)?
+    let crc = crc32c(body)
+    put_u32_le_at(mut page, BODY_END, crc)
+}
+
+priv fn verify_crc(page: [u8]) -> Result<(), KvError> {
+    if page.len() != PAGE_SIZE {
+        return .Err(KvError.Corrupt)
+    }
+    let stored = read_u32_le_at(page, BODY_END)?
+    let body = slice_checked(page, 0, BODY_END, PAGE_SIZE)?
+    if stored != crc32c(body) {
+        return .Err(KvError.Corrupt)
+    }
+    .Ok(())
+}
+
+priv fn verify_page(page: [u8], expected_page_id: u64) -> Result<(), KvError> {
+    verify_crc(page)?
+    let magic = slice_checked(page, 0, 4, PAGE_SIZE)?
+    if !bytes_eq(magic, MAGIC_LEAF) && !bytes_eq(magic, MAGIC_BRANCH) && !bytes_eq(magic, MAGIC_FREELIST) {
+        return .Err(KvError.Corrupt)
+    }
+    let stored_id = read_u64_le_at(page, 8)?
+    if stored_id != expected_page_id {
+        return .Err(KvError.Corrupt)
+    }
+    .Ok(())
+}
+
+priv fn read_best_meta(path: str, file_len: u64) -> Result<Meta, KvError> needs { std.sys.Fs } {
+    if file_len < PAGE_SIZE * 2 {
+        return .Err(KvError.Corrupt)
+    }
+    let best_id: Option<u64> = .None
+    let best: Option<Meta> = .None
+    for slot in 0..2u64 {
+        let offset = slot * PAGE_SIZE
+        let buf = match fs_read_at(path, offset, PAGE_SIZE) {
+            .Ok(bytes) => bytes
+            .Err(_) => continue
+        }
+        let meta = match Meta.decode(buf) {
+            .Ok(meta) => meta
+            .Err(_) => continue
+        }
+        let replace = match best_id {
+            .None => true
+            .Some(current_id) => meta.tx_id > current_id
+        }
+        if replace {
+            best_id = .Some(meta.tx_id)
+            best = .Some(meta)
+        }
+    }
+    let meta = match best {
+        .Some(meta) => meta
+        .None => return .Err(KvError.Corrupt)
+    }
+    let needed = match checked_mul_u64(meta.page_count, PAGE_SIZE) {
+        .Some(value) => value
+        .None => return .Err(KvError.Corrupt)
+    }
+    if file_len < needed {
+        return .Err(KvError.Corrupt)
+    }
+    .Ok(meta)
+}
