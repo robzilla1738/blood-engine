@@ -1,7 +1,15 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **366 tests** (366 passed in `blood test crates/ae-net`).
+coverage, and now runs **370 tests** (370 passed in `blood test crates/ae-net`).
+T151 makes certificate issuer verification the default on every product TLS
+path: `HttpClient.new`, `HttpClient.new_with_system_entropy`, encrypted DNS
+resolver defaults, HTTPS proxy defaults, and default CRL/OCSP revocation
+fetches load the platform PEM trust bundle and verify the peer issuer chain
+(hostname + validity + trust anchors), failing closed with typed TLS errors
+when the bundle is missing or the issuer is untrusted. The low-level
+`client_config` builder remains structural-only for explicit test/pinning
+scaffolding and is not called by any product path.
 T135 adds dedicated proxy TLS trust configuration (`ProxySettings.tls_config` /
 `ProxySettings.with_tls_config`, client-level `HttpClient.with_proxy_tls_config`
 override, and proxy-aware pool identities), IPv6 CIDR bypass matching, DoT
@@ -61,10 +69,12 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 > treat this implementation as providing production-grade transport security.
 > Native OS keychain access is opt-in through `KeychainFfi`; the default login
 > keychain path is live-unverified, while only the isolated keychain fixture
-> path was exercised on macOS. Platform trust loading still reads standard
-> distribution PEM bundles behind the existing testable provider abstraction.
-> Default `client_config` still performs only structural certificate checks,
-> not trust-anchor authentication. TLS 1.3 has only the loopback OpenSSL 3.6.3
+> path was exercised on macOS. Product TLS paths verify certificate issuer
+> chains against standard distribution PEM bundles by default (T151); the
+> low-level `client_config` builder remains structural-only and non-product.
+> There is no certificate transparency (CT/SCT), CRLite/CRLSets, ECH,
+> client-certificate-URL, or user certificate-exception-store parity with
+> upstream NET-12/T80 yet. TLS 1.3 has only the loopback OpenSSL 3.6.3
 > CLI interop probes recorded in T135 below (not a full interoperability
 > suite); QUIC/HTTP3/DNS have no external interop evidence.
 
@@ -511,8 +521,8 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   provider) and use it with `HttpClient.with_tls_config`. Configs without an
   entropy seed draw OS entropy, and an empty ALPN list is normalized to
   `h2` + `http/1.1`; caller-supplied pins/roots and ALPN are otherwise
-  preserved. Existing default fetch helpers remain unchanged (structural TLS
-  checks).
+  preserved. At T114 the default fetch helpers remained structural; T151
+  changes those defaults to platform-PEM issuer verification.
 - `revocation_fetch_tests.blood` adds a loopback TLS 1.1 HTTP test server
   (test certificate fixture) verifying fetched CRL and OCSP responses over
   HTTPS with a pinned verifier and with an explicit trust-root store, a
@@ -884,9 +894,11 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   `ServerConfig.refresh_client_auth_revocation_material_from_network_with_config`)
   and OCSP `requestorName` encoding plus response nonce echo/freshness
   verification with verified fetch helpers; loopback revocation tests cover
-  both cleartext HTTP and pinned/root-trusted HTTPS. The default
-  `x509_fetch_crl`/`x509_fetch_ocsp` helpers still use structural TLS checks,
-  and `ServerConfig` still has no in-handshake or timed/background auto-refresh
+  both cleartext HTTP and pinned/root-trusted HTTPS. T151 changes the default
+  `x509_fetch_crl`/`x509_fetch_ocsp`/`x509_fetch_ocsp_verified` and default
+  revocation-plan refresh helpers to platform-PEM issuer verification (explicit
+  `_with_config` variants keep pinned/roots/trust-provider trust);
+  `ServerConfig` still has no in-handshake or timed/background auto-refresh
   scheduler.
 - Seeded deterministic ECDSA (P-256/P-384/P-521) and seeded RSA-PSS
   derivations are unaudited.
@@ -938,10 +950,12 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 ### DNS resolver transports
 - No system resolver integration: resolver selection is explicit by endpoint;
   the OS resolver (`std.sys.Dns.resolve`) is only used to resolve a non-IP,
-  non-`localhost` resolver endpoint hostname. No system trust-store
-  auto-integration; default `client_config` still performs only structural
-  certificate checks, so callers needing authentication must pass
-  `resolve_with_config` with a pinned verifier or roots.
+  non-`localhost` resolver endpoint hostname. T151 makes the default encrypted
+  DNS transports (DoH/DoT/DoQ) verify issuers against the platform PEM trust
+  bundle and fail closed on missing bundles or untrusted issuers;
+  `resolve_with_config`/`resolve_with_config_options` continue to accept
+  explicit pinned/root/trust-provider configurations. There is still no OS
+  system-resolver selection integration beyond explicit endpoints.
 - EDNS(0) OPT encode/parse helpers exist, and T119 adds automatic OPT
   attachment via `ResolverOptions.edns` / `edns_do_bit` (payload size 1232,
   optional DO bit) across resolver transports; per-resolution custom EDNS
@@ -1008,11 +1022,74 @@ QPACK coverage. It remains an unaudited, non-production implementation.
   public resolvers or independent DNS/TLS/QUIC stacks). No external network
   tests were run.
 
+## Implemented in T151
+
+### Default certificate-issuer verification on product TLS paths
+- `HttpClient.new` and `HttpClient.new_with_system_entropy` now build their
+  default configuration from `client_config_with_platform_trust_store` /
+  `client_config_with_platform_trust_store_and_system_entropy` (platform PEM
+  trust bundle: `/etc/ssl/certs/ca-certificates.crt`,
+  `/etc/pki/tls/certs/ca-bundle.crt`,
+  `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/cert.pem`,
+  and Homebrew CA bundle paths, merged and deduplicated), verify the issuer
+  chain/hostname/validity, and fail closed with a typed `ClientError.Tls`
+  when no usable platform bundle exists. `HttpClient.verifies_issuers()`
+  exposes read-only introspection; `ClientConfig.verifies_issuers()` reports
+  whether the verifier is trust-anchor based.
+- DNS resolver defaults (`resolve_with`, `resolve_with_options`,
+  `resolve_doh*`, `resolve_dot*`, `resolve_doq`, `resolve_doq_addresses`,
+  `resolve_with_retry`) use platform trust by default and propagate the
+  `std.sys.Fs` capability; `resolve_doq_addresses_with_config` was added for
+  explicit trust with explicit address lists. Explicit `resolve_with_config*`
+  / `resolve_with_config_options` behavior is unchanged.
+- Default HTTPS revocation fetch helpers (`x509_fetch_crl`,
+  `x509_fetch_ocsp`, `x509_fetch_ocsp_verified`,
+  `x509_fetch_revocation_plan`,
+  `ServerConfig.refresh_client_auth_revocation_material_from_network`) use the
+  platform-trusted `HttpClient` and propagate `std.sys.Fs`; the
+  `_with_config` variants keep caller-supplied pinned/root/trust-provider
+  configs.
+- HTTPS proxy TLS verification continues to use `ProxySettings.tls_config`
+  or `HttpClient.with_proxy_tls_config` when set, and otherwise falls back to
+  the client configuration (platform trust for `HttpClient.new`).
+- `ae-shell-headless` network loader and render resource-fetch capability rows
+  now carry `std.sys.Fs`; the fuzz proxy target uses an explicit pinned config
+  instead of the structural builder.
+- Security regression tests (offline loopback only): default `HttpClient.new`
+  rejects a loopback self-signed issuer with `ClientError.Tls` while an
+  explicit pinned config succeeds; default DoT/DoH resolvers reject an
+  untrusted self-signed issuer with `ResolveError.Tls` while pinned configs
+  succeed; default CRL/OCSP revocation fetches over HTTPS reject an untrusted
+  issuer while pinned `_with_config` succeeds; platform trust bundle loads a
+  nonempty root set on macOS/Linux and missing bundles fail closed
+  (`MemFs`); `PeerVerifier` default is `WebPki` (`verifies_issuers() == true`).
+
+### Remaining gaps after T151
+- Crypto/TLS/QUIC/DNS stacks remain unaudited and not production-ready.
+- Platform trust reads standard OS PEM bundles only; there is no default
+  macOS Keychain / Windows root-store / enterprise policy integration, and
+  no certificate-transparency (CT/SCT), CRLite/CRLSets, ECH,
+  client-certificate-URL, or user certificate-exception-store (interstitial
+  bypass) parity with upstream NET-12/T80 yet.
+- No external CT/OCSP/CRL/TLS interop suites beyond local loopback and the
+  T135 OpenSSL 3.6.3 probes; `std.sys.Fs` is now required by product
+  constructors and default resolver/revocation helpers (callers must hold or
+  provide `std.sys.Fs`).
+
 ## Verification
 - `blood check crates/ae-net`: clean
-- `blood test crates/ae-net` (uncached): 366 executed, 366 passed
-- `blood lint crates/ae-net`: 0 warnings, 0 errors (12 advice findings, unchanged baseline)
 - `blood check` workspace: clean
+- `blood test crates/ae-net` (uncached): 370 executed, 370 passed, 0 skipped
+- T151 issuer-verification regression tests: 5 matching tests passed (default
+  client self-signed rejection + pinned success; platform trust bundle load and
+  missing-bundle fail-closed; default DNS untrusted DoT/DoH rejection; default
+  HTTPS revocation untrusted issuer rejection + pinned success)
+- `blood lint crates/ae-net`: 0 warnings, 0 errors (12 advice findings,
+  unchanged baseline); `blood lint crates/ae-shell-headless`: 2 pre-existing
+  `unwired_export` warnings; `blood lint fuzz`: 27 pre-existing
+  `unwired_export` warnings
+- `blood test` full workspace: 4578 passed, 0 failed, 5 skipped (cached 1533);
+  `blood check` workspace: clean
 - Offline `openssl x509` CLI parse of TLS fixtures: ok (OpenSSL 3.6.3)
 - OpenSSL 3.6.3 loopback interop probes (T135, standalone outside repo):
   Blood client vs `openssl s_server` TLS 1.3/HTTP 1.1 handshake + pinned cert +
