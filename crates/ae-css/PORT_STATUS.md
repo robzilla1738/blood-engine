@@ -35,3 +35,39 @@ Source target: Rust Aux Engine commit `80d9660b`, `crates/ae-css/src/shape.rs`.
 - `blood check` passes.
 - `blood test crates/ae-css crates/ae-layout crates/ae-style`: 1149 passed,
   0 failed, 1 skipped (pre-existing WPT skip).
+
+## T182 additions (source target `80d9660b`)
+
+Ported from upstream `crates/ae-css`:
+
+- `filter.blood` (+ `filter_tests.blood`): full `<filter-value-list>` parser and
+  resolver (`blur`, `brightness`, `contrast`, `grayscale`, `hue-rotate`, `invert`,
+  `opacity`, `saturate`, `sepia`, `drop-shadow`, `url`), including math-function
+  arguments, font-relative resolution, and round-tripping `ResolvedFilter` display.
+  Wired into `ae-style` declaration validation for `filter`, `-webkit-filter`,
+  `backdrop-filter`, and `-webkit-backdrop-filter`.
+- `media.blood`: CSS Values 4 math functions in media feature values
+  (`(width >= calc(...))`, `min-width: max(...)`, `clamp(...)`) resolving relative
+  units against initial values; ported upstream test.
+- `selector.blood`: rightmost indexing key skips namespace-qualified attribute
+  selectors so they never false-negative in the attribute bucket.
+- `stylesheet.blood`: `@font-palette-values` rule model (`FontPaletteValuesRule`,
+  `CssRule.FontPaletteValues`, `Stylesheet.font_palette_values`) with dashed-ident
+  prelude validation and diagnostics; ported unit test.
+- `font_face.blood`: `font-variation-settings` descriptor parsing with last-axis-wins
+  and printable-four-character tag validation; legacy `*-variations` format
+  normalization (`format("woff2-variations")` → `woff2` + `tech(variations)`);
+  `FontPaletteValues` / `PaletteBase` descriptor parser (`font-family`,
+  `base-palette`, `override-colors`). Ported tests for all three.
+
+Gaps / cross-crate wiring:
+
+- `ae-paint` still consumes the old raw token filter path; the typed
+  `FilterFunction`/`ResolvedFilter` list is not yet wired there (T181 owns paint).
+- `ae-css` `values.rs` viewport/`ch` absolutization helpers
+  (`is_viewport_relative`, `absolutize_viewport`, `contains_ch`, `absolutize_ch`)
+  were not ported; layout/text unit resolution (T181) owns their consumers.
+- `@font-palette-values` / `font-variation-settings` descriptors are parsed but not
+  yet consumed by runtime font matching/paint.
+- CSS anchor `WritingMode::SidewaysRl/SidewaysLr` is not ported in `ae-style` yet
+  because `ae-layout` exhaustive matches need the matching arms (cross-crate T181).
