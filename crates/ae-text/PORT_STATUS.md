@@ -1,0 +1,68 @@
+# ae-text Blood port status
+
+This package is the Blood 0.0.26 edition of `crates/ae-text`
+(namespace `ae.text`).
+
+## Status
+
+- **Tests:** 193 passing tests in `blood test crates/ae-text` (T94 baseline
+  had 178; T101 adds fixed-point arithmetic/encoding/caret/FeatureLookups
+  coverage, Khmer/Burmese dictionary tests, and a UTF-8 fuzz regression test).
+- **CFF / CFF2 outlines:** path construction, hints, local/global subroutines,
+  FDSelect formats 0/3/4, CID fonts, CFF2 `blend`/`vsindex` variation, legacy
+  `seac` composition (rejected in CID-keyed fonts per spec), charsets 0-2 and
+  predefined Standard/Expert/ExpertSubset charsets, and glyph names via
+  `Face.glyph_name`. CFF2 has no charset or string INDEX by format, so CFF2
+  glyph names remain `None`.
+- **CFF Type 2 arithmetic:** stack arithmetic uses 16.16 fixed-point semantics
+  matching FreeType (`FT_MulFix`, `FT_DivFix`, `FT_SqrtFixed` rounding,
+  saturation of overflow/underflow and division by zero; `add`, `sub`, `mul`,
+  `div`, `neg`, `abs`, `sqrt`, comparison/boolean operators, `drop`, `exch`,
+  `index`, `roll`, `dup`, `put`, `get`, `ifelse`). `random` uses FreeType's
+  xorshift32 stream seeded from Private DICT `initialRandomSeed` and glyph id;
+  because outline extraction is pure, the stream is deterministic per glyph
+  instead of persisting mutably across separate glyph loads.
+- **CFF encoding API:** `Face.cff_encoding_glyph(code)`,
+  `Face.cff_encoding_map()`, `Face.cff_charset_sid(glyph_id)`, and
+  `Face.glyph_name(glyph_id)` expose predefined Standard/Expert encodings,
+  custom formats 0/1, supplements, and the charset.
+- **OpenType layout:** GSUB/GPOS lookups including feature variations v1.0 and
+  v1.1 `LookupVariationRecord`/`FeatureLookups` (`ADD_DEFAULT_LOOKUPS`,
+  condition records, true/false lookup lists, universal zero condition sets);
+  ppem-aware GPOS Device formats 1-3 and VariationIndex tables; GDEF classes,
+  mark sets, ItemVariationStore, and ligature carets
+  (`Font.ligature_carets` / `Face.ligature_carets`) with CaretValue formats
+  1 and 3 including ppem Device and VariationIndex adjustments.
+- **UAX #14 / UAX #29:** line breaking with CSS tailoring, grapheme clusters,
+  and SA dictionary segmentation for Thai (185 words), Lao (161 words), Khmer
+  (62 words), and Burmese (67 words). SA runs are restricted to raw-SA
+  codepoints so reserved/unassigned slots never bridge dictionary words.
+- **CoreText:** pure record codec tests and the opt-in macOS FFI bridge
+  (`allow_ffi: true` + `provide { CoreTextFfi }`).
+- **Variation settings:** `parse_variation_settings` validates CSS
+  `font-variation-settings`; trailing multibyte scalars are handled without
+  decoding or slicing at non-UTF-8 boundaries (T99 fuzz regression fixed in
+  `trim_css_end_at`).
+
+## Remaining gaps
+
+- CFF `seac` in CID-keyed fonts is intentionally rejected (matches spec);
+  CFF2 has no glyph names by format.
+- CFF `random` is deterministic per glyph rather than a mutable per-face PRNG
+  that advances across sequential glyph loads.
+- GDEF CaretValue format 2 (outline point index) is skipped because the
+  crate's outline model does not expose glyph point numbering.
+- Feature variations v1.1 condition evaluation inherits the existing condition
+  formats 1-5 implementation; newer/unknown condition formats fail closed.
+- UAX #14 SA dictionaries remain small curated lexicons, not full ICU/CLDR
+  dictionaries; unknown words stay conservatively unbroken. Khmer/Burmese
+  dictionary coverage is limited to the embedded common-word lists.
+- `shape_text*` entry points still default to `ppem = 0`; callers must use the
+  `*_at_ppem` variants to activate GPOS Device tables. GDEF ligature carets
+  accept an explicit `ppem`.
+- Device/VariationIndex handling covers GPOS value records/anchors and GDEF
+  ligature carets, not every possible legacy table (e.g. BASE/JSTF/MATH).
+- CoreText live FFI tests require caller `allow_ffi: true` and
+  `provide { CoreTextFfi }`; committed suite covers the pure record codec.
+- The Rust reference crate has no CFF implementation, so CFF behavior is
+  aligned to the OpenType/Adobe specs and FreeType rather than a Rust module.
