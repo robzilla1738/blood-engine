@@ -32,8 +32,8 @@ Rendering and display lists (parity with upstream `render.rs` at `80d9660b`):
   changing existing text extraction behavior.
 - Tests: 33 passing (26 prior tests preserved + 5 upstream render tests + 2
   additional Blood tests for images/clips/limits, CMYK/CropBox/multi-page).
-  The Rust reference at `80d9660b` carries 7 tests total (`content` 1,
-  `document` 6, `render` 5).
+  The Rust reference at `80d9660b` carries 12 tests total (`content` 1,
+  `document` 6, `render` 5); all 12 are represented in this Blood package.
 
 Implemented beyond the Rust reference crate scope:
 
@@ -74,19 +74,40 @@ Implemented beyond the Rust reference crate scope:
   nested content is suppressed while replacement text is active, and
   unbalanced `EMC` is a typed error. Document string values are retained as
   `Value.Bytes(Vec<u8>)` so resource dictionaries keep their literal/hex bytes.
-- Basic font decoding: `ToUnicode` CMap `bfchar`/`bfrange` (1–4 byte source
-  codes), `Encoding` as a name or dictionary (direct or indirect), with
-  `/BaseEncoding` (`StandardEncoding`, `MacRomanEncoding`, `WinAnsiEncoding`)
-  and `/Differences` glyph names (`uniXXXX`/`uXXXX`, ASCII, punctuation, and
-  common Latin-1/accented names).
-- Form XObjects are accepted with a `/Matrix`; text extraction is content
-  stream order only, so the matrix is not applied to any layout.
+- Font decoding and CMaps: ToUnicode and Type0 encoding CMap streams parse
+  `begincodespacerange`/`endcodespacerange` (1–4 byte ranges),
+  `beginbfchar`/`endbfchar`, `beginbfrange`/`endbfrange` (hex-sequence and
+  array destinations), `begincidchar`/`endcidchar`, and
+  `begincidrange`/`endcidrange`; decoding selects the matching code length
+  from the code space ranges, so variable-length 1–4 byte codes resolve.
+  Type0 `/Encoding` supports `/Identity-H`, `/Identity-V`, predefined
+  `Uni*-UCS2-*`/`Uni*-UTF16-*` Unicode CMaps (decoded as UTF-16BE), and
+  encoding CMap streams mapping character codes to CIDs. `/CIDToGIDMap`
+  accepts `/Identity` or a validated 2-bytes-per-CID stream; when ToUnicode is
+  absent, text extraction falls back to the mapped GID (or CID when the map is
+  identity). Simple-font `/Encoding` accepts a name or dictionary (direct or
+  indirect), with `/BaseEncoding` (`StandardEncoding`, `MacRomanEncoding`,
+  `WinAnsiEncoding`, `PDFDocEncoding`, `SymbolEncoding`,
+  `ZapfDingbatsEncoding`) and `/Differences` glyph names (`uniXXXX`/`uXXXX`,
+  ASCII, punctuation, and common Latin-1/accented names). Without
+  `/Encoding`, simple fonts choose a subtype/base-font default:
+  `StandardEncoding` for Type1/MMType1, `WinAnsiEncoding` for
+  TrueType/other simple fonts, and the built-in Symbol/ZapfDingbats tables
+  (including a six-letter subset prefix on `/BaseFont`).
+- Form XObjects are accepted with a `/Matrix`; the renderer applies it to Form
+  geometry, while text extraction is content stream order only so the matrix
+  is not applied to any layout.
+- Indirect `/Length` on an xref stream is resolved from a direct integer
+  object at any token boundary (including irregular same-line/comment
+  formatting), or from an object stream found by scanning `/Type /ObjStm`
+  containers with a direct length.
 
 Honest gaps:
 
 - Inline image pixels are not decoded and image XObjects are skipped for text
-  extraction; `JPXDecode`, `JBIG2Decode`, `Crypt`, and other filters outside
-  the list above are still `Unsupported("filter")`.
+  extraction and rasterization (`images_skipped`); `JPXDecode`, `JBIG2Decode`,
+  `Crypt`, and other filters outside the list above are still
+  `Unsupported("filter")`.
 - `CCITTFaxDecode` returns packed 1-bit samples (rows padded to bytes, `1`
   white unless `/BlackIs1`), not ColorSpace-converted pixels. T.6 2-D
   extension codes are `Unsupported("ccitt extension")`; `/DamagedRowsBeforeError`
@@ -98,14 +119,21 @@ Honest gaps:
   samples; there is no image pixel consumer in this crate yet.
 - Named `/Properties` entries that lack `/ActualText` (or resolve to non-bytes)
   are ignored; an unknown property name on `BDC` leaves enclosed text as-is.
-- Simple fonts with no `/Encoding` use a WinAnsi fallback rather than a
-  subtype-specific built-in encoding; Type0 fonts without `ToUnicode` decode
-  valid 2-byte codes as scalar Unicode values (no CID/CFF map lookup).
-- Form `/Matrix` is accepted but ignored by text extraction (there is no
-  text layout); the renderer applies it to Form XObject geometry.
-- Indirect `/Length` on an xref stream is resolved only if the referenced
-  integer object is a direct `id gen obj INT endobj` written at a line
-  boundary; compressed or unusual length objects are rejected.
+- Type0 CMaps do not follow `/UseCMap` chains or load external/predefined
+  CJK encodings (e.g. `Adobe-GB1` ordering); without `ToUnicode`, CIDs/GIDs
+  are exposed as a deterministic scalar fallback rather than registry
+  Unicode. Embedded CFF/Type1 font programs, glyph outlines, and embedded
+  font `/FontFile` encodings are not interpreted.
+- Simple font built-in defaults use the standard encoding tables
+  (Standard/WinAnsi/Symbol/ZapfDingbats/PDFDocEncoding); `MacExpertEncoding`,
+  full glyph-list names beyond the common `glyph_text` table, and arbitrary
+  embedded Type 1/TrueType built-in encodings are not parsed.
+- Form `/Matrix` is accepted and applied by the renderer; text extraction has
+  no text layout, so the matrix has no effect there.
+- Indirect `/Length` on an xref stream resolves direct integer objects at any
+  token boundary and compressed integers in object streams whose own
+  `/Length` is a direct integer; an object stream with an indirect
+  `/Length`, or one that requires encrypted decoding, is not resolved.
 - Image `XObjects` are skipped by text extraction and the renderer (counted in
   `images_skipped`), inline images are rejected by the display-list builder
   (matching upstream), and shading/pattern/soft-mask/transparency operators are
@@ -114,13 +142,17 @@ Honest gaps:
   counted (`clips_ignored`) but do not restrict rasterization.
 - Encryption and linearization are out of scope.
 
-Tests: 33 passing tests covering the original reference cases (updated where
+Tests: 39 passing tests covering the original reference cases (updated where
 filter/predictor rejection became supported behavior), generated xref-stream,
 object-stream, predictor, filter-chain, incremental/hybrid, indirect xref
-length, content/font/Form fixtures, inline image skipping, Standard/MacRoman
+length (line-boundary direct plus irregular direct and compressed ObjStm
+cases), content/font/Form fixtures, inline image skipping, Standard/MacRoman
 encoding and indirect encoding dictionaries, direct and named/Form
-`/ActualText` properties, DCT JPEG filter decode plus DCT Image XObject skipping, generated
-CCITT Group 3/4 fax fixtures plus libtiff-compatible G3/G4 strips, and the
-renderer display-list/rasterization cases (paths/colors/text, raster
-transforms, rotation, Form XObject with even-odd fill, strokes/defaults,
-image/clip counters and bounds, CMYK/CropBox/multi-page).
+`/ActualText` properties, DCT JPEG filter decode plus DCT Image XObject
+skipping, generated CCITT Group 3/4 fax fixtures plus libtiff-compatible
+G3/G4 strips, CMap code space/variable-length and CID/Identity/predefined
+Unicode/CIDToGIDMap cases, built-in Standard/WinAnsi/Symbol/ZapfDingbats and
+PDFDocEncoding defaults, and the renderer display-list/rasterization cases
+(paths/colors/text, raster transforms, rotation, Form XObject with even-odd
+fill and Form `/Matrix`, strokes/defaults, image/clip counters and bounds,
+CMYK/CropBox/multi-page).
