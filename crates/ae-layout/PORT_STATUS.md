@@ -236,3 +236,20 @@ and the layout call sites in `block.blood`, `flex.blood`, `grid.blood`,
   - `@font-face` `font-display` load state and `unicode-range` face matching are
     implemented in `ae-text`/font-loader APIs; layout only carries the matched
     `FontSet` and does not implement webfont network load timers.
+
+## T214 nested scrollport fragment offset (source target `80d9660b`)
+
+`Fragment.scrollport` is now the 8-byte `ScrollPortState` (`(scrollLeft,
+scrollTop)` CSS pixels; `x = NaN` marks a non-scrollport) in place of the
+boolean marker, carrying the nested element scroll offset. To keep `Fragment`
+at its 360-byte main size and preserve the 10k-deep layout stack-safety test,
+`initial_letter_font_size` switched from `Option<f64>` to an `f64` `NaN`
+sentinel. The scroll offset is not applied by layout itself;
+`ae-runtime.LayoutArena.layout`/`layout_tolerant` populate it from the render
+document's scope while `ae-paint` consumes it to translate a scrollport's
+descendants inside its existing overflow clip.
+
+Remaining gaps (exact): layout does not perform programmatic scrolling on its
+own, emit nested `scroll` events, or maintain scroll offsets across layout
+re-runs; sticky positioning continues to use only the viewport
+`ConstraintSpace.scroll_inline`/`scroll_block`.

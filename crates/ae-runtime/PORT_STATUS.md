@@ -81,10 +81,19 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    `getBoundingClientRect`/`offset*`/`client*`, `getComputedStyle`,
    `elementFromPoint`/`elementsFromPoint` (including closed-shadow retargeting
    after a prior evaluation), viewport metrics, `document.fonts.check` family
-   checks, and `document.fonts.ready` settlement work end-to-end. Remaining
-   host seam gaps: mutations made and then read inside one script evaluation
-   observe the snapshot taken before that evaluation (the next host
-   sync/evaluation refreshes it); scripts using `Element.animate` /
+   checks, and `document.fonts.ready` settlement work end-to-end.
+   `Element.scrollTop`/`scrollLeft` offsets are held in the layout host boxes
+   and mirrored after DOM export onto private carrier attributes on the primary
+   document (`data-ae-internal-scroll-left/top`, filtered from script snapshots)
+   so cloned render documents and document snapshots observe them;
+   `LayoutArena` projects those attributes onto `Fragment.scrollport` for
+   paint, and `LayoutQuery.ViewportSize` reads the live document box viewport.
+   Remaining host seam gaps: mutations made and then read inside one script
+   evaluation observe the snapshot taken before that evaluation (the next host
+   sync/evaluation refreshes it); nested element scroll state is only carried
+   through the cloned render document, has no scroll-event dispatch, and
+   `Element.scroll`/`scrollTo`/`scrollBy`/`scrollIntoView` remain no-ops;
+   scripts using `Element.animate` /
    `listStyleImage` keep the VM animation fallback rather than the layout
    handler so paused animation sampling stays live; `FontCheck` is a family /
    generic availability check rather than full glyph-coverage shaping;
@@ -133,7 +142,10 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 
 - `blood check crates/ae-runtime` — ok
 - `blood test crates/ae-runtime` — 239 picked / 239 passed / 0 failed / 0
-  skipped (all 224 non-scratch Rust reference test functions are represented;
+  skipped (T214 scroll-state follow-up: added nested-scrollport carrier
+  attributes, `LayoutArena` scroll projection, live document viewport in
+  `LayoutQuery.ViewportSize`, and host `set_element_scroll_offset`; full
+  T214 rerun recorded in the task report) (all 224 non-scratch Rust reference test functions are represented;
   the `zz_scratch::dump_run_in` debug helper is omitted, 9 added Blood tests
   cover scripted DOM sync/bridge flows including nested-frame document access,
   and 6 layout handler tests cover synchronous scripted geometry, hit testing,

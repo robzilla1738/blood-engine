@@ -318,6 +318,13 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   `FontFaceSet.check`, and font-ready gating; without a handler, rect/offset
   reads keep host-bound geometry samples and other layout reads return empty
   values, and `document.fonts.ready` settles during the rendering update).
+  `Element.scrollTop`/`scrollLeft` getters/setters keep clamped per-node
+  CSSOM View §7 state and report offsets through
+  `LayoutQuery.SetElementScrollOffset`; `client*`/`scrollWidth`/`scrollHeight`
+  use layout box metrics with root viewport clamping (`LayoutQuery.ViewportSize`
+  carries the document handle). Remaining scroll-API gap:
+  `Element.scroll`/`scrollTo`/`scrollBy`/`scrollIntoView` and window scroll
+  methods are still no-ops, and nested scroll events are not dispatched.
   The handler is a stateless function pointer, so the runtime supplies one
   host snapshot per evaluation: a mutation made and then read inside the same
   script evaluation observes the pre-evaluation snapshot until the next sync.
@@ -459,3 +466,5 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 - Cross-crate WPT DOM verification (`ae-testing`, T145): the curated fixtures
   now report 20 pass / 3 deliberate fail / 0 unsupported because
   `unsupported-globals.html` exercises the real `Worker`/`WebSocket` constructors.
+
+- T214 CSSOM View §7 scroll slice: `blood check crates/ae-js-vm` ok; `Element.scrollTop`/`scrollLeft` keep clamped per-node state and notify the host through `LayoutQuery.SetElementScrollOffset`; `client*`/`scrollWidth`/`scrollHeight` follow the upstream root/inline/padding-box rules and `LayoutQuery.ViewportSize` now carries the document handle; `layout_host_tests.blood` adds clamped getter/setter assertions. Remaining gaps: `Element.scroll`/`scrollTo`/`scrollBy`/`scrollIntoView` and window scroll methods remain no-ops.
