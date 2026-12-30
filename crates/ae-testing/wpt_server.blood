@@ -1,0 +1,1133 @@
+namespace ae.testing.wpt_server
+
+// Loopback `wptserve` HTTP/1.1, HTTPS, and HTTP/2 client for `wpt_dom_runner`.
+//
+// Connects exclusively to `127.0.0.1` ports owned by a local `wptserve`
+// instance while preserving real WPT hostnames (`web-platform.test`,
+// `*.web-platform.test`, `not-web-platform.test`) for TLS SNI, X.509
+// verification against the supplied WPT CA certificate, HTTP `Host` /
+// `:authority`, `Origin`, redirects, and `ae.net.CookieStore`.
+//
+// Spec: RFC 9110/9112/9113, RFC 6265bis §5, WHATWG Fetch §4.5.
+
+/// Hard cap on response bytes accepted from local `wptserve` (32 MiB).
+const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024
+/// Maximum HTTP redirect hops followed per fetch.
+const MAX_REDIRECTS: u64 = 20
+/// Per-socket read/write deadline so stalled handlers fail deterministically.
+const IO_TIMEOUT_SECS: i64 = 8
+
+/// Local `wptserve` endpoints and trusted test CA certificate path.
+@derive(Eq)
+pub struct WptServeConfig {
+    /// Primary HTTP port (maps `web-platform.test` HTTP requests).
+    pub http_port: u16
+    /// Secondary HTTP port (maps cross-port alternate HTTP requests).
+    pub http_alt_port: u16
+    /// Primary HTTPS port (TLS + HTTP/1.1 or ALPN H2).
+    pub https_port: u16
+    /// Secondary HTTPS port.
+    pub https_alt_port: u16
+    /// HTTP/2-over-TLS port.
+    pub h2_port: u16
+    /// Path to `tools/certs/cacert.pem`.
+    pub ca_cert_pem: str
+}
+
+/// Outbound HTTP/HTTPS/H2 request issued by the WPT harness.
+@derive(Eq)
+pub struct WptRequest {
+    /// Full request URL (may name `web-platform.test` or subdomains).
+    pub url: str
+    /// HTTP method (`GET`, `POST`, `HEAD`, ...).
+    pub method: str
+    /// Extra request headers.
+    pub headers: Vec<(str, str)>
+    /// Optional request body.
+    pub body: Vec<u8>
+    /// Whether cookies should be sent and `Set-Cookie` stored.
+    pub include_credentials: bool
+    /// Whether this request is a top-level document navigation (`SameSite=Lax`).
+    pub is_top_level_navigation: bool
+    /// Initiator origin URL (for `SameSite` evaluation).
+    pub document_origin: Option<str>
+    /// Whether 3xx responses with `Location` should be followed automatically.
+    pub follow_redirects: bool
+}
+
+/// Response returned from `wptserve`.
+@derive(Eq)
+pub struct WptResponse {
+    /// Final response URL after any followed redirects.
+    pub url: str
+    /// HTTP status code.
+    pub status: u16
+    /// HTTP reason phrase (empty on HTTP/2).
+    pub status_text: str
+    /// Lowercased response header pairs.
+    pub headers: Vec<(str, str)>
+    /// Raw response body bytes.
+    pub body: Vec<u8>
+    /// Whether at least one redirect hop was followed.
+    pub redirected: bool
+}
+
+/// Stateful loopback client backed by `ae-net` TLS, HTTP/1.1, HTTP/2, and `CookieStore`.
+pub struct WptServeClient {
+    priv config: WptServeConfig
+    priv tls_config: ae.net.ClientConfig
+    priv cookies: ae.net.CookieStore
+}
+
+/// Creates a client trusting ONLY the CA certificate bundle at `config.ca_cert_pem`.
+///
+/// # Errors
+/// Returns a diagnostic message when the CA bundle is unreadable or empty.
+pub fn WptServeClient.new(config: WptServeConfig) -> Result<WptServeClient, str> needs { std.sys.Fs } {
+    let pem = std.sys.Fs.read_text(config.ca_cert_pem.clone()) catch {
+        std.sys.IoError { .. } => {
+            return .Err("read CA ${config.ca_cert_pem}: I/O error")
+        }
+        std.Malformed { .. } => {
+            return .Err("read CA ${config.ca_cert_pem}: invalid UTF-8")
+        }
+    }
+    let alpn: Vec<str> = [ae.net.ALPN_H2, ae.net.ALPN_HTTP11]
+    let tls_config = match ae.net.client_config_with_pem_roots(alpn, pem) {
+        .Ok(value) => value
+        .Err(error) => {
+            return .Err("failed to load CA ${config.ca_cert_pem}: ${std.text.show(error)}")
+        }
+    }
+    .Ok(WptServeClient {
+        config: config.clone()
+        tls_config: tls_config
+        cookies: ae.net.CookieStore.new()
+    })
+}
+
+/// Clears all cookies stored for this test realm.
+pub fn WptServeClient.clear_cookies(mut r#self: WptServeClient) {
+    r#self.cookies = ae.net.CookieStore.new()
+}
+
+/// Serializes all matching cookies for `test_driver.get_all_cookies()` as JSON.
+pub fn WptServeClient.all_cookies_json(
+    r#self: WptServeClient,
+    url_str: str,
+) -> str needs { std.sys.Clock } {
+    let url = match ae.url.Url.parse(url_str) {
+        .Ok(value) => value
+        .Err(_) => return "[]"
+    }
+    let host = url.hostname()
+    let path = url.pathname()
+    let secure = url.scheme() == "https"
+    let req = ae.net.CookieRequest {
+        host: host
+        path: path
+        secure_scheme: secure
+        same_site_for_cookies: true
+        is_top_level_navigation: true
+        safe_method: true
+        partition: .None
+        has_storage_access: false
+        now_unix: wpt_now_unix()
+    }
+    let matching = r#self.cookies.cookies_for(req)
+    let out: str = "["
+    for i in 0..matching.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(wpt_cookie_to_json(matching[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+/// Serializes one matching cookie for `test_driver.get_named_cookie(name)` as JSON.
+pub fn WptServeClient.named_cookie_json(
+    r#self: WptServeClient,
+    url_str: str,
+    name: str,
+) -> str needs { std.sys.Clock } {
+    let url = match ae.url.Url.parse(url_str) {
+        .Ok(value) => value
+        .Err(_) => return "null"
+    }
+    let host = url.hostname()
+    let path = url.pathname()
+    let secure = url.scheme() == "https"
+    let req = ae.net.CookieRequest {
+        host: host
+        path: path
+        secure_scheme: secure
+        same_site_for_cookies: true
+        is_top_level_navigation: true
+        safe_method: true
+        partition: .None
+        has_storage_access: false
+        now_unix: wpt_now_unix()
+    }
+    let matching = r#self.cookies.cookies_for(req)
+    for cookie in matching {
+        if cookie.name == name {
+            return wpt_cookie_to_json(cookie.clone())
+        }
+    }
+    "null"
+}
+
+/// Executes `request` against the local `wptserve` instance with redirect handling.
+///
+/// # Errors
+/// Returns a diagnostic message on non-WPT hosts, transport/TLS errors, or redirect loops.
+pub fn WptServeClient.fetch(
+    mut r#self: WptServeClient,
+    request: WptRequest,
+) -> Result<WptResponse, str> needs {
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    let current_url = request.url.clone()
+    let mut_method = std.text.ascii_upper_str(request.method.trim())
+    let mut_body = request.body.clone()
+    let mut_headers = request.headers.clone()
+    let redirected = false
+    let same_site_chain = true
+    let doc_origin: Option<ae.url.Url> = match request.document_origin {
+        .Some(text) => match ae.url.Url.parse(text) {
+            .Ok(value) => .Some(value)
+            .Err(_) => Option.None
+        }
+        .None => Option.None
+    }
+    let hop: u64 = 0
+    while hop <= MAX_REDIRECTS {
+        let url = match ae.url.Url.parse(current_url.clone()) {
+            .Ok(value) => value
+            .Err(error) => return .Err("invalid URL: ${std.text.show(error)}")
+        }
+        let scheme = url.scheme().clone()
+        if !(scheme == "http" || scheme == "https") {
+            return .Err("unsupported scheme '${scheme}'")
+        }
+        let host = url.hostname()
+        if !is_allowed_wpt_host(host.clone()) {
+            return .Err("refusing non-WPT host '${host}'")
+        }
+        let port = match url.port_or_known_default() {
+            .Some(value) => value
+            .None => return .Err("URL missing port: ${current_url}")
+        }
+        let target_port = r#self.map_port(scheme.clone(), port)
+        let authority = format_authority(host.clone(), port, scheme.clone())
+        let target = request_target(url.clone())
+        let secure = scheme == "https"
+        let now = wpt_now_unix()
+        let doc_site: Option<ae.base.SiteKey> = match doc_origin {
+            .Some(value) => value.as_site_key()
+            .None => Option.None
+        }
+        let url_site = url.as_site_key()
+        let same_site = same_site_chain && doc_site.is_some() && doc_site == url_site
+        let hop_headers = mut_headers.clone()
+        if request.include_credentials && !wpt_has_header(hop_headers, "cookie") {
+            let req_ctx = ae.net.CookieRequest {
+                host: host.clone()
+                path: url.pathname()
+                secure_scheme: secure
+                same_site_for_cookies: same_site
+                is_top_level_navigation: request.is_top_level_navigation
+                safe_method: matches_safe_method(mut_method.clone())
+                partition: .None
+                has_storage_access: false
+                now_unix: now
+            }
+            let matching = r#self.cookies.cookies_for(req_ctx)
+            if matching.len() > 0 {
+                hop_headers.push(("cookie", ae.net.CookieStore.cookie_header(matching)))
+            }
+        }
+        let response = r#self.send_single_hop(
+            scheme.clone(),
+            host.clone(),
+            target_port,
+            authority.clone(),
+            target,
+            mut_method.clone(),
+            hop_headers.clone(),
+            mut_body.clone(),
+        )?
+        if request.include_credentials {
+            let req_path = url.pathname()
+            for pair in response.headers {
+                if std.text.eq_ignore_ascii_case(pair.0, "set-cookie") {
+                    match ae.net.parse_set_cookie(
+                        pair.1,
+                        host,
+                        req_path,
+                        secure,
+                        now,
+                    ) {
+                        .Ok(cookie) => {
+                            r#self.cookies.store(
+                                cookie,
+                                .None,
+                                now,
+                                secure,
+                            )
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+        if request.follow_redirects
+            && (response.status == 301 || response.status == 302
+                || response.status == 303 || response.status == 307
+                || response.status == 308)
+        {
+            let location: Option<str> = .None
+            for pair in response.headers {
+                if std.text.eq_ignore_ascii_case(pair.0, "location")
+                    && location.is_none()
+                {
+                    location = .Some(pair.1.clone())
+                }
+            }
+            match location {
+                .Some(loc) => {
+                    if hop == MAX_REDIRECTS {
+                        return .Err("redirect limit exceeded")
+                    }
+                    let next = match ae.url.Url.parse_with_base(loc.clone(), .Some(url.clone())) {
+                        .Ok(value) => value
+                        .Err(error) => {
+                            return .Err(
+                                "invalid redirect Location '${loc}': ${std.text.show(error)}",
+                            )
+                        }
+                    }
+                    if ae.url.Origin.serialize(next.origin())
+                        != ae.url.Origin.serialize(url.origin())
+                    {
+                        let kept = Vec.new<(str, str)>()
+                        for pair in move hop_headers.clone() {
+                            let lower = std.text.lower(pair.0)
+                            if lower != "authorization" && lower != "proxy-authorization"
+                                && lower != "cookie"
+                            {
+                                kept.push(pair)
+                            }
+                        }
+                        if kept.len() != hop_headers.len() {
+                            hop_headers.clear()
+                            for pair in move kept {
+                                hop_headers.push(pair)
+                            }
+                        }
+                    }
+                    let next_same_site = same_site_chain
+                        && url.as_site_key() == next.as_site_key()
+                    let rewrite = (response.status == 303
+                        && !(mut_method == "GET" || mut_method == "HEAD"))
+                        || ((response.status == 301 || response.status == 302)
+                            && mut_method == "POST")
+                    if rewrite {
+                        mut_method = "GET"
+                        mut_body.clear()
+                        let kept = Vec.new<(str, str)>()
+                        for pair in move hop_headers.clone() {
+                            let lower = std.text.lower(pair.0)
+                            if lower != "content-length" && lower != "content-type"
+                                && lower != "content-encoding"
+                            {
+                                kept.push(pair)
+                            }
+                        }
+                        hop_headers.clear()
+                        for pair in move kept {
+                            hop_headers.push(pair)
+                        }
+                    }
+                    let _ = next_same_site
+                    mut_headers = hop_headers.clone()
+                    current_url = next.serialize(true)
+                    redirected = true
+                    hop += 1
+                    continue
+                }
+                .None => {}
+            }
+        }
+        return .Ok(WptResponse {
+            url: url.serialize(true)
+            status: response.status
+            status_text: response.status_text
+            headers: response.headers
+            body: response.body
+            redirected: redirected
+        })
+    }
+    .Err("redirect loop")
+}
+
+priv fn matches_safe_method(method: str) -> bool {
+    method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
+}
+
+/// Loopback-only HTTP/1.1 TLS reader adapter for Python `wptserve`, which
+/// writes close-delimited responses (no `Content-Length`) and closes the TCP
+/// socket without sending TLS `close_notify`. Errors before `\r\n\r\n` remain
+/// hard errors.
+pub struct WptTlsStream {
+    priv saw_header_end: bool
+    priv tail: [u8; 3]
+    priv tail_len: u64
+}
+
+/// Creates an empty compatibility reader state.
+pub fn WptTlsStream.new() -> WptTlsStream {
+    WptTlsStream {
+        saw_header_end: false
+        tail: [0, 0, 0]
+        tail_len: 0
+    }
+}
+
+/// Observes decrypted bytes for the response header terminator.
+pub fn WptTlsStream.observe(mut r#self: WptTlsStream, bytes: [u8]) {
+    if r#self.saw_header_end {
+        return
+    }
+    let combined = Vec.new<u8>()
+    let ti: u64 = 0
+    while ti < r#self.tail_len {
+        combined.push(r#self.tail[ti])
+        ti += 1
+    }
+    combined.push_bytes(bytes)
+    let mut_found = false
+    let j: u64 = 0
+    while j + 3 < combined.len() {
+        if combined[j] == 13 && combined[j + 1] == 10 && combined[j + 2] == 13
+            && combined[j + 3] == 10
+        {
+            mut_found = true
+            break
+        }
+        j += 1
+    }
+    if mut_found {
+        r#self.saw_header_end = true
+        return
+    }
+    let keep = if combined.len() < 3 { combined.len() } else { 3 }
+    let start = combined.len() - keep
+    for i in 0..keep {
+        r#self.tail[i] = combined[start + i]
+    }
+    r#self.tail_len = keep
+}
+
+/// Whether an EOF error after this point is a close-delimited response end.
+pub fn WptTlsStream.accepts_eof(r#self: WptTlsStream) -> bool {
+    r#self.saw_header_end
+}
+
+pub fn WptServeClient.map_port(
+    r#self: WptServeClient,
+    scheme: str,
+    url_port: u16,
+) -> u16 {
+    if scheme == "https" {
+        if url_port == r#self.config.h2_port
+            || url_port == r#self.config.https_port
+            || url_port == r#self.config.https_alt_port
+        {
+            return url_port
+        }
+        if url_port == 443 {
+            return r#self.config.https_port
+        }
+        url_port
+    } else {
+        if url_port == r#self.config.http_port
+            || url_port == r#self.config.http_alt_port
+        {
+            return url_port
+        }
+        if url_port == 80 {
+            return r#self.config.http_port
+        }
+        url_port
+    }
+}
+
+pub fn WptServeClient.send_single_hop(
+    r#self: WptServeClient,
+    scheme: str,
+    host: str,
+    connect_port: u16,
+    authority: str,
+    target: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+) -> Result<WptResponse, str> needs { std.sys.Net, std.sys.Clock } {
+    let raw = wpt_connect(connect_port)?
+    if scheme == "https" {
+        let name = match ae.net.server_name(host.clone()) {
+            .Ok(value) => value
+            .Err(error) => {
+                wpt_close(raw)
+                return .Err("SNI '${host}': ${std.text.show(error)}")
+            }
+        }
+        let mut_conn = match ae.net.ClientConnection.new(r#self.tls_config.clone(), name) {
+            .Ok(value) => value
+            .Err(error) => {
+                wpt_close(raw)
+                return .Err("TLS init '${host}': ${std.text.show(error)}")
+            }
+        }
+        let fd = std.os.from_raw(raw)
+        let handshake = ae.net.ClientConnection.complete_io(mut mut_conn, fd)
+        let _ = std.os.into_raw(fd)
+        match handshake {
+            .Ok(_) => {}
+            .Err(error) => {
+                wpt_close(raw)
+                return .Err("TLS handshake '${host}': ${error.message}")
+            }
+        }
+        let alpn = mut_conn.alpn_protocol()
+        let is_h2 = match alpn {
+            .Some(value) => value == ae.net.ALPN_H2
+            .None => false
+        }
+        if is_h2 {
+            let result = wpt_send_h2(
+                mut mut_conn,
+                raw,
+                scheme,
+                authority,
+                target,
+                method,
+                headers,
+                body,
+            )
+            wpt_close(raw)
+            return result
+        }
+        let result = wpt_send_http1_tls(
+            mut mut_conn,
+            raw,
+            authority,
+            target,
+            method,
+            headers,
+            body,
+        )
+        wpt_close(raw)
+        return result
+    }
+    let result = wpt_send_http1_plain(
+        raw,
+        authority,
+        target,
+        method,
+        headers,
+        body,
+    )
+    wpt_close(raw)
+    result
+}
+
+priv fn wpt_connect(port: u16) -> Result<i32, str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(
+        std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
+        port,
+    )
+    let ts = std.os.Timespec { sec: IO_TIMEOUT_SECS, nsec: 0 }
+    let fd = std.sys.Net.connect(addr, .Some(ts)) catch {
+        std.sys.IoError { .. } => return .Err("connect 127.0.0.1:${port}: failed")
+    }
+    .Ok(std.os.into_raw(move fd))
+}
+
+priv fn wpt_close(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn wpt_raw_send(raw: i32, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+    let _ = std.os.into_raw(fd)
+    outcome
+}
+
+priv fn wpt_raw_recv(raw: i32, want: u64) -> Result<Vec<u8>, std.sys.IoError> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, want)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(got) => {
+            if got == 0 {
+                .Ok(Vec.new<u8>())
+            } else {
+                .Ok(buf.into_vec())
+            }
+        }
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn wpt_tls_write(
+    mut conn: ae.net.ClientConnection,
+    raw: i32,
+    bytes: [u8],
+) -> Result<(), str> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome = conn.write_all(fd, bytes)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error.message)
+    }
+}
+
+priv fn wpt_tls_read(
+    mut conn: ae.net.ClientConnection,
+    raw: i32,
+    want: u64,
+) -> Result<Vec<u8>, str> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome = conn.read_some(fd, want)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(chunk) => .Ok(chunk)
+        .Err(error) => .Err(error.message)
+    }
+}
+
+priv fn wpt_build_request_head(
+    authority: str,
+    target: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    body_len: u64,
+) -> Result<ae.net.Headers, str> {
+    let out = ae.net.Headers.new()
+    match out.append_str("host", authority) {
+        .Ok(_) => {}
+        .Err(error) => return .Err("host header: ${std.text.show(error)}")
+    }
+    match out.append_str("connection", "close") {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    if !wpt_has_header(headers, "accept") {
+        match out.append_str("accept", "*/*") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    if body_len > 0 && !wpt_has_header(headers, "content-length") {
+        match out.append_str("content-length", "${body_len}") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    for pair in headers {
+        let lower = std.text.lower(pair.0)
+        if lower == "host" || lower == "connection" {
+            continue
+        }
+        match out.append_str(lower, pair.1) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    .Ok(out)
+}
+
+priv fn wpt_parse_http1_response(
+    data: Vec<u8>,
+    method: str,
+    saw_header_end: bool,
+) -> Result<(Option<WptResponse>, bool), str> {
+    let head_opt = match ae.net.parse_response_head(data.view_of()) {
+        .Ok(value) => value
+        .Err(error) => return .Err("read HTTP/1.1 response: ${std.text.show(error)}")
+    }
+    let pair = match head_opt {
+        .Some(value) => value
+        .None => return .Ok((.None, saw_header_end))
+    }
+    let head = pair.0
+    let consumed = pair.1
+    let body_so_far = data.slice(consumed, data.len())
+    let content_length: Option<u64> = match head.headers.content_length() {
+        .Ok(value) => value
+        .Err(_) => .None
+    }
+    let no_body = std.text.eq_ignore_ascii_case(method, "head")
+    let complete = if no_body {
+        true
+    } else {
+        match content_length {
+            .Some(length) => body_so_far.len() >= length
+            .None => false
+        }
+    }
+    if !complete {
+        return .Ok((.None, true))
+    }
+    let body = if no_body {
+        Vec.new<u8>()
+    } else {
+        match content_length {
+            .Some(length) => body_so_far.slice(0, length),
+            .None => body_so_far.clone()
+        }
+    }
+    let headers = Vec.new<(str, str)>()
+    for pair in head.headers.iter() {
+        let name = pair.0.as_str().to_owned()
+        let value = match pair.1.as_str() {
+            .Some(text) => text.clone()
+            .None => pair.1.as_lossy_string()
+        }
+        headers.push((name, value))
+    }
+    .Ok((
+        .Some(WptResponse {
+            url: ""
+            status: head.status
+            status_text: head.reason.clone()
+            headers: headers
+            body: body
+            redirected: false
+        }),
+        true,
+    ))
+}
+
+priv fn wpt_send_http1_plain(
+    raw: i32,
+    authority: str,
+    target: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+) -> Result<WptResponse, str> needs { std.sys.Net } {
+    let out_headers = wpt_build_request_head(
+        authority,
+        target.clone(),
+        method.clone(),
+        headers,
+        body.len(),
+    )?
+    let head = match ae.net.request_head(method.clone(), target, .Http11, out_headers) {
+        .Ok(value) => value
+        .Err(error) => return .Err("build HTTP/1.1 request: ${std.text.show(error)}")
+    }
+    let wire = ae.net.serialize_request_head(head)
+    wire.push_bytes(body.view_of())
+    match wpt_raw_send(raw, wire.view_of()) {
+        .Ok(_) => {}
+        .Err(error) => {
+            return .Err("write HTTP/1.1 request: ${std.text.show(error)}")
+        }
+    }
+    let data = Vec.new<u8>()
+    let header_too_big = false
+    let compat = WptTlsStream.new()
+    while data.len() <= MAX_RESPONSE_BYTES {
+        let chunk = match wpt_raw_recv(raw, 16384) {
+            .Ok(value) => value
+            .Err(error) => {
+                return .Err("read HTTP/1.1 response: ${std.text.show(error)}")
+            }
+        }
+        if chunk.len() == 0 {
+            break
+        }
+        compat.observe(chunk.view_of())
+        data.push_bytes(chunk.view_of())
+        let parsed = wpt_parse_http1_response(data.clone(), method, false)?
+        match parsed.0 {
+            .Some(response) => return .Ok(response)
+            .None => {}
+        }
+    }
+    // Close-delimited response: retry parse as complete body at EOF.
+    if data.len() > MAX_RESPONSE_BYTES {
+        return .Err("response exceeded 32 MiB limit")
+    }
+    let _ = header_too_big
+    match ae.net.parse_response_head(data.view_of()) {
+        .Ok(.Some(pair)) => {
+            let head = pair.0
+            let consumed = pair.1
+            let body = data.slice(consumed, data.len())
+            let headers = Vec.new<(str, str)>()
+            for item in head.headers.iter() {
+                headers.push((
+                    item.0.as_str().to_owned(),
+                    match item.1.as_str() {
+                        .Some(text) => text.clone()
+                        .None => item.1.as_lossy_string()
+                    },
+                ))
+            }
+            if body.len() > MAX_RESPONSE_BYTES {
+                return .Err("response exceeded 32 MiB limit")
+            }
+            .Ok(WptResponse {
+                url: ""
+                status: head.status
+                status_text: head.reason.clone()
+                headers: headers
+                body: body
+                redirected: false
+            })
+        }
+        .Ok(.None) => .Err("read HTTP/1.1 response: unexpected end of HTTP/1.1 message"),
+        .Err(error) => .Err("read HTTP/1.1 response: ${std.text.show(error)}")
+    }
+}
+
+priv fn wpt_send_http1_tls(
+    mut conn: ae.net.ClientConnection,
+    raw: i32,
+    authority: str,
+    target: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+) -> Result<WptResponse, str> needs { std.sys.Net } {
+    let out_headers = wpt_build_request_head(
+        authority,
+        target.clone(),
+        method.clone(),
+        headers,
+        body.len(),
+    )?
+    let head = match ae.net.request_head(method.clone(), target, .Http11, out_headers) {
+        .Ok(value) => value
+        .Err(error) => return .Err("build HTTP/1.1 request: ${std.text.show(error)}")
+    }
+    let wire = ae.net.serialize_request_head(head)
+    wire.push_bytes(body.view_of())
+    wpt_tls_write(mut conn, raw, wire.view_of())?
+    let data = Vec.new<u8>()
+    let compat = WptTlsStream.new()
+    // Read decrypted records; a TLS close without close_notify after headers is
+    // treated as close-delimited EOF.
+    while data.len() <= MAX_RESPONSE_BYTES {
+        let chunk = match wpt_tls_read(mut conn, raw, 16384) {
+            .Ok(value) => value
+            .Err(message) => {
+                if compat.accepts_eof() {
+                    break
+                }
+                return .Err("read HTTP/1.1 response: ${message}")
+            }
+        }
+        if chunk.len() == 0 {
+            break
+        }
+        compat.observe(chunk.view_of())
+        data.push_bytes(chunk.view_of())
+        match wpt_parse_http1_response(data.clone(), method, true)? {
+            (response_opt, _) => match response_opt {
+                .Some(response) => return .Ok(response)
+                .None => {}
+            }
+        }
+    }
+    if data.len() > MAX_RESPONSE_BYTES {
+        return .Err("response exceeded 32 MiB limit")
+    }
+    match ae.net.parse_response_head(data.view_of()) {
+        .Ok(.Some(pair)) => {
+            let head = pair.0
+            let consumed = pair.1
+            let body = data.slice(consumed, data.len())
+            let headers = Vec.new<(str, str)>()
+            for item in head.headers.iter() {
+                headers.push((
+                    item.0.as_str().to_owned(),
+                    match item.1.as_str() {
+                        .Some(text) => text.clone()
+                        .None => item.1.as_lossy_string()
+                    },
+                ))
+            }
+            if body.len() > MAX_RESPONSE_BYTES {
+                return .Err("response exceeded 32 MiB limit")
+            }
+            .Ok(WptResponse {
+                url: ""
+                status: head.status
+                status_text: head.reason.clone()
+                headers: headers
+                body: body
+                redirected: false
+            })
+        }
+        .Ok(.None) => .Err("read HTTP/1.1 response: unexpected end of HTTP/1.1 message"),
+        .Err(error) => .Err("read HTTP/1.1 response: ${std.text.show(error)}")
+    }
+}
+
+priv fn wpt_send_h2(
+    mut conn: ae.net.ClientConnection,
+    raw: i32,
+    scheme: str,
+    authority: str,
+    target: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+) -> Result<WptResponse, str> needs { std.sys.Net } {
+    let h2 = ae.net.H2Connection.new(ae.net.H2Role.Client)
+    let init = h2.take_output()
+    if init.len() > 0 {
+        wpt_tls_write(mut conn, raw, init.view_of())?
+    }
+    let mut_fields = ae.net.request_headers(
+        method,
+        scheme,
+        authority,
+        target,
+        .None,
+    )
+    if !wpt_has_header(headers, "accept") {
+        mut_fields.push(ae.net.HpackField.new(b"accept", b"*/*"))
+    }
+    for pair in headers {
+        let lower = std.text.lower(pair.0)
+        let skip = lower == "connection" || lower == "keep-alive"
+            || lower == "proxy-connection" || lower == "transfer-encoding"
+            || lower == "upgrade" || lower == "host"
+            || (lower == "te" && !std.text.eq_ignore_ascii_case(pair.1, "trailers"))
+        if skip {
+            continue
+        }
+        let name_bytes = std.bytes.of_str(lower)
+        let value_bytes = std.bytes.of_str(pair.1)
+        mut_fields.push(ae.net.HpackField.new(name_bytes.view_of(), value_bytes.view_of()))
+    }
+    let sid = match h2.start_stream(mut_fields, body.len() == 0) {
+        .Ok(value) => value
+        .Err(error) => return .Err("H2 start_stream: ${std.text.show(error)}")
+    }
+    let mut_off: u64 = 0
+    while mut_off < body.len() {
+        let remaining = body.len() - mut_off
+        let take = if remaining > 16384 { 16384 } else { remaining }
+        let chunk = body.slice(mut_off, mut_off + take)
+        let last = mut_off + take >= body.len()
+        match h2.send_data(sid, chunk.view_of(), last) {
+            .Ok(_) => {}
+            .Err(error) => return .Err("H2 send_data: ${std.text.show(error)}")
+        }
+        mut_off += take
+    }
+    let out = h2.take_output()
+    if out.len() > 0 {
+        wpt_tls_write(mut conn, raw, out.view_of())?
+    }
+    let status: Option<u16> = .None
+    let status_text: str = ""
+    let resp_headers = Vec.new<(str, str)>()
+    let resp_body = Vec.new<u8>()
+    let done = false
+    while !done {
+        let chunk = match wpt_tls_read(mut conn, raw, 16384) {
+            .Ok(value) => value
+            .Err(message) => return .Err("H2 read: ${message}")
+        }
+        if chunk.len() == 0 {
+            break
+        }
+        let events = match h2.receive(chunk.view_of()) {
+            .Ok(value) => value
+            .Err(error) => return .Err("H2 receive: ${std.text.show(error)}")
+        }
+        for event in events {
+            match event {
+                .Headers { stream_id, fields, end_stream, trailers } if stream_id == sid => {
+                    if !trailers {
+                        let parsed_status: Option<u16> = .None
+                        let hop_headers = Vec.new<(str, str)>()
+                        for field in fields {
+                            let name = std.text.from_utf8(field.name.clone()) catch {
+                                std.Malformed { .. } => continue
+                            }
+                            let val = std.text.from_utf8(field.value.clone()) catch {
+                                std.Malformed { .. } => {
+                                    std.text.from_utf8_lossy(field.value.view_of())
+                                }
+                            }
+                            if name == ":status" {
+                                let parsed_maybe: Option<u64> = try std.num.parse_u64(val)
+                                let parsed = match parsed_maybe {
+                                    .Some(found) => found
+                                    .None => 0
+                                }
+                                if parsed > 0 && parsed <= 65535 {
+                                    parsed_status = .Some(parsed.to_u16())
+                                }
+                            } else if !name.starts_with(":") {
+                                hop_headers.push((name, val))
+                            }
+                        }
+                        match parsed_status {
+                            .Some(code) if code >= 100 && code < 200 => {}
+                            .Some(code) => {
+                                status = .Some(code)
+                                resp_headers.clear()
+                                for pair in move hop_headers {
+                                    resp_headers.push(pair)
+                                }
+                                if end_stream {
+                                    done = true
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .Data { stream_id, data, end_stream, wire_len } if stream_id == sid => {
+                    if resp_body.len() + data.len() > MAX_RESPONSE_BYTES {
+                        return .Err("H2 response exceeded 32 MiB limit")
+                    }
+                    resp_body.push_bytes(data.view_of())
+                    if wire_len > 0 {
+                        let _ = h2.release_incoming_data(sid, wire_len)
+                    }
+                    if end_stream {
+                        done = true
+                    }
+                }
+                .StreamReset { stream_id, error_code } if stream_id == sid => {
+                    return .Err("H2 RST_STREAM code=${error_code}")
+                }
+                _ => {}
+            }
+        }
+        let pending = h2.take_output()
+        if pending.len() > 0 {
+            wpt_tls_write(mut conn, raw, pending.view_of())?
+        }
+    }
+    let status_code = match status {
+        .Some(value) => value
+        .None => return .Err("H2 response closed before :status")
+    }
+    .Ok(WptResponse {
+        url: ""
+        status: status_code
+        status_text: status_text
+        headers: resp_headers
+        body: resp_body
+        redirected: false
+    })
+}
+
+/// Whether `host` is a WPT test domain or loopback test address.
+pub fn is_allowed_wpt_host(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    lower == "web-platform.test" || lower.ends_with(".web-platform.test")
+        || lower == "not-web-platform.test" || lower.ends_with(".not-web-platform.test")
+        || lower == "127.0.0.1" || lower == "localhost"
+}
+
+priv fn wpt_has_header(headers: Vec<(str, str)>, target: str) -> bool {
+    for pair in headers {
+        if std.text.eq_ignore_ascii_case(pair.0, target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats a `Host` authority preserving explicit non-default ports.
+pub fn format_authority(host: str, port: u16, scheme: str) -> str {
+    let default = if scheme == "https" { 443 } else { 80 }
+    if port == default {
+        host.clone()
+    } else {
+        "${host}:${port}"
+    }
+}
+
+/// Path plus query string for the HTTP request target.
+pub fn request_target(url: ae.url.Url) -> str {
+    let path = url.pathname()
+    let search = url.search()
+    if path.is_empty() {
+        "/${search}"
+    } else {
+        "${path}${search}"
+    }
+}
+
+priv fn wpt_now_unix() -> u64 needs { std.sys.Clock } {
+    let wall = std.time.wall_ns()
+    if wall <= 0 {
+        0
+    } else {
+        (wall / 1_000_000_000).to_u64()
+    }
+}
+
+priv fn wpt_cookie_to_json(cookie: ae.net.Cookie) -> str {
+    let same_site = match cookie.same_site {
+        .Strict => "\"Strict\""
+        .Lax => "\"Lax\""
+        .None => "\"None\""
+    }
+    "{\"name\":${ae.specgen.escape_json_string(cookie.name)},\"value\":${ae.specgen.escape_json_string(cookie.value)},\"domain\":${ae.specgen.escape_json_string(cookie.domain)},\"path\":${ae.specgen.escape_json_string(cookie.path)},\"secure\":${cookie.secure},\"httpOnly\":${cookie.http_only},\"sameSite\":${same_site}}"
+}
+
+/// Decodes standard base64 with optional padding.
+pub fn base64_decode(input: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(input.len() * 3 / 4)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let byte = input.byte(i)
+        i += 1
+        let val: u64 = if byte >= 65 && byte <= 90 {
+            (byte - 65).to_u64()
+        } else if byte >= 97 && byte <= 122 {
+            (byte - 97).to_u64() + 26
+        } else if byte >= 48 && byte <= 57 {
+            (byte - 48).to_u64() + 52
+        } else if byte == 43 {
+            62
+        } else if byte == 47 {
+            63
+        } else if byte == 61 {
+            break
+        } else {
+            continue
+        }
+        acc = (acc << 6) | val
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 0xFF).to_u8())
+        }
+    }
+    out
+}
