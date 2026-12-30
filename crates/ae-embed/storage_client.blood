@@ -1,0 +1,1020 @@
+namespace ae.embed
+
+// Live storage client adapter routing partition operations through the
+// in-process `ae.storage.StorageService` durable store.
+//
+// Blood adaptation: Rust spawns the sandboxed `ae-storage-proc` daemon and
+// speaks `StorageScopeHeader` IPC through `ae_kernel::storage_proc`.
+// `ae-kernel` has no storage-process client in this edition and Blood's
+// `WebStorageRuntime` has no `LocalStorageBackend` injection point, so this
+// module keeps the upstream protocol surface (`ClientToStorage` /
+// `StorageToClient` from `ae-ipc-schema`, UTF-16 LE key codecs, scan credit,
+// quota/persist replies, and encoded IndexedDB batches) and executes every
+// call in-process against `StorageService` (in-memory or durable profile
+// directory). The persistent storage-process binary lookup is ported so
+// callers observe the same `AE_STORAGE_PROC_BIN` contract.
+
+/// Environment override naming the storage process binary.
+priv const STORAGE_PROC_BIN_ENV: str = "AE_STORAGE_PROC_BIN"
+/// Default binary name searched beside ancestors of the current executable.
+priv const STORAGE_PROC_BIN_NAME: str = "ae-storage-proc"
+
+/// A bucket scope carried with one storage request.
+///
+/// Blood adaptation of `ae_kernel::storage_proc::StorageScopeHeader`.
+@derive(Eq)
+pub struct StorageScope {
+    /// Storage partition identifier.
+    pub partition: ae.base.StoragePartitionId
+    /// Normalized schemeful top-level site.
+    pub top_level_site: str
+    /// Serialized origin.
+    pub origin: str
+    /// Bucket name.
+    pub bucket: str
+}
+
+/// Builds a scope from its validated parts.
+pub fn StorageScope.new(
+    partition: ae.base.StoragePartitionId,
+    top_level_site: str,
+    origin: str,
+    bucket: str,
+) -> Result<StorageScope, ae.storage.StorageError> {
+    if top_level_site.len() == 0 || origin.len() == 0 || bucket.len() == 0 {
+        return .Err(ae.storage.StorageError.InvalidName)
+    }
+    .Ok(StorageScope {
+        partition: partition
+        top_level_site: top_level_site.clone()
+        origin: origin.clone()
+        bucket: bucket.clone()
+    })
+}
+
+/// Converts the scope into the bucket key `ae.storage` addresses.
+pub fn StorageScope.bucket_key(
+    r#self: StorageScope,
+) -> Result<ae.storage.StorageBucketKey, ae.storage.StorageError> {
+    if r#self.top_level_site.len() == 0 || r#self.origin.len() == 0 || r#self.bucket.len() == 0 {
+        return .Err(ae.storage.StorageError.InvalidName)
+    }
+    .Ok(ae.storage.StorageBucketKey {
+        partition: r#self.partition
+        top_level_site: r#self.top_level_site.clone()
+        origin: r#self.origin.clone()
+        bucket: r#self.bucket.clone()
+    })
+}
+
+/// Encodes UTF-16 code units as little-endian bytes.
+pub fn encode_utf16_le(units: [u16]) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(std.u64.saturating_mul(units.len(), 2))
+    for unit in units {
+        bytes.push_u16_le(unit)
+    }
+    bytes
+}
+
+/// Decodes little-endian UTF-16 bytes, rejecting odd lengths.
+pub fn decode_utf16_le(bytes: [u8]) -> Result<Vec<u16>, str> {
+    if bytes.len() % 2 != 0 {
+        return .Err("UTF-16 byte length is odd")
+    }
+    let units = Vec.with_capacity<u16>(bytes.len() / 2)
+    let index: u64 = 0
+    while index + 1 < bytes.len() {
+        let lo = bytes[index].to_u64()
+        let hi = bytes[index + 1].to_u64()
+        units.push((lo | (hi << 8)).to_u16())
+        index += 2
+    }
+    .Ok(units)
+}
+
+/// One pending scan batch's remaining entries.
+priv struct PendingScan {
+    entries: Vec<ae.ipc.schema.generated.storage.KvEntry>
+}
+
+/// A storage process replacement backed by `ae.storage.StorageService`.
+///
+/// In-memory services use `Partition` buckets; a profile directory uses the
+/// durable `DurableStore` buckets owned by `StorageService`.
+pub struct LocalStorageProcess {
+    priv service: ae.storage.StorageService
+    priv bottle_quota: u64
+    priv generation: u64
+    priv commit_seq: u64
+    priv next_req: u64
+    priv next_tx: u64
+    priv pending_scans: std.BTreeMap<u64, PendingScan>
+}
+
+/// Creates an ephemeral in-process storage service.
+pub fn LocalStorageProcess.in_memory(
+    total_quota: u64,
+    bottle_quota: u64,
+) -> LocalStorageProcess {
+    LocalStorageProcess {
+        service: ae.storage.StorageService.in_memory(total_quota)
+        bottle_quota: bottle_quota
+        generation: 0
+        commit_seq: 0
+        next_req: 1
+        next_tx: 1
+        pending_scans: std.BTreeMap.new<u64, PendingScan>()
+    }
+}
+
+/// Opens a durable profile directory through `StorageService.open`.
+///
+/// # Errors
+/// Returns the storage error when the profile registry or a bucket cannot be
+/// opened.
+pub fn LocalStorageProcess.open(
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Result<LocalStorageProcess, ae.storage.StorageError> needs { std.sys.Fs } {
+    let service = match ae.storage.StorageService.open(profile_dir, total_quota) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(LocalStorageProcess {
+        service: service
+        bottle_quota: bottle_quota
+        generation: 0
+        commit_seq: 0
+        next_req: 1
+        next_tx: 1
+        pending_scans: std.BTreeMap.new<u64, PendingScan>()
+    })
+}
+
+/// Releases the durable registry lock.
+pub fn LocalStorageProcess.close(
+    move r#self: LocalStorageProcess,
+) needs { std.sys.Fs } {
+    r#self.service.close_quiet()
+}
+
+/// Number of times this process has restarted (always 0 in-process).
+pub fn LocalStorageProcess.generation(r#self: LocalStorageProcess) -> u64 {
+    r#self.generation
+}
+
+/// Records a simulated restart so callers can exercise generation loss.
+pub fn LocalStorageProcess.note_restart(mut r#self: LocalStorageProcess) {
+    r#self.generation = std.u64.saturating_add(r#self.generation, 1)
+}
+
+/// Shared quota across all buckets.
+pub fn LocalStorageProcess.total_quota(r#self: LocalStorageProcess) -> u64 {
+    r#self.service.total_quota()
+}
+
+/// Flushes durable buckets and the registry to disk.
+pub fn LocalStorageProcess.sync(
+    mut r#self: LocalStorageProcess,
+) -> Result<(), ae.storage.StorageError> needs { std.sys.Fs } {
+    r#self.service.sync_all()
+}
+
+priv fn LocalStorageProcess.next_req_id(
+    mut r#self: LocalStorageProcess,
+) -> Result<ae.ipc.schema.generated.storage.StorageReqId, ae.storage.StorageError> {
+    let raw = r#self.next_req
+    r#self.next_req = std.u64.saturating_add(raw, 1)
+    if r#self.next_req == 0 {
+        r#self.next_req = 1
+    }
+    match ae.ipc.schema.generated.storage.StorageReqId.new(raw) {
+        .Some(value) => .Ok(value)
+        .None => .Err(ae.storage.StorageError.TooLarge)
+    }
+}
+
+priv fn LocalStorageProcess.next_tx_id(
+    mut r#self: LocalStorageProcess,
+) -> Result<ae.ipc.schema.generated.storage.TxId, ae.storage.StorageError> {
+    let raw = r#self.next_tx
+    r#self.next_tx = std.u64.saturating_add(raw, 1)
+    if r#self.next_tx == 0 {
+        r#self.next_tx = 1
+    }
+    match ae.ipc.schema.generated.storage.TxId.new(raw) {
+        .Some(value) => .Ok(value)
+        .None => .Err(ae.storage.StorageError.TooLarge)
+    }
+}
+
+/// Allocates a fresh non-zero request identifier for a caller.
+pub fn LocalStorageProcess.allocate_request(
+    mut r#self: LocalStorageProcess,
+) -> Result<ae.ipc.schema.generated.storage.StorageReqId, ae.storage.StorageError> {
+    r#self.next_req_id()
+}
+
+/// Allocates a fresh non-zero transaction identifier for a caller.
+pub fn LocalStorageProcess.allocate_tx(
+    mut r#self: LocalStorageProcess,
+) -> Result<ae.ipc.schema.generated.storage.TxId, ae.storage.StorageError> {
+    r#self.next_tx_id()
+}
+
+priv fn storage_code_error(
+    code: ae.ipc.schema.generated.storage.StorageErrorCode,
+    detail: str,
+) -> ae.storage.StorageError {
+    match code {
+        .QuotaExceeded => ae.storage.StorageError.QuotaExceeded { used: 0, quota: 0 }
+        .TransactionAborted => ae.storage.StorageError.Conflict { base: 0, current: 0 }
+        .NotFound => ae.storage.StorageError.UnknownOrigin
+        .PermissionDenied => ae.storage.StorageError.ReadOnly
+        .InvalidArgument => {
+            if detail.contains("too large") || detail.contains("exceeds") {
+                ae.storage.StorageError.TooLarge
+            } else {
+                ae.storage.StorageError.InvalidName
+            }
+        }
+        .IoError => ae.storage.StorageError.Io(detail.clone())
+    }
+}
+
+/// Maps one typed IPC storage error code back to `ae.storage.StorageError`.
+pub fn map_storage_error_code(
+    code: ae.ipc.schema.generated.storage.StorageErrorCode,
+    detail: str,
+) -> ae.storage.StorageError {
+    storage_code_error(code, detail)
+}
+
+priv fn storage_reply_error(
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    error: ae.storage.StorageError,
+) -> ae.ipc.schema.generated.storage.StorageToClient {
+    let code: ae.ipc.schema.generated.storage.StorageErrorCode = match error {
+        .QuotaExceeded { .. } => .QuotaExceeded
+        .Conflict { .. } => .TransactionAborted
+        .ReadOnly => .PermissionDenied
+        .Io(_) => .IoError
+        .UnknownOrigin | .UnknownDatabase | .NotFound | .UnknownStore | .UnknownIndex => .NotFound
+        .TooLarge | .Corrupt | .InvalidName | .InvalidStorageArea | .InvalidPath
+        | .InvalidKeyRange | .InvalidAdvance | .InvalidVersion | .VersionError { .. }
+        | .OutOfScope | .InvalidMode | .TransactionInactive | .DataClone | .Constraint
+        | .NotAFile | .AlreadyExists | .NotEmpty | .Busy | .InvalidStatus => .InvalidArgument
+    }
+    let detail = std.text.show(error)
+    .Failed { req_id: req_id, code: code, detail: detail }
+}
+
+priv fn storage_failed(
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    code: ae.ipc.schema.generated.storage.StorageErrorCode,
+    detail: str,
+) -> ae.ipc.schema.generated.storage.StorageToClient {
+    .Failed { req_id: req_id, code: code, detail: detail.clone() }
+}
+
+priv fn storage_area_for(
+    store: str,
+) -> Result<ae.storage.WebStorageArea, ae.storage.StorageError> {
+    ae.storage.WebStorageArea.local(std.bytes.of_str(store).view_of())
+}
+
+priv fn LocalStorageProcess.bucket_ready(
+    mut r#self: LocalStorageProcess,
+    key: ae.storage.StorageBucketKey,
+) -> Result<ae.storage.StorageBucketKey, ae.storage.StorageError> needs { std.sys.Fs } {
+    r#self.service.ensure_bucket(key.clone(), r#self.bottle_quota)?
+    .Ok(key.clone())
+}
+
+/// Executes one storage protocol request against the local service.
+///
+/// Transport failures are returned as `Err`; typed storage failures are
+/// carried as [`StorageToClient.Failed`] matching the IPC contract.
+pub fn LocalStorageProcess.call(
+    mut r#self: LocalStorageProcess,
+    scope: StorageScope,
+    move msg: ae.ipc.schema.generated.storage.ClientToStorage,
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, ae.storage.StorageError>
+needs { std.sys.Fs } {
+    let key = match scope.bucket_key() {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match msg {
+        .OpenBucket { req_id, name, durability } => {
+            let _ = durability
+            let key = key
+            key.bucket = name.clone()
+            match r#self.bucket_ready(key) {
+                .Ok(_) => {}
+                .Err(error) => return .Ok(storage_reply_error(req_id, error))
+            }
+            let raw = req_id.raw()
+            let bucket_id = match ae.ipc.schema.generated.storage.BucketId.new(raw) {
+                .Some(value) => value
+                .None => return .Ok(storage_failed(req_id, .InvalidArgument, "invalid bucket id"))
+            }
+            let endpoint = match ae.ipc.schema.generated.storage.StoreEndpointHandle.new(raw) {
+                .Some(value) => value
+                .None => return .Ok(storage_failed(req_id, .InvalidArgument, "invalid endpoint handle"))
+            }
+            .Ok(.BucketOpened { req_id: req_id, bucket_id: bucket_id, endpoint: endpoint })
+        }
+        .Get { req_id, kind, store, key: raw_key } => {
+            match kind {
+                .LocalStorage => {}
+                _ => return .Ok(storage_failed(req_id, .InvalidArgument, "unsupported store kind")),
+            }
+            match r#self.get_local(key, req_id, store.clone(), raw_key.clone()) {
+                .Ok(reply) => .Ok(reply)
+                .Err(error) => .Ok(storage_reply_error(req_id, error))
+            }
+        }
+        .Put {
+            req_id,
+            kind,
+            store,
+            key: raw_key,
+            value,
+            blob_pipe,
+            durability,
+        } => {
+            let _ = durability
+            match kind {
+                .LocalStorage => {}
+                _ => return .Ok(storage_failed(req_id, .InvalidArgument, "unsupported store kind")),
+            }
+            if blob_pipe.is_some() {
+                return .Ok(storage_failed(
+                    req_id,
+                    .InvalidArgument,
+                    "blob pipes are not supported by the local storage adapter",
+                ))
+            }
+            if value.len() > ae.ipc.schema.generated.storage.MAX_INLINE_VALUE_BYTES {
+                return .Ok(storage_failed(req_id, .InvalidArgument, "value too large"))
+            }
+            match r#self.put_local(key, req_id, store.clone(), raw_key.clone(), value.clone()) {
+                .Ok(reply) => .Ok(reply)
+                .Err(error) => .Ok(storage_reply_error(req_id, error))
+            }
+        }
+        .Delete { req_id, kind, store, key: raw_key } => {
+            match kind {
+                .LocalStorage => {}
+                _ => return .Ok(storage_failed(req_id, .InvalidArgument, "unsupported store kind")),
+            }
+            match r#self.delete_local(key, req_id, store.clone(), raw_key.clone()) {
+                .Ok(reply) => .Ok(reply)
+                .Err(error) => .Ok(storage_reply_error(req_id, error)),
+            }
+        }
+        .CommitWriteSet { req_id, tx_id, kind, store, ops, durability } => {
+            let _ = tx_id
+            let _ = durability
+            match kind {
+                .LocalStorage => {}
+                _ => return .Ok(storage_failed(req_id, .InvalidArgument, "unsupported store kind")),
+            }
+            if ops.len() > ae.ipc.schema.generated.storage.MAX_WRITE_OPS {
+                return .Ok(storage_failed(req_id, .InvalidArgument, "write set exceeds MAX_WRITE_OPS"))
+            }
+            match r#self.commit_write_set(key, req_id, store.clone(), ops.clone(), durability) {
+                .Ok(reply) => .Ok(reply)
+                .Err(error) => .Ok(storage_reply_error(req_id, error)),
+            }
+        }
+        .Scan { req_id, kind, store, start_key, end_key, credit } => {
+            match kind {
+                .LocalStorage => {}
+                _ => return .Ok(storage_failed(req_id, .InvalidArgument, "unsupported store kind")),
+            }
+            if credit == 0 {
+                return .Ok(storage_failed(req_id, .InvalidArgument, "scan credit must be positive"))
+            }
+            match r#self.scan_local(key, req_id, store.clone(), start_key.clone(), end_key.clone(), credit) {
+                .Ok(reply) => .Ok(reply)
+                .Err(error) => .Ok(storage_reply_error(req_id, error)),
+            }
+        }
+        .GetQuota { req_id } => {
+            match r#self.quota_local(key, req_id) {
+                .Ok(reply) => .Ok(reply)
+                .Err(error) => .Ok(storage_reply_error(req_id, error)),
+            }
+        }
+        .Persist { req_id } => {
+            match r#self.persist_local(key, req_id) {
+                .Ok(reply) => .Ok(reply)
+                .Err(error) => .Ok(storage_reply_error(req_id, error)),
+            }
+        }
+        .Credit { req_id, amount } => {
+            match r#self.credit_local(req_id, amount) {
+                .Ok(reply) => .Ok(reply)
+                .Err(error) => .Ok(storage_reply_error(req_id, error)),
+            }
+        }
+        .Idb { req_id, page, batch } => {
+            let commands = if batch.len() == 0 {
+                Vec.new<ae.storage.Command>()
+            } else {
+                match ae.storage.decode_commands(batch) {
+                    .Ok(value) => value
+                    .Err(error) => return .Ok(storage_reply_error(req_id, error))
+                }
+            }
+            let stepped = r#self.service.idb_step(key, page, commands)
+            let encoded = ae.storage.encode_events(stepped.0)
+            .Ok(.IdbEvents { req_id: req_id, events: encoded, more: stepped.1 })
+        }
+    }
+}
+
+priv fn LocalStorageProcess.get_local(
+    mut r#self: LocalStorageProcess,
+    key: ae.storage.StorageBucketKey,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    store: str,
+    raw_key: Vec<u8>,
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, ae.storage.StorageError>
+needs { std.sys.Fs } {
+    let area = storage_area_for(store)?
+    let units = match decode_utf16_le(raw_key) {
+        .Ok(value) => value
+        .Err(_) => return .Err(ae.storage.StorageError.InvalidName)
+    }
+    let key = r#self.bucket_ready(key)?
+    let snapshot = r#self.service.snapshot(key, r#self.bottle_quota)?
+    let value = snapshot.web_storage_get(area, units.view_of())?
+    match value {
+        .Some(found) => {
+            let bytes = encode_utf16_le(found.view_of())
+            let total_len = bytes.len()
+            .Ok(.Value {
+                req_id: req_id
+                found: true
+                bytes: bytes
+                total_len: total_len
+                blob_pipe: .None
+            })
+        }
+        .None => .Ok(.Value {
+            req_id: req_id
+            found: false
+            bytes: Vec.new<u8>()
+            total_len: 0
+            blob_pipe: .None
+        })
+    }
+}
+
+priv fn LocalStorageProcess.put_local(
+    mut r#self: LocalStorageProcess,
+    key: ae.storage.StorageBucketKey,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    store: str,
+    raw_key: Vec<u8>,
+    value: Vec<u8>,
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, ae.storage.StorageError>
+needs { std.sys.Fs } {
+    let area = storage_area_for(store)?
+    let units_key = match decode_utf16_le(raw_key) {
+        .Ok(value) => value
+        .Err(_) => return .Err(ae.storage.StorageError.InvalidName)
+    }
+    let units_value = match decode_utf16_le(value) {
+        .Ok(value) => value
+        .Err(_) => return .Err(ae.storage.StorageError.InvalidName)
+    }
+    let key = r#self.bucket_ready(key)?
+    let tx = r#self.service.begin(key.clone(), .ReadWrite, r#self.bottle_quota)?
+    let _ = tx.web_storage_set(area, units_key.view_of(), units_value.view_of())?
+    let seq = r#self.service.commit(key, move tx)?
+    r#self.commit_seq = seq
+    .Ok(.Ack { req_id: req_id, commit_seq: seq })
+}
+
+priv fn LocalStorageProcess.delete_local(
+    mut r#self: LocalStorageProcess,
+    key: ae.storage.StorageBucketKey,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    store: str,
+    raw_key: Vec<u8>,
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, ae.storage.StorageError>
+needs { std.sys.Fs } {
+    let area = storage_area_for(store)?
+    let units_key = match decode_utf16_le(raw_key) {
+        .Ok(value) => value
+        .Err(_) => return .Err(ae.storage.StorageError.InvalidName)
+    }
+    let key = r#self.bucket_ready(key)?
+    let tx = r#self.service.begin(key.clone(), .ReadWrite, r#self.bottle_quota)?
+    let _ = tx.web_storage_remove(area, units_key.view_of())?
+    let seq = r#self.service.commit(key, move tx)?
+    r#self.commit_seq = seq
+    .Ok(.Ack { req_id: req_id, commit_seq: seq })
+}
+
+priv fn LocalStorageProcess.commit_write_set(
+    mut r#self: LocalStorageProcess,
+    key: ae.storage.StorageBucketKey,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    store: str,
+    ops: Vec<ae.ipc.schema.generated.storage.WriteOp>,
+    durability: ae.ipc.schema.generated.storage.Durability,
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, ae.storage.StorageError>
+needs { std.sys.Fs } {
+    let area = storage_area_for(store)?
+    let key = r#self.bucket_ready(key)?
+    let tx = r#self.service.begin(key.clone(), .ReadWrite, r#self.bottle_quota)?
+    for op in ops {
+        match op {
+            .PutInline(entry) => {
+                if entry.is_blob {
+                    return .Err(ae.storage.StorageError.InvalidName)
+                }
+                let units_key = match decode_utf16_le(entry.key) {
+                    .Ok(value) => value
+                    .Err(_) => return .Err(ae.storage.StorageError.InvalidName)
+                }
+                let units_value = match decode_utf16_le(entry.value) {
+                    .Ok(value) => value
+                    .Err(_) => return .Err(ae.storage.StorageError.InvalidName)
+                }
+                let _ = tx.web_storage_set(area, units_key.view_of(), units_value.view_of())?
+            }
+            .Delete(raw_key) => {
+                let units_key = match decode_utf16_le(raw_key) {
+                    .Ok(value) => value
+                    .Err(_) => return .Err(ae.storage.StorageError.InvalidName)
+                }
+                let _ = tx.web_storage_remove(area, units_key.view_of())?
+            }
+        }
+    }
+    let seq = r#self.service.commit(key, move tx)?
+    r#self.commit_seq = seq
+    match durability {
+        .Strict => {
+            r#self.service.sync_all()?
+        }
+        _ => {}
+    }
+    .Ok(.Ack { req_id: req_id, commit_seq: seq })
+}
+
+priv fn LocalStorageProcess.scan_local(
+    mut r#self: LocalStorageProcess,
+    key: ae.storage.StorageBucketKey,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    store: str,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    credit: u32,
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, ae.storage.StorageError>
+needs { std.sys.Fs } {
+    let area = storage_area_for(store)?
+    let key = r#self.bucket_ready(key)?
+    let snapshot = r#self.service.snapshot(key, r#self.bottle_quota)?
+    let items = snapshot.web_storage_items(area)?
+    let entries: Vec<ae.ipc.schema.generated.storage.KvEntry> = []
+    for item in items {
+        let key_bytes = encode_utf16_le(item.key.view_of())
+        if start_key.len() != 0 && std.slice.cmp(key_bytes.view_of(), start_key.view_of()) == .Less {
+            continue
+        }
+        if end_key.len() != 0 && std.slice.cmp(key_bytes.view_of(), end_key.view_of()) != .Less {
+            continue
+        }
+        let value_bytes = encode_utf16_le(item.value.view_of())
+        let total_len = value_bytes.len()
+        entries.push(ae.ipc.schema.generated.storage.KvEntry {
+            key: key_bytes
+            value: value_bytes
+            total_len: total_len
+            is_blob: false
+        })
+    }
+    let take = std.num.min(credit.to_u64(), entries.len())
+    let batch: Vec<ae.ipc.schema.generated.storage.KvEntry> = []
+    let rest: Vec<ae.ipc.schema.generated.storage.KvEntry> = []
+    let index: u64 = 0
+    for entry in entries {
+        if index < take {
+            batch.push(entry.clone())
+        } else {
+            rest.push(entry.clone())
+        }
+        index += 1
+    }
+    let done = rest.len() == 0
+    if !done {
+        r#self.pending_scans.insert(req_id.raw(), PendingScan { entries: rest })
+    }
+    .Ok(.ScanBatch { req_id: req_id, entries: batch, done: done })
+}
+
+priv fn LocalStorageProcess.credit_local(
+    mut r#self: LocalStorageProcess,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    amount: u64,
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, ae.storage.StorageError> {
+    let pending = match r#self.pending_scans.remove(req_id.raw()) {
+        .Some(value) => value
+        .None => return .Err(ae.storage.StorageError.NotFound)
+    }
+    let take = std.num.min(amount, pending.entries.len())
+    let batch: Vec<ae.ipc.schema.generated.storage.KvEntry> = []
+    let rest: Vec<ae.ipc.schema.generated.storage.KvEntry> = []
+    let index: u64 = 0
+    for entry in pending.entries {
+        if index < take {
+            batch.push(entry.clone())
+        } else {
+            rest.push(entry.clone())
+        }
+        index += 1
+    }
+    let done = rest.len() == 0
+    if !done {
+        r#self.pending_scans.insert(req_id.raw(), PendingScan { entries: rest })
+    }
+    .Ok(.ScanBatch { req_id: req_id, entries: batch, done: done })
+}
+
+priv fn LocalStorageProcess.quota_local(
+    mut r#self: LocalStorageProcess,
+    key: ae.storage.StorageBucketKey,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, ae.storage.StorageError>
+needs { std.sys.Fs } {
+    let key = r#self.bucket_ready(key)?
+    let estimate = r#self.service.estimate(key.clone())?
+    let persisted = r#self.service.is_persisted(key)?
+    .Ok(.Quota {
+        req_id: req_id
+        info: ae.ipc.schema.generated.storage.QuotaInfo {
+            usage_bytes: estimate.usage
+            quota_bytes: estimate.quota
+            persisted: persisted
+        }
+    })
+}
+
+priv fn LocalStorageProcess.persist_local(
+    mut r#self: LocalStorageProcess,
+    key: ae.storage.StorageBucketKey,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, ae.storage.StorageError>
+needs { std.sys.Fs } {
+    let key = r#self.bucket_ready(key)?
+    let _ = r#self.service.persist(key.clone())?
+    let estimate = r#self.service.estimate(key.clone())?
+    .Ok(.Quota {
+        req_id: req_id
+        info: ae.ipc.schema.generated.storage.QuotaInfo {
+            usage_bytes: estimate.usage
+            quota_bytes: estimate.quota
+            persisted: true
+        }
+    })
+}
+
+/// Exchanges one encoded IndexedDB command batch with the local server.
+///
+/// Returns `(generation, event_batches)`, matching the shape consumed by
+/// [`DatabaseThread`].
+pub fn LocalStorageProcess.idb_exchange(
+    mut r#self: LocalStorageProcess,
+    key: ae.storage.StorageBucketKey,
+    page: u64,
+    commands: Vec<u8>,
+) -> Result<(u64, Vec<Vec<u8>>), ae.storage.StorageError> needs { std.sys.Fs } {
+    let decoded = if commands.len() == 0 {
+        Vec.new<ae.storage.Command>()
+    } else {
+        ae.storage.decode_commands(commands)?
+    }
+    let events = r#self.service.idb(key, page, decoded)
+    let encoded = ae.storage.encode_events(events)
+    let batches: Vec<Vec<u8>> = []
+    batches.push(encoded)
+    .Ok((r#self.generation, batches))
+}
+
+/// Locates `ae-storage-proc` from `AE_STORAGE_PROC_BIN` or next to/above the
+/// current executable.
+///
+/// # Errors
+/// Returns [`EmbedError.Response`] when no such file is found.
+pub fn storage_process_binary() -> Result<str, EmbedError> needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    match std.sys.Env.var_non_empty(STORAGE_PROC_BIN_ENV) {
+        .Some(path) => {
+            if std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => false } {
+                return .Ok(path)
+            }
+            return .Err(EmbedError.Response(
+                "$STORAGE_PROC_BIN_ENV does not point to a file: $path",
+            ))
+        }
+        .None => {}
+    }
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(bytes) => bytes
+        .None => {
+            return .Err(EmbedError.Response("current_exe failed: argv0 unavailable"))
+        }
+    }
+    let exe = argv0.to_str() catch {
+        _ => {
+            return .Err(EmbedError.Response("current_exe failed: argv0 is not utf-8"))
+        }
+    }
+    let parent_opt: Option<str> = match try std.path.parent(exe) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+    loop {
+        let ancestor = match parent_opt {
+            .Some(value) => value
+            .None => break
+        }
+        let direct = std.path.join(ancestor.clone(), STORAGE_PROC_BIN_NAME)
+        if std.sys.Fs.exists(direct.clone()) catch { std.sys.IoError { .. } => false } {
+            return .Ok(direct)
+        }
+        let debug_candidate = std.path.join(
+            std.path.join(ancestor.clone(), "target/debug"),
+            STORAGE_PROC_BIN_NAME,
+        )
+        if std.sys.Fs.exists(debug_candidate.clone()) catch { std.sys.IoError { .. } => false } {
+            return .Ok(debug_candidate)
+        }
+        parent_opt = match try std.path.parent(ancestor.clone()) {
+            .Ok(value) => .Some(value)
+            .Err(_) => .None
+        }
+    }
+    .Err(EmbedError.Response(
+        "ae-storage-proc binary not found; run `cargo build -p ae-kernel --bin ae-storage-proc` first",
+    ))
+}
+
+// ----- unit tests -----------------------------------------------------------
+
+priv const STORAGE_TEST_QUOTA: u64 = 16 * 1024 * 1024
+priv const STORAGE_TEST_BOTTLE: u64 = 4 * 1024 * 1024
+
+priv fn storage_test_scope() -> StorageScope {
+    StorageScope {
+        partition: ae.base.StoragePartitionId.new(1)
+        top_level_site: "https://example.test"
+        origin: "https://example.test"
+        bucket: "default"
+    }
+}
+
+priv fn storage_test_units(value: str) -> Vec<u8> {
+    encode_utf16_le(std.utf16.utf8_to_utf16(value).view_of())
+}
+
+test "local_storage_process_round_trips_utf16_and_quota_across_reopen" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ae-embed-storage")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let scope = {
+            let process = LocalStorageProcess.open(
+                dir.path(),
+                STORAGE_TEST_QUOTA,
+                STORAGE_TEST_BOTTLE,
+            )?
+            defer LocalStorageProcess.close(move process)
+            let scope = storage_test_scope()
+            let put_req = process.allocate_request()?
+            let put = process.call(scope.clone(), .Put {
+                req_id: put_req
+                kind: .LocalStorage
+                store: "origin"
+                key: storage_test_units("theme")
+                value: storage_test_units("da😀rk")
+                blob_pipe: .None
+                durability: .Relaxed
+            })?
+            match put {
+                .Ack { req_id, .. } => assert req_id == put_req
+                _ => assert false
+            }
+            let get_req = process.allocate_request()?
+            let got = process.call(scope.clone(), .Get {
+                req_id: get_req
+                kind: .LocalStorage
+                store: "origin"
+                key: storage_test_units("theme")
+            })?
+            match got {
+                .Value { found, bytes, total_len, blob_pipe } => {
+                    assert found
+                    assert total_len == bytes.len()
+                    assert blob_pipe.is_none()
+                    let decoded = match decode_utf16_le(bytes) {
+                        .Ok(value) => value
+                        .Err(_) => {
+                            assert false
+                            Vec.new<u16>()
+                        }
+                    }
+                    assert decoded == std.utf16.utf8_to_utf16("da😀rk")
+                }
+                _ => assert false
+            }
+            let quota_req = process.allocate_request()?
+            match process.call(scope.clone(), .GetQuota { req_id: quota_req })? {
+                .Quota { info, .. } => {
+                    assert info.quota_bytes == STORAGE_TEST_QUOTA
+                    assert info.usage_bytes > 0
+                    assert !info.persisted
+                }
+                _ => assert false
+            }
+            let persist_req = process.allocate_request()?
+            match process.call(scope.clone(), .Persist { req_id: persist_req })? {
+                .Quota { info, .. } => assert info.persisted
+                _ => assert false
+            }
+            process.sync()?
+            scope
+        }
+
+        let reopened = LocalStorageProcess.open(
+            dir.path(),
+            STORAGE_TEST_QUOTA,
+            STORAGE_TEST_BOTTLE,
+        )?
+        defer LocalStorageProcess.close(move reopened)
+        let get_req2 = reopened.allocate_request()?
+        let got2 = reopened.call(scope.clone(), .Get {
+            req_id: get_req2
+            kind: .LocalStorage
+            store: "origin"
+            key: storage_test_units("theme")
+        })?
+        match got2 {
+            .Value { found, bytes, .. } => {
+                assert found
+                match decode_utf16_le(bytes) {
+                    .Ok(value) => assert value == std.utf16.utf8_to_utf16("da😀rk")
+                    .Err(_) => assert false
+                }
+            }
+            _ => assert false
+        }
+        let quota_req2 = reopened.allocate_request()?
+        match reopened.call(scope, .GetQuota { req_id: quota_req2 })? {
+            .Quota { info, .. } => assert info.persisted
+            _ => assert false
+        }
+    }
+}
+
+test "local_storage_process_scan_credits_and_delete_write_set" {
+    provide { std.sys.Host } {
+        let process = LocalStorageProcess.in_memory(
+            STORAGE_TEST_QUOTA,
+            STORAGE_TEST_BOTTLE,
+        )
+        defer LocalStorageProcess.close(move process)
+        let scope = storage_test_scope()
+        let write = process.call(scope.clone(), .CommitWriteSet {
+            req_id: process.allocate_request()?
+            tx_id: process.allocate_tx()?
+            kind: .LocalStorage
+            store: "origin"
+            ops: [
+                .PutInline(ae.ipc.schema.generated.storage.KvEntry {
+                    key: storage_test_units("a")
+                    value: storage_test_units("1")
+                    total_len: 2
+                    is_blob: false
+                })
+                .PutInline(ae.ipc.schema.generated.storage.KvEntry {
+                    key: storage_test_units("b")
+                    value: storage_test_units("2")
+                    total_len: 2
+                    is_blob: false
+                })
+            ]
+            durability: .Relaxed
+        })?
+        match write {
+            .Ack { .. } => {}
+            _ => assert false
+        }
+        let scan_req = process.allocate_request()?
+        let first = process.call(scope.clone(), .Scan {
+            req_id: scan_req
+            kind: .LocalStorage
+            store: "origin"
+            start_key: Vec.new<u8>()
+            end_key: Vec.new<u8>()
+            credit: 1
+        })?
+        match first {
+            .ScanBatch { entries, done, .. } => {
+                assert entries.len() == 1
+                assert !done
+            }
+            _ => assert false
+        }
+        let rest = process.call(scope.clone(), .Credit {
+            req_id: scan_req
+            amount: 1
+        })?
+        match rest {
+            .ScanBatch { entries, done, .. } => {
+                assert entries.len() == 1
+                assert done
+            }
+            _ => assert false
+        }
+        let delete_req = process.allocate_request()?
+        match process.call(scope.clone(), .Delete {
+            req_id: delete_req
+            kind: .LocalStorage
+            store: "origin"
+            key: storage_test_units("a")
+        })? {
+            .Ack { .. } => {}
+            _ => assert false
+        }
+        let get_req = process.allocate_request()?
+        match process.call(scope, .Get {
+            req_id: get_req
+            kind: .LocalStorage
+            store: "origin"
+            key: storage_test_units("a")
+        })? {
+            .Value { found, .. } => assert !found
+            _ => assert false
+        }
+    }
+}
+
+test "local_storage_process_indexeddb_batch_open_put_get" {
+    provide { std.sys.Host } {
+        let process = LocalStorageProcess.in_memory(
+            STORAGE_TEST_QUOTA,
+            STORAGE_TEST_BOTTLE,
+        )
+        defer LocalStorageProcess.close(move process)
+        let key = match storage_test_scope().bucket_key() {
+            .Ok(value) => value
+            .Err(_) => ae.storage.StorageBucketKey {
+                partition: ae.base.StoragePartitionId.new(1)
+                top_level_site: "https://example.test"
+                origin: "https://example.test"
+                bucket: "default"
+            }
+        }
+        let name = std.utf16.utf8_to_utf16("app")
+        let open_cmd = ae.storage.Command.Open {
+            request: 1
+            connection: 1
+            upgrade: 2
+            name: name.clone()
+            version: .Some(1)
+        }
+        let encoded = ae.storage.encode_commands([open_cmd])
+        let (generation, batches) = process.idb_exchange(key.clone(), 1, encoded)?
+        assert generation == 0
+        let events: Vec<ae.storage.Event> = []
+        for batch in batches {
+            for event in ae.storage.decode_events(batch)? {
+                events.push(event.clone())
+            }
+        }
+        let upgrade = false
+        for event in events {
+            match event {
+                .UpgradeNeeded { request, .. } => {
+                    if request == 1 {
+                        upgrade = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert upgrade
+        process.note_restart()
+        assert process.generation() == 1
+    }
+}
