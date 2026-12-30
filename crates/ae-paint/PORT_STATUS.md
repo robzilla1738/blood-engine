@@ -277,3 +277,18 @@ Implemented in `builder/text.blood`, `lower.blood`, and tests:
   - Text-shadow lowering is implemented for glyph/mask and outline runs plus
     decoration quads; rotated/blurred shadows go through the raster layer blur
     path, not a paint-time shadow cache.
+
+## T214 nested scrollport paint translation (source target `80d9660b`)
+
+`Recorder.walk` applies the `Fragment.scrollport` offset to a box's descendant
+`PropertyContext.transform` as a negative translation clamped to the element's
+scrollable overflow on `overflow-x`/`overflow-y` (`auto`/`scroll`/`hidden`);
+the box's own background and the overflow clip stay in the unscrolled
+padding-box space. This restores pixel shifting for nested scrollports such as
+`r03_renderer`'s `Element.scrollTop` test.
+
+Remaining gaps (exact): no scrollbar painting, no wheel/pointer scroll
+interaction (hit testing does not consume scroll offsets), the offset is applied
+through the transform property tree rather than a dedicated scroll property
+node, and nested scroll offsets are supplied only by the runtime's cloned
+document carrier attributes.

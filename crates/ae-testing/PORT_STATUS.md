@@ -39,7 +39,7 @@ suites are represented except the exact gaps listed below.
 | `src/replay.rs` | `replay.blood`, `replay_tests.blood` | Complete recorded corpus parser, base64 decode, loopback replay HTTP/1.1 server with persistent connections and deterministic 404; 4 tests. |
 | `src/idlharness.rs` | `idlharness.blood` | Schema/2 + `fuel` + `run_file_with_fuel`; upstream `AstCache` (`PARSER_LIBRARY`, `JSON_CHUNK`, per-run cached `WebIDL2.parse` AST JSON, sorted chunked JSON suffix with `toJSON`/`subtype` revival and `WebIDL2.parse` shadowing) ported and tested. |
 | `src/bin/*.rs` | `bin/*.blood` + `bin/*_tests.blood` | `html5lib_runner` (+2 tests, receipt emission, `.test` filtering), `wast_runner` (+2), `test262_runner` (receipt emission + corpus revision probe), `jit_diff` (+1), `wpt_dom_runner` (`--fuel`, `--wptserve-*` flags parse/validation, receipt emission, +1 flag test), `wpt_wasm_runner`/`perf_harness`/`repeatability_runner` (receipt emission), `wpt_idlharness_runner` (3 tests), `perf_lab` (schema/2 gates, negative controls, Chrome config/flags, lab receipt/JSON, all 7 upstream tests + legacy scaling test), `js_micro` (manifest loader, Aux Realm samples, Chrome JIT/JITless invocation, stats/scaling/checksums, receipt JSON and summary; 4 tests), `wpt_reftest_runner` (mismatch inequality/mixed references, Chrome oracle capture/eval/columns, URL encoding/pin parsing, 800x600 viewport clipping, v2 sidecar receipt with columns; 30 tests matching Rust), `replay_bench` (measure/serve runner over ReplayCorpus/ReplayServer/render_url with phase trace and receipt), `raster_bench` (oracle-only real benchmark; fast/SIMD configs remain a gap). |
-| `tests/*.rs` | `*_tests.blood` | Integration tests ported/adapted: `wpt_dom_smoke` 3 (counted in `wpt_dom`), `wpt_wasm_smoke` 2, `wasm_ae_executor` 27, `sandbox_renderer` 4 (all four upstream tests: spare-pool launch, cross-site frame/process topology, 5120x2880 first frame, and decoder SHM/crash recovery via `DecoderService`), `r03_renderer` 5 (4 pass: golden byte parity, CSSOM/adopted sheets plus `srcdoc` iframe, >256 KiB HTML with brokered fonts, cross-site font parity; 1 honest `@skip` for element `scrollTop`), `selectors_live` 1, `replay_render` 1 (adapted to the phases the arena HTTP client traces). |
+| `tests/*.rs` | `*_tests.blood` | Integration tests ported/adapted: `wpt_dom_smoke` 3 (counted in `wpt_dom`), `wpt_wasm_smoke` 2, `wasm_ae_executor` 27, `sandbox_renderer` 4 (all four upstream tests: spare-pool launch, cross-site frame/process topology, 5120x2880 first frame, and decoder SHM/crash recovery via `DecoderService`), `r03_renderer` 5 (all 5 pass: golden byte parity, CSSOM/adopted sheets plus `srcdoc` iframe, >256 KiB HTML with brokered fonts, cross-site font parity, and element `scrollTop` repaint through js-vm scroll state, runtime carrier attributes, layout fragment scroll offset, and paint translation), `selectors_live` 1, `replay_render` 1 (adapted to the phases the arena HTTP client traces). |
 
 ## Fixtures
 
@@ -114,11 +114,11 @@ on an untracked `.corpora` checkout:
 ## Exact remaining gaps vs upstream `80d9660b`
 
 Test count: upstream Rust reference 363 `#[test]` functions; Blood 369 picked /
-368 passed / 1 skipped (`r03_renderer` element `scrollTop`). Blood keeps 10
+369 passed (`r03_renderer` element `scrollTop` now active). Blood keeps 10
 adaptation/legacy tests beyond the upstream list (memory legacy tests, perf_lab
 legacy scaling test, test262_vm module-source test, wpt_dom_runner wptserve flag
 test, idlharness AST-cache suffix test, startup legacy cold/spare tests).
-Remaining unported or skipped Rust test functions (5):
+Remaining unported or skipped Rust test functions (4):
 
 1. **`src/memory.rs` browser/Chrome tests (4 of 16):**
    `two_tab_browser_content_is_visible_in_tree_pss`,
@@ -130,16 +130,12 @@ Remaining unported or skipped Rust test functions (5):
    tests pass (15 Blood tests with preserved legacy tests). `ChromeConfig`,
    `locate_workspace_binary`, `measure_aux_tabs`, and `measure_chrome_tabs` are
    present as honest helpers.
-   In addition, `r03_renderer`'s `element_scroll_top_changes_pixels_in_child_renderer`
-   stays `@skip` behind the Blood runtime/layout scrollTop gap (see item 2).
-2. **`tests/r03_renderer.rs` remaining 1 test:** `element_scroll_top_changes_pixels_in_child_renderer`
-   is `@skip` because Blood `ae-js-vm`'s `Element.scrollTop` getter/setter is a
-   no-op and `ae-layout` has no nested-scrollport element scroll offset; the
-   other 4 tests pass through the kernel in-process renderer model
-   (`IsolatedSession.load_in_frame`/`eval_in_frame`/`attach_font_bundle`,
-   brokered `AEFB` font materialization, real `ae-page` render + `ae-runtime`
-   script/layout). `tests/sandbox_renderer.rs` 5120x2880 first frame and
-   decoder-role crash recovery are now active and passing.
+2. **`tests/r03_renderer.rs`:** all 5 tests are active and passing, including
+   `element_scroll_top_changes_pixels_in_child_renderer` (Blood `Element.scrollTop`
+   clamps/sets scroll state, the runtime mirrors offsets onto the cloned render
+   document, layout attaches the offset to `Fragment.scrollport`, and paint emits the
+   scrollport translation). `tests/sandbox_renderer.rs` 5120x2880 first frame and
+   decoder-role crash recovery are active and passing.
 3. **`src/bin/raster_bench.rs` fast-config parity:** `raster_bench` runs the
    oracle scene benchmark and writes real evidence, but fast/SIMD/format/thread
    configurations, per-config peak-RSS subprocess isolation, and fast
@@ -173,8 +169,14 @@ Remaining unported or skipped Rust test functions (5):
 - `cd worktrees/T207/blood-engine`
 - `blood check` — ok (workspace)
 - `blood check crates/ae-testing` — ok
-- `blood test crates/ae-testing` — 369 picked / 368 passed / 0 failed /
-  1 skipped / 0 refused (upstream Rust reference: 363 test functions; 10 Blood
-  adaptation/legacy extras; 5 upstream test functions remain in gaps above)
+- `blood test crates/ae-testing` — 369 picked / 369 passed / 0 failed /
+  0 skipped / 0 refused (upstream Rust reference: 363 test functions; 10 Blood
+  adaptation/legacy extras; 4 upstream test functions remain in gaps above)
+- WPT reftest runner (`rel=mismatch` support) on the pinned css-color corpus:
+  Blood 321/321 pass (including `t31-color-text-a.xht`, comparison kind
+  `mismatch`, 1570 differing pixels / max channel delta 128 against its
+  mismatch reference); Rust evidence at `80d9660b` recorded 318/321 with
+  `t31-color-text-a.xht` skipped. Targeted and full-suite receipts are saved
+  under `parity-runs/blood-wpt-t214/`.
 - `blood lint crates/ae-testing` — no lint errors; new code only retains the
   existing `unwired_export` baseline warnings for tested public helpers
