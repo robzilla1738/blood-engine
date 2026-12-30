@@ -108,13 +108,16 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   to D65 (the media white point `wtpt` no longer replaces the fixed D50 PCS
   illuminant, matching upstream `13dcf9ac2`). WebP `ICCP` extraction is
   supported; BMP/ICO/GIF/AVIF/JXL return `Ok(None)`.
-- **Brotli:** `decompress_brotli(input, max_out)` parses the RFC 7932 window
-  header and meta-block framing, decompresses uncompressed meta-blocks with an
-  incremental output cap (`OversizedOutput`), rejects empty input with
-  `Truncated`, and rejects malformed/truncated streams. Compressed
-  (Huffman/context-modeled) and metadata meta-blocks fail closed with typed
-  `Unsupported`; this is a partial clean-room decoder, not a full Brotli
-  implementation.
+- **Brotli:** `decompress_brotli(input, max_out)` is a full clean-room RFC 7932
+  decoder: standard window headers and the large-window extension, metadata
+  meta-blocks (skipped), uncompressed meta-blocks, and compressed meta-blocks
+  with block types/counts/lengths, all four literal context modes and context
+  maps (including inverse move-to-front), complex and simple Huffman trees,
+  distance ring buffer/short/direct/prefix codes, insert-and-copy commands, and
+  static dictionary words with all 121 RFC 7932 transforms over the embedded
+  122,784-byte dictionary. Output is capped incrementally at `max_out`
+  (`OversizedOutput`); empty input returns `Truncated`; malformed or truncated
+  bitstreams return typed `Truncated`/`Invalid` errors.
 - **AVIF / JPEG XL:** recognized by signature/brand (`is_avif`/`is_jxl`),
   validated for ISO BMFF top-level box bounds (`Truncated` / `Malformed` for a
   broken box chain), and rejected with typed `Unsupported` on decode,
@@ -130,9 +133,11 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
 
 ## Tests
 
-- 101 tests: all 66 prior tests are preserved and pass, plus upstream
-  `80d9660b` ported coverage and new fixture tests: BMP bottom-up/top-down
-  24-bit, 8-bit palette, 32-bit BITFIELDS, malformed/unsupported headers; ICO
+- 108 tests: the prior 103 tests are preserved and pass (the Brotli
+  compressed-meta-block fail-closed test now asserts successful decompression),
+  plus new Brotli coverage and upstream `80d9660b` ported coverage: BMP
+  bottom-up/top-down 24-bit, 8-bit palette, 32-bit BITFIELDS,
+  malformed/unsupported headers; ICO
   PNG payload preference, 32-bit alpha and 24-bit AND mask, CUR kind, bad
   directory; CMYK JPEG fixture and conversion samples, stored-arrangement
   round-trip for orientation 1-8; WebP oriented/ICC fixtures and BMP/ICO
@@ -144,7 +149,9 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   AVIF/JXL; unified `decode_animation` for GIF (including embedded WPT
   reset-no-GCE), WebP still/animated, APNG, stills, unknown formats, blend and
   canvas helpers, animation budget; palette-less GIF and local-palette/no-global
-  GIF; Brotli empty/uncompressed/bounds/truncated and compressed fail-closed;
+  GIF; Brotli empty/uncompressed/bounds/truncated, compressed meta-blocks,
+  window sizes 10-24, large-window headers, metadata meta-blocks, static
+  dictionary words and all 121 dictionary transforms, random malformed inputs;
   ICC D50 PCS sRGB green mapping.
 - Fixtures are embedded hex or built in tests; no external files are read. The
   WPT `reset-no-gce.gif` bytes are embedded inline.
@@ -155,8 +162,5 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   gain-map extraction, and Exif/ICC extraction from those containers are not
   implemented; containers are sniffed, box-validated, and fail closed with
   typed `Unsupported`/`Ok(None)`.
-- Brotli decompression only handles RFC 7932 uncompressed meta-blocks; Huffman/
-  context-modeled compressed meta-blocks and metadata meta-blocks return typed
-  `Unsupported`. WOFF 2.0 reconstruction is outside this crate.
 - PNG 16-bit sample scaling keeps the high byte rather than upstream's
   rounded `v * 255 / 65535` scaling (existing Blood behavior preserved).
