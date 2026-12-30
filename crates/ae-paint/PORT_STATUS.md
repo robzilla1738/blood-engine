@@ -6,9 +6,10 @@ Blood 0.0.26 edition of the Rust crate `crates/ae-paint`
 - Paint property trees, cached display lists, hit testing, box
   decoration/effects/text lowering to `ae.raster` scenes, and paint diagnostics
   for unsupported border/radius/SVG/gradient forms.
-- 117 tests (110 ported reference tests plus 7 R15 completeness tests for
-  blend modes, clip-path shapes/geometry boxes, drop-shadow, bevel borders,
-  and border-image 9-slice).
+- 126 tests (110 ported reference tests plus R15 completeness tests for
+  blend modes, clip-path shapes/round radii/SVG arcs, drop-shadow, group
+  masks, filter lists, backdrop-filter, bevel borders, and border-image
+  9-slice/repeat/outset/shorthand).
 - GPU paths use the `ae-gpu` portable HAL: the package grants
   `allow_ffi: true` on `ae-gpu`, and tests provide `ae.gpu.MetalFfi` and
   `ae.gpu.VulkanFfi`. The live GPU parity test
@@ -37,21 +38,48 @@ Blood 0.0.26 edition of the Rust crate `crates/ae-paint`
   `border-image-width` (auto/number/percentage/length), stretch repeat, and
   replaces normal border painting when it resolves.
 
+### R15 paint-completeness port — second slice (T176)
+
+- Group masks: `mask-image`/`-webkit-mask-image` (URL images and two-stop
+  `linear-gradient()` layers), multiple layers, `mask-mode: alpha|luminance`,
+  `mask-composite` add/subtract/intersect/exclude, `mask-origin`, `mask-clip`
+  including `no-clip` opaque fast path, and `mask-size`/`mask-position`/
+  `mask-repeat` placement. Masks lower through `EffectTree`'s mask table to
+  `BeginAlphaMask`/mask `Image`/`EndAlphaMask` wrapping the effect layer.
+- Filter lists parse and lower in declaration order into chained effect nodes:
+  `blur`, `invert`, `grayscale`, `sepia`, `hue-rotate`, `brightness`,
+  `contrast`, `saturate`, `opacity`, `drop-shadow`; `url(#...)` entries are
+  counted in `unsupported_filters` and omitted without dropping paint.
+- `backdrop-filter` resolves to an ordered `LayerFilter` chain and emits a
+  `DisplayItemKind.BackdropFilter`/`DisplayCommand.BackdropFilter` above the
+  box background.
+- `clip-path` `inset()`/`xywh()`/`rect()` support `round` radii (including
+  elliptical `h / v` forms and overlap reduction) via cubic corner paths;
+  `path()` supports SVG `A/a` elliptical arcs and smooth `S/s`, `T/t` curves.
+- `border-image` supports `border-image-repeat` iterations for repeat/round/
+  space/stretch, `border-image-outset` lengths/numbers, basic `border-image`
+  shorthand resolution, and `linear-gradient()` sources.
+- Unsupported values now follow the R15 tolerant policy: counted honestly
+  (`unsupported_transforms`, `unsupported_filters`, `unsupported_blend_modes`,
+  `unsupported_backdrop_filters`, `unsupported_overflow_clips`,
+  `unsupported_border_radii`) and never suppress the box or its subtree.
+  `overflow` clips now inset to the padding box when borders are present.
+
 ### R15 remaining gaps
 
-- CSS `mask-image`/`mask-mode`/`mask-composite`/`mask-clip`/`mask-origin`
-  group masks and `backdrop-filter` are not ported.
-- Filter lists (multiple filter functions) remain rejected; only single
-  `blur`/`invert`/`grayscale`/`drop-shadow` functions are accepted.
-- `clip-path` `round()` radii (inset/xywh/rect) return an unsupported clip;
-  `path()` lacks SVG arc and smooth S/T commands; SVG filter primitives
-  (`url(#...)`) are not implemented.
-- `border-image-repeat` only stretches; repeat/round/space, gradient sources,
-  `border-image-outset`, and the `border-image` shorthand are not ported.
-- Unsupported paint values still follow the pre-R15 suppression policy
-  (suppress own/subtree) rather than R15's "count and never drop" guarantee.
+- SVG filter primitives from `filter: url(#id)` / `backdrop-filter: url(#id)`
+  are not evaluated; the reference is counted as unsupported and paint stays
+  tolerant. `-webkit-backdrop-filter` alias is not parsed here until the style
+  registry exposes it.
+- `mask` shorthand layout tokens and radial/conic gradient mask sources are
+  not resolved; mask sources are URL images and linear gradients.
+- `clip-path` S/T/arc math approximates arcs with cubic Béziers, and complex
+  per-side elliptical overflow radii remain counted as unsupported.
+- `border-image` supports linear-gradient sources only (not radial/conic),
+  and the shorthand parser covers source/slice/width/outset/repeat forms but
+  not the full CSS grammar.
 - No full WPT paint conformance suite; tests are ported reference fixtures and
-  R15 coverage units.
+  R15/T176 coverage units.
 
 - Unsupported paint features fail explicitly through `PaintError.Unsupported`
   or builder diagnostic counters (`unsupported_border_styles`,
@@ -67,7 +95,7 @@ Blood 0.0.26 edition of the Rust crate `crates/ae-paint`
 ## Verification
 
 - `blood check crates/ae-paint` — ok
-- `blood test crates/ae-paint` — 117 picked / 117 passed / 0 failed on macOS
-  (108 runnable on non-macOS because the live GPU parity test is macOS-gated)
+- `blood test crates/ae-paint crates/ae-raster` — 211 combined picked / 211 passed / 0 failed
+  (T176; `blood lint` reports no warnings/errors)
 - T141 x86_64 Ubuntu 24.04 + Mesa lavapipe combined run
   (`ae-shader`/`ae-gpu`/`ae-paint`/`ae-raster`) passed 199/199 picked tests.

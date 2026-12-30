@@ -46,20 +46,29 @@ Blood edition of the Rust crate `crates/ae-raster`, namespace `ae.raster`.
 - Hybrid GPU path returns explicit `RasterError.Unsupported` for blend and
   clip layers (no offscreen blend/clip pipeline yet).
 
+### R15 second slice (T176)
+
+- `DisplayCommand.BeginAlphaMask`/`EndAlphaMask` compose an alpha mask layer
+  onto the underlying layer with `DestinationIn` scaling and stack validation.
+- `DisplayCommand.BackdropFilter { rect, mask, filters, clip }` reads the
+  backdrop through every open layer, applies ordered filter chains, and writes
+  the filtered backdrop back with analytic rect or path-mask coverage.
+- `LayerFilter` adds `Brightness`, `Contrast`, `Saturate`, `Sepia`,
+  `HueRotate`, and `Opacity`; `color.blood` implements the matching
+  gamma-encoded sRGB color-matrix helpers.
+
 ### R15 remaining gaps
 
-- `BeginAlphaMask`/`EndAlphaMask` (CSS `mask-image` group masks) and
-  backdrop-filter layer composition are not ported.
-- Layer filter lists beyond invert/grayscale/blur/drop-shadow (sepia,
-  hue-rotate, brightness, contrast, saturate, opacity) are not ported.
-- Rounded clip layers, SVG filter primitives, fast tiled rasterizer, R16 3D
-  projected images, and R17 SVG work remain outside this pass.
+- SVG filter primitives, fast tiled rasterizer, rounded clip layers beyond
+  analytic paths, R16 3D projected images, and R17 SVG work remain outside
+  this pass. Hybrid GPU execution returns explicit `RasterError.Unsupported`
+  for backdrop and alpha-mask layers (no offscreen pipeline yet).
 
 ## Verification
 
 - `blood check crates/ae-raster` — ok
-- `blood test crates/ae-raster` — 146 picked / 146 passed / 0 failed
-  (134 before T169; 6 new R15 blend/drop-shadow/clip-layer test declarations)
+- `blood test crates/ae-paint crates/ae-raster` — 211 combined picked / 211 passed / 0 failed
+  (T176 includes alpha-mask, backdrop-filter, and per-pixel filter raster tests)
 - `blood lint crates/ae-raster` — 0 findings
 - T141 x86_64 Ubuntu 24.04 + Mesa lavapipe verification ran `ae-raster` in the
   combined `ae-shader`/`ae-gpu`/`ae-paint`/`ae-raster` suite (199 picked / 199
