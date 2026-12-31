@@ -231,3 +231,10 @@ including its R15/R16/R17/R19 suites.
   placed in `ae-testing` (owned by T214); compact-format/SIMD/tile options are
   exposed through `FastRasterOptions` in `ae-raster` for future bench wiring.
 - **GPU projected images / SVG fast paths** remain as described above.
+
+## T231 analytic SVG coverage helper
+
+- Added `svg_surface_coverage_rows` in `svg.blood` over the R19 fixed-point
+  analytic path coverage, so `ae-paint` SVG surfaces get exact fill-edge
+  antialiasing without duplicating the rasterizer. Existing scalar/GPU/tiling
+  gaps remain as listed above.

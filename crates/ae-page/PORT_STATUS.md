@@ -4,7 +4,7 @@ This package is the Blood 0.0.26 edition of Rust `crates/ae-page` (commit
 `80d9660b`), namespace `ae.page`, package `ae-page` version `0.1.0`. It
 implements the crate's public API and behavior over the current Blood
 dependencies without stubs or `unsafe`. All 98 Rust test names are present;
-70 Rust tests pass unchanged in intent, 28 are skipped with explicit dependency
+73 Rust tests pass unchanged in intent, 25 are skipped with explicit dependency
 gaps below, 13 adapted tests cover Blood-specific harness/bridge behavior, four
 T212 Blood-only tests cover color-glyph palette rules/mixes, COLR/SVG/bitmap
 lowering, paint-command lowering, and synthetic bold/oblique, and two T234
@@ -84,9 +84,6 @@ here with the missing Blood dependency behavior:
 | `cloned_edges_count_in_shrink_to_fit_widths` | Same `box-decoration-break: clone` gap. |
 | `combobox_select_renders_only_selected_option_not_all_options` | Blood `ae-layout` paints every `<option>` rather than only the selected option. |
 | `css_mask_image_collects_and_masks_background` | Blood `ae-paint` has no CSS `mask-image` application. |
-| `inline_svg_paths_shapes_use_and_linear_gradient_paint` | Blood `ae-layout` SVG layout supports only `<rect>`/text; `<path>`, `<use>`, `<symbol>`, `<line>`, gradients unsupported. |
-| `svg_img_decodes_and_paints_vector_pixels` | No standalone SVG image rasterizer in Blood dependencies. |
-| `svg_rect_opacity_scales_fill_alpha` | Blood `ae-layout` `SvgFill` ignores SVG `opacity`/`fill-opacity` attributes. |
 | `path2d_svg_path_fills_canvas_with_context_transform` | Blood `ae-js-vm` has no `Path2D` global. |
 | `render_html_fires_ready_state_dom_content_loaded_and_body_onload` | Blood `ae-runtime`/`ae-js-vm` report `document.readyState` as `complete` and do not dispatch `readystatechange` transitions. |
 | `render_html_window_named_access_covers_canonical_numeric_ids` | Blood `ae-js-vm` has no numeric Window named-property access for element ids. |
@@ -142,3 +139,23 @@ Additional non-Rust/adapted skips:
 - SVG support is limited to what Blood `ae-layout`/`ae-paint` provide (inline
   `<rect>`/text); no vector `<img>` rasterizer, path/use/symbol/line,
   gradients, opacity, or CSS masking.
+
+## T231 SVG runtime integration
+
+- Unskipped and passing all three former SVG page tests:
+  `inline_svg_paths_shapes_use_and_linear_gradient_paint`,
+  `svg_img_decodes_and_paints_vector_pixels`, and
+  `svg_rect_opacity_scales_fill_alpha`. The ae-page suite now reports
+  `skipped=27` (down from 30).
+- `load/images.blood`: `decode_svg_image_bytes` rasterizes standalone `.svg`
+  assets through `ae-layout.collect_svg_node_draws` and
+  `ae-paint.svg_render_draws_to_surface` at the natural intrinsic size (2048
+  px edge cap); `decode_image_bytes` falls back to it when the codec has no
+  raster decoder.
+- Added 4 SMIL page integration tests in `svg_smil_tests.blood` (fill/transform
+  animation, shape geometry/paint/opacity, outer transform and additive
+  transforms, SMIL transform replacing a CSS transform).
+- Remaining gaps: SVG text/`<textPath>` still stays on the legacy text path;
+  SMIL root width/height animation still requires layout-tree integration
+  (T229 file ownership); external SVG stylesheets/scripts and nested `data:`
+  SVG `<image>` references are not resolved in standalone asset decoding.

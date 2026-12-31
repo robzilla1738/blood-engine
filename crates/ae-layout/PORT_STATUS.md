@@ -255,5 +255,33 @@ attributes as a fallback for cloned render documents, so each layout pass
 projects persisted offsets onto `Fragment.scrollport`; programmatic scrolling
 and `scroll` events stay in `ae-js-vm`/`ae-runtime`.
 Remaining gaps (exact): layout does not perform programmatic scrolling on its
-own or emit scroll events; sticky positioning continues to use only the
-viewport `ConstraintSpace.scroll_inline`/`scroll_block`.
+own, emit nested `scroll` events, or maintain scroll offsets across layout
+re-runs; sticky positioning continues to use only the viewport
+`ConstraintSpace.scroll_inline`/`scroll_block`.
+
+## T231 SVG completion pass (source target `80d9660b`)
+
+Closed the feasible R17 SVG layout gaps above:
+
+- **Markers** (`svg_path/walk.blood`): `marker`/`marker-start`/`marker-mid`/
+  `marker-end` inheritance, vertex/tangent collection over path ops, `orient`
+  (`auto`, `auto-start-reverse`, angles), `markerUnits` (`strokeWidth` default
+  and `userSpaceOnUse`), `refX`/`refY` anchoring, viewport clipping, and
+  cycle/budget bounds.
+- **`feImage` local `#element` references**: filter parsing now stamps each
+  `feImage` node index and the walk resolves local references into draws placed
+  at the primitive subregion origin; circular self references draw nothing.
+- **Pattern paint servers**: `<pattern>` fills resolve `patternUnits`,
+  `patternContentUnits`, `patternTransform`, `viewBox`/`preserveAspectRatio`,
+  tile repetition (bounded to 4096 tiles), and clip the tiled content to the
+  shape.
+- **TextPath shaping APIs** (`svg/text.blood`): `rotation`,
+  `measure_clusters`, `shape_along_path` (per-cluster tangent placement and
+  perpendicular offset), and `outline_path` (glyph outlines through
+  `ae.text.Face.write_glyph_outline`) are ported. Tests cover measurement,
+  tangent rotation, perpendicular offset, path-end omission, and outline data.
+- Tests: `ae-layout` SVG suite now has 57 local tests (`svg_tests` 32 +
+  `svg_r17_tests` 25).
+- Still not on the layout collector path: runtime `<text>`/`<textPath>`
+  outlining into `SvgDraw` and full pattern edge anti-aliasing beyond the
+  tile-clipped software surface.
