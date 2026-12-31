@@ -387,8 +387,8 @@ unverified.
 
 Earlier T152/T161/T210/T237/T243 records above are retained as historical
 baselines. This section records the wave-2 gap closures and refreshed
-verification snapshot after T245–T278 merged on current main. Linux wave-2
-evidence is appended separately below after T280.
+verification snapshot after T245–T278 merged on current main. Final wave-2
+Linux evidence is appended below.
 
 ## Test262 selected 9-suite scope (T265)
 
@@ -494,7 +494,7 @@ Date: 2026-12-31 · Host: macOS arm64 (Darwin), Blood 0.0.26
 - `blood lint --json` -> `count=2655 errors=0 warnings=202 advice=2453`.
 - `blood run xtask -- status` -> `Status audit passed: 0 violations.`
 - Markdown link/anchor checker -> 0 broken relative links/anchors.
-- Source totals -> 1,488 `.blood` files, 1,172,579 lines.
+- Source totals -> 1,488 `.blood` files, 1,172,586 lines.
 - WPT css reftests unchanged at **677/678** (T243; css-color 321/321,
   css-display 225/226 with `run-in/run-in-replaced-001.xht` upstream-bug
   failure matching Rust same-host, css-nesting 17/17, css-shadow 114/114).
@@ -529,12 +529,26 @@ Date: 2026-12-31 · Host: macOS arm64 (Darwin), Blood 0.0.26
   subset, legacy `ae-storage` IndexedDB API retained, `ae-embed` `ABI_VERSION`
   stays 1 and C header lacks T224 exports.
 - Lint debt: 2,655 findings (0 errors; 202 warnings, 2,453 advice).
-- Linux wave-2 verification: **final Docker wave-2 run pending T280 —
-  appended below.** Last recorded Linux Docker Ubuntu 24.04 arm64 run was
-  6,105/6,105 passed, 0 failed, 125 skipped, 0 refused on the pre-wave-2 tree.
+- Linux wave-2 verification: final Docker Ubuntu 24.04 arm64 full run on the
+  merged tree passed **6,445/6,445 tests, 0 failed, 57 skipped, 0 refused**
+  (`blood check` ok); the pre-wave-2 tree run was 6,105/6,105 with 125 skips.
 
-## Final Docker wave-2 Linux run (pending T280)
+## Final Docker wave-2 Linux run
 
-_Pending T280: append the final wave-2 Docker Ubuntu 24.04 arm64 run result
-below this line. Do not claim a wave-2 Linux pass until this placeholder is
-replaced with the recorded log._
+Date: 2026-12-31 UTC · Ubuntu 24.04 arm64 image (native arm64), Blood 0.0.26
+linux-arm64, clean copy of the wave-2 merged tree. The first wave-2 pass
+(`linux-docker-wave2.log`) had 6,437 passed / 0 failed / 57 skipped / 8 refused:
+the refused `ae.shell` CLI tests reached macOS-only `AppKitFfi` symbols on
+Linux. Fixed by guarding `window_pump_window`, `webdriver_native_window_bounds`,
+`ensure_main_thread`, and `open_platform` with direct `std.os.target()` checks
+so AppKit FFI paths are pruned off macOS (`aa97a07fb`).
+
+Final rerun (`linux-docker-wave2b.log`):
+```
+ok: check
+ok listed=0 picked=6445 executed=6445 passed=6445 failed=0 skipped=57 refused=0
+```
+`ae.shell` CLI/shell/webdriver tests now compile and pass on Linux; remaining
+57 skips are documented platform/blocker declarations (macOS-target-gated
+tests plus manual golden, storage heavy gates, render-tree timing, style WPT
+skip). No failed or refused tests.

@@ -51,7 +51,7 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
   embedded full corpora in `.blood` files. Current source totals: **1,488
-  `.blood` files, 1,172,579 lines** across 56 crates and 5 ancillary packages
+  `.blood` files, 1,172,586 lines** across 56 crates and 5 ancillary packages
   (61 entries), declaring **6,495 non-skipped tests and 7 `@skip`
   declarations** (6,502 declarations). The full macOS run picks 6,494 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
@@ -133,11 +133,11 @@ new packages or changing the workspace version/toolchain:
   refused=0` (uncached); `blood test fuzz --fuzz 8` -> `picked=88 executed=88
   passed=88 failed=0 skipped=174 refused=0`; `blood lint --json` ->
   `count=2655 errors=0 warnings=202 advice=2453`; `blood run xtask -- status`
-  -> 0 violations; Markdown links/anchors -> 0 broken. Linux:
-  `6,105/6,105` passed / 0 failed / 125 skipped / 0 refused on the pre-wave-2
-  tree is the last recorded Docker Ubuntu 24.04 arm64 result; the final
-  wave-2 Linux Docker run is pending T280 (appended to
-  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md)).
+  -> 0 violations; Markdown links/anchors -> 0 broken. Linux: final wave-2
+  Docker Ubuntu 24.04 arm64 run on the merged tree passed
+  **6,445/6,445 passed / 0 failed / 57 skipped / 0 refused** (`blood check`
+  ok; see [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md)); the
+  pre-wave-2 tree run was 6,105/6,105 with 125 skips.
 - **Conformance:** selected 9-suite Test262 scope matches Rust `80d9660b`
   exactly: tier0 1,328/1,328, tier1 377/1,328, tier2 1,311/1,328, tier3
   949/1,328 (tier2 deoptimized 0; unavailable 17/17/173 matching Rust;
@@ -150,7 +150,7 @@ new packages or changing the workspace version/toolchain:
   in-flight cancellation, caller-driven Happy Eyeballs/resolver; security
   external interop/crypto audit; legacy compatibility APIs (`ae-ipc-schema`
   aliases, legacy `ae-storage` IndexedDB API, `ae-embed` `ABI_VERSION` 1);
-  live Linux wave-2 verification pending T280; lint debt.
+  and lint debt.
 
 ### 80d9660b parity wave (T149–T243)
 
@@ -338,8 +338,9 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - Linux evidence: the last recorded full Docker **Ubuntu 24.04 arm64** run
   (native arm64, Blood 0.0.26 linux-arm64) on the pre-wave-2 tree passed
   **6,105 picked / 6,105 passed / 0 failed / 125 skipped / 0 refused** (`blood
-  check` ok). The final wave-2 Linux Docker run is pending T280 and will be
-  appended to [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md);
+  check` ok); the final wave-2 Linux Docker run passed **6,445/6,445, 0
+  failed, 57 skipped, 0 refused** (`blood check` ok; recorded in
+  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md));
   earlier live x86_64 Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0
   failed / 37 skips / 0 refused, with T141 lavapipe compute and T138/T141
   aarch64 seccomp/Landlock probes.
@@ -368,8 +369,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   thread, net no mio/OS reactor thread or in-flight cancellation, security
   external interop/crypto audit, legacy compatibility APIs (`ae-ipc-schema`
   aliases, legacy `ae-storage` IndexedDB API, `ae-embed` `ABI_VERSION` 1),
-  live Chrome/WindowServer/Wayland/Linux x86_64 evidence, and the pending
-  final wave-2 Linux Docker run (T280). Full per-crate limits are in
+  live Chrome/WindowServer/Wayland/Linux x86_64 evidence. Full per-crate limits are in
   `PORT_STATUS.md` and [docs/PARITY.md](docs/PARITY.md).
 - Cryptography, TLS 1.3, X.509, QUIC, HTTP/3, and the T210 Brotli decoder are
   unaudited clean-room implementations; external interop evidence is limited to
@@ -383,7 +383,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   surfaces/timeline fences, T235/T238 GPU raster core, and T255
   tight-bounds/glyph-atlas cache/render-pass wrapper are live-verified
   same-process on macOS only; Linux lavapipe compute evidence is from T138/T141
-  and was not re-run on the wave-2 tree (pending T280); no physical GPU was
+  and the wave-2 Docker run passed 6,445/6,445; no physical GPU was
   exercised; non-coherent paths and async/cross-process fence handoff are
   untested.
 - Opt-in Linux seccomp/Landlock bridge was live-probed on native aarch64 Docker

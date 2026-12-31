@@ -87,7 +87,7 @@ on `ae-gpu`, `ae-raster`, `ae-compositor`, and `ae-paint`, and its
 `AppKitFfi`/`KernelSandbox`.
 `ae-gpu` ships the native Vulkan 1.3 bridge (`VulkanFfi`; live lavapipe
 compute verified in T141 on x86_64 Ubuntu 24.04 and aarch64 Docker, not
-re-run after the T207/T188 wave; final wave-2 Linux Docker run pending T280)
+re-run after the T207/T188 wave; final wave-2 Linux Docker run passed 6,445/6,445)
 and T188 native macOS Metal IOSurface shared surfaces/`MTLSharedEvent` timeline
 fences; `ae-ipc`/`ae-kernel` T262/T277 add real POSIX SHM/memfd/seals/
 `SCM_RIGHTS`/process supervision and sealed bulk commands; `ae-sandbox` ships
@@ -356,7 +356,7 @@ and has grown well beyond the initial core:
   tight per-layer bounds, persistent glyph-atlas cache, and render-pass
   wrapper; T278 adds the sampled scene pipeline and sprite compositor grouping.
   Remaining gaps include tile-local culling/OS threads/CPUID SIMD and final
-  live Linux Vulkan wave-2 evidence.
+  live physical-GPU Linux Vulkan evidence (wave-2 lavapipe Docker compute passed).
 - `ae-compositor` implements tiling, transforms, animation clock, frame
   schedule, and `present_one_frame` over the `ae-gpu` Metal render path (needs
   `MetalFfi`/`VulkanFfi`; returns typed errors when Metal is unavailable).

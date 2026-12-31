@@ -64,10 +64,10 @@ $ blood lint --json
 Source declarations total 6,502: 6,495 non-skipped plus 7 `@skip`. The macOS
 run picks 6,494 (the Linux-only Vulkan test is not picked and is reported
 skipped) and reports 8 runtime skips. Fresh Docker **Ubuntu 24.04 arm64**
-(native arm64, Blood 0.0.26 linux-arm64) evidence on the pre-wave-2 tree is
-6,105 picked / 6,105 passed / 0 failed / 125 skipped / 0 refused (`blood
-check` ok); the final wave-2 Linux Docker run was pending at this snapshot
-(T280 appends it to [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)).
+(native arm64, Blood 0.0.26 linux-arm64) wave-2 evidence on the merged tree is
+6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood check`
+ok; see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the pre-wave-2
+tree passed 6,105/6,105 with 125 skips).
 Earlier live x86_64 Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0
 failed / 37 macOS-only skips / 0 refused with the Linux-only Vulkan test
 passed on lavapipe, and T138/T141 aarch64 Docker seccomp/Landlock probes

@@ -51,11 +51,11 @@ Run the full sequence and record exact outputs:
       snapshot: 2,655 findings — 202 warnings, 2,453 advice from the parity
       wave; no lint config disables); any lint error blocks release.
 - [ ] Record the current Linux evidence: last recorded fresh Docker Ubuntu
-      24.04 arm64 run on the pre-wave-2 tree passed 6,105/6,105, 0 failed, 125
-      skipped, 0 refused as recorded in
-      [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the final wave-2
-      Linux Docker run is pending T280 and must be appended before claiming a
-      wave-2 Linux pass. Earlier x86_64 Ubuntu 24.04 pre-wave run 4,542 passed
+      24.04 arm64 wave-2 run on the merged tree passed 6,445/6,445, 0 failed,
+      57 skipped, 0 refused as recorded in
+      [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the earlier
+      pre-wave-2 run was 6,105/6,105 with 125 skips. Earlier x86_64 Ubuntu
+      24.04 pre-wave run 4,542 passed
       / 37 macOS-only skips; T141 lavapipe compute and T138 aarch64
       seccomp/Landlock probes. Keep platform-specific skips explicit.
 - [ ] For any changed package, also run the scoped check/test/lint commands in
@@ -100,7 +100,7 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
       `PORT_STATUS.md` count (52) and package test counts match source.
 - [ ] Confirm no documentation links point at the retired directory name or old paths.
 - [ ] Confirm no stale pending-worker notes remain (T149–T278 are merged;
-      only the final wave-2 Linux Docker run T280 is pending; remaining gaps
+      remaining gaps
       are documented per crate rather than as active workers).
 - [ ] Run the markdown link/anchor checker described in
       [TESTING.md](TESTING.md#documentation-links); all relative links and

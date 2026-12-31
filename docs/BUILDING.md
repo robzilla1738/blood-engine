@@ -15,9 +15,10 @@ Rust build instructions separate.
   snapshot is from **macOS arm64** (Darwin) on current main through T278. The
   last recorded Docker **Ubuntu 24.04 arm64** (native arm64, Blood 0.0.26
   linux-arm64) full `blood test` on the pre-wave-2 tree passed
-  **6,105/6,105 tests, 0 failed, 125 skipped, 0 refused** (`blood check` ok;
-  see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the final wave-2
-  Linux Docker run is pending T280. Earlier live x86_64
+  **6,105/6,105 tests, 0 failed, 125 skipped, 0 refused** (`blood check` ok);
+  the final wave-2 Linux Docker run on the merged tree passed **6,445/6,445,
+  0 failed, 57 skipped, 0 refused** (see
+  [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)). Earlier live x86_64
   Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only
   skips / 0 refused, with live lavapipe Vulkan compute and aarch64
   seccomp/Landlock probes. Many live Linux features remain unverified.
@@ -305,8 +306,8 @@ the Blood Engine verification runner and does not build Blood packages. Use
   cross-compiled for Linux x86_64/aarch64 and was live-verified for compute on
   lavapipe in T138/T141 (x86_64 Ubuntu 24.04 in-tree test returning
   `[7, 11, 17, 27]`; native aarch64 Docker probe returning 42); Linux was not
-  re-run after T207/T188/T235/T238/T255 and the final wave-2 Linux Docker run
-  is pending T280. T188 added live macOS Metal IOSurface
+  re-run after T207/T188/T235/T238/T255; the final wave-2 Linux Docker run
+  passed 6,445/6,445, including lavapipe. T188 added live macOS Metal IOSurface
   shared surfaces and `MTLSharedEvent` timeline fences (`metal_bridge.c`, 2,462
   lines); T235/T238 added the R20a GPU raster core and `ae-raster` wiring with
   live macOS Metal parity tests. No

@@ -58,16 +58,14 @@ package `PORT_STATUS.md`.
   - `blood run xtask -- status` — 0 violations
   - Link/anchor checker — 0 broken relative links or anchors across
     `README.md`, `CHANGELOG.md`, `docs/*.md`, and `fuzz/README.md`
-  - Linux evidence: the last recorded full Linux run (Docker Ubuntu 24.04
-    arm64, Blood 0.0.26 linux-arm64, pre-wave-2 tree) passed **6,105/6,105
-    tests, 0 failed, 125 skipped, 0 refused** (`blood check` ok). The final
-    wave-2 Linux Docker run was still pending at this snapshot (T280 appends
-    it to [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md)); do not
-    read the earlier count as a wave-2 Linux pass. Earlier live x86_64 Ubuntu
+  - Linux evidence: the final Docker **Ubuntu 24.04 arm64** (Blood 0.0.26
+    linux-arm64) full run on the wave-2 merged tree passed **6,445/6,445 tests,
+    0 failed, 57 skipped, 0 refused** (`blood check` ok; see
+    [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md)). The prior
+    pre-wave-2 tree passed 6,105/6,105 (125 skips); earlier live x86_64 Ubuntu
     24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only skips
     / 0 refused, plus T141 lavapipe Vulkan compute and T138 aarch64
-    seccomp/Landlock probes. See
-    [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md).
+    seccomp/Landlock probes.
 Exact counts for a local run may differ with caching; see
 [docs/STATUS.md](docs/STATUS.md) for how the snapshot was taken.
 
@@ -263,7 +261,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 1,488 `.blood` files totalling 1,172,579 lines (source, tests, and
+There are 1,488 `.blood` files totalling 1,172,586 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories and 82 seed files under `fuzz/seeds/`. The `.gitignore`
 excludes `/target`, `/.blood`, `*.swp`, and `.DS_Store`.
@@ -311,7 +309,7 @@ gaps are:
   crypto/TLS/QUIC/Brotli external interop and audit, legacy compatibility APIs
   (`ae-ipc-schema` aliases, legacy `ae-storage` IndexedDB API, `ae-embed`
   `ABI_VERSION` 1), live Chrome/WindowServer/Wayland/Linux x86_64 evidence,
-  the pending final wave-2 Linux Docker run (T280), and lint debt. The
+  and lint debt. The
   per-crate gaps are catalogued below and in [docs/PARITY.md](docs/PARITY.md).
 - **`ae-js-vm` is partial (281 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
@@ -380,8 +378,9 @@ gaps are:
   persistent glyph-atlas buffer cache, and render-pass wrapper. Earlier live
   Linux lavapipe compute was verified in T138/T141 on x86_64 Ubuntu 24.04
   (`[7, 11, 17, 27]`) and aarch64 Docker (42), with `spirv-val` clean; the
-  final wave-2 Linux run is pending T280 and Linux was not re-run after
-  T207/T188/T235/T238/T255 on this tree. No physical GPU was exercised;
+  final wave-2 Linux Docker run passed 6,445/6,445 tests (0 failed, 57
+  skipped, 0 refused), including the Linux-only lavapipe compute test; no
+  physical GPU was exercised;
   non-coherent paths, async fence waits, and cross-process IOSurface handoff
   remain untested; graphics/texture/render-pass entries on the HAL remain
   typed milestone errors. C bridge sizes: `metal_bridge.c` 2,462 lines,

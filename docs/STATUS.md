@@ -59,8 +59,9 @@ picked / 6,105 passed / 0 failed / 125 skipped / 0 refused** (`blood check`
 ok), with the Linux-only Vulkan test passing on lavapipe; see
 [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md) for the fixlog
 (cross-signed root selection and macOS-only test gating). The final wave-2
-Linux Docker run was pending at this snapshot and is appended by T280; do not
-treat 6,105 as a wave-2 Linux result. Earlier live x86_64 Ubuntu 24.04
+Linux Docker run on the merged tree passed **6,445/6,445, 0 failed, 57 skipped,
+0 refused** (`blood check` ok; see
+[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)). Earlier live x86_64 Ubuntu 24.04
 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only skips / 0
 refused. No physical GPU was exercised, non-coherent memory paths were not
 forced, and many live Linux features remain unverified.
@@ -186,8 +187,9 @@ Several have honest limits that do not reduce port scope but matter for users:
   pipelines, strip/glyph/compute passes, live Metal tests); T238 adds unsnapped
   quad integration; T255 adds tight layer bounds, persistent glyph-atlas buffer
   cache, and render-pass wrapper. Earlier T138/T141 lavapipe compute verified on
-  x86_64 Ubuntu 24.04 and aarch64 Docker; the final wave-2 Linux Docker run is
-  pending T280 and Linux was not re-run after T207/T188/T235/T238/T255 on this
+  x86_64 Ubuntu 24.04 and aarch64 Docker; the final wave-2 Linux Docker run
+  passed 6,445/6,445 (0 failed, 57 skipped, 0 refused), including lavapipe;
+  Linux was re-run after T207/T188/T235/T238/T255 on this
   tree. No physical GPU, non-coherent paths, async fence waits, or
   cross-process surface handoff verified; HAL graphics/texture/render-pass
   entries remain typed milestone errors.

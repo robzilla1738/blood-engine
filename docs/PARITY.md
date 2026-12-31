@@ -286,8 +286,8 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   glyph-atlas buffer cache, and render-pass wrapper. Earlier T138/T141 Linux
   evidence: live lavapipe compute on x86_64 Ubuntu 24.04 (`[7, 11, 17, 27]`)
   and aarch64 Docker (42), `spirv-val` clean; Linux was not re-run after
-  T207/T188/T235/T238/T255 and the final wave-2 Linux Docker run is pending
-  T280. No physical GPU was exercised; non-coherent paths, async fence waits,
+  T207/T188/T235/T238/T255; the final wave-2 Linux Docker run passed
+  6,445/6,445 (0 failed, 57 skipped, 0 refused). No physical GPU was exercised; non-coherent paths, async fence waits,
   and cross-process IOSurface handoff remain untested; Linux dmabuf and Windows
   D3D12 shared surfaces are typed `BackendUnavailable`; HAL graphics/texture/
   render-pass entries remain typed milestone errors matching Rust; full
@@ -315,7 +315,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   wrapper; T278 adds sampled scene pipeline and sprite compositor grouping.
   Remaining gaps: true tile-local culling/occlusion, OS thread pool/CPUID SIMD,
   decoration line command tests, upstream `TextLines`/multi-stop `FillGradient`,
-  final live Linux Vulkan wave-2 evidence.
+  final live physical-GPU Linux Vulkan evidence (wave-2 lavapipe passed).
 - **`ae-paint` (165 tests):** property trees, cached display lists, hit
   testing, box decoration/effects/text lowering, R15 blend modes/masks/
   backdrop/filter lists/clip-path/border-image, R16 3D transform projected
@@ -610,7 +610,7 @@ parity harness, not a libFuzzer replacement:
   transport; no Perfetto or full CDP.
 - **`ae-gpu`:** native Metal is macOS arm64 only; native Vulkan is Linux-only
   at runtime and verified on lavapipe (T141; not re-run in T188/T235/T238/T255,
-  final wave-2 Linux Docker run pending T280); shared surfaces/fences and R20a
+  final wave-2 Linux Docker run passed 6,445/6,445); shared surfaces/fences and R20a
   raster-core parity have live macOS evidence only; HAL
   graphics/texture/render-pass entries remain typed milestone errors; full
   upstream display-list live parity remains open.
@@ -666,10 +666,10 @@ parity harness, not a libFuzzer replacement:
    Window realm/cross-origin isolation, XHTML streaming, FontCheck glyph
    coverage, stateful fetch/async NetworkService streaming, and
    transport-agnostic embedding.
-3. Complete live Linux verification: append the final wave-2 Docker Ubuntu
-   24.04 arm64 run (pending T280; last recorded pre-wave-2 run was 6,105/6,105,
-   0 failed, 125 skipped), then physical GPU hardware, non-coherent paths,
-   native Windows/macOS shared surfaces, and live x86_64 hardware.
+3. Extend live Linux verification beyond the passed wave-2 Docker Ubuntu 24.04
+   arm64 run (6,445/6,445, 0 failed, 57 skipped; pre-wave-2 was 6,105/6,105)
+   to physical GPU hardware, non-coherent paths, native Windows/macOS shared
+   surfaces, and live x86_64 hardware.
 4. Harden/interop-test `ae-net`: external QUIC/HTTP/3/DNS/TLS interop, crypto
    audit, non-macOS keychains, revocation auto-refresh, full RFC 9002 pacing,
    dynamic QPACK push paths, PAC evaluation, Digest/NTLM/Negotiate proxy auth,
@@ -702,10 +702,10 @@ The macOS arm64 snapshot on current main through T278 (`1c6b421c8`) is
 `blood check` ok; `blood test fuzz --fuzz 8`: 88 seeded targets passed, 174
 skipped; `blood lint --json`: 0 errors, 202 warnings, 2,453 advice = 2,655
 findings; `blood run xtask -- status`: 0 violations). The last recorded Linux
-Docker Ubuntu 24.04 arm64 run (pre-wave-2 tree) passed **6,105/6,105, 0 failed,
-125 skipped, 0 refused** (`blood check` ok); the final wave-2 Linux run is
-pending T280 and will be appended to
-[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md). Earlier live x86_64
+Docker Ubuntu 24.04 arm64 wave-2 run on the merged tree passed
+**6,445/6,445, 0 failed, 57 skipped, 0 refused** (`blood check` ok; see
+[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the pre-wave-2 tree run
+passed 6,105/6,105 with 125 skips. Earlier live x86_64
 Ubuntu 24.04 evidence (pre-wave) was 4,542/4,542 with 37 skips. See
 [STATUS.md](STATUS.md) and [TESTING.md](TESTING.md).
 
