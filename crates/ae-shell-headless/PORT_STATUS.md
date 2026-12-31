@@ -401,3 +401,18 @@ events, keepalive/beacon budget and concurrent fetches. With T246's 7 ported
 network_page/module tests and T247's 9 unskipped CSSOM/transform/filter cases,
 the shell-headless suite has 0 unported upstream tests remaining and 49 skipped
 SVG/phase-trace/r01/golden blocker declarations.
+
+## T245 SVG vector-pipeline completion pass
+
+Routed all inline SVG through the vector collector (including rect-only, groups,
+CSS/SMIL transforms, use, masks, filters, images, text outlines), implemented
+text glyph outlines/SMIL text/root-box/identity/syncbase support, fixed filter
+graph/mask/clip ordering, luminance masks, sliding-window feMorphology, blur
+edges, CSS no-repeat backgrounds, exact/far-viewport dashing/dot caps/spatial
+grid, 3D filtered projection, standalone SVG CSS/selectors/nested data images,
+image-orientation, and SVG `<style>`. Unskipped 41 of 46 SVG blocker tests:
+`svg_delta_tests.blood` 46 skipped -> 5 skipped; shell-headless total 58 skipped
+-> 17 skipped declarations (284 active pass / 17 skip). Remaining SVG skips:
+deeply nested effects/masks budget, device-scale filter resolution, 600k-px
+tiled dashes, 20k use/4k dash shared budget fast path, and costly feConvolve
+lower-resolution fallback.
