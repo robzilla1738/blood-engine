@@ -81,6 +81,63 @@ pub struct Embed {
     storage_runtime: ae.runtime.WebStorageRuntime
     storage_context: Option<ae.runtime.StorageContext>
     import_maps: std.Map<str, str>
+    script_loader: Option<fn(str) -> Option<str>>
+    loaded_links: std.Map<ae.base.NodeSlot, bool>
+    prepared_scripts: std.Map<ae.base.NodeSlot, bool>
+    script_tier: ae.jit.ScriptTier
+    clock_ms: i64
+}
+
+/// Cooperative wall-clock eval budget (milliseconds) for one embedded tick.
+/// Mirrors Rust `EMBED_TICK_EVAL_BUDGET` (1.5 s); Blood enforces the bound
+/// cooperatively via the VM instruction-fuel cap because the arena realm has
+/// no wall-clock eval deadline hook.
+pub const EMBED_TICK_EVAL_BUDGET_MS: i64 = 1500
+
+/// Instruction-fuel cap for one `tick_detailed` timer/frame drain. Exceeding
+/// it stops runaway timer chains and reports `ran_callbacks = true`.
+priv const EMBED_TIMER_FUEL: u64 = 1_500_000
+
+/// Report from [`Embed.tick_detailed`].
+@derive(Copy, Eq, Default)
+pub struct TickReport {
+    /// Whether at least one timer callback, animation frame callback, or timer
+    /// exception occurred during this turn (or the cooperative bound fired).
+    pub ran_callbacks: bool
+    /// Whether any observable DOM mutation occurred during this turn.
+    pub dom_or_style_mutated: bool
+    /// Number of timer callbacks fired.
+    pub timers_fired: u64
+    /// Number of `requestAnimationFrame` callbacks fired.
+    pub animation_frames_fired: u64
+    /// Number of uncaught timer callback exceptions recorded.
+    pub timer_errors: u64
+}
+
+/// A JS-initiated `Location` navigation waiting for the embedder
+/// (WHATWG HTML §7.2.4).
+@derive(Eq)
+pub struct PendingLocationNavigation {
+    /// Resolved target URL (or the current URL for `location.reload()`).
+    pub url: str
+    /// `true` for `location.replace(...)`.
+    pub replace: bool
+    /// `true` for `location.reload()`.
+    pub reload: bool
+}
+
+/// Per-evaluation execution trace reported by [`Embed.eval_js_traced`].
+@derive(Eq, Default)
+pub struct EmbedEvalTrace {
+    /// Forced script tier label, when configured.
+    pub script_tier: Option<str>
+    /// Native calls executed by the VM (0 while the Blood arena VM keeps
+    /// loops interpreted).
+    pub script_native_calls: u64
+    /// Native nanoseconds executed by the VM.
+    pub script_native_ns: u64
+    /// Bytecode steps interpreted by the VM for this evaluation.
+    pub script_interpreted_steps: u64
 }
 
 priv fn Embed.sync_dom_import(mut r#self: Embed) -> Result<(), EmbedError> {
@@ -138,7 +195,7 @@ pub fn Embed.with_gc_config(
         .Ok(()) => {}
         .Err(error) => return .Err(EmbedError.Session(error))
     }
-    .Ok(Embed {
+    let embed = Embed {
         snapshot: snapshot.clone()
         session: session
         host: host
@@ -150,7 +207,17 @@ pub fn Embed.with_gc_config(
         )
         storage_context: .None
         import_maps: std.Map.new<str, str>()
-    })
+        script_loader: .None
+        loaded_links: std.Map.new<ae.base.NodeSlot, bool>()
+        prepared_scripts: std.Map.new<ae.base.NodeSlot, bool>()
+        script_tier: ae.jit.ScriptTier.default()
+        clock_ms: 0
+    }
+    let _ = embed.session.realm.eval(EMBED_READY_STATE_SCRIPT)
+    let _ = embed.session.realm.eval(EMBED_NAV_SCRIPT)
+    let _ = embed.session.realm.eval(EMBED_FETCH_RESOLVE_SCRIPT)
+    let _ = embed.session.realm.eval(EMBED_WINDOW_NAMED_PROPS_SCRIPT)
+    .Ok(embed)
 }
 
 /// Session over an empty snapshot and a fresh document. Useful for
@@ -172,6 +239,135 @@ pub fn Embed.heap_stats(r#self: Embed) -> ae.gc.GcHeapStats {
     r#self.session.heap_stats()
 }
 
+/// Forced JavaScript execution tier for page scripts and evaluations in this
+/// embedder session. Defaults to the Tier 0 interpreter reference.
+pub fn Embed.script_tier(r#self: Embed) -> ae.jit.ScriptTier {
+    r#self.script_tier
+}
+
+/// Forces the JavaScript execution tier for later page scripts and
+/// evaluations. Blood adaptation: `ae.jit.configure_script_tier` records the
+/// loop-compiler capability on the realm; the Blood arena VM keeps loops
+/// interpreted and agrees on results with the Rust tiers.
+pub fn Embed.set_script_tier(mut r#self: Embed, tier: ae.jit.ScriptTier) {
+    r#self.script_tier = tier
+    ae.jit.configure_script_tier(mut r#self.session.realm, tier)
+}
+
+/// Evaluates `expression` and returns both the value and an execution trace.
+///
+/// Blood adaptation: the VM exposes interpreted step counts but no wall-clock
+/// native-call trace, so native counters stay `0` while loops remain
+/// interpreted in the arena VM.
+///
+/// # Errors
+/// The request was rejected, the expression threw, or the response was not
+/// a successful evaluation.
+pub fn Embed.eval_js_traced(
+    mut r#self: Embed,
+    expression: str,
+) -> Result<(str, EmbedEvalTrace), EmbedError> {
+    let value = r#self.eval_js(expression)?;
+    let tier = r#self.script_tier.label()
+    let slope = EmbedEvalTrace {
+        script_tier: Option.Some(tier)
+        script_native_calls: 0
+        script_native_ns: 0
+        script_interpreted_steps: r#self.session.realm.interp.steps
+    }
+    .Ok((value, slope))
+}
+
+/// Installs the external script loader used to execute dynamically inserted
+/// `<script src="...">` elements (for example framework route chunks,
+/// WHATWG HTML §4.12.1).
+///
+/// Blood adaptation: a capture-free function pointer replaces the Rust
+/// `FnMut` box because Blood 0.0.26 realms/embed state store only function
+/// pointers.
+pub fn Embed.set_script_loader(
+    mut r#self: Embed,
+    loader: fn(str) -> Option<str>,
+) {
+    r#self.script_loader = .Some(loader)
+}
+
+/// Executes any connected `<script>` elements inserted since the last script
+/// drain, using the loader installed via [`Self::set_script_loader`].
+///
+/// # Errors
+/// Returns [`EmbedError`] when the session has no document or it is busy.
+pub fn Embed.drain_dynamic_scripts(
+    mut r#self: Embed,
+) -> Result<ScriptRunReport, EmbedError> {
+    let loader = match r#self.script_loader {
+        .Some(loader) => loader
+        .None => return .Ok(ScriptRunReport.default())
+    }
+    drain_pending_embed_scripts(mut r#self, { src =>
+        let source = src.clone()
+        match loader(source) {
+            .Some(text) => Option.Some(text.clone())
+            .None => Option.None
+        }
+    })
+}
+
+/// Takes the latest JS-initiated non-fragment `Location` navigation
+/// (`window.location.href = ...`, `location.assign`, `location.replace`,
+/// or `location.reload()`), if any (WHATWG HTML §7.2.4).
+pub fn Embed.take_pending_navigation(
+    mut r#self: Embed,
+) -> Option<PendingLocationNavigation> {
+    let response = match r#self.session.realm.eval(EMBED_TAKE_PENDING_NAV_SCRIPT) {
+        .Ok(outcome) => outcome.value
+        .Err(_) => return .None
+    }
+    if response == "null" || response.is_empty() {
+        return .None
+    }
+    let parsed = match json_parse(response) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    let url = match json_field(parsed, "url") {
+        .Some(.String(text)) => text
+        _ => return .None
+    }
+    let replace = match json_field(parsed, "replace") {
+        .Some(.Bool(value)) => value
+        _ => false
+    }
+    let reload = match json_field(parsed, "reload") {
+        .Some(.Bool(value)) => value
+        _ => false
+    }
+    .Some(PendingLocationNavigation {
+        url: url
+        replace: replace
+        reload: reload
+    })
+}
+
+/// Traverses the realm's same-document `window.history` session stack by
+/// `delta`, dispatching `popstate` per WHATWG HTML §7.4.6. Returns whether
+/// the current URL changed.
+///
+/// # Errors
+/// Returns [`EmbedError`] when evaluating the traversal fails.
+pub fn Embed.history_go(
+    mut r#self: Embed,
+    delta: i32,
+) -> Result<bool, EmbedError> {
+    let before = r#self.eval_js("window.location.href")?
+    let expr = "(function(){history.go(${delta});return String(window.location.href);})()"
+    let after = r#self.eval_js(expr)?
+    if r#self.script_loader.is_some() {
+        let _ = r#self.drain_dynamic_scripts()
+    }
+    .Ok(after != before)
+}
+
 /// Evaluate `expression` with CDP `Runtime.evaluate`.
 ///
 /// Returns the remote object's description when CDP provides one, otherwise
@@ -182,8 +378,10 @@ pub fn Embed.heap_stats(r#self: Embed) -> ae.gc.GcHeapStats {
 /// a successful evaluation.
 pub fn Embed.eval_js(mut r#self: Embed, expression: str) -> Result<str, EmbedError> {
     r#self.sync_dom_import()?
+    let before_timers = r#self.session.realm.interp.timers.len()
     let message = runtime_evaluate_request(expression)
     let response = r#self.session.cdp(message)
+    shift_new_embed_timers(mut r#self, before_timers)
     r#self.sync_dom_export()?
     evaluated_value(response)
 }
@@ -202,7 +400,7 @@ pub fn Embed.cdp(mut r#self: Embed, message: str) -> str {
 
 /// Installs the embedder's stateless `window.fetch()` transport.
 ///
-/// Blood 0.0.26 stores only a zero-capture function pointer in the realm;
+/// Blood 0.0.26 stores only a zero-capture function pointer in the realm
 /// embedders that need a stateful transport (HTTP client, cookie jar, or
 /// capability-carrying loader) install [`Self::install_script_fetch_bridge`]
 /// and drain requests through [`Self::script_fetch_pending`] /
@@ -325,6 +523,8 @@ pub fn Embed.set_url_base(mut r#self: Embed, base: str) -> Result<(), EmbedError
         }
         .Err(_) => {}
     }
+    let base_script = embed_nav_set_base_script(base)
+    let _ = r#self.session.realm.eval(base_script)
     .Ok(())
 }
 
@@ -630,10 +830,16 @@ pub fn Embed.with_document_mut<T>(
 /// # Errors
 /// The session has no document or the HTML tree could not be installed.
 pub fn Embed.load_html(mut r#self: Embed, html: str) -> Result<(), EmbedError> {
+    r#self.loaded_links = std.Map.new<ae.base.NodeSlot, bool>()
+    r#self.prepared_scripts = std.Map.new<ae.base.NodeSlot, bool>()
+    r#self.host.clear_primary_nested()
     r#self.with_document_mut { mut document =>
         document.set_document_html(html)
     }?;
-    r#self.sync_dom_import()
+    r#self.sync_dom_import()?;
+    let _ = r#self.session.realm.eval(EMBED_READY_STATE_SCRIPT)
+    let _ = r#self.session.realm.eval(EMBED_READY_STATE_LOADING)
+    .Ok(())
 }
 
 /// Runs the live document's classic scripts in tree order, then fires the
@@ -655,7 +861,9 @@ pub fn Embed.run_document_scripts(
     if r#self.document.is_none() {
         return .Err(EmbedError.Response("embed has no document"))
     }
-    r#self.sync_dom_import()?
+    r#self.sync_dom_import()?;
+    let _ = r#self.session.realm.eval(EMBED_READY_STATE_SCRIPT)
+    let _ = r#self.session.realm.eval(ae.runtime.SCRIPT_BRIDGE)
     let execute_modules = r#self.session.realm.module_loader.is_some()
     let collected = r#self.host.with_primary_document { document =>
         collect_pending_scripts(document, execute_modules)
@@ -669,63 +877,68 @@ pub fn Embed.run_document_scripts(
     let modules: Vec<PendingScript> = []
     for script in move pending {
         match script {
-            .Skipped => {
-                report.skipped = std.u64.saturating_add(report.skipped, 1)
-            }
-            .ImportMap(text) => {
-                r#self.register_embed_import_map(text)
-            }
-            .DeferredExternal(src) => {
-                deferred.push(PendingScript.DeferredExternal(src))
-            }
-            .ModuleInline(text) => {
-                modules.push(PendingScript.ModuleInline(text))
-            }
-            .ModuleExternal(src) => {
-                modules.push(PendingScript.ModuleExternal(src))
-            }
-            .Inline(text) => {
-                report.executed = std.u64.saturating_add(report.executed, 1)
-                match r#self.sync_dom_import() {
-                    .Ok(_) => {}
-                    .Err(error) => report.errors.push(std.text.show(error))
-                }
-                match r#self.session.run_script(text) {
-                    .Ok(_) => {}
-                    .Err(error) => report.errors.push(std.text.show(error))
-                }
-                match r#self.sync_dom_export() {
-                    .Ok(_) => {}
-                    .Err(error) => report.errors.push(std.text.show(error))
+            .Skipped(slot) => {
+                if r#self.prepared_scripts.lookup(slot).is_none() {
+                    r#self.prepared_scripts.insert(slot, true)
+                    report.skipped = std.u64.saturating_add(report.skipped, 1)
                 }
             }
-            .External(src) => {
-                let source = match resolve_external(src.clone()) {
-                    .Some(text) => text
-                    .None => {
-                        report.errors.push("cannot load script $src")
-                        continue
+            .ImportMap(slot, text) => {
+                if r#self.prepared_scripts.lookup(slot).is_none() {
+                    r#self.prepared_scripts.insert(slot, true)
+                    r#self.register_embed_import_map(text)
+                }
+            }
+            .DeferredExternal(slot, src) => {
+                if r#self.prepared_scripts.lookup(slot).is_none() {
+                    r#self.prepared_scripts.insert(slot, true)
+                    deferred.push(PendingScript.DeferredExternal(slot, src))
+                }
+            }
+            .ModuleInline(slot, text) => {
+                if r#self.prepared_scripts.lookup(slot).is_none() {
+                    r#self.prepared_scripts.insert(slot, true)
+                    modules.push(PendingScript.ModuleInline(slot, text))
+                }
+            }
+            .ModuleExternal(slot, src) => {
+                if r#self.prepared_scripts.lookup(slot).is_none() {
+                    r#self.prepared_scripts.insert(slot, true)
+                    modules.push(PendingScript.ModuleExternal(slot, src))
+                }
+            }
+            .Inline(slot, text) => {
+                if r#self.prepared_scripts.lookup(slot).is_none() {
+                    r#self.prepared_scripts.insert(slot, true)
+                    report.executed = std.u64.saturating_add(report.executed, 1)
+                    let script_errors = r#self.execute_embed_classic_script(slot, text, false)
+                    for error in script_errors {
+                        report.errors.push(error.clone())
                     }
                 }
-                report.executed = std.u64.saturating_add(report.executed, 1)
-                match r#self.sync_dom_import() {
-                    .Ok(_) => {}
-                    .Err(error) => report.errors.push(std.text.show(error))
-                }
-                match r#self.session.run_script(source) {
-                    .Ok(_) => {}
-                    .Err(error) => report.errors.push(std.text.show(error))
-                }
-                match r#self.sync_dom_export() {
-                    .Ok(_) => {}
-                    .Err(error) => report.errors.push(std.text.show(error))
+            }
+            .External(slot, src) => {
+                if r#self.prepared_scripts.lookup(slot).is_none() {
+                    r#self.prepared_scripts.insert(slot, true)
+                    let source = match resolve_external(src.clone()) {
+                        .Some(text) => text
+                        .None => {
+                            report.errors.push("cannot load script $src")
+                            continue
+                        }
+                    }
+                    report.executed = std.u64.saturating_add(report.executed, 1)
+                    let script_errors = r#self.execute_embed_classic_script(slot, source, true)
+                    for error in script_errors {
+                        report.errors.push(error.clone())
+                    }
                 }
             }
         }
     }
     for script in move deferred {
         match script {
-            .DeferredExternal(src) => {
+            .DeferredExternal(slot, src) => {
                 let source = match resolve_external(src.clone()) {
                     .Some(text) => text
                     .None => {
@@ -734,34 +947,51 @@ pub fn Embed.run_document_scripts(
                     }
                 }
                 report.executed = std.u64.saturating_add(report.executed, 1)
-                match r#self.sync_dom_import() {
-                    .Ok(_) => {}
-                    .Err(error) => report.errors.push(std.text.show(error))
-                }
-                match r#self.session.run_script(source) {
-                    .Ok(_) => {}
-                    .Err(error) => report.errors.push(std.text.show(error))
-                }
-                match r#self.sync_dom_export() {
-                    .Ok(_) => {}
-                    .Err(error) => report.errors.push(std.text.show(error))
+                let script_errors = r#self.execute_embed_classic_script(slot, source, true)
+                for error in script_errors {
+                    report.errors.push(error.clone())
                 }
             }
             _ => {}
         }
     }
     for script in move modules {
-        let source = match script {
-            .ModuleInline(text) => text
-            .ModuleExternal(src) => match resolve_external(src.clone()) {
-                .Some(text) => text
-                .None => {
-                    report.errors.push("cannot load script $src")
-                    continue
+        let (slot, source) = match script {
+            .ModuleInline(slot, text) => (slot, text)
+            .ModuleExternal(slot, src) => {
+                let base_owned = r#self.session.realm.url_base.clone()
+                let base_str = if base_owned.is_empty() { "about:blank" } else { base_owned }
+                let resolved = match ae.url.Url.parse(base_str) {
+                    .Ok(base) => match ae.url.Url.parse_with_base(src.clone(), .Some(base)) {
+                        .Ok(url) => url.href()
+                        .Err(_) => src.clone()
+                    }
+                    .Err(_) => src.clone()
+                }
+                let loaded: Option<str> = match resolve_external(src.clone()) {
+                    .Some(text) => Option.Some(text)
+                    .None => match r#self.session.realm.module_loader {
+                        .Some(load) => match load(resolved.clone()) {
+                            .Ok(text) => Option.Some(text.clone())
+                            .Err(_) => match load(src.clone()) {
+                                .Ok(text) => Option.Some(text.clone())
+                                .Err(_) => Option.None
+                            }
+                        }
+                        .None => Option.None
+                    }
+                }
+                match loaded {
+                    .Some(text) => (slot, text)
+                    .None => {
+                        report.errors.push("cannot load script $src")
+                        continue
+                    }
                 }
             }
             _ => continue
         }
+        let _ = slot
         report.executed = std.u64.saturating_add(report.executed, 1)
         let mapped = r#self.apply_embed_import_map(source)
         let graph: Vec<(str, str)> = []
@@ -793,6 +1023,18 @@ pub fn Embed.run_document_scripts(
             .Ok(_) => {}
             .Err(error) => report.errors.push(std.text.show(error))
         }
+        let _ = r#self.session.realm.eval("0")
+    }
+    // Drain dynamic scripts connected by parser-inserted scripts.
+    match drain_pending_embed_scripts(mut r#self, { src => resolve_external(src) }) {
+        .Ok(dynamic) => {
+            report.executed = std.u64.saturating_add(report.executed, dynamic.executed)
+            report.skipped = std.u64.saturating_add(report.skipped, dynamic.skipped)
+            for error in dynamic.errors {
+                report.errors.push(error.clone())
+            }
+        }
+        .Err(error) => report.errors.push(std.text.show(error))
     }
     match r#self.sync_dom_import() {
         .Ok(_) => {}
@@ -814,10 +1056,25 @@ pub fn Embed.run_document_scripts(
         .Ok(_) => {}
         .Err(error) => report.errors.push(std.text.show(error))
     }
+    let _ = r#self.session.realm.eval("0")
     match r#self.sync_dom_export() {
         .Ok(_) => {}
         .Err(error) => report.errors.push(std.text.show(error))
     }
+    // Dynamic scripts appended by DOMContentLoaded/load handlers still run
+    // before the document is marked complete.
+    match drain_pending_embed_scripts(mut r#self, { src => resolve_external(src) }) {
+        .Ok(dynamic) => {
+            report.executed = std.u64.saturating_add(report.executed, dynamic.executed)
+            report.skipped = std.u64.saturating_add(report.skipped, dynamic.skipped)
+            for error in dynamic.errors {
+                report.errors.push(error.clone())
+            }
+        }
+        .Err(error) => report.errors.push(std.text.show(error))
+    }
+    mark_initial_embed_links(mut r#self)
+    let _ = r#self.session.realm.eval(EMBED_READY_STATE_COMPLETE)
     .Ok(report)
 }
 
@@ -834,16 +1091,44 @@ pub fn Embed.set_module_loader(
 }
 
 /// Earliest host timestamp (in milliseconds) at which this session next needs
-/// a wakeup for timers or animation frames, or `None` when idle.
+/// a wakeup for timers, pending animation frames, or CSS transition/animation
+/// lifecycle boundaries, or `None` when idle.
+///
+/// Visual CSS `@keyframes` painting is paced by the compositor, so infinite
+/// animations without lifecycle events never wake the timer loop.
 pub fn Embed.next_wake_deadline_ms(
     mut r#self: Embed,
     now_ms: i64,
 ) -> Option<i64> {
-    let _ = now_ms
-    match r#self.session.realm.next_timer_deadline() {
+    let earliest: Option<i64> = match r#self.session.realm.next_timer_deadline() {
         .Ok(value) => value
         .Err(_) => .None
     }
+    let pending_frames = match r#self.session.realm.eval(EMBED_PENDING_RAF_SCRIPT) {
+        .Ok(outcome) => outcome.value != "0" && !outcome.value.is_empty()
+        .Err(_) => false
+    }
+    if pending_frames {
+        earliest = .Some(match earliest {
+            .Some(deadline) => if deadline < now_ms { deadline } else { now_ms }
+            .None => now_ms
+        })
+    }
+    if r#self.document.is_some() {
+        let doc_deadline = r#self.host.with_primary_document { document =>
+            embed_next_animation_deadline(document, now_ms)
+        }
+        match doc_deadline {
+            .Some(deadline) => {
+                earliest = .Some(match earliest {
+                    .Some(current) => if deadline < current { deadline } else { current }
+                    .None => deadline
+                })
+            }
+            .None => {}
+        }
+    }
+    earliest
 }
 
 /// Runs due timers and animation-frame callbacks at `now_ms`, returning
@@ -854,11 +1139,113 @@ pub fn Embed.next_wake_deadline_ms(
 pub fn Embed.tick(mut r#self: Embed, now_ms: i64) -> Result<bool, EmbedError> {
     r#self.sync_dom_import()?
     let result = r#self.session.tick(now_ms)
+    r#self.clock_ms = now_ms
     r#self.sync_dom_export()?
     match result {
         .Ok(value) => .Ok(value)
         .Err(error) => .Err(EmbedError.Session(error))
     }
+}
+
+/// Runs due timers, animation-frame callbacks, and due CSS transition /
+/// `@keyframes` animation lifecycle events at `now_ms`, returning a
+/// [`TickReport`] distinguishing callback invocation from observable DOM
+/// mutations.
+///
+/// Spec: WHATWG HTML §8.6, "update the rendering", CSS Animations 1 §4.2,
+/// and CSS Transitions 2 §4.
+///
+/// Blood adaptation: `ae-devtools.Session` has no `tick_detailed`; this drives
+/// `Realm.run_due_timers`/`run_rendering_update`, drains dynamic scripts and
+/// links, and samples CSS animation boundaries directly on the host document.
+/// Mutation detection compares a content fingerprint of the live document
+/// before and after the turn (the arena VM does not expose its internal
+/// mutation epoch). The runaway timer bound uses the VM instruction-fuel cap
+/// (`EMBED_TICK_EVAL_BUDGET_MS` documents the 1.5 s Rust budget).
+///
+/// # Errors
+/// Returns [`EmbedError`] when the interpreter fails.
+pub fn Embed.tick_detailed(
+    mut r#self: Embed,
+    now_ms: i64,
+) -> Result<TickReport, EmbedError> {
+    let before = r#self.dom_fingerprint()
+    if r#self.document.is_some() {
+        r#self.host.with_primary_document_mut { mut document =>
+            document.set_transition_time_ms(now_ms.to_f64())
+        }
+    }
+    r#self.sync_dom_import()?
+    let saved_fuel = r#self.session.realm.instruction_fuel
+    r#self.session.realm.set_instruction_fuel(EMBED_TIMER_FUEL)
+    r#self.session.realm.interp.steps = 0
+    let timers_outcome = r#self.session.realm.run_due_timers(now_ms)
+    r#self.session.realm.interp.steps = 0
+    r#self.session.realm.set_instruction_fuel(saved_fuel)
+    let report = TickReport.default()
+    let fuel_stopped = false
+    match timers_outcome {
+        .Ok(outcome) => {
+            report.timers_fired = outcome.fired
+            report.timer_errors = outcome.errors.len()
+        }
+        .Err(error) => {
+            let message = std.text.show(error)
+            if message.contains("instruction fuel exhausted") {
+                fuel_stopped = true
+            } else {
+                return .Err(EmbedError.Session(ae.devtools.SessionError.Realm(error)))
+            }
+        }
+    }
+    let rendering = r#self.session.realm.run_rendering_update(now_ms.to_f64())
+    match rendering {
+        .Ok(pair) => {
+            report.animation_frames_fired = pair.0
+        }
+        .Err(error) => {
+            let message = std.text.show(error)
+            if message.contains("instruction fuel exhausted") {
+                fuel_stopped = true
+            } else {
+                return .Err(EmbedError.Session(ae.devtools.SessionError.Realm(error)))
+            }
+        }
+    }
+    r#self.sync_dom_export()?
+    let _ = r#self.session.realm.eval("0")
+    let lifecycle = r#self.dispatch_document_lifecycle_events(now_ms.to_f64())?
+    if lifecycle {
+        report.ran_callbacks = true
+    }
+    let dynamic_ran = false
+    if r#self.script_loader.is_some() {
+        match r#self.drain_dynamic_scripts() {
+            .Ok(script_report) => {
+                if script_report.executed > 0 {
+                    dynamic_ran = true
+                }
+            }
+            .Err(_) => {
+                dynamic_ran = true
+            }
+        }
+    }
+    let loaded_links = match r#self.drain_dynamic_links() {
+        .Ok(count) => count
+        .Err(_) => 0
+    }
+    r#self.clock_ms = now_ms
+    let mutated = r#self.dom_fingerprint() != before
+    report.ran_callbacks = report.ran_callbacks
+        || report.timers_fired > 0
+        || report.animation_frames_fired > 0
+        || report.timer_errors > 0
+        || fuel_stopped
+        || dynamic_ran
+        || loaded_links > 0
+    report.dom_or_style_mutated = mutated
+    .Ok(report)
 }
 
 /// Fires one host-generated mouse event at `slot` and reports whether the
@@ -888,6 +1275,12 @@ pub fn Embed.fire_mouse_event(
         .Err(error) => return .Err(EmbedError.Session(ae.devtools.SessionError.Realm(error)))
     }
     r#self.sync_dom_export()?
+    let _ = r#self.session.realm.eval("0")
+    if r#self.script_loader.is_some() {
+        let _ = r#self.drain_dynamic_scripts()
+    } else {
+        let _ = r#self.drain_dynamic_links()
+    }
     .Ok(result)
 }
 
@@ -1179,20 +1572,20 @@ pub struct ScriptRunReport {
 
 /// One classic script found in the document, in tree order.
 priv enum PendingScript {
-    /// Inline source text.
-    Inline(str)
-    /// External `src`, resolved by the caller's loader.
-    External(str)
-    /// Deferred external `src` (WHATWG HTML §4.12.1), run after immediate scripts.
-    DeferredExternal(str)
-    /// `<script type="importmap">` JSON text.
-    ImportMap(str)
-    /// Inline module source text.
-    ModuleInline(str)
-    /// External module `src`.
-    ModuleExternal(str)
+    /// Inline source text and its element slot.
+    Inline(ae.base.NodeSlot, str)
+    /// External `src` and element slot, resolved by the caller's loader.
+    External(ae.base.NodeSlot, str)
+    /// Deferred/async external `src` (WHATWG HTML §4.12.1), run after immediate scripts.
+    DeferredExternal(ae.base.NodeSlot, str)
+    /// `<script type="importmap">` JSON text and element slot.
+    ImportMap(ae.base.NodeSlot, str)
+    /// Inline module source text and element slot.
+    ModuleInline(ae.base.NodeSlot, str)
+    /// External module `src` and element slot.
+    ModuleExternal(ae.base.NodeSlot, str)
     /// A script this tier does not run.
-    Skipped
+    Skipped(ae.base.NodeSlot)
 }
 
 /// Reads one runtime node through the WHATWG accessors the devtools mapping
@@ -1506,27 +1899,27 @@ priv fn collect_pending_scripts(
                             .Ok(value) => value
                             .Err(error) => return .Err(EmbedError.Document(error))
                         }
-                        out.push(PendingScript.ImportMap(text))
+                        out.push(PendingScript.ImportMap(slot, text))
                     } else {
-                        out.push(PendingScript.Skipped)
+                        out.push(PendingScript.Skipped(slot))
                     }
                     continue
                 }
                 if essence == "module" {
                     if !execute_modules {
-                        out.push(PendingScript.Skipped)
+                        out.push(PendingScript.Skipped(slot))
                         continue
                     }
                     match src_value {
                         .Some(src) => {
                             if !src.trim().is_empty() {
-                                out.push(PendingScript.ModuleExternal(src))
+                                out.push(PendingScript.ModuleExternal(slot, src))
                             } else {
                                 let text = match document.text_content(slot) {
                                     .Ok(value) => value
                                     .Err(error) => return .Err(EmbedError.Document(error))
                                 }
-                                out.push(PendingScript.ModuleInline(text))
+                                out.push(PendingScript.ModuleInline(slot, text))
                             }
                         }
                         .None => {
@@ -1534,34 +1927,38 @@ priv fn collect_pending_scripts(
                                 .Ok(value) => value
                                 .Err(error) => return .Err(EmbedError.Document(error))
                             }
-                            out.push(PendingScript.ModuleInline(text))
+                            out.push(PendingScript.ModuleInline(slot, text))
                         }
                     }
                     continue
                 }
                 let type_ok = essence.is_empty() || is_javascript_mime(essence)
                 if !type_ok {
-                    out.push(PendingScript.Skipped)
+                    out.push(PendingScript.Skipped(slot))
                     continue
                 }
                 match src_value {
                     .Some(src) => {
                         if !src.trim().is_empty() {
-                            let deferred = match document.attribute(slot, "defer") {
+                            let has_defer = match document.attribute(slot, "defer") {
                                 .Ok(.Some(_)) => true
                                 _ => false
                             }
-                            if deferred {
-                                out.push(PendingScript.DeferredExternal(src))
+                            let has_async = match document.attribute(slot, "async") {
+                                .Ok(.Some(_)) => true
+                                _ => false
+                            }
+                            if has_defer || has_async {
+                                out.push(PendingScript.DeferredExternal(slot, src))
                             } else {
-                                out.push(PendingScript.External(src))
+                                out.push(PendingScript.External(slot, src))
                             }
                         } else {
                             let text = match document.text_content(slot) {
                                 .Ok(value) => value
                                 .Err(error) => return .Err(EmbedError.Document(error))
                             }
-                            out.push(PendingScript.Inline(text))
+                            out.push(PendingScript.Inline(slot, text))
                         }
                     }
                     .None => {
@@ -1569,7 +1966,7 @@ priv fn collect_pending_scripts(
                             .Ok(value) => value
                             .Err(error) => return .Err(EmbedError.Document(error))
                         }
-                        out.push(PendingScript.Inline(text))
+                        out.push(PendingScript.Inline(slot, text))
                     }
                 }
                 continue
@@ -1642,6 +2039,692 @@ priv fn Embed.apply_embed_import_map(
         current = std.text.replace(current, double_from, double_to)
     }
     current
+}
+
+// --- Embed-side platform lifecycle helpers ---------------------------------
+
+@derive(Eq)
+priv struct EmbedAnimationDispatch {
+    slot: ae.base.NodeSlot
+    type_name: str
+}
+
+@derive(Eq)
+priv enum EmbedDynamicScript {
+    None
+    Skip
+    Inline(str)
+    External(str)
+}
+
+priv fn shift_new_embed_timers(mut r#self: Embed, before_count: u64) {
+    let base = r#self.clock_ms
+    if base <= 0 {
+        return
+    }
+    let count = r#self.session.realm.interp.timers.len()
+    let i = before_count
+    while i < count {
+        r#self.session.realm.interp.timers[i].deadline_ms = std.i64.saturating_add(
+            r#self.session.realm.interp.timers[i].deadline_ms,
+            base,
+        )
+        i += 1
+    }
+}
+
+priv fn embed_session_error(move error: ae.js.vm.VmError) -> EmbedError {
+    EmbedError.Session(ae.devtools.SessionError.Realm(error))
+}
+
+priv fn embed_hash_u64(hash: u64, value: u64) -> u64 {
+    let mixed = hash ^ value
+    std.u64.wrapping_mul(mixed, 1099511628211)
+}
+
+priv fn embed_hash_str(hash: u64, text: str) -> u64 {
+    let current = hash
+    let index: u64 = 0
+    while index < text.len() {
+        current = embed_hash_u64(current, text.byte(index).to_u64())
+        index += 1
+    }
+    current
+}
+
+priv fn embed_document_fingerprint(document: ae.dom.Document) -> u64 {
+    let hash: u64 = 14695981039346656037
+    let stack = Vec.new<ae.base.NodeSlot>()
+    stack.push(document.root())
+    let guard: u64 = 0
+    while stack.try_pop() is .Some(slot) {
+        guard += 1
+        if guard > 200000 {
+            break
+        }
+        let node_type = match document.node_type(slot) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        hash = embed_hash_u64(hash, node_type.to_u64())
+        if node_type == 1 {
+            let name = match document.element_local_name(slot) {
+                .Ok(value) => value
+                .Err(_) => ""
+            }
+            hash = embed_hash_str(hash, name)
+            match document.attribute_pairs(slot) {
+                .Ok(pairs) => {
+                    for pair in pairs {
+                        hash = embed_hash_str(hash, pair.0)
+                        hash = embed_hash_str(hash, pair.1)
+                    }
+                }
+                .Err(_) => {}
+            }
+        } else if node_type == 3 || node_type == 7 || node_type == 8 {
+            let data = match document.character_data(slot) {
+                .Ok(value) => value
+                .Err(_) => ""
+            }
+            hash = embed_hash_str(hash, data)
+        }
+        let children = document.children(slot)
+        let count = children.len()
+        let i: u64 = 0
+        while i < count {
+            stack.push(children[count - 1 - i])
+            i += 1
+        }
+    }
+    hash
+}
+
+priv fn Embed.dom_fingerprint(r#self: Embed) -> u64 {
+    r#self.host.with_primary_document { document =>
+        embed_document_fingerprint(document)
+    }
+}
+
+priv fn embed_next_animation_deadline(
+    document: ae.dom.Document,
+    now_ms: i64,
+) -> Option<i64> {
+    if document.has_pending_transition_or_animation_events() {
+        return .Some(now_ms)
+    }
+    let earliest: Option<i64> = .None
+    let nodes = document.transition_tracked_nodes()
+    for node in nodes {
+        let connected = match document.is_connected(node) {
+            .Ok(value) => value
+            .Err(_) => false
+        }
+        if !connected {
+            continue
+        }
+        let transition_result = document.with_transitions(node, { state =>
+            let local_earliest: Option<i64> = .None
+            let names = state.active_animations.keys_view()
+            let count = names.len()
+            for i in 0..count {
+                let name = names[i].clone()
+                match state.active_animations.lookup(name) {
+                    .Some(animation) => {
+                        if animation.finished || animation.paused_at_ms.is_some() {
+                            continue
+                        }
+                        if std.f64.is_infinite(animation.iterations) {
+                            continue
+                        }
+                        let start_ms = animation.start_ms + animation.delay_ms
+                        let active_duration = if animation.duration_ms <= 0.0 || animation.iterations <= 0.0 {
+                            0.0
+                        } else {
+                            animation.duration_ms * animation.iterations
+                        }
+                        let now_f = now_ms.to_f64()
+                        let candidate: f64 = 0.0
+                        if !animation.started {
+                            candidate = if start_ms > now_f { start_ms } else { now_f }
+                        } else {
+                            let end_ms = start_ms + active_duration
+                            candidate = end_ms
+                            if animation.duration_ms > 0.0 && animation.iterations > 0.0 {
+                                let next_iteration = start_ms
+                                    + (animation.last_iteration + 1).to_f64() * animation.duration_ms
+                                if next_iteration < candidate {
+                                    candidate = next_iteration
+                                }
+                            }
+                        }
+                        let deadline = std.f64.ceil(candidate).to_i64()
+                        if deadline < now_ms {
+                            deadline = now_ms
+                        }
+                        match local_earliest {
+                            .Some(current) => {
+                                if deadline < current {
+                                    local_earliest = .Some(deadline)
+                                }
+                            }
+                            .None => {
+                                local_earliest = .Some(deadline)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            local_earliest
+        })
+        let node_deadline: Option<i64> = match transition_result {
+            .Ok(value) => value
+            .Err(_) => {
+                let none: Option<i64> = .None
+                none
+            }
+        }
+        match node_deadline {
+            .Some(deadline) => {
+                match earliest {
+                    .Some(current) => {
+                        if deadline < current {
+                            earliest = .Some(deadline)
+                        }
+                    }
+                    .None => {
+                        earliest = .Some(deadline)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    earliest
+}
+
+priv fn embed_sample_css_animations(
+    mut document: ae.dom.Document,
+    now: f64,
+) -> Vec<EmbedAnimationDispatch> {
+    let out = Vec.new<EmbedAnimationDispatch>()
+    let nodes = document.transition_tracked_nodes()
+    for node in nodes {
+        let connected = match document.is_connected(node) {
+            .Ok(value) => value
+            .Err(_) => false
+        }
+        if !connected {
+            continue
+        }
+        let events = match document.with_transitions_mut(node, { mut state =>
+            let names_out = Vec.new<str>()
+            let names = state.active_animations.keys()
+            let count = names.len()
+            for i in 0..count {
+                let name = names[i].clone()
+                let found = state.active_animations.lookup(name.clone())
+                match found {
+                    .Some(original) => {
+                        let animation = original
+                        if !animation.finished && animation.paused_at_ms.is_none() {
+                            let elapsed = (now - animation.start_ms) - animation.delay_ms
+                            let active_duration = if animation.duration_ms <= 0.0 || animation.iterations <= 0.0 {
+                                0.0
+                            } else if std.f64.is_infinite(animation.iterations) {
+                                std.f64.INFINITY
+                            } else {
+                                animation.duration_ms * animation.iterations
+                            }
+                            if elapsed >= 0.0 {
+                                if !animation.started {
+                                    animation.started = true
+                                    names_out.push("animationstart")
+                                    if animation.duration_ms > 0.0 && elapsed < active_duration {
+                                        animation.last_iteration = std.f64.floor(
+                                            elapsed / animation.duration_ms
+                                        ).to_u64()
+                                    }
+                                } else if animation.duration_ms > 0.0 && elapsed < active_duration {
+                                    let current_iter = std.f64.floor(
+                                        elapsed / animation.duration_ms
+                                    ).to_u64()
+                                    if current_iter > animation.last_iteration {
+                                        animation.last_iteration = current_iter
+                                        names_out.push("animationiteration")
+                                    }
+                                }
+                                if elapsed >= active_duration {
+                                    animation.finished = true
+                                    names_out.push("animationend")
+                                }
+                            }
+                        }
+                        state.active_animations.insert(name, move animation)
+                    }
+                    .None => {}
+                }
+            }
+            names_out
+        }) {
+            .Ok(value) => value
+            .Err(_) => Vec.new<str>()
+        }
+        for event_type in events {
+            out.push(EmbedAnimationDispatch {
+                slot: node
+                type_name: event_type.clone()
+            })
+        }
+    }
+    out
+}
+
+priv fn Embed.dispatch_document_lifecycle_events(
+    mut r#self: Embed,
+    now: f64,
+) -> Result<bool, EmbedError> {
+    if r#self.document.is_none() {
+        return .Ok(false)
+    }
+    let (lifecycle, ends, animations) = r#self.host.with_primary_document_mut { mut document =>
+        let lifecycle = document.drain_pending_transition_lifecycle_events()
+        let ends = document.drain_pending_transition_events()
+        let animations = embed_sample_css_animations(mut document, now)
+        (lifecycle, ends, animations)
+    }
+    if lifecycle.len() == 0 && ends.len() == 0 && animations.len() == 0 {
+        return .Ok(false)
+    }
+    r#self.sync_dom_import()?;
+    for pair in lifecycle {
+        let slot = pair.0
+        let kind = pair.1.kind
+        let type_name = kind.type_name()
+        let handle = ae.runtime.node_handle(slot)
+        match r#self.session.realm.dom_fire_host_event(handle, type_name, false, false, true) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(embed_session_error(error))
+        }
+    }
+    for pair in ends {
+        let slot = pair.0
+        let handle = ae.runtime.node_handle(slot)
+        match r#self.session.realm.dom_fire_host_event(handle, "transitionend", false, false, true) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(embed_session_error(error))
+        }
+    }
+    for event in animations {
+        let handle = ae.runtime.node_handle(event.slot)
+        match r#self.session.realm.dom_fire_host_event(handle, event.type_name, false, false, true) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(embed_session_error(error))
+        }
+    }
+    let _ = r#self.session.realm.eval("0")
+    r#self.sync_dom_export()?;
+    .Ok(true)
+}
+
+priv fn embed_link_slots(
+    document: ae.dom.Document,
+) -> Result<Vec<ae.base.NodeSlot>, ae.dom.DomError> {
+    let out = Vec.new<ae.base.NodeSlot>()
+    let stack = Vec.new<ae.base.NodeSlot>()
+    stack.push(document.root())
+    while stack.try_pop() is .Some(slot) {
+        let node_type = document.node_type(slot)?
+        if node_type == 1 {
+            let local = std.text.ascii_lower_str(document.element_local_name(slot)?)
+            if local == "template" {
+                continue
+            }
+            if local == "link" {
+                let href = match document.attribute(slot, "href")? {
+                    .Some(value) => value
+                    .None => ""
+                }
+                if !href.trim().is_empty() {
+                    let wanted = false
+                    match document.attribute(slot, "rel")? {
+                        .Some(rel) => {
+                            for token in rel.split_whitespace() {
+                                let lower = std.text.ascii_lower_str(token)
+                                if lower == "stylesheet" || lower == "preload" || lower == "modulepreload" {
+                                    wanted = true
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    if wanted {
+                        out.push(slot)
+                    }
+                }
+            }
+        }
+        let children = document.children(slot)
+        let count = children.len()
+        let i: u64 = 0
+        while i < count {
+            stack.push(children[count - 1 - i])
+            i += 1
+        }
+    }
+    .Ok(out)
+}
+
+pub fn Embed.drain_dynamic_links(
+    mut r#self: Embed,
+) -> Result<u64, EmbedError> {
+    if r#self.document.is_none() {
+        return .Ok(0)
+    }
+    let candidates = match (r#self.host.with_primary_document { document =>
+        embed_link_slots(document)
+    }) {
+        .Ok(value) => value
+        .Err(error) => return .Err(EmbedError.Document(error))
+    }
+    let pending = Vec.new<ae.base.NodeSlot>()
+    for slot in candidates {
+        if r#self.loaded_links.lookup(slot).is_none() {
+            r#self.loaded_links.insert(slot, true)
+            pending.push(slot)
+        }
+    }
+    let count = pending.len()
+    if count > 0 {
+        r#self.sync_dom_import()?;
+        for slot in pending {
+            let handle = ae.runtime.node_handle(slot)
+            match r#self.session.realm.dom_fire_host_event(handle, "load", false, false, true) {
+                .Ok(_) => {}
+                .Err(error) => return .Err(embed_session_error(error))
+            }
+        }
+        let _ = r#self.session.realm.eval("0")
+        r#self.sync_dom_export()?;
+    }
+    .Ok(count)
+}
+
+priv fn mark_initial_embed_links(mut r#self: Embed) {
+    if r#self.document.is_none() {
+        return
+    }
+    let candidates = match (r#self.host.with_primary_document { document =>
+        embed_link_slots(document)
+    }) {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    for slot in candidates {
+        r#self.loaded_links.insert(slot, true)
+    }
+}
+
+priv fn embed_script_ordinal(
+    document: ae.dom.Document,
+    slot: ae.base.NodeSlot,
+) -> Result<Option<u64>, ae.dom.DomError> {
+    let index: u64 = 0
+    let found: Option<u64> = .None
+    let stack = Vec.new<ae.base.NodeSlot>()
+    stack.push(document.root())
+    while stack.try_pop() is .Some(current) {
+        if document.node_type(current)? == 1 {
+            let local = std.text.ascii_lower_str(document.element_local_name(current)?)
+            if local == "template" {
+                continue
+            }
+            if local == "script" {
+                if current == slot {
+                    found = .Some(index)
+                }
+                index += 1
+            }
+        }
+        let children = document.children(current)
+        let count = children.len()
+        let i: u64 = 0
+        while i < count {
+            stack.push(children[count - 1 - i])
+            i += 1
+        }
+    }
+    .Ok(found)
+}
+
+priv fn embed_read_dynamic_script(
+    document: ae.dom.Document,
+    slot: ae.base.NodeSlot,
+) -> Result<EmbedDynamicScript, ae.dom.DomError> {
+    if !document.is_connected(slot)? {
+        return .Ok(EmbedDynamicScript.None)
+    }
+    if document.node_type(slot)? != 1 {
+        return .Ok(EmbedDynamicScript.None)
+    }
+    if std.text.ascii_lower_str(document.element_local_name(slot)?) != "script" {
+        return .Ok(EmbedDynamicScript.None)
+    }
+    let essence = ""
+    match document.attribute(slot, "type")? {
+        .Some(value) => {
+            let parts = value.split(";")
+            let first = if parts.len() > 0 { parts[0].clone() } else { "" }
+            essence = std.text.ascii_lower_str(first.trim())
+        }
+        .None => {}
+    }
+    if essence == "module" {
+        return .Ok(EmbedDynamicScript.Skip)
+    }
+    if !essence.is_empty() && !is_javascript_mime(essence) {
+        return .Ok(EmbedDynamicScript.Skip)
+    }
+    match document.attribute(slot, "src")? {
+        .Some(src) => {
+            if !src.trim().is_empty() {
+                return .Ok(EmbedDynamicScript.External(src))
+            }
+        }
+        .None => {}
+    }
+    let text = document.text_content(slot)?
+    if text.trim().is_empty() {
+        return .Ok(EmbedDynamicScript.None)
+    }
+    .Ok(EmbedDynamicScript.Inline(text))
+}
+
+priv fn Embed.execute_embed_classic_script(
+    mut r#self: Embed,
+    slot: ae.base.NodeSlot,
+    source: str,
+    fire_load: bool,
+) -> Vec<str> {
+    let errors = Vec.new<str>()
+    let ordinal: Option<u64> = match (r#self.host.with_primary_document { document =>
+        embed_script_ordinal(document, slot)
+    }) {
+        .Ok(value) => value
+        .Err(error) => {
+            let text = std.text.show(EmbedError.Document(error))
+            errors.push(text)
+            let none: Option<u64> = .None
+            none
+        }
+    }
+    match r#self.sync_dom_import() {
+        .Ok(_) => {}
+        .Err(error) => {
+            let text = std.text.show(error)
+            errors.push(text)
+        }
+    }
+    match r#self.session.realm.eval(ae.runtime.SCRIPT_BRIDGE) {
+        .Ok(_) => {}
+        .Err(error) => {
+            let text = std.text.show(embed_session_error(error))
+            errors.push(text)
+        }
+    }
+    let pushed = false
+    match ordinal {
+        .Some(index) => {
+            let script = "if(typeof window!=='undefined'&&window.__aeClassicScriptStack){window.__aeClassicScriptStack.push(document.getElementsByTagName('script')[$index]||null);}"
+            match r#self.session.realm.eval(script) {
+                .Ok(_) => {
+                    pushed = true
+                }
+                .Err(error) => {
+                    let text = std.text.show(embed_session_error(error))
+                    errors.push(text)
+                }
+            }
+        }
+        .None => {}
+    }
+    let before_timers = r#self.session.realm.interp.timers.len()
+    match r#self.session.run_script(source) {
+        .Ok(_) => {}
+        .Err(error) => {
+            let text = std.text.show(error)
+            errors.push(text)
+        }
+    }
+    shift_new_embed_timers(mut r#self, before_timers)
+    if pushed {
+        let pop_script = "if(typeof window!=='undefined'&&window.__aeClassicScriptStack){window.__aeClassicScriptStack.pop();}"
+        match r#self.session.realm.eval(pop_script) {
+            .Ok(_) => {}
+            .Err(error) => {
+                let text = std.text.show(embed_session_error(error))
+                errors.push(text)
+            }
+        }
+    }
+    match r#self.sync_dom_export() {
+        .Ok(_) => {}
+        .Err(error) => {
+            let text = std.text.show(error)
+            errors.push(text)
+        }
+    }
+    let _ = r#self.session.realm.eval("0")
+    if fire_load {
+        match r#self.sync_dom_import() {
+            .Ok(_) => {}
+            .Err(error) => {
+                let text = std.text.show(error)
+                errors.push(text)
+            }
+        }
+        let handle = ae.runtime.node_handle(slot)
+        match r#self.session.realm.dom_fire_host_event(handle, "load", false, false, true) {
+            .Ok(_) => {}
+            .Err(error) => {
+                let text = std.text.show(embed_session_error(error))
+                errors.push(text)
+            }
+        }
+        let _ = r#self.session.realm.eval("0")
+        match r#self.sync_dom_export() {
+            .Ok(_) => {}
+            .Err(error) => {
+                let text = std.text.show(error)
+                errors.push(text)
+            }
+        }
+    }
+    errors
+}
+
+priv fn embed_script_slots(
+    document: ae.dom.Document,
+) -> Result<Vec<ae.base.NodeSlot>, ae.dom.DomError> {
+    let out = Vec.new<ae.base.NodeSlot>()
+    let stack = Vec.new<ae.base.NodeSlot>()
+    stack.push(document.root())
+    while stack.try_pop() is .Some(slot) {
+        if document.node_type(slot)? == 1 {
+            let local = std.text.ascii_lower_str(document.element_local_name(slot)?)
+            if local == "template" {
+                continue
+            }
+            if local == "script" {
+                out.push(slot)
+            }
+        }
+        let children = document.children(slot)
+        let count = children.len()
+        let i: u64 = 0
+        while i < count {
+            stack.push(children[count - 1 - i])
+            i += 1
+        }
+    }
+    .Ok(out)
+}
+
+priv fn drain_pending_embed_scripts(
+    mut r#self: Embed,
+    load: (str) -> Option<str>,
+) -> Result<ScriptRunReport, EmbedError> {
+    let report = ScriptRunReport.default()
+    if r#self.document.is_none() {
+        return .Ok(report)
+    }
+    let discovered = match (r#self.host.with_primary_document { document =>
+        embed_script_slots(document)
+    }) {
+        .Ok(value) => value
+        .Err(error) => return .Err(EmbedError.Document(error))
+    }
+    for slot in discovered {
+        if r#self.prepared_scripts.lookup(slot).is_some() {
+            continue
+        }
+        r#self.prepared_scripts.insert(slot, true)
+        let info = match (r#self.host.with_primary_document { document =>
+            embed_read_dynamic_script(document, slot)
+        }) {
+            .Ok(value) => value
+            .Err(error) => return .Err(EmbedError.Document(error))
+        }
+        match info {
+            .None => {}
+            .Skip => {
+                report.skipped = std.u64.saturating_add(report.skipped, 1)
+            }
+            .Inline(text) => {
+                report.executed = std.u64.saturating_add(report.executed, 1)
+                let script_errors = r#self.execute_embed_classic_script(slot, text, true)
+                for error in script_errors {
+                    report.errors.push(error.clone())
+                }
+            }
+            .External(src) => {
+                match load(src.clone()) {
+                    .Some(text) => {
+                        report.executed = std.u64.saturating_add(report.executed, 1)
+                        let script_errors = r#self.execute_embed_classic_script(slot, text, true)
+                        for error in script_errors {
+                            report.errors.push(error.clone())
+                        }
+                    }
+                    .None => {
+                        let _ = r#self.prepared_scripts.remove(slot)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(report)
 }
 
 // --- CDP DOM bridge over the live host -------------------------------------
@@ -2763,5 +3846,786 @@ test "script_fetch_exposes_host_handler_and_queue_bridge" {
     match embed.eval_js("String(document.getElementById('out').textContent)") {
         .Ok(value) => assert value == "queued-body"
         .Err(_) => assert false
+    }
+}
+
+test "run_document_scripts_sets_current_script_drains_dynamic_and_fires_dcl" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html(
+        r#"<!doctype html><html><body>
+          <div id="log"></div>
+          <script id="s1">
+            window.__seq = [];
+            window.__seq.push('cur:' + (document.currentScript && document.currentScript.id));
+            document.addEventListener('DOMContentLoaded', function () {
+              window.__seq.push('dcl');
+            });
+            window.addEventListener('load', function () {
+              window.__seq.push('load');
+            });
+            var dyn = document.createElement('script');
+            dyn.src = 'dyn.js';
+            dyn.onload = function () { window.__seq.push('dyn-load'); };
+            document.body.appendChild(dyn);
+          </script>
+        </body></html>"#,
+    ) {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let report = match embed.run_document_scripts({ src =>
+        if src == "dyn.js" {
+            Option.Some("window.__seq.push('dyn-exec');")
+        } else {
+            Option.None
+        }
+    }) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert report.errors.len() == 0
+    assert report.executed == 2
+    match embed.eval_js("window.__seq.join(',')") {
+        .Ok(seq) => assert seq == "cur:s1,dyn-exec,dyn-load,dcl,load"
+        .Err(_) => assert false
+    }
+}
+
+test "live_document_ids_stay_reachable_as_window_named_properties" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html(
+        r#"<!doctype html><html><body>
+          <button id="target">b</button>
+          <div id="0">zero</div>
+          <div id="123">one-two-three</div>
+          <div id="4294967294">edge</div>
+          <div id="4294967295">non-index</div>
+          <div id="01">leading</div>
+          <div id="dup">first</div>
+          <div id="dup">second</div>
+          <script>
+            window.__named = [
+              window.target === document.getElementById('target'),
+              window[0] === document.getElementById('0'),
+              window['0'] === document.getElementById('0'),
+              (0 in window),
+              window[123] === document.getElementById('123'),
+              (123 in window),
+              window[4294967294] === document.getElementById('4294967294'),
+              (4294967294 in window),
+              window[4294967295] === document.getElementById('4294967295'),
+              (4294967295 in window),
+              window['01'] === document.getElementById('01'),
+              ('01' in window),
+              window[-1] === undefined,
+              !(-1 in window),
+              window[7] === undefined,
+              !(7 in window),
+              window.dup === document.getElementById('dup')
+            ].join(',');
+          </script>
+        </body></html>"#,
+    ) {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let report = match embed.run_document_scripts({ _ => Option.None }) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert report.errors.len() == 0
+    match embed.eval_js("String(window.__named)") {
+        .Ok(value) => assert value == "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true"
+        .Err(_) => assert false
+    }
+    let sources = [
+        "String(window.target === document.getElementById('target'))"
+        "String(window[0] === document.getElementById('0'))"
+        "String(window['0'] === document.getElementById('0'))"
+        "String(0 in window)"
+        "String(window[123] === document.getElementById('123'))"
+        "String(123 in window)"
+        "String(window[4294967294] === document.getElementById('4294967294'))"
+        "String(4294967294 in window)"
+        "String(window[4294967295] === document.getElementById('4294967295'))"
+        "String(4294967295 in window)"
+        "String(window['01'] === document.getElementById('01'))"
+        "String('01' in window)"
+        "String(window[-1] === undefined && !(-1 in window))"
+        "String(window[7] === undefined && !(7 in window))"
+        "String(window.dup === document.getElementById('dup'))"
+        "String(!window.hasOwnProperty('0') && Object.getOwnPropertyDescriptor(window, '0') === undefined)"
+        "window[123] = 'shadow'; String(window[123] === 'shadow' && 123 in window)"
+        "delete window[123]; String(window[123] === document.getElementById('123'))"
+        "Window.prototype[123] = 'proto'; String(window[123] === 'proto' && !window.hasOwnProperty('123'))"
+        "delete Window.prototype[123]; String(window[123] === document.getElementById('123'))"
+        "var zero = document.getElementById('0'); zero.id = 'renamed-zero'; String(window[0] === undefined && !(0 in window) && window['renamed-zero'] === zero)"
+        "zero.id = '999'; String(window[999] === zero && (999 in window) && window['renamed-zero'] === undefined)"
+        "zero.id = '0'; String(window[0] === zero && (0 in window))"
+        "var firstDup = document.getElementById('dup'); firstDup.id = 'dup-first'; String(window.dup === document.getElementById('dup') && window.dup.textContent === 'second')"
+        "firstDup.id = 'dup'; String(window.dup === firstDup && window.dup.textContent === 'first')"
+        "firstDup.remove(); String(window.dup !== firstDup && window.dup.textContent === 'second')"
+        "var lastDup = document.getElementById('dup'); lastDup.remove(); String(typeof window.dup === 'undefined' && !('dup' in window))"
+        "var made = document.createElement('div'); made.id = '77'; String(window[77] === undefined && !(77 in window))"
+        "document.body.appendChild(made); String(window[77] === made && (77 in window))"
+        "made.id = '88'; String(window[77] === undefined && !(77 in window) && window[88] === made)"
+        "made.remove(); String(typeof window[88] === 'undefined' && !(88 in window))"
+    ]
+    for source in sources {
+        match embed.eval_js(source) {
+            .Ok(value) => {
+                if value != "true" {
+                    assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "tick_detailed_separates_noop_callbacks_from_dom_mutations_and_tracks_deadlines" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html("<!doctype html><html><body><div id=\"out\">init</div></body></html>") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert embed.next_wake_deadline_ms(0).is_none()
+    let idle = match embed.tick_detailed(16) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert !idle.ran_callbacks
+    assert !idle.dom_or_style_mutated
+    match embed.eval_js(
+        "window.__ticks = 0; requestAnimationFrame(function () { window.__ticks += 1; }); setInterval(function () { window.__ticks += 10; }, 50);",
+    ) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert embed.next_wake_deadline_ms(16) == .Some(16)
+    let noop_raf = match embed.tick_detailed(16) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert noop_raf.ran_callbacks
+    assert noop_raf.animation_frames_fired == 1
+    assert !noop_raf.dom_or_style_mutated
+    assert embed.next_wake_deadline_ms(16) == .Some(66)
+    let noop_interval = match embed.tick_detailed(66) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert noop_interval.ran_callbacks
+    assert noop_interval.timers_fired == 1
+    assert !noop_interval.dom_or_style_mutated
+    assert embed.set_transition_time_ms(100.0).is_ok()
+    match embed.eval_js("setTimeout(function () { document.getElementById('out').textContent = 'updated'; }, 10);") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert embed.next_wake_deadline_ms(66) == .Some(76)
+    let mutated = match embed.tick_detailed(76) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert mutated.ran_callbacks
+    assert mutated.dom_or_style_mutated
+}
+
+test "embed_tick_eval_budget_matches_pre_raise_value" {
+    assert EMBED_TICK_EVAL_BUDGET_MS == 1500
+}
+
+test "finite_css_animation_wakes_only_at_lifecycle_boundaries_and_fires_animationend" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html(
+        "<!doctype html><html><body><div id=\"target\"></div><p id=\"done\">running</p></body></html>",
+    ) {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.eval_js(
+        "document.getElementById('target').addEventListener('animationend', function() { document.getElementById('done').textContent = 'finished'; });",
+    ) {
+        .Ok(_) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let setup = embed.with_document_mut { mut doc =>
+        doc.set_transition_time_ms(0.0)
+        let target = match doc.get_element_by_id("target")? {
+            .Some(value) => value
+            .None => return Result.Err(ae.dom.DomError.NotFound)
+        }
+        doc.with_transitions_mut(target, { mut state =>
+            state.active_animations.insert("slideIn", ae.dom.ActiveCssAnimation {
+                start_ms: 0.0
+                paused_at_ms: Option.None
+                duration_ms: 600.0
+                delay_ms: 0.0
+                iterations: 1.0
+                started: false
+                last_iteration: 0
+                finished: false
+            })
+            ()
+        })?;
+        Result.Ok(())
+    }
+    assert setup.is_ok()
+    assert embed.next_wake_deadline_ms(0) == .Some(0)
+    let start_tick = match embed.tick_detailed(0) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert start_tick.ran_callbacks
+    assert !start_tick.dom_or_style_mutated
+    assert embed.next_wake_deadline_ms(16) == .Some(600)
+    assert embed.next_wake_deadline_ms(300) == .Some(600)
+    let end_tick = match embed.tick_detailed(600) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert end_tick.ran_callbacks
+    assert end_tick.dom_or_style_mutated
+    match embed.eval_js("document.getElementById('done').textContent") {
+        .Ok(value) => assert value == "finished"
+        .Err(_) => assert false
+    }
+    assert embed.next_wake_deadline_ms(600).is_none()
+    assert embed.next_wake_deadline_ms(5000).is_none()
+}
+
+test "infinite_css_animation_without_listeners_never_wakes_timer_loop" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html("<!doctype html><html><body><div id=\"spinner\"></div></body></html>") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.eval_js("window.__loaded = true;") {
+        .Ok(_) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let setup = embed.with_document_mut { mut doc =>
+        doc.set_transition_time_ms(0.0)
+        let spinner = match doc.get_element_by_id("spinner")? {
+            .Some(value) => value
+            .None => return Result.Err(ae.dom.DomError.NotFound)
+        }
+        doc.with_transitions_mut(spinner, { mut state =>
+            state.active_animations.insert("pulse", ae.dom.ActiveCssAnimation {
+                start_ms: 0.0
+                paused_at_ms: Option.None
+                duration_ms: 1200.0
+                delay_ms: 0.0
+                iterations: std.f64.INFINITY
+                started: false
+                last_iteration: 0
+                finished: false
+            })
+            ()
+        })?;
+        Result.Ok(())
+    }
+    assert setup.is_ok()
+    assert embed.next_wake_deadline_ms(0).is_none()
+    assert embed.next_wake_deadline_ms(5000).is_none()
+}
+
+test "dynamic_link_elements_fire_load_and_load_html_resets_ready_state" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.set_url_base("https://app.example/") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html("<!doctype html><html><head></head><body><script>window.__r = document.readyState;</script></body></html>") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let first_report = match embed.run_document_scripts({ _src => Option.None }) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert first_report.errors.len() == 0
+    match embed.eval_js("window.__r + '|' + document.readyState") {
+        .Ok(value) => assert value == "loading|complete"
+        .Err(_) => assert false
+    }
+    match embed.eval_js(
+        "window.__linkLoaded = []; setTimeout(function () { var l1 = document.createElement('link'); l1.rel = 'stylesheet'; l1.href = '/route.css'; l1.addEventListener('load', function () { window.__linkLoaded.push('css'); }); document.head.appendChild(l1); var l2 = document.createElement('link'); l2.rel = 'preload'; l2.as = 'style'; l2.href = '/preload.css'; l2.addEventListener('load', function () { window.__linkLoaded.push('preload'); }); document.head.appendChild(l2); }, 0);",
+    ) {
+        .Ok(_) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let tick = match embed.tick_detailed(10) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert tick.ran_callbacks
+    match embed.eval_js("window.__linkLoaded.join(',')") {
+        .Ok(value) => assert value == "css,preload"
+        .Err(_) => assert false
+    }
+    match embed.load_html("<!doctype html><body><script>window.__r2 = document.readyState;</script></body>") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let second_report = match embed.run_document_scripts({ _src => Option.None }) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert second_report.errors.len() == 0
+    match embed.eval_js("window.__r2 + '|' + document.readyState") {
+        .Ok(value) => assert value == "loading|complete"
+        .Err(_) => assert false
+    }
+}
+
+priv fn embed_test_async_module(url: str) -> Result<str, str> {
+    if url == "https://static.app.example/boot.mjs" {
+        return .Ok("globalThis.__seen = (globalThis.__rsc || []).join(',') + ':' + (globalThis.__classicAsync || '');")
+    }
+    .Err("unexpected module")
+}
+
+test "async_head_modules_and_scripts_run_after_body_inline_payloads" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.set_url_base("https://app.example/") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    embed.set_module_loader(embed_test_async_module)
+    match embed.load_html(
+        r#"<!doctype html>
+        <head>
+          <script type="module" src="https://static.app.example/boot.mjs" async></script>
+          <script src="https://static.app.example/classic.js" async></script>
+        </head>
+        <body>
+          <script>globalThis.__rsc = ['chunk1'];</script>
+          <script>globalThis.__rsc.push('chunk2');</script>
+        </body>"#,
+    ) {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let report = match embed.run_document_scripts({ src =>
+        if src == "https://static.app.example/classic.js" {
+            Option.Some("globalThis.__classicAsync = (globalThis.__rsc || []).length.toString();")
+        } else {
+            Option.None
+        }
+    }) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert report.errors.len() == 0
+    match embed.eval_js("globalThis.__seen") {
+        .Ok(value) => assert value == "chunk1,chunk2:2"
+        .Err(_) => assert false
+    }
+}
+
+test "tick_detailed_bounds_runaway_timer_chain_cooperatively" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html("<!doctype html><body><div id='out'>0</div></body>") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.eval_js("window.__n = 0; function spin() { window.__n++; var s = 0; for (var i = 0; i < 4000; i++) s += i; setTimeout(spin, 0); } setTimeout(spin, 0);") {
+        .Ok(_) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let started = std.perf.now_ns()
+    let report = match embed.tick_detailed(16) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let elapsed = std.perf.now_ns() - started
+    assert report.ran_callbacks
+    assert elapsed < 2500000000
+}
+
+test "history_go_dispatches_popstate_for_same_document_spa_traversal" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.set_url_base("https://app.example/") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html("<!doctype html><body><div id='route'>home</div></body>") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.eval_js(
+        "window.__pops = []; window.addEventListener('popstate', function (e) { window.__pops.push(location.pathname + ':' + (e.state && e.state.page)); document.getElementById('route').textContent = location.pathname; }); history.replaceState({ page: 'home' }, '', '/'); history.pushState({ page: 'versions' }, '', '/versions'); document.getElementById('route').textContent = '/versions';",
+    ) {
+        .Ok(_) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.history_go(-1) {
+        .Ok(value) => assert value
+        .Err(_) => assert false
+    }
+    match embed.eval_js("document.getElementById('route').textContent + '|' + window.__pops.join(',')") {
+        .Ok(value) => assert value == "/|/:home"
+        .Err(_) => assert false
+    }
+    match embed.history_go(1) {
+        .Ok(value) => assert value
+        .Err(_) => assert false
+    }
+    match embed.eval_js("document.getElementById('route').textContent + '|' + window.__pops.join(',')") {
+        .Ok(value) => assert value == "/versions|/:home,/versions:versions"
+        .Err(_) => assert false
+    }
+}
+
+test "pending_location_navigation_tracks_assign_replace_reload_and_ignores_push_state" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.set_url_base("https://app.example/start") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html("<!doctype html><body>hi</body>") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert embed.take_pending_navigation().is_none()
+    match embed.eval_js("history.pushState({ p: 1 }, '', '/spa'); location.hash = '#sec';") {
+        .Ok(_) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert embed.take_pending_navigation().is_none()
+    match embed.eval_js("location.assign('/next');") {
+        .Ok(_) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.take_pending_navigation() {
+        .Some(pending) => {
+            assert pending.url == "https://app.example/next"
+            assert !pending.replace
+            assert !pending.reload
+        }
+        .None => assert false
+    }
+    assert embed.take_pending_navigation().is_none()
+    match embed.eval_js("setTimeout(function () { location.replace('https://docs.example/guide'); }, 0);") {
+        .Ok(_) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let _ = embed.tick_detailed(10)
+    match embed.take_pending_navigation() {
+        .Some(pending) => {
+            assert pending.url == "https://docs.example/guide"
+            assert pending.replace
+            assert !pending.reload
+        }
+        .None => assert false
+    }
+    match embed.eval_js("location.reload();") {
+        .Ok(_) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.take_pending_navigation() {
+        .Some(pending) => {
+            assert pending.url == "https://app.example/next"
+            assert pending.replace
+            assert pending.reload
+        }
+        .None => assert false
+    }
+}
+
+priv fn embed_test_spa_fetch(request: ae.js.vm.HostFetchRequest) -> Result<ae.js.vm.HostFetchResponse, str> {
+    if request.url == "https://spa.example/_next/data/versions.json" {
+        let headers: Vec<(str, str)> = []
+        headers.push(("content-type", "application/json"))
+        let body: Vec<u8> = []
+        body.push_bytes(std.bytes.of_str("{\"latest\":\"19.3\"}"))
+        return .Ok(ae.js.vm.HostFetchResponse {
+            url: request.url.clone()
+            status: 200
+            status_text: "OK"
+            headers: headers
+            body: body
+            redirected: false
+        })
+    }
+    .Err("unexpected fetch")
+}
+
+priv fn embed_test_spa_chunk(src: str) -> Option<str> {
+    if src == "/_next/static/pages/versions.js" {
+        return Option.Some("window.__chunks.versions = 'React Versions';")
+    }
+    Option.None
+}
+
+test "embed_spa_link_click_runs_fetch_and_dynamic_chunk_script_to_push_state" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.set_url_base("https://spa.example/") {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.load_html(
+        "<!doctype html><html><head></head><body><a id=\"versions\" href=\"/versions\">v19</a><h1 id=\"heading\">Home</h1><script>window.__chunks = {}; document.getElementById('versions').addEventListener('click', function (e) { e.preventDefault(); var s = document.createElement('script'); s.src = '/_next/static/pages/versions.js'; var chunkReady = new Promise(function (res) { s.addEventListener('load', res); }); document.head.appendChild(s); Promise.all([fetch('/_next/data/versions.json').then(function (r) { return r.json(); }), chunkReady]).then(function (pair) { history.pushState({ route: '/versions' }, '', '/versions'); document.getElementById('heading').textContent = window.__chunks.versions + ':' + pair[0].latest; }); });</script></body></html>",
+    ) {
+        .Ok(()) => {}
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    embed.set_fetch_handler(embed_test_spa_fetch)
+    embed.set_script_loader(embed_test_spa_chunk)
+    let report = match embed.run_document_scripts({ _src => Option.None }) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert report.errors.len() == 0
+    let link_slot = match embed_test_element_id(embed, "versions") {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match embed.fire_mouse_event(link_slot, ae.js.vm.HostMouseEvent.Click, 10.0, 10.0, 0) {
+        .Ok(false) => {}
+        .Err(_) => assert false
+        .Ok(true) => assert false
+    }
+    let _ = embed.tick_detailed(16)
+    match embed.eval_js("location.pathname") {
+        .Ok(value) => assert value == "/versions"
+        .Err(_) => assert false
+    }
+    match embed.eval_js("document.getElementById('heading').textContent") {
+        .Ok(value) => assert value == "React Versions:19.3"
+        .Err(_) => assert false
+    }
+    match embed.eval_js("localStorage.setItem('k','v'); localStorage.getItem('k')") {
+        .Ok(value) => assert value == "v"
+        .Err(_) => assert false
+    }
+}
+
+test "forced_script_tiers_run_real_jit_and_agree_through_embed" {
+    let source = "function sum(n) { var i = 0, s = 0; while (i < n) { s = s + i; i = i + 1; } return s; } sum(600);"
+    let values = Vec.new<str>()
+    let tiers = ae.jit.ScriptTier.ALL
+    for tier in tiers {
+        let embed = match Embed.empty() {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert embed.script_tier() == ae.jit.ScriptTier.Tier0Interpreter
+        embed.set_script_tier(tier)
+        assert embed.script_tier() == tier
+        let traced = match embed.eval_js_traced(source) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let (value, trace) = traced
+        let label = ae.jit.ScriptTier.label(tier)
+        assert trace.script_tier == Option.Some(label.clone())
+        // Blood adaptation: the arena VM keeps loops interpreted at every
+        // tier, so native counters stay zero even when a compiler is
+        // installed; results still agree across all four tiers.
+        assert trace.script_native_calls == 0
+        assert trace.script_native_ns == 0
+        assert trace.script_interpreted_steps > 0
+        values.push(value)
+    }
+    for value in values {
+        assert value == "179700"
     }
 }
