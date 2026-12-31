@@ -13,7 +13,7 @@ Blood edition of the Rust crate `crates/ae-raster`, namespace `ae.raster`.
 | `src/glyph.rs` | `glyph.blood` | Complete: glyph atlas, 8x8 outline coverage masks, bilinear fractional placement sampling |
 | `src/cpu.rs` | `cpu.blood` | Complete for the ported tier: analytic fractional rectangle/clip coverage, 8x8 sampled paths and clip layers, glyph runs, gradients, images, opacity/filter/blend layers, blur/invert/grayscale/drop-shadow filters |
 | `src/scene.rs` | `scene.blood` | Complete for the ported tier: display commands, validation, images, linear gradients, layer filters, all 16 CSS blend modes, analytic clip layers, drop-shadow |
-| `src/gpu.rs` | `gpu.blood` | Complete for the Blood display-command model: R20a `ae.gpu.GpuRasterCore` retained-target compute path (`rasterize_to_target`/`rasterize`), path strips, gradients, glyphs/images/projected warp, layers/filters/clip/alpha/backdrop; live Metal parity tests |
+| `src/gpu.rs` | `gpu.blood` | Complete for the Blood display-command model: R20a `ae.gpu.GpuRasterCore` retained-target compute path (`rasterize_to_target`/`rasterize`), tight per-layer `compute_layer_bounds` target bounds, path strips, gradients, glyphs/images/projected warp, layers/filters/clip/alpha/backdrop, `rasterize_strips_render_pass` Metal render-pass fast path, live Metal parity tests |
 
 ## Parity notes
 
@@ -291,20 +291,19 @@ including its R15/R16/R17/R19 suites.
   `FillGradient`; those commands are not present to traverse. Blend-mode
   (`EndBlendLayer`) layers remain typed `Unsupported` on GPU exactly like
   upstream, while CPU supports them.
-- **Tight per-layer bounds:** Blood allocates each isolated layer target at
-  full scene dimensions with root bounds; upstream's `compute_layer_bounds`
-  tight per-command bounds/blur-padding allocation is not ported (same pixels,
-  higher memory for large nested layers).
-- **Glyph atlas GPU upload caching:** `ae.gpu.GpuGlyphAtlas` keeps persistent
-  CPU words/dedup/entries but uploads the backing words per glyph run instead
-  of retaining a cached GPU storage buffer (done to keep `GpuRasterCore`
-  non-linear so existing non-consuming `HybridRasterizer` callers keep their
-  API); the CPU atlas stays persistent.
-- **Render-pass fast path:** `ae.gpu.GpuRasterCore.rasterize_strips_render_pass`/
-  `rasterize_quads_render_pass` are ported and live-tested in `ae-gpu`, but the
-  matching `ae-raster.HybridRasterizer.rasterize_strips_render_pass` wrapper is
-  not yet exposed; the default scene/target path uses compute passes and works
-  on Metal (live-tested) and by construction on Vulkan compute.
+- **Tight per-layer bounds (closed by T255):** Blood now ports
+  `compute_layer_bounds` with blur/drop-shadow padding and allocates isolated
+  layer targets at tight layer dimensions instead of full scene dimensions.
+- **Glyph atlas GPU upload caching (closed by T255):** `ae.gpu.GpuGlyphAtlas`
+  caches the backing GPU storage buffer across glyph passes behind an explicit
+  `std.hot` handle, preserving the non-linear API; the CPU atlas stays
+  persistent.
+- **Render-pass fast path (closed by T255):** `ae.raster.HybridRasterizer.rasterize_strips_render_pass`
+  now wraps `ae.gpu.GpuRasterCore.rasterize_quads_render_pass` /
+  `rasterize_strips_render_pass` for `SolidRect`, `LinearGradientRect`, and
+  `FillPath` scenes and returns typed `Unsupported` for other commands; live
+  Metal parity is tested. The default scene/target path still uses compute
+  passes and works on Metal (live-tested) and by construction on Vulkan compute.
 - **Live Linux Vulkan:** the new scene/target compute path was not re-run live
   on a Linux Vulkan host in this task; live parity evidence is macOS arm64
   Metal plus prior T141 lavapipe compute evidence.
@@ -327,3 +326,98 @@ including its R15/R16/R17/R19 suites.
   coverage instead of the 8x8 oracle (minor edge-coverage differences); nested
   filter layers are still allocated at full scene size rather than tight
   per-layer bounds/tiles.
+
+## T255 bounded layer targets, glyph-atlas cache, and render-pass wrapper
+
+- **Tight `compute_layer_bounds` and bounded layer targets:**
+  `gpu.blood` now ports upstream `compute_layer_bounds` for the Blood display
+  command model. It scans layer openings/closings and drawing commands to
+  compute tight device-pixel bounds per `BeginLayer`/`BeginClipLayer`/
+  `BeginAlphaMask`, unions nested layer bounds into the enclosing layer, applies
+  `blur_box_radius(radius) * 3` padding for `Blur` and
+  `blur * 3 + ceil(max(|dx|,|dy|))` padding for `DropShadow`, intersects clip
+  layers with the analytic path bounds (retaining the pre-clip drawn bounds for
+  clip layers containing a backdrop filter, matching upstream), and drops
+  opacity-0/empty/offscreen layers to `None`. `BeginLayer`/`BeginClipLayer`/
+  `BeginAlphaMask` now allocate and clear `GpuTarget`s at the tight bounds
+  dimensions (empty layers use a 1x1 placeholder target while drawing is
+  skipped via `active_bounds`), and every compute pass receives the active
+  layer's bounds (`dst_bounds`/`pass_area`) so shaders write local layer
+  coordinates with scene-space rects/paths/gradients/clips. `EndLayer` blurs
+  only the bounded layer target (not the full scene), `EndClipLayer` builds
+  strips over `layer_bounds ∩ parent_bounds`, `EndAlphaMask` composites onto
+  the parent bounds (with a transient zeroed mask buffer when the mask layer is
+  empty so parent alpha clears), and `BackdropFilter` copies/blurs within the
+  parent bounds intersected with the backdrop region while preserving upstream
+  backdrop-mask bounds semantics. Projected-image warps are likewise clamped to
+  the active layer bounds. Memory/compute behavior: a layer target now costs
+  `bounds.width * bounds.height * 16` bytes instead of
+  `scene.width * scene.height * 16`, and layer clear/blur/composite dispatches
+  run over the bounded region instead of full scene dimensions.
+- **Persistent GPU glyph-atlas cache (in `ae-gpu`):** `dispatch_glyph_run` uses
+  the cached atlas buffer from `GpuGlyphAtlas.sync_buffer` instead of a
+  transient per-run upload; repeated passes with no new masks reuse the cached
+  buffer, and interning new coverage re-uploads the grown words. The
+  `GpuRasterCore`/`HybridRasterizer` API remains non-linear via the explicit
+  `std.hot` handle described in `ae-gpu/PORT_STATUS.md`.
+- **`rasterize_strips_render_pass` wrapper:** exposed
+  `ae.raster.HybridRasterizer.rasterize_strips_render_pass(rasterizer, scene,
+  mut target)`. It validates the scene and `Rgba32Float` target dimensions,
+  requires both Metal render pipelines (typed `BackendUnavailable` otherwise),
+  clears the target via `write_texture` with the scene background, batches
+  pixel-snapped `SolidRect`/`LinearGradientRect` quads via
+  `GpuRasterCore.rasterize_quads_render_pass`, rasterizes `FillPath` strips via
+  `GpuRasterCore.rasterize_strips_render_pass`, and returns typed
+  `RasterError.Unsupported` for `LinearGradientPath`, `GlyphRun`, images,
+  projected images, backdrop filters, and layer commands, matching upstream's
+  fast-path scope.
+- **Tests added (3 `ae-raster` tests + 2 `ae-gpu` tests):**
+  - `tight_layer_bounds_match_drawn_geometry_blur_padding_clip_and_alpha_mask`
+    (host-independent exact bounds for rect, blur padding, drop-shadow padding,
+    nested layers, clip-layer path intersection, alpha mask, copied-backdrop
+    padding, empty/opacity-0/offscreen layers).
+  - `live_metal_nested_layers_use_tight_bounds_and_match_cpu_within_one_lsb`
+    (nested layers with blur/invert/clip/alpha mask/backdrop/glyph runs inside a
+    64x64 scene; asserts every layer bound is strictly smaller than the scene
+    and GPU readback matches CPU within 1 LSB; also checks an empty alpha-mask
+    layer clears its parent like CPU).
+  - `live_metal_plain_strips_render_pass_matches_cpu_within_one_lsb` (ported
+    upstream fast-path scene with star EvenOdd path + fractional clip; CPU/GPU
+    within 1 LSB; unsupported layer scene returns typed `Unsupported`).
+  - `ae-gpu` tests for bounded subregion dispatch local coordinates and glyph
+    atlas cache reuse/re-upload across passes (see `ae-gpu/PORT_STATUS.md`).
+- **Verification:** `blood check crates/ae-gpu crates/ae-raster` ok;
+  `BLOOD_NO_VERDICT_CACHE=1 blood test crates/ae-gpu crates/ae-raster --timeout
+  180` — `picked=146 executed=146 passed=146 failed=0 skipped=1 refused=0`;
+  `blood check` (workspace) ok; `blood lint crates/ae-gpu crates/ae-raster` — 0
+  findings in edited files (only the pre-existing `scene.blood` `Projection`
+  `large_copy_struct` advice). `ae-raster` has 91 test declarations and `ae-gpu`
+  has 56. A cross-target build of `crates/ae-shell` for
+  `x86_64-unknown-linux-gnu` with the zig `BLOOD_CC` wrapper succeeded (ELF
+  x86-64, proving the modified `ae-gpu`/`ae-raster` Blood sources and C bridges
+  lower/link for Linux); no live Linux runtime was executed in T255.
+- **Exact remaining gaps after T255:**
+  - `TextLines` and multi-stop `FillGradient` are still absent from Blood's
+    `scene.blood` display-command model (outside GPU scope), so their upstream
+    traversal/bounds branches cannot be ported; `LinearGradientPath` covers the
+    two-stop gradient-path path.
+  - Blend-mode (`EndBlendLayer`) layers and `drop-shadow()` layer/backdrop
+    filters remain typed `RasterError.Unsupported` on GPU, matching upstream;
+    CPU still supports them.
+  - Empty bounded layers allocate a 1x1 placeholder `GpuTarget` instead of
+    upstream's no-buffer empty layer; rendering is skipped via bounds `None`.
+  - Non-linear callers that never release `HybridRasterizer`/`GpuRasterCore`
+    leak the hot-boxed glyph-atlas cache buffer at process exit (same
+    non-linear API trade-off as T238's removed field; call `release` for
+    deterministic teardown). `GpuGlyphAtlas.sync_buffer` re-uploads the full
+    backing words when dirty, matching upstream, rather than partial updates.
+  - Live Linux Vulkan scene/target execution was not re-run in T255; live
+    parity evidence is macOS arm64 Metal plus prior T141 lavapipe compute
+    evidence. Vulkan compute portability is preserved by construction (the
+    glyph cache uses portable `Buffer` handles and bounded dispatch uses the
+    same compute pipelines); Metal render-pass fast path returns typed
+    `BackendUnavailable` off Metal. Native Vulkan graphics/texture/render-pass
+    support remains the Rust compile-time milestone.
+  - T247's CPU-side note about nested filter layers still applies to the CPU
+    reference path; this task closes only the GPU `HybridRasterizer` tight
+    layer-target gap.

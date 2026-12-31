@@ -443,6 +443,47 @@ modified.
   live Vulkan test skipped), all passing; workspace `blood check` passes and
   `blood lint crates/ae-raster crates/ae-gpu` reports no findings in edited
   `ae-gpu` files.
-- Remaining gap: the persistent GPU glyph atlas storage buffer is not cached
-  across runs (transient upload per glyph pass, see above); all other T235
-  gaps for `GpuRasterCore` pass primitives remain unchanged.
+- Remaining gap (closed in T255 below): the persistent GPU glyph atlas storage
+  buffer is cached across runs again behind an explicit `std.hot` handle, so
+  `GpuRasterCore`/`HybridRasterizer` stay non-linear while repeated glyph passes
+  reuse the uploaded atlas until new coverage is interned.
+
+## T255: persistent GPU glyph-atlas cache and bounded-dispatch tests
+
+- `GpuGlyphAtlas` now caches its storage-read GPU buffer across glyph passes
+  again. To preserve the non-linear `GpuGlyphAtlas` / `GpuRasterCore` /
+  `HybridRasterizer` API contract from T238, the linear `Buffer` lives behind an
+  explicit `std.hot` box handle (`gpu_buffer_handle: Option<u64>`) instead of a
+  direct struct field. `GpuGlyphAtlas.sync_buffer` allocates and uploads the
+  packed backing words only when the atlas is dirty or has no cache, releases
+  the previous cached buffer when replacing it, and records the new handle.
+  `GpuRasterCore.dispatch_glyph_run` takes the cached buffer out of the hot
+  handle for the compute binding and restores it before returning (including on
+  execute errors), releasing it and dirtying the atlas if restoration ever
+  fails. `GpuGlyphAtlas.release` consumes the handle and releases the buffer.
+  Callers that never call `release` still type-check (matching the surrounding
+  non-linear API) and leak the cached handle/buffer at process exit; long-lived
+  embedders should release the owning `HybridRasterizer`/`GpuRasterCore`.
+- Added `GpuGlyphAtlas.has_gpu_buffer` so tests can observe cache presence.
+- Added `live metal r20a bounded subregion dispatch writes local target
+  coordinates`: a 4x4 target representing scene region `(10,20)..(14,24)`
+  receives a rect at scene `(11,21)..(13,23)` through `dispatch_rects` and
+  verifies local-coordinate placement `(1,1)`/`(2,2)` with transparent edges.
+- Added `live metal r20a glyph atlas caches gpu buffer across passes`: runs
+  three glyph passes through one `GpuRasterCore`; the first uploads the cached
+  buffer, the second reuses it cleanly (same mask), and the third interns a new
+  mask (dirty), re-uploads a buffer containing both masks, and verifies both
+  glyphs render.
+- Test counts after T255: Blood `ae-gpu` has 56 test declarations (55 runnable
+  on macOS plus the 1 `@target(os: "linux")` live Vulkan test skipped). Combined
+  `blood test crates/ae-gpu crates/ae-raster --timeout 180` with
+  `BLOOD_NO_VERDICT_CACHE=1` reports `picked=146 executed=146 passed=146
+  failed=0 skipped=1 refused=0`; `blood check` (workspace) passes; `blood lint
+  crates/ae-gpu crates/ae-raster` has no findings in edited files.
+- Remaining gaps unchanged: Linux Vulkan scene/target execution was not re-run
+  in T255 (macOS arm64 Metal live tests are the live evidence; a cross-target
+  `x86_64-unknown-linux-gnu` `ae-shell` build with the zig `BLOOD_CC` wrapper
+  succeeded, confirming Linux lowering/linking of the modified sources); native
+  Vulkan graphics/texture/render-pass behavior remains the intentional
+  compile-time milestone; `TextLines`/multi-stop `FillGradient` remain absent
+  from `ae-raster`'s scene model; software core remains an explicit helper.
