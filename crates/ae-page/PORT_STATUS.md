@@ -4,12 +4,14 @@ This package is the Blood 0.0.26 edition of Rust `crates/ae-page` (commit
 `80d9660b`), namespace `ae.page`, package `ae-page` version `0.1.0`. It
 implements the crate's public API and behavior over the current Blood
 dependencies without stubs or `unsafe`. All 98 Rust test names are present;
-73 Rust tests pass unchanged in intent, 25 are skipped with explicit dependency
+83 Rust tests pass unchanged in intent, 15 are skipped with explicit dependency
 gaps below, 13 adapted tests cover Blood-specific harness/bridge behavior, four
 T212 Blood-only tests cover color-glyph palette rules/mixes, COLR/SVG/bitmap
 lowering, paint-command lowering, and synthetic bold/oblique, and two T234
 Blood-only tests cover compressed WOFF1 and malformed WOFF2 page loading (plus
-one skipped manual golden regenerator).
+one skipped manual golden regenerator). The suite lists 107 tests (98 Rust
+names plus Blood-only tests): 91 runnable tests pass, 16 are skipped (15
+dependency-gated Rust tests and the manual golden regenerator).
 
 ## Module map
 
@@ -76,19 +78,9 @@ here with the missing Blood dependency behavior:
 
 | Rust test | Reason |
 |---|---|
-| `a_unitless_zero_underline_offset_keeps_the_underline` | Blood `ae-style` does not normalize unitless `0` for `text-underline-offset` to the same computed value as `0px`. |
-| `a_vertical_underline_takes_its_side_from_the_language_and_the_property` | `ae-layout`/`ae-paint` do not implement vertical-writing-mode underline side selection. |
-| `descendants_do_not_move_or_replace_an_ancestors_lines` | `ae-paint` does not propagate distinct ancestor text-decoration lines through inline descendants. |
-| `decorations_stop_at_floats_out_of_flow_boxes_and_atomic_inlines` | `ae-paint` text-decoration propagation differs across atomic-inline/float/absolute boundaries. |
-| `cloned_inline_edges_take_room_on_every_line` | Blood `ae-style` only accepts `box-decoration-break: slice`; `clone` unsupported. |
-| `cloned_edges_count_in_shrink_to_fit_widths` | Same `box-decoration-break: clone` gap. |
-| `combobox_select_renders_only_selected_option_not_all_options` | Blood `ae-layout` paints every `<option>` rather than only the selected option. |
-| `css_mask_image_collects_and_masks_background` | Blood `ae-paint` has no CSS `mask-image` application. |
 | `path2d_svg_path_fills_canvas_with_context_transform` | Blood `ae-js-vm` has no `Path2D` global. |
 | `render_html_fires_ready_state_dom_content_loaded_and_body_onload` | Blood `ae-runtime`/`ae-js-vm` report `document.readyState` as `complete` and do not dispatch `readystatechange` transitions. |
 | `render_html_window_named_access_covers_canonical_numeric_ids` | Blood `ae-js-vm` has no numeric Window named-property access for element ids. |
-| `light_dom_selection_paints_cleanly_alongside_shadow_dom_text` | Blood `ae-dom` range construction rejects shadow-tree boundaries in mixed light/shadow trees. |
-| `prepare_live_scene_throttles_offscreen_infinite_animation_but_not_fixed_or_finite` | Blood `ae-dom` lacks tracked-animation bounds/deadline APIs. |
 | `prefetch_work_queue_does_not_serialize_behind_slow_resources` | Needs a multi-connection timing server; Blood `ae-net.ScriptedServer` is single-connection/synchronous. |
 | `a_body_nobody_consumes_stops_at_the_delivery_window` | Blood `ae-net` has no `NetworkService` reactor/credit-window delivery. |
 | `login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls` | Needs persistent `NetworkService` session/cookie/TLS fixture pooling absent in Blood `ae-net`. |
@@ -145,8 +137,9 @@ Additional non-Rust/adapted skips:
 - Unskipped and passing all three former SVG page tests:
   `inline_svg_paths_shapes_use_and_linear_gradient_paint`,
   `svg_img_decodes_and_paints_vector_pixels`, and
-  `svg_rect_opacity_scales_fill_alpha`. The ae-page suite now reports
-  `skipped=27` (down from 30).
+  `svg_rect_opacity_scales_fill_alpha`. At T231 the ae-page suite reported
+  `skipped=27` (down from 30); after T239 it reports `skipped=16` total
+  (15 dependency-gated Rust tests plus the manual golden regenerator).
 - `load/images.blood`: `decode_svg_image_bytes` rasterizes standalone `.svg`
   assets through `ae-layout.collect_svg_node_draws` and
   `ae-paint.svg_render_draws_to_surface` at the natural intrinsic size (2048
@@ -159,3 +152,50 @@ Additional non-Rust/adapted skips:
   SMIL root width/height animation still requires layout-tree integration
   (T229 file ownership); external SVG stylesheets/scripts and nested `data:`
   SVG `<image>` references are not resolved in standalone asset decoding.
+
+## T239 skip audit and parity closures
+
+- Unskipped and passing 10 previously skipped dependency tests:
+  `a_unitless_zero_underline_offset_keeps_the_underline`,
+  `a_vertical_underline_takes_its_side_from_the_language_and_the_property`,
+  `descendants_do_not_move_or_replace_an_ancestors_lines`,
+  `decorations_stop_at_floats_out_of_flow_boxes_and_atomic_inlines`,
+  `cloned_inline_edges_take_room_on_every_line`,
+  `cloned_edges_count_in_shrink_to_fit_widths`,
+  `css_mask_image_collects_and_masks_background`,
+  `combobox_select_renders_only_selected_option_not_all_options`,
+  `light_dom_selection_paints_cleanly_alongside_shadow_dom_text`, and
+  `prepare_live_scene_throttles_offscreen_infinite_animation_but_not_fixed_or_finite`.
+- **Text decoration**: unitless `0` decoration lengths resolve to `0px`;
+  paint receives the full decorating-box ancestor chain with per-box color,
+  style, thickness, metrics, first-line recoloring, and propagation boundaries
+  (floats, out-of-flow, atomic inlines, ruby annotations); ancestor lines are
+  kept distinct from descendant lines, vertical-writing-mode underlines select
+  left/right from `text-underline-position` and language (`ja`/`ko`/`mn`), and
+  identical opaque lines collapse to one command. `prepare_live_document_scene`
+  and the other layout entry points now sync document-space animation bounds
+  and offscreen throttling into `ae-dom`.
+- **Inline edges / clone**: layout tracks inline box edges, repeated cloned
+  start/end edges on every line fragment and in shrink-to-fit intrinsic sizing
+  (`box-decoration-break: clone`), and paint emits padded inline backgrounds
+  and borders for cloned inline fragments. `light_dom_selection` ignores
+  cross-tree (`WrongDocument`) shadow/light boundaries instead of failing the
+  page. Single-line `<select>` controls hide unselected options in the layout
+  style map so only the selected option renders.
+- **Remaining 15 dependency skips** are genuinely blocked by active crates:
+  12 async/streaming `ae-net`/`ae-runtime` fetch-host and reactor tests
+  (`prefetch_work_queue_does_not_serialize_behind_slow_resources`,
+  `a_body_nobody_consumes_stops_at_the_delivery_window`,
+  `login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls`,
+  `twenty_fetches_are_in_flight_together`,
+  `twenty_concurrent_100ms_fetches_take_the_time_of_one_while_raf_fires`,
+  `serial_sync_fetch_host_exceeds_single_rtt_negative_control`,
+  `streaming_reader_observes_first_chunk_before_second_chunk_arrives`,
+  `abort_controller_cancels_in_flight_fetch_and_closes_socket`,
+  `async_xhr_emits_headers_loading_progress_and_done_events`,
+  `send_beacon_is_non_blocking_and_enforces_keepalive_budget`,
+  `an_unread_fetch_body_stops_the_producer_at_the_credit_window`,
+  `a_large_streamed_fetch_body_arrives_whole`), and 3 `ae-js-vm`/`ae-runtime`
+  tests (`path2d_svg_path_fills_canvas_with_context_transform`,
+  `render_html_fires_ready_state_dom_content_loaded_and_body_onload`,
+  `render_html_window_named_access_covers_canonical_numeric_ids`).
