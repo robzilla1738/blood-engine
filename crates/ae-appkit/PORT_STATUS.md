@@ -222,3 +222,12 @@ Ported the remaining AppKit window surface and rich pump surfaces from Rust
   (not surrounding document text); `firstRectForCharacterRange` caret x/width
   still approximates without glyph metrics.
 - No live WindowServer/system-IME smoke test is committed on this host.
+
+## T278 audit (no code change)
+
+No `ae-appkit` changes were needed in T278; all 21 active tests remain passing
+(upstream 15). The T273 AppKit gaps remain exact: marked-text-only
+`attributedSubstringForProposedRange`, approximate `firstRect` glyph advances,
+no live WindowServer/system-IME smoke, no retained live `NSWindow` in the
+WebDriver listener, profile IndexedDB beyond the Web Storage snapshot, and
+unported Linux Wayland native smoke.
