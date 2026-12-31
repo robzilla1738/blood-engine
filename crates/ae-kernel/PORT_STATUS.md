@@ -352,10 +352,13 @@ into the live kernel lifecycle (no stubs, no `unsafe`, no Rust-tree edits):
 
 ## T262 real OS storage child supervision
 
-- Added kernel-owned `os_bridge.c` + shareable `KernelPosixFfi` (same C ABI
-  boundary pattern as `ae-ipc`, unique `ae_kernel_*` symbols) so the kernel
-  package does not rely on FFI capability propagation beyond its direct
-  dependents.
+- Initially added kernel-owned `os_bridge.c` + shareable `KernelPosixFfi`
+  (same C ABI boundary pattern as `ae-ipc`, unique `ae_kernel_*` symbols).
+  Step A removed the duplicate `os_bridge.c` and `KernelPosixFfi`; `ae-kernel`
+  now points directly at `ae.ipc.PosixIpcFfi` (`ae-ipc`'s `posix_bridge.c`,
+  which adds `fd_set_timeouts`). Verified `blood check` and `blood test
+  crates/ae-kernel` 48/48 on macOS arm64 and Linux arm64 (Docker Ubuntu 24.04
+  native arm64).
 - `StorageProcessClient.spawn*` now forks a real OS child over an AF_UNIX
   `socketpair`: the child opens the durable `ae.storage.StorageService` profile
   and serves the framed `StorageServer` channel until EOF; the parent holds the

@@ -438,7 +438,8 @@ gaps are:
   x86_64 probe under qemu emulation; default Linux path remains
   `PR_SET_NO_NEW_PRIVS`), `ae-ipc` (`posix_bridge.c`, 1,300 lines; T262/T277
   real POSIX SHM/memfd/seals/SCM_RIGHTS/process primitives), `ae-kernel`
-  (`os_bridge.c`, 1,264 lines; forked/supervised storage child), `ae-embed`
+  (uses `ae-ipc`'s `posix_bridge.c` for the forked/supervised storage child),
+  `ae-embed`
   (`storage_bridge.c`, 136 lines; opt-in real OS storage child), `ae-net`
   (`keychain_bridge.c`, 683 lines; isolated-keychain probe only), `ae-text`
   (`coretext_bridge.c`, 365 lines; T209 hidden UI fonts), and `ae-embed-ffi`

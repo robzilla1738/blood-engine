@@ -265,8 +265,7 @@ architecture, not a certified implementation.
   `SO_RCVTIMEO`/`SO_SNDTIMEO`, supervise a real forked OS storage child with
   SIGKILL/restart, and accept descriptor-bearing `LoadDocumentShm`/`AttachFonts`/
   `AttachRing`/sealed `BulkCommand` frames in the renderer; `ae-embed` adds an
-  opt-in real OS child path. These C shims (`posix_bridge.c`, `os_bridge.c`,
-  `storage_bridge.c`) carry native fd/process-lifetime risk and are not
+  opt-in real OS child path. These C shims (`posix_bridge.c`, `storage_bridge.c`; `ae-kernel` now shares `posix_bridge.c` and has no separate `os_bridge.c`) carry native fd/process-lifetime risk and are not
   independently audited: a leaked or reused descriptor, wrong ownership close,
   or fork-child failure is a native risk. The renderer protocol loop is still
   single-threaded (no dedicated reader thread), the storage child is fork-based
