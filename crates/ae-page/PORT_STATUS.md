@@ -4,14 +4,17 @@ This package is the Blood 0.0.26 edition of Rust `crates/ae-page` (commit
 `80d9660b`), namespace `ae.page`, package `ae-page` version `0.1.0`. It
 implements the crate's public API and behavior over the current Blood
 dependencies without stubs or `unsafe`. All 98 Rust test names are present;
-83 Rust tests pass unchanged in intent, 15 are skipped with explicit dependency
+86 Rust tests pass unchanged in intent, 12 are skipped with explicit dependency
 gaps below, 13 adapted tests cover Blood-specific harness/bridge behavior, four
 T212 Blood-only tests cover color-glyph palette rules/mixes, COLR/SVG/bitmap
 lowering, paint-command lowering, and synthetic bold/oblique, and two T234
 Blood-only tests cover compressed WOFF1 and malformed WOFF2 page loading (plus
-one skipped manual golden regenerator). The suite lists 107 tests (98 Rust
-names plus Blood-only tests): 91 runnable tests pass, 16 are skipped (15
-dependency-gated Rust tests and the manual golden regenerator).
+one skipped manual golden regenerator). T246 unskipped the three former
+`ae-js-vm`/`ae-runtime` page tests (`path2d_svg_path_fills_canvas_with_context_transform`,
+`render_html_fires_ready_state_dom_content_loaded_and_body_onload`,
+`render_html_window_named_access_covers_canonical_numeric_ids`). `blood test
+crates/ae-page` reports 110 runnable tests passing and 13 skipped declarations
+(12 dependency-gated Rust tests and the manual golden regenerator).
 
 ## Module map
 
@@ -78,9 +81,6 @@ here with the missing Blood dependency behavior:
 
 | Rust test | Reason |
 |---|---|
-| `path2d_svg_path_fills_canvas_with_context_transform` | Blood `ae-js-vm` has no `Path2D` global. |
-| `render_html_fires_ready_state_dom_content_loaded_and_body_onload` | Blood `ae-runtime`/`ae-js-vm` report `document.readyState` as `complete` and do not dispatch `readystatechange` transitions. |
-| `render_html_window_named_access_covers_canonical_numeric_ids` | Blood `ae-js-vm` has no numeric Window named-property access for element ids. |
 | `prefetch_work_queue_does_not_serialize_behind_slow_resources` | Needs a multi-connection timing server; Blood `ae-net.ScriptedServer` is single-connection/synchronous. |
 | `a_body_nobody_consumes_stops_at_the_delivery_window` | Blood `ae-net` has no `NetworkService` reactor/credit-window delivery. |
 | `login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls` | Needs persistent `NetworkService` session/cookie/TLS fixture pooling absent in Blood `ae-net`. |
@@ -182,7 +182,7 @@ Additional non-Rust/adapted skips:
   cross-tree (`WrongDocument`) shadow/light boundaries instead of failing the
   page. Single-line `<select>` controls hide unselected options in the layout
   style map so only the selected option renders.
-- **Remaining 15 dependency skips** are genuinely blocked by active crates:
+- **Remaining 12 dependency skips** are genuinely blocked by active crates:
   12 async/streaming `ae-net`/`ae-runtime` fetch-host and reactor tests
   (`prefetch_work_queue_does_not_serialize_behind_slow_resources`,
   `a_body_nobody_consumes_stops_at_the_delivery_window`,
@@ -195,7 +195,4 @@ Additional non-Rust/adapted skips:
   `async_xhr_emits_headers_loading_progress_and_done_events`,
   `send_beacon_is_non_blocking_and_enforces_keepalive_budget`,
   `an_unread_fetch_body_stops_the_producer_at_the_credit_window`,
-  `a_large_streamed_fetch_body_arrives_whole`), and 3 `ae-js-vm`/`ae-runtime`
-  tests (`path2d_svg_path_fills_canvas_with_context_transform`,
-  `render_html_fires_ready_state_dom_content_loaded_and_body_onload`,
-  `render_html_window_named_access_covers_canonical_numeric_ids`).
+  `a_large_streamed_fetch_body_arrives_whole`).
