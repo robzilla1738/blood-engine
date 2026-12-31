@@ -5,12 +5,11 @@ namespace ae.page
 //! Spec: WHATWG Fetch §4 (fetching), §4.6 (keepalive), RFC 9110/9112/9113,
 //! Aux Engine SPEC §6 (single-reactor partitioned networking).
 //!
-//! Blood adaptation: `ae-runtime` 0.0.26 exposes only a stateless synchronous
-//! `FetchHost` callback and its fetch bridge drains script `fetch()` through
-//! the page loader, so this adapter executes fetches through the shared
-//! profile transport synchronously and reports `supports_async() == false`.
-//! The event-queue API (`start`/`poll`/`credit`/`cancel`) is implemented over
-//! a completed event buffer for callers that drive the adapter directly.
+//! Blood adaptation: the deterministic poll/pump `NetworkServiceFetchHost`
+//! opens a non-blocking loopback HTTP/1.1 connection per load, streams body
+//! bytes into a bounded credit window, supports cancellation by closing the
+//! socket, and meters keepalive bodies against the 64 KiB budget. The legacy
+//! synchronous `fetch()` report stays available for callers that cannot poll.
 
 /// Identifier allocated for one script fetch.
 @derive(Copy, Eq)
@@ -43,6 +42,47 @@ struct PendingFetchEvent {
     event: FetchEvent
 }
 
+/// Per-load body credit window (256 KiB).
+const FETCH_WINDOW: u64 = 256 * 1024
+/// Maximum bytes handed to one Data event.
+const FETCH_CHUNK_MAX: u64 = 65_536
+/// RFC 9110 careful keepalive request-body budget.
+const KEEPALIVE_BUDGET: u64 = 65_536
+
+@derive(Copy, Eq)
+priv enum FetchFraming {
+    None
+    Fixed(u64)
+    Chunked
+    CloseDelimited
+}
+
+struct NetFetchLoad {
+    id: FetchId
+    url: str
+    raw_fd: i32
+    phase: u8
+    head_buf: Vec<u8>
+    head_ready: bool
+    head_sent: bool
+    status: u16
+    status_text: str
+    headers: Vec<(str, str)>
+    redirected: bool
+    framing: FetchFraming
+    fixed_remaining: u64
+    chunked: ae.net.ChunkedDecoder
+    body: Vec<u8>
+    consumed: u64
+    credit: u64
+    ended: bool
+    failed: Option<str>
+    failed_sent: bool
+    done: bool
+    keepalive_reserved: u64
+    cancelled: bool
+}
+
 /// Asynchronous [`ae.js.vm.FetchHost`] adapter backed by a profile transport.
 pub struct NetworkServiceFetchHost {
     priv profile: NetworkProfile,
@@ -50,13 +90,14 @@ pub struct NetworkServiceFetchHost {
     priv client_origin: Option<ae.url.Origin>,
     priv next_id: u64,
     priv pending: Vec<PendingFetchEvent>,
-    priv active: Vec<FetchId>,
+    priv loads: Map<u64, NetFetchLoad>,
+    priv keepalive_used: u64,
 }
 
 impl std.Show for NetworkServiceFetchHost {
     pub fn show(r#self: NetworkServiceFetchHost, mut out: str) {
         out.push("NetworkServiceFetchHost(active_loads=")
-        std.text.push_u64(mut out, r#self.active.len())
+        std.text.push_u64(mut out, r#self.loads.len())
         out.push(")")
     }
 }
@@ -89,7 +130,8 @@ pub fn NetworkServiceFetchHost.from_service(
         client_origin: client_origin.clone()
         next_id: 1
         pending: Vec.new<PendingFetchEvent>()
-        active: Vec.new<FetchId>()
+        loads: Map.new<u64, NetFetchLoad>()
+        keepalive_used: 0
     }
 }
 
@@ -125,7 +167,7 @@ priv fn build_fetch_request(
     fetch_request
 }
 
-/// Executes one fetch through the profile transport.
+/// Executes one fetch through the profile transport synchronously.
 pub fn NetworkServiceFetchHost.fetch(
     mut r#self: NetworkServiceFetchHost,
     request: ae.js.vm.HostFetchRequest,
@@ -164,7 +206,7 @@ pub fn NetworkServiceFetchHost.fetch(
 
 pub fn NetworkServiceFetchHost.supports_async(r#self: NetworkServiceFetchHost) -> bool {
     let _ = r#self
-    false
+    true
 }
 
 pub fn NetworkServiceFetchHost.start(
@@ -189,65 +231,470 @@ pub fn NetworkServiceFetchHost.start_with_keepalive(
     std.sys.Dns,
     std.sys.Fs,
 } {
-    let _ = keepalive
     let id = FetchId { value: r#self.next_id }
     r#self.next_id = std.u64.saturating_add(r#self.next_id, 1)
-    r#self.active.push(id)
-    match r#self.fetch(request) {
-        .Ok(response) => {
-            r#self.pending.push(PendingFetchEvent {
-                id: id
-                event: FetchEvent.Head(HostFetchHead {
-                    url: response.url.clone()
-                    status: response.status
-                    status_text: response.status_text.clone()
-                    headers: response.headers.clone()
-                    redirected: response.redirected
-                })
-            })
-            if response.body.len() > 0 {
+    let is_http = request.url.starts_with("http://")
+    if !is_http {
+        // HTTPS/other schemes keep the synchronous profile transport path.
+        match r#self.fetch(request.clone()) {
+            .Ok(response) => {
                 r#self.pending.push(PendingFetchEvent {
                     id: id
-                    event: FetchEvent.Data(response.body.clone())
+                    event: FetchEvent.Head(HostFetchHead {
+                        url: response.url.clone()
+                        status: response.status
+                        status_text: response.status_text.clone()
+                        headers: response.headers.clone()
+                        redirected: response.redirected
+                    })
+                })
+                if response.body.len() > 0 {
+                    r#self.pending.push(PendingFetchEvent {
+                        id: id
+                        event: FetchEvent.Data(response.body.clone())
+                    })
+                }
+                r#self.pending.push(PendingFetchEvent { id: id, event: FetchEvent.End })
+            }
+            .Err(error) => {
+                r#self.pending.push(PendingFetchEvent {
+                    id: id
+                    event: FetchEvent.Failed(error)
                 })
             }
-            r#self.pending.push(PendingFetchEvent { id: id, event: FetchEvent.End })
         }
-        .Err(error) => {
-            r#self.pending.push(PendingFetchEvent {
-                id: id
-                event: FetchEvent.Failed(error)
-            })
+        return .Ok(id)
+    }
+    let reserved: u64 = 0
+    if keepalive {
+        let bytes = request.body.len()
+        if r#self.keepalive_used + bytes > KEEPALIVE_BUDGET {
+            return .Err("keepalive budget exceeded")
+        }
+        r#self.keepalive_used += bytes
+        reserved = bytes
+    }
+    let load = net_fetch_open_load(id, request.clone(), reserved)
+    r#self.loads.insert(id.value, load)
+    .Ok(id)
+}
+
+priv fn nf_close_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+priv fn nf_send_raw(raw: i32, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+    let _ = std.os.into_raw(fd)
+    outcome
+}
+
+priv fn nf_recv_raw(raw: i32, max: u64) -> Result<Vec<u8>, std.sys.IoError> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(max)
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, max)
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(got) => {
+            if got == 0 {
+                .Ok(Vec.new<u8>())
+            } else {
+                .Ok(buf.into_vec())
+            }
+        }
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn nf_set_nonblocking(raw: i32, on: bool) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, on)
+    let _ = std.os.into_raw(fd)
+    outcome
+}
+
+priv fn nf_build_request(request: ae.js.vm.HostFetchRequest) -> Result<(Vec<u8>, str, u16), str> {
+    let parsed = match ae.url.Url.parse(request.url.clone()) {
+        .Ok(value) => value
+        .Err(_) => return .Err("invalid fetch URL"),
+    }
+    let host = parsed.hostname()
+    let port = match parsed.port_or_known_default() {
+        .Some(value) => value
+        .None => return .Err("fetch URL has no port"),
+    }
+    let mut_target = parsed.serialize_path()
+    if mut_target.is_empty() {
+        mut_target = "/"
+    }
+    match parsed.query() {
+        .Some(query) => {
+            mut_target.push("?")
+            mut_target.push(query)
+        }
+        .None => {}
+    }
+    let head: str = request.method.clone()
+    head.push(" ")
+    head.push(mut_target.clone())
+    head.push(" HTTP/1.1\r\nHost: ")
+    head.push(host.clone())
+    if port != 80 {
+        head.push(":")
+        std.text.push_u64(mut head, port.to_u64())
+    }
+    head.push("\r\nConnection: close\r\n")
+    for pair in request.headers.clone() {
+        let lower = std.text.ascii_lower_str(pair.0.clone())
+        if lower == "host" || lower == "connection" || lower == "content-length" {
+            continue
+        }
+        head.push(lower.clone())
+        head.push(": ")
+        head.push(pair.1.clone())
+        head.push("\r\n")
+    }
+    if request.body.len() > 0 {
+        head.push("Content-Length: ")
+        std.text.push_u64(mut head, request.body.len())
+        head.push("\r\n")
+    }
+    head.push("\r\n")
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(ae.encoding.utf8_encode(head).view_of())
+    bytes.push_bytes(request.body.view_of())
+    .Ok((bytes, host.clone(), port))
+}
+
+priv fn net_fetch_open_load(
+    id: FetchId,
+    request: ae.js.vm.HostFetchRequest,
+    keepalive_reserved: u64,
+) -> NetFetchLoad needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+} {
+    let base_load = NetFetchLoad {
+        id: id
+        url: request.url.clone()
+        raw_fd: -1
+        phase: 0
+        head_buf: Vec.new<u8>()
+        head_ready: false
+        head_sent: false
+        status: 0
+        status_text: ""
+        headers: Vec.new<(str, str)>()
+        redirected: false
+        framing: FetchFraming.CloseDelimited
+        fixed_remaining: 0
+        chunked: ae.net.ChunkedDecoder.new()
+        body: Vec.new<u8>()
+        consumed: 0
+        credit: FETCH_WINDOW
+        ended: false
+        failed: .None
+        failed_sent: false
+        done: false
+        keepalive_reserved: keepalive_reserved
+        cancelled: false
+    }
+    let built = match nf_build_request(request) {
+        .Ok(value) => value
+        .Err(message) => {
+            base_load.failed = .Some(message.clone())
+            return base_load
         }
     }
-    .Ok(id)
+    let wire = built.0
+    let host = built.1
+    let port = built.2
+    let addr = match try std.sys.SocketAddr.parse_ip(host.clone(), port) {
+        .Ok(parsed) => parsed
+        .Err(_) => {
+            if host == "localhost" {
+                std.sys.SocketAddr.v4(
+                    std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
+                    port,
+                )
+            } else {
+                let resolved = std.sys.Dns.resolve(host.clone()) catch {
+                    error => {
+                        base_load.failed = .Some(std.text.show(error))
+                        return base_load
+                    }
+                }
+                if resolved.len() == 0 {
+                    base_load.failed = .Some("DNS resolution returned no addresses")
+                    return base_load
+                }
+                match try std.sys.SocketAddr.parse_ip(resolved[0].clone(), port) {
+                    .Ok(parsed) => parsed
+                    .Err(_) => {
+                        base_load.failed = .Some("DNS address parse failed")
+                        return base_load
+                    }
+                }
+            }
+        }
+    }
+    let fd = match try std.sys.Net.connect(addr, Option.None) {
+        .Ok(value) => value
+        .Err(_) => {
+            base_load.failed = .Some("fetch connect failed")
+            return base_load
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    match nf_send_raw(raw, wire.view_of()) {
+        .Ok(_) => {}
+        .Err(_) => {
+            nf_close_raw(raw)
+            base_load.failed = .Some("fetch send failed")
+            return base_load
+        }
+    }
+    let _ = nf_set_nonblocking(raw, true)
+    base_load.raw_fd = raw
+    base_load
+}
+
+priv fn nf_header_value_text(value: ae.net.HeaderValue) -> str {
+    match value.as_str() {
+        .Some(text) => text.clone()
+        .None => value.as_lossy_string()
+    }
+}
+
+priv fn nf_apply_head(mut load: NetFetchLoad, head: ae.net.ResponseHead) {
+    load.phase = 1
+    load.head_ready = true
+    load.status = head.status
+    load.status_text = head.reason.clone()
+    let entries = head.headers.iter()
+    for i in 0..entries.len() {
+        let raw_name = std.text.show(entries[i].0)
+        let name = std.text.ascii_lower_str(raw_name)
+        load.headers.push((name, nf_header_value_text(entries[i].1.clone())))
+    }
+    match ae.net.response_body_framing(head.clone()) {
+        .Ok(value) => {
+            load.framing = match value {
+                .None => FetchFraming.None
+                .Fixed(length) => {
+                    load.fixed_remaining = length
+                    FetchFraming.Fixed(length)
+                }
+                .Chunked => {
+                    load.chunked = ae.net.ChunkedDecoder.new()
+                    FetchFraming.Chunked
+                }
+                .CloseDelimited => FetchFraming.CloseDelimited
+            }
+        }
+        .Err(_) => {
+            load.failed = .Some("invalid response framing")
+        }
+    }
+}
+
+priv fn nf_ingest_body(mut load: NetFetchLoad, data: Vec<u8>, eof: bool) {
+    let incoming = data.len()
+    let consumed_bytes: u64 = 0
+    match load.framing {
+        .None => {
+            if eof {
+                load.ended = true
+            }
+        }
+        .Fixed(total) => {
+            let remaining = load.fixed_remaining
+            if remaining > 0 && incoming > 0 {
+                let take = std.num.min(remaining, incoming)
+                load.body.push_bytes(data.slice(0, take).view_of())
+                load.fixed_remaining -= take
+                consumed_bytes = take
+            }
+            if load.fixed_remaining == 0 {
+                load.ended = true
+            } else if eof {
+                load.failed = .Some("unexpected EOF in fixed body")
+            }
+        }
+        .Chunked => {
+            match load.chunked.push(data.view_of(), eof) {
+                .Ok(output) => {
+                    if output.data.len() > 0 {
+                        load.body.push_bytes(output.data.view_of())
+                    }
+                    if output.finished {
+                        load.ended = true
+                    }
+                }
+                .Err(_) => {
+                    load.failed = .Some("malformed chunked response")
+                }
+            }
+        }
+        .CloseDelimited => {
+            if incoming > 0 {
+                load.body.push_bytes(data.view_of())
+            }
+            if eof {
+                load.ended = true
+            }
+        }
+    }
+    let _ = consumed_bytes
+}
+
+priv fn nf_read_step(mut load: NetFetchLoad) needs { std.sys.Net } {
+    if load.done || load.cancelled || load.failed.is_some() || load.ended {
+        return
+    }
+    if load.raw_fd < 0 {
+        return
+    }
+    let buffered = load.body.len() - load.consumed
+    if load.phase == 1 && buffered >= FETCH_WINDOW {
+        return
+    }
+    let received = match nf_recv_raw(load.raw_fd, FETCH_CHUNK_MAX) {
+        .Ok(bytes) => bytes
+        .Err(error) => {
+            if error.kind == std.sys.IoKind.WouldBlock {
+                return
+            }
+            load.failed = .Some("fetch read failed")
+            nf_close_raw(load.raw_fd)
+            load.raw_fd = -1
+            return
+        }
+    }
+    if received.len() == 0 {
+        if load.phase == 0 {
+            load.failed = .Some("connection closed before response head")
+        } else {
+            nf_ingest_body(mut load, Vec.new<u8>(), true)
+            if load.raw_fd >= 0 {
+                nf_close_raw(load.raw_fd)
+                load.raw_fd = -1
+            }
+            return
+        }
+        nf_close_raw(load.raw_fd)
+        load.raw_fd = -1
+        return
+    }
+    if load.phase == 0 {
+        load.head_buf.push_bytes(received.view_of())
+        if load.head_buf.len() > 65_536 {
+            load.failed = .Some("response head too large")
+            nf_close_raw(load.raw_fd)
+            load.raw_fd = -1
+            return
+        }
+        match ae.net.parse_response_head(load.head_buf.view_of()) {
+            .Ok(.Some(pair)) => {
+                let head = pair.0
+                let consumed = pair.1
+                let rest = load.head_buf.slice(consumed, load.head_buf.len())
+                load.head_buf = Vec.new<u8>()
+                nf_apply_head(mut load, head)
+                if rest.len() > 0 {
+                    nf_ingest_body(mut load, rest, false)
+                }
+            }
+            .Ok(.None) => {}
+            .Err(_) => {
+                load.failed = .Some("malformed response head")
+                nf_close_raw(load.raw_fd)
+                load.raw_fd = -1
+            }
+        }
+    } else {
+        nf_ingest_body(mut load, received, false)
+    }
+    if load.ended || load.failed.is_some() {
+        if load.raw_fd >= 0 {
+            nf_close_raw(load.raw_fd)
+            load.raw_fd = -1
+        }
+    }
 }
 
 pub fn NetworkServiceFetchHost.poll(
     mut r#self: NetworkServiceFetchHost,
-) -> Vec<(FetchId, FetchEvent)> {
+) -> Vec<(FetchId, FetchEvent)> needs { std.sys.Net } {
     let out = Vec.new<(FetchId, FetchEvent)>()
-    let finished = Vec.new<FetchId>()
     let pending = std.mem.take(mut r#self.pending)
     for item in move pending {
-        let is_end = match item.event {
-            .End | .Failed(_) => true
-            _ => false
-        }
         out.push((item.id, item.event))
-        if is_end {
-            finished.push(item.id)
-        }
     }
-    let kept = Vec.new<FetchId>()
-    let active = std.mem.take(mut r#self.active)
-    for id in move active {
-        let done = finished.contains(id)
-        if !done {
-            kept.push(id)
+    let keys = r#self.loads.keys_view().to_vec()
+    keys.sort_by { a, b => a.cmp(b) }
+    for i in 0..keys.len() {
+        let raw_id = keys[i]
+        let load = match r#self.loads.lookup(raw_id) {
+            .Some(value) => value
+            .None => continue,
         }
+        if load.done {
+            continue
+        }
+        nf_read_step(mut load)
+        // Cancel/abort surfaces as AbortError once.
+        if load.failed is .Some(message) && !load.failed_sent && load.body.len() <= load.consumed {
+            out.push((load.id, FetchEvent.Failed(message.clone())))
+            load.failed_sent = true
+            load.done = true
+        } else {
+            if load.head_ready && !load.head_sent {
+                out.push((load.id, FetchEvent.Head(HostFetchHead {
+                    url: load.url.clone()
+                    status: load.status
+                    status_text: load.status_text.clone()
+                    headers: load.headers.clone()
+                    redirected: load.redirected
+                })))
+                load.head_sent = true
+            }
+            while load.head_sent && load.credit > 0 && load.consumed < load.body.len() {
+                let available = load.body.len() - load.consumed
+                let take = std.num.min(load.credit, std.num.min(available, FETCH_CHUNK_MAX))
+                if take == 0 {
+                    break
+                }
+                let chunk = load.body.slice(load.consumed, load.consumed + take)
+                out.push((load.id, FetchEvent.Data(chunk)))
+                load.consumed += take
+                load.credit -= take
+            }
+            if load.failed is .Some(message) && !load.failed_sent && load.consumed >= load.body.len() {
+                out.push((load.id, FetchEvent.Failed(message.clone())))
+                load.failed_sent = true
+                load.done = true
+            } else if load.ended && load.consumed >= load.body.len() && !load.failed_sent {
+                out.push((load.id, FetchEvent.End))
+                load.done = true
+            }
+        }
+        if load.done {
+            if load.raw_fd >= 0 {
+                nf_close_raw(load.raw_fd)
+                load.raw_fd = -1
+            }
+            if load.keepalive_reserved > 0 {
+                r#self.keepalive_used = r#self.keepalive_used - load.keepalive_reserved
+                load.keepalive_reserved = 0
+            }
+        }
+        r#self.loads.insert(raw_id, load)
     }
-    r#self.active = kept
     out
 }
 
@@ -255,45 +702,82 @@ pub fn NetworkServiceFetchHost.wait_for_events(
     r#self: NetworkServiceFetchHost,
     timeout: std.time.Duration,
 ) -> bool {
-    if r#self.active.len() == 0 {
-        return false
-    }
     let _ = timeout
-    true
+    if r#self.pending.len() > 0 {
+        return true
+    }
+    let keys = r#self.loads.keys_view().to_vec()
+    for i in 0..keys.len() {
+        match r#self.loads.lookup(keys[i]) {
+            .Some(load) => {
+                if !load.done {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
 }
 
 pub fn NetworkServiceFetchHost.cancel(
     mut r#self: NetworkServiceFetchHost,
     id: FetchId,
-) {
-    let kept = Vec.new<FetchId>()
-    let active = std.mem.take(mut r#self.active)
-    for existing in move active {
-        if existing.value != id.value {
-            kept.push(existing)
-        }
+) needs { std.sys.Net } {
+    let load = match r#self.loads.lookup(id.value) {
+        .Some(value) => value
+        .None => return,
     }
-    r#self.active = kept
-    let kept_events = Vec.new<PendingFetchEvent>()
+    if load.done || load.cancelled {
+        return
+    }
+    load.cancelled = true
+    load.failed = .Some("AbortError")
+    if load.raw_fd >= 0 {
+        nf_close_raw(load.raw_fd)
+        load.raw_fd = -1
+    }
+    r#self.loads.insert(id.value, load)
+    let kept = Vec.new<PendingFetchEvent>()
     let pending = std.mem.take(mut r#self.pending)
     for item in move pending {
         if item.id.value != id.value {
-            kept_events.push(item)
+            kept.push(item)
         }
     }
-    r#self.pending = kept_events
+    r#self.pending = kept
 }
 
 pub fn NetworkServiceFetchHost.credit(
-    r#self: NetworkServiceFetchHost,
+    mut r#self: NetworkServiceFetchHost,
     id: FetchId,
     bytes: u64,
 ) {
-    let _ = r#self
-    let _ = id
-    let _ = bytes
+    let load = match r#self.loads.lookup(id.value) {
+        .Some(value) => value
+        .None => return,
+    }
+    if load.done || load.cancelled {
+        return
+    }
+    load.credit = load.credit.saturating_add(bytes)
+    r#self.loads.insert(id.value, load)
 }
 
 pub fn NetworkServiceFetchHost.has_pending(r#self: NetworkServiceFetchHost) -> bool {
-    r#self.active.len() > 0
+    if r#self.pending.len() > 0 {
+        return true
+    }
+    let keys = r#self.loads.keys_view().to_vec()
+    for i in 0..keys.len() {
+        match r#self.loads.lookup(keys[i]) {
+            .Some(load) => {
+                if !load.done {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
 }

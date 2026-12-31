@@ -391,3 +391,13 @@ intrinsic sizing is unchanged.
   scripts mutate style and immediately read geometry/`getComputedStyle` inside
   one evaluation; static scripted reads are covered by the un-adapted
   fieldset legend tests and `shadow_render` closed-root/generated-text cases.
+
+## T248 progressive loading update
+
+All 7 formerly unported `progressive_loading.rs` tests are ported and passing
+(`progressive_loading_tests.blood`), exercising the polled async fetch host,
+critical-graph concurrency, credit-window/streaming delivery, abort, XHR host
+events, keepalive/beacon budget and concurrent fetches. With T246's 7 ported
+network_page/module tests and T247's 9 unskipped CSSOM/transform/filter cases,
+the shell-headless suite has 0 unported upstream tests remaining and 49 skipped
+SVG/phase-trace/r01/golden blocker declarations.

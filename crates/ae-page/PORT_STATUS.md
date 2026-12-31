@@ -196,3 +196,16 @@ Additional non-Rust/adapted skips:
   `send_beacon_is_non_blocking_and_enforces_keepalive_budget`,
   `an_unread_fetch_body_stops_the_producer_at_the_credit_window`,
   `a_large_streamed_fetch_body_arrives_whole`).
+
+## T248 async fetch/progressive loading update
+
+Implemented polled `NetworkServiceFetchHost` streaming HTTP/1.1 with 256 KiB
+delivery credits, abort socket close, keepalive budget, concurrent fetches and
+partial/chunked/close-delimited framing; reworked `ProgressiveNavigation` for
+concurrent critical graphs and polled non-critical delivery; prefetch concurrency
+fixed. Merged with T246/T247 this unskips the remaining async/streaming fetch
+tests: 121 active tests pass, 2 skipped declarations (`login_post_redirect...`
+TLS/H2 session pooling and the manual golden regenerator). Remaining gaps:
+TLS/H2 streaming/connection pooling/cross-navigation cookie jar, JS runtime
+fetch/XHR/streams/AbortController wiring, content-encoding decoding, poll-driven
+late enqueue delivery, and strict prefetch worker cap.
