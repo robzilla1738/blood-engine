@@ -48,22 +48,24 @@ Source target: Rust Aux Engine commit `80d9660b`.
 
 ## Gaps / differences
 
-- Typed interned `PropertyId` `ComputedStyle` storage (`b897d4a96`) is not ported:
-  Blood `ComputedStyle.properties` remains `Map<str, PropertyValue>`, and
-  `specified` remains `Set<str>`. Cross-crate consumers in `ae-layout`,
-  `ae-paint`, `ae-render-tree`, `ae-runtime`, `ae-js-vm`, and `ae-shell-headless`
-  construct styles with `properties: Map.new()` / `custom_properties: Map.new()`
-  and read/mutate those maps directly (including `.lookup_str`, `.keys_view`,
-  `.insert`, `.contains_str`). Changing the field types requires a coordinated
-  cross-crate migration outside T219's `ae-style`/`ae-css` allowlist. The
-  generated `PropertyId` registry and `property_id` / `property_spec` lookup
-  helpers are in place. Plan: add `PropertyMap` / `PropertyIdSet` in `ae-style`
-  backed by dense `PropertyId` groups with string-keyed compatibility methods
-  keyed through `property_id`, migrate the cross-crate literals/reads, then port
-  the upstream `computed_style_is_typed_interned_and_smaller_than_baseline` and
-  `interner_deduplicates_preserves_cow_and_handles_sets` tests (adapting
-  `Arc` pointer identity to Blood value/dedup equivalence). These two tests are
-  the only upstream `ae-style` tests not represented at `80d9660b`.
+- Typed interned `PropertyId` storage (`b897d4a96`): standalone primitives are
+  ported in `property_map.blood` (see T253 below), while the cross-crate field
+  switch is not applied yet. Blood `ComputedStyle.properties` remains
+  `Map<str, PropertyValue>`, and `specified` remains `Set<str>`. Cross-crate
+  consumers in `ae-layout`, `ae-paint`, `ae-render-tree`, `ae-runtime`,
+  `ae-js-vm`, and `ae-shell-headless` construct styles with
+  `properties: Map.new()` / `custom_properties: Map.new()` and read/mutate those
+  maps directly (including `.lookup_str`, `.keys_view`, `.insert`,
+  `.contains_str`). Changing the field types requires a coordinated cross-crate
+  migration outside T253's `ae-style`/`ae-specgen` allowlist. The generated
+  `PropertyId` registry and `property_id` / `property_spec` lookup helpers are in
+  place. T253 adds `PropertyMap` / `PropertyIdSet` / `CssomColorTokens` in
+  `ae-style` backed by dense `PropertyId` groups with string-keyed compatibility
+  methods keyed through `property_id`, and ports both upstream
+  `computed_style_is_typed_interned_and_smaller_than_baseline` and
+  `interner_deduplicates_preserves_cow_and_handles_sets` tests in adapted form;
+  the remaining work is migrating the cross-crate literals/reads and switching
+  the fields.
 - `CustomProperties` copy-on-write overlay (`64fe009d3`) is implemented and used
   during custom-property cascade/substitution (`CustomProperties`,
   `CustomPropertyOverlay`, `CustomPropertyLookup`, `substitute_var<L>`), with the
@@ -209,3 +211,56 @@ Source target: Rust Aux Engine commit `80d9660b`.
   declarations (extra Blood-side coverage).
 - `blood lint crates/ae-style crates/ae-css`: no warnings in T219-edited files
   (two pre-existing `shape.blood` warnings remain).
+
+
+## T253 additions (typed `PropertyId` storage primitives, `b897d4a96`)
+
+- `property_map.blood`: standalone typed-storage primitives ported without
+  touching `ComputedStyle`'s cross-crate field types. Exposes `property_id`
+  (reusing the existing `properties.blood` registry lookup), `is_inherited_id`,
+  `StyleGroupKind` (`COUNT`/`ALL`/`INHERITED`/`of`/`index`/`bit`), copy-on-write
+  sorted `StyleGroup`, `PropertyMap` (`get_id`/`get`, `get_mut_id`/`get_mut`,
+  `contains_id`/`contains_key`, `insert_id`/`insert`, `remove_id`/`remove`,
+  `len`, `is_empty`, `iter_ids`/`iter`, `for_each_mut_id`, `inherit_from`,
+  `inherited_only`, `intern`, `group_ptrs`), `PropertyIdSet` (inline 3-entry set
+  promoted to a bounded 14-word bitset covering all 854 `PropertyId`s), and
+  `CssomColorTokens` id/name API.
+- Adaptation notes: Blood has no `Arc`/`Weak`/global weak interner, so groups
+  are owned clone-on-write values instead of `Arc<StyleGroup>`; `intern()`
+  records canonical state and `group_ptrs()` returns deterministic `[u64; 6]`
+  content fingerprints for dedup telemetry rather than raw addresses. Blood has
+  no returning mutable references, so `get_mut`/`get_mut_id` lend through a
+  scoped callback returning `bool` (matching `std.Map.modify`); `iter`/`iter_ids`
+  return owned snapshots because Blood has no iterator trait.
+- `property_map_tests.blood`: adapted upstream
+  `interner_deduplicates_preserves_cow_and_handles_sets` and
+  `computed_style_is_typed_interned_and_smaller_than_baseline` (adapted to
+  typed-key/group-identity/dedup checks because `ComputedStyle` fields are not
+  switched) plus grouping/inheritance, lookup/mutation/removal, bitset boundary,
+  and `CssomColorTokens` tests (5 tests).
+- `ae-specgen/webref_css.blood`: confirmed upstream `display-visibility`
+  `ExtraProperty` entry is present and added the
+  `specgen extra_entries_include_display_visibility` guard test.
+- Remaining cross-crate step: switch `ComputedStyle.properties` to
+  `PropertyMap`, `ComputedStyle.specified` to `PropertyIdSet`, and
+  `ComputedStyle.cssom_color_tokens` to `CssomColorTokens`; add `ComputedStyle`
+  `get_id`/`intern` wrappers; migrate cross-crate construction/read/mutation
+  sites (`ae-layout`, `ae-paint`, `ae-render-tree`, `ae-runtime`, `ae-js-vm`,
+  `ae-shell-headless`, including `.lookup_str`, `.keys_view`, `.insert`,
+  `.remove`, `.contains_str`) to id/name helpers. The upstream size-baseline
+  test can only be ported fully after that field switch; Blood's owned groups
+  are larger per style than `Arc` groups, so its size thresholds must be
+  re-baselined for the value-owned model (or a shared-refcount model selected).
+
+## Verification (T253)
+
+- `blood check` passes (full workspace).
+- `blood test crates/ae-style crates/ae-css crates/ae-specgen --timeout 180`:
+  688 passed, 0 failed, 1 skipped (pre-existing WPT skip); `ae-style` 335
+  active tests (336 declarations, 1 skipped) vs upstream 329 `#[test]`
+  declarations at `80d9660b`; `ae-specgen` 17 active tests.
+- `blood check` passes again after tests.
+- `blood lint crates/ae-style crates/ae-specgen`: no warnings in
+  `property_map.blood` / `property_map_tests.blood` or the appended
+  `webref_css.blood` test (pre-existing `webref_css.blood` advice findings
+  remain).
