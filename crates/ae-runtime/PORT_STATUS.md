@@ -13,7 +13,7 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 |---|---|---|
 | `src/lib.rs` | `lib.blood`, `lib_tests.blood` | Event loop, window proxy, Web Storage host, rendering update glue, public constants, `WindowProxy.set_fetch_handler_fn`, `fire_trusted_dom_event`, trusted `DOMContentLoaded`/`load` dispatch, script/event/timer snapshot sync, bare-identifier `ReferenceError` guard, body `onload` fallback; storage/event-loop/JS-global tests ported. |
 | `src/event_loop.rs` | `event_loop.blood` | `PumpTurn`, `PumpReport`, `EventLoop.pump`/timer driver; ported tests in `lib_tests.blood`. |
-| `src/storage.rs` | `storage.blood`, `storage_tests.blood` | Complete Web Storage runtime, context/traversable ownership, revisioned events, UTF-16 quota handling; storage tests ported. |
+| `src/storage.rs` | `storage.blood`, `storage_tests.blood` | Complete Web Storage runtime, context/traversable ownership, revisioned events, UTF-16 quota handling; storage tests ported. T257 adds `LocalStorageBackend` (`memory`/`from_partition`/`with_process`/`process_info`), `WebStorageRuntime.from_backend`, `local_process_info`, `process_handle`/`set_process_info`, `sync`, `route_databases` with a copyable `DatabaseTransport` queue and `database_send`/`database_receive`/`database_awaiting`, and `close_context` (adaptation: concrete handle instead of `Box<dyn>`, no function pointers in hot cells). |
 | `src/scripts.rs` | `scripts.blood` | Classic script collection/preparation, defer/async/module skipping, dynamic drain, fuel, live `document.currentScript` stack, trusted script load/error dispatch, `pending_script_sources` for loader-driven dynamic externals; scripted `dynamic_scripts_tests.blood` and host-visible tests pass. |
 | `src/dom.rs` snapshot bridge | `dom_sync.blood`, `dom_sync_tests.blood` | Host↔realm snapshot import/export, shadow-root/canvas/form/stylesheet/selection sync, minimal child reconciliation, and nested-frame `contentDocument`/`contentWindow.document` bridge helpers (`install_nested_frame_documents`, `frame_document_html`); 9 scripted end-to-end tests cover mutation, host-import, trusted events, shadow roots, forms, load events, fetch handler pointer, canvas pixels, and frame document mutation. |
 | `src/fetch.rs` bridge | `script_fetch.blood` | Host-driven `window.fetch()` queue for the arena realm: normalizes `Request` fields and headers into pending requests, settles them through `Response` objects with URL/status/headers/body/redirected state, and rejects transport errors with `TypeError`; wired into the headless renderer via `NetLoader.fetch_for_script`. |
@@ -240,3 +240,8 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 Runtime layout-tree style construction/access migrated to typed `PropertyMap`/
 `PropertyIdSet`/`CssomColorTokens`; all runtime tests pass. Also fixed a
 pre-existing `Document.transition_time_ms` unsigned-underflow clamp.
+
+## T257 storage backend/route slice
+
+- `blood test crates/ae-runtime --timeout 60` — 257 picked / 257 passed / 0 failed / 0 skipped.
+- Added `LocalStorageBackend`, `WebStorageRuntime.from_backend`, `route_databases` (`DatabaseTransport.memory`/`queue_event`/`sent_count`/`last_sent_page`), `database_send`/`database_receive`/`database_awaiting`, `close_context`, `local_process_info`, `process_handle`, `set_process_info`, and `sync`; per-write durable persistence is driven by `ae-embed` after each JS mutation because `std.hot` cells cannot hold function pointers/trait objects.

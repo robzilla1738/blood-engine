@@ -1,0 +1,550 @@
+namespace ae.embed
+
+// Persistent storage worker for `StoragePartition`.
+//
+// Blood adaptation of the sandboxed `ae-storage-proc` child: the worker runs
+// as a dedicated OS thread owning the durable `ae.storage.StorageService`
+// profile for one partition, with a deterministic model PID and restart
+// counter matching `ae.kernel.StorageProcessClient` (T252). Every successful
+// `localStorage`/`indexedDB` mutation is written through the worker before
+// the script call returns, so a simulated SIGKILL of the worker preserves
+// committed state for the live tab and for the next profile open.
+
+priv const STORAGE_PROC_OP_LOAD: u8 = 1
+priv const STORAGE_PROC_OP_STORE: u8 = 2
+priv const STORAGE_PROC_OP_SYNC: u8 = 3
+priv const STORAGE_PROC_IDLE_WAIT_NS: u64 = 200_000
+
+priv struct StorageProcessQueue {
+    seq: std.sync.Atomic<u64>
+    done: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<u64>
+    payload: Vec<u8>
+    reply: Vec<u8>
+    pid: u64
+    restarts: u64
+    thread_box: u64
+    flag: std.sync.WaitFlag
+}
+
+priv struct StorageWorkerArg {
+    state: u64
+    profile_dir: str
+    total_quota: u64
+    bottle_quota: u64
+    generation: u64
+}
+
+priv fn storage_process_child_pid(profile_dir: str, generation: u64) -> u32 {
+    let hash: u64 = 1469598103934665603
+    for byte in std.bytes.of_str(profile_dir).view_of() {
+        hash = std.u64.wrapping_mul(hash ^ byte.to_u64(), 1099511628211)
+    }
+    hash = std.u64.wrapping_mul(hash ^ generation, 1099511628211)
+    let low = (hash & 0x7FFF_FFFF).to_u32()
+    if low == 0 { 1 } else { low }
+}
+
+priv fn storage_worker_encode_error_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    out.push_bytes(std.bytes.of_str(text).view_of())
+    out
+}
+
+priv fn storage_worker_encode_error(error: ae.storage.StorageError) -> Vec<u8> {
+    storage_worker_encode_error_text(std.text.show(error))
+}
+
+priv fn storage_worker_ok() -> Vec<u8> {
+    let out: Vec<u8> = [0]
+    out
+}
+
+priv fn storage_worker_key() -> Result<ae.storage.StorageBucketKey, ae.storage.StorageError> {
+    let site = match ae.base.SiteKey.new("https", "ae.internal") {
+        .Ok(value) => value
+        .Err(_) => return .Err(ae.storage.StorageError.InvalidName)
+    }
+    ae.storage.StorageBucketKey.new(
+        ae.base.StoragePartitionId.new(0),
+        site,
+        "https://ae.internal",
+        "engine-state",
+    )
+}
+
+priv fn storage_worker_units(text: str) -> Vec<u16> {
+    std.utf16.utf8_to_utf16(text)
+}
+
+priv fn storage_worker_bytes_to_units(bytes: [u8]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(bytes.len())
+    for byte in bytes {
+        out.push(byte.to_u16())
+    }
+    out
+}
+
+priv fn storage_worker_units_to_bytes(units: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(units.len())
+    for unit in units {
+        out.push(unit.to_u8())
+    }
+    out
+}
+
+priv fn storage_worker_open(
+    profile_dir: str,
+    total_quota: u64,
+) -> Result<ae.storage.StorageService, ae.storage.StorageError> needs { std.sys.Fs } {
+    let root = std.path.join(profile_dir, "ae-profile")
+    ae.storage.StorageService.open(root, total_quota)
+}
+
+priv fn storage_worker_load(
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Vec<u8> needs { std.sys.Fs } {
+    let key = match storage_worker_key() {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    let area = match ae.storage.WebStorageArea.local(std.bytes.of_str("ae-engine-state")) {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    let service = match storage_worker_open(profile_dir, total_quota) {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    defer ae.storage.StorageService.close_quiet(move service)
+    if !service.contains(key) {
+        return storage_worker_ok()
+    }
+    let snapshot = match service.snapshot(key, bottle_quota) {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    let stored = match snapshot.web_storage_get(area, storage_worker_units("local-storage").view_of()) {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    match stored {
+        .Some(units) => {
+            let out: Vec<u8> = [0]
+            out.push_bytes(storage_worker_units_to_bytes(units.view_of()).view_of())
+            out
+        }
+        .None => storage_worker_ok()
+    }
+}
+
+priv fn storage_worker_store(
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+    bytes: [u8],
+) -> Vec<u8> needs { std.sys.Fs } {
+    let key = match storage_worker_key() {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    let area = match ae.storage.WebStorageArea.local(std.bytes.of_str("ae-engine-state")) {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    let service = match storage_worker_open(profile_dir, total_quota) {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    defer ae.storage.StorageService.close_quiet(move service)
+    let quota = std.num.max(bottle_quota, std.u64.saturating_add(bytes.len(), 4096))
+    let tx = match service.begin(key, ae.storage.TxMode.ReadWrite, quota) {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    let units = storage_worker_bytes_to_units(bytes)
+    match tx.web_storage_set(area, storage_worker_units("local-storage").view_of(), units.view_of()) {
+        .Ok(_) => {}
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    match service.commit(key, move tx) {
+        .Ok(_) => {}
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    match service.sync_all() {
+        .Ok(_) => {}
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    storage_worker_ok()
+}
+
+priv fn storage_worker_sync(
+    profile_dir: str,
+    total_quota: u64,
+) -> Vec<u8> needs { std.sys.Fs } {
+    let service = match storage_worker_open(profile_dir, total_quota) {
+        .Ok(value) => value
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    defer ae.storage.StorageService.close_quiet(move service)
+    match service.sync_all() {
+        .Ok(_) => {}
+        .Err(error) => return storage_worker_encode_error(error)
+    }
+    storage_worker_ok()
+}
+
+priv fn storage_worker_execute(
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+    payload: [u8],
+) -> Vec<u8> needs { std.sys.Fs } {
+    if payload.len() == 0 {
+        return storage_worker_encode_error_text("empty storage worker request")
+    }
+    let op = payload[0]
+    let body = if payload.len() > 1 { payload[1..] } else { [] }
+    match op {
+        STORAGE_PROC_OP_LOAD => storage_worker_load(profile_dir, total_quota, bottle_quota),
+        STORAGE_PROC_OP_STORE => storage_worker_store(profile_dir, total_quota, bottle_quota, body),
+        STORAGE_PROC_OP_SYNC => storage_worker_sync(profile_dir, total_quota),
+        _ => storage_worker_encode_error_text("unknown storage worker request")
+    }
+}
+
+priv fn storage_worker_run(move arg: StorageWorkerArg) -> bool needs { std.sys.Fs } {
+    let state = arg.state
+    let profile_dir = arg.profile_dir.clone()
+    let total_quota = arg.total_quota
+    let bottle_quota = arg.bottle_quota
+    let _generation = arg.generation
+    let running = true
+    while running {
+        let stop_now = std.hot.try_with_box<StorageProcessQueue, bool>(state) { q =>
+            q.stop.load(std.sync.Ordering.Acquire) != 0
+        }
+        match stop_now {
+            .Some(true) => {
+                running = false
+                continue
+            }
+            _ => {}
+        }
+        let job = std.hot.try_with_box_mut<StorageProcessQueue, Option<Vec<u8>>>(state) { mut q =>
+            let seq = q.seq.load(std.sync.Ordering.Acquire)
+            let done = q.done.load(std.sync.Ordering.Acquire)
+            if seq != done {
+                Option.Some(std.mem.take(mut q.payload))
+            } else {
+                q.flag.wait_timeout(STORAGE_PROC_IDLE_WAIT_NS)
+                Option.None
+            }
+        }
+        match job {
+            .Some(Option.Some(payload)) => {
+                let reply = storage_worker_execute(
+                    profile_dir,
+                    total_quota,
+                    bottle_quota,
+                    payload.view_of(),
+                )
+                let stored = false
+                while !stored {
+                    match (std.hot.try_with_box_mut<StorageProcessQueue, bool>(state) { mut q =>
+                        q.reply = reply.clone()
+                        let seq = q.seq.load(std.sync.Ordering.Acquire)
+                        q.done.store(seq, std.sync.Ordering.Release)
+                        true
+                    }) {
+                        .Some(_) => stored = true
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn storage_process_spawn_worker(
+    state: u64,
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+    generation: u64,
+) -> Result<u64, EmbedError> needs { std.sys.Fs, std.sys.Threads } {
+    let arg = StorageWorkerArg {
+        state: state
+        profile_dir: profile_dir.clone()
+        total_quota: total_quota
+        bottle_quota: bottle_quota
+        generation: generation
+    }
+    let spawned = std.sys.Thread.spawn(arg, { move item => storage_worker_run(move item) })
+    match spawned {
+        .Ok(handle) => {
+            let boxed: Result<u64, std.sys.Thread<bool>> = std.hot.try_box_new_shared<std.sys.Thread<bool>>(move handle)
+            match boxed {
+                .Ok(holder) => .Ok(holder)
+                .Err(thread) => {
+                    let _healthy = std.sys.Thread.join(move thread)
+                    .Err(EmbedError.Response("storage process worker box unavailable"))
+                }
+            }
+        }
+        .Err(_failed) => .Err(EmbedError.Response("storage process worker spawn failed"))
+    }
+}
+
+/// Starts a persistent storage process worker for `profile_dir`.
+pub fn storage_process_start(
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Result<u64, EmbedError> needs { std.sys.Fs, std.sys.Threads } {
+    let pid = storage_process_child_pid(profile_dir, 0)
+    let created: Result<u64, StorageProcessQueue> = std.hot.try_box_new_shared<StorageProcessQueue>(StorageProcessQueue {
+        seq: std.sync.Atomic.new(0u64)
+        done: std.sync.Atomic.new(0u64)
+        stop: std.sync.Atomic.new(0u64)
+        payload: Vec.new<u8>()
+        reply: Vec.new<u8>()
+        pid: pid.to_u64()
+        restarts: 0
+        thread_box: 0
+        flag: std.sync.WaitFlag.new()
+    })
+    let state = match created {
+        .Ok(value) => value
+        .Err(_queue) => return .Err(EmbedError.Response("storage process state unavailable"))
+    }
+    let holder = match storage_process_spawn_worker(
+        state,
+        profile_dir,
+        total_quota,
+        bottle_quota,
+        0,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let installed = false
+    while !installed {
+        match (std.hot.try_with_box_mut<StorageProcessQueue, ()>(state) { mut q =>
+            q.thread_box = holder
+        }) {
+            .Some(_) => installed = true
+            .None => {}
+        }
+    }
+    .Ok(state)
+}
+
+/// Current model PID of a partition's storage worker.
+pub fn storage_process_pid(handle: u64) -> u32 {
+    if handle == 0 {
+        return 0
+    }
+    let pid: u32 = 0
+    let got = false
+    while !got {
+        match (std.hot.try_with_box<StorageProcessQueue, u32>(handle) { q =>
+            q.pid.to_u32()
+        }) {
+            .Some(value) => {
+                pid = value
+                got = true
+            }
+            .None => {}
+        }
+    }
+    pid
+}
+
+/// Number of restarts after unexpected exits.
+pub fn storage_process_restarts(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let restarts: u64 = 0
+    let got = false
+    while !got {
+        match (std.hot.try_with_box<StorageProcessQueue, u64>(handle) { q =>
+            q.restarts
+        }) {
+            .Some(value) => {
+                restarts = value
+                got = true
+            }
+            .None => {}
+        }
+    }
+    restarts
+}
+
+priv fn storage_process_rpc(
+    handle: u64,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    if handle == 0 {
+        return .Err("storage process is not running")
+    }
+    let sent = false
+    while !sent {
+        let sent_now = std.hot.try_with_box_mut<StorageProcessQueue, bool>(handle) { mut q =>
+            let next = std.u64.saturating_add(q.seq.load(std.sync.Ordering.Acquire), 1)
+            let seq = if next == 0 { 1 } else { next }
+            q.payload = payload.clone()
+            q.seq.store(seq, std.sync.Ordering.Release)
+            true
+        }
+        match sent_now {
+            .Some(_) => {
+                sent = true
+            }
+            .None => {}
+        }
+    }
+    let waiting = true
+    while waiting {
+        let got = std.hot.try_with_box_mut<StorageProcessQueue, Option<Vec<u8>>>(handle) { mut q =>
+            let seq = q.seq.load(std.sync.Ordering.Acquire)
+            let done = q.done.load(std.sync.Ordering.Acquire)
+            if seq == done {
+                Option.Some(std.mem.take(mut q.reply))
+            } else {
+                Option.None
+            }
+        }
+        match got {
+            .Some(.Some(reply)) => {
+                if reply.len() == 0 || reply[0] != 0 {
+                    let message = if reply.len() > 1 {
+                        let bytes = std.bytes.Bytes.new()
+                        bytes.push_bytes(reply[1..])
+                        match try bytes.to_str() {
+                            .Ok(value) => value
+                            .Err(_) => "storage process error"
+                        }
+                    } else {
+                        "storage process error"
+                    }
+                    return .Err(message)
+                }
+                return .Ok(reply[1..].to_vec())
+            }
+            _ => {}
+        }
+    }
+    .Err("storage process request failed")
+}
+
+/// Writes the durable storage snapshot through the worker.
+pub fn storage_process_store_snapshot(
+    handle: u64,
+    snapshot: Vec<u8>,
+) -> Result<(), str> {
+    let payload: Vec<u8> = [STORAGE_PROC_OP_STORE]
+    payload.push_bytes(snapshot.view_of())
+    match storage_process_rpc(handle, payload) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Loads the durable storage snapshot from the worker.
+pub fn storage_process_load_snapshot(handle: u64) -> Result<Vec<u8>, str> {
+    let payload: Vec<u8> = [STORAGE_PROC_OP_LOAD]
+    storage_process_rpc(handle, payload)
+}
+
+/// Flushes the durable profile through the worker.
+pub fn storage_process_sync(handle: u64) -> Result<(), str> {
+    let payload: Vec<u8> = [STORAGE_PROC_OP_SYNC]
+    match storage_process_rpc(handle, payload) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Stops and joins the current worker and starts a fresh one, modelling an
+/// unexpected child exit (`SIGKILL`) followed by supervisor restart.
+pub fn storage_process_sigkill_restart(
+    handle: u64,
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Result<(u32, u64), EmbedError> needs { std.sys.Fs, std.sys.Threads } {
+    if handle == 0 {
+        return .Err(EmbedError.Response("ephemeral partition has no storage process"))
+    }
+    let stopping = false
+    while !stopping {
+        match (std.hot.try_with_box_mut<StorageProcessQueue, ()>(handle) { mut q =>
+            q.stop.store(1, std.sync.Ordering.Release)
+        }) {
+            .Some(_) => stopping = true
+            .None => {}
+        }
+    }
+    let holder: u64 = 0
+    let has_holder = false
+    while !has_holder {
+        match (std.hot.try_with_box<StorageProcessQueue, u64>(handle) { q =>
+            q.thread_box
+        }) {
+            .Some(value) => {
+                holder = value
+                has_holder = true
+            }
+            .None => {}
+        }
+    }
+    if holder != 0 {
+        let thread = std.hot.box_into_inner<std.sys.Thread<bool>>(holder)
+        let _healthy = std.sys.Thread.join(move thread)
+    }
+    let pid: u32 = 0
+    let restarts: u64 = 0
+    let updated = false
+    while !updated {
+        match (std.hot.try_with_box_mut<StorageProcessQueue, (u32, u64)>(handle) { mut q =>
+            let next = std.u64.saturating_add(q.restarts, 1)
+            let next_pid = storage_process_child_pid(profile_dir.clone(), next)
+            q.restarts = next
+            q.pid = next_pid.to_u64()
+            q.stop.store(0, std.sync.Ordering.Release)
+            q.payload = Vec.new<u8>()
+            q.reply = Vec.new<u8>()
+            (next_pid, next)
+        }) {
+            .Some(pair) => {
+                pid = pair.0
+                restarts = pair.1
+                updated = true
+            }
+            .None => {}
+        }
+    }
+    let new_holder = storage_process_spawn_worker(
+        handle,
+        profile_dir,
+        total_quota,
+        bottle_quota,
+        restarts,
+    )?
+    let installed = false
+    while !installed {
+        match (std.hot.try_with_box_mut<StorageProcessQueue, ()>(handle) { mut q =>
+            q.thread_box = new_holder
+        }) {
+            .Some(_) => installed = true
+            .None => {}
+        }
+    }
+    .Ok((pid, restarts))
+}
