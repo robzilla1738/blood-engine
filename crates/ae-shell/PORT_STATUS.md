@@ -406,3 +406,57 @@ changes, no unsafe/stubs/trait objects, no other crate edits):
 - `blood test crates/ae-shell --timeout 180` — 126 picked / 126 passed / 0 failed / 0 skipped / 0 refused
 - `blood lint crates/ae-shell` — exit 0, 0 warnings (advice-only legacy findings remain)
 - `blood check` (workspace) — ok
+
+## T233 upstream deltas (80d9660b)
+
+Closed the next feasible `ae-shell` live-wiring slice in Blood (no Rust tree
+changes, no unsafe/stubs/trait objects, no other crate edits):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| Shared-kernel live tabs | `kernel_sharing.blood` | Extended `SharedKernelTabSet` with tab ids/partitions/URLs and per-tab `close_tab` (same-site peers survive). Added `SharedKernelLiveTabs`: one shared `ae.kernel.BrowserKernel` tab set with one isolated live `Embed` realm per tab, per-tab renderer pids, partition grouping, JS realm evaluation, per-tab close, and full shutdown; new 20-tab/5-site test verifies realm isolation and peer survival after close. `InteractiveBrowser` itself still owns `IsolatedSession` because `ae-kernel` lacks a shared-kernel session constructor. |
+| Retained viewport scene lowering + hit-test cache | `viewport_renderer.blood`, `window_ui.blood` | Added `build_viewport_scene` over live layout/paint display lists, `group_scene_units` with layer-balanced units/bounds/backdrop flags and rounded-rect optimizer, `HitTestSceneCache` (display list + paint trees + scroll mode, cached point hit test and conservative element bounds), and `CachedViewport.commit_scene`/`commit_build`/`hit_test_node`/`element_bounds`. Added `CanvasImageCache` (sRGB/Display-P3 conversion, revision/reuse/dirty tracking) and `SpriteCompositorCache`/`CachedSprite` (bounded sprite rasterization via `FastCpuRasterizer`, sRGB alpha composite, cache hit/eviction). Wired the scene/hit-test cache into the window script `RightClickLink` path (`window_refresh_scene_cache` commits a live scene and verifies a painted item at the link centre). |
+| Window `--script` directive coverage | `window_ui.blood`, `interactive/mod.blood` | Added focused tag/value/first-text-input helpers and link text/origin click/hover/center helpers. Script now executes `click_link`, `right_click_link`, `hover_link`, `click_same_origin_link`, `focus_text_input`, `ime_preedit`/`ime_commit`/`ime_cancel`, `assert_origin_allowed`, `assert_visible_words_gte`, `assert_focused_value_contains`, `assert_focused_id`, `assert_selection_contains`, `assert_clipboard_equals`, `assert_find_matches_gt`, `assert_stopped`, `assert_error_page`/`assert_no_error_page`, `crash_child`/`assert_crashed` (root renderer crash/restart API), and timeout-aware `wait_idle`/`wait_loading` on animation idle. Added live error-page state + rendering (`error_page_html` with theme) on navigation failures, cleared on success. |
+| `WebDriver` HTTP(S)/file document navigation | `webdriver.blood` | Added a capability-aware shell listener for the `webdriver` CLI that parses `/session/<id>/url` requests, fetches `http:`/`https:` documents through the shell network loader and `file:` documents through the confined path decoder, seeds the backend's prefetched document, and lets the next pure `navigate` commit the fetched HTML plus URL/history. Classic HTTP and BiDi WebSocket handling are preserved; added live loopback HTTP + temp-file navigation test. |
+
+### Test count after T233
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes across `src/` and
+  `tests/` (unchanged upstream target).
+- Blood `ae-shell`: **135** active tests, all passing (126 preserved + 9 new:
+  shared-kernel live tabs 1, viewport hit-test cache 1, fragment-tree lowering
+  1, canvas cache 1, sprite compositor 1, interactive script helpers 1, root
+  crash restart 1, window script helper 1, WebDriver HTTP/file fetch 1).
+
+### Remaining gaps after T233
+
+- **Shared-kernel `InteractiveBrowser` / perf-lab tabs**: the shared-kernel live
+  tab set uses per-tab `Embed` realms and `BrowserKernel` tab/process ownership,
+  but `InteractiveBrowser` still uses a per-tab `IsolatedSession`; perf-lab still
+  opens `InteractiveBrowser` tabs individually because `ae-kernel` lacks
+  `IsolatedSession.with_browser_kernel`.
+- **ViewportRenderer full integration**: scene lowering/caching, hit-test cache,
+  canvas cache and sprite compositor exist and are tested; the continuous live
+  `window_ui` pump still renders through the headless renderer rather than a
+  single retained `ViewportRenderer` scene diff/sprite path (scene cache is only
+  refreshed in the scripted right-click path). Command-level scene diff into
+  incremental dirty chunks and fixed/sticky sprite edge cases remain partial.
+- **Window script remaining directives/predicates**: `attach_cycles` and
+  `assert_host_clean` still fail loudly (no `HostPage` surface lifecycle in the
+  live window); `wait_idle`/`wait_loading` wait on animation idle with timeout,
+  not a full network/DOM idle predicate; IME remains end-of-value composition
+  (no mid-text caret).
+- **Window live AppKit/HostPage pump**: `HostPage`, surface lifecycle, and the
+  `ae-appkit` rich-event pump/patch presentation remain wired at model/test
+  level only; live window still drives `WindowEvent`/`InteractiveBrowser`.
+- **WebDriver action routes/profile**: `maximize`/`minimize`/`fullscreen`
+  still return the server's current-rect null-action behavior (trait has no
+  backend hooks), and `--profile-dir` sessions remain in-memory.
+- **Linux Wayland native smoke** remains platform-gated/unported.
+
+## T233 verification
+
+- `blood check crates/ae-shell` — ok
+- `blood test crates/ae-shell --timeout 180` — 135 picked / 135 passed / 0 failed / 0 skipped / 0 refused
+- `blood lint crates/ae-shell` — exit 0 (no warnings; advice-only legacy findings remain)
+- `blood check` (workspace) — ok
