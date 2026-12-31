@@ -5,7 +5,11 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
 
 ## Status
 
-- **Tests:** 252 passing tests in `blood test crates/ae-text` (T234 adds 1 callback-free compressed WOFF1 test; T228 adds 3 real WOFF2+Brotli fixture tests; T94 baseline
+- **Tests:** 258 passing tests in `blood test crates/ae-text` (T276 adds 5
+  tests: composite CBDT format 9 PNG component decode + malformed rejection,
+  compact `ClusterGlyphs` round-trip and `Cluster.glyph_list` parity, and TTC
+  collection name inspection / owned-buffer parse; T234 adds 1 callback-free
+  compressed WOFF1 test; T228 adds 3 real WOFF2+Brotli fixture tests; T94 baseline
   had 178; T101 added fixed-point arithmetic/encoding/caret/FeatureLookups
   coverage, Khmer/Burmese dictionary tests, and a UTF-8 fuzz regression test;
   T121 added a handcrafted outline fixture for GDEF CaretValue format 2; T136
@@ -68,7 +72,13 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   byte-aligned and bit-aligned 1/2/4/8-bit alpha masks, 32-bit pre-multiplied
   BGRA, inline small/big metrics, EBLC/CBLC metrics from IndexSubtable formats
   2/5, IndexSubtable formats 1-5 (including sparse format 5 glyph arrays), and
-  composite formats 8/9.
+  composite formats 8/9 including PNG-encoded components decoded through
+  `ae.codec.decode_png` (straight RGBA converted to premultiplied BGRA;
+  malformed PNG components fail closed).
+- **Compact cluster glyphs:** `ClusterGlyphs` (`Empty`/`One`/`Many`) with
+  `from_glyphs`, `to_glyphs`, `len`, `is_empty`, `get`, `push`, `clear`,
+  `heap_bytes`, and `Cluster.glyph_list`; `Cluster.glyphs` keeps its
+  `Vec<ShapedGlyph>` field for cross-crate layout/paint callers.
 - **UAX #14 / UAX #29:** line breaking with CSS tailoring, grapheme clusters,
   and SA dictionary segmentation for Thai (185 words), Lao (161 words), Khmer
   (62 words), and Burmese (67 words). SA runs are restricted to raw-SA
@@ -193,19 +203,30 @@ Implemented in Blood `ae-text` (clean-room, dependency-free, no unsafe/stubs):
   6, 7, 8, 9 and PNG formats 17, 18, 19 are decoded. Format 4 (obsolete
   compressed EBDT data) is not specified by OpenType/fontations and is not
   supported. Composite formats 8/9 composite raw alpha-mask or BGRA component
-  bitmaps recursively; a composite component that itself uses PNG is rejected
-  rather than PNG-decoded in `ae-text`.
-- **TTC blob sharing:** Multi-index TTC parsing and per-index table offsets
-  are tested, but Blood `Face` still owns a copied `Vec<u8>` per face; Rust's
-  refcounted `Blob`-backed zero-copy sharing across faces in one `.ttc` is not
-  reproduced (bundle unpacking and collection scans copy the blob per face).
+  bitmaps recursively, and 32-bit composite components that use PNG formats
+  17/18/19 are decoded through `ae.codec.decode_png` and composited as
+  premultiplied BGRA; a malformed PNG component rejects the glyph.
+- **TTC blob storage:** Collection scans (`Face.collection_names`,
+  `Face.collection_index_for_postscript`, `SystemFont.load`, and discovery
+  bundle/scan loading) inspect family/PostScript names from the borrowed blob
+  without constructing Faces or copying per candidate index, and
+  `SystemFont.load` hands its owned buffer to `Face.from_vec_named` without a
+  slice copy (`Face.from_vec`/`from_vec_named` are public). Simultaneously live
+  `Face` values still each own a `Vec<u8>`: Blood has no hidden refcounts,
+  copy-on-write, or destructors, and `Face`'s methods read an owned `Vec`, so
+  Rust's refcounted `Blob` shared across faces in one `.ttc` is not reproduced
+  across separately returned `Face` values; direct `Face.from_bytes*` calls
+  copy the input slice once.
 - **Apple hidden UI fonts:** appended in both `discover_system_fonts` and
   `discover_system_fonts_coretext`; the Core Text entry point now also needs
   `std.sys.Fs` to probe `/System/Library/Fonts` for hidden UI faces.
-- **Cluster glyph container:** Blood keeps `Cluster.glyphs: Vec<ShapedGlyph>`
-  (existing public callers index/iterate it directly) instead of Rust's new
-  `ClusterGlyphs` enum; `PackedShape` is the packed cache API. Ligature
-  cluster construction/distribution is otherwise unchanged.
+- **Cluster glyph container:** `ClusterGlyphs` is now exposed alongside the
+  existing `Cluster.glyphs: Vec<ShapedGlyph>` field with conversion helpers and
+  `Cluster.glyph_list`; the public field itself remains a `Vec` because
+  `ae-layout`/`ae-paint` index, iterate, push, and clear it directly, so moving
+  the field to the enum requires a coordinated cross-crate migration.
+  `PackedShape` remains the packed cache API. Ligature cluster
+  construction/distribution is otherwise unchanged.
 - **Cross-crate wiring (separate waves; not edited here):**
   - `ae-css`/`ae-style`: parse and cascade `font-display`, `font-style`
     oblique angles/descriptors, `font-synthesis-*`,
