@@ -277,3 +277,9 @@ late enqueue delivery, and strict prefetch worker cap.
   upload progress, and sync-request support in the page bridge; `sendBeacon`
   enforces the 64 KiB budget in the JS bridge while host keepalive socket
   framing remains via the queued fetch.
+
+## T254 typed ComputedStyle migration
+ComputedStyle now stores `properties` in typed `PropertyMap`, `specified` in
+`PropertyIdSet`, and `cssom_color_tokens` in `CssomColorTokens` with
+`get_id`/`intern` wrappers; all page/layout/paint/runtime construction and
+access sites were migrated and verified.

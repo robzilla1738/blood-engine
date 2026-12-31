@@ -416,3 +416,7 @@ image-orientation, and SVG `<style>`. Unskipped 41 of 46 SVG blocker tests:
 deeply nested effects/masks budget, device-scale filter resolution, 600k-px
 tiled dashes, 20k use/4k dash shared budget fast path, and costly feConvolve
 lower-resolution fallback.
+
+## T254 typed ComputedStyle migration
+Shell/headless style construction/access migrated to typed `ComputedStyle`
+fields; full shell-headless suite passes after merge.

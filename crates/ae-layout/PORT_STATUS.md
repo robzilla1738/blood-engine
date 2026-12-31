@@ -317,3 +317,13 @@ Closed the feasible R17 SVG layout gaps above:
   table-internal boxes inside an inline still report the previous unsupported
   layout value. Inline boundary wrappers cover split block children, not
   arbitrary inline-only 3D transforms on non-replaced inline boxes.
+
+## T254 typed `ComputedStyle` property storage (`b897d4a96`)
+
+- Layout test/style helpers (`geometry_test_support`, `used`, `identity_tests`,
+  `depth_safety_tests`, `multicol`, `anchor_tests`, `ruby_tests`) and
+  `block_copy_property` now use `ae.style.PropertyMap` backed by dense
+  `PropertyId` groups instead of string-keyed maps. Reads/mutations route
+  through the typed storage compatibility API; property classification and
+  inherited/layout behavior are unchanged.
+- T254 verification: 572 active tests pass / 0 failed (572 declarations; local Rust tree 522 `#[test]` declarations). Deep 1k/10k layout returns structured errors without stack overflow.

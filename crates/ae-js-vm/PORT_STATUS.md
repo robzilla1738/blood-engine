@@ -478,3 +478,11 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 - T229 CSSOM View scroll slice (source target `80d9660b`): `blood check crates/ae-js-vm` ok; `layout_host_tests.blood` adds 4 tests (268 tests in crate, upstream Rust `crates/ae-js-vm` has 571 `#[test]` declarations). Covers element/window scroll APIs, option validation/clamping, queued/coalesced `scroll` events (element and window targets, non-bubbling), `scrollIntoView` block/inline/boolean alignment for window and nearest nested scrollport, and snapshot scroll fields. Remaining exact gaps: smooth scroll animation/scrollend, scrollbar painting, wheel/pointer scroll hit-test routing, and layout/hit-test consumption of nested scroll offsets.
 
 - T214 CSSOM View §7 scroll slice: `blood check crates/ae-js-vm` ok; `Element.scrollTop`/`scrollLeft` keep clamped per-node state and notify the host through `LayoutQuery.SetElementScrollOffset`; `client*`/`scrollWidth`/`scrollHeight` follow the upstream root/inline/padding-box rules and `LayoutQuery.ViewportSize` now carries the document handle; `layout_host_tests.blood` adds clamped getter/setter assertions. Remaining gaps: `Element.scroll`/`scrollTo`/`scrollBy`/`scrollIntoView` and window scroll methods remain no-ops.
+
+## T254 typed `ComputedStyle` property storage (`b897d4a96`)
+
+- No `ae-js-vm` source edits were needed for the `ComputedStyle` typed-field
+  switch: VM layout/CSSOM reads consume `ComputedStyle.get` and serialization
+  helpers whose storage now delegates to typed `PropertyMap`/`CssomColorTokens`
+  groups.
+- T254 verification: 277 active tests pass / 0 failed (277 declarations; local Rust tree 472 `#[test]` declarations; historical upstream count differs).

@@ -235,3 +235,8 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
   synchronous requests; response bodies are delivered to the VM as one chunk;
   abort cannot cancel an already-started host socket; `blood test
   crates/ae-runtime --timeout 180` -> 256 passed, 0 failed, 0 skipped.
+
+## T254 typed ComputedStyle migration
+Runtime layout-tree style construction/access migrated to typed `PropertyMap`/
+`PropertyIdSet`/`CssomColorTokens`; all runtime tests pass. Also fixed a
+pre-existing `Document.transition_time_ms` unsigned-underflow clamp.

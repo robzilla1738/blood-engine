@@ -26,3 +26,16 @@ features.
   their original units. Computed-style serialization now reports the resolved
   px value for viewport-relative lengths, matching used-value behavior rather
   than the authored token text.
+
+## T254 typed `ComputedStyle` property storage (`b897d4a96`)
+
+- `ComputedStyle.properties`, `ComputedStyle.specified`, and
+  `ComputedStyle.cssom_color_tokens` are now the typed `PropertyMap`,
+  `PropertyIdSet`, and `CssomColorTokens` storage primitives. Render-tree style
+  reads/mutations (`inherited_only_from_originating`, text-decoration and
+  first-letter propagation, table hints, viewport absolutization, transitions)
+  resolve through that typed storage while preserving existing semantics.
+- `inherited_only_from_originating` constructs `ae.style.PropertyMap.new()` and
+  `ae.style.CssomColorTokens.new()` directly and copies only inherited
+  properties/tokens, matching the upstream typed reconstruction.
+- T254 verification: 35 active tests pass / 0 failed / 2 skipped (37 declarations; local Rust tree 34 `#[test]` declarations). `ae.render.tree.timing resolve cost smoke` and deep/1k first-letter tests pass with typed property storage.

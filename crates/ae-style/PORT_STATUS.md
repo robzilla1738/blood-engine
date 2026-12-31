@@ -48,24 +48,35 @@ Source target: Rust Aux Engine commit `80d9660b`.
 
 ## Gaps / differences
 
-- Typed interned `PropertyId` storage (`b897d4a96`): standalone primitives are
-  ported in `property_map.blood` (see T253 below), while the cross-crate field
-  switch is not applied yet. Blood `ComputedStyle.properties` remains
-  `Map<str, PropertyValue>`, and `specified` remains `Set<str>`. Cross-crate
-  consumers in `ae-layout`, `ae-paint`, `ae-render-tree`, `ae-runtime`,
-  `ae-js-vm`, and `ae-shell-headless` construct styles with
-  `properties: Map.new()` / `custom_properties: Map.new()` and read/mutate those
-  maps directly (including `.lookup_str`, `.keys_view`, `.insert`,
-  `.contains_str`). Changing the field types requires a coordinated cross-crate
-  migration outside T253's `ae-style`/`ae-specgen` allowlist. The generated
-  `PropertyId` registry and `property_id` / `property_spec` lookup helpers are in
-  place. T253 adds `PropertyMap` / `PropertyIdSet` / `CssomColorTokens` in
-  `ae-style` backed by dense `PropertyId` groups with string-keyed compatibility
-  methods keyed through `property_id`, and ports both upstream
-  `computed_style_is_typed_interned_and_smaller_than_baseline` and
-  `interner_deduplicates_preserves_cow_and_handles_sets` tests in adapted form;
-  the remaining work is migrating the cross-crate literals/reads and switching
-  the fields.
+- Typed interned `PropertyId` storage (`b897d4a96`): implemented in
+  `property_map.blood` and switched onto `ComputedStyle` in T254.
+  `ComputedStyle.properties` is `PropertyMap` (dense `PropertyId`-keyed sorted
+  groups partitioned into inherited/layout/border-background/effects buckets),
+  `ComputedStyle.specified` is `PropertyIdSet` (inline 3-entry set promoted to a
+  bounded 14-word bitset), and `ComputedStyle.cssom_color_tokens` is
+  `CssomColorTokens`. `ComputedStyle.get_id`/`intern` wrappers are present and
+  the resolver interns finished styles. Blood has no `Arc`/`Weak` or process-wide
+  weak interner, so groups are owned copy-on-write values and `group_ptrs()`
+  returns deterministic canonical content fingerprints for dedup telemetry;
+  `PropertyMap` equality matches upstream by comparing group contents and
+  ignoring the intern mask. Map-shaped compatibility helpers
+  (`lookup`/`lookup_str`/`get_view_str`/`contains`/`contains_str`/`keys`/
+  `keys_view` and the `CssomColorTokens` equivalents) resolve names through the
+  generated `property_id` registry and delegate to the typed API so existing
+  cascade/layout/paint call sites retain their established spelling.
+  `property_index.blood` adds generated exact-name and `PropertyId`
+  classification matches over the 854-row registry so hot lookups avoid
+  metadata clones, allocations, and const-array stack materialization; this
+  keeps the deep-layout stack budget and render-tree timing budgets intact.
+  Cross-crate typed literals were migrated in `ae-layout`, `ae-paint`,
+  `ae-render-tree`, and `ae-runtime`; both upstream tests are ported in adapted
+  form and an integration test exercises the switched `ComputedStyle` fields.
+  Remaining difference: the upstream Rust byte-size thresholds are replaced by
+  typed-storage/group-identity assertions because Blood's value-owned six-group
+  layout is larger than Rust's `Arc` pointer groups.
+  `ComputedStyle.custom_properties` remains
+  `Map<str, Vec<ComponentValue>>` (see the separate `CustomProperties` gap
+  below), outside the `b897d4a96` field switch.
 - `CustomProperties` copy-on-write overlay (`64fe009d3`) is implemented and used
   during custom-property cascade/substitution (`CustomProperties`,
   `CustomPropertyOverlay`, `CustomPropertyLookup`, `substitute_var<L>`), with the
@@ -132,8 +143,8 @@ Source target: Rust Aux Engine commit `80d9660b`.
   `resolver/share.rs` fix).
 - `ae-style` local tests at T208: 297 passed, 0 failed, 1 pre-existing WPT skip
   (upstream `crates/ae-style` has 329 `#[test]` declarations at `80d9660b`).
-- Remaining `ae-style` gaps: typed interned `PropertyId` storage and CSS
-  performance caching remain T182 gaps; `font-display`/`unicode-range` are
+- Remaining `ae-style` gaps: CSS performance caching remains a T182 gap
+  (typed interned `PropertyId` storage closed in T254); `font-display`/`unicode-range` are
   descriptors parsed by `ae-css` and applied by the font-loader layer, not style
   cascade; `text-emphasis` shorthand is kept as tokens (paint consumes it) and
   is not expanded into longhands by the cascade.
@@ -241,16 +252,7 @@ Source target: Rust Aux Engine commit `80d9660b`.
 - `ae-specgen/webref_css.blood`: confirmed upstream `display-visibility`
   `ExtraProperty` entry is present and added the
   `specgen extra_entries_include_display_visibility` guard test.
-- Remaining cross-crate step: switch `ComputedStyle.properties` to
-  `PropertyMap`, `ComputedStyle.specified` to `PropertyIdSet`, and
-  `ComputedStyle.cssom_color_tokens` to `CssomColorTokens`; add `ComputedStyle`
-  `get_id`/`intern` wrappers; migrate cross-crate construction/read/mutation
-  sites (`ae-layout`, `ae-paint`, `ae-render-tree`, `ae-runtime`, `ae-js-vm`,
-  `ae-shell-headless`, including `.lookup_str`, `.keys_view`, `.insert`,
-  `.remove`, `.contains_str`) to id/name helpers. The upstream size-baseline
-  test can only be ported fully after that field switch; Blood's owned groups
-  are larger per style than `Arc` groups, so its size thresholds must be
-  re-baselined for the value-owned model (or a shared-refcount model selected).
+- Cross-crate step completed in T254 (see T254 additions below).
 
 ## Verification (T253)
 
@@ -264,3 +266,50 @@ Source target: Rust Aux Engine commit `80d9660b`.
   `property_map.blood` / `property_map_tests.blood` or the appended
   `webref_css.blood` test (pre-existing `webref_css.blood` advice findings
   remain).
+
+## T254 additions (typed `ComputedStyle` field switch, `b897d4a96`)
+
+- `computed.blood`: `ComputedStyle.properties` is `PropertyMap`,
+  `specified` is `PropertyIdSet`, and `cssom_color_tokens` is
+  `CssomColorTokens`; added `ComputedStyle.get_id` and `ComputedStyle.intern`
+  wrappers and routed name lookups through the typed storage.
+- `resolver.blood`: resolved styles call `style.intern()` at cascade
+  finalization, matching upstream interning placement.
+- `property_map.blood`: added Map-shaped compatibility helpers
+  (`lookup`/`lookup_str`/`get_view_str`/`contains`/`contains_str`/`keys`/
+  `keys_view` on `PropertyMap`; `lookup`/`lookup_str`/`get_view_str`/
+  `contains_id`/`contains_str` on `CssomColorTokens`) that resolve names via
+  `property_id` and delegate to the dense `PropertyId` groups. `PropertyMap`
+  equality compares group contents and ignores the intern mask (upstream
+  semantic equality). Added `CssomColorTokens.contains_id`.
+- `property_index.blood` + `properties.blood`: generated exact-name and
+  `PropertyId` classification matches (`property_lookup_exact`,
+  `property_is_inherited_id`, `property_style_group`) replace repeated
+  full-table scans/metadata clones in hot lookups; `property_id` keeps
+  case-insensitive fallback while avoiding lowercasing allocation for canonical
+  names and const-table stack copies in deep layout recursion.
+- `property_map_tests.blood`: adapted the size/interner assertions for Blood's
+  value-owned groups and added
+  `computed_style_fields_use_typed_storage_and_group_identity`, which resolves
+  real styles through `StyleResolver`, verifies `get_id`/`specified`/token
+  storage and `intern()` group identity, and checks typed field sizes.
+- Cross-crate migrations: `ae-layout` typed style literals and
+  `block_copy_property`; `ae-paint` test style helpers; `ae-render-tree`
+  pseudo-element inheritance reconstruction; `ae-runtime` layout-tree anonymous
+  styles and hint mutations. `ae-js-vm`, `ae-page`, `ae-shell`, and
+  `ae-shell-headless` consume the typed storage through the preserved style
+  APIs with no source change required.
+- Remaining exact gaps/differences: Blood has no `Arc`/`Weak`/process-wide weak
+  interner, so `PropertyMap` groups are owned copy-on-write values and
+  `group_ptrs()` returns content fingerprints rather than shared pointers; the
+  upstream Rust byte-size thresholds are re-baselined as typed-storage/group
+  identity/size-ordering assertions. `ComputedStyle.custom_properties` remains
+  `Map<str, Vec<ComponentValue>>` (separate `CustomProperties` gap above).
+
+## Verification (T254)
+
+- `blood check` passes (full workspace).
+- `blood test crates/ae-style crates/ae-css crates/ae-render-tree crates/ae-layout crates/ae-paint crates/ae-runtime crates/ae-js-vm crates/ae-page crates/ae-shell crates/ae-shell-headless --timeout 180`: 2501 passed, 0 failed, 65 skipped (pre-existing documented skips).
+- `ae-style`: 337 active tests pass, 0 failed, 1 skipped (338 declarations; local Rust tree has 286 `#[test]` declarations — existing historical notes citing 329 refer to upstream `80d9660b`). `blood test crates/ae-style --timeout 180` passes.
+- Deep layout stack-budget test (`layout 1k and 10k deep trees return structured errors instead of overflowing`) and render-tree timing smoke pass after the compact `property_id`/classification match implementation.
+- `blood lint crates/ae-style crates/ae-layout crates/ae-paint crates/ae-render-tree crates/ae-runtime crates/ae-dom`: no errors/warnings in new or edited core files (`property_index.blood`, `property_map.blood`, `property_map_tests.blood`, `properties.blood`, `document.blood`); pre-existing advice findings remain in unrelated files.

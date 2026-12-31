@@ -79,3 +79,13 @@ ported**, plus 2 extra Blood API/index tests.
 - `blood check` (full workspace) — **ok**. No files outside
   `blood-engine/crates/ae-dom/**` were changed; no `ae-js-vm`/`ae-runtime`
   test adaptation was required.
+
+## T254 transition clock underflow hardening
+
+- `Document.transition_time_ms` saturates to `0.0` when the sampled clock is
+  earlier than the document's recorded transition epoch instead of trapping on
+  unsigned subtraction. This was a pre-existing failure in
+  `interactive input click dispatches trusted events and follows a link`
+  (reproduced on main at `0bf13c916` when layout and interactive hosts sample
+  different clocks) and unblocks the T254 cross-crate verification run.
+- T254 verification: `blood test "ae.shell.interactive input click dispatches trusted events and follows a link" --timeout 180` passes after the saturating transition-clock guard.
