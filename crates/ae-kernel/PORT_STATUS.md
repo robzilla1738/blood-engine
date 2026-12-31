@@ -153,3 +153,53 @@ on unported SHM mapping, descriptor passing, async spare workers, and the
 - `RendererHandle` still exposes only lifecycle `assign_site`/`ping`/`shutdown`;
   it has no page-command send/attach-ring/attach-font/database-broker methods
   or reply demux yet.
+
+
+## T241 shared-kernel session deltas (80d9660b)
+
+Ported the feasible shared-kernel browser-session slice from Rust
+`IsolatedSession::with_browser_kernel` into Blood without `unsafe`, stubs, or
+Rust-tree edits:
+
+- `browser.blood`: added `BrowserKernel.into_shared` / `SharedBrowserKernel`
+  (`share`, `release`, reference-counted `std.hot` ownership of a
+  `BrowserKernel` with explicit final shutdown), `BrowserKernel.alloc_frame_id`,
+  `ping_process`, `acquire_process_for_tab` (adds a per-tab process reference
+  released on `close_tab`), `restart_process` (replaces the crashed handle,
+  updates mapped clusters and tab references), and matching
+  `SharedBrowserKernel` forwarding methods (`open_tab`,
+  `acquire_process_for_tab`, `ping_process`, `restart_process`, `close_tab`,
+  `alloc_view`, `alloc_nav`, `alloc_frame_id`, `stats`, `set_spare_policy`,
+  `wait_for_spare`). `TabSlot` tracks extra process references acquired by
+  navigations/child frames so closing a tab releases exactly its references.
+- `session.blood`: added `IsolatedSession.with_browser_kernel` backed by
+  `SharedBrowserKernel`, `browser_tab_id`, `shared_browser_kernel`, and
+  `eval_current_in_frame`; shared sessions reuse `(partition, site)` renderers,
+  allocate globally unique frame/view/nav ids through the kernel, route root
+  navigation/child-frame assignment, ping, restart, and shutdown through the
+  shared kernel (shutdown closes only this tab and releases the session's
+  handle), and keep independent frame trees, view books, and runtime realms.
+  Added a 2-tab/1-renderer same-site test verifying distinct root frames/tab
+  ids/views, per-tab script realm isolation (`A` vs `B`), peer survival after
+  one tab closes, and final renderer shutdown.
+
+### Test count after T241
+
+- Rust `ae-kernel` at `80d9660b`: **51** test attributes.
+- Blood `ae-kernel`: **36** active tests, all passing (35 preserved + 1 new
+  shared-kernel session test).
+
+### Remaining gaps after T241
+
+- `SharedBrowserKernel` is a reference-counted `std.hot`-boxed single-owner
+  kernel, not `Arc<Mutex<BrowserKernel>>`; it is not safe for concurrent
+  cross-thread use. Blood's in-process frame model does not demux live
+  renderer socket replies across shared tabs (no `SharedRenderer` inbox/queued
+  byte budget), and `restart_process` updates kernel/session process maps but
+  does not have a live shared renderer child to rebind.
+- The async spare worker/Condvar pool, `limit_databases`/profile storage
+  process, partition service registry, and multi-frame kernel tab records
+  beyond the added extra-process references remain absent as listed above.
+- `window_ui` window tabs still construct their own `IsolatedSession` per tab;
+  only `InteractiveBrowser` shared-kernel entry points, `perf-lab`, and
+  `SharedKernelLiveTabs` use the shared kernel so far.

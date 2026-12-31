@@ -227,6 +227,8 @@ priv struct TabSlot {
     pinned: bool
     process_id: ae.base.ProcessId
     view_id: Option<ae.ipc.schema.generated.types.ViewId>
+    /// Additional process references acquired by frames in this tab.
+    extra_processes: Vec<ae.base.ProcessId>
 }
 
 /// Browser-wide kernel owning tabs, shared site processes, and the spare pool.
@@ -416,6 +418,7 @@ pub fn BrowserKernel.open_tab(
         pinned: false
         process_id: process_id
         view_id: .Some(view_id)
+        extra_processes: Vec.new<ae.base.ProcessId>()
     })
     .Ok(TabRegistration {
         tab_id: tab_id
@@ -544,6 +547,171 @@ priv fn BrowserKernel.release_process_ref(
     }
 }
 
+/// Allocates a globally unique frame id across all tabs sharing this kernel.
+pub fn BrowserKernel.alloc_frame_id(
+    mut kernel: BrowserKernel,
+) -> ae.base.FrameId {
+    kernel.services.alloc_frame()
+}
+
+/// Processes the kernel owns for all live tabs (including discarded slots).
+pub fn BrowserKernel.live_process_count(kernel: BrowserKernel) -> u64 {
+    kernel.processes.view_linear().len()
+}
+
+/// Sends a liveness ping to `process_id` and verifies its `Pong`.
+///
+/// # Errors
+/// Returns [`KernelError.MissingProcess`] or the ping failure.
+pub fn BrowserKernel.ping_process(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    nonce: u64,
+) -> Result<(), KernelError> needs { std.sys.Net, std.sys.Process } {
+    let index = match process_index(kernel.processes, process_id) {
+        .Some(found) => found,
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let taken = match std.Vec.try_remove(mut kernel.processes, index) {
+        .Some(value) => value,
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = taken
+    let handle = handle
+    let outcome = handle.ping(nonce)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Acquires the shared `(partition, site)` renderer for `cluster` and records a
+/// reference owned by `tab`. Used by shared-kernel session navigations and
+/// child frames so closing the tab releases the added reference.
+///
+/// # Errors
+/// Returns [`KernelError`] if assignment fails or `tab` is unknown.
+pub fn BrowserKernel.acquire_process_for_tab(
+    mut kernel: BrowserKernel,
+    tab: TabId,
+    cluster: AgentClusterKey,
+) -> Result<ae.base.ProcessId, KernelError> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    let index = match tab_index(kernel.tabs, tab) {
+        .Some(found) => found,
+        .None => return .Err(KernelError.MissingView),
+    }
+    let route = match kernel.acquire_for_cluster(cluster) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let process_id = route.0
+    kernel.add_process_ref(process_id)
+    kernel.tabs[index].extra_processes.push(process_id)
+    .Ok(process_id)
+}
+
+/// Terminates `crashed_pid`, acquires a verified replacement locked to the same
+/// site, updates every mapped cluster and tab reference, and returns the new
+/// process id.
+///
+/// # Errors
+/// Returns [`KernelError.MissingProcess`] when `crashed_pid` is unknown or
+/// assignment/verification fails.
+pub fn BrowserKernel.restart_process(
+    mut kernel: BrowserKernel,
+    crashed_pid: ae.base.ProcessId,
+    ping_nonce: u64,
+) -> Result<ae.base.ProcessId, KernelError> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    let keys = Vec.new<AgentClusterKey>()
+    for key in kernel.process_map.keys_view() {
+        match kernel.process_map.lookup(key.clone()) {
+            .Some(mapped) => {
+                if mapped == crashed_pid {
+                    keys.push(key.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    let primary = match keys.get_cloned(0) {
+        .Some(key) => key,
+        .None => return .Err(KernelError.MissingProcess(crashed_pid)),
+    }
+    let site = match cluster_lock_site(primary) {
+        .Ok(found) => found,
+        .Err(err) => return .Err(KernelError.Isolation(err)),
+    }
+    let partition = primary.partition()
+    let old_index = match process_index(kernel.processes, crashed_pid) {
+        .Some(found) => found,
+        .None => return .Err(KernelError.MissingProcess(crashed_pid)),
+    }
+    let old_slot = match std.Vec.try_remove(mut kernel.processes, old_index) {
+        .Some(value) => value,
+        .None => return .Err(KernelError.MissingProcess(crashed_pid)),
+    }
+    let ProcessSlot { process_id: _old_pid, handle: old_handle, refs: old_refs } = old_slot
+    destroy_renderer(old_handle)
+
+    let had_spare = RendererPool.has_spare(kernel.pool)
+    let replacement = match kernel.pool.acquire_for_site(partition, site) {
+        .Ok(value) => value,
+        .Err(err) => return .Err(err),
+    }
+    if had_spare {
+        kernel.services.stats.spare_hits = kernel.services.stats.spare_hits.saturating_add(1)
+    } else {
+        kernel.services.stats.sync_spawns = kernel.services.stats.sync_spawns.saturating_add(1)
+    }
+    let new_pid = replacement.process_id()
+    if new_pid == crashed_pid {
+        let _ = replacement.shutdown()
+        return .Err(KernelError.ProtocolViolation(
+            "restarted renderer reused crashed process id",
+        ))
+    }
+    match replacement.ping(ping_nonce) {
+        .Ok(_) => {}
+        .Err(err) => {
+            destroy_renderer(replacement)
+            return .Err(err)
+        }
+    }
+    for key in keys {
+        kernel.process_map.insert(key.clone(), new_pid)
+    }
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: new_pid
+        handle: replacement
+        refs: old_refs
+    })
+    for i in 0..kernel.tabs.len() {
+        if kernel.tabs[i].process_id == crashed_pid {
+            kernel.tabs[i].process_id = new_pid
+        }
+        for j in 0..kernel.tabs[i].extra_processes.len() {
+            if kernel.tabs[i].extra_processes[j] == crashed_pid {
+                kernel.tabs[i].extra_processes[j] = new_pid
+            }
+        }
+    }
+    .Ok(new_pid)
+}
+
 /// Closes `tab`, releasing all of its views and any idle renderer processes.
 pub fn BrowserKernel.close_tab(
     mut kernel: BrowserKernel,
@@ -555,7 +723,13 @@ pub fn BrowserKernel.close_tab(
     }
     let removed = std.Vec.try_remove(mut kernel.tabs, index)
     match removed {
-        .Some(slot) => kernel.release_process_ref(slot.process_id)
+        .Some(slot) => {
+            let TabSlot { process_id, extra_processes, .. } = slot
+            kernel.release_process_ref(process_id)
+            for pid in extra_processes {
+                kernel.release_process_ref(pid)
+            }
+        }
         .None => {}
     }
 }
@@ -735,6 +909,226 @@ pub fn BrowserKernel.process_for_cluster(
         }
         .None => .None
     }
+}
+
+/// Shareable handle to one browser-wide [`BrowserKernel`].
+///
+/// Blood has no `Arc<Mutex<_>>`; this handle owns one reference to a
+/// process-local `std.hot` box holding the kernel and an atomic-free reference
+/// count. Call [`SharedBrowserKernel.share`] before handing the kernel to
+/// another owner and [`SharedBrowserKernel.release`] exactly once per share;
+/// the final release shuts the kernel and its renderers down.
+@derive(Copy, Eq)
+pub struct SharedBrowserKernel {
+    priv kernel_handle: u64
+    priv refs_handle: u64
+}
+
+/// Wraps `kernel` in a shareable handle with one owning reference.
+///
+/// # Errors
+/// Returns [`KernelError.ProtocolViolation`] if the process-local hot-box
+/// table is full.
+pub fn BrowserKernel.into_shared(
+    move kernel: BrowserKernel,
+) -> Result<SharedBrowserKernel, KernelError> needs { std.sys.Net, std.sys.Process } {
+    let kernel_handle = match std.hot.try_box_new<BrowserKernel>(move kernel) {
+        .Ok(handle) => handle
+        .Err(kernel) => {
+            kernel.shutdown()
+            return .Err(KernelError.ProtocolViolation("hot box table is full"))
+        }
+    }
+    let refs_handle = std.hot.box_new_shared<u64>(1u64)
+    .Ok(SharedBrowserKernel {
+        kernel_handle: kernel_handle
+        refs_handle: refs_handle
+    })
+}
+
+/// Returns another owning handle to the same kernel.
+pub fn SharedBrowserKernel.share(handle: SharedBrowserKernel) -> SharedBrowserKernel {
+    std.hot.with_box_mut<u64, ()>(handle.refs_handle, { mut count =>
+        count = count.saturating_add(1)
+    })
+    handle
+}
+
+/// Releases one owning handle; the last release shuts the kernel down.
+pub fn SharedBrowserKernel.release(
+    move handle: SharedBrowserKernel,
+) needs { std.sys.Net, std.sys.Process } {
+    let remaining = std.hot.with_box_mut<u64, u64>(handle.refs_handle, { mut count =>
+        count = count.saturating_sub(1)
+        count
+    })
+    if remaining == 0 {
+        let _ = std.hot.try_box_into_inner<u64>(handle.refs_handle)
+        match std.hot.try_box_into_inner<BrowserKernel>(handle.kernel_handle) {
+            .Some(kernel) => kernel.shutdown()
+            .None => {}
+        }
+    }
+}
+
+/// Opens a tab on the shared kernel.
+///
+/// # Errors
+/// Returns the same errors as [`BrowserKernel.open_tab`].
+pub fn SharedBrowserKernel.open_tab(
+    handle: SharedBrowserKernel,
+    partition: ae.base.StoragePartitionId,
+    url: str,
+    mode: IsolationMode,
+    now_ns: u64,
+) -> Result<TabRegistration, KernelError> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    std.hot.with_box_mut<BrowserKernel, Result<TabRegistration, KernelError>>(
+        handle.kernel_handle,
+        { mut kernel => kernel.open_tab(partition, url, mode, now_ns) }
+    )
+}
+
+/// Acquires the shared renderer for `cluster` and records a reference owned by
+/// `tab`.
+///
+/// # Errors
+/// Returns [`KernelError`] when assignment fails or `tab` is unknown.
+pub fn SharedBrowserKernel.acquire_process_for_tab(
+    handle: SharedBrowserKernel,
+    tab: TabId,
+    cluster: AgentClusterKey,
+) -> Result<ae.base.ProcessId, KernelError> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    std.hot.with_box_mut<BrowserKernel, Result<ae.base.ProcessId, KernelError>>(
+        handle.kernel_handle,
+        { mut kernel => kernel.acquire_process_for_tab(tab, cluster) }
+    )
+}
+
+/// Sends a liveness ping to `process_id` on the shared kernel.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or fails the ping.
+pub fn SharedBrowserKernel.ping_process(
+    handle: SharedBrowserKernel,
+    process_id: ae.base.ProcessId,
+    nonce: u64,
+) -> Result<(), KernelError> needs { std.sys.Net, std.sys.Process } {
+    std.hot.with_box_mut<BrowserKernel, Result<(), KernelError>>(
+        handle.kernel_handle,
+        { mut kernel => kernel.ping_process(process_id, nonce) }
+    )
+}
+
+/// Restarts a crashed renderer on the shared kernel.
+///
+/// # Errors
+/// Returns [`KernelError`] when the crashed process is unknown or replacement
+/// fails.
+pub fn SharedBrowserKernel.restart_process(
+    handle: SharedBrowserKernel,
+    crashed_pid: ae.base.ProcessId,
+    ping_nonce: u64,
+) -> Result<ae.base.ProcessId, KernelError> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    std.hot.with_box_mut<BrowserKernel, Result<ae.base.ProcessId, KernelError>>(
+        handle.kernel_handle,
+        { mut kernel => kernel.restart_process(crashed_pid, ping_nonce) }
+    )
+}
+
+/// Closes `tab` on the shared kernel.
+pub fn SharedBrowserKernel.close_tab(
+    handle: SharedBrowserKernel,
+    tab: TabId,
+) needs { std.sys.Net, std.sys.Process } {
+    std.hot.with_box_mut<BrowserKernel, ()>(handle.kernel_handle, { mut kernel =>
+        kernel.close_tab(tab)
+    })
+}
+
+/// Allocates a globally unique view id on the shared kernel.
+pub fn SharedBrowserKernel.alloc_view(
+    handle: SharedBrowserKernel,
+) -> Option<ae.ipc.schema.generated.types.ViewId> {
+    std.hot.with_box_mut<BrowserKernel, Option<ae.ipc.schema.generated.types.ViewId>>(
+        handle.kernel_handle,
+        { mut kernel => kernel.alloc_view() }
+    )
+}
+
+/// Allocates a globally unique navigation id on the shared kernel.
+pub fn SharedBrowserKernel.alloc_nav(
+    handle: SharedBrowserKernel,
+) -> ae.ipc.schema.generated.types.NavId {
+    std.hot.with_box_mut<BrowserKernel, ae.ipc.schema.generated.types.NavId>(
+        handle.kernel_handle,
+        { mut kernel => kernel.alloc_nav() }
+    )
+}
+
+/// Allocates a globally unique frame id on the shared kernel.
+pub fn SharedBrowserKernel.alloc_frame_id(
+    handle: SharedBrowserKernel,
+) -> ae.base.FrameId {
+    std.hot.with_box_mut<BrowserKernel, ae.base.FrameId>(
+        handle.kernel_handle,
+        { mut kernel => kernel.alloc_frame_id() }
+    )
+}
+
+/// Snapshot of the shared kernel's live counters.
+pub fn SharedBrowserKernel.stats(
+    handle: SharedBrowserKernel,
+) -> BrowserKernelStats {
+    std.hot.with_box<BrowserKernel, BrowserKernelStats>(
+        handle.kernel_handle,
+        { kernel => kernel.stats() }
+    )
+}
+
+/// Applies a spare-policy update on the shared kernel.
+pub fn SharedBrowserKernel.set_spare_policy(
+    handle: SharedBrowserKernel,
+    policy: SparePolicy,
+) -> u64 needs { std.sys.Net, std.sys.Process } {
+    std.hot.with_box_mut<BrowserKernel, u64>(
+        handle.kernel_handle,
+        { mut kernel => kernel.set_spare_policy(policy) }
+    )
+}
+
+/// Waits for a spare on the shared kernel.
+pub fn SharedBrowserKernel.wait_for_spare(
+    handle: SharedBrowserKernel,
+    timeout: std.time.Duration,
+) -> bool needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    std.hot.with_box_mut<BrowserKernel, bool>(
+        handle.kernel_handle,
+        { mut kernel => kernel.wait_for_spare(timeout) }
+    )
 }
 
 /// Shuts down all live renderers and the spare pool.

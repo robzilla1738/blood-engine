@@ -345,28 +345,30 @@ priv fn SharedKernelTabSet.shutdown(move r#self: SharedKernelTabSet) needs {
     r#self.kernel.shutdown()
 }
 
-/// One live realm bound to a shared-kernel tab.
+/// One live realm bound to a shared-kernel tab session.
 priv struct SharedKernelLiveTab {
     tab_id: ae.kernel.TabId
     root_frame: ae.base.FrameId
     partition_id: u64
     url: str
-    realm: ae.embed.Embed
+    session: ae.kernel.IsolatedSession
 }
 
-/// Shared-kernel tabs that also own one live `Embed` realm per tab.
+/// Shared-kernel tabs that also own one live `IsolatedSession` frame realm per
+/// tab via `IsolatedSession.with_browser_kernel`.
 ///
-/// The kernel owns renderer process assignment and partition grouping while
-/// each tab keeps an isolated JavaScript realm; closing one tab releases its
-/// kernel tab and realm without disturbing same-site peers.
+/// The shared kernel owns renderer process assignment and partition grouping
+/// while each session keeps its own frame tree, view generations, and runtime
+/// realm; closing one tab releases its kernel tab and realm without disturbing
+/// same-site peers.
 priv struct SharedKernelLiveTabs {
-    kernel: ae.kernel.BrowserKernel
+    kernel: ae.kernel.SharedBrowserKernel
     tabs: Vec<SharedKernelLiveTab>
     live_renderers: u64
     site_reuses: u64
 }
 
-/// Opens `tabs` live shared-kernel tabs with per-tab isolated embeds.
+/// Opens `tabs` live shared-kernel tabs through per-tab kernel sessions.
 ///
 /// # Errors
 /// Returns a diagnostic when the kernel cannot warm a spare, a tab cannot be
@@ -382,13 +384,22 @@ priv fn shared_kernel_live_tabs_open(
     std.sys.Process,
     std.sys.Threads,
     ae.kernel.KernelSandbox,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Env,
 } {
+    let _ = now_ns
     if tabs == 0 {
         return .Err("shared kernel live tabs need at least one tab")
     }
-    let kernel = ae.kernel.BrowserKernel.in_process_ipc()
+    let raw_kernel = ae.kernel.BrowserKernel.in_process_ipc()
+    let kernel = match raw_kernel.into_shared() {
+        .Ok(value) => value
+        .Err(error) => return .Err(std.text.show(error))
+    }
     if !kernel.wait_for_spare(std.time.seconds(10)) {
-        kernel.shutdown()
+        kernel.release()
         return .Err("shared kernel spare pool failed to warm")
     }
     let entries = Vec.new<SharedKernelLiveTab>()
@@ -401,9 +412,9 @@ priv fn shared_kernel_live_tabs_open(
             .Ok(value) => value
             .Err(error) => {
                 for entry in move entries {
-                    kernel.close_tab(entry.tab_id)
+                    let _ = entry.session.shutdown()
                 }
-                kernel.shutdown()
+                kernel.release()
                 return .Err(error)
             }
         }
@@ -412,55 +423,56 @@ priv fn shared_kernel_live_tabs_open(
         } else {
             lab_tab_url(base_url, index)
         }
-        let reg = match kernel.open_tab(
+        let session = match ae.kernel.IsolatedSession.with_browser_kernel(
+            kernel.share(),
             ae.base.StoragePartitionId.new(partition_id),
             url.clone(),
             ae.kernel.IsolationMode.Site,
-            now_ns,
         ) {
             .Ok(value) => value
             .Err(error) => {
                 for entry in move entries {
-                    kernel.close_tab(entry.tab_id)
+                    let _ = entry.session.shutdown()
                 }
-                kernel.shutdown()
+                kernel.release()
                 return .Err(std.text.show(error))
             }
         }
-        let realm = match ae.embed.Embed.empty() {
-            .Ok(value) => value
-            .Err(error) => {
-                kernel.close_tab(reg.tab_id)
-                for entry in move entries {
-                    kernel.close_tab(entry.tab_id)
-                }
-                kernel.shutdown()
-                return .Err("live tab realm: ${std.text.show(error)}")
-            }
-        }
         let html = "<!doctype html><html><head><title>Tab ${index}</title></head><body><h1>Tab ${index}</h1><script>window.__tabId = ${index};</script></body></html>"
-        let loaded = realm.load_html(html)
-        match loaded {
+        let trace = ae.kernel.Trace.sink()
+        match session.load_in_frame(
+            session.root_frame(),
+            url.clone(),
+            html,
+            mut trace,
+        ) {
             .Ok(_) => {}
             .Err(error) => {
-                kernel.close_tab(reg.tab_id)
+                let _ = session.shutdown()
                 for entry in move entries {
-                    kernel.close_tab(entry.tab_id)
+                    let _ = entry.session.shutdown()
                 }
-                kernel.shutdown()
+                kernel.release()
                 return .Err("live tab load: ${std.text.show(error)}")
             }
         }
-        let _ = realm.run_document_scripts({ src =>
-            let _ = src
-            Option.None
-        })
+        let tab_id = match session.browser_tab_id() {
+            .Some(value) => value
+            .None => {
+                let _ = session.shutdown()
+                for entry in move entries {
+                    let _ = entry.session.shutdown()
+                }
+                kernel.release()
+                return .Err("live tab session has no kernel tab id")
+            }
+        }
         entries.push(SharedKernelLiveTab {
-            tab_id: reg.tab_id
-            root_frame: reg.root_frame
+            tab_id: tab_id
+            root_frame: session.root_frame()
             partition_id: partition_id
             url: url
-            realm: realm
+            session: session
         })
         index += 1
     }
@@ -473,7 +485,7 @@ priv fn shared_kernel_live_tabs_open(
     })
 }
 
-/// Evaluates `expression` in tab `index`'s isolated realm.
+/// Evaluates `expression` in tab `index`'s isolated session realm.
 ///
 /// # Errors
 /// Returns a diagnostic when `index` is out of range or evaluation fails.
@@ -481,12 +493,21 @@ priv fn SharedKernelLiveTabs.evaluate_in_tab(
     mut r#self: SharedKernelLiveTabs,
     index: u64,
     expression: str,
-) -> Result<str, str> {
+) -> Result<str, str> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Threads,
+    std.sys.Env,
+} {
     if index >= r#self.tabs.len() {
         return .Err("shared kernel live tab index out of range")
     }
-    match r#self.tabs[index].realm.eval_js(expression) {
-        .Ok(value) => .Ok(value)
+    let root = r#self.tabs[index].root_frame
+    let trace = ae.kernel.Trace.sink()
+    match r#self.tabs[index].session.eval_current_in_frame(root, expression, mut trace) {
+        .Ok(value) => .Ok(value.value)
         .Err(error) => .Err("live tab eval: ${std.text.show(error)}")
     }
 }
@@ -502,8 +523,8 @@ priv fn SharedKernelLiveTabs.partition_id(
     Option.Some(r#self.tabs[index].partition_id)
 }
 
-/// Closes one live tab: removes its realm and kernel registration while peers
-/// sharing the site renderer stay alive.
+/// Closes one live tab: shuts down its session (closing its kernel tab) while
+/// peers sharing the site renderer stay alive.
 ///
 /// # Errors
 /// Returns a diagnostic when `index` is out of range.
@@ -521,7 +542,8 @@ priv fn SharedKernelLiveTabs.close_tab(
         .Some(value) => value
         .None => return .Err("shared kernel live tab removal failed")
     }
-    r#self.kernel.close_tab(removed.tab_id)
+    let _ = removed.tab_id
+    let _ = removed.session.shutdown()
     let stats = r#self.kernel.stats()
     r#self.live_renderers = stats.live_renderers
     .Ok(())
@@ -547,7 +569,11 @@ priv fn SharedKernelLiveTabs.shutdown(move r#self: SharedKernelLiveTabs) needs {
     std.sys.Net,
     std.sys.Process,
 } {
-    r#self.kernel.shutdown()
+    let SharedKernelLiveTabs { kernel, tabs, .. } = move r#self
+    for entry in move tabs {
+        let _ = entry.session.shutdown()
+    }
+    kernel.release()
 }
 
 test "shared kernel helper reports per-tab renderer pids and partition isolation" {
@@ -700,4 +726,127 @@ priv fn kernel_shutdown_for_test(move kernel: ae.kernel.BrowserKernel) needs {
     std.sys.Process,
 } {
     kernel.shutdown()
+}
+
+test "interactive browser shared kernel tabs isolate realms and shut down independently" {
+    provide {
+        ae.kernel.KernelSandbox.InProcess,
+        std.sys.Host,
+        std.sys.Threads.Live,
+        ae.gpu.MetalFfi,
+        ae.gpu.VulkanFfi,
+    } {
+        let kernel = match ae.kernel.BrowserKernel.in_process_ipc().into_shared() {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert kernel.wait_for_spare(std.time.seconds(10))
+        let surface = ae.embed.HostSurface.Headless {
+            width: 320
+            height: 240
+        }
+        let page_a = "<!doctype html><html><body><p>alpha</p><script>window.__tab='A';</script></body></html>"
+        let page_b = "<!doctype html><html><body><p>beta</p><script>window.__tab='B';</script></body></html>"
+        let tab_a = match InteractiveBrowser.open_with_base_and_kernel(
+            surface.clone(),
+            ProcessLauncher.UnixSocketWorker,
+            "https://shared-browser.example/a",
+            page_a,
+            Option.None,
+            kernel.share(),
+            ae.base.StoragePartitionId.new(1),
+        ) {
+            .Ok(value) => value
+            .Err(_) => {
+                kernel.release()
+                assert false
+                return
+            }
+        }
+        let tab_b = match InteractiveBrowser.open_with_base_and_kernel(
+            surface,
+            ProcessLauncher.UnixSocketWorker,
+            "https://shared-browser.example/b",
+            page_b,
+            Option.None,
+            kernel.share(),
+            ae.base.StoragePartitionId.new(1),
+        ) {
+            .Ok(value) => value
+            .Err(_) => {
+                let _ = tab_a.shutdown()
+                kernel.release()
+                assert false
+                return
+            }
+        }
+        let frame_a = tab_a.root_frame()
+        let frame_b = tab_b.root_frame()
+        let pid_a = match tab_a.frame_process(frame_a) {
+            .Ok(value) => value
+            .Err(_) => {
+                let _ = tab_a.shutdown()
+                let _ = tab_b.shutdown()
+                kernel.release()
+                assert false
+                return
+            }
+        }
+        let pid_b = match tab_b.frame_process(frame_b) {
+            .Ok(value) => value
+            .Err(_) => {
+                let _ = tab_a.shutdown()
+                let _ = tab_b.shutdown()
+                kernel.release()
+                assert false
+                return
+            }
+        }
+        assert pid_a == pid_b
+        assert frame_a != frame_b
+        let eval_a = match tab_a.evaluate_in_frame(frame_a, "String(window.__tab)") {
+            .Ok(value) => value
+            .Err(_) => {
+                let _ = tab_a.shutdown()
+                let _ = tab_b.shutdown()
+                kernel.release()
+                assert false
+                return
+            }
+        }
+        let eval_b = match tab_b.evaluate_in_frame(frame_b, "String(window.__tab)") {
+            .Ok(value) => value
+            .Err(_) => {
+                let _ = tab_a.shutdown()
+                let _ = tab_b.shutdown()
+                kernel.release()
+                assert false
+                return
+            }
+        }
+        assert eval_a == "A"
+        assert eval_b == "B"
+        assert kernel.stats().tabs == 2
+        assert kernel.stats().live_renderers == 1
+        let _ = tab_a.shutdown()
+        assert kernel.stats().tabs == 1
+        assert kernel.stats().live_renderers == 1
+        let survived = match tab_b.evaluate_in_frame(frame_b, "String(window.__tab)") {
+            .Ok(value) => value
+            .Err(_) => {
+                let _ = tab_b.shutdown()
+                kernel.release()
+                assert false
+                return
+            }
+        }
+        assert survived == "B"
+        let _ = tab_b.shutdown()
+        assert kernel.stats().tabs == 0
+        assert kernel.stats().live_renderers == 0
+        kernel.release()
+    }
 }

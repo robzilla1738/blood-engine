@@ -460,3 +460,64 @@ changes, no unsafe/stubs/trait objects, no other crate edits):
 - `blood test crates/ae-shell --timeout 180` — 135 picked / 135 passed / 0 failed / 0 skipped / 0 refused
 - `blood lint crates/ae-shell` — exit 0 (no warnings; advice-only legacy findings remain)
 - `blood check` (workspace) — ok
+
+
+## T241 upstream deltas (80d9660b)
+
+Closed the next feasible shell live-wiring slice in Blood (no Rust tree
+changes, no unsafe/stubs/trait objects, no other crate edits):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| Shared-kernel browser sessions | `interactive/mod.blood`, `perf_lab_cmd.blood`, `kernel_sharing.blood` | Added `InteractiveBrowser.open_with_base_and_kernel` over `ae.kernel.IsolatedSession.with_browser_kernel`; perf-lab now creates one shared `BrowserKernel`/`SharedBrowserKernel` for all tabs, honors `--tabs-per-partition`, shares same-site renderers, and releases the kernel at exit. `SharedKernelLiveTabs` now owns real `IsolatedSession.with_browser_kernel` sessions per tab instead of a kernel tab plus a separate `Embed` realm; the 20-tab/5-site test exercises per-tab realm isolation, peer survival, and shutdown. Added a live `InteractiveBrowser` 2-tab shared-kernel test proving same renderer pid, distinct realms (`window.__tab`), and independent tab shutdown. |
+| Retained viewport fixed/sticky scene diff and sprites | `viewport_renderer.blood` | Added fixed/sticky detection over fragment-tree styles, viewport scroll translation with `position: fixed` anchoring in `build_viewport_scene`, `has_fixed_or_sticky` on `ViewportSceneBuild`, `fixed_or_sticky` retained/scene unit flags, conservative fixed/sticky dirty-rect reporting on scroll, sprite-eligibility blocking for fixed/sticky and scrolled retained scenes, and `CachedViewport.commit_scene_units` command-level scene diff wired through `commit_build`. Added retained fixed/sticky scroll/sprite tests, fixed-overlay lowering/anchor test, and command-level scene diff test. |
+| `attach_cycles` / `assert_host_clean` script directives | `window_ui.blood`, `host_page.blood`, `window_journey.blood` | Each `WindowTab` now owns a `HostPage` opened/navigated to the same document and bound to an AppKit surface layer (`Window.install_surface`/`reattach_surface`/`suspend_surface`) sized from window geometry; `window_present` submits/presents/retires the active tab's composed frame through `HostPage` accounting. `attach_cycles` suspends and re-attaches the active surface N times while checking no frame remains in flight and no layer leaks; `assert_host_clean` verifies layer count and zero in-flight frames/bytes. Added HostPage suspend/reattach surface-cycle test and script parser test. |
+| IME mid-text caret/selection editing | `interactive/mod.blood`, `interactive/input_edit.blood`, `window_ui.blood` | Wired the existing `ControlEditSession` into `InteractiveBrowser`: per-`(frame, slot)` persisted `control_edits`; `type_into_focused`/`backspace_in_focused` edit at the active caret/selection/marked range; added `delete_forward_in_focused`, `move_caret_in_focused`, `ime_preedit_in_focused`, `ime_commit_in_focused`, `ime_cancel_in_focused`, `select_all_in_focused`, `selected_text_in_focused`, `has_marked_text_in_focused`; password controls skip `value` attribute reflection. Window key handling maps Delete/arrow/Home/End and commits marked text on Enter; script `ime_preedit`/`ime_commit`/`ime_cancel` now drive live composition, `assert_selection_contains` checks focused-control selection first, and Cmd+A selects the focused control. Added live mid-text caret/selection/IME test. |
+| WebDriver window state transitions | `webdriver.blood` | Added shell backend window state (`normal`/`maximized`/`minimized`/`fullscreen`), deterministic virtual display bounds for maximize/fullscreen (1920x1080), minimize state transition, `set_window_rect` restoring `normal`, and shell listener interception of `POST /session/<id>/window/{maximize,minimize,fullscreen}` before Classic dispatch. Added state-transition/rect-restore test. |
+| Wayland smoke helper | `main.blood` | Added `WaylandSmokePlan`/`wayland_smoke_plan` normalizing `WAYLAND_DISPLAY` fallback (`wayland-0`), surface label/id, and Linux native-availability gate; `surface_line` uses the helper and a deterministic test covers default/named displays. |
+
+### Test count after T241
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes; Rust `ae-kernel`: **51**.
+- Blood `ae-shell`: **144** active tests, all passing (135 preserved + 9 new:
+  interactive mid-text caret/selection/IME 1, WebDriver window states 1,
+  HostPage surface cycle 1, journey host directive parse 1, retained
+  fixed/sticky scroll/sprite 1, fixed/sticky lowering 1, command-level scene
+  diff 1, interactive shared-kernel tabs 1, Wayland smoke helper 1).
+- Blood `ae-kernel`: **36** active tests, all passing (35 preserved + 1 shared
+  kernel session test). Blood `ae-appkit`: **16** active tests, all passing.
+
+### Remaining gaps after T241
+
+- **Window tabs shared kernel**: `InteractiveBrowser`, `perf-lab`, and
+  `SharedKernelLiveTabs` use `SharedBrowserKernel`/`IsolatedSession.with_browser_kernel`,
+  but `window_ui` still opens each window tab with its own `InteractiveBrowser`
+  kernel session because the headed window does not yet own a single shared
+  browser kernel across tabs.
+- **Continuous retained renderer**: fixed/sticky scene anchoring/flags,
+  fixed/sticky dirty-rect handling, command-level scene diff, and sprite
+  blocking are implemented and tested, but the live `window_ui` pump still
+  renders frames through the headless rasterizer and feeds `commit_pixels`
+  tiles to `PresentBuffer`; it does not yet drive a single retained
+  `ViewportRenderer` scene/sprite compositor end-to-end. Sticky positioning is
+  detected conservatively rather than full containing-block clamping, and
+  `SpriteCompositorCache` is still a tested component rather than the live
+  present path.
+- **HostPage/appkit live pump**: window tabs now create/navigate/bind HostPage
+  surfaces and AppKit surface layers and present accounting frames through the
+  `ae.embed.host` contract; the browser still executes the page DOM itself,
+  `window_ui` still uses its manual `WindowEvent` pump instead of
+  `Window.run_rich_with_schedule`, and the native AppKit
+  `NSTextInputClient` marked-text/dead-key bridge is not wired into the live
+  shell.
+- **IME**: mid-text caret/selection/composition works in
+  `InteractiveBrowser` and scripted IME; native WindowServer IME preedit/commit
+  events still need the rich-event pump bridge, and contenteditable remains
+  end-of-text editing.
+- **WebDriver**: maximize/fullscreen use a deterministic 1920x1080 virtual
+  window bound (no real OS window), minimize keeps the restore rect, and
+  `--profile-dir` sessions remain in-memory because the persistent
+  `ae-storage-proc` service is unavailable.
+- **Linux Wayland**: the Wayland replay surface and deterministic smoke plan
+  helper are tested; a native Linux Wayland compositor/window smoke remains
+  platform-gated and cannot run on this macOS host.
