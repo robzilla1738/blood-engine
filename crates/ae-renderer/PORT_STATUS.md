@@ -202,3 +202,38 @@ Remaining renderer gaps after T262:
 - `BulkCommand` shared-memory sealing/open and `FrameRelease` ring accounting
   remain unported; `LoadDocumentShm`/font descriptors do not yet reject
   post-unlink/write-sealed objects beyond mapping checks.
+
+## T277 bulk command open, realm interrupt latch, and kernel-handle parity test
+
+- `package.blood`: added direct `ae-js-vm` dependency (for the realm interrupt
+  API) and test-only `ae-kernel` dependency for the cross-crate wiring test.
+- `page.blood`: `dispatch_v6` now handles `BulkCommand { bytes }` with its
+  attached descriptor by calling `ae.ipc.open_bulk_command`, rejecting nested
+  bulk commands and routing the inner ordinary command through `dispatch`;
+  missing descriptors still fail closed typed. Added
+  `RendererState.request_interrupt`/`clear_interrupt`/`interrupt_requested`
+  and `cancel_active_task` over the real `ae.js.vm.Realm` interrupt latch;
+  `Eval` checks a pre-latched interrupt (returns `Cancelled { task, request }`
+  and clears it), maps `VmError.is_interrupted` to `Cancelled`, and tracks the
+  active task/view so `Cancel` can latch the active realm; `run_protocol_v6`
+  calls `cancel_active_task` on `Cancel`.
+- Tests: Blood `ae-renderer` = **28** active tests (25 prior + sealed
+  `BulkCommand` open/nested/missing-descriptor test + realm interrupt
+  cancel/clear/retry test + cross-crate kernel-handle test covering real
+  `AttachFonts`, `LoadDocumentShm`, and large `BulkCommand` routing through a
+  real renderer process loop) vs Rust `80d9660b` **11**. `blood test
+  crates/ae-renderer` 28/28, `blood check` ok, `blood lint crates/ae-renderer`
+  no warnings/errors (existing advice only).
+
+Remaining renderer gaps after T277:
+- The protocol loop is still synchronous on one thread: a `Cancel` frame cannot
+  be read while an eval is executing, so mid-eval cancellation can only be
+  driven by a future reader thread calling the exposed interrupt latch;
+  between-task `Cancel` still acknowledges immediately with `request: 0`.
+- `CommandQueue`/Condvar wakeup is still off the live reader path, and the
+  in-process kernel worker does not route descriptor frames through this
+  renderer loop.
+- `FrameRelease` ring accounting and post-unlink/write-sealed descriptor
+  rejection beyond mapping checks remain unported; `Dom` unsupported ops,
+  pointer hover/wheel, and IME composition-state gaps remain as previously
+  listed.
