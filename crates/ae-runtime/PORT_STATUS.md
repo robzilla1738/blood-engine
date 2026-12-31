@@ -82,18 +82,25 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
    `elementFromPoint`/`elementsFromPoint` (including closed-shadow retargeting
    after a prior evaluation), viewport metrics, `document.fonts.check` family
    checks, and `document.fonts.ready` settlement work end-to-end.
-   `Element.scrollTop`/`scrollLeft` offsets are held in the layout host boxes
-   and mirrored after DOM export onto private carrier attributes on the primary
-   document (`data-ae-internal-scroll-left/top`, filtered from script snapshots)
-   so cloned render documents and document snapshots observe them;
-   `LayoutArena` projects those attributes onto `Fragment.scrollport` for
-   paint, and `LayoutQuery.ViewportSize` reads the live document box viewport.
-   Remaining host seam gaps: mutations made and then read inside one script
-   evaluation observe the snapshot taken before that evaluation (the next host
-   sync/evaluation refreshes it); nested element scroll state is only carried
-   through the cloned render document, has no scroll-event dispatch, and
-   `Element.scroll`/`scrollTo`/`scrollBy`/`scrollIntoView` remain no-ops;
-   scripts using `Element.animate` /
+   `Element.scrollTop`/`scrollLeft` offsets are canonically stored on the
+   backing `ae.dom.Document` scroll map, reflected through DOM snapshot
+   `scroll_left`/`scroll_top` fields, and mirrored after DOM export onto
+   private carrier attributes on the primary document
+   (`data-ae-internal-scroll-left/top`) so cloned render documents (whose
+   `clone_document` drops `html_hooks`) observe them. DOM sync filters the
+   carrier attributes from script snapshots and `RuntimeDomHost`
+   `inner_html`/`outer_html`/shadow-root HTML strip them from host-visible
+   serialization; raw `ae.dom.Document.outer_html` still contains them because
+   the kernel uses the serialized change as its repaint trigger. `LayoutArena`
+   reads the canonical document map with the carrier-attribute fallback for
+   cloned documents and projects offsets onto `Fragment.scrollport` for paint;
+   `LayoutQuery.ViewportSize` reads the live document box viewport. Window
+   scroll offsets sync from the realm into the host document scroll offset and
+   back on import. Remaining host seam gaps: mutations made and then read
+   inside one script evaluation observe the snapshot taken before that
+   evaluation (the next host sync/evaluation refreshes it); smooth scrolling,
+   scrollbar painting, and wheel/pointer scroll routing are absent; scripts
+   using `Element.animate` /
    `listStyleImage` keep the VM animation fallback rather than the layout
    handler so paused animation sampling stays live; `FontCheck` is a family /
    generic availability check rather than full glyph-coverage shaping;
@@ -141,6 +148,13 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 ## Verification status
 
 - `blood check crates/ae-runtime` — ok
+- T229 scroll persistence/events slice (source target `80d9660b`):
+  `blood check crates/ae-runtime` ok; `blood test crates/ae-runtime` — 251
+  picked / 251 passed / 0 failed (added 3 `layout_host_tests.blood` tests for
+  window scroll offsets/queued events/host paint state, element scroll
+  persistence and carrier-attribute filtering, and queued coalesced element
+  scroll events; upstream Rust `crates/ae-runtime` has 428 `#[test]`
+  declarations).
 - `blood test crates/ae-runtime` — 239 picked / 239 passed / 0 failed / 0
   skipped (T214 scroll-state follow-up: added nested-scrollport carrier
   attributes, `LayoutArena` scroll projection, live document viewport in

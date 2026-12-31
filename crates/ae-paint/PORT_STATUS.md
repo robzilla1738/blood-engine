@@ -287,8 +287,11 @@ the box's own background and the overflow clip stay in the unscrolled
 padding-box space. This restores pixel shifting for nested scrollports such as
 `r03_renderer`'s `Element.scrollTop` test.
 
+T229 follow-up: nested scroll offsets now originate from the host document's
+canonical element scroll map with runtime carrier attributes as the cloned-doc
+fallback, and persist across re-layouts; scroll API/event support lives in
+`ae-js-vm`/`ae-runtime`.
 Remaining gaps (exact): no scrollbar painting, no wheel/pointer scroll
-interaction (hit testing does not consume scroll offsets), the offset is applied
-through the transform property tree rather than a dedicated scroll property
-node, and nested scroll offsets are supplied only by the runtime's cloned
-document carrier attributes.
+interaction (hit testing does not consume scroll offsets), and the offset is
+applied through the transform property tree rather than a dedicated scroll
+property node.

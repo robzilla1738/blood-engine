@@ -322,9 +322,17 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   CSSOM View §7 state and report offsets through
   `LayoutQuery.SetElementScrollOffset`; `client*`/`scrollWidth`/`scrollHeight`
   use layout box metrics with root viewport clamping (`LayoutQuery.ViewportSize`
-  carries the document handle). Remaining scroll-API gap:
-  `Element.scroll`/`scrollTo`/`scrollBy`/`scrollIntoView` and window scroll
-  methods are still no-ops, and nested scroll events are not dispatched.
+  carries the document handle). T229 adds `Element.scroll`/`scrollTo`/`scrollBy`
+  option parsing (`left`/`top`, `behavior` validation, numeric option form and
+  `Invalid scroll options` TypeError), `Element.scrollIntoView` with
+  boolean/options `block`/`inline` alignment routed to the nearest overflow
+  scrollport or the window, `Window.scroll`/`scrollTo`/`scrollBy` and accessor
+  `scrollX`/`scrollY`/`pageXOffset`/`pageYOffset`, and coalesced queued `scroll`
+  events dispatched from the deterministic timer task queue on actual offset
+  changes. Remaining scroll gaps: `behavior: "smooth"` is validated but applies
+  the target immediately without animation/`scrollend`, window offsets clamp
+  only to non-negative values, and layout/hit testing still do not consume
+  nested scroll offsets.
   The handler is a stateless function pointer, so the runtime supplies one
   host snapshot per evaluation: a mutation made and then read inside the same
   script evaluation observes the pre-evaluation snapshot until the next sync.
@@ -466,5 +474,7 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 - Cross-crate WPT DOM verification (`ae-testing`, T145): the curated fixtures
   now report 20 pass / 3 deliberate fail / 0 unsupported because
   `unsupported-globals.html` exercises the real `Worker`/`WebSocket` constructors.
+
+- T229 CSSOM View scroll slice (source target `80d9660b`): `blood check crates/ae-js-vm` ok; `layout_host_tests.blood` adds 4 tests (268 tests in crate, upstream Rust `crates/ae-js-vm` has 571 `#[test]` declarations). Covers element/window scroll APIs, option validation/clamping, queued/coalesced `scroll` events (element and window targets, non-bubbling), `scrollIntoView` block/inline/boolean alignment for window and nearest nested scrollport, and snapshot scroll fields. Remaining exact gaps: smooth scroll animation/scrollend, scrollbar painting, wheel/pointer scroll hit-test routing, and layout/hit-test consumption of nested scroll offsets.
 
 - T214 CSSOM View §7 scroll slice: `blood check crates/ae-js-vm` ok; `Element.scrollTop`/`scrollLeft` keep clamped per-node state and notify the host through `LayoutQuery.SetElementScrollOffset`; `client*`/`scrollWidth`/`scrollHeight` follow the upstream root/inline/padding-box rules and `LayoutQuery.ViewportSize` now carries the document handle; `layout_host_tests.blood` adds clamped getter/setter assertions. Remaining gaps: `Element.scroll`/`scrollTo`/`scrollBy`/`scrollIntoView` and window scroll methods remain no-ops.
