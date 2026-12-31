@@ -215,42 +215,87 @@ pub fn Engine.partition(mut r#self: Engine, spec: PartitionSpec) -> StorageParti
         id: id
         appearance: std.hot.box_new_shared<AppearanceConfig>(AppearanceConfig.new())
         storage: storage
+        process: 0
     }
 }
 
 /// Mints a `StoragePartition` from `spec`, opening `spec.profile_dir` when
 /// `spec.persistent` is `true` and a directory is configured.
 ///
-/// Blood adaptation: the sandboxed `ae-storage-proc` daemon is not ported in
-/// this edition, so `open_partition` returns `EmbedError.Response` when a
-/// persistent profile directory is requested instead of silently falling back
-/// to memory. Ephemeral and directory-less specs match `partition`.
+/// A persistent profile starts a storage-process worker thread (the Blood
+/// in-process counterpart of the sandboxed `ae-storage-proc` child) whose
+/// durable `StorageService` profile is stored under `profile_dir/ae-profile`.
+/// The worker receives every committed `localStorage`/`indexedDB` snapshot
+/// before the mutating script call returns and restores it on reopen.
 ///
 /// # Errors
-/// Returns `EmbedError.Response` when a persistent profile directory is
-/// requested (persistent storage process unavailable).
+/// Returns [`EmbedError.Response`] when the storage worker cannot start or
+/// the profile directory cannot be prepared.
 pub fn Engine.open_partition(
     mut r#self: Engine,
     spec: PartitionSpec,
-) -> Result<StoragePartition, EmbedError> needs { std.sys.Fs } {
-    let partition = r#self.partition(spec.clone())
-    if spec.persistent {
-        match spec.profile_dir {
-            .Some(dir) => {
-                let snap_path = std.path.join(dir, "ae-local-storage.bin")
-                let exists = std.sys.Fs.exists(snap_path.clone()) catch {
-                    std.sys.IoError { .. } => false
-                }
-                if exists {
-                    let bytes = std.sys.Fs.read(snap_path) catch {
-                        std.sys.IoError { .. } => Vec.new<u8>()
-                    }
-                    if bytes.len() > 0 {
-                        let _ = partition.storage.import_local_storage(bytes.view_of())
-                    }
-                }
+) -> Result<StoragePartition, EmbedError> needs { std.sys.Fs, std.sys.Threads } {
+    if !spec.persistent {
+        return .Ok(r#self.partition(spec))
+    }
+    let dir = match spec.profile_dir {
+        .Some(value) => value
+        .None => return .Ok(r#self.partition(spec)),
+    }
+    let id = r#self.next_partition
+    r#self.next_partition = std.u64.saturating_add(r#self.next_partition, 1)
+    let quota = match spec.quota_bytes {
+        .Some(value) => value
+        .None => DEFAULT_PARTITION_QUOTA
+    }
+    match try std.sys.Fs.make_dir_all(dir.clone()) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(EmbedError.Response("open storage profile: ${std.text.show(error)}"))
+    }
+    let process = storage_process_start(
+        dir.clone(),
+        quota,
+        ae.runtime.WEB_STORAGE_BOTTLE_QUOTA,
+    )?
+    let pid = storage_process_pid(process)
+    let restarts = storage_process_restarts(process)
+    let backend = ae.runtime.LocalStorageBackend.with_process(
+        ae.storage.Partition.new(ae.base.StoragePartitionId.new(id), quota),
+        quota,
+        process,
+        pid,
+        restarts,
+    )
+    let storage = ae.runtime.WebStorageRuntime.from_backend(
+        ae.base.StoragePartitionId.new(id),
+        backend,
+        ae.runtime.WEB_STORAGE_BOTTLE_QUOTA,
+    )
+    let partition = StoragePartition {
+        spec: spec.clone()
+        id: id
+        appearance: std.hot.box_new_shared<AppearanceConfig>(AppearanceConfig.new())
+        storage: storage
+        process: process
+    }
+    let snapshot = match storage_process_load_snapshot(process) {
+        .Ok(bytes) => bytes
+        .Err(_) => Vec.new<u8>()
+    }
+    if snapshot.len() > 0 {
+        let _ = partition.storage.import_local_storage(snapshot.view_of())
+    } else {
+        let snap_path = std.path.join(dir, "ae-local-storage.bin")
+        let exists = std.sys.Fs.exists(snap_path.clone()) catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            let bytes = std.sys.Fs.read(snap_path) catch {
+                std.sys.IoError { .. } => Vec.new<u8>()
             }
-            .None => {}
+            if bytes.len() > 0 {
+                let _ = partition.storage.import_local_storage(bytes.view_of())
+            }
         }
     }
     .Ok(partition)
@@ -317,6 +362,7 @@ pub struct StoragePartition {
     id: u64
     appearance: u64
     storage: ae.runtime.WebStorageRuntime
+    priv process: u64
 }
 
 /// Returns the spec this partition was minted from.
@@ -336,24 +382,62 @@ pub fn StoragePartition.storage_runtime(
     r#self.storage
 }
 
-/// Returns the live sandboxed `ae-storage-proc` PID for persistent partitions.
+/// Returns the live storage-process PID for persistent partitions.
 ///
-/// Blood adaptation: the storage process is unavailable in this edition, so
-/// this reports `None`.
+/// Blood adaptation: the worker is a dedicated in-process OS thread with a
+/// deterministic model PID matching the kernel storage-child surface; it is
+/// `None` for ephemeral partitions.
 pub fn StoragePartition.storage_process_pid(
     r#self: StoragePartition,
 ) -> Option<u32> {
-    let _ = r#self
-    .None
+    if r#self.process == 0 {
+        return .None
+    }
+    .Some(storage_process_pid(r#self.process))
 }
 
-/// Returns the number of times `ae-storage-proc` has restarted for this
-/// partition. Blood adaptation: `None` without the storage process.
+/// Returns the number of times the storage process has restarted for this
+/// partition (`None` without a storage process).
 pub fn StoragePartition.storage_process_restarts(
     r#self: StoragePartition,
 ) -> Option<u64> {
-    let _ = r#self
-    .None
+    if r#self.process == 0 {
+        return .None
+    }
+    .Some(storage_process_restarts(r#self.process))
+}
+
+/// Simulates an unexpected `SIGKILL` of this partition's storage process.
+///
+/// The worker thread is stopped without letting the tab run a teardown path,
+/// joined, and restarted against the same durable profile. Already-committed
+/// data stays readable through the live tab and survives a profile reopen.
+///
+/// # Errors
+/// Returns [`EmbedError.Response`] for an ephemeral partition or a worker
+/// restart failure.
+pub fn StoragePartition.simulate_storage_process_sigkill(
+    mut r#self: StoragePartition,
+) -> Result<(), EmbedError> needs { std.sys.Fs, std.sys.Threads } {
+    if r#self.process == 0 {
+        return .Err(EmbedError.Response("ephemeral partition has no storage process"))
+    }
+    let dir = match r#self.spec.profile_dir {
+        .Some(value) => value
+        .None => return .Err(EmbedError.Response("storage process has no profile directory"))
+    }
+    let quota = match r#self.spec.quota_bytes {
+        .Some(value) => value
+        .None => DEFAULT_PARTITION_QUOTA
+    }
+    let (pid, restarts) = storage_process_sigkill_restart(
+        r#self.process,
+        dir,
+        quota,
+        ae.runtime.WEB_STORAGE_BOTTLE_QUOTA,
+    )?
+    r#self.storage.set_process_info(pid, restarts)
+    .Ok(())
 }
 
 /// Flushes open durable storage buckets in this partition to disk.
@@ -366,6 +450,12 @@ pub fn StoragePartition.sync_storage(
     r#self: StoragePartition,
 ) -> Result<(), EmbedError> needs { std.sys.Fs } {
     if r#self.spec.persistent {
+        if r#self.process != 0 {
+            match storage_process_sync(r#self.process) {
+                .Ok(_) => {}
+                .Err(message) => return .Err(EmbedError.Response("sync storage: ${message}"))
+            }
+        }
         match r#self.spec.profile_dir {
             .Some(dir) => {
                 let dir_owned = dir.clone()
@@ -1285,7 +1375,7 @@ test "delegate_callbacks_and_partition_appearance_round_trip" {
 }
 
 test "open_partition_opens_persistent_profile_directory" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let engine = match Engine.new(EngineConfig.default()) {
             .Ok(value) => value
             .Err(_) => {
@@ -1547,7 +1637,7 @@ priv fn sdk_navigate<D: ViewDelegate>(
 }
 
 test "local_storage_survives_navigation_tab_close_restart_and_broadcasts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.test.TempDir.with_prefix("ae-embed-sto-02") catch {
             _ => {
                 assert false
@@ -1630,7 +1720,7 @@ test "local_storage_survives_navigation_tab_close_restart_and_broadcasts" {
 }
 
 test "persistent_local_storage_holds_large_values_and_many_keys" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.test.TempDir.with_prefix("ae-embed-large-values") catch {
             _ => {
                 assert false
@@ -1671,7 +1761,7 @@ test "persistent_local_storage_holds_large_values_and_many_keys" {
 }
 
 test "reopened_profile_directories_keep_local_storage_regardless_of_open_order" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir_a = std.test.TempDir.with_prefix("ae-embed-sto02-order-a") catch {
             _ => {
                 assert false
@@ -1748,3 +1838,232 @@ test "reopened_profile_directories_keep_local_storage_regardless_of_open_order" 
         assert got == "persisted-value"
     }
 }
+
+test "set_storage_runtime_closes_previous_context" {
+    let embed = match Embed.empty() {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let first = ae.runtime.WebStorageRuntime.new(ae.base.StoragePartitionId.new(5))
+    embed.set_storage_runtime(first)
+    let _ = embed.set_url_base("https://close.example/one")
+    let old_context = match embed.storage_context() {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let second = ae.runtime.WebStorageRuntime.new(ae.base.StoragePartitionId.new(5))
+    embed.set_storage_runtime(second)
+    match old_context.url() {
+        .Err(error) => match error {
+            .UnknownContext => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert embed.storage_context().is_none()
+}
+
+priv fn sdk_tick_until(
+    mut tab1: WebView<AllowAllDelegate>,
+    mut tab2: WebView<AllowAllDelegate>,
+    tab_index: u64,
+    expression: str,
+) -> bool {
+    let tries: u64 = 0
+    while tries < 4000 {
+        let now = 1000 + tries.to_i64()
+        let _ = tab1.tick_detailed(now)
+        let _ = tab2.tick_detailed(now)
+        let value = if tab_index == 0 {
+            sdk_eval(mut tab1, "Boolean(${expression})")
+        } else {
+            sdk_eval(mut tab2, "Boolean(${expression})")
+        }
+        if value == "true" {
+            return true
+        }
+        tries += 1
+    }
+    false
+}
+
+test "indexed_db_spans_tabs_upgrades_and_survives_restart" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.test.TempDir.with_prefix("ae-embed-sto-03") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let dir_path = dir.path()
+        let surface = HostSurface.Headless { width: 64, height: 48 }
+        let doc = "<!doctype html><html><body>ok</body></html>"
+        let engine = match Engine.new(EngineConfig.default()) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let partition = match engine.open_partition(PartitionSpec.persistent_at("profile", dir_path)) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let tab1 = match partition.create_view(surface.clone(), AllowAllDelegate {}) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let tab2 = match partition.create_view(surface.clone(), AllowAllDelegate {}) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert sdk_navigate(mut tab1, "https://app.example/db", doc)
+        assert sdk_navigate(mut tab2, "https://app.example/db", doc)
+        let _ = sdk_eval(mut tab1, "window.log = []; var r = indexedDB.open('app', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => { window.db = r.result; db.onversionchange = e => { log.push('versionchange ' + e.newVersion); db.close(); }; var t = db.transaction('s', 'readwrite', {durability: 'strict'}); t.objectStore('s').put('kept', 'k'); t.oncomplete = () => log.push('complete'); };")
+        assert sdk_tick_until(mut tab1, mut tab2, 0, "window.log.includes('complete')")
+        let _ = sdk_eval(mut tab2, "window.log = []; var r = indexedDB.open('app', 2); r.onblocked = () => log.push('blocked'); r.onupgradeneeded = () => log.push('upgrade'); r.onsuccess = () => { var g = r.result.transaction('s').objectStore('s').get('k'); g.onsuccess = () => log.push('read ' + g.result); };")
+        assert sdk_tick_until(mut tab1, mut tab2, 1, "window.log.includes('read kept')")
+        assert sdk_eval(mut tab1, "log.join()") == "complete,versionchange 2"
+        assert sdk_eval(mut tab2, "log.join()") == "upgrade,read kept"
+        let engine2 = match Engine.new(EngineConfig.default()) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let partition2 = match engine2.open_partition(PartitionSpec.persistent_at("profile", dir_path)) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let tab = match partition2.create_view(surface, AllowAllDelegate {}) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert sdk_navigate(mut tab, "https://app.example/later", doc)
+        let _ = sdk_eval(mut tab, "window.log = []; var r = indexedDB.open('app'); r.onsuccess = () => { var g = r.result.transaction('s').objectStore('s').get('k'); g.onsuccess = () => log.push(r.result.version + ' ' + g.result); };")
+        let tries: u64 = 0
+        let done = false
+        while tries < 4000 && !done {
+            let _ = tab.tick_detailed(1000 + tries.to_i64())
+            if sdk_eval(mut tab, "Boolean(window.log.length)") == "true" {
+                done = true
+            }
+            tries += 1
+        }
+        assert done
+        let got = sdk_eval(mut tab, "log.join()")
+        std.test.TempDir.close_quiet(move dir)
+        assert got == "2 kept"
+    }
+}
+
+test "tab_local_storage_survives_storage_process_sigkill_without_losing_tab" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.test.TempDir.with_prefix("ae-embed-sto05-kill") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let dir_path = dir.path()
+        let surface = HostSurface.Headless { width: 64, height: 48 }
+        let doc = "<!doctype html><html><body>ok</body></html>"
+        let engine = match Engine.new(EngineConfig.default()) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let partition = match engine.open_partition(PartitionSpec.persistent_at("profile", dir_path)) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let initial_pid = match partition.storage_process_pid() {
+            .Some(value) => value,
+            .None => {
+                assert false
+                return
+            }
+        }
+        match partition.storage_process_restarts() {
+            .Some(value) => assert value == 0
+            .None => assert false
+        }
+        let tab = match partition.create_view(surface.clone(), AllowAllDelegate {}) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert sdk_navigate(mut tab, "https://app.example/one", doc)
+        let _ = sdk_eval(mut tab, "localStorage.setItem('session','keep-me'); localStorage.setItem('counter','42'); sessionStorage.setItem('ephemeral','tab-alive');")
+        match partition.simulate_storage_process_sigkill() {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        assert sdk_eval(mut tab, "localStorage.getItem('session') + ':' + localStorage.getItem('counter') + ':' + sessionStorage.getItem('ephemeral')") == "keep-me:42:tab-alive"
+        match partition.storage_process_restarts() {
+            .Some(value) => assert value == 1
+            .None => assert false
+        }
+        match partition.storage_process_pid() {
+            .Some(value) => assert value != initial_pid
+            .None => assert false
+        }
+        let _ = sdk_eval(mut tab, "localStorage.setItem('after','ok');")
+        assert partition.sync_storage().is_ok()
+        let engine2 = match Engine.new(EngineConfig.default()) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let partition2 = match engine2.open_partition(PartitionSpec.persistent_at("profile", dir_path)) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let tab2 = match partition2.create_view(surface, AllowAllDelegate {}) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert sdk_navigate(mut tab2, "https://app.example/reopen", doc)
+        let reopened = sdk_eval(mut tab2, "localStorage.getItem('session') + ':' + localStorage.getItem('counter') + ':' + localStorage.getItem('after')")
+        std.test.TempDir.close_quiet(move dir)
+        assert reopened == "keep-me:42:ok"
+    }
+}
+
