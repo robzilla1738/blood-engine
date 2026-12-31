@@ -35,7 +35,7 @@ source declarations: `ae-a11y` 179, `ae-agent` 14, `ae-appkit` 21, `ae-audio`
 `ae-encoding` 68, `ae-extensions` 27, `ae-gc` 79, `ae-gpu` 56 (55
 macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 37,
 `ae-ipc-schema` 58, `ae-jit` 273, `ae-jit-masm` 2, `ae-js-bytecode` 12,
-`ae-js-syntax` 32, `ae-js-vm` 284, `ae-kernel` 48, `ae-layout` 572, `ae-net`
+`ae-js-syntax` 33, `ae-js-vm` 284, `ae-kernel` 48, `ae-layout` 572, `ae-net`
 503, `ae-page` 127 (1 skip; 128 declarations), `ae-paint` 165, `ae-pdf` 64,
 `ae-raster` 91, `ae-regex` 60, `ae-render-tree` 35 (2 skips; 37 declarations),
 `ae-renderer` 28, `ae-runtime` 257, `ae-sandbox` 30, `ae-shader` 19,

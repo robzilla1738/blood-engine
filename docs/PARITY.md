@@ -128,7 +128,7 @@ full module map is in
 
 ## JavaScript pipeline beyond the VM
 
-- **`ae-js-syntax`, `ae-js-bytecode` (32/12 tests):** complete parsers and
+- **`ae-js-syntax`, `ae-js-bytecode` (33/12 tests):** complete parsers and
   bytecode compiler; T186 shares a private-name chain across functions; T218
   derives `Op` `Copy, Eq`. `ae-js-bytecode` still omits one upstream test
   (`a_tree_too_tall_for_the_stack_is_a_compile_error`, no tree-height/compile
