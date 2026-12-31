@@ -323,3 +323,26 @@ document carrier attributes.
 - Unitless zero decoration lengths resolve to `0px`; ancestor lines snap to
   device pixels like the Rust target while own inline lines preserve the
   golden fixture raster behavior.
+
+
+## T247 inline/table 3D boundaries and nested layer budget
+
+- `Recorder.walk` treats `FragmentKind.InlineBoundary` like the split-inline
+  effect boundary: it resolves the inline element's style and installs a flat
+  transform node whenever the surrounding context is 3D (`preserve-3d` or
+  `perspective`), flattening descendants at plain inline parents.
+- `TableRowGroup` is handled as a table box in grid snapping/shared grid lines
+  and collapsing-table checks, so implied/explicit row groups are full paint
+  boxes with their own 3D context state; list markers descend through
+  `InlineBoundary`.
+- `lower.isolation_layers` now bounds retained full-scene nested layer surfaces
+  to `max(4 * scene_pixels, 4,194,304)` pixels, keeping the shallowest effects
+  and flattening deeper layers past the budget instead of allocating unbounded
+  full-scene buffers.
+- Verification: `blood test crates/ae-paint --timeout 180` passes (158 local
+  tests); shell `css_transforms_context` 3/3 and `nested_filter_budget` 1/1
+  pass (~14 s vs >180 s before).
+- Remaining gaps (exact): the budget fallback flattens deeper nested filter
+  layers rather than rendering them at reduced resolution (upstream
+  `SurfaceBudget` tile surfaces are not ported); `nested_filter_budget` still
+  runs full-scene layer surfaces for the first four retained layers.

@@ -118,8 +118,17 @@ commit `80d9660b`.
   loader matches `/dep.mjs` (and the full URL), and the inline test uses
   `window.location.href` because `document.location` is absent.
 
+- **Layout-enabled eval path (T247).** `Embed.eval_js` selects the layout-aware
+  DOM sync (`dom_host_sync_import_layout`/`dom_host_sync_export_layout`) when
+  the expression mentions geometry/hit-test/CSSOM APIs, installing the
+  stateless layout handler and a refreshed snapshot; document scroll offsets
+  and fixed boxes are applied by the runtime layout snapshot, so
+  `document.elementFromPoint` over a scrolled document works in `ae-embed`.
+
 ## Verification
 
+- T247 `blood test crates/ae-embed --timeout 180` — 100 picked / 100 passed /
+  0 failed / 0 skipped; shell `cssom_view element_from_point...` passes.
 - `blood check` (workspace) — ok
 - `blood test crates/ae-embed crates/ae-embed-ffi` — 117 picked / 117 passed
   / 0 failed / 0 skipped (100 `ae-embed` + 17 `ae-embed-ffi`)
