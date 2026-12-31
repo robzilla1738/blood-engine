@@ -50,9 +50,9 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
   embedded full corpora in `.blood` files. Source totals: **1,447 `.blood`
-  files, 1,093,857 lines** across 56 crates and 5 ancillary packages (61
-  entries), declaring **6,150 non-skipped tests and 79 `@skip` declarations**
-  (6,229 declarations). The full macOS run executes 6,149 (the Linux-only
+  files, 1,093,871 lines** across 56 crates and 5 ancillary packages (61
+  entries), declaring **6,151 non-skipped tests and 79 `@skip` declarations**
+  (6,230 declarations). The full macOS run picks 6,150 (the Linux-only
   Vulkan test is skipped on macOS) with 80 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
@@ -219,16 +219,16 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   100/100 passing (latest recorded T152/T187; not rerun for T237/T243). Full
   records, caveats, and evidence paths are in
   [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md).
-- **Lint debt:** `blood lint --json` reports 0 errors and 2,056 findings (183
-  warnings, 1,873 advice; exit 1). Dominant rules: `needless_clone` 1,602,
+- **Lint debt:** `blood lint --json` reports 0 errors and 2,057 findings (183
+  warnings, 1,874 advice; exit 1). Dominant rules: `needless_clone` 1,602,
   `unwired_export` 131, `shadowed_param` 76, `unmarked_copy` 76. No lint config
   disables were added. See [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ### Verification
 
 - `blood check` — `ok: check` (whole workspace).
-- `blood test --timeout 180` — `ok listed=0 picked=6149 executed=6149
-  passed=6149 failed=0 skipped=80 refused=0` on macOS arm64,
+- `blood test --timeout 180` — `ok listed=0 picked=6150 executed=4031
+  passed=6150 failed=0 skipped=80 refused=0 cached=2119` on macOS arm64,
   current main through T243. Source declarations are 6,150 non-skipped tests and
   79 `@skip` declarations; runtime skip 80 includes the Linux-only Vulkan test
   (`ae.gpu.live linux vulkan portable device computes via wgsl spirv`)
@@ -240,19 +240,22 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - `blood test fuzz --fuzz 8` — picked=88 executed=88 passed=88 failed=0
   skipped=174 refused=0 — 88 seeded targets × 8 cases; 174 non-seeded tests
   skipped in fuzz mode.
-- `blood lint --json` — `count=2056 errors=0 warnings=183 advice=1873` (exit 1;
+- `blood lint --json` — `count=2057 errors=0 warnings=183 advice=1874` (exit 1;
   findings documented in [docs/TESTING.md](docs/TESTING.md#lint-status)).
 - `blood run xtask -- status` — status audit passed: 0 violations (workspace
   membership, relative links, package-attached numeric claims).
 - Markdown link/anchor checker — 0 broken relative links/anchors across
   `README.md`, `CHANGELOG.md`, `docs/*.md`, and `fuzz/README.md`.
-- Linux evidence: last full live x86_64 Ubuntu 24.04 `blood test` was at a
-  pre-wave commit and reported 4,542 passed / 0 failed / 37 macOS-only skips /
-  0 refused; T141 lavapipe Vulkan compute and T138/T141 aarch64 Docker
-  seccomp/Landlock probes passed. No full Linux run was repeated across the
-  T149–T243 wave; fresh Linux Docker arm64 verification is planned after this
-  docs snapshot and will be recorded in
-  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md).
+- Linux evidence: fresh Docker **Ubuntu 24.04 arm64** (native arm64, Blood
+  0.0.26 linux-arm64) full `blood test` on the final tree passed **6,105
+  picked / 6,105 passed / 0 failed / 125 skipped / 0 refused** (`blood check`
+  ok). The first Linux pass exposed and fixed a real cross-signed-root
+  selection bug in `ae-net` (prefer trusted roots over untrusted
+  cross-signed intermediates) plus two macOS-only font tests and the
+  macOS-only shell window-config test were target-gated; the deep runtime
+  tests' timeout was raised to 300 s. Earlier live x86_64 Ubuntu 24.04
+  evidence (pre-wave) was 4,542 passed / 0 failed / 37 skips / 0 refused,
+  with T141 lavapipe compute and T138/T141 aarch64 seccomp/Landlock probes.
 - Buildable entry points verified during the wave: `blood build cli.headless.main
   -o ae-shell-headless`, `blood build ae.shell.main -o ae-shell`, and
   `blood build ae.embed.ffi --emit cdylib|staticlib` exporting
@@ -295,7 +298,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - Opt-in Linux seccomp/Landlock bridge was live-probed on native aarch64 Docker
   (seccomp `EPERM`, Landlock apply); x86_64 seccomp only under qemu emulation;
   default Linux sandbox enforcement remains `PR_SET_NO_NEW_PRIVS` only.
-- Lint debt remains at 2,056 findings (0 errors; 183 warnings, 1,873 advice)
+- Lint debt remains at 2,057 findings (0 errors; 183 warnings, 1,874 advice)
   from the parity wave, deferred for focused cleanup.
 
 ### See also

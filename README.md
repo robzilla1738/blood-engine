@@ -41,29 +41,27 @@ crate below, in [docs/PARITY.md](docs/PARITY.md), and in each package
 - **Verification snapshot (2026-12-30, macOS arm64, current main through
   T243):**
   - `blood check` — clean (`ok: check`)
-  - `blood test --timeout 180` — **6,149 picked / 6,149 passed / 0 failed /
-    80 skipped / 0 refused** (`picked=6149 executed=6149 passed=6149 failed=0
-    skipped=80 refused=0`; skips are 79 documented `@skip`
+  - `blood test --timeout 180` — **6,150 picked / 6,150 passed / 0 failed /
+    80 skipped / 0 refused** (`picked=6150 executed=4031 passed=6150 failed=0
+    skipped=80 refused=0 cached=2119`; skips are 79 documented `@skip`
     declarations plus the Linux-only Vulkan test skipped on macOS). See
     [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2026-12-30-current-main-through-t243).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
     failed=0 skipped=174 refused=0`)
-  - `blood lint --json` — 0 errors, **2,056 findings** (183 warnings,
-    1,873 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
+  - `blood lint --json` — 0 errors, **2,057 findings** (183 warnings,
+    1,874 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
     `shadowed_param`/`unmarked_copy` and intentional `unwired_export` debt; see
     [docs/TESTING.md](docs/TESTING.md#lint-status))
   - `blood run xtask -- status` — 0 violations
   - Link/anchor checker — 0 broken relative links or anchors across
     `README.md`, `CHANGELOG.md`, `docs/*.md`, and `fuzz/README.md`
-  - Linux evidence: the last full live x86_64 Ubuntu 24.04 `blood test` run
-    was at a pre-wave commit **4,542 passed / 0 failed / 37 macOS-only skips /
-    0 refused**; T141 lavapipe Vulkan compute and T138 aarch64
-    seccomp/Landlock probes also passed. No full Linux run was repeated across
-    the T149–T243 parity wave; fresh Linux Docker arm64 verification is planned
-    after this docs snapshot and will be appended to
-    [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md). See
-    [docs/STATUS.md](docs/STATUS.md).
+  - Linux evidence: fresh Docker Ubuntu 24.04 arm64 with Blood 0.0.26
+    linux-arm64 passed **6,105/6,105 tests, 0 failed, 125 skipped, 0 refused**
+    (`blood check` ok). Earlier live x86_64 Ubuntu 24.04 evidence (pre-wave)
+    was 4,542 passed / 0 failed / 37 macOS-only skips / 0 refused, plus T141
+    lavapipe Vulkan compute and T138 aarch64 seccomp/Landlock probes. See
+    [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md).
 
 Exact counts for a local run may differ with caching; see
 [docs/STATUS.md](docs/STATUS.md) for how the snapshot was taken.
@@ -113,7 +111,7 @@ parity. Highlights include:
   R19 compact formats/analytic AA/fast rasterizer (T220), analytic SVG coverage
   (T231), and T238 `HybridRasterizer` wiring to the R20a GPU core with live
   Metal parity. `ae-shader` (19 tests) adds T220 MSL/SPIR-V fixes and validates
-  the R20a shader corpus. `ae-text` (252 tests) adds COLRv1 variation deltas/
+  the R20a shader corpus. `ae-text` (253 tests) adds COLRv1 variation deltas/
   clip2/PaintGlyph2, EBDT/CBDT bitmaps, WOFF1/2, T228 Brotli-backed WOFF2,
   T234 callback-free WOFF1 decoding, packed shaping and R14 helpers.
   `ae-codec` (109 tests) adds BMP/ICO/CMYK JPEG/gain maps/scaling/unified
@@ -230,7 +228,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 1,447 `.blood` files totalling 1,093,857 lines (source, tests, and
+There are 1,447 `.blood` files totalling 1,093,871 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories and 82 seed files under `fuzz/seeds/`. The `.gitignore`
 excludes `/target`, `/.blood`, `*.swp`, and `.DS_Store`.
@@ -378,7 +376,7 @@ gaps are:
   header does not yet declare them). See [docs/SECURITY.md](docs/SECURITY.md).
 - **Clean-room data and codecs.** `ae-encoding` (68 tests) fixes ISO-8859-8
   and measures 3,889 WPT rows; `ae-url` (72 tests) adds `parse_query`,
-  doubled-`??` handling and WPT URLSearchParams rows; `ae-text` (252 tests)
+  doubled-`??` handling and WPT URLSearchParams rows; `ae-text` (253 tests)
   covers COLRv1 variation deltas/clip2/PaintGlyph2, EBDT/CBDT bitmaps,
   WOFF1/WOFF2, T228/T234 WOFF decoding helpers, packed shaping and R14 helpers;
   `ae-codec` (109 tests) covers BMP/ICO/CMYK JPEG/gain maps/scaling/unified
@@ -414,8 +412,8 @@ gaps are:
   seed directories; `blood test fuzz --fuzz 8` runs the 88 seeded targets for 8
   cases each and skips 174 non-seeded tests. It is a parity tool, not a
   libFuzzer replacement. See [`fuzz/README.md`](fuzz/README.md).
-- **Lint debt.** `blood lint --json` reports **0 errors** and **2,056 findings**
-  (183 warnings, 1,873 advice; exit 1) on current main at this snapshot.
+- **Lint debt.** `blood lint --json` reports **0 errors** and **2,057 findings**
+  (183 warnings, 1,874 advice; exit 1) on current main at this snapshot.
   Dominant rules: `needless_clone` 1,602, `unwired_export` 131,
   `shadowed_param` 76, `unmarked_copy` 76, `bool_param_flag` 37,
   `redundant_self_copy` 23, `manual_for_else` 22, `clone_in_loop` 22,

@@ -17,15 +17,14 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (6149 passed, 0 failed, 80 skipped at the
-  recorded macOS snapshot on current main through T243) verify the ported API
-  surface and ported test suite. The
-  last full live x86_64 Ubuntu 24.04 run was at a pre-wave commit (before
-  T207/T188 and T149–T243) and reported 4,542 passed / 0 failed / 37
-  macOS-only skips / 0 refused; no full Linux run was repeated across this
-  wave (fresh Linux Docker arm64 verification is planned after this docs
-  snapshot and will be recorded in
-  [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)).
+- `blood check` and `blood test` (6,150 passed, 0 failed, 80 skipped at the
+  recorded macOS snapshot on current main through T243 + Linux fixes) verify
+  the ported API surface and ported test suite. Fresh Docker **Ubuntu 24.04
+  arm64** full `blood test` passed **6,105/6,105, 0 failed, 125 skipped, 0
+  refused** (`blood check` ok; fixes for cross-signed root selection and
+  macOS-only test gating recorded in
+  [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); earlier live x86_64
+  evidence (pre-wave) was 4,542 passed / 37 skips.
   `blood test fuzz --fuzz 8` runs 88 seeded fuzz targets for 8 cases each and
   skips 174 non-seeded tests; it is a local determinism/totality check, not a
   coverage-guided fuzzing campaign. None of these are a security audit or full

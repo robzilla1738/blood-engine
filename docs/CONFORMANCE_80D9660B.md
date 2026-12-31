@@ -306,10 +306,10 @@ with `before/{css-color,css-display,css-nesting,css-shadow}.json` (+ `.log`,
   (same distinction as the T152 baseline).
 - **Full workspace macOS run (current main through T243):** T244 recorded
   `blood check` ok and `blood test --timeout 180` ->
-  `ok listed=0 picked=6149 executed=6149 passed=6149 failed=0 skipped=80 refused=0`;
+  `ok listed=0 picked=6150 executed=4031 passed=6150 failed=0 skipped=80 refused=0 cached=2119`;
   `blood check` and `blood test fuzz --fuzz 8` ->
   `picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0`;
-  `blood lint --json` -> `count=2056 errors=0 warnings=183 advice=1873`;
+  `blood lint --json` -> `count=2057 errors=0 warnings=183 advice=1874`;
   `blood run xtask -- status` -> 0 violations. See
   [STATUS.md](STATUS.md) and [TESTING.md](TESTING.md).
 
@@ -331,6 +331,52 @@ with `before/{css-color,css-display,css-nesting,css-shadow}.json` (+ `.log`,
   streaming in shell/runtime/embed, `ae-net` service/reactor residuals, GPU
   glyph-atlas upload caching and live Linux re-verification, and per-crate
   limits in `PORT_STATUS.md`/`docs/PARITY.md`.
-- Fresh Linux Docker arm64 verification is planned after this docs snapshot and
-  will be appended here; the latest recorded full live Linux run remains the
-  pre-wave 4,542 passed / 37 skips run.
+- Linux verification: fresh Docker Ubuntu 24.04 arm64 (Blood 0.0.26
+  linux-arm64) full run passed 6,105/6,105 with 125 skipped and 0 refused;
+  see the Linux record section below.
+
+
+## Fresh Linux Docker arm64 verification (post-T243 fixes)
+
+Date: 2026-12-31 UTC · Host: macOS arm64 Docker Desktop, container platform
+`linux/arm64` (native arm64) · Image: `ubuntu:24.04` + build-essential/clang/lld,
+`libvulkan1`/`mesa-vulkan-drivers`/`vulkan-tools`, `libfontconfig1`/`libfreetype6`,
+and Blood **0.0.26** `blood-0.0.26-linux-arm64.tar.gz`. Clean copy of the Blood
+workspace (50 MB, excluding `target`/`.blood`/`.git`) on the final tree equivalent
+to main through T244 plus the Linux fixes below.
+
+First full pass (`linux-docker-test.log`):
+`blood check` ok; `blood test --timeout 180` ->
+`ok listed=0 picked=6107 executed=6106 passed=6101 failed=5 skipped=122 refused=1`.
+Failures/refusal were environment/platform items, not crashes:
+- `ae.net`/shell-headless live `https://example.com/` failed certificate
+  verification (`unknown issuer or invalid signature`): the server chain
+  includes a cross-signed `SSL.com TLS ECC Root CA 2022` issued by legacy
+  `AAA Certificate Services` (absent from Ubuntu 24.04's 2026 CA bundle) while
+  the self-signed SSL.com root is present. `ae-net/x509.blood` now prefers a
+  trusted root candidate over an untrusted cross-signed intermediate with the
+  same issuer name; isolated live test then passed.
+- Two `ae-text/discovery` tests were macOS-only in upstream Rust `cfg` but not
+  target-gated in Blood (`load_cjk_fallback_faces_covers_hanzi_on_demand`,
+  `macos_standard_faces_resolve_system_ui_and_aliases_to_sfns`); gated to
+  macOS and added an unconditional empty-CJK-list assertion test.
+- `ae-shell/window_ui` `window launch config gates empty profile and missing
+  script` reached macOS-only `AppKitFfi` foreign symbols on Linux; target-gated
+  to macOS.
+- Two `ae-runtime` depth-safety tests timed out at their 120 s annotation under
+  the container (deep DOM layout); annotation raised to 300 s; both pass.
+- `blood check` also exposed a real Linux cross-target lowering issue for the
+  shell window config test and resolved with the same target gate.
+
+Final second full pass (`linux-docker-test2.log`):
+```
+ok: check
+ok listed=0 picked=6105 executed=6105 passed=6105 failed=0 skipped=125 refused=0
+```
+The 125 Linux skips are the 80 documented macOS-side blocker/platform skips plus
+45 macOS-target-gated declarations (including the three `ae-text`/`ae-shell`
+gates and existing macOS-only appkit/gpu tests); no failures and no refused
+tests. The Linux-only lavapipe Vulkan test (`ae.gpu.live linux vulkan portable
+device computes via wgsl spirv`) executed and passed in this run. No physical
+GPU hardware was exercised and non-coherent/window-system live paths remain
+unverified.

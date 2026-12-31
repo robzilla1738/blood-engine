@@ -50,26 +50,24 @@ ok: check
 
 $ blood test --timeout 180
 ...
-ok listed=0 picked=6149 executed=6149 passed=6149 failed=0 skipped=80 refused=0
+ok listed=0 picked=6150 executed=4031 passed=6150 failed=0 skipped=80 refused=0 cached=2119
 
 $ blood test fuzz --fuzz 8   # abridged
 ... 88 seeded targets each pass cases=8 ...
 ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":2056,"errors":0,"warnings":183,"advice":1873,...}
+{"schema_version":1,"count":2057,"errors":0,"warnings":183,"advice":1874,...}
 (exit status 1 because warnings/advice exist)
 ```
 
-A separate live x86_64 Ubuntu 24.04 full `blood test` at a pre-wave commit
-(before T207/T188 and T149–T243) reported 4,542 passed / 0 failed / 37
-macOS-only skips / 0 refused. The Linux-only
-`ae.gpu.live linux vulkan portable device computes via wgsl spirv` test passed
-there on lavapipe. T138/T141 cross-target Blood builds and aarch64 Docker
-lavapipe/seccomp/Landlock probes succeeded. No full Linux run was repeated for
-the T149–T243 wave; fresh Linux Docker arm64 verification is planned after
-this docs snapshot and will be recorded in
-[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md).
+Fresh Docker **Ubuntu 24.04 arm64** (native arm64, Blood 0.0.26 linux-arm64)
+full `blood test` on the final tree passed **6,105 picked / 6,105 passed /
+0 failed / 125 skipped / 0 refused** (`blood check` ok). Earlier live x86_64
+Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only
+skips / 0 refused with the Linux-only Vulkan test passed on lavapipe, and
+T138/T141 aarch64 Docker seccomp/Landlock probes succeeded. Details and the
+fixlog are in [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md).
 
 There were no failures in the recorded macOS full run. If the test verdict
 store is warm, `executed` is smaller and a `cached` count is reported;
@@ -338,8 +336,8 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint --json` currently reports **0 errors** and **2,056 findings**:
-183 warnings and 1,873 advice entries on current main at this snapshot (T149–T243).
+`blood lint --json` currently reports **0 errors** and **2,057 findings**:
+183 warnings and 1,874 advice entries on current main at this snapshot (T149–T243).
 Exit status is 1 because findings exist. This is measurable debt from the parity
 wave; check/test remain green and no lint config disables were added.
 
@@ -401,7 +399,7 @@ anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
 claims against non-skipped source `test "..."` declarations (currently 6,150
-non-skipped declarations; the macOS full run picks 6,149 because the
+non-skipped declarations; the macOS full run picks 6,150 because the
 Linux-only Vulkan test is skipped on macOS). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all
 61 entries: 56 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and
 `cli`. The

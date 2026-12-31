@@ -22,9 +22,9 @@ built for these checks.
 | Command (run from `blood-engine/`) | Result |
 | --- | --- |
 | `blood check` | `ok: check` (whole workspace) |
-| `blood test --timeout 180` | `ok listed=0 picked=6149 executed=6149 passed=6149 failed=0 skipped=80 refused=0` |
+| `blood test --timeout 180` | `ok listed=0 picked=6150 executed=4031 passed=6150 failed=0 skipped=80 refused=0 cached=2119` |
 | `blood test fuzz --fuzz 8` | `ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0` — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
-| `blood lint --json` | Exit 1 because findings exist: `count=2056 errors=0 warnings=183 advice=1873` |
+| `blood lint --json` | Exit 1 because findings exist: `count=2057 errors=0 warnings=183 advice=1874` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (workspace membership, relative links, package-attached numeric claims) |
 | Markdown link/anchor checker | 0 broken relative links/anchors over `README.md`, `CHANGELOG.md`, `docs/*.md`, `fuzz/README.md` |
 
@@ -42,10 +42,10 @@ macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 28,
 `ae-shader` 19, `ae-shell` 144, `ae-shell-headless` 243, `ae-specgen` 8,
 `ae-storage` 92, `ae-storage-kv` 32 (2 upstream heavy gates skipped; 34 local
 declarations), `ae-style` 330 (1 WPT skip; 331 declarations), `ae-testing` 369,
-`ae-text` 252, `ae-url` 72, `ae-wasm` 173, `ae-webgpu` 12, `ae-webidl` 3,
+`ae-text` 253, `ae-url` 72, `ae-wasm` 173, `ae-webgpu` 12, `ae-webidl` 3,
 `ae-webnn` 12, `ae-webrtc` 15, `ae-workers` 12, `ae-xml` 32, `ae-xslt` 69,
-`fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0; total **6,150
-non-skipped source declarations** and **79 `@skip` declarations** (6,229
+`fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0; total **6,151
+non-skipped source declarations** and **79 `@skip` declarations** (6,230
 declarations). Scoped queries include transitive dependency tests (for example
 `blood test crates/ae-testing` reports 369 picked / 369 passed / 0 skipped).
 `ae-page` has 16 `@skip` declarations (15 dependency gaps plus the manual
@@ -53,17 +53,17 @@ golden helper), `ae-shell-headless` has 58 `@skip` declarations (57 documented
 80d dependency blockers plus the manual golden helper), and `ae-render-tree`
 has 2 timing-skip declarations; see the skip list below.
 
-A separate live **x86_64 Ubuntu 24.04** run of the full `blood test` at a
-pre-wave commit (before T207/T188 and the T149–T243 wave) reported **4,542
-passed / 0 failed / 37 macOS-only skips / 0 refused**. The Linux-only
+Fresh Docker **Ubuntu 24.04 arm64** (native arm64, Blood 0.0.26 linux-arm64)
+full `blood test` on the final tree passed **6,105 picked / 6,105 passed /
+0 failed / 125 skipped / 0 refused** (`blood check` ok); see
+[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md) for the Linux fixlog
+(cross-signed root selection and macOS-only test gating). The Linux-only
 `ae.gpu.live linux vulkan portable device computes via wgsl spirv` test passed
-there on lavapipe; T138/T141 cross-target Blood builds and aarch64 Docker
-lavapipe/seccomp/Landlock probes succeeded. No full Linux run was repeated
-across the T149–T243 wave; fresh Linux Docker arm64 verification is planned
-after this docs snapshot and will be appended to
-[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md). No physical GPU was
-exercised, non-coherent memory paths were not forced, and many live Linux
-features remain unverified.
+on lavapipe inside that container; T138/T141 aarch64 Docker
+seccomp/Landlock probes passed. Earlier live x86_64 Ubuntu 24.04 evidence
+(pre-wave) was 4,542 passed / 0 failed / 37 macOS-only skips / 0 refused. No
+physical GPU was exercised, non-coherent memory paths were not forced, and
+many live Linux features remain unverified.
 
 ### Intentional/document gaps skips (80)
 
@@ -164,8 +164,8 @@ test.
 
 ### Lint status
 
-`blood lint --json` reports **0 errors** and **2,056 findings** (183 warnings,
-1,873 advice; correctness 137, style 242, perf 1,677) on current main at this
+`blood lint --json` reports **0 errors** and **2,057 findings** (183 warnings,
+1,874 advice; correctness 137, style 242, perf 1,677) on current main at this
 snapshot. Exit status is 1 because findings exist. `unwired_export` (131
 warnings) covers public test/fuzz/harness exports and public CLI wrappers; the
 large mechanical advice groups are `needless_clone` (1,602, including 1
@@ -272,7 +272,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   `ae-js-vm`/`ae-runtime` gaps (Path2D, readyState transitions, numeric Window
   named access); additional non-skipped behavior gaps are in
   `crates/ae-page/PORT_STATUS.md`.
-- **`ae-codec` (109 tests), `ae-text` (252 tests), `ae-pdf` (47 tests):** see
+- **`ae-codec` (109 tests), `ae-text` (253 tests), `ae-pdf` (47 tests):** see
   the clean-room summary and [PARITY.md](PARITY.md#clean-room-code-data-and-codecs).
   `ae-codec` includes full RFC 7932 Brotli (T210, wired to HTTP br/WOFF2 in
   T228), BMP/ICO/CMYK JPEG/gain maps/scaling/unified animation; `ae-text`

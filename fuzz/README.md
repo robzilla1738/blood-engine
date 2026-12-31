@@ -170,7 +170,7 @@ preserved.
   standalone `jit_diff` differential binary; Blood has all 62 upstream-named
   targets, `jit_diff`, and 25 additional extended targets (88 target files).
 - **Seeds:** all 82 upstream files under `fuzz/seeds/**` are copied verbatim
-  into `blood-engine/fuzz/seeds/**` (43 target directories).
+  into `blood-engine/fuzz/seeds/**` (42 target directories).
 - **Registry:** `fuzz/registry.json` uses schema
   `blood-engine/fuzz-registry/1` and records the upstream mapping alongside the
   Blood mapping; `python3 -B fuzz/check_coverage.py` validates all 56 crates,

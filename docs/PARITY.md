@@ -587,11 +587,11 @@ parity harness, not a libFuzzer replacement:
    Window realm/cross-origin isolation, XHTML streaming, FontCheck glyph
    coverage, stateful fetch/async NetworkService streaming, and
    transport-agnostic embedding.
-3. Extend live Linux verification beyond T141 lavapipe compute: fresh Linux
-   Docker arm64 full-suite run to be appended to
-   [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md), physical GPU hardware,
-   non-coherent paths, native Windows/macOS shared surfaces, and re-run Linux
-   after T207/T188/T235/T238.
+3. Extend live Linux verification beyond the passed fresh Docker Ubuntu 24.04
+   arm64 full-suite run (6,105/6,105 passed, 0 failed, 125 skipped; recorded in
+   [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)): physical GPU hardware,
+   non-coherent paths, native Windows/macOS shared surfaces, and live
+   x86_64/non-arm64 hardware.
 4. Harden/interop-test `ae-net`: external QUIC/HTTP/3/DNS/TLS interop, crypto
    audit, non-macOS keychains, revocation auto-refresh, full RFC 9002 pacing,
    dynamic QPACK push paths, PAC evaluation, Digest/NTLM/Negotiate proxy auth,
@@ -602,7 +602,7 @@ parity harness, not a libFuzzer replacement:
    culling/OS thread pool/CPUID SIMD, decoration line commands, and live Linux
    Vulkan evidence for the new scene/target path.
 6. Continue focused `blood lint` cleanup from the current snapshot (0 errors,
-   2,056 findings: 183 warnings, 1,873 advice; see
+   2,057 findings: 183 warnings, 1,874 advice; see
    [TESTING.md](TESTING.md#lint-status)); mechanical `needless_clone`
    (1,602), `unwired_export` (131), `shadowed_param` (76), `unmarked_copy` (76)
    dominate.
@@ -611,16 +611,15 @@ parity harness, not a libFuzzer replacement:
 
 ## Current verification context
 
-The macOS arm64 snapshot on current main through T243 is **6149 picked / 6149
-passed / 0 failed / 80 skipped / 0 refused** (`blood check` ok;
-`blood test fuzz --fuzz 8`: 88 seeded targets passed, 174 skipped;
-`blood lint --json`: 0 errors, 183 warnings, 1,873 advice = 2,056 findings;
-`blood run xtask -- status`: 0 violations). A separate live x86_64 Ubuntu 24.04
-full run at a pre-wave commit (before T207/T188 and the 80d wave) recorded
-4,542 passed / 0 failed / 37 macOS-only skips / 0 refused; no new full Linux
-run was made for this wave. Fresh Linux Docker arm64 verification is planned
-after this docs snapshot and will be recorded in
-[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md). See
+The macOS arm64 snapshot on current main through T243 + final Linux fixes is
+**6,150 picked / 6,150 passed / 0 failed / 80 skipped / 0 refused** (cached
+2,119; `blood check` ok; `blood test fuzz --fuzz 8`: 88 seeded targets passed,
+174 skipped; `blood lint --json`: 0 errors, 183 warnings, 1,874 advice = 2,057
+findings; `blood run xtask -- status`: 0 violations). Fresh Docker Ubuntu
+24.04 arm64 with Blood 0.0.26 linux-arm64 passed **6,105/6,105, 0 failed, 125
+skipped, 0 refused** (`blood check` ok; see
+[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); earlier live x86_64
+Ubuntu 24.04 evidence (pre-wave) was 4,542/4,542 with 37 skips. See
 [STATUS.md](STATUS.md) and [TESTING.md](TESTING.md).
 
 ## See also

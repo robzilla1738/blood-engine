@@ -48,16 +48,15 @@ Run the full sequence and record exact outputs:
       [TESTING.md](TESTING.md#fuzz-targets).
 - [ ] `blood lint --json` — record `count`, `errors`, `warnings`, and `advice`.
       Exit status 1 with `errors=0` is the current expected state (current
-      snapshot: 2,056 findings — 183 warnings, 1,873 advice from the parity
+      snapshot: 2,057 findings — 183 warnings, 1,874 advice from the parity
       wave; no lint config disables); any lint error blocks release.
-- [ ] Record the current Linux evidence (last full live x86_64 Ubuntu 24.04 run
-      was 4,542 passed / 37 macOS-only skips at a pre-wave commit; T141
-      lavapipe compute and T138 aarch64 seccomp/Landlock probes; fresh Linux
-      Docker arm64 verification planned after the T243 docs snapshot and to be
-      recorded in [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)) alongside
-      any new Linux run, and keep macOS-only skips explicit (including the
-      Linux-only Vulkan test). Do not claim a Linux run for T149–T243 without
-      actually running it.
+- [ ] Record the current Linux evidence (fresh Docker Ubuntu 24.04 arm64 run
+      passed 6,105/6,105, 0 failed, 125 skipped, 0 refused as recorded in
+      [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); earlier x86_64
+      Ubuntu 24.04 pre-wave run 4,542 passed / 37 macOS-only skips; T141
+      lavapipe compute and T138 aarch64 seccomp/Landlock probes) alongside any
+      new Linux run, and keep platform-specific skips explicit. Do not claim a
+      Linux run for T149–T243 without actually running it.
 - [ ] For any changed package, also run the scoped check/test/lint commands in
       [TESTING.md](TESTING.md#verification-checklist).
 
