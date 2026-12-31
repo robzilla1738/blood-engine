@@ -17,7 +17,7 @@ behavior.
 | `src/render.rs` | `render.blood`, `render_resources.blood`, `render_layout.blood`, `png.blood` | Public options/types/errors/live frame, render entry points, stylesheet collection, fonts, images, layout, paint style keying, glyph text provider, selection, reftest wait, scroll clamping, nested-frame child rasterization, and the deterministic PNG encoder ported. 80d9660b deltas: `RenderOptions.probe_interactions`/`script_tier`, `RenderDiagnostics.script_cutoffs`/`post_load_budget_reached`/`unsupported_layout_values`, tolerant layout fallback (`layout_tolerant`), `RenderedPage.script_error_messages`/`script_cutoff_messages`/`console_messages`/`interaction_probe`/`phase_trace`, always-on measured phase spans/marks (parse, script prep/run, style, layout, paint, raster, idle wait, fetch for URLs) and `phase_trace_receipt_json` emitting the full `aux-engine/phase-trace@1` receipt schema (including the 14 per-phase count/total/max/self entries, spans, marks, timings). Interaction probing reuses `ae-page`'s bounded `run_interaction_probe`. Render installs a shell console mirror (the `ae-runtime` `ConsoleBuffer` is not wired to the VM interpreter yet) and uses the window's live `RuntimeDomHost` document after script execution, installs the host-driven `fetch()` queue, loads dynamically inserted external classic scripts through the active loader, fires trusted `DOMContentLoaded`/`load`, then pumps animation frames. Unit tests plus static fixture probes ported in `render_tests.blood` and `golden_tests.blood` (including XHTML script, inline rAF paint, opacity transition/reftest-wait, script-built list, decoration face offsets, and the 32-frame animation-loop single-cascade invariant); nested-frame and WPT reftest cases in `replaced_tests.blood` and `wpt_render_tests.blood`. |
 | `src/webdriver_backend.rs` | `webdriver_backend.blood`, `webdriver_backend_tests.blood` | Implemented over the pure `ae.runtime.WindowProxy` arena DOM and style/layout/paint/raster pipeline: `HeadlessWebDriverBackend` (`std.Storable` session record with URL, source HTML, history, replayable JavaScript action journal, element paths, cookies, window rect, async counter), all `WebDriverBackend` operations (navigation for `about:blank`/`data:text/html,`, history/refresh, title/source, sync/async script evaluation, CSS/link-text element lookup, text/tag/attribute/property/CSS/enabled/selected/rect/click/clear/send-keys, cookies, window rect, pure PNG screenshots), the blocking loopback TCP HTTP/BiDi connection server over T193 `webdriver_handle_http`/`webdriver_ws_process`/`webdriver_websocket_handshake`, and the `webdriver [--host] [--port] [--profile-dir]` CLI (replacing the typed gap error). Trait impl methods cannot declare host `needs`, so HTTP/file navigation and external script/resource fetches report a typed error instead of using `std.sys.Net`/`Fs`; screenshots use a pure clock layer and `NoLoader` stylesheet collection. Tests cover Classic session/navigation/script/element/cookie/screenshot/error flows, BiDi WebSocket navigate/events/evaluate/getTree flows, PNG signature/dimensions, and the loopback listener. |
 | `src/web_animation_paint.rs` | `web_animation_paint_tests.blood` | Test ported directly: paused property-indexed `backgroundColor` keyframes interpolate and resolve `currentColor` into inline style so script `getComputedStyle(ref).backgroundColor` copies the same pixels as `color-mix`. |
-| 80d9660b new tests | `ported_delta_tests.blood`, `upstream_static_delta_tests.blood`, `missing_delta_tests.blood`, `svg_delta_tests.blood`, `cssom_delta_tests.blood`, `network_delta_tests.blood`, `navigation_delta_tests.blood` | Feasible new shell-headless tests ported: `cli.rs` explicit viewport clip (pass), `phase_trace.rs` offline + CLI receipts (pass) and HTTP trace (`@skip`: ae-net has no hop timing hooks), `page_script_tiers.rs` all three cases (pass with honest no-native-publication boundary) plus invalid-tier rejection, `full_page_capture.rs` both cases (pass; default-root-height assertion adapted to Blood layout), `list_marker_inline_block.rs` (pass), `r01_resilience.rs` unsupported-layout fallback (pass) and 10k-deep stack helper (`@skip`: no stack-size spawn API and >180s render), `bounded_hydration.rs` (pass after T192 MessageChannel; shell console mirror supplies `console_messages`), `css_transforms_context.rs` (all 3 pass after T247 inline/implied-tbody 3D flattening fragments), `nested_filter_budget.rs` (passes in ~14 s after T247 bounded nested-layer surface budget, large projected-path analytic coverage, and compositing memo), `r14_text_layout.rs` (both pass after T208/T212/T234), `cssom_view.rs` all 6 cases pass after T247 (frame scroll isolation, child-frame scroller paint, child-frame viewport metrics, same-evaluation scroll hit testing, ae-embed `elementFromPoint`, and viewport-clamped huge nested raster), six `navigation_reliability.rs` typed fetch/redirect/failed-image/POST/renderer-exit cases (pass via shell navigation wrappers), and `svg_effects.rs` missing clip/mask reference paint (pass). T240 adds: `svg_delta_tests.blood` (3 `svg_scopes` skipped on runtime legacy-rect routing, 6 `svg_smil` pass + 8 skipped, 10 `svg_effects` pass + 35 skipped), `cssom_delta_tests.blood` (initially 5 skipped frame/scroll gaps; all 5 now pass after T247), `network_delta_tests.blood` (shared `SharedSubresourceCache` reuse and stylesheet-base relative URLs both pass), and `navigation_delta_tests.blood` (late-request server helper and delayed-A/fast-B coordinator race both pass). Extra coverage: `--probe-interactions` report, trace path collision validation, `webdriver` gap error, and JSON string-array escaping. |
+| 80d9660b new tests | `ported_delta_tests.blood`, `upstream_static_delta_tests.blood`, `missing_delta_tests.blood`, `svg_delta_tests.blood`, `cssom_delta_tests.blood`, `network_delta_tests.blood`, `navigation_delta_tests.blood` | Feasible new shell-headless tests ported: `cli.rs` explicit viewport clip (pass), `phase_trace.rs` offline + CLI receipts and HTTP trace (all 3 pass after T260 real DNS/connect/TLS/Fetch timing spans), `page_script_tiers.rs` all three cases (pass with honest no-native-publication boundary) plus invalid-tier rejection, `full_page_capture.rs` both cases (pass; default-root-height assertion adapted to Blood layout), `list_marker_inline_block.rs` (pass), `r01_resilience.rs` unsupported-layout fallback and 10k-deep 8 MiB stack helper (both pass after T260 real 8 MiB `std.sys.Thread.Options` spawns and linear DOM sync), `bounded_hydration.rs` (pass after T192 MessageChannel; shell console mirror supplies `console_messages`), `css_transforms_context.rs` (all 3 pass after T247 inline/implied-tbody 3D flattening fragments), `nested_filter_budget.rs` (passes in ~14 s after T247 bounded nested-layer surface budget, large projected-path analytic coverage, and compositing memo), `r14_text_layout.rs` (both pass after T208/T212/T234), `cssom_view.rs` all 6 cases pass after T247 (frame scroll isolation, child-frame scroller paint, child-frame viewport metrics, same-evaluation scroll hit testing, ae-embed `elementFromPoint`, and viewport-clamped huge nested raster), six `navigation_reliability.rs` typed fetch/redirect/failed-image/POST/renderer-exit cases (pass via shell navigation wrappers), and `svg_effects.rs` missing clip/mask reference paint (pass). T240 adds: `svg_delta_tests.blood` (3 `svg_scopes` skipped on runtime legacy-rect routing, 6 `svg_smil` pass + 8 skipped, 10 `svg_effects` pass + 35 skipped), `cssom_delta_tests.blood` (initially 5 skipped frame/scroll gaps; all 5 now pass after T247), `network_delta_tests.blood` (shared `SharedSubresourceCache` reuse and stylesheet-base relative URLs both pass), and `navigation_delta_tests.blood` (late-request server helper and delayed-A/fast-B coordinator race both pass). Extra coverage: `--probe-interactions` report, trace path collision validation, `webdriver` gap error, and JSON string-array escaping. |
 | `package.blood` | — | Adds `ae-js-vm` as a direct dependency so host-side geometry/computed-style tests can call `ae.js.vm.DomHost` methods, and `ae-page` for the shared `ScriptTier`/`PhaseTrace`/`InteractionProbe` types and bounded interaction probe. |
 
 ## Blood adaptations
@@ -212,8 +212,7 @@ behavior.
 
 ## Tests
 
-`blood test crates/ae-shell-headless` runs **252 passing tests plus 49 skipped
-declarations** (301 declarations); T247 unskipped the 3 `css_transforms_context`, 5 remaining `cssom_view`, and `nested_filter_budget` cases. T240 ported 71 of the 85 upstream 80d9660b
+`blood test crates/ae-shell-headless` lists **315 declarations: 309 active tests plus 6 skipped SVG/golden declarations** after T260 closed the two non-SVG skips; T247 unskipped the 3 `css_transforms_context`, 5 remaining `cssom_view`, and `nested_filter_budget` cases. T240 ported 71 of the 85 upstream 80d9660b
 tests left unported by T236: 16 SVG cases now pass (`svg_smil` 6, `svg_effects`
 10), both remaining `navigation_reliability` cases pass, both `network_page`
 loader cases pass with the new shared subresource cache and stylesheet-base URL
@@ -230,11 +229,11 @@ added the shell `console` mirror needed by `console_messages` tests (the
 isolation (1), Navigation Reliability typed fetch/coordinator cases (6), and
 SVG missing-reference paint (1). T240 adds `svg_delta_tests.blood` (16 pass,
 46 skip), `cssom_delta_tests.blood` (5 pass after T247's child-frame/scroll fixes; originally 5 skip), `network_delta_tests.blood`
-(2 pass), and `navigation_delta_tests.blood` (2 pass). The 49 skipped
+(2 pass), and `navigation_delta_tests.blood` (2 pass). The 49-skip snapshot preceded T245/T260; the current 6 skipped
 declarations are the `regenerate_goldens` maintenance helper (upstream
-`#[ignore]`), `phase_trace` HTTP per-hop timing (no DNS/connect/TLS hooks in
-`ae-net`), `r01_resilience` 10k-deep document (no thread stack-size API and
->180s render time), the 3 SVG scope transform cases (`ae-runtime` routes
+`#[ignore]`) and the 5 remaining SVG effect cases (T245 closed 41 SVG blockers;
+T260 unskipped `phase_trace` HTTP per-hop timing and the `r01_resilience`
+10k-deep 8 MiB stack document), plus the 3 SVG scope transform cases (`ae-runtime` routes
 rect-only SVG to its legacy rect path), 8 SMIL text/outer-box/timing cases
 (`ae-runtime`/`ae-page`), and 35 `svg_effects` cases (legacy rect-path
 filters/masks/transforms, text-glyph effects, vector path dashing/caps, 3D
@@ -254,11 +253,11 @@ the added 80d9660b/flags/report coverage.
 | Upstream test file | New | Ported/pass | Skipped | Unported | Gap |
 |---|---:|---:|---:|---:|---|
 | `cli.rs` | 1 | 1 | 0 | 0 | `render_explicit_height_clips_to_the_requested_viewport` ported. |
-| `phase_trace.rs` | 3 | 2 | 1 | 0 | Offline + CLI receipt pass via `phase_trace_receipt_json`; HTTP test skipped because Blood `ae-net.HttpClient` has no per-hop DNS/connect/TLS hooks (render records `Fetch` + `page_url`). |
+| `phase_trace.rs` | 3 | 3 | 0 | 0 | Offline + CLI receipt pass via `phase_trace_receipt_json`; HTTP page records measured Dns/Connect/Fetch spans from `ae-net.HttpClient.FetchTiming` (T260). |
 | `page_script_tiers.rs` | 3 | 3 | 0 | 0 | All three pass with the honest no-native-publication boundary: selected label is recorded, interpreter time/steps are measured, native time/calls stay zero, and all tiers render byte-identically. |
 | `full_page_capture.rs` | 2 | 2 | 0 | 0 | Both pass; the default full-page test adapts the root-height assertion because Blood `ae-layout` puts overflowing content in `layout_root.height` (1200) while the full-page canvas is still 320x1200. |
 | `list_marker_inline_block.rs` | 1 | 1 | 0 | 0 | Marker center vs first text line passes. |
-| `r01_resilience.rs` | 2 | 1 | 1 | 0 | Unsupported layout fallback passes via `layout_tolerant` + `unsupported_values`; 10k-deep 8 MiB test skipped (no per-thread stack-size spawn helper in Blood `std.sys.Thread`). |
+| `r01_resilience.rs` | 2 | 2 | 0 | 0 | Unsupported layout fallback passes via `layout_tolerant` + `unsupported_values`; 10k-deep 8 MiB test runs each case on a real 8 MiB `std.sys.Thread.Options.stack_bytes` thread and passes (T260). |
 | `bounded_hydration.rs` | 1 | 1 | 0 | 0 | Passes: T192 `MessageChannel` delivery fires during the animation pump; the shell console mirror supplies `Log: HYDRATED`. |
 | `css_transforms_context.rs` | 3 | 3 | 0 | 0 | All 3 pass after T247: `ae-layout` emits `InlineBoundary` fragments around split inlines and `TableRowGroup` fragments for row groups, and `ae-paint` installs flat identity transform nodes at both boundaries in a 3D container. |
 | `nested_filter_budget.rs` | 1 | 1 | 0 | 0 | Passes in ~14 s after T247: `ae-paint` bounds retained nested layer surfaces (max(4*scene pixels, 4,194,304 px)), `ae-raster` uses analytic signed-area coverage for >=500k-px projected paths, and solid-fill/layer compositing memoizes identical sRGB composites. Deeper filter layers past the budget flatten instead of allocating unbounded full-scene surfaces. |
@@ -416,3 +415,33 @@ image-orientation, and SVG `<style>`. Unskipped 41 of 46 SVG blocker tests:
 deeply nested effects/masks budget, device-scale filter resolution, 600k-px
 tiled dashes, 20k use/4k dash shared budget fast path, and costly feConvolve
 lower-resolution fallback.
+
+
+## T260 network timing spans and 10k-deep render resilience
+
+- `ae-net.HttpClient` records real per-hop `FetchTiming` entries (`Dns`,
+  `Connect`, `Tls`, `Request`, `ResponseHeaders`, `ResponseBody`) from clock
+  readings around address resolution, TCP connect attempts, TLS handshakes,
+  request writes, and HTTP/1.1/H2 response header/body reads; cache hits carry
+  no fabricated entries. `FetchedDocument.timing` carries the metadata to
+  `render_url`, which records `aux-engine/phase-trace@1` Dns/Connect/Tls spans
+  alongside the measured Fetch span and shifted render phases. Request/
+  response breakdown remains in the typed timing metadata because the receipt
+  schema's 14 phases are fixed.
+- `phase_trace http_page_records_network_and_render_phases`: unskipped and
+  passing.
+- `r01 deep_10k_documents_render_without_layout_error_or_abort_on_8mib_stack`:
+  unskipped and passing (~103 s for all five cases). Each case is spawned on an
+  actual 8 MiB stack via `std.sys.Thread.Options { stack_bytes: Some(8 MiB) }`;
+  render uses tolerant layout build, cached ancestor bloom bits, linear
+  `dom_import_snapshot`/`ds_sync_export` child reconciliation, and an idle
+  animation-frame fast path so static pages no longer snapshot the DOM 32
+  times.
+- **Tests**: `blood test crates/ae-shell-headless -k phase_trace -k r01
+  --timeout 240` -> 6 picked, 6 passed (README command covered net+shell);
+  `blood test crates/ae-page --timeout 180` -> 127 passed, 1 skipped; targeted
+  style/render-tree -> 370 passed, 3 skipped; js-vm animation -> 11 passed;
+  runtime animation/sync -> 19 passed; `blood check` clean; lint warnings in
+  edited files are baseline only.
+- **Remaining shell skips (6)**: `golden_pages regenerate_goldens` (manual) and
+  the 5 T256/SVG effect cases listed above; no non-SVG skips remain.

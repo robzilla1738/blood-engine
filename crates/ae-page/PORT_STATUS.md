@@ -33,7 +33,7 @@ crates/ae-page` reports 110 runnable tests passing and 13 skipped declarations
 | `src/settle.rs` | `settle.blood` | Post-load report/pump and settle budget logic ported. |
 | `src/frames.rs` | `frames.blood` | Frame navigation/labels and frame cutoff reporting ported. |
 | `src/color_glyph.rs` | `color_glyph.blood` | Full provider port: `@font-palette-values` collection and `FontPaletteMode` resolution (normal/light/dark/named/palette-mix premultiplied sRGB), SVG-in-OT glyph parsing/rasterization through `ae-xml` + `ae-layout` + `ae-paint`, COLR v0/v1 command lowering (transforms, clip outlines/rects, layers, solid and linear/radial/sweep gradients), embedded `sbix`/`CBDT`/`EBDT` bitmap decoding/placement, and synthetic bold/oblique instance interning in `GlyphText` (via the `TextProvider.lower_color_glyph` hook). Compatibility `lower_color_glyph_commands` wrapper retained. |
-| `src/` phase trace | `phase_trace.blood` | Local minimal `PhaseTrace`/`PhaseSpan`/`PhaseMark`/`Phase` receipt and JSON serializer because Blood `ae-base` has no `phase_trace`. Spans are not instrumented around every Rust phase. |
+| `src/` phase trace | `phase_trace.blood` | Local `PhaseTrace`/`PhaseSpan`/`PhaseMark`/`Phase` receipt and JSON serializer because Blood `ae-base` has no `phase_trace`; T260 adds `PhaseTrace.record_fetch_phase` to prepend measured Dns/Connect/Tls/Fetch spans from `ae.net.FetchTiming` and shift render phases/marks. Spans are not instrumented around every Rust phase. |
 | tests | `render_tests.blood`, `render_extra_tests.blood`, `image_tests.blood`, `progressive_tests.blood`, `color_glyph_tests.blood`, `load/net_loader.blood`, `tests_integration.blood` | All temporary helpers mirror `ae-shell-headless` test helpers and workspace testdata fixtures. |
 
 ## Blood adaptations
@@ -277,3 +277,15 @@ late enqueue delivery, and strict prefetch worker cap.
   upload progress, and sync-request support in the page bridge; `sendBeacon`
   enforces the 64 KiB budget in the JS bridge while host keepalive socket
   framing remains via the queued fetch.
+
+
+## T260 fetch timing propagation
+
+- `FetchedDocument` now carries `timing: ae.net.FetchTiming` from the final
+  response; `render_url` and `render_url_with_profile` measure the fetch
+  interval and call `PhaseTrace.record_fetch_phase` so HTTP(S) URL renders
+  record measured Dns/Connect/Tls spans alongside Fetch and page_url.
+- **Tests**: `blood test crates/ae-page --timeout 180` -> 127 passed, 0 failed,
+  1 skipped (manual golden regenerator). `blood check` clean. Rust comparison:
+  98 upstream ae-page test names; Blood still has 128 declarations (127 active
+  pass, 1 manual golden skip). No new dependency skips.
