@@ -87,7 +87,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   budget, and the login TLS/H2 session pooling/cookie jar fixture. `ae-storage`
   gained the IndexedDB server/proto/wire/service bridge (93 tests); T232 added
   the kernel storage channel adapter/IDB batch round trip.
-- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (284 tests, partial)
+- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (285 tests, partial)
   adds XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/Performance/MessageChannel/
   requestIdleCallback/FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS
   bindings, rejection events, module Workers/`importScripts`/`WorkerLocation`,
@@ -321,7 +321,7 @@ gaps are:
   `ABI_VERSION` 1), live Chrome/WindowServer/Wayland/Linux x86_64 evidence,
   and lint debt. The
   per-crate gaps are catalogued below and in [docs/PARITY.md](docs/PARITY.md).
-- **`ae-js-vm` is partial (284 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (285 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions, `TextEncoder`/`TextDecoder`,
   `structuredClone`, `URL`/`URLSearchParams`, `AbortController`/`AbortSignal`,
