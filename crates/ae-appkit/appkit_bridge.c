@@ -181,6 +181,28 @@ void ae_appkit_send_void1_rect(
     ((void (*)(id, SEL, ae_rect))objc_msgSend)(ae_obj(receiver), ae_sel(selector), rect);
 }
 
+void ae_appkit_send_void_rect_bool(
+    uint64_t receiver,
+    uint64_t selector,
+    double x,
+    double y,
+    double width,
+    double height,
+    uint8_t flag
+) {
+    ae_rect rect;
+    rect.origin.x = x;
+    rect.origin.y = y;
+    rect.size.width = width;
+    rect.size.height = height;
+    ((void (*)(id, SEL, ae_rect, uint8_t))objc_msgSend)(
+        ae_obj(receiver),
+        ae_sel(selector),
+        rect,
+        flag
+    );
+}
+
 uint8_t ae_appkit_send_bool0(uint64_t receiver, uint64_t selector) {
     return (uint8_t)(((uint8_t (*)(id, SEL))objc_msgSend)(ae_obj(receiver), ae_sel(selector)) != 0);
 }
@@ -633,38 +655,107 @@ static id ae_view_attributed_substring(
 ) {
     (void)self;
     (void)_cmd;
-    (void)proposed;
-    if (actual) {
-        actual->location = 0;
-        actual->length = 0;
+    unsigned long total = ae_ti_state.has_marked ? (unsigned long)ae_ti_state.text_len : 0;
+    if (proposed.location == 0x7fffffffffffffffUL || proposed.location > total) {
+        if (actual) {
+            actual->location = 0x7fffffffffffffffUL;
+            actual->length = 0;
+        }
+        return (id)0;
     }
-    return (id)0;
+    unsigned long loc = proposed.location;
+    unsigned long len = proposed.length;
+    if (len > total - loc) len = total - loc;
+    if (actual) {
+        actual->location = loc;
+        actual->length = len;
+    }
+    if (len == 0) return (id)0;
+    Class ns_string = objc_getClass("NSString");
+    Class ns_attr = objc_getClass("NSAttributedString");
+    if (!ns_string || !ns_attr) return (id)0;
+    id str_alloc = ((id (*)(id, SEL))objc_msgSend)(
+        (id)ns_string,
+        sel_registerName("alloc")
+    );
+    if (!str_alloc) return (id)0;
+    id str = ((id (*)(id, SEL, const void *, unsigned long))objc_msgSend)(
+        str_alloc,
+        sel_registerName("initWithCharacters:length:"),
+        (const void *)(ae_ti_state.text + loc),
+        len
+    );
+    if (!str) return (id)0;
+    id attr_alloc = ((id (*)(id, SEL))objc_msgSend)(
+        (id)ns_attr,
+        sel_registerName("alloc")
+    );
+    if (!attr_alloc) {
+        ((void (*)(id, SEL))objc_msgSend)(str, sel_registerName("release"));
+        return (id)0;
+    }
+    id attr = ((id (*)(id, SEL, id))objc_msgSend)(
+        attr_alloc,
+        sel_registerName("initWithString:"),
+        str
+    );
+    ((void (*)(id, SEL))objc_msgSend)(str, sel_registerName("release"));
+    if (!attr) return (id)0;
+    return ((id (*)(id, SEL))objc_msgSend)(attr, sel_registerName("autorelease"));
 }
 
 static ae_rect ae_view_first_rect(id self, SEL _cmd, ae_nsrange range, ae_nsrange *actual) {
     (void)_cmd;
     (void)range;
-    ae_rect out;
-    out.origin.x = 0.0;
-    out.origin.y = 0.0;
-    out.size.width = 1.0;
-    out.size.height = 16.0;
+    unsigned long total = ae_ti_state.has_marked ? (unsigned long)ae_ti_state.text_len : 0;
+    unsigned long loc = (unsigned long)ae_ti_state.selected_location;
+    if (loc > total) loc = total;
     if (actual) {
-        actual->location = 0;
-        actual->length = ae_ti_state.marked_length;
+        actual->location = loc;
+        actual->length = (unsigned long)ae_ti_state.selected_length;
+        if (actual->length > total - loc) actual->length = total - loc;
     }
+    // Approximate the caret's first line box at the top-left of the view; all
+    // conversion to window and screen coordinates goes through AppKit's
+    // convertRect:toView: / convertRectToScreen: rather than frame addition.
+    const double line_height = 16.0;
+    ae_rect view_frame = ((ae_rect (*)(id, SEL))objc_msgSend)(
+        self,
+        sel_registerName("frame")
+    );
+    double view_h = view_frame.size.height > line_height ? view_frame.size.height : line_height;
+    ae_rect local;
+    local.size.width = 1.0;
+    local.size.height = line_height;
+    local.origin.x = 0.0;
+    local.origin.y = view_h - line_height;
+    if (total > 0 && loc > 0) {
+        double approx = view_frame.size.width > 0.0 ? (view_frame.size.width / (double)total) : 0.0;
+        local.origin.x = approx * (double)loc;
+        if (local.origin.x > view_frame.size.width) local.origin.x = view_frame.size.width;
+    }
+    ae_rect out = local;
     id window = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("window"));
     if (window) {
+        SEL convert_to_window = sel_registerName("convertRect:toView:");
+        ae_rect in_window = ((ae_rect (*)(id, SEL, ae_rect, id))objc_msgSend)(
+            self,
+            convert_to_window,
+            local,
+            (id)0
+        );
+        SEL to_screen = sel_registerName("convertRectToScreen:");
+        SEL responds = sel_registerName("respondsToSelector:");
+        if (((uint8_t (*)(id, SEL, SEL))objc_msgSend)(window, responds, to_screen)) {
+            return ((ae_rect (*)(id, SEL, ae_rect))objc_msgSend)(window, to_screen, in_window);
+        }
+        out = in_window;
         ae_rect win_frame = ((ae_rect (*)(id, SEL))objc_msgSend)(
             window,
             sel_registerName("frame")
         );
-        ae_rect view_frame = ((ae_rect (*)(id, SEL))objc_msgSend)(
-            self,
-            sel_registerName("frame")
-        );
-        out.origin.x = win_frame.origin.x + view_frame.origin.x;
-        out.origin.y = win_frame.origin.y + view_frame.size.height - 16.0;
+        out.origin.x = win_frame.origin.x + in_window.origin.x;
+        out.origin.y = win_frame.origin.y + in_window.origin.y;
     }
     return out;
 }
@@ -915,6 +1006,25 @@ void ae_appkit_text_input_reset(void) {
     ae_ti_state.has_marked = 0;
 }
 
+void ae_appkit_text_input_interpret_key(uint64_t window, uint64_t event) {
+    id win = ae_obj(window);
+    if (!win || !event) return;
+    id view = ((id (*)(id, SEL))objc_msgSend)(win, sel_registerName("contentView"));
+    if (!view) return;
+    SEL interpret = sel_registerName("interpretKeyEvents:");
+    SEL responds = sel_registerName("respondsToSelector:");
+    if (!((uint8_t (*)(id, SEL, SEL))objc_msgSend)(view, responds, interpret)) return;
+    Class nsarray = objc_getClass("NSArray");
+    if (!nsarray) return;
+    id one = ((id (*)(id, SEL, id))objc_msgSend)(
+        (id)nsarray,
+        sel_registerName("arrayWithObject:"),
+        ae_obj(event)
+    );
+    if (!one) return;
+    ((void (*)(id, SEL, id))objc_msgSend)(view, interpret, one);
+}
+
 
 #else
 
@@ -973,6 +1083,16 @@ void ae_appkit_send_void1_rect(
     double w,
     double h
 ) { (void)r; (void)s; (void)x; (void)y; (void)w; (void)h; }
+
+void ae_appkit_send_void_rect_bool(
+    uint64_t r,
+    uint64_t s,
+    double x,
+    double y,
+    double w,
+    double h,
+    uint8_t flag
+) { (void)r; (void)s; (void)x; (void)y; (void)w; (void)h; (void)flag; }
 uint8_t ae_appkit_send_bool0(uint64_t r, uint64_t s) { (void)r; (void)s; return 0; }
 void ae_appkit_send_rect0(
     uint64_t r,
@@ -1050,5 +1170,6 @@ uint64_t ae_appkit_text_input_marked_length(uint64_t v) { (void)v; return 0; }
 uint64_t ae_appkit_text_input_selected_location(uint64_t v) { (void)v; return 0; }
 uint64_t ae_appkit_text_input_selected_length(uint64_t v) { (void)v; return 0; }
 void ae_appkit_text_input_reset(void) {}
+void ae_appkit_text_input_interpret_key(uint64_t v, uint64_t e) { (void)v; (void)e; }
 
 #endif

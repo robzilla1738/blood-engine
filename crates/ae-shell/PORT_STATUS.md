@@ -649,3 +649,56 @@ changes, no central docs/workspace edits, no unsafe/stubs/todo):
   than Blood (223 vs 160), including live WindowServer smoke tests, host page
   broker/network/perf/live-window integration tests, and the unported
   remaining viewport renderer keyframe/underline/backdrop sprite-cache tests.
+
+## T266 upstream deltas (80d9660b)
+
+Closed the next feasible `ae-shell` / `ae-appkit` gaps in Blood (no Rust tree
+changes, no central docs/workspace edits, no unsafe/stubs/todo):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| AppKit `NSTextInputClient` protocol bridge | `ae-appkit/appkit_bridge.c`, `ffi.blood`, `platform.blood`, `lib.blood`, `package.blood` | `attributedSubstringForProposedRange:actualRange:` now builds an `NSAttributedString` over the clamped UTF-16 slice of the marked-text buffer (returning the clamped actual range or `NSNotFound`); `firstRectForCharacterRange:actualRange:` converts the caret line box through `convertRect:toView:` and `NSWindow convertRectToScreen:` with a frame fallback instead of frame arithmetic. Added the `ae_appkit_text_input_interpret_key` C bridge/FFI (`interpretKeyEvents:` on the content view) and routed consumed key-down events through it while an input method has marked text active, draining resulting callbacks. Added pure `TextInputSubstring`, `text_input_substring_for_proposed_range`, `text_input_view_rect`, `text_input_screen_rect`, and `text_input_should_interpret_consumed_key` models with tests. |
+| WebDriver profile storage runtime | `webdriver.blood` | `ShellWebDriverBackend` now binds an optional `ae.runtime.WebStorageRuntime` into every rehydrated `Embed` session (`open_embed` and `load_html_document`) before URL-base/storage context setup. The listener binds the durable profile partition runtime and native window bounds to sessions after creation; `capture_state`/restore skip `localStorage`/`sessionStorage` globals so rehydration never overwrites the live `Storage` object with a plain object. Added a test proving `localStorage.setItem` persists across separate requests and across a `sync_storage()`/partition reopen restart. |
+| WebDriver `set_window_rect` bounds model | `webdriver.blood`, `ae-appkit/appkit_bridge.c`, `ffi.blood`, `platform.blood`, `lib.blood` | Backends can bind native window/screen bounds (`bind_window_bounds`) used by maximize/fullscreen when no per-call override is supplied; added a test covering `set_window_rect` restoring the normal state with the requested live rect and subsequent minimize/fullscreen transitions. Added `Window.set_frame` (`setFrame:display:`) through a new `ae_appkit_send_void_rect_bool` C/FFI shape for live native resizing. |
+| Retained doc-space scroll-only reuse | `viewport_renderer.blood`, `window_ui.blood` | Added `CachedViewport.try_present_scroll_only`: translates retained lowered units by the quantized scroll delta, blits previous viewport pixels, and rasterizes only newly exposed strips without rebuilding styles/layout/paint, returning `.None` for fixed/sticky, unbounded, invalid, or resized caches. `window_try_retained_frame` probes the document outer HTML hash, canvas revision, animations, tab, and size; unchanged non-animated non-fixed/sticky scroll frames reuse the retained scene. |
+| Ported viewport/renderer tests | `viewport_renderer.blood` | Added pixel-parity tests for retained document scroll-only reuse at 1x and 2x (including horizontal/vertical/quantized scroll round-trips), propagated underline, repeated underline across scroll/repaint for all text-decoration styles and wrappers, sticky containing-block bounds across scrolls, and backdrop-filter overlay parity. |
+
+### Test count after T266
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes; Rust `ae-appkit`: **15**.
+- Blood `ae-shell`: **167** active tests, all passing (160 preserved + 7 new
+  shell tests: WebDriver storage 1, WebDriver set window rect 1, retained
+  scroll-only reuse 1, propagated underline 1, repeated underline 1, sticky
+  containing block 1, backdrop overlay 1). Blood `ae-appkit`: **21** active
+  tests, all passing (19 preserved + 2 new attributed-substring/first-rect
+  model tests). `blood test crates/ae-shell crates/ae-appkit --timeout 180`
+  reports 188 picked / 188 passed / 0 failed.
+- Rust vs Blood test attribute gap: shell 223 vs 167 (56 remaining, mostly
+  live WindowServer/integration tests), appkit 15 vs 21 (Blood exceeds).
+
+### Remaining gaps after T266
+
+- **AppKit native IME**: `attributedSubstringForProposedRange` serves the
+  marked-text buffer only (not surrounding document text); `firstRect` caret
+  x/width still approximates the first line box without glyph advances; only
+  key-down events during active marked composition are routed through
+  `interpretKeyEvents:`, while plain consumed keys are still handled by the
+  shell to avoid duplicate edits. No live WindowServer/system-IME smoke test.
+- **WebDriver live window/storage**: `set_window_rect` updates the backend's
+  rect/bounds state and `Window.set_frame` exists, but the listener does not
+  retain a live `NSWindow` across requests, so no OS window is resized live;
+  the durable profile persists the shared Web Storage runtime snapshot and
+  shell JSON snapshot, not IndexedDB beyond that snapshot.
+- **Retained renderer**: scroll-only reuse is guarded by outer-HTML hash,
+  canvas revision, tab/size, no tracked animations, and no fixed/sticky
+  overlays; shadow DOM/CSSOM state not reflected in outer HTML could still
+  require a full commit; arbitrary-content dirty rects are not tile-chunk
+  hashed into the sprite/backdrop compositor (sprite path remains the
+  conservative opaque solid-rect subset). Sticky containing-block parity is
+  covered by the shared layout engine tests above but complex nested scroll
+  containers remain unverified.
+- **Upstream test parity**: remaining 56 `ae-shell` test attributes are mostly
+  live WindowServer smoke, external-server/network sessions, large-payload
+  stress, and full ViewportRenderer integration tests (keyframes, image
+  cache eviction, sprite foreground overlays, hit-test live compositor, etc.).
+- **Linux Wayland native smoke** remains platform-gated/unported.
