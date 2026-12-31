@@ -17,17 +17,21 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (5685 passed, 6 transient failures that all
-  passed individually on rerun, 47 skipped at the recorded macOS snapshot on
-  current main through T210; active T211–T215 pending) verify the ported API
+- `blood check` and `blood test` (6149 passed, 0 failed, 80 skipped at the
+  recorded macOS snapshot on current main through T243) verify the ported API
   surface and ported test suite. The
   last full live x86_64 Ubuntu 24.04 run was at a pre-wave commit (before
-  T207/T188 and T149–T210) and reported 4,542 passed / 0 failed / 37
-  macOS-only skips / 0 refused; no full Linux run was repeated for this wave.
-  `blood test fuzz --fuzz 8` runs 36 seeded fuzz targets for 8 cases each and
-  skips 95 non-seeded tests; it is a local determinism/totality check, not a
+  T207/T188 and T149–T243) and reported 4,542 passed / 0 failed / 37
+  macOS-only skips / 0 refused; no full Linux run was repeated across this
+  wave (fresh Linux Docker arm64 verification is planned after this docs
+  snapshot and will be recorded in
+  [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)).
+  `blood test fuzz --fuzz 8` runs 88 seeded fuzz targets for 8 cases each and
+  skips 174 non-seeded tests; it is a local determinism/totality check, not a
   coverage-guided fuzzing campaign. None of these are a security audit or full
-  conformance run. Test fixtures are curated slices and embedded corpora, not
+  conformance run. Test262 tier0 1,328/1,328 in the 9-suite CI scope and WPT
+  677/678 in the four css suites are recorded conformance evidence, not
+  complete corpora; test fixtures are curated slices and embedded corpora, not
   complete WPT/Test262 runs.
 - The Rust reference's proof artifacts (Verus/Kani models, SMT checks, Miri
   runs, fuzzing) did not certify Blood Engine. `ae-gc` and `ae-url` mirror some
@@ -73,7 +77,9 @@ architecture, not a certified implementation.
   No-Vary-Search, byte ranges/206 partial cache, 304 revalidation, and a
   polled `NetworkService`/H2 pool; T190 added SVCB/HTTPS DNS/Happy Eyeballs
   v3, H3 SETTINGS validation, 64 KiB HTTP/1.1 header lines, MIME/CSP/CORS
-  fixes. These remain **unaudited** and loopback-only. However
+  fixes; T215 added stale-if-error fallback, bounded SWR drain/telemetry,
+  disk index SHA-256 digests, and partial persistence; T228 added Brotli
+  `Content-Encoding: br`. These remain **unaudited** and loopback-only. However
   the crypto/TLS stack is **unaudited**, external interop evidence is limited
   to those loopback TLS 1.3/HTTP/1.1 probes (no external QUIC/HTTP/3/DNS
   interop), and it has the specific gaps in
@@ -178,7 +184,10 @@ architecture, not a certified implementation.
   prompts. Only the isolated temporary-keychain fixture path was live-verified
   on macOS in a standalone copy outside the repository; the default
   login-keychain path is unverified, non-macOS builds are stubs, and the
-  workspace does not grant `allow_ffi` on `ae-net` edges by default.
+  workspace does not grant `allow_ffi` on `ae-net` edges by default. SWR
+  refreshes are deterministic and polled (no autonomous background thread;
+  failed refreshes are counted but not automatically retried/backed off), and
+  stale-if-error fallback does not cover range requests.
 - **WebAuthn is a software test authenticator.** It is an in-process ceremony
   state machine with P-256 ES256 signatures; it does not open a platform
   dialog, speak CTAP, or emit a CBOR attestation object, and must not be treated
@@ -323,7 +332,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (264 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (277 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
@@ -370,11 +379,16 @@ Blood source has no `unsafe`, but native calls and C code exist:
   Array `map`; T183/T192 add XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/
   Performance/MessageChannel/requestIdleCallback/FontFace, DOM XPath/
   XSLTProcessor, HTML extras, rejection events, and in-memory IndexedDB JS
-  bindings. Curated WPT DOM fixtures report 20 PASS / 3 deliberate FAIL /
-  0 UNSUPPORTED (deliberate failure-reporting fixtures).
+  bindings. T214/T229 add clamped scroll state, scroll methods/events/
+  scrollIntoView and persisted offsets; T237 closes the 9-suite Test262 CI
+  tier0 scope (1,328/1,328) via exception routing/var env/BigInt/arguments/
+  Array.from/descriptors/resizable views. Curated WPT DOM fixtures report 20
+  PASS / 3 deliberate FAIL / 0 UNSUPPORTED (deliberate failure-reporting
+  fixtures).
   Remaining gaps include: without a handler, layout reads keep host-bound
   samples or empty defaults; same-evaluation mutation-then-layout reads observe
-  the pre-evaluation snapshot; `Element.animate`/`listStyleImage` animated
+  the pre-evaluation snapshot; smooth scroll/scrollend/scrollbar painting are
+  absent; `Element.animate`/`listStyleImage` animated
   computed styles keep the VM fallback; `document.fonts.check` lacks
   glyph-coverage shaping; pseudo-element CSSOM only `::before`/`::after`;
   Workers are single-threaded cooperative in-process realms (no OS threads);
@@ -385,7 +399,8 @@ Blood source has no `unsafe`, but native calls and C code exist:
   exotic stream edges, deterministic per-realm crypto randomness and
   storage-limited RSA key parameters, deterministic English/Western Intl/
   Temporal subset with legacy accessor leniency, metadata-only JIT/GC hooks,
-  and ShadowRealm host `$262` source-phase hooks outside `importValue`. Do not
+  ShadowRealm host `$262` source-phase hooks outside `importValue`, and
+  Test262 tiers 1–3/full corpus unmeasured. Do not
   rely on incomplete features for isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
   treated as executing trusted/controlled test scripts. There is no moving-GC/
@@ -419,7 +434,9 @@ Blood source has no `unsafe`, but native calls and C code exist:
   silent software fallback (typed `BackendUnavailable` off Linux/missing
   `libvulkan.so.1`). T141 live lavapipe compute probes passed on x86_64
   Ubuntu 24.04 and native aarch64 Docker (no physical GPU, non-coherent paths
-  untested, many live Linux features unverified); graphics/texture/render-pass
+  untested, many live Linux features unverified); T235/T238 add the R20a GPU
+  raster core and `ae-raster` wiring with live macOS Metal tests (Linux not
+  re-run after T207/T188/T235/T238). HAL graphics/texture/render-pass
   operations return typed milestone errors matching Rust. The pure-Blood
   `software.blood` core is retained only as a helper module.
 - Clean-room parsers/codecs (`ae-html`, `ae-css`, `ae-xml`, `ae-url`,
@@ -427,13 +444,15 @@ Blood source has no `unsafe`, but native calls and C code exist:
   written to be total and bounds-checked with explicit size limits (for example
   `MAX_IMAGE_BYTES` 64 MiB, `MAX_PDF_BYTES` 8 MiB, decompressed stream caps,
   HTML/XML nesting limits), and `fuzz` mirrors totality/invariant checks across
-  36 seeded targets (including codec/BMP-ICO-CMYK-gainmap/WOFF-COLRv1/encoding/
-  XML/regex-linear/linear-engine/shader/TLS-X.509/TLS-CT-CRLite-ECH/QUIC-H3/
-  selector/HTTP1-H2/MIME/PDF-extract-filter-render/WebIDL/IDL/Exif/COLR-CPAL/
-  proxy/DNS/OCSP-CRL/IPC-v6/extensions/storage-IDB-wire/shape coverage). They
+  88 seeded targets and 262 tests (including codec/BMP-ICO-CMYK-gainmap/WOFF-
+  COLRv1/encoding/XML/regex-linear/linear-engine/shader/TLS-X.509/TLS-CT-CRLite-
+  ECH/QUIC-H3/selector/HTTP1-H2/MIME/PDF-extract-filter-render/WebIDL/IDL/Exif/
+  COLR-CPAL/proxy/DNS/OCSP-CRL/IPC-v6/extensions/storage-IDB-wire/shape/
+  WebDriver coverage). They
   have not been independently audited and the Blood `fuzz` package is not a
   coverage-guided fuzzing campaign. Malformed input is processed at your own
-  risk. T210 added a full clean-room RFC 7932 Brotli decoder (unaudited);
+  risk. T210 added a full clean-room RFC 7932 Brotli decoder (unaudited; wired
+  to HTTP br/WOFF2 in T228);
   `ae-pdf` now decodes image XObjects/inline images and renders display lists/
   vector shadings in software — these are additional untrusted-input parsers
   and are not independently audited.

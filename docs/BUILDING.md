@@ -12,12 +12,15 @@ Rust build instructions separate.
 - **Blood 0.0.26** (pinned in [`../workspace.blood`](../workspace.blood) as
   `toolchain: "0.0.26"`).
 - A POSIX shell and macOS or Linux host. The primary recorded verification
-  snapshot is from **macOS arm64** (Darwin) on current main through T210
-  (active T211–T215 pending). The last full live **x86_64 Ubuntu 24.04** run
-  was at a pre-wave commit (before T207/T188 and T149–T210) and recorded
+  snapshot is from **macOS arm64** (Darwin) on current main through T243. The
+  last full live **x86_64 Ubuntu 24.04** run
+  was at a pre-wave commit (before T207/T188 and T149–T243) and recorded
   4,542 passed / 0 failed / 37 macOS-only skips / 0 refused, with live lavapipe
   Vulkan compute and aarch64 seccomp/Landlock probes. No full Linux run was
-  repeated for the T149–T210 wave; many live Linux features remain unverified.
+  repeated across the T149–T243 wave; fresh Linux Docker arm64 verification is
+  planned after this docs snapshot and will be recorded in
+  [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md). Many live Linux features
+  remain unverified.
   The `ae-appkit` live window path and the native `ae-gpu` Metal backend are
   macOS-only.
 - No network access or corpus provisioning is needed for the Blood workspace:
@@ -77,22 +80,21 @@ blood test fuzz --fuzz 8
 blood lint
 ```
 
-Expected results for the recorded 0.0.26 snapshot:
+Expected results for the recorded 0.0.26 snapshot (current main through T243):
 
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test` | `5685 passed, 6 transient failed, 0 refused, 47 skipped` (`picked=5691 executed=5691 passed=5685 failed=6 skipped=47 refused=0`; all 6 failing cases were 30 s timeouts/network assertions under concurrent host load and passed individually on rerun; a second full run repeated 6 transient failures with all affected tests passing individually) |
-| `blood test fuzz --fuzz 8` | picked=36 executed=36 passed=36 failed=0 skipped=95 refused=0 — 36 seeded targets × 8 cases; 95 non-seeded tests skipped in fuzz mode |
-| `blood lint` | Exit 1 with 0 errors, 129 warnings, 1,518 advice (1,647 findings; not a build failure) |
+| `blood test --timeout 180` | `6149 passed, 0 failed, 0 refused, 80 skipped` (`picked=6149 executed=6149 passed=6149 failed=0 skipped=80 refused=0`; 79 `@skip` declarations plus the Linux-only Vulkan test skipped on macOS) |
+| `blood test fuzz --fuzz 8` | picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0 — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
+| `blood lint` | Exit 1 with 0 errors, 183 warnings, 1,873 advice (2,056 findings; not a build failure) |
 
-The 47 macOS skips are documented platform/upstream `@skip`
-declarations: 30 `ae-page` skipped declarations (29 dependency gaps including WOFF2 pending
-page wiring to the T210 Brotli decoder, plus the manual golden helper), 10 `ae-shell-headless` skipped declarations
-(manual `regenerate_goldens` plus 9 80d dependency gaps), 2 `ae-storage-kv`
-upstream heavy gates, 2 render-tree timing harnesses, the style WPT
-relative-specificity residual, the Linux-only live Vulkan test, and 1
-`ae-testing` R03 renderer `scrollTop` skip
+The 80 macOS skips are documented platform/upstream `@skip` declarations: 58
+`ae-shell-headless` skipped declarations (57 documented 80d dependency blockers
+plus the manual golden helper), 16 `ae-page` skipped declarations (15 dependency
+gaps plus the manual golden helper), 2 `ae-storage-kv` upstream heavy gates, 2
+`ae-render-tree` timing harnesses, 1 `ae-style` WPT relative-specificity
+residual, and the Linux-only live Vulkan test
 (`ae.gpu.live linux vulkan portable device computes via wgsl spirv`) skipped on
 macOS because it requires Linux (and the macOS-only `@target(os: "macos")`
 tests skipped on Linux). See [TESTING.md](TESTING.md) for scoped commands, fuzz
@@ -107,8 +109,8 @@ blood-engine/
 ├── crates/<ae-*>/package.blood
 ├── crates/<ae-*>/*.blood
 ├── crates/<ae-*>/testdata/       # where a package vendors fixtures
-├── crates/<ae-*>/PORT_STATUS.md  # 48 packages with adaptation notes
-├── fuzz/package.blood            # 36 seeded targets, 131 tests
+├── crates/<ae-*>/PORT_STATUS.md  # 52 packages with adaptation notes
+├── fuzz/package.blood            # 88 seeded targets, 262 tests, 82 seed files
 ├── xtask/package.blood
 ├── bindings/package.blood
 ├── devtools-ui/package.blood
@@ -241,7 +243,8 @@ blood build ae.shell.main -o ae-shell
 ./ae-shell eval "1+2"                        # prints 3
 ./ae-shell replay --surface headless --ipc-worker
 
-# C ABI library artifacts (exported aux_engine_abi_version and aux_engine_eval)
+# C ABI library artifacts (exported aux_engine_abi_version and aux_engine_eval;
+# T224 also exports aux_engine_contract_version/aux_engine_host_roundtrip)
 blood build ae.embed.ffi --emit cdylib --emit-header aux_engine.h -o libaux_engine.dylib
 blood build ae.embed.ffi --emit staticlib -o libaux_engine.a
 ```
@@ -256,9 +259,11 @@ blood build ae.embed.ffi --emit staticlib -o libaux_engine.a
 - **`ae-shell`** now declares `entry: "ae.shell.main"` and can be built directly;
   its `main`/tests provide `AppKitFfi`, `KernelSandbox`, `MetalFfi`, and
   `VulkanFfi` as required.
-- **`ae.embed.ffi`** exposes `aux_engine_abi_version` and `aux_engine_eval` in
+- **`ae.embed.ffi`** exposes `aux_engine_abi_version` and `aux_engine_eval`
+  (plus T224 `aux_engine_contract_version`/`aux_engine_host_roundtrip`) in
   both `cdylib` and `staticlib` outputs; the generated header spells the
-  `out_len` pointer as `uint64_t *` (see [PARITY.md](PARITY.md#platform-ffi-and-process-isolation)).
+  `out_len` pointer as `uint64_t *` and does not yet declare the T224 exports
+  (see [PARITY.md](PARITY.md#platform-ffi-and-process-isolation)).
 
 ### What about `xtask`?
 
@@ -278,11 +283,11 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
-  1,647 findings (129 warnings, 1,518 advice) measured on current main through
-  T210; exit 1 on findings is Blood's lint behavior; see
+  2,056 findings (183 warnings, 1,873 advice) measured on current main through
+  T243; exit 1 on findings is Blood's lint behavior; see
   [TESTING.md](TESTING.md#lint-status). Tests and checks are not blocked by
   this. Mechanical `needless_clone`/`unmarked_copy`/`shadowed_param` debt grew
-  with the 80d parity wave and is deferred for focused cleanup.
+  with the parity wave and is deferred for focused cleanup.
 - **`blood test` cache counts** — a clean store executes all tests; a warm store
   may report fewer executed and a `cached` count. Passed/failed/skipped totals
   are consistent.
@@ -302,10 +307,12 @@ the Blood Engine verification runner and does not build Blood packages. Use
   cross-compiled for Linux x86_64/aarch64 and was live-verified for compute on
   lavapipe in T138/T141 (x86_64 Ubuntu 24.04 in-tree test returning
   `[7, 11, 17, 27]`; native aarch64 Docker probe returning 42); Linux was not
-  re-run after T207/T188. T188 added live macOS Metal IOSurface shared surfaces
-  and `MTLSharedEvent` timeline fences (`metal_bridge.c`, 2,462 lines). No
+  re-run after T207/T188/T235/T238. T188 added live macOS Metal IOSurface
+  shared surfaces and `MTLSharedEvent` timeline fences (`metal_bridge.c`, 2,462
+  lines); T235/T238 added the R20a GPU raster core and `ae-raster` wiring with
+  live macOS Metal parity tests. No
   physical GPU was exercised, non-coherent memory paths were not forced, many
-  live Linux features remain unverified, and graphics/texture/render-pass
+  live Linux features remain unverified, and HAL graphics/texture/render-pass
   entries remain typed milestone errors. Callers
   provide `ae.gpu.VulkanFfi` at the root and grant `allow_ffi: true`. Portable
   `Device` on Vulkan routes to native `VulkanDevice` on every host with no

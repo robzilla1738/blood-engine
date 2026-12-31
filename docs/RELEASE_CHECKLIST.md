@@ -38,22 +38,25 @@ Run the full sequence and record exact outputs:
       and `refused`; expected failed/refused are 0 and the only skips are the
       documented platform/upstream `@skip` declarations listed in
       [TESTING.md](TESTING.md#intentionaldocument-gaps-skips)
-      (current snapshot: 47 skips including 30 `ae-page` skipped
-      declarations (29 dependency gaps + manual golden helper), 10 `ae-shell-headless` skipped declarations, and 2 upstream
-      `ae-storage-kv` heavy gates).
-- [ ] `blood test fuzz --fuzz 8` — 36 seeded targets × 8 cases with 95
+      (current snapshot: 80 skips on macOS = 58 `ae-shell-headless` skipped
+      declarations, 16 `ae-page` skipped declarations, 2 upstream
+      `ae-storage-kv` heavy gates, 2 `ae-render-tree` timing harnesses, 1
+      `ae-style` WPT skip, and the Linux-only `ae-gpu` Vulkan test).
+- [ ] `blood test fuzz --fuzz 8` — 88 seeded targets × 8 cases with 174
       non-seeded tests skipped in fuzz mode; see
       [`../fuzz/README.md`](../fuzz/README.md) and
       [TESTING.md](TESTING.md#fuzz-targets).
 - [ ] `blood lint --json` — record `count`, `errors`, `warnings`, and `advice`.
       Exit status 1 with `errors=0` is the current expected state (current
-      snapshot: 1,647 findings — 129 warnings, 1,518 advice from the 80d parity
+      snapshot: 2,056 findings — 183 warnings, 1,873 advice from the parity
       wave; no lint config disables); any lint error blocks release.
 - [ ] Record the current Linux evidence (last full live x86_64 Ubuntu 24.04 run
       was 4,542 passed / 37 macOS-only skips at a pre-wave commit; T141
-      lavapipe compute and T138 aarch64 seccomp/Landlock probes) alongside any
-      new Linux run, and keep macOS-only skips explicit (including the
-      Linux-only Vulkan test). Do not claim a Linux run for T149–T210 without
+      lavapipe compute and T138 aarch64 seccomp/Landlock probes; fresh Linux
+      Docker arm64 verification planned after the T243 docs snapshot and to be
+      recorded in [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)) alongside
+      any new Linux run, and keep macOS-only skips explicit (including the
+      Linux-only Vulkan test). Do not claim a Linux run for T149–T243 without
       actually running it.
 - [ ] For any changed package, also run the scoped check/test/lint commands in
       [TESTING.md](TESTING.md#verification-checklist).
@@ -71,7 +74,9 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
       prints `3` and `./ae-shell replay --surface headless --ipc-worker` runs.
 - [ ] `blood build ae.embed.ffi --emit cdylib --emit-header <header> -o <out>`
       and `blood build ae.embed.ffi --emit staticlib -o <out>` succeed and
-      export `aux_engine_abi_version`/`aux_engine_eval`.
+      export `aux_engine_abi_version`/`aux_engine_eval` (plus T224
+      `aux_engine_contract_version`/`aux_engine_host_roundtrip`); the generated
+      header does not yet declare the T224 exports and `ABI_VERSION` stays 1.
 - [ ] Confirm `blood build ae.shell.headless.main` is still rejected by the
       Blood 0.0.26 non-root `needs` binary-entry restriction and that
       `cli.headless.main` remains the supported headless CLI path.
@@ -92,9 +97,10 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
       gaps changed.
 - [ ] Confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 56 crates plus `xtask`,
       `bindings`, `devtools-ui`, `fuzz`, and `cli` (61 entries), and that the
-      `PORT_STATUS.md` count (48) and package test counts match source.
+      `PORT_STATUS.md` count (52) and package test counts match source.
 - [ ] Confirm no documentation links point at the retired directory name or old paths.
-- [ ] Confirm active T211–T215 notes are either marked pending or refreshed if those workers have merged.
+- [ ] Confirm no stale pending-worker notes remain (the T211–T243 wave is merged;
+      remaining gaps are documented per crate rather than as active workers).
 - [ ] Run the markdown link/anchor checker described in
       [TESTING.md](TESTING.md#documentation-links); all relative links and
       anchors must resolve.
@@ -106,9 +112,8 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
 
 - [ ] Update the `[0.1.0]` section and 80d9660b parity-wave entry in
       [`../CHANGELOG.md`](../CHANGELOG.md) with added capabilities, changed
-      gaps, and the verified snapshot. Refresh the snapshot again after active
-      T211–T215 land (and refresh the WPT/Test262 records in
-      [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)).
+      gaps, and the verified snapshot, and refresh the Test262/WPT records in
+      [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md).
 - [ ] Keep the experimental pre-alpha warning and [SECURITY.md](SECURITY.md)
       caveats accurate; do not describe the release as production software or
       browser-conformant.

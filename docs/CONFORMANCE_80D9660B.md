@@ -90,12 +90,13 @@ All under `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/par
 
 ---
 
-# 80d9660b parity-wave follow-up records (T161–T214)
+# 80d9660b parity-wave follow-up records (T161–T243)
 
-The T152 baseline above is preserved unchanged. The runs below record the
-follow-up fixes from the 80d9660b parity wave (T149–T210 merged on current
-main; active workers T211–T215 are pending and not part of these results). All
-runs used the same pinned read-only corpora (`/Users/robert/Code/aux-engine/.corpora/test262` and
+The T152 baseline above is preserved unchanged. The records below preserve the
+historical T161–T214 runs (labeled historical/provisional where later work
+superseded them); the **final T237 Test262 and T243 WPT records at the end of
+this file supersede the provisional notes**. All runs used the same pinned
+read-only corpora (`/Users/robert/Code/aux-engine/.corpora/test262` and
 `/Users/robert/Code/aux-engine/.corpora/wpt`), macOS arm64, Blood 0.0.26, and
 `--artifact-paths none` unless noted.
 
@@ -158,9 +159,8 @@ Notes and caveats:
   before merging T199's ICC rounding fix; combining both on main gives 320 pass
   with `t31-color-text-a.xht` skipped, and T214's pre-run on main ancestor
   `7c6859d55` (clean tree, receipt schema v2) recorded 321/321 with
-  `t31-color-text-a.xht` passing. T214 is still active (working on reftest
-  comparison/mismatch behavior); treat the 321/321 result as provisional until
-  the post-T211–T215 refresh.
+  `t31-color-text-a.xht` passing. T214's result was provisional at the time;
+  the final T243 run below records 321/321 for css-color.
 - **css-display remains 218/8 (226 total).** The 8 failures are 6 flex tests
   (`display-contents-dynamic-flex-002-{inline,none}`,
   `display-contents-dynamic-flex-003-{inline,none}`,
@@ -168,14 +168,17 @@ Notes and caveats:
   pixels with channel delta 255) blocked on the builtin NBSP font, plus 2
   run-in tests (`run-in/run-in-float-between-002.xht`,
   `run-in/run-in-replaced-001.xht`) that are upstream test-bug cases (Rust
-  fails `run-in-replaced-001.xht` on this host too). Active T212 is expected to
-  fix the flex/NBSP case; do not treat it as fixed in this snapshot.
+  fails `run-in-replaced-001.xht` on this host too). The T212/T243 work later
+  closed the flex/NBSP and float-between cases; the final T243 record below is
+  css-display 225/226 (only `run-in-replaced-001.xht` fails).
 - **css-shadow is 114/114 and css-nesting is 17/17** after T187/T202.
-- Current recorded WPT total is therefore **~669–670 pass / ~8 fail / 1 skip
-  of 678** depending on whether the T214 321/321 pre-run or the combined
-  T199+T202 320/1 result is used; the only known failures are the 8
-  css-display cases above. The 6 css-color and 2 css-shadow residual failures
-  recorded at T187 were closed by T199/T202.
+- Current recorded WPT total at that snapshot is therefore **~669–670 pass /
+  ~8 fail / 1 skip of 678** depending on whether the T214 321/321 pre-run or
+  the combined T199+T202 320/1 result is used; the only known failures at that
+  snapshot are the 8 css-display cases above. The 6 css-color and 2 css-shadow
+  residual failures recorded at T187 were closed by T199/T202. The final T243
+  record below supersedes this with **677/678** (css-color 321/321,
+  css-display 225/226, css-nesting 17/17, css-shadow 114/114).
 - Raw logs/JSON/receipts live under
   `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/parity-runs/`
   in `blood-wpt-fixed/`, `blood-wpt-t187/{before,after}/`,
@@ -193,27 +196,141 @@ Notes and caveats:
 - Later full-workspace runs from the parity wave recorded at T202
   (`blood-wpt-t202/full-test-after-rerun.log`): `picked=5525 ... passed=5525
   failed=0 skipped=46 refused=0` at that tree state. Current-main verification
-  after T203–T210 is recorded in [STATUS.md](STATUS.md) and
-  [TESTING.md](TESTING.md); active T211–T215 work is not included there or
-  here.
+  after T243 is recorded in [STATUS.md](STATUS.md) and
+  [TESTING.md](TESTING.md) and in the final record below.
 
-## Still-open 80d9660b areas after T149–T210
+## Still-open 80d9660b areas after T149–T210 (historical; superseded by final record below)
+
+This historical list described the gap at the T149–T210 snapshot. The final
+T237/T243 record below updates the Test262/WPT status and remaining gaps.
 
 This wave ported a substantial subset of `80d9660b`, not full parity. Remaining
 unported or incomplete areas include:
-- Test262/WPT semantic gaps above (tier1–3 JIT tiers emit 0 cases; 127 tier0
-  Test262 failures; 8 css-display WPT failures pending T212; full WPT suites
-  beyond css-color/display/nesting/shadow and Test262 beyond the 9-suite CI
-  scope are not run).
-- 92 new upstream `ae-shell-headless` tests (cssom_view 6,
+- Test262/WPT semantic gaps above at that snapshot (tier1–3 JIT tiers emitted
+  0 cases; 127 tier0 Test262 failures; 8 css-display WPT failures at T210, closed
+  to 1 by T243; full WPT suites beyond css-color/display/nesting/shadow and
+  Test262 beyond the 9-suite CI tier0 scope are not run). The final record
+  below supersedes the Test262 count with 1,328/1,328 tier0.
+- At T210, 92 new upstream `ae-shell-headless` tests (cssom_view 6,
   navigation_reliability 8, network_page 3, network_prefetch 6,
-  progressive_loading 7, svg_effects 46, svg_scopes 2, svg_smil 14) remain
-  unported; 10 shell-headless declarations are skipped gap rows.
-- `ae-page` has 30 skipped declarations (29 dependency gaps plus manual golden helper); `ae-storage-kv` has 2 skipped
-  heavy gates; `ae-gpu` Linux live re-verification was not re-run in T188;
-  `ae-testing` has 5 upstream test functions still in gaps; `ae-codegen`
-  assembler/CFG surfaces remain unported.
+  progressive_loading 7, svg_effects 46, svg_scopes 2, svg_smil 14) remained
+  unported and 10 shell-headless declarations were skipped gap rows; the final
+  T243 state is 14 unported upstream tests and 58 skipped declarations.
+- At T210, `ae-page` had 30 skipped declarations (29 dependency gaps plus manual
+  golden helper); the final T239/T243 state is 16 skipped declarations (15
+  dependency-gated tests plus manual golden helper). `ae-storage-kv` has 2
+  skipped heavy gates; `ae-gpu` Linux live re-verification was not re-run in
+  T188; `ae-testing` had 5 upstream test functions in gaps at that snapshot
+  (final: 4); `ae-codegen` assembler/CFG surfaces were unported at T210 and
+  closed by T218.
 - Full browser-conformance surfaces (complete WPT/Test262 corpora, SVG-in-image/
   SMIL, async NetworkService reactor in shell/embed, complete host trait
   retention, full Intl/Temporal, and browser-grade JS conformance) remain
-  open. Active workers T211–T215 are pending; refresh this page after they land.
+  open. See the final record below.
+
+---
+
+# Final post-T243 records (T237 Test262, T243 WPT)
+
+These records supersede the provisional T214/T210 notes above. They were
+recorded on 2026-12-30 (local; receipt timestamps 2026-12-31 UTC) on the same
+macOS arm64 host with pinned read-only corpora and Blood 0.0.26.
+
+## Test262 CI 9-suite scope (T237 final)
+
+Tree state: before receipt `engineSha` `b90ad3288896a97d3b275f807b95f6ec9945e6f0`
+(T235); after receipt `engineSha` `f41e1e4673abe946d724a07972c317b82768322b`
+(T237 commit, later merged as `661190d68`). Exact command scope: the 9 CI
+suites, `--tier 0 --jobs 3`, 1,328 cases total. All 9 suites finish `rc=0` with
+0 crashes, 0 harness errors, and no missing reports.
+
+| Suite | Cases | T161/before tier0 | T237/after tier0 | After failures |
+| --- | ---: | ---: | ---: | ---: |
+| arguments (`language/arguments-object`) | 263 | 204/263 | **263/263** | 0 |
+| while (`language/statements/while`) | 38 | 37/38 | **38/38** | 0 |
+| less-than (`language/expressions/less-than`) | 45 | 33/45 | **45/45** | 0 |
+| modulus (`language/expressions/modulus`) | 40 | 34/40 | **40/40** | 0 |
+| array-from (`built-ins/Array/from`) | 47 | 33/47 | **47/47** | 0 |
+| array-map (`built-ins/Array/prototype/map`) | 216 | 206/216 | **216/216** | 0 |
+| array-filter (`built-ins/Array/prototype/filter`) | 242 | 231/242 | **242/242** | 0 |
+| array-every (`built-ins/Array/prototype/every`) | 218 | 211/218 | **218/218** | 0 |
+| array-some (`built-ins/Array/prototype/some`) | 219 | 212/219 | **219/219** | 0 |
+| **Total** | **1328** | **1201/1328** | **1328/1328** | **0** |
+
+T237 fixes cover exception routing, `var` environment handling, BigInt,
+`arguments`, `Array.from`, property descriptors, resizable views, strict eval/
+EvalError, and the cross-realm hook. Evidence:
+`/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/parity-runs/blood-test262-t237/`
+with `before-{arguments,while,less-than,modulus,array-from,array-map,array-filter,array-every,array-some}.json`
+(+ `.log`/`.receipt.json`), matching `after-*` files, and `before-status.txt` /
+`after-status.txt` (`DONE`, rc=0 for every suite). Caveat: this is the 9-suite
+CI **tier0** scope only; tiers 1–3 and the full 54,117-file corpus were not
+re-run as part of this final record.
+
+## WPT css reftests (T243 final)
+
+Tree state: before receipt `engineSha`
+`6240166ea2fb5a9f8069782731f6168a4e9a7b8b` (T239 merge); after receipt
+`engineSha` `95a2ca7fa253bfbda335da1a8364da365d777ce5` (T243 fix commit, merged
+as `f5100bac9`). Exact WPT `css-color`, `css-display`, `css-nesting`, and
+`css-shadow` directories (678 tests total), `--artifact-paths none`.
+
+| Suite | Total | Before passed/failed | After passed/failed/errors/skipped | After failures |
+| --- | ---: | ---: | ---: | --- |
+| css-color | 321 | 319 / 2 | **321 / 0 / 0 / 0** | — |
+| css-display | 226 | 224 / 2 | **225 / 1 / 0 / 0** | `run-in/run-in-replaced-001.xht` |
+| css-nesting | 17 | 17 / 0 | **17 / 0 / 0 / 0** | — |
+| css-shadow | 114 | 112 / 2 | **114 / 0 / 0 / 0** | — |
+| **Total** | **678** | **672 / 6** | **677 / 1 / 0 / 0** | one upstream-inconsistent case |
+
+T243 fixes background shorthand defaults/tiling, CB direction margins, and
+jumped run-in floats; T243 also closed the T243-before residual failures
+`tagged-images-003.html`, `tagged-images-004.html` (css-color),
+`shadow-directionality-001/002.tentative.html` (css-shadow), and
+`run-in/run-in-float-between-002.xht` (css-display). The single remaining
+failure, `css-display/run-in/run-in-replaced-001.xht`, matches Rust `80d9660b`
+on this same host (Rust records 677/678; upstream test/reference text
+inconsistency). Total **677/678** matches Rust same-host. Evidence:
+`/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/parity-runs/blood-wpt-t243/`
+with `before/{css-color,css-display,css-nesting,css-shadow}.json` (+ `.log`,
+`.receipt.json`), matching `after/*`, and `probe/` single-test artifacts.
+
+## Top-sites gate and full workspace reconfirmation (T244 refresh)
+
+- **Top-sites synthetic 100-app gate** (`crates/ae-shell-headless`,
+  `top_100_web_apps_pass_end_to_end`): latest recorded Blood run remains 20
+  batch tests × 5 apps = **100/100 cases passing** (T152 baseline evidence
+  `blood/top_sites.log`; no changes in T237–T243 touched this gate, so it was
+  not rerun for the final record). The live-network
+  `evidence/compat-lab/corpus-100.json` compat lab remains **not run live**
+  (same distinction as the T152 baseline).
+- **Full workspace macOS run (current main through T243):** T244 recorded
+  `blood check` ok and `blood test --timeout 180` ->
+  `ok listed=0 picked=6149 executed=6149 passed=6149 failed=0 skipped=80 refused=0`;
+  `blood check` and `blood test fuzz --fuzz 8` ->
+  `picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0`;
+  `blood lint --json` -> `count=2056 errors=0 warnings=183 advice=1873`;
+  `blood run xtask -- status` -> 0 violations. See
+  [STATUS.md](STATUS.md) and [TESTING.md](TESTING.md).
+
+## Still-open 80d9660b areas after T243
+
+- Test262 beyond the recorded 9-suite CI tier0 scope (tiers 1–3 and full
+  corpus unmeasured/limited); WPT suites beyond css-color/display/nesting/
+  shadow not run; the one `run-in-replaced-001.xht` failure matches Rust
+  same-host.
+- 14 unported upstream `ae-shell-headless` tests (1 `network_page` dynamic
+  stylesheet/module/CSSOM, 6 `network_prefetch` module graph, 7
+  `progressive_loading` async reactor) and 57 skipped shell-headless blocker
+  declarations (plus the manual golden helper); `ae-page` 15 dependency skips (12 async/streaming fetch-host/reactor tests +
+  3 `ae-js-vm`/`ae-runtime` gaps); 4 upstream `ae-testing` memory/launch test
+  functions; 5 `ae-embed` JS persistence tests.
+- `ae-js-vm` semantic/arena gaps (same-evaluation layout reads, smooth scroll/
+  scrollend/scrollbar painting, real GC/JIT hooks, host trait retention,
+  cooperative Workers/host WebSocket, etc.), async NetworkService/fetch
+  streaming in shell/runtime/embed, `ae-net` service/reactor residuals, GPU
+  glyph-atlas upload caching and live Linux re-verification, and per-crate
+  limits in `PORT_STATUS.md`/`docs/PARITY.md`.
+- Fresh Linux Docker arm64 verification is planned after this docs snapshot and
+  will be appended here; the latest recorded full live Linux run remains the
+  pre-wave 4,542 passed / 37 skips run.

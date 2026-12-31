@@ -20,7 +20,7 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    API gains an FFI `needs` row (as `ae-gpu`'s portable `Device` did with
    `MetalFfi` and later `VulkanFfi`), also propagate `allow_ffi: true` to every
    workspace consumer and provide the services in their test/`main` roots. The
-   current tree has 1,280 `.blood` files (1,022,881 lines) across 56 crate
+   current tree has 1,447 `.blood` files (1,093,857 lines) across 56 crate
    packages and five ancillary packages (`xtask`, `bindings`, `devtools-ui`,
    `fuzz`, and `cli`).
 3. **Preserve public API and semantics.** Keep public type, constant, error
@@ -38,21 +38,21 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
 6. **Status must remain honest.** Update `PORT_STATUS.md`, [STATUS.md](STATUS.md),
    [PARITY.md](PARITY.md), [CRATE_MAP.md](CRATE_MAP.md), `README.md` counts,
    [CHANGELOG.md](../CHANGELOG.md), and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)
-   when behavior or gaps change. 48 packages currently carry `PORT_STATUS.md`
+   when behavior or gaps change. **52 packages currently carry `PORT_STATUS.md`**
    (`ae-a11y`, `ae-agent`, `ae-appkit`, `ae-audio`, `ae-codec`, `ae-codegen`,
-   `ae-compositor`, `ae-css`, `ae-devtools`, `ae-embed`, `ae-embed-ffi`,
-   `ae-encoding`, `ae-extensions`, `ae-gc`, `ae-gpu`, `ae-idl`, `ae-ipc`,
-   `ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`, `ae-js-vm`, `ae-kernel`,
-   `ae-layout`, `ae-net`, `ae-page`, `ae-paint`, `ae-pdf`, `ae-raster`,
-   `ae-regex`, `ae-renderer`, `ae-runtime`, `ae-sandbox`, `ae-shader`,
-   `ae-shell`, `ae-shell-headless`, `ae-specgen`, `ae-storage`,
-   `ae-storage-kv`, `ae-style`, `ae-testing`, `ae-text`, `ae-url`, `ae-wasm`,
-   `ae-webgpu`, `ae-webnn`, `ae-webrtc`, `ae-workers`, `ae-xslt`); packages
-   without one (`ae-base`, `ae-dom`, `ae-html`, `ae-jit-masm`, `ae-js-syntax`,
-   `ae-render-tree`, `ae-webidl`, `ae-xml`) record limits in source comments
-   and this documentation set. When a `PORT_STATUS.md` module map still describes a
-   closed gap or an older test count, refresh that file alongside the docs
-   rather than copying its stale snapshot forward.
+   `ae-compositor`, `ae-css`, `ae-devtools`, `ae-dom`, `ae-embed`,
+   `ae-embed-ffi`, `ae-encoding`, `ae-extensions`, `ae-gc`, `ae-gpu`,
+   `ae-html`, `ae-idl`, `ae-ipc`, `ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`,
+   `ae-js-vm`, `ae-kernel`, `ae-layout`, `ae-net`, `ae-page`, `ae-paint`,
+   `ae-pdf`, `ae-raster`, `ae-regex`, `ae-renderer`, `ae-runtime`,
+   `ae-sandbox`, `ae-shader`, `ae-shell`, `ae-shell-headless`, `ae-specgen`,
+   `ae-storage`, `ae-storage-kv`, `ae-style`, `ae-testing`, `ae-text`,
+   `ae-url`, `ae-wasm`, `ae-webgpu`, `ae-webidl`, `ae-webnn`, `ae-webrtc`,
+   `ae-workers`, `ae-xml`, `ae-xslt`); the four without one (`ae-base`,
+   `ae-jit-masm`, `ae-js-syntax`, `ae-render-tree`) record limits in source
+   comments and this documentation set. When a `PORT_STATUS.md` module map still
+   describes a closed gap or an older test count, refresh that file alongside
+   the docs rather than copying its stale snapshot forward.
 
 ## Step-by-step: porting a Rust module
 
@@ -224,12 +224,12 @@ the full current diagnostic list.
 ## Fuzz targets and parity corpora
 
 The `fuzz` package is a workspace member (`blood-engine/fuzz/`, namespace
-`fuzz`) with 131 tests and 36 seeded targets: the seven original Rust-mirrored
-fuzz targets (`css_parse`, `html_parse`, `ipc_schema_decode`, `js_parse`,
-`url_parse`, `wasm_decode`, `jit_diff`) plus 29 extended Blood-only parser/
-codec/network targets added through T180 round 4. It runs as part of the whole
-workspace suite and supports Blood's tape/fuzz mode (`blood test fuzz --fuzz 8`
-runs the 36 seeded targets and skips 95 non-seeded tests). See
+`fuzz`) with 262 tests and 88 seeded targets: all 62 upstream libFuzzer targets
+at `80d9660b` plus 26 Blood-only targets (`jit_diff` and 25 extended Blood-only
+parser/codec/network targets), with 82 upstream seed files across 42 target
+seed directories. It runs as part of the whole workspace suite and supports
+Blood's tape/fuzz mode (`blood test fuzz --fuzz 8` runs the 88 seeded targets
+and skips 174 non-seeded tests). See
 [`../fuzz/README.md`](../fuzz/README.md) for the Rust-target-to-Blood mapping
 and [TESTING.md](TESTING.md#fuzz-targets) for commands.
 
@@ -243,9 +243,10 @@ corpus, prefer committed/embedded fixtures over untracked `.corpora/` paths:
   `ae-testing` WPT DOM/WASM/selectors/idlharness/receipt-v2/replay corpus,
   `ae-shell-headless` pages, goldens, codec samples and generated Ahem-metric
   fonts, `ae-css` WPT CSS Syntax, `ae-encoding` html5lib + WPT encoding
-  slices, `ae-net` MIME-type slice, `ae-a11y` WPT a11y corpus rows, and
-  `ae-text` generated OpenType/CFF fixture fonts. `ae-url` also embeds the
-  WPT URLSearchParams rows; `ae-encoding` measures 3,889 WPT rows.
+  slices, `ae-net` MIME-type slice, `ae-a11y` WPT a11y corpus rows,
+  `ae-ipc-schema` generated/vest fixtures, and `ae-text` generated OpenType/
+  CFF fixture fonts. `ae-url` also embeds the WPT URLSearchParams rows;
+  `ae-encoding` measures 3,889 WPT rows.
 
 Document the exact corpus snapshot (Unicode/PSL/WPT revision or table source)
 in the generated `.blood` header or `testdata` note, and record any known
