@@ -169,3 +169,36 @@ This package is the Blood 0.0.26 edition of `crates/ae-renderer` (namespace
   request mapping remain as listed in the T252 section; socket `AttachRing`,
   `LoadDocumentShm`, and `AttachFonts` still fail closed without descriptor
   transport.
+
+## T262 real descriptor transport for v6 renderer socket commands
+
+- `RendererChannel.recv_raw_with_fd`/`recv_v6_with_fd` and
+  `KernelChannel.send_v6_with_fd` (ae-ipc `SCM_RIGHTS`) now back the renderer
+  v6 loop: `run_protocol`/`run_protocol_v6` read every frame with its attached
+  descriptor, close unexpected descriptors, and route descriptor commands
+  through `RendererState.dispatch_v6`.
+- `LoadDocumentShm` adopts the received POSIX shm descriptor read-only, maps
+  and reads `url_bytes + html_bytes`, decodes URL+HTML, and feeds the existing
+  real `LoadDocument` page/runtime pipeline.
+- `AttachFonts` adopts the brokered font descriptor, reads the announced bytes,
+  and materializes the frozen `AEFB` bundle through `attach_font_bundle`.
+- `AttachRing` adopts the writable descriptor, validates header+slot capacity,
+  stores the live `OsShmObject` beside the ring model, publishes damage frames
+  through the shared mapping (header+slot written via `mmap`), reads validated
+  headers from the mapping, and releases/closes descriptors on `DestroyView`
+  and clean shutdown. The in-tree socket test creates a real shm ring, sends it
+  via `SCM_RIGHTS`, loads a document + fonts over descriptors, and verifies the
+  kernel-side mapping observes the published frame header and pixels.
+- Tests: Blood `ae-renderer` = **25** active tests (24 prior + the descriptor
+  transport test) vs Rust `80d9660b` **11**. Verification:
+  `blood test crates/ae-renderer` 25/25, `blood check` ok,
+  `blood lint crates/ae-renderer` exit 0.
+
+Remaining renderer gaps after T262:
+- Kernel `RendererHandle.attach_ring`/`attach_font_bundle` still send plain
+  v6 frames without attached descriptors, so a live kernel-to-child renderer
+  still gets `RingFailed`/missing-descriptor until `PeerLink` grows a
+  descriptor-bearing send path.
+- `BulkCommand` shared-memory sealing/open and `FrameRelease` ring accounting
+  remain unported; `LoadDocumentShm`/font descriptors do not yet reject
+  post-unlink/write-sealed objects beyond mapping checks.

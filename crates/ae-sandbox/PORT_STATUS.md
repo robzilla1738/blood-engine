@@ -115,3 +115,10 @@ unsandboxed self-test report.
   inheritance, sandbox profiles, and probes are unchanged.
 - Test count unchanged: Blood `ae-sandbox` = **30** active tests vs Rust
   reference **21** test attributes in the 80d9660b tree.
+
+## T262 FFI dependency wiring
+
+- `package.blood`: `Dep { name: "ae-ipc", allow_ffi: true }` is set because
+  `ae-ipc` now owns the POSIX shm/SCM_RIGHTS/process C bridge consumed by
+  dependent packages. No sandbox behavior or test count changed (30 active
+  tests vs Rust 21).

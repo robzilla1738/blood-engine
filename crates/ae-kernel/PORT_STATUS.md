@@ -349,3 +349,38 @@ into the live kernel lifecycle (no stubs, no `unsafe`, no Rust-tree edits):
   registry; `open_tab_with_databases` takes a broker borrowed from the
   caller and attaches it to the renderer process. `limit_databases`/
   `use_profile` are not forwarded from `BrowserKernel`.
+
+## T262 real OS storage child supervision
+
+- Added kernel-owned `os_bridge.c` + shareable `KernelPosixFfi` (same C ABI
+  boundary pattern as `ae-ipc`, unique `ae_kernel_*` symbols) so the kernel
+  package does not rely on FFI capability propagation beyond its direct
+  dependents.
+- `StorageProcessClient.spawn*` now forks a real OS child over an AF_UNIX
+  `socketpair`: the child opens the durable `ae.storage.StorageService` profile
+  and serves the framed `StorageServer` channel until EOF; the parent holds the
+  real OS pid. `child_pid` is the real pid (not the deterministic hash model).
+- `simulate_crash` sends real `SIGKILL` (`kill(pid, 9)`) and reaps with
+  `waitpid`; the next `call`/`idb_step` restart path forks a new child against
+  the same durable profile, closes the old channel, and updates
+  `restart_count`/`child_pid`. `shutdown`/`close` kills and reaps the child.
+- Tests: Blood `ae-kernel` = **47** active tests, all passing (including
+  spawned storage child pid/restart/crash recovery with durable data, plus all
+  prior scope/credit/IndexedDB channel tests) vs Rust `80d9660b` **51**.
+  Verification: `blood test crates/ae-kernel` 47/47, `blood check` ok,
+  `blood lint crates/ae-kernel` exit 0; C bridge compiles clean for macOS and
+  zig x86_64/aarch64 Linux.
+- Build wiring note: the kernel's own FFI block makes Blood require
+  `allow_ffi: true` on every direct dependent edge of `ae-kernel`
+  (`ae-shell`, `ae-testing`, `fuzz`) and on `ae-ipc` in the kernel package;
+  these manifest flags are the only edits outside the task's crate list.
+
+Remaining kernel storage gaps after T262:
+- The child is a forked copy of the kernel process, not a separately built
+  `ae-storage-proc` executable; there is no `execve`, seccomp/Landlock/Seatbelt
+  self-test in the child, no inherited IPC fd 3 handshake, and no
+  `SCM_RIGHTS` blob-pipe transfer.
+- `ae-embed`'s storage worker remains a dedicated OS thread model (see its
+  PORT_STATUS); the kernel's `StorageProcessClient` still uses one channel per
+  child without a concurrent renderer socket thread pool, and `ae-storage-proc`
+  binary/peer harness wiring remains absent.
