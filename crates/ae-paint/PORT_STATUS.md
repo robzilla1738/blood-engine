@@ -292,3 +292,16 @@ interaction (hit testing does not consume scroll offsets), the offset is applied
 through the transform property tree rather than a dedicated scroll property
 node, and nested scroll offsets are supplied only by the runtime's cloned
 document carrier attributes.
+
+## T231 SVG renderer completion pass (source target `80d9660b`)
+
+- Path fill coverage now uses `ae.raster.svg_surface_coverage_rows` (exact
+  signed-area analytic coverage over flattened geometry), replacing binary
+  pixel-center fill sampling.
+- Stroke coverage uses 4x4 subpixel coverage; joins remain approximated.
+- Added focused tests for marker-end placement, `feImage` local element
+  references, pattern tiling/clipping, analytic fill edge coverage, and
+  fractional stroke antialiasing. `ae-paint` SVG tests: 14 local tests.
+- Remaining paint gaps: `<text>` glyph outlines are still not rasterized by
+  the new surface renderer; `feTile` is pass-through; turbulence/lighting are
+  simplified; GPU SVG surfaces and upstream filter tiling caches are absent.

@@ -155,3 +155,22 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
 - `blood check` (workspace) — ok
 - `blood lint crates/ae-runtime` — advisory/warning suggestions only (mostly
   needless string-literal clones and minor style advice); no lint errors
+
+## T231 SVG vector and SMIL handler
+
+- Added `dom/svg_vector.blood`: copies inline `<svg>` subtrees containing
+  vector shapes (or SMIL animation) into `ae.layout.SvgNode` trees with
+  computed CSS presentation/transform properties and SMIL overrides, then
+  routes them through `collect_svg_node_draws_with_stats`. `<text>` subtrees
+  remain on the legacy text path. Legacy rect rendering now honors element
+  `opacity` alongside `fill-opacity`.
+- Added `dom/svg_smil.blood`: samples `<animate>`, `<set>`, and
+  `<animateTransform>` at the document SMIL timeline (`smil_sample_at`),
+  including from/to/by/values, numeric/color/transform interpolation, additive
+  transform stacking, freeze/remove, and `has_pending_smil_work` /
+  `smil_sample_changed_since` timeline queries; `svg_smil_tests.blood` adds 4
+  sampler tests.
+- Remaining SMIL gaps: syncbase/event begin values, keyTimes/keySplines,
+  repeat/durEnd, animateMotion, and layout-tree root width/height projection
+  (`dom/layout_tree.blood` is owned by T229, deliberately untouched); SMIL
+  overrides are not yet applied to the legacy text path.
