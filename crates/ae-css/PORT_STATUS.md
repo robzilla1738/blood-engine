@@ -64,9 +64,10 @@ Gaps / cross-crate wiring:
 
 - `ae-paint` still consumes the old raw token filter path; the typed
   `FilterFunction`/`ResolvedFilter` list is not yet wired there (T181 owns paint).
-- `ae-css` `values.rs` viewport/`ch` absolutization helpers
-  (`is_viewport_relative`, `absolutize_viewport`, `contains_ch`, `absolutize_ch`)
-  were not ported; layout/text unit resolution (T181) owns their consumers.
+- `ae-css` `values.rs` viewport/`ch` absolutization helpers:
+  `contains_ch`/`absolutize_ch` were ported in T208; `is_viewport_relative` and
+  `absolutize_viewport` (for `LengthPercentage` and `CalcExpr`) were ported in
+  T219. Consumers in layout/text remain cross-crate.
 - `@font-palette-values` / `font-variation-settings` descriptors are parsed but not
   yet consumed by runtime font matching/paint.
 - CSS anchor `WritingMode::SidewaysRl/SidewaysLr` is not ported in `ae-style` yet
@@ -83,5 +84,20 @@ Gaps / cross-crate wiring:
   `#[test]` declarations at `80d9660b`).
 - Remaining `ae-css` gaps: the extended font-display/unicode-range helpers are
   consumed by `ae-text`/runtime font loading (outside this wave's crate set);
-  `is_viewport_relative` / `absolutize_viewport` remain unported because layout
-  already resolves viewport units through `ValueContext`.
+  `is_viewport_relative` / `absolutize_viewport` were ported in T219.
+
+
+## T219 additions (source target `80d9660b`)
+
+- `values.blood`: ported `LengthUnit.is_viewport_relative`,
+  `LengthPercentage.absolutize_viewport`, and `CalcExpr.absolutize_viewport`
+  (rewrites nested viewport-percentage leaves inside `calc()`/`min()`/`max()` to
+  CSS `px`). Added `values absolutizes_viewport_leaves_inside_calc_expressions`.
+- `shape.blood`: confirmed the upstream vertical/sideways writing-mode
+  `transpose_shape_outside` / corner-radius fixes and
+  `transposes_shape_geometry_and_corner_radii_between_axes` test were already in
+  place from earlier porting; no further `shape.blood` changes were needed.
+- `ae-css` local tests: 336 passed, 0 failed (upstream `crates/ae-css` has 331
+  `#[test]` declarations at `80d9660b`; the extra tests are Blood-side shape/
+  grammar coverage). Remaining `ae-css` gaps are unchanged: font-display/
+  unicode-range consumers and layout/runtime consumption of values helpers.
