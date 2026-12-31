@@ -276,6 +276,14 @@ pub struct Interp {
     pub strict_depth: u32
     /// Active nested `call_user` frames on the native stack.
     pub call_depth: u64
+    /// Loop-OSR state moved into the interpreter for evaluation.
+    pub jit: JitState
+    /// Guarded Tier 1 regions installed for the current evaluation epoch.
+    pub region_runtime: RegionRuntime
+    /// Cooperative cancellation latch consumed at interpreter safe points.
+    pub interrupt_requested: bool
+    /// Optional host predicate polled at interpreter safe points.
+    pub interrupt_hook: Option<fn() -> bool>
     pub symbols: Vec<Option<str>>
     pub symbol_registry: Map<str, u32>
     pub well_known_symbols: Map<str, u32>
@@ -514,6 +522,10 @@ pub fn Interp.new() -> Result<Interp, VmError> {
         steps: 0
         strict_depth: 0
         call_depth: 0
+        jit: JitState.new()
+        region_runtime: RegionRuntime.new()
+        interrupt_requested: false
+        interrupt_hook: .None
         symbols: Vec.new<Option<str>>()
         symbol_registry: Map.new<str, u32>()
         well_known_symbols: Map.new<str, u32>()
@@ -3888,6 +3900,14 @@ pub fn Interp.run_frame(mut vm: Interp, mut frame: CallFrame) -> JsValue fails {
             vm.suspended_strict = vm.strict_depth
             return JsValue.Undefined
         }
+        let interrupted = vm.interrupt_requested
+            || match vm.interrupt_hook {
+                .Some(poll) => poll(),
+                .None => false
+            }
+        if interrupted {
+            fail Fail.Host("interrupted")
+        }
         vm.steps += 1
         if vm.steps > vm.fuel {
             fail Fail.Host("instruction fuel exhausted")
@@ -3907,7 +3927,22 @@ pub fn Interp.run_frame(mut vm: Interp, mut frame: CallFrame) -> JsValue fails {
             }
             return vm.finish_return(mut frame, .Undefined)?
         }
+        if vm.region_runtime.regions.len() > 0 {
+            if vm.jit_try_region(mut frame)? {
+                continue
+            }
+        }
+        if vm.jit.active.len() > 0 {
+            if vm.osr_try_enter(mut frame)? {
+                continue
+            }
+        }
+        let op_pc = frame.pc
         let op = frame.code.ops[frame.pc.to_u64()]
+        let branch = match op {
+            .Jump { .. } | .JumpIf { .. } => true,
+            _ => false
+        }
         frame.pc += 1
         let outcome = vm.step_frame(mut frame, op) catch {
             Fail.Throw(err) => {
@@ -3917,7 +3952,14 @@ pub fn Interp.run_frame(mut vm: Interp, mut frame: CallFrame) -> JsValue fails {
             Fail.Host(message) => fail Fail.Host(message)
         }
         match outcome {
-            OpOutcome.Continue => {}
+            OpOutcome.Continue => {
+                if branch {
+                    let target = frame.pc
+                    if target != op_pc + 1 {
+                        vm.osr_after_jump(op_pc, target, frame.func_id)
+                    }
+                }
+            }
             OpOutcome.Return(value) => return value
         }
     }
@@ -5307,45 +5349,76 @@ pub fn Realm.install_dom_standalone(mut r: Realm) -> Result<(), VmError> {
 }
 
 /// Installs the loop-OSR body compiler used by later evaluations.
-///
-/// Blood 0.0.26 has no trait objects, so the trait bound records the
-/// compiler capability; the interpreter's arena tier keeps loops interpreted.
 pub fn Realm.set_loop_compiler<C: LoopCompiler>(mut r: Realm, compiler: C) {
-    let _ = compiler
-    r.jit_config.compiler_installed = true
-    r.jit_config.first_function = 0
+    let hook = compiler.hook()
+    r.interp.jit.set_hook(hook, 0)
+    r.jit_config = r.interp.jit.clone()
 }
 
 /// Installs a fresh compiler for code linked after this call.
 pub fn Realm.set_loop_compiler_for_new_scripts<C: LoopCompiler>(mut r: Realm, compiler: C) {
-    let _ = compiler
-    r.jit_config.compiler_installed = true
-    r.jit_config.first_function = r.interp.funcs.len()
+    let first = r.interp.funcs.len()
+    let hook = compiler.hook()
+    r.interp.jit.set_hook(hook, first)
+    r.jit_config = r.interp.jit.clone()
 }
 
 /// Removes the loop-OSR compiler and every compiled loop.
 pub fn Realm.clear_loop_compiler(mut r: Realm) {
-    r.jit_config.clear_compiler()
+    r.interp.jit.clear_compiler()
+    r.jit_config = r.interp.jit.clone()
 }
 
 /// Replaces the loop-OSR thresholds.
 pub fn Realm.set_osr_config(mut r: Realm, config: OsrConfig) {
-    r.jit_config.set_config(config)
+    r.interp.jit.set_config(config)
+    r.jit_config = r.interp.jit.clone()
 }
 
 /// Current loop-OSR thresholds.
 pub fn Realm.osr_config(r: Realm) -> OsrConfig {
-    r.jit_config.config()
+    r.interp.jit.config()
 }
 
 /// Everything the loop-OSR machinery observed so far.
 pub fn Realm.osr_report(r: Realm) -> OsrReport {
-    r.jit_config.report()
+    r.interp.jit.report()
 }
 
 /// Takes the loop-OSR report, leaving an empty one behind.
 pub fn Realm.take_osr_report(mut r: Realm) -> OsrReport {
-    r.jit_config.take_report()
+    let report = r.interp.jit.take_report()
+    r.jit_config = r.interp.jit.clone()
+    report
+}
+
+/// Latches cooperative cancellation; the interpreter stops at its next safe
+/// point with `VmError.Host("interrupted")`.
+pub fn Realm.request_interrupt(mut r: Realm) {
+    r.interp.interrupt_requested = true
+}
+
+/// Clears the cooperative cancellation latch before the next evaluation.
+pub fn Realm.clear_interrupt(mut r: Realm) {
+    r.interp.interrupt_requested = false
+}
+
+/// Whether the host cancellation latch is currently set.
+pub fn Realm.interrupt_requested(r: Realm) -> bool {
+    r.interp.interrupt_requested
+}
+
+/// Installs a host poll predicate consulted at every interpreter safe point.
+pub fn Realm.set_interrupt_hook(mut r: Realm, hook: Option<fn() -> bool>) {
+    r.interp.interrupt_hook = hook
+}
+
+/// Whether a host error is the cooperative interruption result.
+pub fn VmError.is_interrupted(error: VmError) -> bool {
+    match error {
+        .Host(message) => message == "interrupted",
+        _ => false
+    }
 }
 
 /// Drains `console` records captured by the interpreter.
@@ -5414,6 +5487,134 @@ pub fn Realm.eval(mut r: Realm, source: str) -> Result<EvalOutcome, VmError> {
     }
     let kind = r.interp.type_of(value)
     .Ok(EvalOutcome { value: outcome_value, type_of: kind })
+}
+
+/// Evaluates `source` with installed guarded Tier 1 regions and returns the
+/// exact Tier 0 completion plus honest per-region telemetry.
+pub fn Realm.eval_tier1_regions_report(
+    mut r: Realm,
+    source: str,
+    regions: Vec<RegionInstallation>,
+    options: Tier1Options,
+) -> Tier1Execution<Result<EvalOutcome, VmError>> {
+    let script = match ae.js.syntax.parse_script(source) {
+        .Ok(script) => script
+        .Err(err) => {
+            return Tier1Execution {
+                outcome: .Err(VmError.Syntax(std.text.show(err)))
+                bailouts: Vec.new<Bailout>()
+                entries: 0
+                completed: 0
+                regions: Vec.new<RegionExecutionReport>()
+                property_caches: Vec.new<PropertyCacheReport>()
+                max_frames: 0
+            }
+        }
+    }
+    let program = match ae.js.bytecode.compile_script(script) {
+        .Ok(program) => program
+        .Err(err) => {
+            return Tier1Execution {
+                outcome: .Err(VmError.Compile(std.text.show(err)))
+                bailouts: Vec.new<Bailout>()
+                entries: 0
+                completed: 0
+                regions: Vec.new<RegionExecutionReport>()
+                property_caches: Vec.new<PropertyCacheReport>()
+                max_frames: 0
+            }
+        }
+    }
+    let base = if r.interp.funcs.len() > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        r.interp.funcs.len().to_u32()
+    }
+    let installed = Vec.new<RegionInstallation>()
+    for i in 0..regions.len() {
+        let item = regions[i].clone()
+        let plan = item.plan.clone()
+        let rebased = rebase_region_plan(plan, base)
+        installed.push(RegionInstallation {
+            local_function: item.local_function
+            function_name: item.function_name.clone()
+            plan: rebased
+            code: item.code.clone()
+        })
+    }
+    r.interp.fuel = r.instruction_fuel
+    r.interp.steps = 0
+    r.interp.install_regions(installed, options)
+    let program_outcome: Result<JsValue, Fail> = try { r.interp.eval_program(program)? }
+    let outcome: Result<EvalOutcome, VmError> = match program_outcome {
+        .Ok(value) => {
+            match try { r.interp.drain_microtasks()? } {
+                .Ok(_) => {}
+                .Err(Fail.Throw(_)) => {}
+                .Err(Fail.Host(message)) => return finish_tier1_error(mut r, VmError.Host(message))
+            }
+            match try { r.interp.run_transport_tasks()? } {
+                .Ok(_) => {}
+                .Err(Fail.Throw(_)) => {}
+                .Err(Fail.Host(message)) => return finish_tier1_error(mut r, VmError.Host(message))
+            }
+            match try { r.interp.drain_microtasks()? } {
+                .Ok(_) => {}
+                .Err(Fail.Throw(_)) => {}
+                .Err(Fail.Host(message)) => return finish_tier1_error(mut r, VmError.Host(message))
+            }
+            let display: Result<str, Fail> = try { r.interp.display_for_outcome(value)? }
+            match display {
+                .Ok(text) => .Ok(EvalOutcome { value: text, type_of: r.interp.type_of(value) })
+                .Err(.Throw(err)) => .Err(r.interp.exception_to_vm(err))
+                .Err(.Host(message)) => .Err(VmError.Host(message))
+            }
+        }
+        .Err(.Throw(err)) => {
+            match try { r.interp.drain_microtasks()? } {
+                .Ok(_) => {}
+                .Err(Fail.Throw(_)) => {}
+                .Err(Fail.Host(message)) => return finish_tier1_error(mut r, VmError.Host(message))
+            }
+            .Err(r.interp.exception_to_vm(err))
+        }
+        .Err(.Host(message)) => .Err(VmError.Host(message))
+    }
+    let report = r.interp.take_region_report(move outcome)
+    r.jit_config = r.interp.jit.clone()
+    report
+}
+
+fn finish_tier1_error(
+    mut r: Realm,
+    move error: VmError,
+) -> Tier1Execution<Result<EvalOutcome, VmError>> {
+    let report = r.interp.take_region_report(Result.Err(error))
+    r.jit_config = r.interp.jit.clone()
+    report
+}
+
+fn rebase_region_plan(plan: Tier1Region, base: u32) -> Tier1Region {
+    let updated = plan.clone()
+    updated.function = std.u32.saturating_add(updated.function, base)
+    let guards = Vec.new<GuardSite>()
+    for i in 0..updated.guards.len() {
+        let site = updated.guards[i].clone()
+        let guard = match site.guard {
+            .Function { source, function } => Guard.Function {
+                source: source
+                function: std.u32.saturating_add(function, base)
+            },
+            other => other
+        }
+        guards.push(GuardSite {
+            pc: site.pc
+            guard: guard
+            slots: site.slots.clone()
+        })
+    }
+    updated.guards = guards
+    updated
 }
 
 /// Parse `source` as a module, then compile, link, and run it.
@@ -5739,6 +5940,7 @@ pub fn Realm.restore(mut r: Realm, snapshot: RealmSnapshot) -> Result<(), VmErro
     r.next_timer_id = saved.next_timer_id
     r.performance_origin_ms = saved.performance_origin_ms
     r.performance_elapsed_ms = saved.performance_elapsed_ms
+    r.jit_config = r.interp.jit.clone()
     .Ok(())
 }
 

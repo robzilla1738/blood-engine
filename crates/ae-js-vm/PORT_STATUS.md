@@ -491,3 +491,17 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 
 - `blood test crates/ae-js-vm -k "t192_indexeddb_lifecycle_indexes_cursors_and_rollback"` — passed.
 - Full T257 verification: `blood test crates/ae-embed crates/ae-storage crates/ae-storage-kv crates/ae-js-vm --timeout 180` — 507 picked / 507 passed / 0 failed / 2 skipped.
+
+## T261 VM JIT/OSR/interrupt hooks
+Guarded-region runtime (`jit_region.blood`) evaluates planner guards/safepoints,
+property caches, deferred stores/binding commits, attempts/disable/forced deopt,
+and records per-region entries/completions/typed bailouts/max-frame telemetry;
+`ae-jit` translates plans/reports and executes compiled regions. Interpreter
+loop-OSR hook compiles/invokes loops with real entries/iterations/refusals/deopts
+and script-tier compiler installation; cooperative VM interrupt latch/hook
+consumed at safe points (`VmError.Host("interrupted")`). Test262 selected suites:
+tier0 1328/1328, tier1 337/1328, tier2 1281/1328, tier3 883/1328 (emitted
+counts honest; no fabricated passes). Remaining: no native machine-code
+execution (safe emulator), deferred boundary plans dispatch through interpreter
+without entries, exotic/proxy/instanceof/equality guard bails, renderer/kernel
+shared atomic interrupt integration.
