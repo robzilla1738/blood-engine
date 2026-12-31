@@ -5,7 +5,7 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
 
 ## Status
 
-- **Tests:** 251 passing tests in `blood test crates/ae-text` (T228 adds 3 real WOFF2+Brotli fixture tests; T94 baseline
+- **Tests:** 252 passing tests in `blood test crates/ae-text` (T234 adds 1 callback-free compressed WOFF1 test; T228 adds 3 real WOFF2+Brotli fixture tests; T94 baseline
   had 178; T101 added fixed-point arithmetic/encoding/caret/FeatureLookups
   coverage, Khmer/Burmese dictionary tests, and a UTF-8 fuzz regression test;
   T121 added a handcrafted outline fixture for GDEF CaretValue format 2; T136
@@ -21,9 +21,10 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   cmap so `&nbsp;` shapes with the face's space advance instead of the
   missing-glyph em).
   Rust `crates/ae-text` has 158 `#[test]` functions at `80d9660b` (up from
-  130 at `47e5ce48`); Blood has 251 because it also carries Blood-only
+  130 at `47e5ce48`); Blood has 252 because it also carries Blood-only
   CFF/CFF2/outline/caret fixtures not present in the Rust reference crate,
-  plus T228's real WOFF2/Brotli integration fixtures.
+  plus T228's real WOFF2/Brotli integration fixtures and T234's callback-free
+  WOFF1 zlib fixture.
 - **CFF / CFF2 outlines:** path construction, hints, local/global subroutines,
   FDSelect formats 0/3/4, CID fonts, CFF2 `blend`/`vsindex` variation, legacy
   `seac` composition (rejected in CID-keyed fonts per spec), charsets 0-2 and
@@ -161,8 +162,11 @@ Implemented in Blood `ae-text` (clean-room, dependency-free, no unsafe/stubs):
   table-data decompression to `ae.codec.decompress_brotli` under the same
   64 MiB SFNT bound. T228 adds offline fontTools-generated real WOFF2 fixtures
   (transformed simple glyphs + composite glyphs, checksum-validated, parsed by
-  `Face`) and typed malformed/truncated Brotli coverage; it does not add a
-  callback-free WOFF1 helper (`decode_woff1_with` still takes a zlib callback).
+  `Face`) and typed malformed/truncated Brotli coverage. T234 adds the
+  callback-free `decode_woff1` helper wiring WOFF 1.0 table decompression to
+  `ae.codec.inflate_zlib` with the upstream `ae-page` 32 MiB per-table cap
+  under the same 64 MiB total-SFNT bound, plus a compressed real-container
+  zlib fixture and malformed-input coverage.
 - **System fonts and brokered bundles:** `FONT_BUNDLE_MAGIC`/`VERSION`/
   `MAX_FONT_BUNDLE_BYTES`, `pack_font_bundle`, `unpack_font_bundle`,
   `load_standard_system_faces`, `load_cjk_fallback_faces`,
@@ -222,13 +226,12 @@ Implemented in Blood `ae-text` (clean-room, dependency-free, no unsafe/stubs):
     rendering), and `SyntheticStyle` outline transforms; font-display
     fallback/invisible/loaded state requires the loader lifecycle outside
     `ae-text`.
-  - Font loading/IPC: callers can now use `ae.text.decode_woff2` (ae-codec
-    Brotli) for WOFF2 or supply zlib/Brotli callbacks to
+  - Font loading/IPC: callers can use `ae.text.decode_woff1` /
+    `ae.text.decode_woff2` (ae-codec zlib/Brotli) or supply callbacks to
     `decode_woff1_with`/`decode_woff2_with`, and gzip callbacks to
-    `Face.resolve_svg_glyph_with`; `ae-page`'s font loader is outside this
-    crate's scope and still needs to call `decode_woff2` for WOFF2 bytes;
-    brokered font bundle transport and `@font-face` CSSOM integration belong
-    to later waves.
+    `Face.resolve_svg_glyph_with`. T234 wires `ae-page`'s `@font-face` loader
+    through `decode_woff1`/`decode_woff2` for both WOFF formats; brokered font
+    bundle transport and `@font-face` CSSOM integration belong to later waves.
 - Existing CFF/CFF2/GDEF/UAX-dictionary limitations listed above still apply
   (CFF format 2 carets skipped, deterministic CFF random, curated SA
   dictionaries, CFF2 no glyph names, etc.).

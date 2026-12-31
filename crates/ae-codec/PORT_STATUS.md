@@ -133,7 +133,7 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
 
 ## Tests
 
-- 108 tests: the prior 103 tests are preserved and pass (the Brotli
+- 109 tests: the prior 108 tests are preserved and pass (the Brotli
   compressed-meta-block fail-closed test now asserts successful decompression),
   plus new Brotli coverage and upstream `80d9660b` ported coverage: BMP
   bottom-up/top-down 24-bit, 8-bit palette, 32-bit BITFIELDS,
@@ -152,7 +152,8 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   GIF; Brotli empty/uncompressed/bounds/truncated, compressed meta-blocks,
   window sizes 10-24, large-window headers, metadata meta-blocks, static
   dictionary words and all 121 dictionary transforms, random malformed inputs;
-  ICC D50 PCS sRGB green mapping.
+  T234 adds a `CodecError.OversizedOutput` display check covering both zlib
+  and Brotli wording; ICC D50 PCS sRGB green mapping.
 - Fixtures are embedded hex or built in tests; no external files are read. The
   WPT `reset-no-gce.gif` bytes are embedded inline.
 
