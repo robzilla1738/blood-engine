@@ -71,8 +71,11 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
 - [ ] `blood build cli.headless.main -o ae-shell-headless` succeeds; running
       `./ae-shell-headless "1+2"` prints `3`, `render` produces a PNG, and
       `serve` answers JSON-RPC lines.
-- [ ] `blood build ae.shell.main -o ae-shell` succeeds; `./ae-shell eval "1+2"`
-      prints `3` and `./ae-shell replay --surface headless --ipc-worker` runs.
+- [ ] `blood build ae.renderer.main -o ae-renderer` and
+      `blood build ae.shell.main -o ae-shell` succeed; `./ae-shell eval "1+2"`
+      prints `3`, `./ae-shell replay --surface headless --ipc-worker` runs, and
+      `./ae-shell window page.html --timeout-ms 5000` starts a real macOS window
+      with the sibling sandboxed renderer.
 - [ ] `blood build ae.embed.ffi --emit cdylib --emit-header <header> -o <out>`
       and `blood build ae.embed.ffi --emit staticlib -o <out>` succeed and
       export `aux_engine_abi_version`/`aux_engine_eval` (plus T224

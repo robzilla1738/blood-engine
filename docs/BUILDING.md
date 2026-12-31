@@ -239,9 +239,11 @@ printf '%s\n' '{"id":1,"expression":"1+2"}' | ./ae-shell-headless serve
 # -> {"id":1,"result":"3"} / served 1 requests
 
 # Interactive shell (ae-shell declares entry: "ae.shell.main")
+blood build ae.renderer.main -o ae-renderer   # live window renderer child
 blood build ae.shell.main -o ae-shell
 ./ae-shell eval "1+2"                        # prints 3
 ./ae-shell replay --surface headless --ipc-worker
+./ae-shell window page.html --timeout-ms 5000  # real macOS window + sandboxed renderer
 
 # C ABI library artifacts (exported aux_engine_abi_version and aux_engine_eval;
 # T224 also exports aux_engine_contract_version/aux_engine_host_roundtrip)

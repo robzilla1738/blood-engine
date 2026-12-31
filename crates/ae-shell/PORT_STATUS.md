@@ -64,8 +64,13 @@ expose the required behavior.
   always present).
 - **`ae-appkit` dependency.** Added `Dep { name: "ae-appkit", allow_ffi: true }`
   to `package.blood` (the Rust crate had the macOS-only target dependency).
-  `main` provides `ae.appkit.AppKitFfi` and `ae.kernel.KernelSandbox.InProcess`
-  at the CLI root.
+  `main` provides `ae.appkit.AppKitFfi` and the live sandbox chain
+  (`ae.kernel.KernelSandbox.Live` with `ae.sandbox.OsSandbox`, backed by the
+  `ae-sandbox` `allow_ffi` edge) at the CLI root, so the native `window`
+  command spawns a real `ae-renderer` child instead of refusing through the
+  socket-only `KernelSandbox.InProcess` layer. Verified on macOS arm64 with a
+  built sibling `ae-renderer`: `window` opened a real window, ran page
+  script, asserted title/text, captured a screenshot, and closed cleanly.
 - **`ae-gpu` capability.** Added `Dep { name: "ae-gpu", allow_ffi: true }`
   (plus `allow_ffi: true` on `ae-raster`, `ae-compositor`, and `ae-paint`) so
   the portable `ae.gpu.Device` Metal and Vulkan paths reach their native
