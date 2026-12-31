@@ -1,4 +1,4 @@
-# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194 + T203 + T215 + T228)
+# ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194 + T203 + T215 + T228 + T260 + T275)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
 coverage, and now runs **490 tests** (490 passed in `blood test crates/ae-net`). T260 adds real per-hop fetch timing metadata (`FetchTiming`) and loopback/TLS timing assertions. T228 closes the `Content-Encoding: br` gap: `HttpClient` advertises `gzip, deflate, br`, decodes Brotli via `ae-codec.decompress_brotli` under the 256 MiB response cap, reports malformed/oversized/unsupported codings as typed `ClientError.ContentDecoding` (gzip/deflate/br), and the raw TLS DoH body decoder now also accepts `br` within the 65,535-byte DNS-message bound (see the T228 section below). T215 closes the T203 residual cache/service polish gaps: RFC 5861 §4 `stale-if-error` fallback on 5xx and network errors, bounded deterministic SWR refresh queue with per-attempt telemetry and `NetworkService.pump` auto-draining, per-entry SHA-256 digests in `index.bin`, and disk persistence/promotion of incomplete partial sets (see the T215 section below). T203 adds the two-tier disk cache, memory byte-budget LRU, deterministic stale-while-revalidate queue, cookie disk persistence, No-Vary-Search disk/partial lookup, and multipart 206 decomposition (see the T203 section below). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
@@ -82,6 +82,94 @@ QPACK coverage. It remains an unaudited, non-production implementation.
 > remain gaps (see the T172 section below). TLS 1.3 has only the loopback
 > OpenSSL 3.6.3 CLI interop probes recorded in T135 below (not a full
 > interoperability suite); QUIC/HTTP3/DNS have no external interop evidence.
+
+## Implemented in T275 (resolver config/split-horizon, Happy Eyeballs racer, reactor queue envelope, range revalidation, H2 bulk tests)
+
+T275 closes the remaining feasible `80d9660b` service/resolver/client gaps
+after the T194/T203/T215/T228/T260 work, with real implementations and **13 new
+tests** (503 total in `blood test crates/ae-net`; Rust `crates/ae-net` at
+`80d9660b` has 296 unit/integration tests including the 27 service tests).
+No worker threads, `unsafe`, stubs, or Rust-tree edits were added.
+
+- **DNS resolver config + split-horizon fallback (`dns.blood`,
+  `service_resolver.blood`):** added `ResolverTransport.System`,
+  canonical `ResolverConfig` (`primary`/`primary_endpoint`/
+  `split_horizon_fallback`/`fallback_endpoint`/`timeout`/`attempt_delay`,
+  `system`, `plaintext`, `with_fallback`, `with_timeout`,
+  `with_attempt_delay`), `resolve_full(host, transport, endpoint, timeout)`
+  returning the full `DnsResponse` with A/AAAA/HTTPS/SVCB records for system and
+  plaintext transports (encrypted transports reuse the existing transport and
+  return A/AAAA), and `resolve_with_fallback(host, config)` falling back on
+  `NXDOMAIN`/empty answers/transport errors. `NetworkService.resolve_host` now
+  uses `resolve_with_fallback`, negative-caches `NXDOMAIN`/`NoAddresses` through
+  the coalescer, and preserves real TTL/HTTPS data.
+- **Happy Eyeballs v3 racer (`service_resolver.blood`):** added
+  `RaceAttempt` and `HappyEyeballsRacer` (`new`, `launch_next`, `timer_due`,
+  `is_exhausted`, `next_deadline_ns`, `take_winner`, `remove_failed`) with
+  250 ms default pacing, failed-address suppression, and loser collection.
+- **Reactor queue envelope + per-request TLS (`service.blood`, `client.blood`):**
+  added deterministic `ReactorMsg` (`Start`/`Command`), `ReactorHandle`
+  (`new`/`send`/`pending`), `NetworkService.dispatch`/`drain_reactor`, and
+  `RequestDescriptor.tls_config: Option<ClientConfig>` applied around each hop
+  via `HttpClient.with_replaced_tls_config` and restored on completion
+  (`NetworkService.client_tls_config` exposes the default).
+- **HTTP/2 multi-chunk response fix (`client.blood`):** `h2_round_trip` now
+  accumulates status, headers, and body across reads instead of overwriting
+  them with each chunk's partial event outcome; this fixes large H2 downloads
+  (upstream's 100 MiB case) and preserves 1xx/trailer handling.
+- **Client range/partial/retry parity (`client.blood`):** stale complete
+  entries now revalidate without forwarding `Range`/`If-Range` and omit
+  `If-Modified-Since` per RFC 9111 §4.3.1; a `304` serves the requested range
+  from the freshened entry (206 `from_cache`), and a `200` slices the new
+  representation. Added dedicated tests for pooled-idle-EOF idempotent GET
+  retry on a fresh connection, cached partial range serving without replaying
+  a full GET, and unknown-length partials not cached/replayed.
+- **TLS HTTP/2 bulk tests (`tls_loopback_tests.blood`):** added real loopback
+  TLS H2 tests for 1 MiB and 100 MiB uploads (window updates) and a 100 MiB
+  download, using the in-crate TLS/H2 server/client stacks.
+- **Service tests:** +3 deterministic tests for the Happy Eyeballs racer, the
+  `ReactorHandle`/`ReactorMsg` queue + dispatch, and per-request TLS override
+  application/restoration; resolver tests cover split-horizon fallback directly
+  and through `NetworkService.resolve_host`.
+
+### T275 remaining gaps (honest)
+- **Still no mio/OS reactor thread:** `ReactorHandle`/`ReactorMsg` are explicit
+  deterministic FIFO queues drained by `drain_reactor`/`dispatch`; there are no
+  cross-thread channels, `reactor_thread_id`, `ae_base::phase_trace`, or
+  mid-socket cancellation within 5 ms. Cancelling an in-flight blocking
+  `HttpClient.fetch` cannot interrupt the socket read; credit/pause applies to
+  buffered delivery after the response is fetched.
+- **Happy Eyeballs racing is a caller-driven state machine:** Blood
+  `std.sys.Net` exposes only blocking connect, so `HappyEyeballsRacer` stages
+  candidates/timers and callers own the actual socket attempts; the blocking
+  `HttpClient.connect` still dials candidates sequentially with its existing
+  IPv6/IPv4 address interleaving and does not race them with `attempt_delay`.
+- **Resolver worker still caller-pumped:** `ResolverCoalescer` is explicit
+  enqueue/complete; `NetworkService.resolve_host` performs the lookup
+  synchronously on a miss (no `ae-net-dns` thread or `Waker`). Encrypted
+  `resolve_full` paths (DoH/DoT/DoQ) return A/AAAA answers only and do not decode
+  HTTPS/SVCB records.
+- **H2 transport sharing remains logical:** `H2Pool` models SAN coalescing, 421
+  retry, priority waiters, and liveness PING in the service; the blocking
+  `HttpClient` pool still keys sockets per authority (no shared SAN socket),
+  and live pooled sockets do not emit wire `PING`/`PRIORITY_UPDATE` frames for
+  an in-flight synchronous fetch.
+- **TLS override scope:** per-request `RequestDescriptor.tls_config` applies to
+  the load's HTTP fetch (restored after each hop) but not to the service's
+  resolver TLS configuration.
+- **Inherited deterministic boundaries:** stale-while-revalidate still drains
+  only on `poll_background_refreshes[_up_to]`/`NetworkService.pump`; disk cache
+  writes still flush at explicit boundaries; `ClientError` variants and
+  service `u64` id/credit types remain Blood shape adaptations documented in
+  T194.
+
+### T275 verification
+- `blood check` (workspace): clean
+- `blood check crates/ae-net`: clean
+- `blood test crates/ae-net --timeout 180`: 503 executed, 503 passed, 0
+  skipped, 0 refused (Rust comparison: 296 at `80d9660b`)
+- `blood lint crates/ae-net --json`: 0 errors, 0 warnings, 18 advice (all
+  pre-existing baseline; edited files add no advice/warnings)
 
 ## Implemented in T228 (Content-Encoding: br + typed decoding errors)
 

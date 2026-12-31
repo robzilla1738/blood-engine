@@ -91,6 +91,8 @@ pub struct RequestDescriptor {
     pub max_redirects: u8
     /// Per-load timeout budgets.
     pub timeouts: Timeouts
+    /// Optional per-request TLS configuration override (testing/pinning).
+    pub tls_config: Option<ClientConfig>
 }
 
 /// Minimal `GET` descriptor with default credit, priority, and redirects.
@@ -110,6 +112,7 @@ pub fn RequestDescriptor.get(url: str, partition: NetworkPartitionKey) -> Reques
         initial_credit: DEFAULT_INITIAL_CREDIT
         max_redirects: DEFAULT_MAX_REDIRECTS
         timeouts: Timeouts.default()
+        tls_config: .None
     }
 }
 
@@ -187,6 +190,50 @@ pub enum LoadCommand {
     Credit(LoadId, u64)
     /// Stop delivering body bytes without discarding banked credit.
     Pause(LoadId)
+}
+
+/// Explicit deterministic reactor message envelope for embedders that queue
+/// work before applying it to a [`NetworkService`] (Blood adaptation of the
+/// upstream cross-thread `ReactorMsg`; no OS thread or channel is used).
+pub enum ReactorMsg {
+    /// Start one request load.
+    Start(RequestDescriptor)
+    /// Apply a load control command.
+    Command(LoadCommand)
+}
+
+/// Single-owner FIFO queue of [`ReactorMsg`] values.
+///
+/// Upstream `ReactorHandle` is a cloneable channel sender into the mio reactor
+/// thread. Blood's service is synchronous, so a handle is an explicit queue
+/// drained by [`NetworkService.drain_reactor`] (or applied message-by-message
+/// with [`NetworkService.dispatch`]).
+pub struct ReactorHandle {
+    priv queued: Vec<ReactorMsg>
+}
+
+pub fn ReactorHandle.new() -> ReactorHandle {
+    ReactorHandle { queued: Vec.new<ReactorMsg>() }
+}
+
+impl std.Default for ReactorHandle {
+    fn default() -> ReactorHandle {
+        ReactorHandle.new()
+    }
+}
+
+/// Enqueues one message for later application to the service.
+pub fn ReactorHandle.send(
+    mut handle: ReactorHandle,
+    msg: ReactorMsg,
+) -> Result<(), ClientError> {
+    handle.queued.push(msg.clone())
+    .Ok(())
+}
+
+/// Number of queued messages not yet applied.
+pub fn ReactorHandle.pending(handle: ReactorHandle) -> u64 {
+    handle.queued.len()
 }
 
 /// Shared state owned for one [`StoragePartitionId`].
@@ -632,6 +679,46 @@ pub fn NetworkService.send(
     }
 }
 
+/// Applies one explicit [`ReactorMsg`] immediately. Returns the new `LoadId`
+/// for `Start` messages and `None` for commands.
+pub fn NetworkService.dispatch(
+    mut service: NetworkService,
+    msg: ReactorMsg,
+) -> Result<Option<LoadId>, ClientError> {
+    match msg {
+        .Start(desc) => {
+            let id = service.start(desc)?
+            .Ok(.Some(id))
+        }
+        .Command(cmd) => {
+            service.send(cmd)?
+            .Ok(.None)
+        }
+    }
+}
+
+/// Drains a [`ReactorHandle`] in FIFO order, applying each queued message to
+/// the service and returning the IDs of started loads.
+pub fn NetworkService.drain_reactor(
+    mut service: NetworkService,
+    mut handle: ReactorHandle,
+) -> Result<Vec<LoadId>, ClientError> {
+    let started = Vec.new<LoadId>()
+    for i in 0..handle.queued.len() {
+        match handle.queued[i].clone() {
+            .Start(desc) => {
+                let id = service.start(desc)?
+                started.push(id)
+            }
+            .Command(cmd) => {
+                service.send(cmd)?
+            }
+        }
+    }
+    handle.queued = Vec.new<ReactorMsg>()
+    .Ok(started)
+}
+
 pub fn NetworkService.cancel(
     mut service: NetworkService,
     id: LoadId,
@@ -802,6 +889,11 @@ pub fn NetworkService.drain_background_refreshes(
     limit: u64,
 ) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     service.client.poll_background_refreshes_up_to(limit)
+}
+
+/// Returns a copy of the service's current default client TLS configuration.
+pub fn NetworkService.client_tls_config(service: NetworkService) -> ClientConfig {
+    service.client.client_tls_config()
 }
 
 pub fn NetworkService.pool_stats(service: NetworkService) -> Result<PoolStats, ClientError> {
@@ -1232,6 +1324,7 @@ priv fn NetworkService.svc_execute_load(
 ) -> Result<(ServiceResponseHead, Vec<u8>), ClientError>
     needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
     let current_url = desc.url.clone()
+    let request_tls_config: Option<ClientConfig> = desc.tls_config.clone()
     let method = desc.method.clone()
     let headers = desc.headers.clone()
     let body = desc.body.clone()
@@ -1335,7 +1428,23 @@ priv fn NetworkService.svc_execute_load(
             )
             service.client.cache = cache
         }
+        let active_tls = std.mem.take(mut request_tls_config)
+        let saved_tls: Option<ClientConfig> = match active_tls {
+            .Some(cfg) => {
+                let previous = service.client.client_tls_config()
+                service.client = service.client.with_replaced_tls_config(cfg)
+                request_tls_config = .Some(cfg)
+                .Some(previous)
+            }
+            .None => .None
+        }
         let fetch_result = service.client.fetch(req)
+        match saved_tls {
+            .Some(previous) => {
+                service.client = service.client.with_replaced_tls_config(previous)
+            }
+            .None => {}
+        }
         state.cookies = service.client.cookies.clone()
         state.hsts = service.client.hsts.clone()
         service.partitions.insert(part_raw, state)
@@ -1487,7 +1596,7 @@ pub fn NetworkService.resolve_host(
     port: u16,
     scheme: str,
 ) -> Result<Vec<ConnectionCandidate>, ClientError>
-    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
     let now_ns = std.sys.Clock.now()
     let probe_id = LoadId.from_raw(0)
     let dispatch = service.resolver.lookup_or_enqueue(
@@ -1503,65 +1612,17 @@ pub fn NetworkService.resolve_host(
         .CachedNegative => return .Err(.Transport("DNS lookup returned no addresses")),
         .Pending => {}
     }
-    let response_opt: Option<DnsResponse> = match service.resolver_config.clone() {
-        .Some(config) => {
-            match resolve_with_config_options(
-                config.transport,
-                config.endpoint,
-                host,
-                config.timeout,
-                service.tls_config.clone(),
-                ResolverOptions.new(),
-            ) {
-                .Ok(addresses) => {
-                    let resp = DnsResponse.empty()
-                    resp.min_ttl = 60
-                    for i in 0..addresses.len() {
-                        match addresses[i] {
-                            .V4(addr) => resp.ipv4.push(addr)
-                            .V6(addr) => resp.ipv6.push(addr)
-                        }
-                    }
-                    if resp.ipv4.len() == 0 && resp.ipv6.len() == 0 {
-                        .None
-                    } else {
-                        .Some(resp)
-                    }
-                }
-                .Err(e) => {
-                    let _ = service.resolver.fail_lookup(partition, host)
-                    return .Err(.Transport(std.text.show(e)))
-                }
-            }
-        }
-        .None => {
-            let texts = std.sys.Dns.resolve(host) catch {
-                e => {
-                    let msg: str = "resolve "
-                    msg.push(host)
-                    msg.push(": ")
-                    msg.push(std.text.show(e))
-                    return .Err(.Transport(msg))
-                }
-            }
-            let resp = DnsResponse.empty()
-            resp.min_ttl = 60
-            for i in 0..texts.len() {
-                match try std.sys.IpAddr.parse(texts[i]) {
-                    .Ok(ip) => {
-                        match ip {
-                            .V4(addr) => resp.ipv4.push(addr)
-                            .V6(addr) => resp.ipv6.push(addr)
-                        }
-                    }
-                    .Err(_) => {}
-                }
-            }
-            if resp.ipv4.len() == 0 && resp.ipv6.len() == 0 {
-                .None
-            } else {
-                .Some(resp)
-            }
+    let config = match service.resolver_config.clone() {
+        .Some(value) => value,
+        .None => ResolverConfig.system(),
+    }
+    let response_opt: Option<DnsResponse> = match resolve_with_fallback(host, config) {
+        .Ok(resp) => .Some(resp.clone()),
+        .Err(.ServerFailure(3)) => .None,
+        .Err(.NoAddresses) => .None,
+        .Err(e) => {
+            let _ = service.resolver.fail_lookup(partition, host)
+            return .Err(.Transport(std.text.show(e)))
         }
     }
     let completed = service.resolver.complete_lookup(
