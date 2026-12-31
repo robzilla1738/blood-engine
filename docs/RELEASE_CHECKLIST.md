@@ -38,25 +38,26 @@ Run the full sequence and record exact outputs:
       and `refused`; expected failed/refused are 0 and the only skips are the
       documented platform/upstream `@skip` declarations listed in
       [TESTING.md](TESTING.md#intentionaldocument-gaps-skips)
-      (current snapshot: 80 skips on macOS = 58 `ae-shell-headless` skipped
-      declarations, 16 `ae-page` skipped declarations, 2 upstream
-      `ae-storage-kv` heavy gates, 2 `ae-render-tree` timing harnesses, 1
-      `ae-style` WPT skip, and the Linux-only `ae-gpu` Vulkan test).
+      (current snapshot: 8 skips on macOS = 1 manual golden helper each in
+      `ae-page` and `ae-shell-headless`, 2 upstream `ae-storage-kv` heavy
+      gates, 2 `ae-render-tree` timing harnesses, 1 `ae-style` WPT skip, and
+      the Linux-only `ae-gpu` Vulkan test).
 - [ ] `blood test fuzz --fuzz 8` — 88 seeded targets × 8 cases with 174
       non-seeded tests skipped in fuzz mode; see
       [`../fuzz/README.md`](../fuzz/README.md) and
       [TESTING.md](TESTING.md#fuzz-targets).
 - [ ] `blood lint --json` — record `count`, `errors`, `warnings`, and `advice`.
       Exit status 1 with `errors=0` is the current expected state (current
-      snapshot: 2,057 findings — 183 warnings, 1,874 advice from the parity
+      snapshot: 2,655 findings — 202 warnings, 2,453 advice from the parity
       wave; no lint config disables); any lint error blocks release.
-- [ ] Record the current Linux evidence (fresh Docker Ubuntu 24.04 arm64 run
-      passed 6,105/6,105, 0 failed, 125 skipped, 0 refused as recorded in
-      [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); earlier x86_64
-      Ubuntu 24.04 pre-wave run 4,542 passed / 37 macOS-only skips; T141
-      lavapipe compute and T138 aarch64 seccomp/Landlock probes) alongside any
-      new Linux run, and keep platform-specific skips explicit. Do not claim a
-      Linux run for T149–T243 without actually running it.
+- [ ] Record the current Linux evidence: last recorded fresh Docker Ubuntu
+      24.04 arm64 run on the pre-wave-2 tree passed 6,105/6,105, 0 failed, 125
+      skipped, 0 refused as recorded in
+      [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the final wave-2
+      Linux Docker run is pending T280 and must be appended before claiming a
+      wave-2 Linux pass. Earlier x86_64 Ubuntu 24.04 pre-wave run 4,542 passed
+      / 37 macOS-only skips; T141 lavapipe compute and T138 aarch64
+      seccomp/Landlock probes. Keep platform-specific skips explicit.
 - [ ] For any changed package, also run the scoped check/test/lint commands in
       [TESTING.md](TESTING.md#verification-checklist).
 
@@ -98,8 +99,9 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
       `bindings`, `devtools-ui`, `fuzz`, and `cli` (61 entries), and that the
       `PORT_STATUS.md` count (52) and package test counts match source.
 - [ ] Confirm no documentation links point at the retired directory name or old paths.
-- [ ] Confirm no stale pending-worker notes remain (the T211–T243 wave is merged;
-      remaining gaps are documented per crate rather than as active workers).
+- [ ] Confirm no stale pending-worker notes remain (T149–T278 are merged;
+      only the final wave-2 Linux Docker run T280 is pending; remaining gaps
+      are documented per crate rather than as active workers).
 - [ ] Run the markdown link/anchor checker described in
       [TESTING.md](TESTING.md#documentation-links); all relative links and
       anchors must resolve.
@@ -111,7 +113,8 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
 
 - [ ] Update the `[0.1.0]` section and 80d9660b parity-wave entry in
       [`../CHANGELOG.md`](../CHANGELOG.md) with added capabilities, changed
-      gaps, and the verified snapshot, and refresh the Test262/WPT records in
+      gaps, and the verified snapshot, and refresh the Test262/WPT records
+      (including the T265 tier table) in
       [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md).
 - [ ] Keep the experimental pre-alpha warning and [SECURITY.md](SECURITY.md)
       caveats accurate; do not describe the release as production software or

@@ -12,11 +12,12 @@ Rust build instructions separate.
 - **Blood 0.0.26** (pinned in [`../workspace.blood`](../workspace.blood) as
   `toolchain: "0.0.26"`).
 - A POSIX shell and macOS or Linux host. The primary recorded verification
-  snapshot is from **macOS arm64** (Darwin) on current main through T243. Fresh
-  Docker **Ubuntu 24.04 arm64** (native arm64, Blood 0.0.26 linux-arm64) full
-  `blood test` on the final tree passed **6,105/6,105 tests, 0 failed, 125
-  skipped, 0 refused** (`blood check` ok; see
-  [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)). Earlier live x86_64
+  snapshot is from **macOS arm64** (Darwin) on current main through T278. The
+  last recorded Docker **Ubuntu 24.04 arm64** (native arm64, Blood 0.0.26
+  linux-arm64) full `blood test` on the pre-wave-2 tree passed
+  **6,105/6,105 tests, 0 failed, 125 skipped, 0 refused** (`blood check` ok;
+  see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the final wave-2
+  Linux Docker run is pending T280. Earlier live x86_64
   Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only
   skips / 0 refused, with live lavapipe Vulkan compute and aarch64
   seccomp/Landlock probes. Many live Linux features remain unverified.
@@ -79,26 +80,24 @@ blood test fuzz --fuzz 8
 blood lint
 ```
 
-Expected results for the recorded 0.0.26 snapshot (current main through T243):
+Expected results for the recorded 0.0.26 snapshot (current main through T278):
 
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test --timeout 180` | `6150 passed, 0 failed, 0 refused, 80 skipped` (`picked=6150 executed=4031 passed=6150 failed=0 skipped=80 refused=0 cached=2119`; 79 `@skip` declarations plus the Linux-only Vulkan test skipped on macOS) |
+| `blood test --timeout 180` | `6494 passed, 0 failed, 0 refused, 8 skipped` (`picked=6494 executed=6494 passed=6494 failed=0 skipped=8 refused=0` uncached; 7 `@skip` declarations plus the Linux-only Vulkan test skipped on macOS) |
 | `blood test fuzz --fuzz 8` | picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0 — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
-| `blood lint` | Exit 1 with 0 errors, 183 warnings, 1,874 advice (2,057 findings; not a build failure) |
+| `blood lint` | Exit 1 with 0 errors, 202 warnings, 2,453 advice (2,655 findings; not a build failure) |
 
-The 80 macOS skips are documented platform/upstream `@skip` declarations: 58
-`ae-shell-headless` skipped declarations (57 documented 80d dependency blockers
-plus the manual golden helper), 16 `ae-page` skipped declarations (15 dependency
-gaps plus the manual golden helper), 2 `ae-storage-kv` upstream heavy gates, 2
-`ae-render-tree` timing harnesses, 1 `ae-style` WPT relative-specificity
-residual, and the Linux-only live Vulkan test
-(`ae.gpu.live linux vulkan portable device computes via wgsl spirv`) skipped on
-macOS because it requires Linux (and the macOS-only `@target(os: "macos")`
-tests skipped on Linux). See [TESTING.md](TESTING.md) for scoped commands, fuzz
-details, skip list, and lint policy, and [STATUS.md](STATUS.md) for the full
-snapshot.
+The 8 macOS skips are documented platform/upstream `@skip` declarations: the
+manual golden helpers in `ae-page` and `ae-shell-headless` (1 each), 2
+`ae-storage-kv` upstream heavy gates, 2 `ae-render-tree` timing harnesses, 1
+`ae-style` WPT relative-specificity residual, and the Linux-only live Vulkan
+test (`ae.gpu.live linux vulkan portable device computes via wgsl spirv`)
+skipped on macOS because it requires Linux (and the macOS-only
+`@target(os: "macos")` tests skipped on Linux). See [TESTING.md](TESTING.md)
+for scoped commands, fuzz details, skip list, and lint policy, and
+[STATUS.md](STATUS.md) for the full snapshot.
 
 ## Workspace and package layout
 
@@ -282,8 +281,8 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
-  2,057 findings (183 warnings, 1,874 advice) measured on current main through
-  T243; exit 1 on findings is Blood's lint behavior; see
+  2,655 findings (202 warnings, 2,453 advice) measured on current main through
+  T278; exit 1 on findings is Blood's lint behavior; see
   [TESTING.md](TESTING.md#lint-status). Tests and checks are not blocked by
   this. Mechanical `needless_clone`/`unmarked_copy`/`shadowed_param` debt grew
   with the parity wave and is deferred for focused cleanup.
@@ -306,7 +305,8 @@ the Blood Engine verification runner and does not build Blood packages. Use
   cross-compiled for Linux x86_64/aarch64 and was live-verified for compute on
   lavapipe in T138/T141 (x86_64 Ubuntu 24.04 in-tree test returning
   `[7, 11, 17, 27]`; native aarch64 Docker probe returning 42); Linux was not
-  re-run after T207/T188/T235/T238. T188 added live macOS Metal IOSurface
+  re-run after T207/T188/T235/T238/T255 and the final wave-2 Linux Docker run
+  is pending T280. T188 added live macOS Metal IOSurface
   shared surfaces and `MTLSharedEvent` timeline fences (`metal_bridge.c`, 2,462
   lines); T235/T238 added the R20a GPU raster core and `ae-raster` wiring with
   live macOS Metal parity tests. No

@@ -7,9 +7,10 @@ Blood Engine changes.
 
 ## [0.1.0] — 2026-12-30
 
-Initial Blood Engine release plus the 80d9660b parity wave through T243 merged on
-current main. Every Blood package is version `0.1.0`; the workspace pins
-toolchain **0.0.26** in [`workspace.blood`](workspace.blood). The tree is
+Initial Blood Engine release plus the 80d9660b parity wave through T243 and the
+wave-2 gap closures (T245–T278) merged on current main. Every Blood package is
+version `0.1.0`; the workspace pins toolchain **0.0.26** in
+[`workspace.blood`](workspace.blood). The tree is
 documented under `blood-engine/`; the Rust reference remains unchanged.
 
 **Parity target: Aux Engine `80d9660b` (Dec 24, 2026).** The port started from
@@ -49,11 +50,11 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   `main` with `needs` as a binary entry.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
-  embedded full corpora in `.blood` files. Source totals: **1,447 `.blood`
-  files, 1,093,871 lines** across 56 crates and 5 ancillary packages (61
-  entries), declaring **6,151 non-skipped tests and 79 `@skip` declarations**
-  (6,230 declarations). The full macOS run picks 6,150 (the Linux-only
-  Vulkan test is skipped on macOS) with 80 runtime skips.
+  embedded full corpora in `.blood` files. Current source totals: **1,488
+  `.blood` files, 1,172,579 lines** across 56 crates and 5 ancillary packages
+  (61 entries), declaring **6,495 non-skipped tests and 7 `@skip`
+  declarations** (6,502 declarations). The full macOS run picks 6,494 (the
+  Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
   [STATUS.md](docs/STATUS.md), [PARITY.md](docs/PARITY.md),
@@ -65,25 +66,111 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   [`fuzz/README.md`](fuzz/README.md).
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
 
+### Wave-2 gap closures (T245–T278, 2026-12-31)
+
+The wave-2 tasks closed most feasible remaining `80d9660b` gaps without adding
+new packages or changing the workspace version/toolchain:
+
+- **Shell/headless/page:** `ae-shell-headless` ported all 14 remaining
+  upstream tests (7 progressive loading, 6 module graph, dynamic stylesheet),
+  closed all 51 skipped blocker declarations plus all SVG blockers, added real
+  8 MiB-stack 10k-deep rendering (`r01`) and measured phase-trace HTTP hop
+  timing: **314 active tests, 1 skipped declaration** (manual golden helper).
+  `ae-page` closed all dependency skips (Path2D/readyState/numeric named
+  access, 11 async/streaming fetches, login TLS/H2 session pooling/cookie
+  jar): **127 active tests, 1 skipped declaration**. `ae-shell` added retained
+  command-level `ViewportRenderer`, scroll-only reuse/tile/sprite grouping,
+  full AppKit `NSTextInputClient`/`interpretKeyEvents:`/screen-rect/plain-key
+  routing, WebDriver durable storage runtime/live bounds, Wayland plan, and 31
+  new upstream tests: **222 active tests** (`ae-appkit` 21, 243 combined); 60
+  upstream shell test functions remain unported.
+- **Embed/storage/process:** `ae-embed` ported all 5 JS persistence tests,
+  added shared IndexedDB cross-tab upgrades/durable restart,
+  `LocalStorageBackend`, opt-in real OS storage child, per-view database
+  transport, external CSS invalidation, and interrupt/LocationRequested
+  parity: **111 tests**. `ae-ipc`/`ae-kernel`/`ae-renderer` gained real POSIX
+  SHM/memfd/seals/`SCM_RIGHTS`/process supervision, forked OS storage child
+  SIGKILL recovery, descriptor-bearing `LoadDocumentShm`/`AttachFonts`/
+  `AttachRing`, sealed `BulkCommand`/bulk credit, socket timeouts,
+  surface/fence handles, and renderer realm interrupt/cancel: **37 / 48 / 28
+  tests**. `ae-storage-kv` gained concurrent shared group commit/shared-mutex
+  coalescing, lazy `PinnedSnapshot`/CoW, exact `DurableStore.transaction` base
+  reads/bytes, and blob-local snapshot errors: **38 active tests, 2 skipped
+  heavy gates** (`ae-storage` 93 tests).
+- **VM/JIT/style:** `ae-js-vm` completed guarded-region runtime execution/
+  telemetry/forced deopt, loop-OSR interpreter hook, VM interrupt latch, and
+  script-tier execution, and closed test262 tier1–3 parity on the selected
+  9-suite scope (**281 tests**; `ae-jit` **273 tests**). Typed `PropertyId`
+  `ComputedStyle` storage (`PropertyMap`/`PropertyIdSet`/`CssomColorTokens` +
+  `property_index`) migrated across style/layout/paint/render-tree/runtime/
+  js-vm/page/shell/headless (`ae-style` **337 tests**).
+- **GPU/WebGPU/WebRTC/PDF/a11y/text/wasm:** `ae-gpu` added tight layer bounds,
+  persistent glyph-atlas buffer cache, and render-pass wrapper (**56 tests**;
+  `ae-raster` 91 with sampled scene pipeline/sprite compositor grouping);
+  `ae-webgpu` added CPU resources/pipelines/bind groups/command encoder/
+  render+compute execution/shader cache (**20 tests**); `ae-webrtc` added SDP
+  fingerprint/mux, STUN integrity/fingerprint, ICE checks/role conflict, TURN
+  allocation/auth/nonce, DTLS/SRTP/SCTP models, UDP loopback (**35 tests**);
+  `ae-pdf` added blend modes, soft masks, Separation/DeviceN/Lab, function 0/4
+  shadings, stroke/uncolored patterns, text mode 3/widths, Type0 widths/
+  UseCMap, ICCBased/Indexed bases, ShadingType1, softmask TR/BC/G/Matte, DCT
+  Decode, T.6 uncompressed, Type1 encodings (**64 tests**); `ae-a11y` runs the
+  full pinned static WPT corpus (1,188 rows: accname 510, wai-aria 264,
+  html-aam 362, core-aam 8, svg-aam 44; **179 tests**); `ae-text` added
+  composite CBDT/EBDT PNG components, `ClusterGlyphs`, zero-copy TTC scan,
+  Borrowed blob (**258 tests**); `ae-wasm` added `CallSession`/`CallStep`/
+  `HostAbort`/`resume_call`/deferred start/tags (**180 tests**).
+- **Net/testing:** `ae-net` added resolver config/split-horizon fallback,
+  Happy Eyeballs racer, `ReactorHandle` queue envelope, per-request TLS
+  override, range revalidation, H2 multi-chunk fix, and 1/100 MiB bulk tests
+  (**503 tests**); per-hop fetch timing spans/phase trace landed in T260.
+  `ae-testing` added a real Chrome WebDriver session/`measure_chrome_tabs`,
+  live wptserve document/include/cookie bridge, and Test262 module OSR
+  evidence (**387 tests**; `ae-devtools` 20).
+- **Verification snapshot (2026-12-31, macOS arm64, main through T278 at
+  `1c6b421c8`):** `blood check` ok; `blood test --timeout 180` ->
+  `ok listed=0 picked=6494 executed=6494 passed=6494 failed=0 skipped=8
+  refused=0` (uncached); `blood test fuzz --fuzz 8` -> `picked=88 executed=88
+  passed=88 failed=0 skipped=174 refused=0`; `blood lint --json` ->
+  `count=2655 errors=0 warnings=202 advice=2453`; `blood run xtask -- status`
+  -> 0 violations; Markdown links/anchors -> 0 broken. Linux:
+  `6,105/6,105` passed / 0 failed / 125 skipped / 0 refused on the pre-wave-2
+  tree is the last recorded Docker Ubuntu 24.04 arm64 result; the final
+  wave-2 Linux Docker run is pending T280 (appended to
+  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md)).
+- **Conformance:** selected 9-suite Test262 scope matches Rust `80d9660b`
+  exactly: tier0 1,328/1,328, tier1 377/1,328, tier2 1,311/1,328, tier3
+  949/1,328 (tier2 deoptimized 0; unavailable 17/17/173 matching Rust;
+  deoptimized 934/0/206); WPT remains **677/678** and top-sites 100/100.
+- **Remaining honest gaps:** live Chrome/WindowServer/Wayland/Linux x86_64
+  evidence; 60 unported upstream `ae-shell` test functions; PDF JPX/JBIG2/
+  encryption/linearization/full CFF-CID/remote fetch; Test262 full corpus;
+  kernel no separately built execve/seccomp storage binary, decoder/GPU OS
+  children, or renderer reader thread; net no mio/OS reactor thread or
+  in-flight cancellation, caller-driven Happy Eyeballs/resolver; security
+  external interop/crypto audit; legacy compatibility APIs (`ae-ipc-schema`
+  aliases, legacy `ae-storage` IndexedDB API, `ae-embed` `ABI_VERSION` 1);
+  live Linux wave-2 verification pending T280; lint debt.
+
 ### 80d9660b parity wave (T149–T243)
 
 This wave merged a substantial subset of upstream `80d9660b`, not full parity.
 The T211–T215 slices are now merged along with later T217–T243 work.
 
 - **New crates:** `ae-idl` (6 tests: AST/parser/validator/Rust+fuzz+Vest
-  codegens/CLI, byte-for-byte differential parity) and `ae-page` (107 active
-  tests, 16 skipped declarations, 123 declarations: 15 dependency-gated tests
-  plus the manual golden helper; render/load/paint/layout/frames/settle/
+  codegens/CLI, byte-for-byte differential parity) and `ae-page` (127 active
+  tests, 1 skipped declaration, 128 declarations: the manual golden helper after
+  wave-2 closed all dependency skips; render/load/paint/layout/frames/settle/
   progressive/color-glyph v0/phase trace, T212 full color-glyph provider,
   T231 SVG runtime/image integration, T234 WOFF1/WOFF2 loading through
   `ae.text` decoders, T239 ten unskipped decoration/clone/select/mask-image/
   selection/animation-throttle tests). `ae-storage-kv` now includes the durable
   paged CoW B+tree v2 with CRC32C meta pages, WAL/torn-tail recovery, blobs,
-  checkpoints, and crash sweep (32 active tests, 2 skipped heavy gates);
-  `ae-storage` adds the IndexedDB server/proto/wire/service bridge (92 tests,
+  checkpoints, and crash sweep (38 active tests, 2 skipped heavy gates after T264);
+  `ae-storage` adds the IndexedDB server/proto/wire/service bridge (93 tests,
   all 20 upstream integration tests), and T232 adds the kernel storage channel
   adapter/IDB batch round trip and durable bucket handle cache.
-- **JavaScript runtime and compiler pipeline (`ae-js-vm`, 277 tests,
+- **JavaScript runtime and compiler pipeline (`ae-js-vm`, 281 tests,
   partial):** XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix, Performance
   Timeline, MessageChannel, requestIdleCallback, FontFace, XPath/XSLTProcessor,
   HTML extras, IndexedDB JS bindings, rejection events; classic/module Workers
@@ -97,11 +184,11 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   **1,328/1,328** with 0 crashes and 0 harness errors.
   `ae-codegen` (61 tests) adds T218 full Arm64/x86-64 assemblers and
   emulators, CFG IR, CFG compiler, stack maps and deopt points; `ae-js-bytecode`
-  derives `Op` `Copy`. `ae-jit` (257 tests) adds T227 script-tier/region
+  derives `Op` `Copy`. `ae-jit` (273 tests) adds T227 script-tier/region
   planner deltas and 17 deopt/tier2 tests; T242 aligns test262_vm tier2/variant
   expectations with 80d deferred-boundary planner semantics. `ae-wasm` reaches
-  173/173 parity with T186 threads/memory64/GC deltas.
-- **Networking (`ae-net`, 489 tests):** T151 default certificate issuer
+  180 tests (173 upstream plus 7 compatibility/API tests) with T186 threads/memory64/GC deltas.
+- **Networking (`ae-net`, 503 tests):** T151 default certificate issuer
   verification; T172 NET-12 typed certificate errors, strong-crypto chain
   checks, CT SCT parsing/verification, CRLite cascading Bloom filters,
   partition-isolated session/KX-hint store, certificate exceptions/
@@ -117,15 +204,15 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   service pump auto-drain, per-entry disk index digests, and incomplete partial
   set persistence/promotion; T228 Brotli `Content-Encoding: br` and raw DoH
   Brotli body decoding.
-- **Graphics/text/codecs/PDF:** `ae-gpu` (54 tests: 53 macOS-runnable + 1
+- **Graphics/text/codecs/PDF:** `ae-gpu` (56 tests: 55 macOS-runnable + 1
   Linux-only) adds T188 native macOS Metal IOSurface shared surfaces and
   `MTLSharedEvent` timeline fences, T177 swapchain deltas, T141 SPIR-V
   interface fixes, T220 parity audit, T235 R20a GPU raster core (retained
   target, 12 AOT pipelines, strip/glyph/compute passes, live Metal tests), and
-  T238 unsnapped quad integration. `ae-raster` (88 tests) adds R15/R16/R17
+  T238 unsnapped quad integration. `ae-raster` (91 tests) adds R15/R16/R17
   slices, T220 R19 compact formats/analytic AA/fast rasterizer, T231 analytic
   SVG coverage, and T238 `HybridRasterizer` wiring to the R20a GPU core with
-  live Metal parity and shader consolidation into `ae-gpu`. `ae-text` (252
+  live Metal parity and shader consolidation into `ae-gpu`. `ae-text` (258
   tests) adds T166 font matching/variation/synthetic styles/unicode-range/
   font-display/COLRv1/CPAL/WOFF1/WOFF2/packed shaping/R14 helpers, T209
   COLRv1 variation deltas/clip2/PaintGlyph2, EBDT/CBDT bitmap formats, CoreText
@@ -133,7 +220,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   decoding. `ae-codec` (109 tests) adds BMP/ICO/CMYK JPEG/gain maps/scaling/
   unified animation/Exif and the **full RFC 7932 Brotli decoder with static
   dictionary/transforms (T210)** plus AVIF/JXL fail-closed sniffing. `ae-pdf`
-  (47 tests) adds display lists and a software vector renderer (T163), image
+  (64 tests) adds display lists and a software vector renderer (T163), image
   XObjects/inline images/clipping/shadings/patterns (T206), CMaps/Type0/
   encodings (T198), DCT/CCITT, and Form Matrix application. `ae-shader` (19
   tests) adds T141/T177/T220 MSL/SPIR-V fixes and validates the R20a shader
@@ -145,7 +232,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   canvas path fill/stroke/blends/cross-canvas blit/slot revisions (all 33 new
   upstream DOM tests). `ae-css` (336 tests) adds CSS Shapes L1 (T168), T182
   filter/font/media/section48 parser fixes, T208 R13/R14 font/text wiring, and
-  T219 viewport-relative value absolutization. `ae-style` (330 tests) adds the
+  T219 viewport-relative value absolutization. `ae-style` (337 tests) adds the
   854-property webref registry with honest `CSS.supports`, T182 computed-value
   fixes, T208 style wiring, and T219 COW custom properties/CSSOM transform
   serialization/cascade and `@scope` caches/UA and presentational hints/marker
@@ -157,13 +244,13 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   projected paint/hit testing, R17 SVG software renderer/filter graphs, T208
   text paint wiring, T214/T229 nested scrollport translation, T231 SVG markers/
   feImage/patterns/analytic fill/stroke AA, and T239 inline box decorations/
-  vertical text decoration lowering. `ae-raster` (88 tests) adds R15/R16/R17/
-  R19/T231/T238 slices. `ae-runtime` (256 tests) adds T173/T202/T214/T229
+  vertical text decoration lowering. `ae-raster` (91 tests) adds R15/R16/R17/
+  R19/T231/T238 slices. `ae-runtime` (257 tests) adds T173/T202/T214/T229
   scroll and content deltas, T231 SVG vector/SMIL handler, and T239 decoration
   carrier updates. `ae-compositor` (15 tests) adds `FramePacer` and retained
   `LayerTree`.
-- **Platform/kernel/shell/embed/testing:** `ae-kernel` (36 tests),
-  `ae-renderer` (20 tests), `ae-ipc` (28 tests), and `ae-ipc-schema` (58 tests)
+- **Platform/kernel/shell/embed/testing:** `ae-kernel` (48 tests),
+  `ae-renderer` (28 tests), `ae-ipc` (37 tests), and `ae-ipc-schema` (58 tests)
   add v6 handshake hardening, T207 frame model/`DecoderService`, T211 renderer
   v6 page routing/kernel ring book/IPC SHM ring and descriptor models/decoder
   sandbox handshake, T223 full typed `KernelToRendererV6`/`RendererToKernelV6`
@@ -171,38 +258,38 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   IDB batch round trip, and T241 `SharedBrowserKernel`/
   `IsolatedSession.with_browser_kernel`/per-tab process references. `ae-sandbox`
   (30 tests) adds per-role Seatbelt profiles and scoped policy; `ae-appkit`
-  (16 tests) adds rich events/IME/surfaces (T179/T196); `ae-shell` (144 tests)
+  (21 tests) adds rich events/IME/surfaces (T179/T196); `ae-shell` (222 tests)
   adds WebDriver backend/broker/PresentBuffer/perf-lab/retained scene cache,
   T213 WebDriver loopback CLI/window flags/context menu/find bar/icons/
   `CachedViewport` dirty chunks, T233 shared-kernel live tabs/retained viewport
   scene/hit-test/sprite caches/script directives/WebDriver HTTP+file fetch, and
   T241 shared-kernel `InteractiveBrowser` tabs/fixed+sticky scene diff/
   `HostPage`+AppKit surface lifecycle/attach_cycles/assert_host_clean/mid-text
-  IME/WebDriver window states/Wayland smoke plan. `ae-shell-headless` (243
-  active tests, 58 skipped declarations) adds WebDriver backend/CLI/loopback
+  IME/WebDriver window states/Wayland smoke plan. `ae-shell-headless` (314
+  active tests, 1 skipped declaration) adds WebDriver backend/CLI/loopback
   server, phase trace/script tiers/probe/tolerant layout, T191/T204/T236/T240
   deltas including 71 ported upstream tests, `SharedSubresourceCache`, and
-  stylesheet URL bases (14 upstream tests remain unported). `ae-devtools` (20
+  stylesheet URL bases (wave-2 ported all 14 remaining upstream tests). `ae-devtools` (20
   tests) adds WebDriver Classic HTTP router, BiDi dispatcher/events, and
-  HTTP/WebSocket transports; `ae-embed` (100 tests) adds host contract v2/v3,
+  HTTP/WebSocket transports; `ae-embed` (111 tests) adds host contract v2/v3,
   navigation coordinator, storage adapters/database thread/broker, module
   scripts, and T224 tick_detailed/CSS animations/SPA/history/dynamic scripts/
   script tiers; `ae-embed-ffi` (17 tests) adds contract-version/host-roundtrip
-  exports. `ae-testing` (369 tests) adds receipt v2/replay/WPT server/prelude/
+  exports. `ae-testing` (387 tests) adds receipt v2/replay/WPT server/prelude/
   memory/startup/runner deltas, perf_lab/js_micro/reftest/IDL cache/startup/
   Test262 VM deltas, T207 R03/sandbox renderer tests, and T242 Test262 VM
   expectation alignment.
 - **Smaller deltas:** `ae-a11y` (179 tests) AAM/style-projection/WPT corpus;
   `ae-audio` (30) `OfflineAudioContext`; `ae-webnn` (12) rank-8
-  broadcasting/tensor ops; `ae-webrtc` (15) signaling/ICE/STUN state machines;
-  `ae-webgpu` (12) WebGPU limits/validators; `ae-gc` (79) external bytes/
+  broadcasting/tensor ops; `ae-webrtc` (35) signaling/ICE/STUN state machines;
+  `ae-webgpu` (20) WebGPU limits/validators; `ae-gc` (79) external bytes/
   remembered set/write barriers/moving collections/deferred compaction;
   `ae-embed-ffi` (17) C ABI/contract exports; `ae-extensions` (27) manifest/
   patterns/rules/storage/messaging; `ae-regex` (60) linear Pike VM/backtracker;
   `ae-url` (72) `URLSearchParams.parse_query`/WPT rows; `ae-encoding` (68)
   3,889 WPT rows + ISO-8859-8 fix; `ae-html` (46)/`ae-xml` (32)/`ae-webidl`
   (3)/`ae-workers` (12) T221 processing-instruction/depth/strip-text/charref/
-  exposure/structured-clone deltas; `ae-storage` (92)/`ae-storage-kv` (32
+  exposure/structured-clone deltas; `ae-storage` (93)/`ae-storage-kv` (38
   active, 2 skipped heavy gates) durable engine deltas; fuzz T222 grows to
   **88 targets/262 tests/82 seeds**.
 - **Conformance records:** Test262 9-suite CI tier0 scope went from the T161
@@ -219,46 +306,46 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   100/100 passing (latest recorded T152/T187; not rerun for T237/T243). Full
   records, caveats, and evidence paths are in
   [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md).
-- **Lint debt:** `blood lint --json` reports 0 errors and 2,057 findings (183
-  warnings, 1,874 advice; exit 1). Dominant rules: `needless_clone` 1,602,
-  `unwired_export` 131, `shadowed_param` 76, `unmarked_copy` 76. No lint config
-  disables were added. See [docs/TESTING.md](docs/TESTING.md#lint-status).
+- **Lint debt:** `blood lint --json` reports 0 errors and 2,655 findings (202
+  warnings, 2,453 advice; exit 1). Dominant rules: `needless_clone` 2,154
+  (1 warning), `unwired_export` 132, `unmarked_copy` 79, `shadowed_param` 78,
+  `bool_param_flag` 39. No lint config disables were added. See
+  [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ### Verification
 
 - `blood check` — `ok: check` (whole workspace).
-- `blood test --timeout 180` — `ok listed=0 picked=6150 executed=4031
-  passed=6150 failed=0 skipped=80 refused=0 cached=2119` on macOS arm64,
-  current main through T243. Source declarations are 6,150 non-skipped tests and
-  79 `@skip` declarations; runtime skip 80 includes the Linux-only Vulkan test
-  (`ae.gpu.live linux vulkan portable device computes via wgsl spirv`)
-  skipped on macOS. Skips are documented platform/upstream `@skip` declarations
-  (58 `ae-shell-headless` declarations, 16 `ae-page` declarations, 2
-  `ae-render-tree` timing harnesses, 2 `ae-storage-kv` heavy gates, 1
-  `ae-style` WPT skip, plus the Linux-only `ae-gpu` test). See
-  [docs/TESTING.md](docs/TESTING.md) for the exact list.
+- `blood test --timeout 180` — `ok listed=0 picked=6494 executed=6494
+  passed=6494 failed=0 skipped=8 refused=0` on macOS arm64, current main
+  through T278 at `1c6b421c8` (uncached). Source declares 6,495 non-skipped
+  tests and 7 `@skip` declarations (6,502 declarations); the macOS run picks
+  6,494 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan portable
+  device computes via wgsl spirv`) is skipped on macOS, which reports 8 runtime
+  skips. Skips are documented platform/upstream `@skip` declarations (1 manual
+  golden helper each in `ae-page`/`ae-shell-headless`, 2 `ae-render-tree`
+  timing harnesses, 2 `ae-storage-kv` heavy gates, 1 `ae-style` WPT skip, plus
+  the Linux-only `ae-gpu` test). See [docs/TESTING.md](docs/TESTING.md) for the
+  exact list.
 - `blood test fuzz --fuzz 8` — picked=88 executed=88 passed=88 failed=0
   skipped=174 refused=0 — 88 seeded targets × 8 cases; 174 non-seeded tests
   skipped in fuzz mode.
-- `blood lint --json` — `count=2057 errors=0 warnings=183 advice=1874` (exit 1;
-  findings documented in [docs/TESTING.md](docs/TESTING.md#lint-status)).
+- `blood lint --json` — `count=2655 errors=0 warnings=202 advice=2453` (exit
+  1; findings documented in [docs/TESTING.md](docs/TESTING.md#lint-status)).
 - `blood run xtask -- status` — status audit passed: 0 violations (workspace
   membership, relative links, package-attached numeric claims).
 - Markdown link/anchor checker — 0 broken relative links/anchors across
   `README.md`, `CHANGELOG.md`, `docs/*.md`, and `fuzz/README.md`.
-- Linux evidence: fresh Docker **Ubuntu 24.04 arm64** (native arm64, Blood
-  0.0.26 linux-arm64) full `blood test` on the final tree passed **6,105
-  picked / 6,105 passed / 0 failed / 125 skipped / 0 refused** (`blood check`
-  ok). The first Linux pass exposed and fixed a real cross-signed-root
-  selection bug in `ae-net` (prefer trusted roots over untrusted
-  cross-signed intermediates) plus two macOS-only font tests and the
-  macOS-only shell window-config test were target-gated; the deep runtime
-  tests' timeout was raised to 300 s. Earlier live x86_64 Ubuntu 24.04
-  evidence (pre-wave) was 4,542 passed / 0 failed / 37 skips / 0 refused,
-  with T141 lavapipe compute and T138/T141 aarch64 seccomp/Landlock probes.
-- Buildable entry points verified during the wave: `blood build cli.headless.main
-  -o ae-shell-headless`, `blood build ae.shell.main -o ae-shell`, and
-  `blood build ae.embed.ffi --emit cdylib|staticlib` exporting
+- Linux evidence: the last recorded full Docker **Ubuntu 24.04 arm64** run
+  (native arm64, Blood 0.0.26 linux-arm64) on the pre-wave-2 tree passed
+  **6,105 picked / 6,105 passed / 0 failed / 125 skipped / 0 refused** (`blood
+  check` ok). The final wave-2 Linux Docker run is pending T280 and will be
+  appended to [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md);
+  earlier live x86_64 Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0
+  failed / 37 skips / 0 refused, with T141 lavapipe compute and T138/T141
+  aarch64 seccomp/Landlock probes.
+- Buildable entry points verified during the T149–T243 wave: `blood build
+  cli.headless.main -o ae-shell-headless`, `blood build ae.shell.main -o
+  ae-shell`, and `blood build ae.embed.ffi --emit cdylib|staticlib` exporting
   `aux_engine_abi_version`/`aux_engine_eval` (plus T224 contract exports);
   `blood build ae.shell.headless.main` remains rejected by the non-root `needs`
   restriction.
@@ -272,16 +359,18 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - Experimental, pre-alpha; not production software. See
   [docs/SECURITY.md](docs/SECURITY.md).
 - Not full 80d9660b parity and not full browser conformance. Remaining gaps
-  include Test262 beyond the recorded 9-suite tier0 scope (tiers 1–3 and the
-  full 54,117-file corpus are not measured/limited), WPT suites beyond
-  css-color/display/nesting/shadow, the same-host upstream `run-in` failure,
-  **14 unported upstream `ae-shell-headless` tests**, `ae-page` 16 skipped
-  declarations, 4 upstream `ae-testing` memory/launch tests, `ae-embed` 5 JS
-  persistence tests, async NetworkService/fetch streaming in shell/runtime/
-  embed, `ae-net` service/reactor and cache-privacy residuals, full
-  `ae-js-vm` semantic/arena gaps, and GPU glyph-atlas upload caching/Linux
-  re-verification. See per-crate `PORT_STATUS.md` files and
-  [docs/PARITY.md](docs/PARITY.md).
+  include Test262 beyond the selected 9-suite scope (the selected scope matches
+  Rust tier-for-tier; the full 54,117-file corpus is unmeasured), WPT suites
+  beyond css-color/display/nesting/shadow, the same-host upstream `run-in`
+  failure, **60 unported upstream `ae-shell` test functions**, PDF JPX/JBIG2/
+  encryption/linearization/full CFF-CID/remote fetch, kernel no separately
+  built execve/seccomp storage binary/decoder-GPU OS children/renderer reader
+  thread, net no mio/OS reactor thread or in-flight cancellation, security
+  external interop/crypto audit, legacy compatibility APIs (`ae-ipc-schema`
+  aliases, legacy `ae-storage` IndexedDB API, `ae-embed` `ABI_VERSION` 1),
+  live Chrome/WindowServer/Wayland/Linux x86_64 evidence, and the pending
+  final wave-2 Linux Docker run (T280). Full per-crate limits are in
+  `PORT_STATUS.md` and [docs/PARITY.md](docs/PARITY.md).
 - Cryptography, TLS 1.3, X.509, QUIC, HTTP/3, and the T210 Brotli decoder are
   unaudited clean-room implementations; external interop evidence is limited to
   loopback OpenSSL 3.6.3 TLS 1.3/HTTP/1.1 probes (no external QUIC/HTTP3/DNS
@@ -291,15 +380,17 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   `allow_ffi: true` root provides `MetalFfi`; portable Vulkan routes to native
   `VulkanDevice` via `VulkanFfi` on every host with typed `BackendUnavailable`
   off Linux/missing `libvulkan.so.1` (no software fallback). T188 shared
-  surfaces/timeline fences and T235/T238 GPU raster core parity are live-verified
+  surfaces/timeline fences, T235/T238 GPU raster core, and T255
+  tight-bounds/glyph-atlas cache/render-pass wrapper are live-verified
   same-process on macOS only; Linux lavapipe compute evidence is from T138/T141
-  and was not re-run for this wave; no physical GPU was exercised; non-coherent
-  paths and async/cross-process fence handoff are untested.
+  and was not re-run on the wave-2 tree (pending T280); no physical GPU was
+  exercised; non-coherent paths and async/cross-process fence handoff are
+  untested.
 - Opt-in Linux seccomp/Landlock bridge was live-probed on native aarch64 Docker
   (seccomp `EPERM`, Landlock apply); x86_64 seccomp only under qemu emulation;
   default Linux sandbox enforcement remains `PR_SET_NO_NEW_PRIVS` only.
-- Lint debt remains at 2,057 findings (0 errors; 183 warnings, 1,874 advice)
-  from the parity wave, deferred for focused cleanup.
+- Lint debt remains at 2,655 findings (0 errors; 202 warnings, 2,453 advice)
+  after the parity waves, deferred for focused cleanup.
 
 ### See also
 

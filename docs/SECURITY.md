@@ -17,21 +17,27 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (6,150 passed, 0 failed, 80 skipped at the
-  recorded macOS snapshot on current main through T243 + Linux fixes) verify
-  the ported API surface and ported test suite. Fresh Docker **Ubuntu 24.04
-  arm64** full `blood test` passed **6,105/6,105, 0 failed, 125 skipped, 0
-  refused** (`blood check` ok; fixes for cross-signed root selection and
-  macOS-only test gating recorded in
-  [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); earlier live x86_64
-  evidence (pre-wave) was 4,542 passed / 37 skips.
+- `blood check` and `blood test` (6,494 passed, 0 failed, 8 skipped at the
+  recorded macOS snapshot on current main through T278) verify the ported API
+  surface and ported test suite. The last recorded fresh Docker **Ubuntu 24.04
+  arm64** full `blood test` on the pre-wave-2 tree passed **6,105/6,105, 0
+  failed, 125 skipped, 0 refused** (`blood check` ok; fixes for cross-signed
+  root selection and macOS-only test gating recorded in
+  [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the final wave-2 Linux
+  Docker run is pending T280. Earlier live x86_64 evidence (pre-wave) was
+  4,542 passed / 37 skips.
   `blood test fuzz --fuzz 8` runs 88 seeded fuzz targets for 8 cases each and
   skips 174 non-seeded tests; it is a local determinism/totality check, not a
   coverage-guided fuzzing campaign. None of these are a security audit or full
-  conformance run. Test262 tier0 1,328/1,328 in the 9-suite CI scope and WPT
-  677/678 in the four css suites are recorded conformance evidence, not
-  complete corpora; test fixtures are curated slices and embedded corpora, not
-  complete WPT/Test262 runs.
+  conformance run. Test262 selected 9-suite scope (tier0 1,328/1,328, tier1
+  377/1,328, tier2 1,311/1,328, tier3 949/1,328 matching Rust tier-for-tier)
+  and WPT 677/678 in the four css suites are recorded conformance evidence,
+  not complete corpora; test fixtures are curated slices and embedded corpora,
+  not complete WPT/Test262 runs. Live Chrome/WindowServer/Wayland/Linux x86_64
+  evidence remains absent, 60 upstream shell test functions are unported, and
+  PDF JPX/JBIG2/encryption, kernel execve/seccomp storage binary and renderer
+  reader thread, net mio/OS reactor and in-flight cancellation, and legacy
+  compatibility APIs remain gaps.
 - The Rust reference's proof artifacts (Verus/Kani models, SMT checks, Miri
   runs, fuzzing) did not certify Blood Engine. `ae-gc` and `ae-url` mirror some
   Kani/Verus proof obligations as ordinary Blood tests over concrete witnesses
@@ -250,18 +256,32 @@ architecture, not a certified implementation.
   IPC bytes and validates handshake/wire messages, but its coverage and the
   kernel's process model have not been audited in the Blood port. Wayland/Linux
   native window support is not provided by `ae-shell`.
+- **POSIX descriptor and process bridges (T262/T277):** `ae-ipc`/`ae-kernel`
+  now pass real shared-memory/sealed descriptors over `SCM_RIGHTS`, apply
+  `SO_RCVTIMEO`/`SO_SNDTIMEO`, supervise a real forked OS storage child with
+  SIGKILL/restart, and accept descriptor-bearing `LoadDocumentShm`/`AttachFonts`/
+  `AttachRing`/sealed `BulkCommand` frames in the renderer; `ae-embed` adds an
+  opt-in real OS child path. These C shims (`posix_bridge.c`, `os_bridge.c`,
+  `storage_bridge.c`) carry native fd/process-lifetime risk and are not
+  independently audited: a leaked or reused descriptor, wrong ownership close,
+  or fork-child failure is a native risk. The renderer protocol loop is still
+  single-threaded (no dedicated reader thread), the storage child is fork-based
+  without a separate execve/seccomp binary, macOS shm cannot grow past its
+  initial mapping, and there is no retained kernel ring mapping/FrameReady
+  demux yet.
 
 ## FFI bridges and native code
 
 Blood source has no `unsafe`, but native calls and C code exist:
 
-- **`ae-appkit`:** a 510-line C/Objective-C shim (`appkit_bridge.c`) makes
+- **`ae-appkit`:** a 1,175-line C/Objective-C shim (`appkit_bridge.c`) makes
   monomorphic `objc_msgSend` calls into AppKit/Foundation/CoreGraphics/
   CoreFoundation and uploads CPU RGBA frames as `CGImage`. It is not memory-safe
   Rust-style code; bugs in the C shim or AppKit interactions are native risks.
-  T179/T196 add rich input/IME/patch/surface state. The window requires the
-  main thread; misuse of `Window` handles or omitted `Window.release` can leak
-  native resources.
+  T179/T196 add rich input/IME/patch/surface state; T263/T266/T273 add the
+  full `NSTextInputClient` protocol, `interpretKeyEvents:` routing, and
+  `Window.set_frame`. The window requires the main thread; misuse of `Window`
+  handles or omitted `Window.release` can leak native resources.
 - **`ae-gpu` native Metal:** the portable `Device` Metal backend and the
   explicit `MetalDevice` API use a 2,462-line C shim (`metal_bridge.c`) behind
   the safe `MetalFfi` service to call Metal/Foundation/CoreFoundation/IOSurface
@@ -331,7 +351,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (277 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (281 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
@@ -397,10 +417,12 @@ Blood source has no `unsafe`, but native calls and C code exist:
   (snapshot sync used instead; fetch is a stateless function pointer), some
   exotic stream edges, deterministic per-realm crypto randomness and
   storage-limited RSA key parameters, deterministic English/Western Intl/
-  Temporal subset with legacy accessor leniency, metadata-only JIT/GC hooks,
-  ShadowRealm host `$262` source-phase hooks outside `importValue`, and
-  Test262 tiers 1–3/full corpus unmeasured. Do not
-  rely on incomplete features for isolation or correctness.
+  Temporal subset with legacy accessor leniency, ShadowRealm host `$262`
+  source-phase hooks outside `importValue`, no native machine-code JIT
+  execution (T261/T265 guarded-region/OSR/deopt/interrupt hooks run through the
+  safe interpreter/emulator), and the full Test262 corpus unmeasured (selected
+  tiers match Rust tier-for-tier). Do not rely on incomplete features for
+  isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
   treated as executing trusted/controlled test scripts. There is no moving-GC/
   JIT deopt security model, and missing host retention is not a security
@@ -435,7 +457,8 @@ Blood source has no `unsafe`, but native calls and C code exist:
   Ubuntu 24.04 and native aarch64 Docker (no physical GPU, non-coherent paths
   untested, many live Linux features unverified); T235/T238 add the R20a GPU
   raster core and `ae-raster` wiring with live macOS Metal tests (Linux not
-  re-run after T207/T188/T235/T238). HAL graphics/texture/render-pass
+  re-run after T207/T188/T235/T238/T255; final wave-2 Linux Docker run pending
+  T280). HAL graphics/texture/render-pass
   operations return typed milestone errors matching Rust. The pure-Blood
   `software.blood` core is retained only as a helper module.
 - Clean-room parsers/codecs (`ae-html`, `ae-css`, `ae-xml`, `ae-url`,

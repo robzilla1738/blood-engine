@@ -380,3 +380,161 @@ tests. The Linux-only lavapipe Vulkan test (`ae.gpu.live linux vulkan portable
 device computes via wgsl spirv`) executed and passed in this run. No physical
 GPU hardware was exercised and non-coherent/window-system live paths remain
 unverified.
+
+---
+
+# Wave-2 follow-up records (T245–T278, 2026-12-31)
+
+Earlier T152/T161/T210/T237/T243 records above are retained as historical
+baselines. This section records the wave-2 gap closures and refreshed
+verification snapshot after T245–T278 merged on current main. Linux wave-2
+evidence is appended separately below after T280.
+
+## Test262 selected 9-suite scope (T265)
+
+Command scope: the 9 CI suites, `--tier all --jobs 3`, 1,328 cases total;
+before receipt `engineSha` `c1c67cab14434c3a41ebd7744b532d903dbc3ea8` (T265
+commit; merged as `3eaccf223`). All 9 suites finish rc=0 with 0 crashes, 0
+harness errors, 0 failed cases in before/after runs. The selected-scope
+counts match the Rust `80d9660b` reference tier-for-tier.
+
+| Tier | Cases | T261/before passed | T265/after passed | Unavailable | Deoptimized before → after | Rust parity |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| tier0-interpreter | 1328 | 1328/1328 | **1328/1328** | 0 | 0 → 0 | exact |
+| tier1-baseline-jit | 1328 | 337/1328 | **377/1328** | 17 | 974 → 934 | exact (deoptimized 934) |
+| tier2-fast-optimizing-jit | 1328 | 1281/1328 | **1311/1328** | 17 | 30 → **0** | exact (deoptimized 0) |
+| tier3-peak-optimizing-compiler | 1328 | 883/1328 | **949/1328** | 173 | 272 → 206 | exact (deoptimized 206) |
+
+T265 closes the guarded-region runtime gaps behind those tier counts:
+prototype-chain and exotic array/`arguments` own-property lookup,
+native/target-chain `OrdinaryHasInstance` with `Symbol.hasInstance`, BigInt
+`StrictEquality` by mathematical value, and real `LeafResult.Deferred`
+boundary dispatch inside the region epoch with entries/completions claimed
+only after dispatch. Unavailable counts are 17/17/173 and deoptimized counts
+934/0/206, identical to Rust `80d9660b` on the same scope; tier2 deoptimized
+is 0. These are **selected 9-suite scope** results only — the full 54,117-file
+Test262 corpus was not run.
+
+Evidence:
+`/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/parity-runs/blood-test262-t265/`
+with `before-{arguments,while,less-than,modulus,array-from,array-map,array-filter,array-every,array-some}.json`
+(+ `.log`/receipt), matching `after-*` files, `before-status.txt` /
+`after-status.txt` (`DONE`, rc=0 for every suite), and focused probe receipts
+(`probe-argdef.json`, `probe-args573.json`, `probe-args6.json`,
+`probe-deferred.json`, `probe-every.json`, `probe-inst.json`).
+
+## Wave-2 gap-closure summary (T245–T278)
+
+- **Shell-headless:** all 14 previously unported upstream tests ported (7
+  progressive loading, 6 module graph, dynamic stylesheet); all 51 skipped
+  blocker declarations and all SVG blockers closed; `r01` 10k-deep rendering
+  passes on a real 8 MiB stack; phase-trace HTTP measured hop timing passes.
+  `ae-shell-headless` is **314 active tests / 1 skipped declaration** (manual
+  golden helper only).
+- **Page:** all dependency skips closed (Path2D/readyState/named access, 11
+  async/streaming fetches, login TLS/H2 session pooling/cookie jar);
+  `ae-page` is **127 active tests / 1 skipped declaration** (manual golden
+  helper only).
+- **Embed/storage/process:** all 5 JS persistence tests ported/passing; shared
+  IndexedDB cross-tab upgrades/durable restart, `LocalStorageBackend`, opt-in
+  real OS storage child, per-view database transports. `ae-embed` is **111
+  tests**. Real OS POSIX SHM/memfd/seals/`SCM_RIGHTS`/process supervision/
+  forked storage child in `ae-ipc`/`ae-kernel`/`ae-renderer`; descriptor-
+  bearing kernel→renderer `LoadDocumentShm`/`AttachFonts`/`AttachRing`, sealed
+  `BulkCommand`/bulk credit, socket timeouts, surface/fence handles, renderer
+  realm interrupt/cancel. `ae-ipc` **37**, `ae-kernel` **48**, `ae-renderer`
+  **28**. `ae-storage-kv` shared leader group commit/shared-mutex coalescing,
+  lazy `PinnedSnapshot`/CoW, exact `DurableStore.transaction` base reads/
+  bytes, blob-local snapshot errors: **38 active / 2 skipped** (`ae-storage`
+  **93**).
+- **VM/JIT/style:** real guarded-region eval/telemetry/forced deopt, loop-OSR
+  interpreter hook, VM interrupt latch, script-tier execution, deferred-
+  boundary dispatch; Test262 selected tiers 1–3 match Rust. `ae-js-vm` **281**,
+  `ae-jit` **273**. Typed `PropertyId` `ComputedStyle` migration complete
+  across style/layout/paint/render-tree/runtime/js-vm/page/shell/headless.
+- **GPU/WebGPU/WebRTC/a11y/PDF/text/wasm:** tight layer bounds, persistent
+  glyph-atlas buffer cache, render-pass wrapper; WebGPU CPU resources/
+  pipelines/bind groups/command encoder/render+compute execution/shader cache
+  (**20 tests**); WebRTC SDP fingerprint/mux, STUN integrity/fingerprint, ICE
+  check exchange/role conflict, TURN allocation/auth/nonce, DTLS/SRTP/SCTP
+  models, UDP loopback (**35 tests**); full pinned static a11y WPT corpus
+  (1,188 rows: accname 510, wai-aria 264, html-aam 362, core-aam 8, svg-aam 44;
+  **179 tests**); PDF blend modes/soft masks/Separation-DeviceN-Lab/function
+  0+4/patterns/text mode 3/widths/CCITT T.5 align plus Type0 widths/UseCMap/
+  ICCBased/Indexed bases/ShadingType1/function4 loops/softmask TR/BC/G/Matte/
+  DCT Decode/T.6 uncompressed/Type1 encodings (**64 tests**); composite
+  CBDT/EBDT PNG components/`ClusterGlyphs`/zero-copy TTC scan/Borrowed blob
+  (**ae-text 258**); wasm `CallSession`/`CallStep`/`HostAbort`/`resume_call`/
+  deferred start/tags (**180**).
+- **Net/testing/shell:** resolver config/split-horizon fallback, Happy Eyeballs
+  racer, `ReactorHandle` queue envelope, TLS override, range revalidation, H2
+  multi-chunk fix, 1+100 MiB bulk (**503 tests**); per-hop fetch timing spans/
+  phase trace. Real Chrome WebDriver session/`measure_chrome_tabs`, live
+  wptserve document/include/cookie bridge, module OSR evidence (**ae-testing
+  387**, `ae-devtools` **20**). Retained command-level `ViewportRenderer`,
+  scroll-only reuse/tile/sprite grouping, full AppKit `NSTextInputClient`/
+  `interpretKeyEvents:`/screen rect, WebDriver durable storage runtime/live
+  bounds, Wayland plan, 31 new upstream shell tests (**ae-shell 222 +
+  ae-appkit 21 = 243**; 60 upstream shell test functions remain unported).
+
+## Updated verification snapshot (T279 refresh, main through T278)
+
+Date: 2026-12-31 · Host: macOS arm64 (Darwin), Blood 0.0.26
+(`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) · worktree
+`worktrees/T279/blood-engine` branch `sg/T279` from `main` at `1c6b421c8`.
+
+- `blood check` -> `ok: check`.
+- `blood test --timeout 180` -> `ok listed=0 picked=6494 executed=6494 passed=6494 failed=0 skipped=8 refused=0` (uncached).
+  Source declares 6,495 non-skipped tests and 7 `@skip` declarations (6,502
+  declarations); the macOS run excludes/reports the Linux-only Vulkan test as
+  skipped, yielding 8 skips (2 manual golden helpers, 2 `ae-render-tree` timing
+  harnesses, 2 `ae-storage-kv` heavy gates, 1 `ae-style` WPT skip, 1 Linux-only
+  `ae-gpu` Vulkan test).
+- `blood test fuzz --fuzz 8` -> `ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0`.
+- `blood lint --json` -> `count=2655 errors=0 warnings=202 advice=2453`.
+- `blood run xtask -- status` -> `Status audit passed: 0 violations.`
+- Markdown link/anchor checker -> 0 broken relative links/anchors.
+- Source totals -> 1,488 `.blood` files, 1,172,579 lines.
+- WPT css reftests unchanged at **677/678** (T243; css-color 321/321,
+  css-display 225/226 with `run-in/run-in-replaced-001.xht` upstream-bug
+  failure matching Rust same-host, css-nesting 17/17, css-shadow 114/114).
+  Top-sites 100/100 cases unchanged.
+
+## Remaining gaps after wave 2 (honest list)
+
+- Live Chrome/WindowServer/Wayland and Linux x86_64 evidence absent/limited;
+  60 unported upstream `ae-shell` test functions (large payloads, progressive
+  shell, cpu-waste regression, mac input journeys, preview CPU journeys, child
+  authority, indexeddb profile, network session, perf/recovery, many tabs,
+  ignored CLI WindowServer smokes), no live WindowServer/system-IME smoke.
+- PDF JPX/JBIG2 filters, encryption, linearization, full CFF/CID fidelity, and
+  remote fetch; a11y static corpus only (no general external WPT runner/
+  dynamic `aria-utils.js`/`test_driver` rows, no native `NSAccessibility`
+  bridge); WebRTC in-memory TURN/bounded DTLS/no external interop; WebGPU
+  CPU-only/single-mip restrictions.
+- Test262 full corpus unmeasured (selected 9-suite scope matches Rust
+  tier-for-tier; unavailable 17/17/173 identical to Rust); WPT suites beyond
+  the four css suites not run; the same-host `run-in` upstream failure.
+- Kernel has no separately built `ae-storage-proc` execve/seccomp binary,
+  inherited fd-3 handshake/SCM_RIGHTS blob pipe, decoder/GPU OS children, or
+  dedicated renderer reader thread/retained ring demux; macOS shm cannot grow
+  past its initial mapping.
+- Net has no mio/OS reactor thread, cross-thread channels, or mid-socket
+  in-flight cancellation; Happy Eyeballs racing is caller-driven; resolver
+  worker is caller-pumped; H2 transport sharing is logical; per-request TLS
+  override does not cover resolver TLS config.
+- Security: clean-room crypto/TLS/QUIC/Brotli unaudited; external interop
+  limited to loopback OpenSSL TLS 1.3/HTTP/1.1; no non-macOS keychain.
+- Legacy compatibility APIs: `ae-ipc-schema` aliases remain legacy lifecycle
+  subset, legacy `ae-storage` IndexedDB API retained, `ae-embed` `ABI_VERSION`
+  stays 1 and C header lacks T224 exports.
+- Lint debt: 2,655 findings (0 errors; 202 warnings, 2,453 advice).
+- Linux wave-2 verification: **final Docker wave-2 run pending T280 —
+  appended below.** Last recorded Linux Docker Ubuntu 24.04 arm64 run was
+  6,105/6,105 passed, 0 failed, 125 skipped, 0 refused on the pre-wave-2 tree.
+
+## Final Docker wave-2 Linux run (pending T280)
+
+_Pending T280: append the final wave-2 Docker Ubuntu 24.04 arm64 run result
+below this line. Do not claim a wave-2 Linux pass until this placeholder is
+replaced with the recorded log._
