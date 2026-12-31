@@ -249,7 +249,11 @@ sentinel. The scroll offset is not applied by layout itself;
 document's scope while `ae-paint` consumes it to translate a scrollport's
 descendants inside its existing overflow clip.
 
+T229 follow-up: `LayoutArena.build*` now reads the document's canonical
+`element_scroll_offsets` scroll map and overlays the runtime's filtered carrier
+attributes as a fallback for cloned render documents, so each layout pass
+projects persisted offsets onto `Fragment.scrollport`; programmatic scrolling
+and `scroll` events stay in `ae-js-vm`/`ae-runtime`.
 Remaining gaps (exact): layout does not perform programmatic scrolling on its
-own, emit nested `scroll` events, or maintain scroll offsets across layout
-re-runs; sticky positioning continues to use only the viewport
-`ConstraintSpace.scroll_inline`/`scroll_block`.
+own or emit scroll events; sticky positioning continues to use only the
+viewport `ConstraintSpace.scroll_inline`/`scroll_block`.
