@@ -4,11 +4,12 @@ This package is the Blood 0.0.26 edition of Rust `crates/ae-page` (commit
 `80d9660b`), namespace `ae.page`, package `ae-page` version `0.1.0`. It
 implements the crate's public API and behavior over the current Blood
 dependencies without stubs or `unsafe`. All 98 Rust test names are present;
-69 Rust tests pass unchanged in intent, 29 are skipped with explicit dependency
-gaps below, 13 adapted tests cover Blood-specific harness/bridge behavior, and
-four T212 Blood-only tests cover color-glyph palette rules/mixes, COLR/SVG/
-bitmap lowering, paint-command lowering, and synthetic bold/oblique (plus one
-skipped manual golden regenerator).
+70 Rust tests pass unchanged in intent, 28 are skipped with explicit dependency
+gaps below, 13 adapted tests cover Blood-specific harness/bridge behavior, four
+T212 Blood-only tests cover color-glyph palette rules/mixes, COLR/SVG/bitmap
+lowering, paint-command lowering, and synthetic bold/oblique, and two T234
+Blood-only tests cover compressed WOFF1 and malformed WOFF2 page loading (plus
+one skipped manual golden regenerator).
 
 ## Module map
 
@@ -16,7 +17,7 @@ skipped manual golden regenerator).
 |---|---|---|
 | `src/lib.rs` | `lib.blood`, `package.blood` | `CRATE_NAME = "ae-page"`; dependencies mirror the Rust crate plus `ae-js-vm` for the fetch host bridge. Blood has no nested modules, so items share the flat `ae.page` namespace. |
 | `src/render.rs` | `render.blood` | Render options/diagnostics/errors, `RenderedPage`, interaction probing, live scene/frame/cache APIs, CSSOM/adopted sheet merging, device scale, PNG output, preload link loads, and render entry points (`render_html`, `render_xhtml`, `render_url`, `render_url_with_profile`, `render_live_document*`) ported. `RenderOptions` carries Blood-only public bridge fields (`subresource_cache`, `non_blocking_subresources`, `device_scale`, `probe_interactions`, `script_tier`) and CSSOM/adopted state threaded from the live page. |
-| `src/layout.rs` | `layout.blood` | Style cascade/live resolution, media environment, fonts/font-face installation, document charset detection, WOFF1 unpacking, local CJK/unicode-range fallback, CSSOM overrides/adopted sheets, and widget presentation ported. WOFF2 unpacking is unavailable (no Brotli decoder). |
+| `src/layout.rs` | `layout.blood` | Style cascade/live resolution, media environment, fonts/font-face installation, document charset detection, WOFF1/WOFF2 unpacking through `ae.text.decode_woff1`/`decode_woff2` and bounded `ae-codec` zlib/Brotli decoders, local CJK/unicode-range fallback, CSSOM overrides/adopted sheets, and widget presentation ported. |
 | `src/paint.rs` | `paint.blood` | PNG encoder (byte-identical DEFLATE/CRC/Adler), paint styles, frame labels/cutoffs, scroll clamping, canvas/page URL collection, and deterministic CPU raster helpers ported. |
 | `src/load/mod.rs` | `load/mod.blood`, `load/page_loader.blood` | `ResourceFailure`, `ResourceFailureReason`, `ResourceInvalidation`, `OpenedLoader`, `FilePageLoader`, `resolve_reference`, MIME/status/document validation, data-URL decoding, HTML/XHTML detection, images/srcset/sizes selection, and style-sheet collection ported. |
 | `src/load/net_loader.rs` | `load/net_loader.blood`, `load/navigation.blood` | `NetworkPolicy`, `NetworkProfile`, `NetworkService`, `NetLoader`, `SharedSubresourceCache`, document/script/POST/navigation fetches, fetch-for-script, script batching, prefetching, and URL redaction ported. Blood `NetworkService`/profile is a per-request `ae.net.HttpClient` handle rather than a persistent reactor; navigation types are local because Blood `ae-embed` has no navigation module. |
@@ -56,10 +57,13 @@ skipped manual golden regenerator).
    cascade. The `insertRule` path uses the host CSSOM directly.
 5. **Device scale.** Non-1.0 `device_scale` is a nearest-neighbour post-scale
    of the raster output rather than a scaled layout viewport.
-6. **WOFF1 / charset.** WOFF1 unpacking (`decode_woff1_bytes`) and
-   `DocumentCharset`/unicode-range/CJK fallback detection are implemented
-   locally because the Blood dependencies do not expose those Rust helpers.
-   WOFF2 remains unsupported (below).
+6. **WOFF1/WOFF2 / charset.** Font-face loading unpacks WOFF1 through
+   `ae.text.decode_woff1` and WOFF2 through `ae.text.decode_woff2` (wired to
+   the bounded `ae-codec` `inflate_zlib` and `decompress_brotli` decoders),
+   with public `decode_woff1_bytes`/`decode_woff2_bytes` wrappers; malformed
+   or undecodable containers are skipped. `DocumentCharset`/unicode-range/CJK
+   fallback detection remain implemented locally because the Blood
+   dependencies do not expose those Rust helpers.
 7. **Image decode counters.** `image_decode_stats().off_thread_decodes` is a
    monotonic timestamp proxy; LRU eviction/downscale counters are not globally
    tracked. The LRU budget/order, natural-size preservation, downscaling, and
@@ -87,7 +91,6 @@ here with the missing Blood dependency behavior:
 | `render_html_fires_ready_state_dom_content_loaded_and_body_onload` | Blood `ae-runtime`/`ae-js-vm` report `document.readyState` as `complete` and do not dispatch `readystatechange` transitions. |
 | `render_html_window_named_access_covers_canonical_numeric_ids` | Blood `ae-js-vm` has no numeric Window named-property access for element ids. |
 | `light_dom_selection_paints_cleanly_alongside_shadow_dom_text` | Blood `ae-dom` range construction rejects shadow-tree boundaries in mixed light/shadow trees. |
-| `woff2_font_face_installs_and_renders_glyphs` | Blood `ae-codec` has no Brotli decoder; WOFF2 cannot be unpacked. |
 | `prepare_live_scene_throttles_offscreen_infinite_animation_but_not_fixed_or_finite` | Blood `ae-dom` lacks tracked-animation bounds/deadline APIs. |
 | `prefetch_work_queue_does_not_serialize_behind_slow_resources` | Needs a multi-connection timing server; Blood `ae-net.ScriptedServer` is single-connection/synchronous. |
 | `a_body_nobody_consumes_stops_at_the_delivery_window` | Blood `ae-net` has no `NetworkService` reactor/credit-window delivery. |
