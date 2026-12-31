@@ -149,11 +149,16 @@ Remaining unported or skipped Rust test functions (4):
    implemented and tested (4 tests).
 5. **`src/test262_vm.rs` minor parity:** async compiled completions and module
    execution per Tier 1/3 are ported; the upstream `install_test262_host` VM API
-   is absent (Blood realm setup uses its existing `HOST_262_PRELUDE`), module
+   is absent (Blood realm setup uses its existing `HOST_262_PRELUDE`), and module
    loop-OSR compiled entries stay honestly unavailable because the arena
-   interpreter keeps loops interpreted, and the upstream Tier 2 deferred-boundary
-   assertion remains on Blood's adapted expectation. `tier1_runs_modules_honestly_and_runs_async`
-   passes with the honest OSR fallback.
+   interpreter keeps loops interpreted. The `80d9660b` deferred-boundary and
+   refusal-or-region expectations are ported to Blood's honest observation: the
+   Tier 2 bare `foo();` call plans a deferred boundary region and completes as
+   `Deoptimized` with an `Ok(Throw)` completion, while the variant trace shows
+   Tier 2's `refused` helper as a deferred boundary (no refusal trace) and keeps
+   Tier 3's typed refusal; guarded-region/bailout telemetry remains honestly
+   empty. `tier1_runs_modules_honestly_and_runs_async` passes with the honest OSR
+   fallback.
 6. **`src/bin/wpt_reftest_runner.rs` Chrome availability:** Chrome oracle
    evaluation, capture, columns, receipt enrichment, pin parsing, and viewport
    clipping are ported and unit-tested; a host without Chrome reports per-case
