@@ -1,350 +1,59 @@
 namespace ae.raster
 
-// Hybrid GPU rasterizer built on owned `ae-gpu` and `ae-shader`.
+// Hybrid GPU rasterizer built on the owned R20a GPU raster core in `ae-gpu`.
 //
-// Tier A batches axis-aligned rectangles into one instanced render draw. Tier B
-// builds sparse horizontal strip jobs, uploads flattened Bezier control geometry,
-// and analytically evaluates nonzero/even-odd coverage in a live GPU compute
-// shader. Command ordering is preserved by flushing batches at tier boundaries.
+// The closed-list WGSL shaders live only in `ae.gpu` (`raster_shaders.blood`);
+// this module owns display-list traversal, path strip construction, and layer
+// orchestration while `ae.gpu.GpuRasterCore` owns the retained target, AOT
+// pipelines, glyph atlas, and compute/render pass encoders.
 //
 // Spec: Aux Engine SPEC §13 (Hybrid Tiered GPU Renderer, Tier A and Tier B).
 
-priv const LEGACY_TIER_A_WGSL: str = r"
-// sRGB electro-optical transfer (encode only). The hybrid framebuffer holds
-// sRGB-encoded premultiplied values so fixed-function blending performs CSS
-// sRGB compositing, exactly like the CPU reference rasterizer.
-fn srgb_encode(c: f32) -> f32 {
-    if (c <= 0.0031308) { return 12.92 * c; }
-    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-}
-
-struct QuadInstance {
-    rect: vec4<f32>,
-    color0: vec4<f32>,
-    color1: vec4<f32>,
-    gradient: vec4<f32>,
-    clip: vec4<f32>,
-    meta: vec4<f32>,
-};
-
-struct VertexOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) rect: vec4<f32>,
-    @location(1) color0: vec4<f32>,
-    @location(2) color1: vec4<f32>,
-    @location(3) gradient: vec4<f32>,
-    @location(4) clip: vec4<f32>,
-    @location(5) meta: vec4<f32>,
-};
-
-@group(0) @binding(0) var<storage, read> instances: array<QuadInstance>;
-@group(0) @binding(1) var<storage, read> viewport_params: array<vec4<f32>>;
-
-@vertex
-fn vs_main(
-    @builtin(vertex_index) vertex_index: u32,
-    @builtin(instance_index) instance_index: u32,
-) -> VertexOut {
-    let inst = instances[instance_index];
-    let x0 = inst.rect.x - 1.0;
-    let y0 = inst.rect.y - 1.0;
-    let x1 = inst.rect.z + 1.0;
-    let y1 = inst.rect.w + 1.0;
-    let span_x = x1 - x0;
-    let span_y = y1 - y0;
-    // A single conservative triangle covers the whole padded box:
-    // (x0, y0), (x0 + 2*span_x, y0), (x0, y0 + 2*span_y). The fragment shader
-    // evaluates the exact analytic rectangle/clip coverage, so every pixel with
-    // positive coverage is inside this triangle exactly once. One triangle per
-    // instance also avoids a shared-triangle-edge double blend on backends
-    // without a top-left fill rule.
-    var x = x0;
-    var y = y0;
-    if (vertex_index == 1u) {
-        x = x0 + (span_x * 2.0);
-    }
-    if (vertex_index == 2u) {
-        y = y0 + (span_y * 2.0);
-    }
-    let width = viewport_params[0].x;
-    let height = viewport_params[0].y;
-    let ndc_x = ((x / width) * 2.0) - 1.0;
-    let ndc_y = 1.0 - ((y / height) * 2.0);
-    return VertexOut(
-        vec4<f32>(ndc_x, ndc_y, 0.0, 1.0),
-        inst.rect,
-        inst.color0,
-        inst.color1,
-        inst.gradient,
-        inst.clip,
-        inst.meta,
-    );
-}
-
-fn axis_coverage(edge0: f32, edge1: f32, center: f32) -> f32 {
-    let lo = center - 0.5;
-    let hi = center + 0.5;
-    return clamp(min(edge1, hi) - max(edge0, lo), 0.0, 1.0);
-}
-
-fn rect_coverage_local(rect: vec4<f32>, x: f32, y: f32) -> f32 {
-    return axis_coverage(rect.x, rect.z, x) * axis_coverage(rect.y, rect.w, y);
-}
-
-fn srgb_decode_local(c: f32) -> f32 {
-    let sign = select(-1.0, 1.0, c >= 0.0);
-    let a = abs(c);
-    if (a <= 0.04045) { return c / 12.92; }
-    return sign * pow((a + 0.055) / 1.055, 2.4);
-}
-
-fn gradient_color_local(line: vec4<f32>, c0: vec4<f32>, c1: vec4<f32>, x: f32, y: f32, space: f32, pos0: f32, pos1: f32) -> vec4<f32> {
-    let dx = line.z - line.x;
-    let dy = line.w - line.y;
-    let len_sq = (dx * dx) + (dy * dy);
-    var t = 1.0;
-    if (len_sq != 0.0) {
-        let numerator = ((x - line.x) * dx) + ((y - line.y) * dy);
-        t = clamp(numerator / len_sq, 0.0, 1.0);
-    }
-    var local = 0.0;
-    if (pos1 > pos0) {
-        local = clamp((t - pos0) / (pos1 - pos0), 0.0, 1.0);
-    } else if (t >= pos0) {
-        local = 1.0;
-    }
-    var p0 = c0;
-    var p1 = c1;
-    if (space > 0.5) {
-        p0 = vec4<f32>(srgb_encode(c0.x), srgb_encode(c0.y), srgb_encode(c0.z), c0.w);
-        p1 = vec4<f32>(srgb_encode(c1.x), srgb_encode(c1.y), srgb_encode(c1.z), c1.w);
-    }
-    let premul0 = vec4<f32>(p0.xyz * p0.w, p0.w);
-    let premul1 = vec4<f32>(p1.xyz * p1.w, p1.w);
-    let mixed = mix(premul0, premul1, local);
-    if (mixed.w == 0.0) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
-    var rgb = mixed.xyz / mixed.w;
-    if (space > 0.5) {
-        rgb = vec3<f32>(srgb_decode_local(rgb.x), srgb_decode_local(rgb.y), srgb_decode_local(rgb.z));
-    }
-    return vec4<f32>(rgb, mixed.w);
-}
-
-@fragment
-fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
-    let x = input.position.x;
-    let y = input.position.y;
-    // CPU reference semantics first intersect the source rectangle and clip as
-    // geometry, then evaluate the area coverage of that one intersection.
-    // Multiplying independent rectangle coverages is not equivalent for
-    // fractional edges: overlap lengths are subadditive in fractional parts.
-    let effective_rect = vec4<f32>(
-        max(input.rect.x, input.clip.x),
-        max(input.rect.y, input.clip.y),
-        min(input.rect.z, input.clip.z),
-        min(input.rect.w, input.clip.w),
-    );
-    var coverage = rect_coverage_local(effective_rect, x, y);
-    var color = input.color0;
-    if (input.meta.x > 0.5) {
-        color = gradient_color_local(
-            input.gradient,
-            input.color0,
-            input.color1,
-            x,
-            y,
-            input.meta.y,
-            input.meta.z,
-            input.meta.w,
-        );
-    }
-    let alpha = color.w * coverage;
-    let encoded = vec3<f32>(srgb_encode(color.x), srgb_encode(color.y), srgb_encode(color.z));
-    return vec4<f32>(encoded * alpha, alpha);
-}
-"
-
-priv const LEGACY_TIER_B_WGSL: str = r"
-// sRGB electro-optical transfer (encode only); see tier A.
-fn srgb_encode(c: f32) -> f32 {
-    if (c <= 0.0031308) { return 12.92 * c; }
-    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-}
-@group(0) @binding(0) var<storage, read> params: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> edges: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> jobs: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> strip_edges: array<u32>;
-@group(0) @binding(4) var<storage, read_write> framebuffer: array<vec4<f32>>;
-
-fn inside_nonzero(x: f32, y: f32, first: u32, count: u32) -> bool {
-    var winding = 0;
-    for (var i = 0u; i < count; i = i + 1u) {
-        let edge = edges[strip_edges[first + i]];
-        let x0 = edge.x;
-        let y0 = edge.y;
-        let x1 = edge.z;
-        let y1 = edge.w;
-        let is_left = ((x1 - x0) * (y - y0)) - ((x - x0) * (y1 - y0));
-        if (y0 <= y) {
-            if (y1 > y && is_left > 0.0) {
-                winding = winding + 1;
-            }
-        } else {
-            if (y1 <= y && is_left < 0.0) {
-                winding = winding - 1;
-            }
-        }
-    }
-    return winding != 0;
-}
-
-fn inside_even_odd(x: f32, y: f32, first: u32, count: u32) -> bool {
-    var inside = false;
-    for (var i = 0u; i < count; i = i + 1u) {
-        let edge = edges[strip_edges[first + i]];
-        let x0 = edge.x;
-        let y0 = edge.y;
-        let x1 = edge.z;
-        let y1 = edge.w;
-        if ((y0 <= y) != (y1 <= y)) {
-            let x_intersection = x0 + (((y - y0) * (x1 - x0)) / (y1 - y0));
-            if (x_intersection > x) {
-                inside = !inside;
-            }
-        }
-    }
-    return inside;
-}
-
-fn axis_coverage(edge0: f32, edge1: f32, center: f32) -> f32 {
-    let lo = center - 0.5;
-    let hi = center + 0.5;
-    return clamp(min(edge1, hi) - max(edge0, lo), 0.0, 1.0);
-}
-
-fn sample_in_clip(clip: vec4<f32>, x: f32, y: f32) -> bool {
-    return x >= clip.x && x < clip.z && y >= clip.y && y < clip.w;
-}
-
-fn source_over_premul(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
-    let inv_src_a = 1.0 - src.w;
-    return vec4<f32>(
-        src.x + (dst.x * inv_src_a),
-        src.y + (dst.y * inv_src_a),
-        src.z + (dst.z * inv_src_a),
-        src.w + (dst.w * inv_src_a),
-    );
-}
-
-@compute @workgroup_size(1, 1, 1)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let job = jobs[gid.x];
-    let width = u32(params[0].x);
-    let tile_width = u32(params[0].z);
-    let strip_height = u32(params[0].w);
-    let samples = u32(params[1].x);
-    let even_odd = params[1].y > 0.5;
-    let path_color = params[2];
-    let clip = params[3];
-    let max_x = min(job.x + tile_width, width);
-    let max_y = min(job.y + strip_height, u32(params[0].y));
-
-    for (var py = job.y; py < max_y; py = py + 1u) {
-        for (var px = job.x; px < max_x; px = px + 1u) {
-            var covered = 0u;
-            for (var sy = 0u; sy < samples; sy = sy + 1u) {
-                let sample_y = f32(py) + ((f32(sy) + 0.5) / f32(samples));
-                for (var sx = 0u; sx < samples; sx = sx + 1u) {
-                    let sample_x = f32(px) + ((f32(sx) + 0.5) / f32(samples));
-                    var hit = inside_nonzero(sample_x, sample_y, job.z, job.w);
-                    if (even_odd) {
-                        hit = inside_even_odd(sample_x, sample_y, job.z, job.w);
-                    }
-                    if (hit && sample_in_clip(clip, sample_x, sample_y)) {
-                        covered = covered + 1u;
-                    }
-                }
-            }
-            let coverage = f32(covered) / f32(samples * samples);
-            if (coverage > 0.0) {
-                let index = (py * width) + px;
-                let alpha = path_color.w * coverage;
-                let encoded = vec3<f32>(
-                    srgb_encode(path_color.x),
-                    srgb_encode(path_color.y),
-                    srgb_encode(path_color.z),
-                );
-                let src = vec4<f32>(
-                    encoded.x * alpha,
-                    encoded.y * alpha,
-                    encoded.z * alpha,
-                    alpha,
-                );
-                framebuffer[index] = source_over_premul(src, framebuffer[index]);
-            }
-        }
-    }
-}
-"
-
-/// Hybrid GPU rasterizer. Construction compiles both clean-room shaders on the
-/// live backend driver; no system shader-compiler subprocess is used.
+/// Hybrid GPU rasterizer over the R20a `ae.gpu.GpuRasterCore` pass set.
 pub struct HybridRasterizer {
-    device: ae.gpu.Device
-    quad_pipeline: ae.gpu.RenderPipeline
-    path_pipeline: ae.gpu.ComputePipeline
+    priv core: ae.gpu.GpuRasterCore
+    priv device: ae.gpu.Device
 }
 
-/// Creates the preferred live GPU backend and compiles both pipeline shaders.
+/// Creates the preferred live GPU backend and precompiles the closed pipeline
+/// list once.
 ///
 /// Returns GPU backend, shader, or pipeline errors. There is intentionally no
-/// silent CPU fallback in this constructor; use [`crate::CpuRasterizer`] when
+/// silent CPU fallback in this constructor; use [`CpuRasterizer`] when
 /// deterministic CPU execution is explicitly requested.
 pub fn HybridRasterizer.new() -> Result<HybridRasterizer, RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
-    let device = match ae.gpu.Device.new_preferred() {
+    let core = match ae.gpu.GpuRasterCore.new() {
         .Ok(value) => value
         .Err(error) => return .Err(gpu_failure(error))
     }
-    HybridRasterizer.with_device(move device)
+    let device = core.device()
+    .Ok(HybridRasterizer { core: core, device: device })
 }
 
 /// Creates a hybrid rasterizer on an existing device.
 pub fn HybridRasterizer.with_device(
     move device: ae.gpu.Device,
 ) -> Result<HybridRasterizer, RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
-    let quad_library = match device.compile_wgsl(LEGACY_TIER_A_WGSL) {
+    let core = match ae.gpu.GpuRasterCore.with_device(device) {
         .Ok(value) => value
         .Err(error) => return .Err(gpu_failure(error))
     }
-    let quad_pipeline = match device.create_render_pipeline(
-        quad_library,
-        ae.gpu.RenderEntryPoints {
-            vertex: "vs_main"
-            fragment: "fs_main"
-        },
-        ae.gpu.PixelFormat.Rgba32Float,
-    ) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    let path_library = match device.compile_wgsl(LEGACY_TIER_B_WGSL) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    let path_pipeline = match device.create_compute_pipeline(path_library, "cs_main") {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    .Ok(HybridRasterizer {
-        device: device
-        quad_pipeline: quad_pipeline
-        path_pipeline: path_pipeline
-    })
+    let stored = core.device()
+    .Ok(HybridRasterizer { core: core, device: stored })
+}
+
+/// Releases every GPU pipeline, buffer, and device handle held by this
+/// rasterizer.
+pub fn HybridRasterizer.release(
+    move rasterizer: HybridRasterizer,
+) needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
+    let HybridRasterizer { core: core, device: _ } = move rasterizer
+    ae.gpu.GpuRasterCore.release(move core)
 }
 
 /// Backend in use.
 pub fn HybridRasterizer.backend(rasterizer: HybridRasterizer) -> ae.gpu.BackendKind {
-    rasterizer.device.backend()
+    rasterizer.core.backend()
 }
 
 /// Device used by this rasterizer.
@@ -352,529 +61,761 @@ pub fn HybridRasterizer.device(rasterizer: HybridRasterizer) -> view ae.gpu.Devi
     rasterizer.device
 }
 
-/// Rasterizes a scene through live GPU Tier A/Tier B pipelines.
-pub fn HybridRasterizer.rasterize(
+/// Allocates a retained GPU framebuffer matching `width` x `height`.
+pub fn HybridRasterizer.create_target(
     rasterizer: HybridRasterizer,
-    scene: DisplayScene,
-) -> Result<Image, RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
-    scene.validate()?
-    if rasterizer.device.backend() != ae.gpu.BackendKind.Metal {
-        return .Err(RasterError.Gpu(ae.gpu.GpuError.BackendUnavailable(
-            "hybrid raster execution is currently hardware-verified only on Metal; Vulkan execution is implemented behind Linux cfgs but untested",
-        )))
+    width: u32,
+    height: u32,
+) -> Result<ae.gpu.GpuTarget, RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
+    match rasterizer.core.create_target(width, height) {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(gpu_failure(error))
     }
-    let usage = ae.gpu.TextureUsage.RENDER_TARGET
-        .union(ae.gpu.TextureUsage.COPY_SRC)
-        .union(ae.gpu.TextureUsage.COPY_DST)
-    let target = match rasterizer.device.create_texture(
-        ae.gpu.Extent3d.new(scene.width, scene.height, 1),
-        ae.gpu.PixelFormat.Rgba32Float,
-        usage,
-    ) {
+}
+
+/// Reads back `target` from GPU memory into a straight-alpha sRGB RGBA8
+/// [`Image`].
+pub fn HybridRasterizer.readback_target(
+    rasterizer: HybridRasterizer,
+    target: ae.gpu.GpuTarget,
+) -> Result<Image, RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
+    let width = target.width()
+    let height = target.height()
+    let pixels = match rasterizer.core.readback_target(target) {
         .Ok(value) => value
         .Err(error) => return .Err(gpu_failure(error))
     }
-    defer ae.gpu.Texture.release(move target)
+    Image.new(width, height, pixels)
+}
 
-    // Initialize once up front so path-only scenes never read undefined texture
-    // memory and path/rect interleaving always composites over the background.
-    write_background_to_texture(rasterizer.device, mut target, scene)?
-    let batch: Vec<QuadInstanceData> = []
+/// Rasterizes a complete scene into an RGBA8 [`Image`] by rendering into a
+/// retained GPU target and explicitly reading it back once at the end.
+pub fn HybridRasterizer.rasterize(
+    mut rasterizer: HybridRasterizer,
+    scene: DisplayScene,
+) -> Result<Image, RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
+    let target = match rasterizer.create_target(scene.width, scene.height) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    defer ae.gpu.GpuTarget.release(move target)
+    rasterizer.rasterize_to_target(scene, target)?
+    rasterizer.readback_target(target)
+}
+
+/// Rasterizes `scene` into `target` strictly on the GPU with zero CPU readback.
+pub fn HybridRasterizer.rasterize_to_target(
+    mut rasterizer: HybridRasterizer,
+    scene: DisplayScene,
+    target: ae.gpu.GpuTarget,
+) -> Result<(), RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
+    scene.validate()?
+    if target.width() != scene.width || target.height() != scene.height {
+        return .Err(RasterError.Validation(
+            "retained GPU target dimensions do not match scene dimensions",
+        ))
+    }
+    let root_bounds = ae.gpu.PixelBounds {
+        x0: 0
+        y0: 0
+        x1: scene.width
+        y1: scene.height
+    }
+    let background = ae.gpu.premul_srgb_from_linear(
+        scene.background.r,
+        scene.background.g,
+        scene.background.b,
+        scene.background.a,
+    )
+    map_gpu(rasterizer.core.clear_buffer(
+        target.buffer(),
+        scene.width,
+        scene.height,
+        background,
+    ))?
+    let stack = Vec.new_linear<GpuLayer>()
+    let batch: Vec<ae.gpu.QuadInstanceData> = []
+    let outcome = rasterize_commands(
+        mut rasterizer,
+        scene,
+        target.buffer(),
+        root_bounds,
+        mut stack,
+        mut batch,
+    )
+    std.Vec.drain_with(move stack, { move layer =>
+        let GpuLayer { target: layer_target } = move layer
+        ae.gpu.GpuTarget.release(move layer_target)
+    })
+    outcome
+}
+
+priv fn rasterize_commands(
+    mut rasterizer: HybridRasterizer,
+    scene: DisplayScene,
+    root: view ae.gpu.Buffer,
+    root_bounds: ae.gpu.PixelBounds,
+    mut stack: Vec<GpuLayer>,
+    mut batch: Vec<ae.gpu.QuadInstanceData>,
+) -> Result<(), RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
     for command in scene.commands {
         match command {
             .SolidRect { rect, color, clip } => {
-                let clipped = effective_clip(clip, scene)
-                if clipped is .Some(clip_rect) && rect.intersection(clip_rect).is_some() {
-                    batch.push(QuadInstanceData.solid(rect, color, clip_rect))
+                let active = effective_clip(clip, scene)
+                match active {
+                    .Some(c) => {
+                        if rect.intersection(c).is_some() {
+                            batch.push(ae.gpu.QuadInstanceData.solid_unsnapped(
+                                rect_to_raster(rect),
+                                linear_color_array(color),
+                                rect_to_raster(c),
+                            ))
+                            if batch.len() >= ae.gpu.MAX_RECT_BATCH {
+                                flush_rects(
+                                    rasterizer,
+                                    root,
+                                    stack.view_of(),
+                                    root_bounds,
+                                    mut batch,
+                                )?
+                            }
+                        }
+                    }
+                    .None => {}
                 }
             }
             .LinearGradientRect { rect, gradient, clip } => {
                 gradient.validate()?
-                let clipped = effective_clip(clip, scene)
-                if clipped is .Some(clip_rect) && rect.intersection(clip_rect).is_some() {
-                    batch.push(QuadInstanceData.gradient(rect, gradient, clip_rect))
+                let active = effective_clip(clip, scene)
+                match active {
+                    .Some(c) => {
+                        if rect.intersection(c).is_some() {
+                            batch.push(ae.gpu.QuadInstanceData.gradient_unsnapped(
+                                rect_to_raster(rect),
+                                linear_color_array(gradient.start_color),
+                                linear_color_array(gradient.end_color),
+                                [gradient.x0, gradient.y0, gradient.x1, gradient.y1],
+                                rect_to_raster(c),
+                                gradient.interpolation == ColorSpace.Srgb,
+                                gradient.start_pos,
+                                gradient.end_pos,
+                            ))
+                            if batch.len() >= ae.gpu.MAX_RECT_BATCH {
+                                flush_rects(
+                                    rasterizer,
+                                    root,
+                                    stack.view_of(),
+                                    root_bounds,
+                                    mut batch,
+                                )?
+                            }
+                        }
+                    }
+                    .None => {}
                 }
             }
             .FillPath { path, fill_rule, color, clip } => {
-                if effective_clip(clip, scene).is_some() {
-                    rasterizer.flush_tier_a(scene, mut target, mut batch)?
-                    rasterizer.execute_tier_b(
-                        scene,
-                        mut target,
-                        path,
-                        fill_rule,
-                        color,
-                        clip,
-                    )?
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let strips = build_path_strips(
+                    path,
+                    fill_rule,
+                    clip,
+                    scene.width,
+                    scene.height,
+                    root_bounds,
+                )?
+                if strips.len() > 0 {
+                    let dst = active_buffer(root, stack.view_of())
+                    map_gpu(rasterizer.core.dispatch_strips(
+                        dst,
+                        root_bounds,
+                        strips.view_of(),
+                        0,
+                        linear_color_array(color),
+                        dst,
+                        root_bounds,
+                    ))?
                 }
             }
-            .LinearGradientPath { .. } => {
-                return .Err(RasterError.Unsupported(
-                    "gradient-filled paths rasterize on the CPU reference path; the hybrid GPU path has no gradient path pipeline yet",
-                ))
+            .LinearGradientPath { path, fill_rule, gradient, clip } => {
+                gradient.validate()?
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let strips = build_path_strips(
+                    path,
+                    fill_rule,
+                    clip,
+                    scene.width,
+                    scene.height,
+                    root_bounds,
+                )?
+                if strips.len() > 0 {
+                    let stops: [ae.gpu.RasterGradientStop; 2] = [
+                        ae.gpu.RasterGradientStop {
+                            offset: gradient.start_pos
+                            color: linear_color_array(gradient.start_color)
+                        },
+                        ae.gpu.RasterGradientStop {
+                            offset: gradient.end_pos
+                            color: linear_color_array(gradient.end_color)
+                        },
+                    ]
+                    let space = if gradient.interpolation == ColorSpace.Srgb {
+                        ae.gpu.RasterGradientSpace.Srgb
+                    } else {
+                        ae.gpu.RasterGradientSpace.LinearSrgb
+                    }
+                    let dst = active_buffer(root, stack.view_of())
+                    map_gpu(rasterizer.core.dispatch_gradient_path(
+                        dst,
+                        root_bounds,
+                        strips.view_of(),
+                        ae.gpu.RasterGradientKind.Linear {
+                            x0: gradient.x0
+                            y0: gradient.y0
+                            x1: gradient.x1
+                            y1: gradient.y1
+                        },
+                        stops,
+                        false,
+                        space,
+                    ))?
+                }
             }
-            .GlyphRun { .. } => {
-                // Glyph masks are produced and composited by the CPU Tier A
-                // atlas. Uploading them as GPU textures is a separate pipeline
-                // that this tier does not have; a silent CPU fallback inside a
-                // GPU scene would break the exact CPU/GPU equivalence contract.
-                return .Err(RasterError.Unsupported(
-                    "glyph runs rasterize through the CPU Tier A glyph atlas; the hybrid GPU path has no glyph mask pipeline yet",
-                ))
+            .GlyphRun { glyphs, color, clip } => {
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let placements: Vec<ae.gpu.GlyphPlacement> = []
+                for glyph in glyphs {
+                    placements.push(ae.gpu.GlyphPlacement {
+                        mask: ae.gpu.GpuGlyphMask {
+                            left: glyph.mask.left
+                            top: glyph.mask.top
+                            width: glyph.mask.width
+                            height: glyph.mask.height
+                            coverage: glyph.mask.coverage.clone()
+                        }
+                        x: glyph.x
+                        y: glyph.y
+                    })
+                }
+                let dst = active_buffer(root, stack.view_of())
+                let gpu_clip: Option<ae.gpu.RasterRect> = match clip {
+                    .Some(c) => .Some(rect_to_raster(c))
+                    .None => .None
+                }
+                map_gpu(rasterizer.core.dispatch_glyph_run(
+                    dst,
+                    root_bounds,
+                    scene.width,
+                    scene.height,
+                    placements.view_of(),
+                    linear_color_array(color),
+                    gpu_clip,
+                ))?
             }
-            .Image { .. } => {
-                // Textured quads are a Tier A instanced batch that does not
-                // exist yet; the CPU reference rasterizer owns image blits.
-                return .Err(RasterError.Unsupported(
-                    "image blits rasterize on the CPU reference path; the hybrid GPU path has no texture pipeline yet",
-                ))
+            .Image { rect, image, opacity, clip } => {
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let raster_image = match ae.gpu.RasterImage.new(
+                    image.width,
+                    image.height,
+                    image.pixels.clone(),
+                ) {
+                    .Ok(value) => value
+                    .Err(error) => return .Err(gpu_failure(error))
+                }
+                let dst = active_buffer(root, stack.view_of())
+                let gpu_clip: Option<ae.gpu.RasterRect> = match clip {
+                    .Some(c) => .Some(rect_to_raster(c))
+                    .None => .None
+                }
+                map_gpu(rasterizer.core.dispatch_image(
+                    dst,
+                    root_bounds,
+                    scene.width,
+                    scene.height,
+                    rect_to_raster(rect),
+                    .None,
+                    raster_image,
+                    opacity,
+                    gpu_clip,
+                ))?
             }
-            .RepeatedImage { .. } => {
-                return .Err(RasterError.Unsupported(
-                    "image blits rasterize on the CPU reference path; the hybrid GPU path has no texture pipeline yet",
-                ))
+            .RepeatedImage { rect, tile, image, opacity, clip } => {
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let raster_image = match ae.gpu.RasterImage.new(
+                    image.width,
+                    image.height,
+                    image.pixels.clone(),
+                ) {
+                    .Ok(value) => value
+                    .Err(error) => return .Err(gpu_failure(error))
+                }
+                let dst = active_buffer(root, stack.view_of())
+                let gpu_clip: Option<ae.gpu.RasterRect> = match clip {
+                    .Some(c) => .Some(rect_to_raster(c))
+                    .None => .None
+                }
+                map_gpu(rasterizer.core.dispatch_image(
+                    dst,
+                    root_bounds,
+                    scene.width,
+                    scene.height,
+                    rect_to_raster(rect),
+                    .Some(rect_to_raster(tile)),
+                    raster_image,
+                    opacity,
+                    gpu_clip,
+                ))?
             }
-            .ProjectedImage { .. } => {
-                return .Err(RasterError.Unsupported(
-                    "projected images rasterize on the CPU reference path; the hybrid GPU path has no texture pipeline yet",
-                ))
+            .ProjectedImage { rect, image, projection, opacity, clip } => {
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                if opacity > 0.0 {
+                    let warped = warp_projected_image(
+                        image,
+                        projection,
+                        opacity,
+                        clip,
+                        rect,
+                        scene.width,
+                        scene.height,
+                    )?
+                    match warped {
+                        .Some(pair) => {
+                            let dst = active_buffer(root, stack.view_of())
+                            map_gpu(rasterizer.core.dispatch_image(
+                                dst,
+                                root_bounds,
+                                scene.width,
+                                scene.height,
+                                rect_to_raster(pair.0),
+                                .None,
+                                pair.1,
+                                1.0,
+                                .None,
+                            ))?
+                        }
+                        .None => {}
+                    }
+                }
             }
-            .BeginLayer => {
-                return .Err(RasterError.Unsupported(
-                    "opacity and filter layers rasterize on the CPU reference path; the hybrid GPU path has no offscreen layer pipeline yet",
-                ))
+            .BackdropFilter { rect, mask, filters, clip } => {
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let bounds = backdrop_bounds(
+                    rect,
+                    filters.view_of(),
+                    clip,
+                    scene.width,
+                    scene.height,
+                )
+                match bounds {
+                    .Some(pair) => {
+                        let dst_b = pair.0
+                        let src_b = pair.1
+                        let gpu_filters: Vec<ae.gpu.RasterLayerFilter> = []
+                        for filter in filters {
+                            match filter {
+                                .DropShadow { .. } => return .Err(RasterError.Unsupported(
+                                    "GPU backend does not yet support backdrop drop-shadow() filter",
+                                ))
+                                .Blur { radius } => {
+                                    validate_blur_radius(radius)?
+                                    gpu_filters.push(ae.gpu.RasterLayerFilter.Blur {
+                                        radius: radius
+                                    })
+                                }
+                                other => {
+                                    gpu_filters.push(layer_filter_to_gpu(other)?)
+                                }
+                            }
+                        }
+                        let effective = match clip {
+                            .Some(c) => match rect.intersection(c) {
+                                .Some(value) => value
+                                .None => rect
+                            }
+                            .None => rect
+                        }
+                        let parent_buf = active_buffer(root, stack.view_of())
+                        let work = match rasterizer.core.apply_backdrop_filters(
+                            parent_buf,
+                            root_bounds,
+                            src_b,
+                            gpu_filters.view_of(),
+                        ) {
+                            .Ok(value) => value
+                            .Err(error) => return .Err(gpu_failure(error))
+                        }
+                        defer ae.gpu.Buffer.release(move work)
+                        match mask {
+                            .Some(path) => {
+                                let strips = build_path_strips(
+                                    path,
+                                    FillRule.NonZero,
+                                    .Some(effective),
+                                    scene.width,
+                                    scene.height,
+                                    dst_b,
+                                )?
+                                if strips.len() > 0 {
+                                    map_gpu(rasterizer.core.dispatch_strips(
+                                        parent_buf,
+                                        root_bounds,
+                                        strips.view_of(),
+                                        2,
+                                        [0.0, 0.0, 0.0, 0.0],
+                                        work,
+                                        src_b,
+                                    ))?
+                                }
+                            }
+                            .None => {
+                                map_gpu(rasterizer.core.dispatch_layer_composite(
+                                    parent_buf,
+                                    root_bounds,
+                                    work,
+                                    src_b,
+                                    2,
+                                    ae.gpu.RasterLayerFilter.None,
+                                    1.0,
+                                    rect_to_raster(effective),
+                                ))?
+                            }
+                        }
+                    }
+                    .None => {}
+                }
             }
-            .EndLayer { .. } => {
-                return .Err(RasterError.Unsupported(
-                    "opacity and filter layers rasterize on the CPU reference path; the hybrid GPU path has no offscreen layer pipeline yet",
-                ))
+            .BeginLayer | .BeginClipLayer | .BeginAlphaMask => {
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let layer_target = match rasterizer.core.create_target(
+                    scene.width,
+                    scene.height,
+                ) {
+                    .Ok(value) => value
+                    .Err(error) => return .Err(gpu_failure(error))
+                }
+                match rasterizer.core.clear_buffer(
+                    layer_target.buffer(),
+                    scene.width,
+                    scene.height,
+                    [0.0, 0.0, 0.0, 0.0],
+                ) {
+                    .Ok(_) => {}
+                    .Err(error) => {
+                        ae.gpu.GpuTarget.release(move layer_target)
+                        return .Err(gpu_failure(error))
+                    }
+                }
+                stack.push_linear(GpuLayer { target: layer_target })
             }
             .EndBlendLayer { .. } => {
                 return .Err(RasterError.Unsupported(
-                    "blend layers rasterize on the CPU reference path; the hybrid GPU path has no offscreen layer pipeline yet",
+                    "GPU backend does not yet support CSS blend-mode layers",
                 ))
             }
-            .BackdropFilter { .. } => {
-                return .Err(RasterError.Unsupported(
-                    "backdrop filters rasterize on the CPU reference path; the hybrid GPU path has no offscreen backdrop pipeline yet",
-                ))
+            .EndLayer { opacity, filter } => {
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let layer = pop_layer(mut stack)?
+                let GpuLayer { target: layer_target } = layer
+                defer ae.gpu.GpuTarget.release(move layer_target)
+                match filter {
+                    .DropShadow { .. } => return .Err(RasterError.Unsupported(
+                        "GPU backend does not yet support drop-shadow() filter",
+                    ))
+                    .Blur { radius } => validate_blur_radius(radius)?
+                    _ => {}
+                }
+                if opacity > 0.0 {
+                let parent_buf = active_buffer(root, stack.view_of())
+                let zero_rect = ae.gpu.RasterRect {
+                    x0: 0.0
+                    y0: 0.0
+                    x1: 0.0
+                    y1: 0.0
+                }
+                match filter {
+                    .Blur { radius } => {
+                        let box = match ae.gpu.blur_box_radius(radius) {
+                            .Ok(value) => value
+                            .Err(error) => return .Err(gpu_failure(error))
+                        }
+                        if box > 0 {
+                            let blurred = match rasterizer.core.run_gpu_blur(
+                                layer_target.buffer(),
+                                scene.width,
+                                scene.height,
+                                box,
+                                ae.gpu.BlurOptions {
+                                    edge_clamp: false
+                                    decode_first: true
+                                    encode_last: true
+                                },
+                            ) {
+                                .Ok(value) => value
+                                .Err(error) => return .Err(gpu_failure(error))
+                            }
+                            let outcome = map_gpu(rasterizer.core.dispatch_layer_composite(
+                                parent_buf,
+                                root_bounds,
+                                blurred,
+                                root_bounds,
+                                0,
+                                ae.gpu.RasterLayerFilter.None,
+                                opacity,
+                                zero_rect,
+                            ))
+                            ae.gpu.Buffer.release(move blurred)
+                            outcome?
+                        } else {
+                            map_gpu(rasterizer.core.dispatch_layer_composite(
+                                parent_buf,
+                                root_bounds,
+                                layer_target.buffer(),
+                                root_bounds,
+                                0,
+                                ae.gpu.RasterLayerFilter.None,
+                                opacity,
+                                zero_rect,
+                            ))?
+                        }
+                    }
+                    other => {
+                        let gpu_filter = layer_filter_to_gpu(other)?
+                        map_gpu(rasterizer.core.dispatch_layer_composite(
+                            parent_buf,
+                            root_bounds,
+                            layer_target.buffer(),
+                            root_bounds,
+                            0,
+                            gpu_filter,
+                            opacity,
+                            zero_rect,
+                        ))?
+                    }
+                }
+                }
             }
-            .BeginClipLayer | .EndClipLayer { .. } => {
-                return .Err(RasterError.Unsupported(
-                    "clip layers rasterize on the CPU reference path; the hybrid GPU path has no offscreen clip pipeline yet",
-                ))
+            .EndClipLayer { path, fill_rule, clip } => {
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let layer = pop_layer(mut stack)?
+                let GpuLayer { target: layer_target } = layer
+                defer ae.gpu.GpuTarget.release(move layer_target)
+                let strips = build_path_strips(
+                    path,
+                    fill_rule,
+                    clip,
+                    scene.width,
+                    scene.height,
+                    root_bounds,
+                )?
+                if strips.len() > 0 {
+                    let parent_buf = active_buffer(root, stack.view_of())
+                    map_gpu(rasterizer.core.dispatch_strips(
+                        parent_buf,
+                        root_bounds,
+                        strips.view_of(),
+                        1,
+                        [0.0, 0.0, 0.0, 0.0],
+                        layer_target.buffer(),
+                        root_bounds,
+                    ))?
+                }
             }
-            .BeginAlphaMask | .EndAlphaMask => {
-                return .Err(RasterError.Unsupported(
-                    "alpha mask layers rasterize on the CPU reference path; the hybrid GPU path has no offscreen mask pipeline yet",
-                ))
+            .EndAlphaMask => {
+                flush_rects(
+                    rasterizer,
+                    root,
+                    stack.view_of(),
+                    root_bounds,
+                    mut batch,
+                )?
+                let mask = pop_layer(mut stack)?
+                let GpuLayer { target: mask_target } = mask
+                defer ae.gpu.GpuTarget.release(move mask_target)
+                let parent_buf = active_buffer(root, stack.view_of())
+                map_gpu(rasterizer.core.dispatch_alpha_mask(
+                    parent_buf,
+                    root_bounds,
+                    mask_target.buffer(),
+                    root_bounds,
+                ))?
             }
         }
     }
-    rasterizer.flush_tier_a(scene, mut target, mut batch)?
-
-    let premul_bytes = match rasterizer.device.read_texture(target) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    let rgba = premul_srgb_to_rgba8(premul_bytes)?
-    Image.new(scene.width, scene.height, move rgba)
-}
-
-priv fn HybridRasterizer.flush_tier_a(
-    rasterizer: HybridRasterizer,
-    scene: DisplayScene,
-    mut target: ae.gpu.Texture,
-    mut batch: Vec<QuadInstanceData>,
-) -> Result<(), RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
-    if batch.is_empty() {
-        return .Ok(())
-    }
-    let instance_bytes: Vec<u8> = Vec.with_capacity(batch.len() * 96)
-    for instance in batch {
-        instance.encode_into(mut instance_bytes)
-    }
-    let instance_buffer = match rasterizer.device.create_buffer_with_data(
-        instance_bytes,
-        ae.gpu.BufferUsage.STORAGE_READ.union(ae.gpu.BufferUsage.VERTEX),
-    ) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    defer ae.gpu.Buffer.release(move instance_buffer)
-    let viewport: [f32; 4] = [
-        exact_u32_to_f32(scene.width),
-        exact_u32_to_f32(scene.height),
-        0.0,
-        0.0,
-    ]
-    let viewport_bytes: Vec<u8> = Vec.with_capacity(16)
-    for value in viewport {
-        push_f32(mut viewport_bytes, value)
-    }
-    let viewport_buffer = match rasterizer.device.create_buffer_with_data(
-        viewport_bytes,
-        ae.gpu.BufferUsage.STORAGE_READ,
-    ) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    defer ae.gpu.Buffer.release(move viewport_buffer)
-    if batch.len() > std.u32.MAX.to_u64() {
+    flush_rects(
+        rasterizer,
+        root,
+        stack.view_of(),
+        root_bounds,
+        mut batch,
+    )?
+    if stack.len() != 0 {
         return .Err(RasterError.Validation(
-            "too many quad instances for one GPU draw",
+            "opacity layer was not closed",
         ))
     }
-    let instance_count = batch.len().to_u32()
-    let bindings: [ae.gpu.BufferBinding; 2] = [
-        ae.gpu.BufferBinding {
-            buffer: instance_buffer
-            offset: 0
-            index: 0
-        },
-        ae.gpu.BufferBinding {
-            buffer: viewport_buffer
-            offset: 0
-            index: 1
-        },
-    ]
-    match rasterizer.device.execute_render_pass(ae.gpu.RenderPassDesc {
-        pipeline: rasterizer.quad_pipeline
-        target: target
-        clear_color: .None
-        vertex_buffers: bindings
-        draw: ae.gpu.DrawCommand {
-            topology: ae.gpu.PrimitiveTopology.TriangleList
-            first_vertex: 0
-            vertex_count: 3
-            instance_count: instance_count
-        }
-    }) {
-        .Ok(_) => {}
-        .Err(error) => return .Err(gpu_failure(error))
+    .Ok(())
+}
+
+priv struct GpuLayer {
+    target: ae.gpu.GpuTarget
+}
+
+priv fn pop_layer(mut stack: Vec<GpuLayer>) -> Result<GpuLayer, RasterError> {
+    let popped = try stack.pop_linear()
+    match popped {
+        .Ok(value) => .Ok(value)
+        .Err(_) => .Err(RasterError.Validation(
+            "opacity layer ended before it began",
+        ))
     }
+}
+
+priv fn active_buffer(
+    root: view ae.gpu.Buffer,
+    stack: [GpuLayer],
+) -> view ae.gpu.Buffer {
+    if stack.len() == 0 {
+        return root
+    }
+    stack[stack.len() - 1].target.buffer()
+}
+
+priv fn flush_rects(
+    rasterizer: HybridRasterizer,
+    root: view ae.gpu.Buffer,
+    stack: [GpuLayer],
+    root_bounds: ae.gpu.PixelBounds,
+    mut batch: Vec<ae.gpu.QuadInstanceData>,
+) -> Result<(), RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
+    if batch.len() == 0 {
+        return .Ok(())
+    }
+    let union_rect: Option<Rect> = .None
+    for index in 0..batch.len() {
+        let values = batch[index].values
+        let eff = match Rect.new(
+            std.f32.max(values[0], values[16]),
+            std.f32.max(values[1], values[17]),
+            std.f32.min(values[2], values[18]),
+            std.f32.min(values[3], values[19]),
+        ) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        if !eff.is_empty() {
+            union_rect = .Some(match union_rect {
+                .Some(existing) => match existing.intersection(eff) {
+                    .Some(_) => Rect {
+                        x0: std.f32.min(existing.x0, eff.x0)
+                        y0: std.f32.min(existing.y0, eff.y0)
+                        x1: std.f32.max(existing.x1, eff.x1)
+                        y1: std.f32.max(existing.y1, eff.y1)
+                    }
+                    .None => Rect {
+                        x0: std.f32.min(existing.x0, eff.x0)
+                        y0: std.f32.min(existing.y0, eff.y0)
+                        x1: std.f32.max(existing.x1, eff.x1)
+                        y1: std.f32.max(existing.y1, eff.y1)
+                    }
+                }
+                .None => eff
+            })
+        }
+    }
+    let union = match union_rect {
+        .Some(value) => value
+        .None => {
+            batch.clear()
+            return .Ok(())
+        }
+    }
+    let pixel_bounds = match pixel_bounds_from_rect(
+        union,
+        root_bounds.x1,
+        root_bounds.y1,
+    ) {
+        .Some(value) => value
+        .None => {
+            batch.clear()
+            return .Ok(())
+        }
+    }
+    let pass_area = match root_bounds.intersection(pixel_bounds) {
+        .Some(value) => value
+        .None => {
+            batch.clear()
+            return .Ok(())
+        }
+    }
+    let dst = active_buffer(root, stack)
+    map_gpu(rasterizer.core.dispatch_rects(
+        dst,
+        root_bounds,
+        pass_area,
+        batch.view_of(),
+    ))?
     batch.clear()
     .Ok(())
-}
-
-priv fn HybridRasterizer.execute_tier_b(
-    rasterizer: HybridRasterizer,
-    scene: DisplayScene,
-    mut target: ae.gpu.Texture,
-    path: Path,
-    fill_rule: FillRule,
-    color: LinearColor,
-    clip: Option<Rect>,
-) -> Result<(), RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
-    let clip_rect = match effective_clip(clip, scene) {
-        .Some(value) => value
-        .None => return .Ok(())
-    }
-    let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?
-    if segments.is_empty() {
-        return .Ok(())
-    }
-    if rasterizer.device.backend() != ae.gpu.BackendKind.Metal {
-        return .Err(RasterError.Gpu(ae.gpu.GpuError.BackendUnavailable(
-            "Tier B sparse-strip compute execution requires a tested Metal backend in this milestone",
-        )))
-    }
-    let linear = match rasterizer.device.read_texture(target) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    let prepared = prepare_strip_jobs(scene.width, scene.height, segments)?
-    if prepared.job_count == 0 {
-        return .Ok(())
-    }
-
-    let params: Vec<u8> = Vec.with_capacity(64)
-    let geometry_params: [f32; 4] = [
-        exact_u32_to_f32(scene.width),
-        exact_u32_to_f32(scene.height),
-        exact_u32_to_f32(prepared.tile_width),
-        exact_u32_to_f32(prepared.strip_height),
-    ]
-    for value in geometry_params {
-        push_f32(mut params, value)
-    }
-    let even_odd = if fill_rule == FillRule.EvenOdd { 1.0 } else { 0.0 }
-    let sampling_params: [f32; 4] = [
-        exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS),
-        even_odd,
-        0.0,
-        0.0,
-    ]
-    for value in sampling_params {
-        push_f32(mut params, value)
-    }
-    let color_params: [f32; 4] = [color.r, color.g, color.b, color.a]
-    for value in color_params {
-        push_f32(mut params, value)
-    }
-    let clip_params: [f32; 4] = [clip_rect.x0, clip_rect.y0, clip_rect.x1, clip_rect.y1]
-    for value in clip_params {
-        push_f32(mut params, value)
-    }
-
-    let params_buffer = match rasterizer.device.create_buffer_with_data(
-        params,
-        ae.gpu.BufferUsage.STORAGE_READ,
-    ) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    defer ae.gpu.Buffer.release(move params_buffer)
-    let edges_buffer = match rasterizer.device.create_buffer_with_data(
-        prepared.edge_bytes,
-        ae.gpu.BufferUsage.STORAGE_READ,
-    ) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    defer ae.gpu.Buffer.release(move edges_buffer)
-    let jobs_buffer = match rasterizer.device.create_buffer_with_data(
-        prepared.job_bytes,
-        ae.gpu.BufferUsage.STORAGE_READ,
-    ) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    defer ae.gpu.Buffer.release(move jobs_buffer)
-    let strip_buffer = match rasterizer.device.create_buffer_with_data(
-        prepared.strip_edge_bytes,
-        ae.gpu.BufferUsage.STORAGE_READ,
-    ) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    defer ae.gpu.Buffer.release(move strip_buffer)
-    let framebuffer_buffer = match rasterizer.device.create_buffer_with_data(
-        linear,
-        ae.gpu.BufferUsage.STORAGE_WRITE.union(ae.gpu.BufferUsage.COPY_SRC),
-    ) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    defer ae.gpu.Buffer.release(move framebuffer_buffer)
-
-    let bindings: [ae.gpu.BufferBinding; 5] = [
-        ae.gpu.BufferBinding {
-            buffer: params_buffer
-            offset: 0
-            index: 0
-        },
-        ae.gpu.BufferBinding {
-            buffer: edges_buffer
-            offset: 0
-            index: 1
-        },
-        ae.gpu.BufferBinding {
-            buffer: jobs_buffer
-            offset: 0
-            index: 2
-        },
-        ae.gpu.BufferBinding {
-            buffer: strip_buffer
-            offset: 0
-            index: 3
-        },
-        ae.gpu.BufferBinding {
-            buffer: framebuffer_buffer
-            offset: 0
-            index: 4
-        },
-    ]
-    if prepared.job_count > std.u32.MAX.to_u64() {
-        return .Err(RasterError.Validation(
-            "too many sparse-strip GPU jobs",
-        ))
-    }
-    let job_count = prepared.job_count.to_u32()
-    match rasterizer.device.execute_compute(ae.gpu.ComputeDispatch {
-        pipeline: rasterizer.path_pipeline
-        bindings: bindings
-        threads: ae.gpu.Extent3d.new(job_count, 1, 1)
-        threads_per_workgroup: ae.gpu.Extent3d.new(1, 1, 1)
-    }) {
-        .Ok(_) => {}
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-
-    let readback = match rasterizer.device.read_buffer(
-        framebuffer_buffer,
-        0,
-        linear.len(),
-    ) {
-        .Ok(value) => value
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    linear = readback
-    match rasterizer.device.write_texture(mut target, linear) {
-        .Ok(_) => {}
-        .Err(error) => return .Err(gpu_failure(error))
-    }
-    .Ok(())
-}
-
-@derive(Eq)
-priv struct QuadInstanceData {
-    values: [f32; 24]
-}
-
-/// Builds the 24-float instance payload for a solid rectangle.
-priv fn QuadInstanceData.solid(
-    rect: Rect,
-    color: LinearColor,
-    clip: Rect,
-) -> QuadInstanceData {
-    let values: [f32; 24] = [0.0; 24]
-    values[0] = rect.x0
-    values[1] = rect.y0
-    values[2] = rect.x1
-    values[3] = rect.y1
-    values[4] = color.r
-    values[5] = color.g
-    values[6] = color.b
-    values[7] = color.a
-    values[8] = color.r
-    values[9] = color.g
-    values[10] = color.b
-    values[11] = color.a
-    values[12] = 0.0
-    values[13] = 0.0
-    values[14] = 1.0
-    values[15] = 0.0
-    values[16] = clip.x0
-    values[17] = clip.y0
-    values[18] = clip.x1
-    values[19] = clip.y1
-    values[20] = 0.0
-    QuadInstanceData { values: values }
-}
-
-/// Builds the 24-float instance payload for a linear-gradient rectangle.
-priv fn QuadInstanceData.gradient(
-    rect: Rect,
-    gradient: LinearGradient,
-    clip: Rect,
-) -> QuadInstanceData {
-    let values: [f32; 24] = [0.0; 24]
-    values[0] = rect.x0
-    values[1] = rect.y0
-    values[2] = rect.x1
-    values[3] = rect.y1
-    values[4] = gradient.start_color.r
-    values[5] = gradient.start_color.g
-    values[6] = gradient.start_color.b
-    values[7] = gradient.start_color.a
-    values[8] = gradient.end_color.r
-    values[9] = gradient.end_color.g
-    values[10] = gradient.end_color.b
-    values[11] = gradient.end_color.a
-    values[12] = gradient.x0
-    values[13] = gradient.y0
-    values[14] = gradient.x1
-    values[15] = gradient.y1
-    values[16] = clip.x0
-    values[17] = clip.y0
-    values[18] = clip.x1
-    values[19] = clip.y1
-    values[20] = 1.0
-    values[21] = if gradient.interpolation == ColorSpace.Srgb {
-        1.0
-    } else {
-        0.0
-    }
-    values[22] = gradient.start_pos
-    values[23] = gradient.end_pos
-    QuadInstanceData { values: values }
-}
-
-priv fn QuadInstanceData.encode_into(
-    instance: QuadInstanceData,
-    mut out: Vec<u8>,
-) {
-    for value in instance.values {
-        push_f32(mut out, value)
-    }
-}
-
-priv struct PreparedStripJobs {
-    edge_bytes: Vec<u8>
-    job_bytes: Vec<u8>
-    strip_edge_bytes: Vec<u8>
-    job_count: u64
-    tile_width: u32
-    strip_height: u32
-}
-
-priv fn prepare_strip_jobs(
-    width: u32,
-    height: u32,
-    segments: [LineSegment],
-) -> Result<PreparedStripJobs, RasterError> {
-    let tile_width: u32 = 16
-    let strip_height: u32 = 4
-    let edge_bytes: Vec<u8> = Vec.with_capacity(segments.len() * 16)
-    for segment in segments {
-        push_f32(mut edge_bytes, segment.from.x)
-        push_f32(mut edge_bytes, segment.from.y)
-        push_f32(mut edge_bytes, segment.to.x)
-        push_f32(mut edge_bytes, segment.to.y)
-    }
-
-    let strip_count = std.u32.saturating_add(height, strip_height - 1) / strip_height
-    let tile_count = std.u32.saturating_add(width, tile_width - 1) / tile_width
-    let job_bytes: Vec<u8> = []
-    let strip_edge_bytes: Vec<u8> = []
-    let job_count: u64 = 0
-    for strip in 0..strip_count {
-        let strip_y0 = exact_u32_to_f32(strip) * exact_u32_to_f32(strip_height)
-        let strip_y1 = std.f32.min(
-            strip_y0 + exact_u32_to_f32(strip_height),
-            exact_u32_to_f32(height),
-        )
-        let first_index = strip_edge_bytes.len() / 4
-        let count: u32 = 0
-        for edge_index in 0..segments.len() {
-            let segment = segments[edge_index]
-            let edge_y0 = std.f32.min(segment.from.y, segment.to.y)
-            let edge_y1 = std.f32.max(segment.from.y, segment.to.y)
-            if edge_y1 >= strip_y0 && edge_y0 <= strip_y1 {
-                if edge_index > std.u32.MAX.to_u64() {
-                    return .Err(RasterError.Validation(
-                        "sparse-strip edge index exceeds u32",
-                    ))
-                }
-                push_u32(mut strip_edge_bytes, edge_index.to_u32())
-                count += 1
-            }
-        }
-        if count == 0 {
-            continue
-        }
-        for tile in 0..tile_count {
-            if first_index > std.u32.MAX.to_u64() {
-                return .Err(RasterError.Validation(
-                    "sparse-strip edge-reference index exceeds u32",
-                ))
-            }
-            push_u32(mut job_bytes, tile * tile_width)
-            push_u32(mut job_bytes, strip * strip_height)
-            push_u32(mut job_bytes, first_index.to_u32())
-            push_u32(mut job_bytes, count)
-            job_count += 1
-        }
-    }
-    .Ok(PreparedStripJobs {
-        edge_bytes: edge_bytes
-        job_bytes: job_bytes
-        strip_edge_bytes: strip_edge_bytes
-        job_count: job_count
-        tile_width: tile_width
-        strip_height: strip_height
-    })
 }
 
 priv fn effective_clip(clip: Option<Rect>, scene: DisplayScene) -> Option<Rect> {
@@ -888,69 +829,699 @@ priv fn effective_clip(clip: Option<Rect>, scene: DisplayScene) -> Option<Rect> 
     }
 }
 
-priv fn write_background_to_texture(
-    device: ae.gpu.Device,
-    mut target: ae.gpu.Texture,
-    scene: DisplayScene,
-) -> Result<(), RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
-    let background = PremulLinearColor.from_straight(scene.background)
-    let pixel_count = match checked_mul_u64(
-        scene.width.to_u64(),
-        scene.height.to_u64(),
-    ) {
+priv fn effective_rect_bounds(
+    rect: Rect,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<ae.gpu.PixelBounds> {
+    if rect.is_empty() {
+        return .None
+    }
+    let clipped = match clip {
+        .Some(c) => match rect.intersection(c) {
+            .Some(value) => value
+            .None => return .None
+        }
+        .None => rect
+    }
+    pixel_bounds_from_rect(clipped, width, height)
+}
+
+priv fn backdrop_bounds(
+    rect: Rect,
+    filters: [LayerFilter],
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<(ae.gpu.PixelBounds, ae.gpu.PixelBounds)> {
+    if rect.is_empty() || filters.len() == 0 {
+        return .None
+    }
+    let dst = match effective_rect_bounds(rect, clip, width, height) {
         .Some(value) => value
-        .None => return .Err(RasterError.Validation(
-            "scene pixel count overflows usize",
+        .None => return .None
+    }
+    let max_blur: f32 = 0.0
+    for filter in filters {
+        match filter {
+            .Blur { radius } => {
+                if radius > max_blur {
+                    max_blur = radius
+                }
+            }
+            _ => {}
+        }
+    }
+    let pad = if max_blur >= 0.5 {
+        let scaled = std.f32.min(std.f32.ceil(max_blur * 1.5), 96.0)
+        scaled.to_u32()
+    } else {
+        0
+    }
+    .Some((dst, dst.expand(pad, width, height)))
+}
+
+priv fn validate_blur_radius(radius: f32) -> Result<(), RasterError> {
+    if !std.f32.is_finite(radius) || radius < 0.0 {
+        return .Err(RasterError.Validation(
+            "blur radius must be finite and non-negative",
         ))
     }
-    let bytes: Vec<u8> = Vec.with_capacity(pixel_count * 16)
-    for _ in 0..pixel_count {
-        push_f32(mut bytes, background.r)
-        push_f32(mut bytes, background.g)
-        push_f32(mut bytes, background.b)
-        push_f32(mut bytes, background.a)
+    .Ok(())
+}
+
+priv fn layer_filter_to_gpu(
+    filter: LayerFilter,
+) -> Result<ae.gpu.RasterLayerFilter, RasterError> {
+    match filter {
+        .None => .Ok(ae.gpu.RasterLayerFilter.None)
+        .Invert { amount } => .Ok(ae.gpu.RasterLayerFilter.Invert { amount: amount })
+        .Grayscale { amount } => .Ok(ae.gpu.RasterLayerFilter.Grayscale { amount: amount })
+        .Brightness { amount } => .Ok(ae.gpu.RasterLayerFilter.Brightness { amount: amount })
+        .Contrast { amount } => .Ok(ae.gpu.RasterLayerFilter.Contrast { amount: amount })
+        .Saturate { amount } => .Ok(ae.gpu.RasterLayerFilter.Saturate { amount: amount })
+        .Sepia { amount } => .Ok(ae.gpu.RasterLayerFilter.Sepia { amount: amount })
+        .HueRotate { degrees } => .Ok(ae.gpu.RasterLayerFilter.HueRotate { degrees: degrees })
+        .Opacity { amount } => .Ok(ae.gpu.RasterLayerFilter.Opacity { amount: amount })
+        .Blur { radius } => .Ok(ae.gpu.RasterLayerFilter.Blur { radius: radius })
+        .DropShadow { .. } => .Err(RasterError.Unsupported(
+            "GPU backend does not yet support drop-shadow() filter",
+        ))
     }
-    match device.write_texture(mut target, bytes) {
-        .Ok(_) => .Ok(())
+}
+
+priv fn linear_color_array(color: LinearColor) -> [f32; 4] {
+    let out: [f32; 4] = [color.r, color.g, color.b, color.a]
+    out
+}
+
+priv fn rect_to_raster(rect: Rect) -> ae.gpu.RasterRect {
+    ae.gpu.RasterRect {
+        x0: rect.x0
+        y0: rect.y0
+        x1: rect.x1
+        y1: rect.y1
+    }
+}
+
+priv fn pixel_bounds_from_rect(
+    rect: Rect,
+    width: u32,
+    height: u32,
+) -> Option<ae.gpu.PixelBounds> {
+    match rect.pixel_bounds(width, height) {
+        .Some(value) => ae.gpu.PixelBounds.new(value.0, value.1, value.2, value.3)
+        .None => .None
+    }
+}
+
+priv fn map_gpu<T>(move result: Result<T, ae.gpu.GpuError>) -> Result<T, RasterError> {
+    match result {
+        .Ok(value) => .Ok(value)
         .Err(error) => .Err(gpu_failure(error))
     }
 }
 
-priv fn premul_srgb_to_rgba8(encoded: [u8]) -> Result<Vec<u8>, RasterError> {
-    // The hybrid framebuffer holds sRGB-encoded premultiplied values, so
-    // readback only un-premultiplies and quantizes; no transfer applies.
-    if encoded.len() % 16 != 0 {
+priv fn path_pixel_bounds(
+    path: Path,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<ae.gpu.PixelBounds> {
+    let bounds = match path.control_bounds() {
+        .Some(value) => value
+        .None => return .None
+    }
+    let padded = Rect {
+        x0: bounds.x0 - 1.0
+        y0: bounds.y0 - 1.0
+        x1: bounds.x1 + 1.0
+        y1: bounds.y1 + 1.0
+    }
+    let clipped = match clip {
+        .Some(c) => match padded.intersection(c) {
+            .Some(value) => value
+            .None => return .None
+        }
+        .None => padded
+    }
+    pixel_bounds_from_rect(clipped, width, height)
+}
+
+priv fn place_glyph_bounds_for(
+    glyph: GlyphPlacement,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Result<Option<ae.gpu.PixelBounds>, RasterError> {
+    if glyph.mask.is_empty() {
+        return .Ok(.None)
+    }
+    let ox = glyph.x + glyph.mask.left.to_f32()
+    let oy = glyph.y + glyph.mask.top.to_f32()
+    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) {
         return .Err(RasterError.Validation(
-            "premultiplied sRGB framebuffer byte length is not vec4-aligned",
+            "glyph placement resolves to a non-finite origin",
         ))
     }
-    let out: Vec<u8> = Vec.with_capacity((encoded.len() / 16) * 4)
-    for texel_index in 0..(encoded.len() / 16) {
-        let start = texel_index * 16
-        let values: [f32; 4] = [
-            std.f32.from_bits(std.bytes.load_u32_le(encoded, start)),
-            std.f32.from_bits(std.bytes.load_u32_le(encoded, start + 4)),
-            std.f32.from_bits(std.bytes.load_u32_le(encoded, start + 8)),
-            std.f32.from_bits(std.bytes.load_u32_le(encoded, start + 12)),
-        ]
-        let alpha = std.f32.clamp(values[3], 0.0, 1.0)
-        let straight_r = if alpha <= 0.0 { 0.0 } else { values[0] / alpha }
-        let straight_g = if alpha <= 0.0 { 0.0 } else { values[1] / alpha }
-        let straight_b = if alpha <= 0.0 { 0.0 } else { values[2] / alpha }
-        out.push(quantize_u8(std.f32.clamp(straight_r, 0.0, 1.0)))
-        out.push(quantize_u8(std.f32.clamp(straight_g, 0.0, 1.0)))
-        out.push(quantize_u8(std.f32.clamp(straight_b, 0.0, 1.0)))
-        out.push(quantize_u8(alpha))
+    let bounds = Rect {
+        x0: ox - 1.0
+        y0: oy - 1.0
+        x1: ox + exact_u32_to_f32(glyph.mask.width) + 1.0
+        y1: oy + exact_u32_to_f32(glyph.mask.height) + 1.0
     }
-    .Ok(out)
+    let clipped = match clip {
+        .Some(c) => match bounds.intersection(c) {
+            .Some(value) => value
+            .None => return .Ok(.None)
+        }
+        .None => bounds
+    }
+    .Ok(pixel_bounds_from_rect(clipped, width, height))
 }
 
-priv fn push_f32(mut out: Vec<u8>, value: f32) {
-    out.push_u32_le(std.f32.to_bits(value))
+// ---------------------------------------------------------------------------
+// Projected image warp (same bilinear sampling contract as the CPU oracle)
+// ---------------------------------------------------------------------------
+
+priv fn gpu_projected_plane_point(projection: Projection, at: Point) -> Option<Point> {
+    let h = projection.to_plane
+    let x = at.x.to_f64()
+    let y = at.y.to_f64()
+    let w = h[6].to_f64() * x + h[7].to_f64() * y + h[8].to_f64()
+    if !std.f64.is_finite(w) || std.f64.abs(w) <= 1.0e-9 {
+        return .None
+    }
+    let lx = (h[0].to_f64() * x + h[1].to_f64() * y + h[2].to_f64()) / w
+    let ly = (h[3].to_f64() * x + h[4].to_f64() * y + h[5].to_f64()) / w
+    if !std.f64.is_finite(lx) || !std.f64.is_finite(ly) {
+        return .None
+    }
+    let local = Point {
+        x: lx.to_f32()
+        y: ly.to_f32()
+    }
+    if !projection.area.contains(local) {
+        return .None
+    }
+    let depth = projection.depth[0] * local.x
+        + projection.depth[1] * local.y
+        + projection.depth[2]
+    if !(depth > 0.0) {
+        return .None
+    }
+    .Some(local)
 }
 
-priv fn push_u32(mut out: Vec<u8>, value: u32) {
-    out.push_u32_le(value)
+priv fn gpu_projected_premul_pixel(image: Image, cx: i64, cy: i64) -> [f32; 4] {
+    let pixel: [u8; 4] = if cx < 0 || cy < 0 {
+        [0, 0, 0, 0]
+    } else {
+        match image.pixel(cx.to_u32(), cy.to_u32()) {
+            .Some(value) => value
+            .None => [0, 0, 0, 0]
+        }
+    }
+    let alpha = pixel[3].to_f32() / 255.0
+    [
+        pixel[0].to_f32() * alpha
+        pixel[1].to_f32() * alpha
+        pixel[2].to_f32() * alpha
+        alpha
+    ]
+}
+
+priv fn gpu_projected_sample_bilinear(
+    image: Image,
+    sample_x: f32,
+    sample_y: f32,
+    opacity: f32,
+) -> [u8; 4] {
+    let width = image.width.to_i64()
+    let height = image.height.to_i64()
+    if width <= 0 || height <= 0 {
+        return [0, 0, 0, 0]
+    }
+    let fx = std.f32.floor(sample_x)
+    let fy = std.f32.floor(sample_y)
+    let tx = std.f32.clamp(sample_x - fx, 0.0, 1.0)
+    let ty = std.f32.clamp(sample_y - fy, 0.0, 1.0)
+    let x0 = std.num.clamp(fx.to_i64(), 0, width - 1)
+    let y0 = std.num.clamp(fy.to_i64(), 0, height - 1)
+    let x1 = std.num.min(x0 + 1, width - 1)
+    let y1 = std.num.min(y0 + 1, height - 1)
+    let p00 = gpu_projected_premul_pixel(image, x0, y0)
+    let p10 = gpu_projected_premul_pixel(image, x1, y0)
+    let p01 = gpu_projected_premul_pixel(image, x0, y1)
+    let p11 = gpu_projected_premul_pixel(image, x1, y1)
+    let top_r = p00[0] + (p10[0] - p00[0]) * tx
+    let top_g = p00[1] + (p10[1] - p00[1]) * tx
+    let top_b = p00[2] + (p10[2] - p00[2]) * tx
+    let top_a = p00[3] + (p10[3] - p00[3]) * tx
+    let bot_r = p01[0] + (p11[0] - p01[0]) * tx
+    let bot_g = p01[1] + (p11[1] - p01[1]) * tx
+    let bot_b = p01[2] + (p11[2] - p01[2]) * tx
+    let bot_a = p01[3] + (p11[3] - p01[3]) * tx
+    let r = top_r + (bot_r - top_r) * ty
+    let g = top_g + (bot_g - top_g) * ty
+    let b = top_b + (bot_b - top_b) * ty
+    let a = top_a + (bot_a - top_a) * ty
+    if a <= 1.0e-5 {
+        return [0, 0, 0, 0]
+    }
+    let inv_a = 1.0 / a
+    [
+        std.f32.clamp(r * inv_a, 0.0, 255.0).round().to_u8()
+        std.f32.clamp(g * inv_a, 0.0, 255.0).round().to_u8()
+        std.f32.clamp(b * inv_a, 0.0, 255.0).round().to_u8()
+        std.f32.clamp(a * opacity * 255.0, 0.0, 255.0).round().to_u8()
+    ]
+}
+
+priv fn warp_projected_image(
+    image: Image,
+    projection: Projection,
+    opacity: f32,
+    clip: Option<Rect>,
+    rect: Rect,
+    width: u32,
+    height: u32,
+) -> Result<Option<(Rect, ae.gpu.RasterImage)>, RasterError> {
+    if opacity <= 0.0 {
+        return .Ok(.None)
+    }
+    let bounds = match clip {
+        .Some(c) => match rect.intersection(c) {
+            .Some(value) => value
+            .None => return .Ok(.None)
+        }
+        .None => rect
+    }
+    let pixel_box = match bounds.pixel_bounds(width, height) {
+        .Some(value) => value
+        .None => return .Ok(.None)
+    }
+    let (x0, y0, x1, y1) = pixel_box
+    let tile_w = projection.tile.width()
+    let tile_h = projection.tile.height()
+    if !(tile_w > 0.0) || !(tile_h > 0.0) {
+        return .Ok(.None)
+    }
+    let across = x1 - x0
+    let down = y1 - y0
+    let pixels: Vec<u8> = Vec.with_capacity((across.to_u64() * down.to_u64()) * 4)
+    let src_w = exact_u32_to_f32(image.width)
+    let src_h = exact_u32_to_f32(image.height)
+    for y in y0..y1 {
+        let center_y = exact_u32_to_f32(y) + 0.5
+        let row_in_clip = match clip {
+            .Some(c) => !(center_y < c.y0 || center_y >= c.y1)
+            .None => true
+        }
+        if !row_in_clip {
+            for _ in 0..across {
+                pixels.push(0)
+                pixels.push(0)
+                pixels.push(0)
+                pixels.push(0)
+            }
+            continue
+        }
+        for x in x0..x1 {
+            let center_x = exact_u32_to_f32(x) + 0.5
+            let in_clip = match clip {
+                .Some(c) => !(center_x < c.x0 || center_x >= c.x1)
+                .None => true
+            }
+            if !in_clip {
+                pixels.push(0)
+                pixels.push(0)
+                pixels.push(0)
+                pixels.push(0)
+                continue
+            }
+            let local = match gpu_projected_plane_point(projection, Point {
+                x: center_x
+                y: center_y
+            }) {
+                .Some(value) => value
+                .None => {
+                    pixels.push(0)
+                    pixels.push(0)
+                    pixels.push(0)
+                    pixels.push(0)
+                    continue
+                }
+            }
+            let mut_across = local.x - projection.tile.x0
+            let mut_down = local.y - projection.tile.y0
+            if projection.repeating {
+                mut_across = std.f32.rem_euclid(mut_across, tile_w)
+                mut_down = std.f32.rem_euclid(mut_down, tile_h)
+                if mut_across >= tile_w {
+                    mut_across = 0.0
+                }
+                if mut_down >= tile_h {
+                    mut_down = 0.0
+                }
+            }
+            let u = mut_across / tile_w * src_w
+            let v = mut_down / tile_h * src_h
+            let pixel = gpu_projected_sample_bilinear(
+                image,
+                u - 0.5,
+                v - 0.5,
+                opacity,
+            )
+            pixels.push(pixel[0])
+            pixels.push(pixel[1])
+            pixels.push(pixel[2])
+            pixels.push(pixel[3])
+        }
+    }
+    let out_rect = Rect {
+        x0: exact_u32_to_f32(x0)
+        y0: exact_u32_to_f32(y0)
+        x1: exact_u32_to_f32(x1)
+        y1: exact_u32_to_f32(y1)
+    }
+    let raster = match ae.gpu.RasterImage.new(across, down, pixels) {
+        .Ok(value) => value
+        .Err(error) => return .Err(gpu_failure(error))
+    }
+    .Ok(.Some((out_rect, raster)))
+}
+
+// ---------------------------------------------------------------------------
+// Path strip construction (matches the CPU 8x8 coverage oracle)
+// ---------------------------------------------------------------------------
+
+priv fn build_path_strips(
+    path: Path,
+    fill_rule: FillRule,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+    pass_area: ae.gpu.PixelBounds,
+) -> Result<Vec<ae.gpu.StripSpan>, RasterError> {
+    let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?
+    if segments.len() == 0 {
+        return .Ok([])
+    }
+    let min_x = std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_x = std.f32.NEG_INFINITY
+    let max_y = std.f32.NEG_INFINITY
+    for segment in segments {
+        min_x = std.f32.min(min_x, std.f32.min(segment.from.x, segment.to.x))
+        min_y = std.f32.min(min_y, std.f32.min(segment.from.y, segment.to.y))
+        max_x = std.f32.max(max_x, std.f32.max(segment.from.x, segment.to.x))
+        max_y = std.f32.max(max_y, std.f32.max(segment.from.y, segment.to.y))
+    }
+    let bounds = Rect { x0: min_x, y0: min_y, x1: max_x, y1: max_y }
+    let clipped_bounds = match clip {
+        .Some(c) => match bounds.intersection(c) {
+            .Some(value) => value
+            .None => return .Ok([])
+        }
+        .None => bounds
+    }
+    let (bx0, by0, bx1, by1) = match clipped_bounds.pixel_bounds(width, height) {
+        .Some(value) => value
+        .None => return .Ok([])
+    }
+    let bounds_px = match ae.gpu.PixelBounds.new(bx0, by0, bx1, by1) {
+        .Some(value) => value
+        .None => return .Ok([])
+    }
+    let clamped = match pass_area.intersection(bounds_px) {
+        .Some(value) => value
+        .None => return .Ok([])
+    }
+    let (x0, y0, x1, y1) = (clamped.x0, clamped.y0, clamped.x1, clamped.y1)
+    let samples = REFERENCE_SAMPLES_PER_AXIS.to_u64()
+    let sample_count = REFERENCE_SAMPLES_PER_AXIS * REFERENCE_SAMPLES_PER_AXIS
+    let row_len = x1 - x0
+    if row_len == 0 {
+        return .Ok([])
+    }
+    let inv_samples = 1.0 / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS)
+    let inv_sample_count = 1.0 / exact_u32_to_f32(sample_count)
+    let strips: Vec<ae.gpu.StripSpan> = []
+    let special: Vec<(u32, u32)> = []
+    let row_cov: Vec<u32> = Vec.filled<u32>(row_len.to_u64(), 0)
+
+    for y in y0..y1 {
+        for col in 0..row_len {
+            row_cov[col] = 0
+        }
+        for sy in 0..samples {
+            let py = exact_u32_to_f32(y)
+                + (exact_u32_to_f32(sy.to_u32()) + 0.5) * inv_samples
+            let bucket: Vec<u64> = []
+            let clip_skip = match clip {
+                .Some(c) => py < c.y0 || py >= c.y1
+                .None => false
+            }
+            if !clip_skip {
+                for seg_index in 0..segments.len() {
+                    let seg = segments[seg_index]
+                    let crosses = match fill_rule {
+                        .NonZero => {
+                            (seg.from.y <= py && seg.to.y > py)
+                                || (seg.to.y <= py && seg.from.y > py)
+                        }
+                        .EvenOdd => (seg.from.y <= py) != (seg.to.y <= py)
+                    }
+                    if crosses {
+                        bucket.push(seg_index)
+                    }
+                }
+                if bucket.len() > 0 {
+                    accumulate_subscanline_strips(
+                        py,
+                        x0,
+                        x1,
+                        inv_samples,
+                        segments.view_of(),
+                        bucket.view_of(),
+                        fill_rule,
+                        clip,
+                        mut special,
+                        mut row_cov,
+                    )?
+                }
+            }
+        }
+        let col_idx = 0
+        while col_idx < row_len {
+            let cov_u32 = row_cov[col_idx]
+            if cov_u32 == 0 {
+                col_idx += 1
+                continue
+            }
+            let start = col_idx
+            while col_idx < row_len && row_cov[col_idx] == cov_u32 {
+                col_idx += 1
+            }
+            let sx0 = x0 + start
+            let sx1 = x0 + col_idx
+            let span = match ae.gpu.StripSpan.new(
+                sx0,
+                y,
+                sx1,
+                exact_u32_to_f32(cov_u32) * inv_sample_count,
+            ) {
+                .Ok(value) => value
+                .Err(error) => return .Err(gpu_failure(error))
+            }
+            strips.push(span)
+        }
+    }
+    .Ok(strips)
+}
+
+priv fn push_x_event(
+    mut out: Vec<(u32, u32)>,
+    e: f32,
+    x0: u32,
+    x1: u32,
+) {
+    if !std.f32.is_finite(e) {
+        return
+    }
+    let lo_f = std.f32.floor(e - 1e-3)
+    let hi_f = std.f32.floor(e + 1e-3)
+    let x0_f = exact_u32_to_f32(x0)
+    let x1_f = exact_u32_to_f32(x1)
+    if hi_f < x0_f || lo_f >= x1_f {
+        return
+    }
+    let lo = if lo_f <= x0_f {
+        x0
+    } else {
+        std.num.clamp(lo_f.to_u32(), x0, x1)
+    }
+    let hi = if hi_f + 1.0 >= x1_f {
+        x1
+    } else {
+        let next = hi_f.to_u32() + 1
+        std.num.clamp(next, lo, x1)
+    }
+    if lo < hi {
+        out.push((lo, hi))
+    }
+}
+
+priv fn sort_x_events(mut events: Vec<(u32, u32)>) {
+    let count = events.len()
+    if count < 2 {
+        return
+    }
+    for i in 1..count {
+        let key = events[i]
+        let j = i
+        while j > 0 && events[j - 1].0 > key.0 {
+            events[j] = events[j - 1]
+            j -= 1
+        }
+        events[j] = key
+    }
+}
+
+priv fn is_filled_segments(
+    x: f32,
+    y: f32,
+    segments: [LineSegment],
+    bucket: [u64],
+    fill_rule: FillRule,
+) -> bool {
+    match fill_rule {
+        .NonZero => {
+            let winding: i32 = 0
+            for index in bucket {
+                let seg = segments[index]
+                let is_left = ((seg.to.x - seg.from.x) * (y - seg.from.y))
+                    - ((x - seg.from.x) * (seg.to.y - seg.from.y))
+                if seg.from.y <= y {
+                    if seg.to.y > y && is_left > 0.0 {
+                        winding += 1
+                    }
+                } else if seg.to.y <= y && is_left < 0.0 {
+                    winding -= 1
+                }
+            }
+            winding != 0
+        }
+        .EvenOdd => {
+            let inside = false
+            for index in bucket {
+                let seg = segments[index]
+                if (seg.from.y <= y) != (seg.to.y <= y) {
+                    let xi = seg.from.x
+                        + (((y - seg.from.y) * (seg.to.x - seg.from.x))
+                            / (seg.to.y - seg.from.y))
+                    if xi > x {
+                        inside = !inside
+                    }
+                }
+            }
+            inside
+        }
+    }
+}
+
+priv fn accumulate_subscanline_strips(
+    py: f32,
+    x0: u32,
+    x1: u32,
+    inv_samples: f32,
+    segments: [LineSegment],
+    bucket: [u64],
+    fill_rule: FillRule,
+    clip: Option<Rect>,
+    mut special: Vec<(u32, u32)>,
+    mut row_cov: Vec<u32>,
+) -> Result<(), RasterError> {
+    special.clear()
+    for index in bucket {
+        let seg = segments[index]
+        let dy = seg.to.y - seg.from.y
+        if dy != 0.0 {
+            let x_cross = seg.from.x
+                + ((py - seg.from.y) * (seg.to.x - seg.from.x)) / dy
+            push_x_event(mut special, x_cross, x0, x1)
+        }
+    }
+    match clip {
+        .Some(c) => {
+            push_x_event(mut special, c.x0, x0, x1)
+            push_x_event(mut special, c.x1, x0, x1)
+        }
+        .None => {}
+    }
+    sort_x_events(mut special)
+    let cursor = x0
+    let idx = 0
+    while idx < special.len() {
+        let event = special[idx]
+        let lo = event.0
+        let hi = event.1
+        idx += 1
+        while idx < special.len() && special[idx].0 <= hi {
+            if special[idx].1 > hi {
+                hi = special[idx].1
+            }
+            idx += 1
+        }
+        if cursor < lo {
+            let mid_x = exact_u32_to_f32(cursor) + 0.5
+            let in_clip = match clip {
+                .Some(c) => mid_x >= c.x0 && mid_x < c.x1
+                .None => true
+            }
+            if in_clip && is_filled_segments(mid_x, py, segments, bucket, fill_rule) {
+                for cov_index in (cursor - x0)..(lo - x0) {
+                    row_cov[cov_index] += REFERENCE_SAMPLES_PER_AXIS
+                }
+            }
+        }
+        let sp_lo = std.num.max(lo, cursor)
+        for x in sp_lo..hi {
+            let hits: u32 = 0
+            for sx in 0..REFERENCE_SAMPLES_PER_AXIS {
+                let px = exact_u32_to_f32(x)
+                    + (exact_u32_to_f32(sx) + 0.5) * inv_samples
+                let in_clip = match clip {
+                    .Some(c) => px >= c.x0 && px < c.x1
+                    .None => true
+                }
+                if in_clip
+                    && is_filled_segments(px, py, segments, bucket, fill_rule)
+                {
+                    hits += 1
+                }
+            }
+            row_cov[(x - x0)] += hits
+        }
+        if hi > cursor {
+            cursor = hi
+        }
+    }
+    if cursor < x1 {
+        let mid_x = exact_u32_to_f32(cursor) + 0.5
+        let in_clip = match clip {
+            .Some(c) => mid_x >= c.x0 && mid_x < c.x1
+            .None => true
+        }
+        if in_clip && is_filled_segments(mid_x, py, segments, bucket, fill_rule) {
+            for cov_index in (cursor - x0)..row_cov.len().to_u32() {
+                row_cov[cov_index] += REFERENCE_SAMPLES_PER_AXIS
+            }
+        }
+    }
+    .Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -974,13 +1545,14 @@ priv fn abs_diff_u8(left: u8, right: u8) -> u8 {
 }
 
 test "tier_a_and_tier_b_wgsl_compile_cleanly" {
-    check_wgsl_compiles(LEGACY_TIER_A_WGSL)?
-    check_wgsl_compiles(LEGACY_TIER_B_WGSL)?
+    check_wgsl_compiles(ae.gpu.TIER_A_WGSL)?
+    check_wgsl_compiles(ae.gpu.STRIP_RENDER_WGSL)?
 }
 
 priv fn assert_cpu_gpu_within_one_lsb(scene: DisplayScene) -> Result<u8, RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
     let cpu = CpuRasterizer.new().rasterize(scene)?
-    let gpu = HybridRasterizer.new()?.rasterize(scene)?
+    let hybrid = HybridRasterizer.new()?
+    let gpu = hybrid.rasterize(scene)?
     let max_delta: u8 = 0
     for index in 0..cpu.pixels.len() {
         let delta = abs_diff_u8(cpu.pixels[index], gpu.pixels[index])
@@ -1077,7 +1649,8 @@ test "live_metal_path_only_scene_has_background_and_matches_cpu" {
             }],
         )?
         let cpu = CpuRasterizer.new().rasterize(scene)?
-        let gpu = HybridRasterizer.new()?.rasterize(scene)?
+        let hybrid = HybridRasterizer.new()?
+        let gpu = hybrid.rasterize(scene)?
         assert cpu.pixel(0, 0) == .Some([255, 255, 255, 255])
         assert gpu.pixel(0, 0) == .Some([255, 255, 255, 255])
         let max_delta: u8 = 0
@@ -1375,6 +1948,424 @@ test "live_metal_empty_offscreen_and_disjoint_clips_render_zero_pixels_matching_
             assert cpu_img.pixels == gpu_img.pixels
             for byte in gpu_img.pixels {
                 assert byte == 0
+            }
+        }
+    }
+}
+
+priv fn assert_scene_matches_cpu_within_one_lsb(
+    mut hybrid: HybridRasterizer,
+    scene: DisplayScene,
+) -> Result<u8, RasterError> needs { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
+    let cpu = CpuRasterizer.new().rasterize(scene)?
+    let target = hybrid.create_target(scene.width, scene.height)?
+    defer ae.gpu.GpuTarget.release(move target)
+    hybrid.rasterize_to_target(scene, target)?
+    let gpu = hybrid.readback_target(target)?
+    assert cpu.width == gpu.width
+    assert cpu.height == gpu.height
+    let max_delta: u8 = 0
+    for index in 0..cpu.pixels.len() {
+        let delta = abs_diff_u8(cpu.pixels[index], gpu.pixels[index])
+        if delta > max_delta {
+            max_delta = delta
+        }
+        assert delta <= 1
+    }
+    .Ok(max_delta)
+}
+
+@target(os: "macos")
+test "live_metal_all_display_commands_match_cpu_within_one_lsb" {
+    provide { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
+        let hybrid = HybridRasterizer.new()?
+        let red = LinearColor.new(1.0, 0.0, 0.0, 1.0)?
+        let blue = LinearColor.new(0.0, 0.0, 1.0, 1.0)?
+        let green = LinearColor.new(0.0, 0.5, 0.0, 1.0)?
+
+        // Base: fractional solid, gradient, NonZero and EvenOdd paths.
+        let tri = Path.builder()
+        let _ = tri.move_to(34.0, 8.0)?
+        let _ = tri.line_to(58.0, 32.0)?
+        let _ = tri.line_to(34.0, 56.0)?
+        tri.close()
+        let star = Path.builder()
+        let _ = star.move_to(4.0, 13.0)?
+        let _ = star.line_to(24.0, 13.0)?
+        let _ = star.line_to(8.0, 24.0)?
+        let _ = star.line_to(14.0, 3.0)?
+        let _ = star.line_to(20.0, 24.0)?
+        let base_scene = DisplayScene.new(
+            64,
+            64,
+            LinearColor.WHITE,
+            [
+                DisplayCommand.SolidRect {
+                    rect: Rect.new(4.3, 4.2, 18.7, 18.6)?
+                    color: red
+                    clip: .Some(Rect.new(5.25, 5.25, 17.5, 17.5)?)
+                },
+                DisplayCommand.LinearGradientRect {
+                    rect: Rect.new(4.25, 24.25, 28.75, 58.5)?
+                    gradient: LinearGradient {
+                        x0: 4.0
+                        y0: 24.0
+                        x1: 28.0
+                        y1: 24.0
+                        start_color: green
+                        end_color: blue
+                        start_pos: 0.0
+                        end_pos: 1.0
+                        interpolation: ColorSpace.LinearSrgb
+                    }
+                    clip: .None
+                },
+                DisplayCommand.FillPath {
+                    path: tri.finish()
+                    fill_rule: FillRule.NonZero
+                    color: red
+                    clip: .None
+                },
+                DisplayCommand.FillPath {
+                    path: star.finish()
+                    fill_rule: FillRule.EvenOdd
+                    color: LinearColor.new(0.9, 0.3, 0.1, 0.7)?
+                    clip: .Some(Rect.new(6.25, 5.5, 22.75, 21.25)?)
+                },
+            ],
+        )?
+        let _ = assert_scene_matches_cpu_within_one_lsb(mut hybrid, base_scene)?
+
+        // LinearGradientPath in both representable interpolation spaces.
+        let box_path = Path.builder()
+        let _ = box_path.move_to(2.3, 2.2)?
+        let _ = box_path.line_to(22.6, 2.4)?
+        let _ = box_path.line_to(21.8, 22.7)?
+        let _ = box_path.line_to(2.1, 21.9)?
+        box_path.close()
+        let box = box_path.finish()
+        let gradient_srgb = DisplayScene.new(
+            24,
+            24,
+            LinearColor.TRANSPARENT,
+            [DisplayCommand.LinearGradientPath {
+                path: box.clone()
+                fill_rule: FillRule.NonZero
+                gradient: LinearGradient {
+                    x0: 2.0
+                    y0: 2.0
+                    x1: 22.0
+                    y1: 22.0
+                    start_color: red
+                    end_color: blue
+                    start_pos: 0.0
+                    end_pos: 1.0
+                    interpolation: ColorSpace.Srgb
+                }
+                clip: .None
+            }],
+        )?
+        let _ = assert_scene_matches_cpu_within_one_lsb(mut hybrid, gradient_srgb)?
+        let gradient_linear = DisplayScene.new(
+            24,
+            24,
+            LinearColor.TRANSPARENT,
+            [DisplayCommand.LinearGradientPath {
+                path: box
+                fill_rule: FillRule.EvenOdd
+                gradient: LinearGradient {
+                    x0: 2.0
+                    y0: 2.0
+                    x1: 22.0
+                    y1: 22.0
+                    start_color: green
+                    end_color: blue
+                    start_pos: 0.25
+                    end_pos: 0.75
+                    interpolation: ColorSpace.LinearSrgb
+                }
+                clip: .Some(Rect.new(4.5, 3.5, 19.25, 19.75)?)
+            }],
+        )?
+        let _ = assert_scene_matches_cpu_within_one_lsb(mut hybrid, gradient_linear)?
+
+        // GlyphRun with overlapping fractional placements.
+        let mask = GlyphMask {
+            left: 0
+            top: 0
+            width: 4
+            height: 4
+            coverage: [0u8, 128, 255, 128, 128, 255, 255, 128, 255, 255, 128, 64, 128, 64, 32, 0].to_vec()
+        }
+        let glyph_scene = DisplayScene.new(
+            24,
+            24,
+            LinearColor.WHITE,
+            [DisplayCommand.GlyphRun {
+                glyphs: [
+                    GlyphPlacement { mask: mask.clone(), x: 2.3, y: 3.7 },
+                    GlyphPlacement { mask: mask.clone(), x: 4.6, y: 4.2 },
+                    GlyphPlacement { mask: mask, x: 10.0, y: 8.5 },
+                ].to_vec()
+                color: LinearColor.new(0.1, 0.2, 0.8, 0.75)?
+                clip: .Some(Rect.new(1.5, 2.5, 18.5, 18.5)?)
+            }],
+        )?
+        let _ = assert_scene_matches_cpu_within_one_lsb(mut hybrid, glyph_scene)?
+
+        // Image, RepeatedImage, and ProjectedImage.
+        let img = Image.new(
+            2,
+            2,
+            [255u8, 0, 0, 255, 0, 255, 0, 200, 0, 0, 255, 128, 255, 255, 0, 255].to_vec(),
+        )?
+        let image_scene = DisplayScene.new(
+            32,
+            32,
+            LinearColor.TRANSPARENT,
+            [
+                DisplayCommand.Image {
+                    rect: Rect.new(2.5, 2.25, 14.75, 14.5)?
+                    image: img.clone()
+                    opacity: 0.85
+                    clip: .Some(Rect.new(3.0, 3.0, 12.0, 12.0)?)
+                },
+                DisplayCommand.RepeatedImage {
+                    rect: Rect.new(10.0, 10.0, 29.0, 27.0)?
+                    tile: Rect.new(10.0, 10.0, 16.0, 16.0)?
+                    image: img.clone()
+                    opacity: 0.7
+                    clip: .None
+                },
+                DisplayCommand.ProjectedImage {
+                    rect: Rect.new(0.0, 0.0, 32.0, 32.0)?
+                    image: img
+                    projection: Projection {
+                        to_plane: [1.0, 0.2, -4.0, 0.1, 1.0, -6.0, 0.004, 0.0, 1.0]
+                        depth: [0.0, 0.0, 1.0]
+                        area: Rect.new(0.0, 0.0, 22.0, 18.0)?
+                        tile: Rect.new(0.0, 0.0, 22.0, 18.0)?
+                        repeating: false
+                    }
+                    opacity: 0.9
+                    clip: .Some(Rect.new(2.0, 3.0, 28.0, 25.0)?)
+                },
+            ],
+        )?
+        let _ = assert_scene_matches_cpu_within_one_lsb(mut hybrid, image_scene)?
+
+        // Every supported per-layer filter and opacity group.
+        let filters: [LayerFilter; 10] = [
+            LayerFilter.None,
+            LayerFilter.Invert { amount: 0.8 },
+            LayerFilter.Grayscale { amount: 0.6 },
+            LayerFilter.Brightness { amount: 1.25 },
+            LayerFilter.Contrast { amount: 1.4 },
+            LayerFilter.Saturate { amount: 0.4 },
+            LayerFilter.Sepia { amount: 0.7 },
+            LayerFilter.HueRotate { degrees: 90.0 },
+            LayerFilter.Opacity { amount: 0.6 },
+            LayerFilter.Blur { radius: 1.5 },
+        ]
+        for index in 0..filters.len() {
+            let scene = DisplayScene.new(
+                24,
+                24,
+                LinearColor.WHITE,
+                [
+                    DisplayCommand.BeginLayer,
+                    DisplayCommand.SolidRect {
+                        rect: Rect.new(4.0, 4.0, 20.0, 20.0)?
+                        color: LinearColor.new(0.8, 0.3, 0.1, 0.9)?
+                        clip: .None
+                    },
+                    DisplayCommand.EndLayer {
+                        opacity: 0.8
+                        filter: filters[index]
+                    },
+                ],
+            )?
+            let _ = assert_scene_matches_cpu_within_one_lsb(mut hybrid, scene)?
+        }
+
+        // Clip layers, backdrop filter, and alpha mask layers.
+        let clip_poly = Path.builder()
+        let _ = clip_poly.move_to(12.0, 2.0)?
+        let _ = clip_poly.line_to(22.0, 12.0)?
+        let _ = clip_poly.line_to(12.0, 22.0)?
+        let _ = clip_poly.line_to(2.0, 12.0)?
+        clip_poly.close()
+        let layer_misc = DisplayScene.new(
+            24,
+            24,
+            LinearColor.TRANSPARENT,
+            [
+                DisplayCommand.BeginClipLayer,
+                DisplayCommand.SolidRect {
+                    rect: Rect.new(0.0, 0.0, 24.0, 24.0)?
+                    color: red
+                    clip: .None
+                },
+                DisplayCommand.EndClipLayer {
+                    path: clip_poly.finish()
+                    fill_rule: FillRule.NonZero
+                    clip: .None
+                },
+                DisplayCommand.BackdropFilter {
+                    rect: Rect.new(6.0, 6.0, 18.0, 18.0)?
+                    mask: .None
+                    filters: [LayerFilter.Invert { amount: 1.0 }]
+                    clip: .None
+                },
+                DisplayCommand.BeginAlphaMask,
+                DisplayCommand.SolidRect {
+                    rect: Rect.new(4.0, 4.0, 20.0, 20.0)?
+                    color: LinearColor.new(1.0, 1.0, 1.0, 0.5)?
+                    clip: .None
+                },
+                DisplayCommand.EndAlphaMask,
+            ],
+        )?
+        let _ = assert_scene_matches_cpu_within_one_lsb(mut hybrid, layer_misc)?
+
+        // Masked backdrop filter with a fractional clip.
+        let mask_path = Path.builder()
+        let _ = mask_path.move_to(3.0, 3.0)?
+        let _ = mask_path.line_to(21.0, 5.0)?
+        let _ = mask_path.line_to(17.0, 21.0)?
+        let _ = mask_path.line_to(5.0, 18.0)?
+        mask_path.close()
+        let masked_backdrop = DisplayScene.new(
+            24,
+            24,
+            LinearColor.WHITE,
+            [
+                DisplayCommand.SolidRect {
+                    rect: Rect.new(2.0, 2.0, 22.0, 22.0)?
+                    color: LinearColor.new(0.2, 0.4, 0.8, 1.0)?
+                    clip: .None
+                },
+                DisplayCommand.BackdropFilter {
+                    rect: Rect.new(5.0, 5.0, 19.0, 19.0)?
+                    mask: .Some(mask_path.finish())
+                    filters: [LayerFilter.Invert { amount: 0.75 }]
+                    clip: .Some(Rect.new(4.25, 4.25, 19.75, 19.75)?)
+                },
+            ],
+        )?
+        let _ = assert_scene_matches_cpu_within_one_lsb(mut hybrid, masked_backdrop)?
+
+        // Retained target dimensions are validated.
+        let target = hybrid.create_target(8, 8)?
+        defer ae.gpu.GpuTarget.release(move target)
+        let small_scene = DisplayScene.new(
+            4,
+            4,
+            LinearColor.TRANSPARENT,
+            [DisplayCommand.SolidRect {
+                rect: Rect.new(0.0, 0.0, 4.0, 4.0)?
+                color: red
+                clip: .None
+            }],
+        )?
+        match hybrid.rasterize_to_target(small_scene, target) {
+            .Ok(_) => assert false
+            .Err(error) => match error {
+                .Validation(_) => {}
+                _ => assert false
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "live_metal_unsupported_filters_stay_typed_and_cpu_fallback_works" {
+    provide { ae.gpu.MetalFfi, ae.gpu.VulkanFfi } {
+        let hybrid = HybridRasterizer.new()?
+        let shadow_scene = DisplayScene.new(
+            12,
+            12,
+            LinearColor.WHITE,
+            [
+                DisplayCommand.BeginLayer,
+                DisplayCommand.SolidRect {
+                    rect: Rect.new(1.0, 1.0, 6.0, 6.0)?
+                    color: LinearColor.new(1.0, 0.0, 0.0, 1.0)?
+                    clip: .None
+                },
+                DisplayCommand.EndLayer {
+                    opacity: 1.0
+                    filter: LayerFilter.DropShadow {
+                        dx: 2.0
+                        dy: 2.0
+                        blur: 0.0
+                        color: LinearColor.BLACK
+                    }
+                },
+            ],
+        )?
+        let cpu_shadow = CpuRasterizer.new().rasterize(shadow_scene)?
+        assert cpu_shadow.pixel(2, 2) == .Some([255, 0, 0, 255])
+        assert cpu_shadow.pixel(6, 6) == .Some([0, 0, 0, 255])
+        match hybrid.rasterize(shadow_scene) {
+            .Ok(_) => assert false
+            .Err(error) => match error {
+                .Unsupported(_) => {}
+                _ => assert false
+            }
+        }
+
+        let backdrop_scene = DisplayScene.new(
+            8,
+            8,
+            LinearColor.WHITE,
+            [DisplayCommand.BackdropFilter {
+                rect: Rect.new(1.0, 1.0, 7.0, 7.0)?
+                mask: .None
+                filters: [LayerFilter.DropShadow {
+                    dx: 1.0
+                    dy: 1.0
+                    blur: 1.0
+                    color: LinearColor.BLACK
+                }]
+                clip: .None
+            }],
+        )?
+        let cpu_backdrop = CpuRasterizer.new().rasterize(backdrop_scene)?
+        assert cpu_backdrop.pixel(0, 0) == .Some([255, 255, 255, 255])
+        match hybrid.rasterize(backdrop_scene) {
+            .Ok(_) => assert false
+            .Err(error) => match error {
+                .Unsupported(_) => {}
+                _ => assert false
+            }
+        }
+
+        let blend_scene = DisplayScene.new(
+            4,
+            4,
+            LinearColor.WHITE,
+            [
+                DisplayCommand.BeginLayer,
+                DisplayCommand.SolidRect {
+                    rect: Rect.new(0.0, 0.0, 4.0, 4.0)?
+                    color: LinearColor.new(0.5, 0.5, 0.5, 1.0)?
+                    clip: .None
+                },
+                DisplayCommand.EndBlendLayer {
+                    opacity: 1.0
+                    filter: LayerFilter.None
+                    blend_mode: BlendMode.Multiply
+                },
+            ],
+        )?
+        let cpu_blend = CpuRasterizer.new().rasterize(blend_scene)?
+        assert cpu_blend.pixel(1, 1).is_some()
+        match hybrid.rasterize(blend_scene) {
+            .Ok(_) => assert false
+            .Err(error) => match error {
+                .Unsupported(_) => {}
+                _ => assert false
             }
         }
     }

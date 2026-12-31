@@ -423,3 +423,26 @@ modified.
     macOS arm64 Metal plus prior T141 lavapipe compute evidence.
   - `DropShadow` backdrop filters remain typed unsupported, matching upstream.
 
+
+## T238 GPU raster core integration deltas (`crates/ae-gpu`)
+
+- Added `QuadInstanceData.solid_unsnapped` and
+  `QuadInstanceData.gradient_unsnapped`: the existing `solid`/`gradient`
+  constructors keep upstream pixel-snapped payloads (and their tests), while
+  `ae-raster` now uses the unsnapped variants to match the Blood canonical CPU
+  fractional-edge analytic coverage oracle.
+- Removed the unused `dummy_buf` field from `GpuRasterCore` and the persistent
+  `gpu_buffer` field from `GpuGlyphAtlas`; `dispatch_glyph_run` now uploads the
+  packed atlas words into a transient storage-read buffer per glyph pass.
+  This keeps `GpuRasterCore` and `HybridRasterizer` non-linear so existing
+  callers that do not explicitly release them continue to type-check; glyph
+  atlas CPU words/dedup/entries remain persistent.
+- Test counts at T238: Rust `80d9660b` has 17 tests in `ae-gpu` (and 4 in
+  `ae-raster/src/gpu.rs`, which T238's new ae-raster parity tests cover); Blood
+  `ae-gpu` has 53 listed test declarations (52 runnable on macOS + 1 Linux-only
+  live Vulkan test skipped), all passing; workspace `blood check` passes and
+  `blood lint crates/ae-raster crates/ae-gpu` reports no findings in edited
+  `ae-gpu` files.
+- Remaining gap: the persistent GPU glyph atlas storage buffer is not cached
+  across runs (transient upload per glyph pass, see above); all other T235
+  gaps for `GpuRasterCore` pass primitives remain unchanged.
