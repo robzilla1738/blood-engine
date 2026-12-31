@@ -1,0 +1,763 @@
+namespace ae.codegen
+
+// Safe interpreter of assembled `AArch64` and `x86-64` programs.
+// Ported from upstream `src/emu.rs` and `src/x86_64_emu.rs` at 80d9660b.
+//
+// Blood has no unsafe references, so `EmuEnv` owns its guest memory buffer and
+// callbacks are `fn([u64]) -> u64` values.
+
+
+pub struct EmuEnv {
+    pub memory: Vec<u8>
+    pub memory_base: u64
+    pub callbacks: Vec<(u64, fn([u64]) -> u64)>
+    pub check_abi: bool
+    pub max_steps: u64
+    pub fp_args: Vec<u64>
+}
+
+pub fn EmuEnv.new() -> EmuEnv {
+    EmuEnv {
+        memory: Vec.new<u8>()
+        memory_base: 0x0040_0000
+        callbacks: Vec.new<(u64, fn([u64]) -> u64)>()
+        check_abi: true
+        max_steps: 1_000_000
+        fp_args: Vec.new<u64>()
+    }
+}
+
+@derive(Copy, Eq)
+pub struct EmuOutput {
+    pub ret: u64
+    pub fp_ret_lo: u64
+    pub fp_ret_hi: u64
+}
+
+priv const ASM_CODE_BASE: u64 = 0x0010_0000
+priv const ASM_STACK_SIZE: u64 = 128 * 1024
+priv const ASM_STACK_BASE: u64 = 0x0020_0000
+priv const ASM_EXIT_LR: u64 = 0xFFFF_FFFF_FFFF_0000
+priv const ASM_CARRY: u8 = 1
+priv const ASM_ZERO: u8 = 2
+priv const ASM_NEGATIVE: u8 = 4
+priv const ASM_OVERFLOW: u8 = 8
+priv const ASM_CALLEE_GPRS: [u8; 11] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+priv const ASM_CALLEE_FPRS: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
+
+priv fn asm_callee_gpr_sentinel(reg: u8) -> u64 {
+    0xA640_CAFE_0000_0000 | reg.to_u64()
+}
+
+priv fn asm_callee_fpr_sentinel(reg: u8) -> u64 {
+    0xF640_BEEF_0000_0000 | reg.to_u64()
+}
+
+priv fn asm_fault(pc: u64) -> CodegenError {
+    CodegenError.EmulateFault { pc: pc }
+}
+
+priv fn asm_shift_count(amount: u64) -> u64 {
+    amount & 63
+}
+
+priv fn asm_arith_fields(imm12: u16, shift12: bool) -> u64 {
+    let v = imm12.to_u64()
+    if shift12 { v << 12 } else { v }
+}
+
+priv fn asm_lane_shift(shift_hw: u8, pc: u64) -> Result<u64, CodegenError> {
+    if shift_hw > 3 {
+        return .Err(asm_fault(pc))
+    }
+    .Ok(shift_hw.to_u64() * 16)
+}
+
+priv fn asm_wide_bits(imm16: u16, shift_hw: u8, pc: u64) -> Result<u64, CodegenError> {
+    .Ok(imm16.to_u64() << asm_lane_shift(shift_hw, pc)?)
+}
+
+priv fn asm_insert_lane(current: u64, imm16: u16, shift_hw: u8, pc: u64) -> Result<u64, CodegenError> {
+    let shift = asm_lane_shift(shift_hw, pc)?
+    let mask = 0xFFFFu64 << shift
+    .Ok((current & (std.u64.MAX ^ mask)) | (imm16.to_u64() << shift))
+}
+
+priv fn asm_add_signed(base: u64, delta: i64, pc: u64) -> Result<u64, CodegenError> {
+    if delta >= 0 {
+        .Ok(base + delta.to_u64())
+    } else {
+        let d = (-delta).to_u64()
+        if d > base {
+            return .Err(asm_fault(pc))
+        }
+        .Ok(base - d)
+    }
+}
+
+priv fn asm_offset_pc(pc_addr: u64, offset: i32, pc: u64) -> Result<u64, CodegenError> {
+    asm_add_signed(pc_addr, offset.to_i64(), pc)
+}
+
+priv fn asm_addr_to_index(addr: u64, len: u64) -> Option<u64> {
+    if addr < ASM_CODE_BASE {
+        return .None
+    }
+    let off = addr - ASM_CODE_BASE
+    if off & 3 != 0 {
+        return .None
+    }
+    let idx = off >> 2
+    if idx < len {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+/// Executes an assembled `AArch64` program in safe Blood against `env`.
+pub fn emulate_arm64(code: AssembledCode, args: [u64], mut env: EmuEnv) -> Result<EmuOutput, CodegenError> {
+    if code.target() != TargetArch.Arm64 {
+        return .Err(CodegenError.JitUnavailable)
+    }
+    arm64_asm_run(code.bytes(), args, mut env)
+}
+
+/// Executes an assembled `x86-64` program in safe Blood against `env`.
+pub fn emulate_x86_64(code: AssembledCode, args: [u64], mut env: EmuEnv) -> Result<EmuOutput, CodegenError> {
+    if code.target() != TargetArch.X86_64 {
+        return .Err(CodegenError.JitUnavailable)
+    }
+    x86_asm_run(code.bytes(), args, mut env)
+}
+
+pub struct ArmAsmMachine {
+    x: Vec<u64>
+    v_lo: Vec<u64>
+    v_hi: Vec<u64>
+    sp: u64
+    stack: Vec<u8>
+    flags: u8
+}
+
+pub fn ArmAsmMachine.new(args: [u64], fp_args: [u64], seed_callee: bool) -> Result<ArmAsmMachine, CodegenError> {
+    if args.len() > 8 || fp_args.len() > 8 {
+        return .Err(CodegenError.Internal("emulator argument file"))
+    }
+    let x: Vec<u64> = Vec.filled(31, 0)
+    let v_lo: Vec<u64> = Vec.filled(32, 0)
+    let v_hi: Vec<u64> = Vec.filled(32, 0)
+    if seed_callee {
+        for reg in ASM_CALLEE_GPRS {
+            x[reg.to_u64()] = asm_callee_gpr_sentinel(reg)
+        }
+        for reg in ASM_CALLEE_FPRS {
+            v_lo[reg.to_u64()] = asm_callee_fpr_sentinel(reg)
+        }
+    }
+    x[30] = ASM_EXIT_LR
+    let i: u64 = 0
+    while i < args.len() {
+        x[i] = args[i]
+        i += 1
+    }
+    let j: u64 = 0
+    while j < fp_args.len() {
+        v_lo[j] = fp_args[j]
+        j += 1
+    }
+    .Ok(ArmAsmMachine {
+        x: x
+        v_lo: v_lo
+        v_hi: v_hi
+        sp: ASM_STACK_BASE + ASM_STACK_SIZE
+        stack: Vec.filled(ASM_STACK_SIZE, 0)
+        flags: 0
+    })
+}
+
+priv fn arm_asm_read_x(m: ArmAsmMachine, reg: u8) -> u64 {
+    let index = reg.to_u64()
+    if index < 31 { m.x[index] } else { 0 }
+}
+
+priv fn arm_asm_write_x(mut m: ArmAsmMachine, reg: u8, value: u64) {
+    let index = reg.to_u64()
+    if index < 31 {
+        m.x[index] = value
+    }
+}
+
+priv fn arm_asm_read_x_or_sp(m: ArmAsmMachine, reg: u8) -> u64 {
+    if reg == 31 { m.sp } else { arm_asm_read_x(m, reg) }
+}
+
+priv fn arm_asm_write_x_or_sp(mut m: ArmAsmMachine, reg: u8, value: u64) {
+    if reg == 31 {
+        m.sp = value
+    } else {
+        arm_asm_write_x(mut m, reg, value)
+    }
+}
+
+priv fn arm_asm_read_d(m: ArmAsmMachine, reg: FpReg) -> u64 {
+    let index = reg.raw.to_u64()
+    if index < 32 { m.v_lo[index] } else { 0 }
+}
+
+priv fn arm_asm_write_d(mut m: ArmAsmMachine, reg: FpReg, value: u64) {
+    let index = reg.raw.to_u64()
+    if index < 32 {
+        m.v_lo[index] = value
+        m.v_hi[index] = 0
+    }
+}
+
+priv fn arm_asm_read_q_lo(m: ArmAsmMachine, reg: FpReg) -> u64 {
+    let index = reg.raw.to_u64()
+    if index < 32 { m.v_lo[index] } else { 0 }
+}
+
+priv fn arm_asm_read_q_hi(m: ArmAsmMachine, reg: FpReg) -> u64 {
+    let index = reg.raw.to_u64()
+    if index < 32 { m.v_hi[index] } else { 0 }
+}
+
+priv fn arm_asm_write_q(mut m: ArmAsmMachine, reg: FpReg, lo: u64, hi: u64) {
+    let index = reg.raw.to_u64()
+    if index < 32 {
+        m.v_lo[index] = lo
+        m.v_hi[index] = hi
+    }
+}
+
+priv fn arm_asm_verify_abi(m: ArmAsmMachine, pc: u64) -> Result<(), CodegenError> {
+    if m.sp != ASM_STACK_BASE + ASM_STACK_SIZE {
+        return .Err(asm_fault(pc))
+    }
+    for reg in ASM_CALLEE_GPRS {
+        if arm_asm_read_x(m, reg) != asm_callee_gpr_sentinel(reg) {
+            return .Err(asm_fault(pc))
+        }
+    }
+    for reg in ASM_CALLEE_FPRS {
+        if arm_asm_read_q_lo(m, FpReg { raw: reg }) != asm_callee_fpr_sentinel(reg) {
+            return .Err(asm_fault(pc))
+        }
+    }
+    .Ok(())
+}
+
+priv fn arm_asm_set_flag(mut m: ArmAsmMachine, flag: u8, on: bool) {
+    if on {
+        m.flags = m.flags | flag
+    } else {
+        m.flags = m.flags & (std.u8.MAX ^ flag)
+    }
+}
+
+priv fn arm_asm_flag(m: ArmAsmMachine, flag: u8) -> bool {
+    m.flags & flag != 0
+}
+
+priv fn arm_asm_compare(mut m: ArmAsmMachine, left: u64, right: u64) {
+    let result = std.u64.wrapping_sub(left, right)
+    let borrow = left < right
+    let sign_bit: u64 = 1 << 63
+    let overflow = ((left ^ right) & (left ^ result) & sign_bit) != 0
+    arm_asm_set_flag(mut m, ASM_CARRY, !borrow)
+    arm_asm_set_flag(mut m, ASM_ZERO, result == 0)
+    arm_asm_set_flag(mut m, ASM_NEGATIVE, (result & sign_bit) != 0)
+    arm_asm_set_flag(mut m, ASM_OVERFLOW, overflow)
+}
+
+priv fn arm_asm_cond_holds(m: ArmAsmMachine, cond: Arm64Cond) -> bool {
+    match cond {
+        .Eq => arm_asm_flag(m, ASM_ZERO)
+        .Ne => !arm_asm_flag(m, ASM_ZERO)
+        .Hs => arm_asm_flag(m, ASM_CARRY)
+        .Lo => !arm_asm_flag(m, ASM_CARRY)
+        .Mi => arm_asm_flag(m, ASM_NEGATIVE)
+        .Pl => !arm_asm_flag(m, ASM_NEGATIVE)
+        .Vs => arm_asm_flag(m, ASM_OVERFLOW)
+        .Vc => !arm_asm_flag(m, ASM_OVERFLOW)
+        .Hi => arm_asm_flag(m, ASM_CARRY) && !arm_asm_flag(m, ASM_ZERO)
+        .Ls => !arm_asm_flag(m, ASM_CARRY) || arm_asm_flag(m, ASM_ZERO)
+        .Ge => arm_asm_flag(m, ASM_NEGATIVE) == arm_asm_flag(m, ASM_OVERFLOW)
+        .Lt => arm_asm_flag(m, ASM_NEGATIVE) != arm_asm_flag(m, ASM_OVERFLOW)
+        .Gt => !arm_asm_flag(m, ASM_ZERO) && arm_asm_flag(m, ASM_NEGATIVE) == arm_asm_flag(m, ASM_OVERFLOW)
+        .Le => arm_asm_flag(m, ASM_ZERO) || arm_asm_flag(m, ASM_NEGATIVE) != arm_asm_flag(m, ASM_OVERFLOW)
+        .Al => true
+    }
+}
+
+priv fn arm_asm_read_bytes(m: ArmAsmMachine, addr: u64, out_len: u64, env: EmuEnv, pc: u64) -> Result<Vec<u8>, CodegenError> {
+    let out = Vec.with_capacity<u8>(out_len)
+    if addr >= ASM_STACK_BASE {
+        let off = addr - ASM_STACK_BASE
+        if off + out_len <= ASM_STACK_SIZE {
+            let i: u64 = 0
+            while i < out_len {
+                out.push(m.stack[off + i])
+                i += 1
+            }
+            return .Ok(out)
+        }
+    }
+    if addr >= env.memory_base {
+        let off = addr - env.memory_base
+        if off + out_len <= env.memory.len() {
+            let i: u64 = 0
+            while i < out_len {
+                out.push(env.memory[off + i])
+                i += 1
+            }
+            return .Ok(out)
+        }
+    }
+    .Err(asm_fault(pc))
+}
+
+priv fn arm_asm_write_bytes(mut m: ArmAsmMachine, mut env: EmuEnv, addr: u64, src: Vec<u8>, pc: u64) -> Result<(), CodegenError> {
+    let len = src.len()
+    if addr >= ASM_STACK_BASE {
+        let off = addr - ASM_STACK_BASE
+        if off + len <= ASM_STACK_SIZE {
+            let i: u64 = 0
+            while i < len {
+                m.stack[off + i] = src[i]
+                i += 1
+            }
+            return .Ok(())
+        }
+    }
+    if addr >= env.memory_base {
+        let off = addr - env.memory_base
+        if off + len <= env.memory.len() {
+            let i: u64 = 0
+            while i < len {
+                env.memory[off + i] = src[i]
+                i += 1
+            }
+            return .Ok(())
+        }
+    }
+    .Err(asm_fault(pc))
+}
+
+priv fn arm_asm_load_int(
+    m: ArmAsmMachine,
+    addr: u64,
+    width: MemWidth,
+    signed: bool,
+    env: EmuEnv,
+    pc: u64,
+) -> Result<u64, CodegenError> {
+    let len = MemWidth.byte_size(width).to_u64()
+    let buf = arm_asm_read_bytes(m, addr, len, env, pc)?
+    if width == .Byte {
+        if signed {
+            return .Ok(buf[0].to_i8().to_i32().to_i64().to_u64())
+        }
+        return .Ok(buf[0].to_u64())
+    }
+    if width == .Half {
+        let raw = buf[0].to_u64() | (buf[1].to_u64() << 8)
+        if signed {
+            return .Ok((raw.to_i16().to_i64()).to_u64())
+        }
+        return .Ok(raw)
+    }
+    if width == .Word {
+        let raw = buf[0].to_u64() | (buf[1].to_u64() << 8) | (buf[2].to_u64() << 16) | (buf[3].to_u64() << 24)
+        if signed {
+            return .Ok((raw.to_i32().to_i64()).to_u64())
+        }
+        return .Ok(raw)
+    }
+    .Ok(buf[0].to_u64()
+        | (buf[1].to_u64() << 8)
+        | (buf[2].to_u64() << 16)
+        | (buf[3].to_u64() << 24)
+        | (buf[4].to_u64() << 32)
+        | (buf[5].to_u64() << 40)
+        | (buf[6].to_u64() << 48)
+        | (buf[7].to_u64() << 56))
+}
+
+priv fn arm_asm_store_int(
+    mut m: ArmAsmMachine,
+    mut env: EmuEnv,
+    addr: u64,
+    width: MemWidth,
+    value: u64,
+    pc: u64,
+) -> Result<(), CodegenError> {
+    let len = MemWidth.byte_size(width).to_u64()
+    let bytes = Vec.with_capacity<u8>(len)
+    let i: u64 = 0
+    while i < len {
+        bytes.push(((value >> (i * 8)) & 0xFF).to_u8())
+        i += 1
+    }
+    arm_asm_write_bytes(mut m, mut env, addr, bytes, pc)
+}
+
+@overflow(wrap)
+priv fn arm_asm_resolve_mem(
+    mut m: ArmAsmMachine,
+    mem: Arm64Mem,
+    access_bytes: u32,
+    pc: u64,
+) -> Result<u64, CodegenError> {
+    match mem {
+        .UnsignedOffset { base, offset } => .Ok(arm_asm_read_x_or_sp(m, base) + offset.to_u64())
+        .UnscaledOffset { base, offset } => asm_add_signed(arm_asm_read_x_or_sp(m, base), offset.to_i64(), pc)
+        .PreIndex { base, offset } => {
+            let updated = asm_add_signed(arm_asm_read_x_or_sp(m, base), offset.to_i64(), pc)?
+            arm_asm_write_x_or_sp(mut m, base, updated)
+            .Ok(updated)
+        }
+        .PostIndex { base, offset } => {
+            let current = arm_asm_read_x_or_sp(m, base)
+            let updated = asm_add_signed(current, offset.to_i64(), pc)?
+            arm_asm_write_x_or_sp(mut m, base, updated)
+            .Ok(current)
+        }
+        .RegOffset { base, index, scale_by_size } => {
+            let idx_val = arm_asm_read_x(m, index)
+            let scaled = if scale_by_size && access_bytes > 1 {
+                let shift = std.u64.trailing_zeros(access_bytes.to_u64())
+                idx_val << shift
+            } else {
+                idx_val
+            }
+            .Ok(arm_asm_read_x_or_sp(m, base) + scaled)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn arm_asm_resolve_pair(mut m: ArmAsmMachine, addr: PairAddr, pc: u64) -> Result<u64, CodegenError> {
+    match addr {
+        .SignedOffset { base, offset } => asm_add_signed(arm_asm_read_x_or_sp(m, base), offset.to_i64(), pc)
+        .PreIndex { base, offset } => {
+            let updated = asm_add_signed(arm_asm_read_x_or_sp(m, base), offset.to_i64(), pc)?
+            arm_asm_write_x_or_sp(mut m, base, updated)
+            .Ok(updated)
+        }
+        .PostIndex { base, offset } => {
+            let current = arm_asm_read_x_or_sp(m, base)
+            let updated = asm_add_signed(current, offset.to_i64(), pc)?
+            arm_asm_write_x_or_sp(mut m, base, updated)
+            .Ok(current)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn arm64_asm_run(bytes: [u8], args: [u64], mut env: EmuEnv) -> Result<EmuOutput, CodegenError> {
+    if args.len() > 8 || env.fp_args.len() > 8 {
+        return .Err(CodegenError.Internal("emulator argument file"))
+    }
+    let insts = decode_a64(bytes)?
+    let m = ArmAsmMachine.new(args, env.fp_args.clone(), env.check_abi)?
+    let limit: u64 = if env.max_steps == 0 { 1_000_000 } else { env.max_steps }
+    let pc: u64 = 0
+    let steps: u64 = 0
+    loop {
+        if steps >= limit {
+            return .Err(asm_fault(pc))
+        }
+        steps += 1
+        if pc >= insts.len() {
+            return .Err(asm_fault(pc))
+        }
+        let inst = insts[pc]
+        let pc_addr = ASM_CODE_BASE + pc * 4
+        let flow = arm_asm_step(mut m, inst, pc, pc_addr, mut env)?
+        if flow.flow == 0 {
+            pc += 1
+        } else {
+            let addr = flow.addr
+            if addr == ASM_EXIT_LR {
+                if env.check_abi {
+                    arm_asm_verify_abi(m, pc)?
+                }
+                return .Ok(EmuOutput {
+                    ret: arm_asm_read_x(m, 0)
+                    fp_ret_lo: arm_asm_read_q_lo(m, FpReg { raw: 0 })
+                    fp_ret_hi: arm_asm_read_q_hi(m, FpReg { raw: 0 })
+                })
+            }
+            match asm_addr_to_index(addr, insts.len()) {
+                .Some(next) => pc = next
+                .None => return .Err(asm_fault(pc))
+            }
+        }
+    }
+}
+
+priv enum AsmFlow {
+    Next
+    Jump(u64)
+}
+
+@derive(Copy, Eq)
+priv struct ArmStepResult {
+    flow: u8
+    addr: u64
+}
+
+priv fn arm_next() -> ArmStepResult {
+    ArmStepResult { flow: 0, addr: 0 }
+}
+
+priv fn arm_jump(addr: u64) -> ArmStepResult {
+    ArmStepResult { flow: 1, addr: addr }
+}
+
+@overflow(wrap)
+priv fn arm_asm_step(
+    mut m: ArmAsmMachine,
+    inst: AInst,
+    pc_idx: u64,
+    pc_addr: u64,
+    mut env: EmuEnv,
+) -> Result<ArmStepResult, CodegenError> {
+    match inst {
+        .Nop | .Csdb => {}
+        .AddReg { dest, left, right } => arm_asm_write_x(mut m, dest, arm_asm_read_x(m, left) + arm_asm_read_x(m, right))
+        .SubReg { dest, left, right } => arm_asm_write_x(mut m, dest, arm_asm_read_x(m, left) - arm_asm_read_x(m, right))
+        .AndReg { dest, left, right } => arm_asm_write_x(mut m, dest, arm_asm_read_x(m, left) & arm_asm_read_x(m, right))
+        .OrrReg { dest, left, right } => arm_asm_write_x(mut m, dest, arm_asm_read_x(m, left) | arm_asm_read_x(m, right))
+        .EorReg { dest, left, right } => arm_asm_write_x(mut m, dest, arm_asm_read_x(m, left) ^ arm_asm_read_x(m, right))
+        .Mul { dest, left, right } => arm_asm_write_x(mut m, dest, std.u64.wrapping_mul(arm_asm_read_x(m, left), arm_asm_read_x(m, right)))
+        .Lsl { dest, left, right } => arm_asm_write_x(mut m, dest, arm_asm_read_x(m, left) << asm_shift_count(arm_asm_read_x(m, right)))
+        .Lsr { dest, left, right } => arm_asm_write_x(mut m, dest, arm_asm_read_x(m, left) >> asm_shift_count(arm_asm_read_x(m, right)))
+        .AddImm { dest, left, imm12, shift12 } => {
+            let value = arm_asm_read_x_or_sp(m, left) + asm_arith_fields(imm12, shift12)
+            arm_asm_write_x_or_sp(mut m, dest, value)
+        }
+        .SubImm { dest, left, imm12, shift12 } => {
+            let value = arm_asm_read_x_or_sp(m, left) - asm_arith_fields(imm12, shift12)
+            arm_asm_write_x_or_sp(mut m, dest, value)
+        }
+        .CmpReg { left, right } => arm_asm_compare(mut m, arm_asm_read_x(m, left), arm_asm_read_x(m, right))
+        .CmpImm { left, imm12, shift12 } => arm_asm_compare(mut m, arm_asm_read_x_or_sp(m, left), asm_arith_fields(imm12, shift12))
+        .MovZ { dest, imm16, shift_hw } => {
+            let value = asm_wide_bits(imm16, shift_hw, pc_idx)?
+            arm_asm_write_x(mut m, dest, value)
+        }
+        .MovK { dest, imm16, shift_hw } => {
+            let updated = asm_insert_lane(arm_asm_read_x(m, dest), imm16, shift_hw, pc_idx)?
+            arm_asm_write_x(mut m, dest, updated)
+        }
+        .Csel { dest, left, right, cond } => {
+            let value = if arm_asm_cond_holds(m, cond) { arm_asm_read_x(m, left) } else { arm_asm_read_x(m, right) }
+            arm_asm_write_x(mut m, dest, value)
+        }
+        .B { offset_bytes } => return .Ok(arm_jump(asm_offset_pc(pc_addr, offset_bytes, pc_idx)?))
+        .Bl { offset_bytes } => {
+            arm_asm_write_x(mut m, 30, pc_addr + 4)
+            let target = asm_offset_pc(pc_addr, offset_bytes, pc_idx)?
+            return arm_asm_call_target(mut m, target, env, pc_idx)
+        }
+        .BCond { cond, offset_bytes } => {
+            if arm_asm_cond_holds(m, cond) {
+                return .Ok(arm_jump(asm_offset_pc(pc_addr, offset_bytes, pc_idx)?))
+            }
+        }
+        .Cbz { reg, offset_bytes } => {
+            if arm_asm_read_x(m, reg) == 0 {
+                return .Ok(arm_jump(asm_offset_pc(pc_addr, offset_bytes, pc_idx)?))
+            }
+        }
+        .Cbnz { reg, offset_bytes } => {
+            if arm_asm_read_x(m, reg) != 0 {
+                return .Ok(arm_jump(asm_offset_pc(pc_addr, offset_bytes, pc_idx)?))
+            }
+        }
+        .Tbz { reg, bit, offset_bytes } => {
+            if (arm_asm_read_x(m, reg) >> bit.to_u64()) & 1 == 0 {
+                return .Ok(arm_jump(asm_offset_pc(pc_addr, offset_bytes, pc_idx)?))
+            }
+        }
+        .Tbnz { reg, bit, offset_bytes } => {
+            if (arm_asm_read_x(m, reg) >> bit.to_u64()) & 1 != 0 {
+                return .Ok(arm_jump(asm_offset_pc(pc_addr, offset_bytes, pc_idx)?))
+            }
+        }
+        .Adr { dest, offset_bytes } => {
+            let value = asm_offset_pc(pc_addr, offset_bytes, pc_idx)?
+            arm_asm_write_x(mut m, dest, value)
+        }
+        .Blr { target } => {
+            let addr = arm_asm_read_x(m, target)
+            arm_asm_write_x(mut m, 30, pc_addr + 4)
+            return arm_asm_call_target(mut m, addr, env, pc_idx)
+        }
+        .Br { target } => return .Ok(arm_jump(arm_asm_read_x(m, target)))
+        .Ret { reg } => return .Ok(arm_jump(arm_asm_read_x(m, reg)))
+        .Load { width, dest, mem } => {
+            let addr = arm_asm_resolve_mem(mut m, mem, MemWidth.byte_size(width), pc_idx)?
+            let value = arm_asm_load_int(m, addr, width, false, env, pc_idx)?
+            arm_asm_write_x(mut m, dest, value)
+        }
+        .LoadSigned { width, dest, mem } => {
+            let addr = arm_asm_resolve_mem(mut m, mem, MemWidth.byte_size(width), pc_idx)?
+            let value = arm_asm_load_int(m, addr, width, true, env, pc_idx)?
+            arm_asm_write_x(mut m, dest, value)
+        }
+        .Store { width, src, mem } => {
+            let addr = arm_asm_resolve_mem(mut m, mem, MemWidth.byte_size(width), pc_idx)?
+            arm_asm_store_int(mut m, mut env, addr, width, arm_asm_read_x(m, src), pc_idx)?
+        }
+        .LoadPair { rt1, rt2, addr } => {
+            let base_addr = arm_asm_resolve_pair(mut m, addr, pc_idx)?
+            let v1 = arm_asm_load_int(m, base_addr, .Dword, false, env, pc_idx)?
+            let v2 = arm_asm_load_int(m, base_addr + 8, .Dword, false, env, pc_idx)?
+            arm_asm_write_x(mut m, rt1, v1)
+            arm_asm_write_x(mut m, rt2, v2)
+        }
+        .StorePair { rt1, rt2, addr } => {
+            let base_addr = arm_asm_resolve_pair(mut m, addr, pc_idx)?
+            arm_asm_store_int(mut m, mut env, base_addr, .Dword, arm_asm_read_x(m, rt1), pc_idx)?
+            arm_asm_store_int(mut m, mut env, base_addr + 8, .Dword, arm_asm_read_x(m, rt2), pc_idx)?
+        }
+        .LoadPairD { rt1, rt2, addr } => {
+            let base_addr = arm_asm_resolve_pair(mut m, addr, pc_idx)?
+            let v1 = arm_asm_load_int(m, base_addr, .Dword, false, env, pc_idx)?
+            let v2 = arm_asm_load_int(m, base_addr + 8, .Dword, false, env, pc_idx)?
+            arm_asm_write_d(mut m, rt1, v1)
+            arm_asm_write_d(mut m, rt2, v2)
+        }
+        .StorePairD { rt1, rt2, addr } => {
+            let base_addr = arm_asm_resolve_pair(mut m, addr, pc_idx)?
+            arm_asm_store_int(mut m, mut env, base_addr, .Dword, arm_asm_read_d(m, rt1), pc_idx)?
+            arm_asm_store_int(mut m, mut env, base_addr + 8, .Dword, arm_asm_read_d(m, rt2), pc_idx)?
+        }
+        .LoadD { dest, mem } => {
+            let addr = arm_asm_resolve_mem(mut m, mem, 8, pc_idx)?
+            let v = arm_asm_load_int(m, addr, .Dword, false, env, pc_idx)?
+            arm_asm_write_d(mut m, dest, v)
+        }
+        .StoreD { src, mem } => {
+            let addr = arm_asm_resolve_mem(mut m, mem, 8, pc_idx)?
+            arm_asm_store_int(mut m, mut env, addr, .Dword, arm_asm_read_d(m, src), pc_idx)?
+        }
+        .LoadQ { dest, mem } => {
+            let addr = arm_asm_resolve_mem(mut m, mem, 16, pc_idx)?
+            let lo = arm_asm_load_int(m, addr, .Dword, false, env, pc_idx)?
+            let hi = arm_asm_load_int(m, addr + 8, .Dword, false, env, pc_idx)?
+            arm_asm_write_q(mut m, dest, lo, hi)
+        }
+        .StoreQ { src, mem } => {
+            let addr = arm_asm_resolve_mem(mut m, mem, 16, pc_idx)?
+            arm_asm_store_int(mut m, mut env, addr, .Dword, arm_asm_read_q_lo(m, src), pc_idx)?
+            arm_asm_store_int(mut m, mut env, addr + 8, .Dword, arm_asm_read_q_hi(m, src), pc_idx)?
+        }
+        .FmovD { dest, src } => arm_asm_write_d(mut m, dest, arm_asm_read_d(m, src))
+        .FmovToD { dest, src } => arm_asm_write_d(mut m, dest, arm_asm_read_x(m, src))
+        .FmovToX { dest, src } => arm_asm_write_x(mut m, dest, arm_asm_read_d(m, src))
+        .Fadd { dest, left, right } => {
+            let v = std.f64.from_bits(arm_asm_read_d(m, left)) + std.f64.from_bits(arm_asm_read_d(m, right))
+            arm_asm_write_d(mut m, dest, std.f64.to_bits(v))
+        }
+        .Fsub { dest, left, right } => {
+            let v = std.f64.from_bits(arm_asm_read_d(m, left)) - std.f64.from_bits(arm_asm_read_d(m, right))
+            arm_asm_write_d(mut m, dest, std.f64.to_bits(v))
+        }
+        .Fmul { dest, left, right } => {
+            let v = std.f64.from_bits(arm_asm_read_d(m, left)) * std.f64.from_bits(arm_asm_read_d(m, right))
+            arm_asm_write_d(mut m, dest, std.f64.to_bits(v))
+        }
+        .Fdiv { dest, left, right } => {
+            let v = std.f64.from_bits(arm_asm_read_d(m, left)) / std.f64.from_bits(arm_asm_read_d(m, right))
+            arm_asm_write_d(mut m, dest, std.f64.to_bits(v))
+        }
+        .Frintz { dest, src } => {
+            let v = std.f64.trunc(std.f64.from_bits(arm_asm_read_d(m, src)))
+            arm_asm_write_d(mut m, dest, std.f64.to_bits(v))
+        }
+        .Fneg { dest, src } => arm_asm_write_d(mut m, dest, arm_asm_read_d(m, src) ^ (1u64 << 63))
+        .Fabs { dest, src } => arm_asm_write_d(mut m, dest, arm_asm_read_d(m, src) & (std.u64.MAX ^ (1u64 << 63)))
+        .Fsqrt { dest, src } => {
+            let v = std.f64.sqrt(std.f64.from_bits(arm_asm_read_d(m, src)))
+            arm_asm_write_d(mut m, dest, std.f64.to_bits(v))
+        }
+        .Fcmp { left, right } => {
+            let a = std.f64.from_bits(arm_asm_read_d(m, left))
+            let b = std.f64.from_bits(arm_asm_read_d(m, right))
+            if std.f64.is_nan(a) || std.f64.is_nan(b) {
+                m.flags = ASM_CARRY | ASM_OVERFLOW
+            } else if a < b {
+                m.flags = ASM_NEGATIVE
+            } else if a > b {
+                m.flags = ASM_CARRY
+            } else {
+                m.flags = ASM_ZERO | ASM_CARRY
+            }
+        }
+        .Fcsel { dest, left, right, cond } => {
+            let v = if arm_asm_cond_holds(m, cond) { arm_asm_read_d(m, left) } else { arm_asm_read_d(m, right) }
+            arm_asm_write_d(mut m, dest, v)
+        }
+        .Fcvtzs { dest, src } => arm_asm_write_x(mut m, dest, fcvtzs(arm_asm_read_d(m, src)))
+        .Scvtf { dest, src } => {
+            let raw = arm_asm_read_x(m, src).to_i64()
+            let f = raw.to_f64()
+            arm_asm_write_d(mut m, dest, std.f64.to_bits(f))
+        }
+        .AddV2d { dest, left, right } => {
+            let lo = arm_asm_read_q_lo(m, left) + arm_asm_read_q_lo(m, right)
+            let hi = arm_asm_read_q_hi(m, left) + arm_asm_read_q_hi(m, right)
+            arm_asm_write_q(mut m, dest, lo, hi)
+        }
+        .FaddV2d { dest, left, right } => {
+            let r0 = std.f64.from_bits(arm_asm_read_q_lo(m, left)) + std.f64.from_bits(arm_asm_read_q_lo(m, right))
+            let r1 = std.f64.from_bits(arm_asm_read_q_hi(m, left)) + std.f64.from_bits(arm_asm_read_q_hi(m, right))
+            arm_asm_write_q(mut m, dest, std.f64.to_bits(r0), std.f64.to_bits(r1))
+        }
+        .EorV16b { dest, left, right } => {
+            let lo = arm_asm_read_q_lo(m, left) ^ arm_asm_read_q_lo(m, right)
+            let hi = arm_asm_read_q_hi(m, left) ^ arm_asm_read_q_hi(m, right)
+            arm_asm_write_q(mut m, dest, lo, hi)
+        }
+    }
+    .Ok(arm_next())
+}
+
+@overflow(wrap)
+priv fn arm_asm_call_target(
+    mut m: ArmAsmMachine,
+    target: u64,
+    env: EmuEnv,
+    pc_idx: u64,
+) -> Result<ArmStepResult, CodegenError> {
+    let ci: u64 = 0
+    while ci < env.callbacks.len() {
+        let pair = env.callbacks[ci]
+        if pair.0 == target {
+            let args: [u64; 8] = [
+                arm_asm_read_x(m, 0),
+                arm_asm_read_x(m, 1),
+                arm_asm_read_x(m, 2),
+                arm_asm_read_x(m, 3),
+                arm_asm_read_x(m, 4),
+                arm_asm_read_x(m, 5),
+                arm_asm_read_x(m, 6),
+                arm_asm_read_x(m, 7),
+            ]
+            let cb = pair.1
+            let res = cb(args)
+            arm_asm_write_x(mut m, 0, res)
+            return .Ok(arm_next())
+        }
+        ci += 1
+    }
+    if target < ASM_CODE_BASE {
+        return .Err(asm_fault(pc_idx))
+    }
+    .Ok(arm_jump(target))
+}

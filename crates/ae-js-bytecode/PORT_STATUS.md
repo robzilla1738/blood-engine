@@ -16,17 +16,18 @@ source-text tests are preserved; this delta ports the JS-09 hot-file changes.
 
 ## Exact remaining gaps
 
-1. **`a_tree_too_tall_for_the_stack_is_a_compile_error` (1 Rust test) is not
-   ported.** Blood's parser enforces a fixed nesting ceiling (`MAX_DEPTH`) and
-   reports `SyntaxError`, and the compiler has no stack-probe/height budget;
-   adding that would require cross-crate parser height data (`ae-js-syntax`,
-   outside this task's file scope).
+1. **`a_tree_too_tall_for_the_stack_is_a_compile_error` (1 Rust test) remains
+   unported.** Blood's parser enforces a fixed nesting ceiling (`MAX_DEPTH`) and
+   reports `SyntaxError`; `Script` still has no `height` field and
+   `compile_script` has no stack-probe/height budget. Porting it requires
+   propagating parser tree-height data through `ae-js-syntax` and a
+   stack-remaining probe in `ae-js-bytecode`.
 2. **No `Arc` in `ByteFunc.private_names`.** The image is linear in private
    field count via the chain table, but in-memory vectors are still copied per
    function because other Blood crates construct and read the existing field
    type directly.
-3. **`Op` remains movable rather than `@derive(Copy)`** as upstream added; all
-   existing Blood pattern matches/clones rely on the current representation.
+~~3. `Op` remains movable rather than `@derive(Copy)`~~ — closed: `Op` now
+   derives `Copy, Eq`; the redundant compiler-side `op.clone()` was removed.
 
 ## Verification snapshot
 

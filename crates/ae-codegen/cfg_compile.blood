@@ -1,0 +1,1029 @@
+namespace ae.codegen
+
+// Stack-slot CFG compiler (JS-20b). Every SSA value receives a dedicated
+// 8-byte frame slot; edges copy block arguments through temporary slots so
+// parallel parameter cycles are exact. This is a real, deterministic lowering
+// through the JS-20a assemblers and emulators; it trades register allocation
+// for simplicity while preserving semantics, stack maps, and deopt metadata.
+
+/// Physical machine location holding an SSA value at a given program point.
+@derive(Copy, Eq, Hash)
+pub enum PhysicalHome {
+    Gpr(u8)
+    Fpr(u8)
+    StackSlot(u32)
+}
+
+/// Mapping from one live SSA value to its physical home at a safepoint or deopt guard.
+@derive(Copy, Eq)
+pub struct RootLocation {
+    pub value: CfgVal
+    pub home: PhysicalHome
+}
+
+/// GC stack map emitted for one [`CfgOp.Safepoint`].
+@derive(Eq)
+pub struct StackMap {
+    pub code_offset: u32
+    pub id: u32
+    pub frame_size: u32
+    pub live_roots: Vec<RootLocation>
+}
+
+/// Deoptimization frame-reconstruction metadata emitted for one [`CfgOp.DeoptGuard`].
+@derive(Eq)
+pub struct DeoptPoint {
+    pub code_offset: u32
+    pub deopt_id: u32
+    pub frame_size: u32
+    pub live_values: Vec<RootLocation>
+}
+
+/// Compiled CFG artifact produced by [`compile_cfg`].
+@derive(Eq)
+pub struct CompiledCfg {
+    pub code: AssembledCode
+    pub stack_maps: Vec<StackMap>
+    pub deopt_points: Vec<DeoptPoint>
+    pub frame_size: u32
+    pub split_count: u64
+}
+
+priv fn cfg_align16(n: u64) -> Result<u64, CodegenError> {
+    if n == 0 {
+        return .Ok(0)
+    }
+    let rem = n % 16
+    if rem == 0 {
+        .Ok(n)
+    } else {
+        .Ok(n + (16 - rem))
+    }
+}
+
+priv fn cfg_slot_home(index: u64) -> PhysicalHome {
+    PhysicalHome.StackSlot(index.to_u32())
+}
+
+/// Compiles a multi-block [`CfgFunction`] to `target`.
+@overflow(wrap)
+pub fn compile_cfg(target: TargetArch, func: CfgFunction) -> Result<CompiledCfg, CodegenError> {
+    CfgFunction.validate(func)?
+    let ptypes = func.param_types
+    if ptypes.len() > 8 {
+        return .Err(CodegenError.TooManyArguments {
+            count: ptypes.len().to_u8()
+            max: 8
+        })
+    }
+    match target {
+        .Arm64 => cfg_emit_arm64(func)
+        .X86_64 => cfg_emit_x86_64(func)
+    }
+}
+
+priv fn cfg_max_params(func: CfgFunction) -> u64 {
+    let max = 0
+    let bi: u64 = 0
+    while bi < func.blocks.len() {
+        let n = func.blocks[bi].params.len()
+        if n > max {
+            max = n
+        }
+        bi += 1
+    }
+    max
+}
+
+// ---------------------------------------------------------------------------
+// ARM64 emission
+// ---------------------------------------------------------------------------
+
+priv fn a64_load_slot_imm(mut asm: Arm64Assembler, dest: u8, value: u64) -> Result<(), CodegenError> {
+    asm.emit(AInst.MovZ { dest: dest, imm16: (value & 0xFFFF).to_u16(), shift_hw: 0 })?
+    let lane: u8 = 1
+    while lane < 4 {
+        let part = ((value >> (lane.to_u64() * 16)) & 0xFFFF).to_u16()
+        if part != 0 {
+            asm.emit(AInst.MovK { dest: dest, imm16: part, shift_hw: lane })?
+        }
+        lane += 1
+    }
+    .Ok(())
+}
+
+priv fn a64_load_slot(mut asm: Arm64Assembler, dest: u8, slot: u64) -> Result<(), CodegenError> {
+    asm.emit(AInst.Load {
+        width: MemWidth.Dword
+        dest: dest
+        mem: Arm64Mem.UnsignedOffset { base: 31, offset: (slot * 8).to_u32() }
+    })
+}
+
+priv fn a64_store_slot(mut asm: Arm64Assembler, src: u8, slot: u64) -> Result<(), CodegenError> {
+    asm.emit(AInst.Store {
+        width: MemWidth.Dword
+        src: src
+        mem: Arm64Mem.UnsignedOffset { base: 31, offset: (slot * 8).to_u32() }
+    })
+}
+
+@overflow(wrap)
+priv fn a64_adj_addr(mut asm: Arm64Assembler, reg: u8, offset: i32) -> Result<(), CodegenError> {
+    if offset == 0 {
+        return .Ok(())
+    }
+    if offset > 0 && offset <= 4095 {
+        return asm.emit(AInst.AddImm { dest: reg, left: reg, imm12: offset.to_u16(), shift12: false })
+    }
+    if offset < 0 && -offset <= 4095 {
+        return asm.emit(AInst.SubImm { dest: reg, left: reg, imm12: (-offset).to_u16(), shift12: false })
+    }
+    a64_load_slot_imm(mut asm, 11, offset.to_i64().to_u64())?
+    asm.emit(AInst.AddReg { dest: reg, left: reg, right: 11 })
+}
+
+priv fn a64_load_f64(mut asm: Arm64Assembler, dst_fp: u8, slot: u64) -> Result<(), CodegenError> {
+    a64_load_slot(mut asm, 9, slot)?
+    asm.emit(AInst.FmovToD { dest: FpReg { raw: dst_fp }, src: 9 })
+}
+
+priv fn a64_store_f64(mut asm: Arm64Assembler, src_fp: u8, slot: u64) -> Result<(), CodegenError> {
+    asm.emit(AInst.FmovToX { dest: 9, src: FpReg { raw: src_fp } })?
+    a64_store_slot(mut asm, 9, slot)
+}
+
+priv fn a64_cond(cond: CfgCond) -> Arm64Cond {
+    match cond {
+        .Eq => .Eq
+        .Ne => .Ne
+        .Lt => .Lt
+        .Le => .Le
+        .Gt => .Gt
+        .Ge => .Ge
+        .Ult => .Lo
+        .Ule => .Ls
+        .Ugt => .Hi
+        .Uge => .Hs
+    }
+}
+
+// Ordered IEEE FP predicates use Apple ARMv8 NZCV mappings (unordered has
+// N=0, Z=0, C=1, V=1): Eq/Ne/Ge/Gt naturally reject unordered; Lt uses Mi and
+// Le uses Ls.
+priv fn a64_fcond(cond: CfgCond) -> Arm64Cond {
+    match cond {
+        .Eq => .Eq
+        .Ne => .Ne
+        .Lt | .Ult => .Mi
+        .Le | .Ule => .Ls
+        .Gt | .Ugt => .Gt
+        .Ge | .Uge => .Ge
+    }
+}
+
+@overflow(wrap)
+priv fn a64_emit_iop(mut asm: Arm64Assembler, op: CfgOp, ip: u64) -> Result<(), CodegenError> {
+    match op {
+        .IConst(imm) => {
+            a64_load_slot_imm(mut asm, 9, imm.to_u64())?
+            a64_store_slot(mut asm, 9, ip)
+        }
+        .FConst(bits) => {
+            a64_load_slot_imm(mut asm, 9, bits)?
+            a64_store_slot(mut asm, 9, ip)
+        }
+        .Add(a, b) | .Sub(a, b) | .Mul(a, b) | .And(a, b) | .Or(a, b) | .Xor(a, b)
+        | .Shl(a, b) | .Lsr(a, b) => {
+            a64_load_slot(mut asm, 9, a.raw.to_u64())?
+            a64_load_slot(mut asm, 10, b.raw.to_u64())?
+            match op {
+                .Add(_, _) => asm.emit(AInst.AddReg { dest: 9, left: 9, right: 10 })?,
+                .Sub(_, _) => asm.emit(AInst.SubReg { dest: 9, left: 9, right: 10 })?,
+                .Mul(_, _) => asm.emit(AInst.Mul { dest: 9, left: 9, right: 10 })?,
+                .And(_, _) => asm.emit(AInst.AndReg { dest: 9, left: 9, right: 10 })?,
+                .Or(_, _) => asm.emit(AInst.OrrReg { dest: 9, left: 9, right: 10 })?,
+                .Xor(_, _) => asm.emit(AInst.EorReg { dest: 9, left: 9, right: 10 })?,
+                .Shl(_, _) => asm.emit(AInst.Lsl { dest: 9, left: 9, right: 10 })?,
+                .Lsr(_, _) => asm.emit(AInst.Lsr { dest: 9, left: 9, right: 10 })?,
+                _ => {}
+            }
+            a64_store_slot(mut asm, 9, ip)
+        }
+        .FAdd(a, b) | .FSub(a, b) | .FMul(a, b) | .FDiv(a, b) => {
+            a64_load_f64(mut asm, 0, a.raw.to_u64())?
+            a64_load_f64(mut asm, 1, b.raw.to_u64())?
+            match op {
+                .FAdd(_, _) => asm.emit(AInst.Fadd { dest: FpReg { raw: 0 }, left: FpReg { raw: 0 }, right: FpReg { raw: 1 } })?,
+                .FSub(_, _) => asm.emit(AInst.Fsub { dest: FpReg { raw: 0 }, left: FpReg { raw: 0 }, right: FpReg { raw: 1 } })?,
+                .FMul(_, _) => asm.emit(AInst.Fmul { dest: FpReg { raw: 0 }, left: FpReg { raw: 0 }, right: FpReg { raw: 1 } })?,
+                .FDiv(_, _) => asm.emit(AInst.Fdiv { dest: FpReg { raw: 0 }, left: FpReg { raw: 0 }, right: FpReg { raw: 1 } })?,
+                _ => {}
+            }
+            a64_store_f64(mut asm, 0, ip)
+        }
+        .FNeg(a) => {
+            a64_load_f64(mut asm, 0, a.raw.to_u64())?
+            asm.emit(AInst.Fneg { dest: FpReg { raw: 0 }, src: FpReg { raw: 0 } })?
+            a64_store_f64(mut asm, 0, ip)
+        }
+        .FAbs(a) => {
+            a64_load_f64(mut asm, 0, a.raw.to_u64())?
+            asm.emit(AInst.Fabs { dest: FpReg { raw: 0 }, src: FpReg { raw: 0 } })?
+            a64_store_f64(mut asm, 0, ip)
+        }
+        .FSqrt(a) => {
+            a64_load_f64(mut asm, 0, a.raw.to_u64())?
+            asm.emit(AInst.Fsqrt { dest: FpReg { raw: 0 }, src: FpReg { raw: 0 } })?
+            a64_store_f64(mut asm, 0, ip)
+        }
+        .FCvtToS64(a) => {
+            a64_load_f64(mut asm, 0, a.raw.to_u64())?
+            asm.emit(AInst.Fcvtzs { dest: 9, src: FpReg { raw: 0 } })?
+            a64_store_slot(mut asm, 9, ip)
+        }
+        .SCvtToF64(a) => {
+            a64_load_slot(mut asm, 9, a.raw.to_u64())?
+            asm.emit(AInst.Scvtf { dest: FpReg { raw: 0 }, src: 9 })?
+            a64_store_f64(mut asm, 0, ip)
+        }
+        .BitcastI64ToF64(a) | .BitcastF64ToI64(a) => {
+            a64_load_slot(mut asm, 9, a.raw.to_u64())?
+            a64_store_slot(mut asm, 9, ip)
+        }
+        .ICmp(cond, a, b) => {
+            a64_load_slot(mut asm, 9, a.raw.to_u64())?
+            a64_load_slot(mut asm, 10, b.raw.to_u64())?
+            asm.emit(AInst.CmpReg { left: 9, right: 10 })?
+            asm.emit(AInst.MovZ { dest: 11, imm16: 1, shift_hw: 0 })?
+            asm.emit(AInst.MovZ { dest: 12, imm16: 0, shift_hw: 0 })?
+            asm.emit(AInst.Csel { dest: 9, left: 11, right: 12, cond: a64_cond(cond) })?
+            a64_store_slot(mut asm, 9, ip)
+        }
+        .FCmp(cond, a, b) => {
+            a64_load_f64(mut asm, 0, a.raw.to_u64())?
+            a64_load_f64(mut asm, 1, b.raw.to_u64())?
+            asm.emit(AInst.Fcmp { left: FpReg { raw: 0 }, right: FpReg { raw: 1 } })?
+            asm.emit(AInst.MovZ { dest: 11, imm16: 1, shift_hw: 0 })?
+            asm.emit(AInst.MovZ { dest: 12, imm16: 0, shift_hw: 0 })?
+            asm.emit(AInst.Csel { dest: 9, left: 11, right: 12, cond: a64_fcond(cond) })?
+            a64_store_slot(mut asm, 9, ip)
+        }
+        .Select { cond, if_true, if_false } => {
+            a64_load_slot(mut asm, 9, cond.raw.to_u64())?
+            asm.emit(AInst.CmpImm { left: 9, imm12: 0, shift12: false })?
+            a64_load_slot(mut asm, 10, if_true.raw.to_u64())?
+            a64_load_slot(mut asm, 11, if_false.raw.to_u64())?
+            asm.emit(AInst.Csel { dest: 9, left: 10, right: 11, cond: .Ne })?
+            a64_store_slot(mut asm, 9, ip)
+        }
+        .Load { addr, offset, width, signed } => {
+            a64_load_slot(mut asm, 9, addr.raw.to_u64())?
+            a64_adj_addr(mut asm, 9, offset)?
+            let mw: MemWidth = match width {
+                .I8 => .Byte
+                .I16 => .Half
+                .I32 => .Word
+                .I64 => .Dword
+            }
+            let mem = Arm64Mem.UnsignedOffset { base: 9, offset: 0 }
+            if signed && mw != .Dword {
+                asm.emit(AInst.LoadSigned { width: mw, dest: 10, mem: mem })?
+            } else {
+                asm.emit(AInst.Load { width: mw, dest: 10, mem: mem })?
+            }
+            a64_store_slot(mut asm, 10, ip)
+        }
+        .Store { addr, offset, width, value } => {
+            a64_load_slot(mut asm, 9, addr.raw.to_u64())?
+            a64_adj_addr(mut asm, 9, offset)?
+            a64_load_slot(mut asm, 10, value.raw.to_u64())?
+            let mw: MemWidth = match width {
+                .I8 => .Byte
+                .I16 => .Half
+                .I32 => .Word
+                .I64 => .Dword
+            }
+            asm.emit(AInst.Store {
+                width: mw
+                src: 10
+                mem: Arm64Mem.UnsignedOffset { base: 9, offset: 0 }
+            })
+        }
+        .LoadF64 { addr, offset } => {
+            a64_load_slot(mut asm, 9, addr.raw.to_u64())?
+            a64_adj_addr(mut asm, 9, offset)?
+            asm.emit(AInst.Load {
+                width: MemWidth.Dword
+                dest: 10
+                mem: Arm64Mem.UnsignedOffset { base: 9, offset: 0 }
+            })?
+            a64_store_slot(mut asm, 10, ip)
+        }
+        .StoreF64 { addr, offset, value } => {
+            a64_load_slot(mut asm, 9, addr.raw.to_u64())?
+            a64_adj_addr(mut asm, 9, offset)?
+            a64_load_slot(mut asm, 10, value.raw.to_u64())?
+            asm.emit(AInst.Store {
+                width: MemWidth.Dword
+                src: 10
+                mem: Arm64Mem.UnsignedOffset { base: 9, offset: 0 }
+            })
+        }
+        .CallIndirect { target, args } => {
+            a64_load_slot(mut asm, 9, target.raw.to_u64())?
+            let ai: u64 = 0
+            while ai < args.len() {
+                a64_load_slot(mut asm, ai.to_u8(), args[ai].raw.to_u64())?
+                ai += 1
+            }
+            asm.emit(AInst.Blr { target: 9 })?
+            a64_store_slot(mut asm, 0, ip)
+        }
+        .Safepoint { .. } | .DeoptGuard { .. } => .Ok(())
+    }
+}
+
+@overflow(wrap)
+priv fn cfg_emit_arm64(func: CfgFunction) -> Result<CompiledCfg, CodegenError> {
+    let num_vals = func.val_types.len()
+    let max_params = cfg_max_params(func)
+    let raw_bytes = (num_vals + max_params) * 8 + 8
+    let frame_size_64 = cfg_align16(raw_bytes)?
+    let frame_size = frame_size_64.to_u32()
+    let asm = Arm64Assembler.new()
+
+    let block_labels = Vec.with_capacity<Label>(func.blocks.len())
+    let bi: u64 = 0
+    while bi < func.blocks.len() {
+        block_labels.push(asm.create_label()?)
+        bi += 1
+    }
+    let stubs: Vec<(Label, u32, u64)> = Vec.new<(Label, u32, u64)>()
+    let stub_locs: Vec<Vec<RootLocation>> = Vec.new<Vec<RootLocation>>()
+    let stack_maps: Vec<StackMap> = Vec.new<StackMap>()
+
+    // Prologue: frame allocation, x30 save, entry parameters.
+    asm.emit(AInst.SubImm { dest: 31, left: 31, imm12: frame_size_64.to_u16(), shift12: false })?
+    a64_store_slot(mut asm, 30, frame_size_64 / 8 - 1)?
+    let entry_params = func.blocks[0].params
+    let pi: u64 = 0
+    while pi < entry_params.len() {
+        a64_store_slot(mut asm, pi.to_u8(), entry_params[pi].raw.to_u64())?
+        pi += 1
+    }
+
+    let b: u64 = 0
+    while b < func.blocks.len() {
+        asm.bind_label(block_labels[b])?
+        let block = func.blocks[b]
+        let ii: u64 = 0
+        while ii < block.insts.len() {
+            let inst = block.insts[ii]
+            let result_slot = match inst.result {
+                .Some(res) => res.raw.to_u64()
+                .None => 0
+            }
+            match inst.op {
+                .Safepoint { id, live_roots } => {
+                    let code_offset = asm.offset().to_u32()
+                    let roots: Vec<RootLocation> = Vec.new<RootLocation>()
+                    let ri: u64 = 0
+                    while ri < live_roots.len() {
+                        roots.push(RootLocation {
+                            value: live_roots[ri]
+                            home: cfg_slot_home(live_roots[ri].raw.to_u64())
+                        })
+                        ri += 1
+                    }
+                    stack_maps.push(StackMap {
+                        code_offset: code_offset
+                        id: id
+                        frame_size: frame_size
+                        live_roots: roots
+                    })
+                    asm.emit(AInst.Nop)?
+                }
+                .DeoptGuard { cond, deopt_id, live_values } => {
+                    a64_load_slot(mut asm, 9, cond.raw.to_u64())?
+                    let stub_label = asm.create_label()?
+                    asm.cbz(9, stub_label)
+                    let locs: Vec<RootLocation> = Vec.new<RootLocation>()
+                    let li: u64 = 0
+                    while li < live_values.len() {
+                        locs.push(RootLocation {
+                            value: live_values[li]
+                            home: cfg_slot_home(live_values[li].raw.to_u64())
+                        })
+                        li += 1
+                    }
+                    stubs.push((stub_label, deopt_id, b))
+                    stub_locs.push(locs)
+                }
+                op => {
+                    let slot = result_slot
+                    let lowered = match op {
+                        .IConst(imm) => {
+                            a64_load_slot_imm(mut asm, 9, imm.to_u64())?
+                            a64_store_slot(mut asm, 9, slot)
+                        }
+                        .FConst(bits) => {
+                            a64_load_slot_imm(mut asm, 9, bits)?
+                            a64_store_slot(mut asm, 9, slot)
+                        }
+                        _ => a64_emit_iop(mut asm, op, slot),
+                    }
+                    lowered?
+                }
+            }
+            ii += 1
+        }
+        let term = match block.terminator {
+            .Some(t) => t
+            .None => return .Err(CodegenError.MissingReturn)
+        }
+        match term {
+            .Jump { target, args } => {
+                let ti = target.raw.to_u64()
+                let params = func.blocks[ti].params
+                let j: u64 = 0
+                while j < args.len() {
+                    a64_load_slot(mut asm, 9, args[j].raw.to_u64())?
+                    a64_store_slot(mut asm, 9, num_vals + j)?
+                    j += 1
+                }
+                let k: u64 = 0
+                while k < params.len() {
+                    a64_load_slot(mut asm, 9, num_vals + k)?
+                    a64_store_slot(mut asm, 9, params[k].raw.to_u64())?
+                    k += 1
+                }
+                asm.b(block_labels[ti])
+            }
+            .Branch { cond, then_block, then_args, else_block, else_args } => {
+                let then_edge = asm.create_label()?
+                a64_load_slot(mut asm, 9, cond.raw.to_u64())?
+                asm.cbnz(9, then_edge)
+                // Else edge.
+                let ei = else_block.raw.to_u64()
+                let eparams = func.blocks[ei].params
+                let j: u64 = 0
+                while j < else_args.len() {
+                    a64_load_slot(mut asm, 9, else_args[j].raw.to_u64())?
+                    a64_store_slot(mut asm, 9, num_vals + j)?
+                    j += 1
+                }
+                let k: u64 = 0
+                while k < eparams.len() {
+                    a64_load_slot(mut asm, 9, num_vals + k)?
+                    a64_store_slot(mut asm, 9, eparams[k].raw.to_u64())?
+                    k += 1
+                }
+                asm.b(block_labels[ei])
+                asm.bind_label(then_edge)?
+                let ti = then_block.raw.to_u64()
+                let tparams = func.blocks[ti].params
+                let j2: u64 = 0
+                while j2 < then_args.len() {
+                    a64_load_slot(mut asm, 9, then_args[j2].raw.to_u64())?
+                    a64_store_slot(mut asm, 9, num_vals + j2)?
+                    j2 += 1
+                }
+                let k2: u64 = 0
+                while k2 < tparams.len() {
+                    a64_load_slot(mut asm, 9, num_vals + k2)?
+                    a64_store_slot(mut asm, 9, tparams[k2].raw.to_u64())?
+                    k2 += 1
+                }
+                asm.b(block_labels[ti])
+            }
+            .Return(v) => {
+                a64_load_slot(mut asm, 9, v.raw.to_u64())?
+                asm.emit(AInst.OrrReg { dest: 0, left: 31, right: 9 })?
+                a64_load_slot(mut asm, 30, frame_size_64 / 8 - 1)?
+                asm.emit(AInst.AddImm { dest: 31, left: 31, imm12: frame_size_64.to_u16(), shift12: false })?
+                asm.emit(AInst.Ret { reg: 30 })?
+            }
+            .Trap(code) => {
+                a64_load_slot_imm(mut asm, 0, code.to_u64())?
+                a64_load_slot(mut asm, 30, frame_size_64 / 8 - 1)?
+                asm.emit(AInst.AddImm { dest: 31, left: 31, imm12: frame_size_64.to_u16(), shift12: false })?
+                asm.emit(AInst.Ret { reg: 30 })?
+            }
+        }
+        b += 1
+    }
+
+    let deopt_points: Vec<DeoptPoint> = Vec.new<DeoptPoint>()
+    let si: u64 = 0
+    while si < stubs.len() {
+        let stub = stubs[si]
+        asm.bind_label(stub.0)?
+        let code_offset = asm.offset().to_u32()
+        deopt_points.push(DeoptPoint {
+            code_offset: code_offset
+            deopt_id: stub.1
+            frame_size: frame_size
+            live_values: stub_locs[si].clone()
+        })
+        a64_load_slot_imm(mut asm, 0, stub.1.to_u64())?
+        a64_load_slot(mut asm, 30, frame_size_64 / 8 - 1)?
+        asm.emit(AInst.AddImm { dest: 31, left: 31, imm12: frame_size_64.to_u16(), shift12: false })?
+        asm.emit(AInst.Ret { reg: 30 })?
+        si += 1
+    }
+
+    let code = asm.finish()?
+    .Ok(CompiledCfg {
+        code: code
+        stack_maps: stack_maps
+        deopt_points: deopt_points
+        frame_size: frame_size
+        split_count: num_vals
+    })
+}
+
+// ---------------------------------------------------------------------------
+// x86-64 emission
+// ---------------------------------------------------------------------------
+
+priv fn x64_xmem_slot(slot: u64) -> XMem {
+    XMem.base_disp(4, (slot * 8).to_i32())
+}
+
+priv fn x64_load_slot(mut asm: X86_64Assembler, dst: u8, slot: u64) -> Result<(), CodegenError> {
+    asm.emit(XAsmInst.Load {
+        width: XWidth.Dword
+        signed: false
+        dst: dst
+        mem: x64_xmem_slot(slot)
+    })
+}
+
+priv fn x64_store_slot(mut asm: X86_64Assembler, src: u8, slot: u64) -> Result<(), CodegenError> {
+    asm.emit(XAsmInst.Store {
+        width: XWidth.Dword
+        src: src
+        mem: x64_xmem_slot(slot)
+    })
+}
+
+priv fn x64_mov_imm64(mut asm: X86_64Assembler, dst: u8, imm: u64) -> Result<(), CodegenError> {
+    asm.emit(XAsmInst.MovImm64 { dst: dst, imm: imm })
+}
+
+priv fn x64_icond(cond: CfgCond) -> XCond {
+    match cond {
+        .Eq => .Equal
+        .Ne => .NotEqual
+        .Lt => .Less
+        .Le => .LessEqual
+        .Gt => .Greater
+        .Ge => .GreaterEqual
+        .Ult => .Below
+        .Ule => .BelowEqual
+        .Ugt => .Above
+        .Uge => .AboveEqual
+    }
+}
+
+priv fn x64_fcond(cond: CfgCond) -> XCond {
+    match cond {
+        .Eq => .Equal
+        .Ne => .NotEqual
+        .Lt | .Ult => .Below
+        .Le | .Ule => .BelowEqual
+        .Gt | .Ugt => .Above
+        .Ge | .Uge => .AboveEqual
+    }
+}
+
+@overflow(wrap)
+priv fn x64_emit_op(mut asm: X86_64Assembler, op: CfgOp, slot: u64) -> Result<(), CodegenError> {
+    match op {
+        .IConst(imm) => {
+            x64_mov_imm64(mut asm, 0, imm.to_u64())?
+            x64_store_slot(mut asm, 0, slot)
+        }
+        .FConst(bits) => {
+            x64_mov_imm64(mut asm, 0, bits)?
+            x64_store_slot(mut asm, 0, slot)
+        }
+        .Add(a, b) | .Sub(a, b) | .Mul(a, b) | .And(a, b) | .Or(a, b) | .Xor(a, b)
+        | .Shl(a, b) | .Lsr(a, b) => {
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            x64_load_slot(mut asm, 10, b.raw.to_u64())?
+            match op {
+                .Add(_, _) => asm.emit(XAsmInst.AddRR { dst: 0, right: 10 })?,
+                .Sub(_, _) => asm.emit(XAsmInst.SubRR { dst: 0, right: 10 })?,
+                .Mul(_, _) => asm.emit(XAsmInst.ImulRR { dst: 0, right: 10 })?,
+                .And(_, _) => asm.emit(XAsmInst.AndRR { dst: 0, right: 10 })?,
+                .Or(_, _) => asm.emit(XAsmInst.OrRR { dst: 0, right: 10 })?,
+                .Xor(_, _) => asm.emit(XAsmInst.XorRR { dst: 0, right: 10 })?,
+                .Shl(_, _) => {
+                    asm.emit(XAsmInst.MovRR { dst: 1, src: 10 })?
+                    asm.emit(XAsmInst.ShlCl { dst: 0 })?
+                }
+                .Lsr(_, _) => {
+                    asm.emit(XAsmInst.MovRR { dst: 1, src: 10 })?
+                    asm.emit(XAsmInst.ShrCl { dst: 0 })?
+                }
+                _ => {}
+            }
+            x64_store_slot(mut asm, 0, slot)
+        }
+        .FAdd(a, b) | .FSub(a, b) | .FMul(a, b) | .FDiv(a, b) => {
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            asm.emit(XAsmInst.MovqToXmm { dst_xmm: XmmReg { raw: 0 }, src_gpr: 0 })?
+            x64_load_slot(mut asm, 10, b.raw.to_u64())?
+            asm.emit(XAsmInst.MovqToXmm { dst_xmm: XmmReg { raw: 1 }, src_gpr: 10 })?
+            match op {
+                .FAdd(_, _) => asm.emit(XAsmInst.AddSd { dst_xmm: XmmReg { raw: 0 }, right_xmm: XmmReg { raw: 1 } })?,
+                .FSub(_, _) => asm.emit(XAsmInst.SubSd { dst_xmm: XmmReg { raw: 0 }, right_xmm: XmmReg { raw: 1 } })?,
+                .FMul(_, _) => asm.emit(XAsmInst.MulSd { dst_xmm: XmmReg { raw: 0 }, right_xmm: XmmReg { raw: 1 } })?,
+                .FDiv(_, _) => asm.emit(XAsmInst.DivSd { dst_xmm: XmmReg { raw: 0 }, right_xmm: XmmReg { raw: 1 } })?,
+                _ => {}
+            }
+            asm.emit(XAsmInst.MovqToGpr { dst_gpr: 10, src_xmm: XmmReg { raw: 0 } })?
+            x64_store_slot(mut asm, 10, slot)
+        }
+        .FNeg(a) => {
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            x64_mov_imm64(mut asm, 10, 1u64 << 63)?
+            asm.emit(XAsmInst.XorRR { dst: 0, right: 10 })?
+            x64_store_slot(mut asm, 0, slot)
+        }
+        .FAbs(a) => {
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            x64_mov_imm64(mut asm, 10, std.u64.MAX ^ (1u64 << 63))?
+            asm.emit(XAsmInst.AndRR { dst: 0, right: 10 })?
+            x64_store_slot(mut asm, 0, slot)
+        }
+        .FSqrt(a) => {
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            asm.emit(XAsmInst.MovqToXmm { dst_xmm: XmmReg { raw: 0 }, src_gpr: 0 })?
+            asm.emit(XAsmInst.SqrtSd { dst_xmm: XmmReg { raw: 0 }, src_xmm: XmmReg { raw: 0 } })?
+            asm.emit(XAsmInst.MovqToGpr { dst_gpr: 10, src_xmm: XmmReg { raw: 0 } })?
+            x64_store_slot(mut asm, 10, slot)
+        }
+        .FCvtToS64(a) => {
+            // Exact saturation: NaN -> 0, >= 2^63 -> i64::MAX, < -2^63 -> i64::MIN.
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            asm.emit(XAsmInst.MovqToXmm { dst_xmm: XmmReg { raw: 0 }, src_gpr: 0 })?
+            let nan_lbl = asm.create_label()?
+            let pos_lbl = asm.create_label()?
+            let neg_lbl = asm.create_label()?
+            let done_lbl = asm.create_label()?
+            asm.emit(XAsmInst.UcomiSd { left_xmm: XmmReg { raw: 0 }, right_xmm: XmmReg { raw: 0 } })?
+            asm.jcc(XCond.Parity, nan_lbl)
+            x64_mov_imm64(mut asm, 10, 0x43E0_0000_0000_0000)?
+            asm.emit(XAsmInst.MovqToXmm { dst_xmm: XmmReg { raw: 1 }, src_gpr: 10 })?
+            asm.emit(XAsmInst.UcomiSd { left_xmm: XmmReg { raw: 0 }, right_xmm: XmmReg { raw: 1 } })?
+            asm.jcc(XCond.AboveEqual, pos_lbl)
+            x64_mov_imm64(mut asm, 10, 0xC3E0_0000_0000_0000)?
+            asm.emit(XAsmInst.MovqToXmm { dst_xmm: XmmReg { raw: 1 }, src_gpr: 10 })?
+            asm.emit(XAsmInst.UcomiSd { left_xmm: XmmReg { raw: 0 }, right_xmm: XmmReg { raw: 1 } })?
+            asm.jcc(XCond.Below, neg_lbl)
+            asm.emit(XAsmInst.CvttSd2Si { dst_gpr: 0, src_xmm: XmmReg { raw: 0 } })?
+            asm.jmp(done_lbl)
+            asm.bind_label(nan_lbl)?
+            x64_mov_imm64(mut asm, 0, 0)?
+            asm.jmp(done_lbl)
+            asm.bind_label(pos_lbl)?
+            x64_mov_imm64(mut asm, 0, std.i64.MAX.to_u64())?
+            asm.jmp(done_lbl)
+            asm.bind_label(neg_lbl)?
+            x64_mov_imm64(mut asm, 0, std.i64.MIN.to_u64())?
+            asm.bind_label(done_lbl)?
+            x64_store_slot(mut asm, 0, slot)
+        }
+        .SCvtToF64(a) => {
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            asm.emit(XAsmInst.Cvtsi2Sd { dst_xmm: XmmReg { raw: 0 }, src_gpr: 0 })?
+            asm.emit(XAsmInst.MovqToGpr { dst_gpr: 10, src_xmm: XmmReg { raw: 0 } })?
+            x64_store_slot(mut asm, 10, slot)
+        }
+        .BitcastI64ToF64(a) | .BitcastF64ToI64(a) => {
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            x64_store_slot(mut asm, 0, slot)
+        }
+        .ICmp(cond, a, b) => {
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            x64_load_slot(mut asm, 10, b.raw.to_u64())?
+            asm.emit(XAsmInst.CmpRR { left: 0, right: 10 })?
+            x64_mov_imm64(mut asm, 11, 0)?
+            x64_mov_imm64(mut asm, 2, 1)?
+            asm.emit(XAsmInst.CmovCC { cond: x64_icond(cond), dst: 11, src: 2 })?
+            x64_store_slot(mut asm, 11, slot)
+        }
+        .FCmp(cond, a, b) => {
+            x64_load_slot(mut asm, 0, a.raw.to_u64())?
+            asm.emit(XAsmInst.MovqToXmm { dst_xmm: XmmReg { raw: 0 }, src_gpr: 0 })?
+            x64_load_slot(mut asm, 10, b.raw.to_u64())?
+            asm.emit(XAsmInst.MovqToXmm { dst_xmm: XmmReg { raw: 1 }, src_gpr: 10 })?
+            asm.emit(XAsmInst.UcomiSd { left_xmm: XmmReg { raw: 0 }, right_xmm: XmmReg { raw: 1 } })?
+            x64_mov_imm64(mut asm, 11, 0)?
+            x64_mov_imm64(mut asm, 2, 1)?
+            asm.emit(XAsmInst.CmovCC { cond: x64_fcond(cond), dst: 11, src: 2 })?
+            if cond == .Ne {
+                asm.emit(XAsmInst.CmovCC { cond: XCond.Parity, dst: 11, src: 2 })?
+            } else {
+                x64_mov_imm64(mut asm, 1, 0)?
+                asm.emit(XAsmInst.CmovCC { cond: XCond.Parity, dst: 11, src: 1 })?
+            }
+            x64_store_slot(mut asm, 11, slot)
+        }
+        .Select { cond, if_true, if_false } => {
+            let true_lbl = asm.create_label()?
+            let done_lbl = asm.create_label()?
+            x64_load_slot(mut asm, 0, cond.raw.to_u64())?
+            x64_mov_imm64(mut asm, 10, 0)?
+            asm.emit(XAsmInst.CmpRR { left: 0, right: 10 })?
+            asm.jcc(XCond.NotEqual, true_lbl)
+            x64_load_slot(mut asm, 11, if_false.raw.to_u64())?
+            asm.jmp(done_lbl)
+            asm.bind_label(true_lbl)?
+            x64_load_slot(mut asm, 11, if_true.raw.to_u64())?
+            asm.bind_label(done_lbl)?
+            x64_store_slot(mut asm, 11, slot)
+        }
+        .Load { addr, offset, width, signed } => {
+            x64_load_slot(mut asm, 0, addr.raw.to_u64())?
+            if offset != 0 {
+                asm.emit(XAsmInst.AddRI { dst: 0, imm: offset })?
+            }
+            let xw: XWidth = match width {
+                .I8 => .Byte
+                .I16 => .Half
+                .I32 => .Word
+                .I64 => .Dword
+            }
+            asm.emit(XAsmInst.Load {
+                width: xw
+                signed: signed
+                dst: 10
+                mem: XMem.base_disp(0, 0)
+            })?
+            x64_store_slot(mut asm, 10, slot)
+        }
+        .Store { addr, offset, width, value } => {
+            x64_load_slot(mut asm, 0, addr.raw.to_u64())?
+            if offset != 0 {
+                asm.emit(XAsmInst.AddRI { dst: 0, imm: offset })?
+            }
+            x64_load_slot(mut asm, 10, value.raw.to_u64())?
+            let xw: XWidth = match width {
+                .I8 => .Byte
+                .I16 => .Half
+                .I32 => .Word
+                .I64 => .Dword
+            }
+            asm.emit(XAsmInst.Store {
+                width: xw
+                src: 10
+                mem: XMem.base_disp(0, 0)
+            })
+        }
+        .LoadF64 { addr, offset } => {
+            x64_load_slot(mut asm, 0, addr.raw.to_u64())?
+            if offset != 0 {
+                asm.emit(XAsmInst.AddRI { dst: 0, imm: offset })?
+            }
+            asm.emit(XAsmInst.Load {
+                width: XWidth.Dword
+                signed: false
+                dst: 10
+                mem: XMem.base_disp(0, 0)
+            })?
+            x64_store_slot(mut asm, 10, slot)
+        }
+        .StoreF64 { addr, offset, value } => {
+            x64_load_slot(mut asm, 0, addr.raw.to_u64())?
+            if offset != 0 {
+                asm.emit(XAsmInst.AddRI { dst: 0, imm: offset })?
+            }
+            x64_load_slot(mut asm, 10, value.raw.to_u64())?
+            asm.emit(XAsmInst.Store {
+                width: XWidth.Dword
+                src: 10
+                mem: XMem.base_disp(0, 0)
+            })
+        }
+        .CallIndirect { target, args } => {
+            x64_load_slot(mut asm, 10, target.raw.to_u64())?
+            let arg_regs: [u8; 4] = [7, 6, 2, 1]
+            let ai: u64 = 0
+            while ai < args.len() {
+                x64_load_slot(mut asm, arg_regs[ai], args[ai].raw.to_u64())?
+                ai += 1
+            }
+            asm.emit(XAsmInst.CallReg { target: 10 })?
+            x64_store_slot(mut asm, 0, slot)
+        }
+        .Safepoint { .. } | .DeoptGuard { .. } => .Ok(())
+    }
+}
+
+@overflow(wrap)
+priv fn cfg_emit_x86_64(func: CfgFunction) -> Result<CompiledCfg, CodegenError> {
+    let num_vals = func.val_types.len()
+    let max_params = cfg_max_params(func)
+    let raw_bytes = (num_vals + max_params) * 8
+    let frame_size_64 = cfg_align16(raw_bytes)?
+    let frame_size = frame_size_64.to_u32()
+    let asm = X86_64Assembler.new()
+
+    let block_labels = Vec.with_capacity<Label>(func.blocks.len())
+    let bi: u64 = 0
+    while bi < func.blocks.len() {
+        block_labels.push(asm.create_label()?)
+        bi += 1
+    }
+    let stubs: Vec<(Label, u32)> = Vec.new<(Label, u32)>()
+    let stub_locs: Vec<Vec<RootLocation>> = Vec.new<Vec<RootLocation>>()
+    let stack_maps: Vec<StackMap> = Vec.new<StackMap>()
+
+    // Prologue: push rbp; mov rbp,rsp; sub rsp,frame; store entry params.
+    asm.emit(XAsmInst.Push { reg: 5 })?
+    asm.emit(XAsmInst.MovRR { dst: 5, src: 4 })?
+    if frame_size_64 > 0 {
+        asm.emit(XAsmInst.SubRI { dst: 4, imm: frame_size_64.to_i32() })?
+    }
+    let arg_regs: [u8; 6] = [7, 6, 2, 1, 8, 9]
+    let entry_params = func.blocks[0].params
+    let pi: u64 = 0
+    while pi < entry_params.len() {
+        if pi < 6 {
+            x64_store_slot(mut asm, arg_regs[pi], entry_params[pi].raw.to_u64())?
+        } else {
+            let disp = 16 + ((pi - 6) * 8).to_i32()
+            asm.emit(XAsmInst.Load {
+                width: XWidth.Dword
+                signed: false
+                dst: 11
+                mem: XMem.base_disp(5, disp)
+            })?
+            x64_store_slot(mut asm, 11, entry_params[pi].raw.to_u64())?
+        }
+        pi += 1
+    }
+
+    let b: u64 = 0
+    while b < func.blocks.len() {
+        asm.bind_label(block_labels[b])?
+        let block = func.blocks[b]
+        let ii: u64 = 0
+        while ii < block.insts.len() {
+            let inst = block.insts[ii]
+            let slot = match inst.result {
+                .Some(res) => res.raw.to_u64()
+                .None => 0
+            }
+            match inst.op {
+                .Safepoint { id, live_roots } => {
+                    let code_offset = asm.offset().to_u32()
+                    let roots: Vec<RootLocation> = Vec.new<RootLocation>()
+                    let ri: u64 = 0
+                    while ri < live_roots.len() {
+                        roots.push(RootLocation {
+                            value: live_roots[ri]
+                            home: cfg_slot_home(live_roots[ri].raw.to_u64())
+                        })
+                        ri += 1
+                    }
+                    stack_maps.push(StackMap {
+                        code_offset: code_offset
+                        id: id
+                        frame_size: frame_size
+                        live_roots: roots
+                    })
+                    asm.emit(XAsmInst.Nop)?
+                }
+                .DeoptGuard { cond, deopt_id, live_values } => {
+                    x64_load_slot(mut asm, 0, cond.raw.to_u64())?
+                    x64_mov_imm64(mut asm, 10, 0)?
+                    asm.emit(XAsmInst.CmpRR { left: 0, right: 10 })?
+                    let stub_label = asm.create_label()?
+                    asm.jcc(XCond.Equal, stub_label)
+                    let locs: Vec<RootLocation> = Vec.new<RootLocation>()
+                    let li: u64 = 0
+                    while li < live_values.len() {
+                        locs.push(RootLocation {
+                            value: live_values[li]
+                            home: cfg_slot_home(live_values[li].raw.to_u64())
+                        })
+                        li += 1
+                    }
+                    stubs.push((stub_label, deopt_id))
+                    stub_locs.push(locs)
+                }
+                op => {
+                    x64_emit_op(mut asm, op, slot)?
+                }
+            }
+            ii += 1
+        }
+        let term = match block.terminator {
+            .Some(t) => t
+            .None => return .Err(CodegenError.MissingReturn)
+        }
+        match term {
+            .Jump { target, args } => {
+                let ti = target.raw.to_u64()
+                let params = func.blocks[ti].params
+                let j: u64 = 0
+                while j < args.len() {
+                    x64_load_slot(mut asm, 0, args[j].raw.to_u64())?
+                    x64_store_slot(mut asm, 0, num_vals + j)?
+                    j += 1
+                }
+                let k: u64 = 0
+                while k < params.len() {
+                    x64_load_slot(mut asm, 0, num_vals + k)?
+                    x64_store_slot(mut asm, 0, params[k].raw.to_u64())?
+                    k += 1
+                }
+                asm.jmp(block_labels[ti])
+            }
+            .Branch { cond, then_block, then_args, else_block, else_args } => {
+                let then_edge = asm.create_label()?
+                x64_load_slot(mut asm, 0, cond.raw.to_u64())?
+                x64_mov_imm64(mut asm, 10, 0)?
+                asm.emit(XAsmInst.CmpRR { left: 0, right: 10 })?
+                asm.jcc(XCond.NotEqual, then_edge)
+                let ei = else_block.raw.to_u64()
+                let eparams = func.blocks[ei].params
+                let j: u64 = 0
+                while j < else_args.len() {
+                    x64_load_slot(mut asm, 0, else_args[j].raw.to_u64())?
+                    x64_store_slot(mut asm, 0, num_vals + j)?
+                    j += 1
+                }
+                let k: u64 = 0
+                while k < eparams.len() {
+                    x64_load_slot(mut asm, 0, num_vals + k)?
+                    x64_store_slot(mut asm, 0, eparams[k].raw.to_u64())?
+                    k += 1
+                }
+                asm.jmp(block_labels[ei])
+                asm.bind_label(then_edge)?
+                let ti = then_block.raw.to_u64()
+                let tparams = func.blocks[ti].params
+                let j2: u64 = 0
+                while j2 < then_args.len() {
+                    x64_load_slot(mut asm, 0, then_args[j2].raw.to_u64())?
+                    x64_store_slot(mut asm, 0, num_vals + j2)?
+                    j2 += 1
+                }
+                let k2: u64 = 0
+                while k2 < tparams.len() {
+                    x64_load_slot(mut asm, 0, num_vals + k2)?
+                    x64_store_slot(mut asm, 0, tparams[k2].raw.to_u64())?
+                    k2 += 1
+                }
+                asm.jmp(block_labels[ti])
+            }
+            .Return(v) => {
+                x64_load_slot(mut asm, 0, v.raw.to_u64())?
+                asm.emit(XAsmInst.MovRR { dst: 4, src: 5 })?
+                asm.emit(XAsmInst.Pop { reg: 5 })?
+                asm.emit(XAsmInst.Ret)?
+            }
+            .Trap(code) => {
+                x64_mov_imm64(mut asm, 0, code.to_u64())?
+                asm.emit(XAsmInst.MovRR { dst: 4, src: 5 })?
+                asm.emit(XAsmInst.Pop { reg: 5 })?
+                asm.emit(XAsmInst.Ret)?
+            }
+        }
+        b += 1
+    }
+
+    let deopt_points: Vec<DeoptPoint> = Vec.new<DeoptPoint>()
+    let si: u64 = 0
+    while si < stubs.len() {
+        let stub = stubs[si]
+        asm.bind_label(stub.0)?
+        let code_offset = asm.offset().to_u32()
+        deopt_points.push(DeoptPoint {
+            code_offset: code_offset
+            deopt_id: stub.1
+            frame_size: frame_size
+            live_values: stub_locs[si].clone()
+        })
+        x64_mov_imm64(mut asm, 0, stub.1.to_u64())?
+        asm.emit(XAsmInst.MovRR { dst: 4, src: 5 })?
+        asm.emit(XAsmInst.Pop { reg: 5 })?
+        asm.emit(XAsmInst.Ret)?
+        si += 1
+    }
+
+    let code = asm.finish()?
+    .Ok(CompiledCfg {
+        code: code
+        stack_maps: stack_maps
+        deopt_points: deopt_points
+        frame_size: frame_size
+        split_count: num_vals
+    })
+}
