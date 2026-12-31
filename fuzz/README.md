@@ -1,27 +1,32 @@
 # Blood fuzz targets (`fuzz` package)
 
 Blood edition of the Rust fuzz harnesses under `fuzz/fuzz_targets/*.rs` and
-`fuzz/targets/jit_diff/main.rs`. The package is named `fuzz` (workspace member
-`fuzz` in `blood-engine/workspace.blood`) and every source file shares the
-`fuzz` namespace, so the public entry points are `fuzz.css_parse`,
-`fuzz.html_parse`, `fuzz.ipc_schema_decode`, `fuzz.js_parse`, `fuzz.url_parse`,
-`fuzz.wasm_decode`, the twenty-nine extended targets `fuzz.codec_image_decode`,
-`fuzz.text_font_linebreak`, `fuzz.encoding_decode`, `fuzz.xml_parse`,
-`fuzz.regex_parse`, `fuzz.shader_parse`, `fuzz.net_tls_x509_decode`,
-`fuzz.net_quic_h3_decode`, `fuzz.css_selector_match`,
-`fuzz.net_http1_h2_decode`, `fuzz.net_mime_cookie_decode`, `fuzz.pdf_extract`,
-`fuzz.webidl_parse`, `fuzz.codec_exif_meta`, `fuzz.text_color_tables`,
-`fuzz.net_proxy_decode`, `fuzz.net_dns_decode`, `fuzz.net_ocsp_crl_decode`,
-`fuzz.pdf_filter_chain`, `fuzz.codec_bmp_ico_cmyk_gainmap`, `fuzz.text_woff_colrv1`,
-`fuzz.regex_linear_heavy`, `fuzz.idl_parse_validate_generate`, `fuzz.ipc_v6_codec`,
-`fuzz.extensions_manifest_match`, `fuzz.storage_idb_wire`,
-`fuzz.net_tls_ct_crlite_ech`, `fuzz.pdf_render_parse`, `fuzz.css_shape_parse`,
-and the `jit_diff` API/CLI.
+`fuzz/targets/jit_diff/main.rs`, aligned to upstream Aux Engine parity target
+`80d9660b`. The package is named `fuzz` (workspace member `fuzz` in
+`blood-engine/workspace.blood`) and every source file shares the `fuzz`
+namespace.
+
+The package contains **88 total targets**: all **62 upstream libFuzzer targets**
+at `80d9660b` (upstream has 62, not the 42 in the earlier plan note), plus the
+**26 Blood-only targets** `jit_diff` and the extended targets listed below:
+`codec_image_decode`, `codec_exif_meta`, `codec_bmp_ico_cmyk_gainmap`,
+`css_selector_match`, `css_shape_parse`, `extensions_manifest_match`,
+`idl_parse_validate_generate`, `ipc_v6_codec`, `net_dns_decode`,
+`net_http1_h2_decode`, `net_mime_cookie_decode`, `net_ocsp_crl_decode`,
+`net_proxy_decode`, `net_quic_h3_decode`, `net_tls_ct_crlite_ech`,
+`net_tls_x509_decode`, `pdf_extract`, `pdf_filter_chain`, `pdf_render_parse`,
+`regex_linear_heavy`, `storage_idb_wire`, `text_color_tables`,
+`text_font_linebreak`, `text_woff_colrv1`, and `webdriver_http_bidi_parse`.
 
 The Rust `fuzz/` Cargo workspace remains the authoritative libFuzzer harness
 definition; this Blood package mirrors its totality/invariant checks for the
 Blood port so the same inputs and edge cases can be exercised without Rust
-tooling.
+tooling. All 82 upstream seed files are copied under `fuzz/seeds/` for the
+42 targets that shipped seeds. `fuzz/registry.json` classifies all 56 crates
+(30 parser crates, 26 non-parser crates) and all 88 targets, and
+`python3 -B fuzz/check_coverage.py` verifies the registry (Blood edition of the
+upstream coverage check; the cargo-fuzz-specific upstream `farm.py` /
+`test_farm.py` are not ported and are listed as a gap below).
 
 ## Target mapping
 
@@ -34,6 +39,38 @@ tooling.
 | `url_parse` | `fuzz.url_parse(data)` | lossy UTF-8 absolute `Url.parse`, `set_href`, relative resolution against http and file bases, every named setter, and `check_url_invariants` on every accepted URL |
 | `wasm_decode` | `fuzz.wasm_decode(data)` | raw bytes into `Module.parse`; on success reads `import_entries`/`export_entries` lengths and `exported_memory_limits`/`exported_table_limits` for every export |
 | `jit_diff` | `fuzz.jit_diff_*` + `fuzz.main` | full differential runner: SplitMix64 per-case streams, expression generator, Tier 0 vs Tier 1 bit-exact comparison, NaN payload accounting, deopt counting, minimization, reporting, option parser and CLI `main` |
+
+### Upstream 80d9660b parity targets (62/62 ported)
+
+Every upstream `fuzz/fuzz_targets/*.rs` target has a Blood entry point of the
+same name in `fuzz/<target>.blood` with deterministic and seeded tests in
+`fuzz/<target>_tests.blood`:
+
+- **Web core:** `html_parse`, `css_parse`, `style_parse`, `svg_parse`,
+  `url_parse`, `js_parse`, `js_bytecode_decode`, `regex_parse`,
+  `wasm_decode`, `webidl_parse`, `xml_parse`, `xslt_parse`,
+  `encoding_decode`, `data_url_decode`, `pdf_parse`
+- **Networking & security headers:** `http1_parse`, `h2_decode`, `h3_decode`,
+  `hpack_decode`, `qpack_dyn_decode`, `cookies_parse`,
+  `csp_security_parse`, `http_cache_parse`, `net_protocols_parse`,
+  `mime_parse`
+- **Images, compression, fonts:** `image_decode`, `image_png_decode`,
+  `image_jpeg_decode`, `image_webp_decode`, `image_gif_decode`,
+  `image_bmp_decode`, `image_ico_decode`, `img_apng`, `img_avif`,
+  `img_gainmap`, `img_jxl`, `compression_decode`, `font_opentype_parse`,
+  `font_woff_decode`
+- **Runtime, storage & IPC:** `agent_replay_decode`, `gc_snapshot_decode`,
+  `extensions_parse`, `structured_clone_decode`, `storage_durable_decode`,
+  `shader_parse`, `kernel_bulk_ledger`, `ipc_schema_decode`, `ipc_recv_long`,
+  and the 15 generated schema targets `ipc_a11y`, `ipc_clipboard`,
+  `ipc_control`, `ipc_dev_tools`, `ipc_dialogs`, `ipc_extensions`,
+  `ipc_frame`, `ipc_gpu`, `ipc_input`, `ipc_legacy_v1`, `ipc_legacy_v5`,
+  `ipc_loader`, `ipc_permissions`, `ipc_storage`
+
+Blood-only additions for 80d9660b feature coverage at the end of this README's
+extended table include Brotli/compression, WOFF2 decoding, image codecs,
+PDF filters/rendering, SVG parsing, deep CSS/HTML seeds, IPC v6 generated
+codecs, and the WebDriver HTTP/BiDi transport target.
 
 ### Extended Blood-only targets
 
@@ -74,6 +111,8 @@ accepted results, and has deterministic edge-case tests plus a
 | `fuzz.net_tls_ct_crlite_ech(data)` | `ae-net`: CT `parse_sct_list`/`build_sct_signed_input`/`verify_certificate_transparency`, CRLite `build`/`check`/`encode`/`decode` exact partition and stale/uncovered behavior, ECH config parsing/policy validation/acceptance, and HTTPS SVCB `ech` selection |
 | `fuzz.pdf_render_parse(data)` | `ae-pdf`: `page_count`/`page_display_list`/`render_page` over arbitrary bytes, generated single-page PDFs with input-derived text and path operators, display-list operation/run/item bounds and finiteness, raster size/pixel bounds and out-of-bounds access, and scale validation |
 | `fuzz.css_shape_parse(data)` | `ae-css`: `parse_component_values_str`, `parse_shape_outside`/`parse_shape_margin`, `transpose_shape_outside`/`transpose_corner_radius_tokens`, generated valid `circle`/`ellipse`/`inset`/`polygon`/`path`/`shape` strings, and malformed shape rejection |
+
+| `fuzz.webdriver_http_bidi_parse(data)` | `ae-devtools`: `webdriver_parse_http_request` with header lookup and session-id path extraction, `webdriver_render_http_response`, `WebDriverError.to_json_body`, `webdriver_websocket_handshake`/`webdriver_websocket_accept`, and WebSocket/BiDi frame decoding via `WsDecoder` |
 
 ### URL invariants and continuation checks
 
@@ -116,13 +155,70 @@ than left as a gap:
 
 `*_tests.blood` files hold deterministic tests with representative valid,
 invalid, malformed, invalid-UTF-8, unpaired-surrogate, malformed-WASM,
-malformed-codec/font/XML/shader/TLS/X.509/QUIC/PDF/selector/WebIDL inputs. Each
-of the 36 seeded targets (including `jit_diff`'s tape-driven expression test)
-has a `(seed: u64, mut t: std.Tape)` test compatible with `blood test --fuzz`
-(`blood test fuzz --fuzz 8` runs all 36 seeded targets with 8 cases each; the
-95 non-seeded tests are skipped in fuzz mode). The package has 131 tests total
-(7 original targets + 29 extended targets = 36 seeded, plus 95 deterministic
-tests).
+malformed-codec/font/XML/shader/TLS/X.509/QUIC/PDF/selector/WebIDL inputs,
+malformed Brotli/zlib/WOFF2/image/PDF/SVG/IPC/WebDriver frames, and seeded
+tape runs. Each of the 88 targets has exactly one
+`(seed: u64, mut t: std.Tape)` test compatible with `blood test --fuzz`
+(`blood test fuzz --fuzz 8` runs all 88 seeded targets with 8 cases each; the
+174 non-seeded tests are skipped in fuzz mode). The package has **262 tests
+total**: 88 seeded and 174 deterministic; all 131 pre-existing tests are
+preserved.
+
+### Registry, seeds, coverage, and remaining gaps
+
+- **Target count:** upstream `80d9660b` has 62 libFuzzer targets plus the
+  standalone `jit_diff` differential binary; Blood has all 62 upstream-named
+  targets, `jit_diff`, and 25 additional extended targets (88 target files).
+- **Seeds:** all 82 upstream files under `fuzz/seeds/**` are copied verbatim
+  into `blood-engine/fuzz/seeds/**` (43 target directories).
+- **Registry:** `fuzz/registry.json` uses schema
+  `blood-engine/fuzz-registry/1` and records the upstream mapping alongside the
+  Blood mapping; `python3 -B fuzz/check_coverage.py` validates all 56 crates,
+  all 88 targets, namespace references, and forbidden-marker absence.
+- **Partial API differences (not stubs):**
+  - `data_url_decode`: Blood `ae-runtime` exposes `sniff_format`,
+    `decode_image`, `decode_data_url`, and `parse_dimension_attribute`; the
+    upstream `parse_data_url_bytes` helper has no Blood counterpart, so that
+    one call is omitted and the remaining four are exercised.
+  - `http_cache_parse`: Blood does not expose `strong_validator`/`age_value` as
+    free functions; the target exercises `parse_http_date`, range/multipart
+    parsing, `Headers`, `freshness_lifetime`, and
+    `CacheEntry.stale_while_revalidate_seconds`.
+  - `storage_durable_decode`: Blood's durable store uses a different on-disk
+    WAL/data layout and needs explicit `std.sys.Fs`/`Env` capabilities, which
+    the pure fuzz runner cannot grant. The seeded `storage_durable_decode`
+    target drives the pure `Store`/`Transaction`/`Store.restore` durable core;
+    the deterministic `storage_durable_decode_fs`/`_in` helpers write the
+    upstream-named snapshot/WAL/meta/head/rev files and open both
+    `DurableStore` and `DurablePartition`, including a prepared valid store.
+  - `kernel_bulk_ledger`: Blood has no `ae.kernel.fuzz_bulk_ledger` helper. The
+    pure seeded target drives the public `BulkLedger` API (`admit`, `sent`,
+    `expire`, `cancel`, `forget_view`, `release`, accounting) with generated
+    legacy v5 messages; `kernel_bulk_ledger_stream` adds the `std.sys.Clock`
+    stream-rule `receive` checks in deterministic tests.
+  - Generated `ipc_*` targets: Blood decodes arbitrary bytes and input-derived
+    handles, traces, and asserts canonical re-encoding (legacy v1/v5 compare
+    the header suffix); deterministic tests round-trip one valid message in
+    each direction from the generated contract corpus. Upstream also generates
+    randomized valid messages with a Cursor; that generator is not duplicated.
+  - `ipc_recv_long`: the pure seeded target exercises sealed bulk-command and
+    legacy v5 payload decoding; `ipc_recv_long_channels` performs the
+    `std.sys.Unix`/`Net`/`Clock` socket `send_long`/`recv_long` round-trip and
+    malformed multi-frame probes with `recv_long_within` (10 ms deadline) in
+    deterministic tests.
+  - `img_avif` / `img_jxl`: Blood validates AVIF/JXL containers and fails
+    closed with typed `CodecError.Unsupported`; the targets exercise that
+    validation rather than pixel decode.
+  - `webdriver_http_bidi_parse`: full `webdriver_bidi_dispatch` needs a host
+    `WebDriverBackend`; the target covers HTTP parsing/rendering, error JSON,
+    session path extraction, WebSocket handshake, and inbound WebSocket/BiDi
+    frame decoding; full dispatch remains covered by `ae-devtools` tests.
+- **Not ported (blocked / harness-specific):** upstream `fuzz/farm.py`,
+  `fuzz/test_farm.py`, `fuzz/Cargo.toml`, and `cargo-fuzz` coverage/minimization
+  rely on Rust nightly + libFuzzer and have no Blood equivalent in 0.0.26.
+  Blood uses `blood test fuzz --fuzz N` for seeded execution and
+  `fuzz/check_coverage.py` for registry coverage; Rule-10 redaction and
+  libFuzzer artifact minimization remain Rust-side only.
 
 ### Previously exposed upstream bugs (fixed)
 
@@ -145,11 +241,12 @@ blood test fuzz --fuzz 8
 
 ## Dependencies
 
-Workspace-internal only: `ae-codec`, `ae-css`, `ae-encoding`, `ae-extensions`,
-`ae-html`, `ae-idl`, `ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`, `ae-js-syntax`,
-`ae-js-vm`, `ae-net`, `ae-pdf`, `ae-regex`, `ae-shader`, `ae-storage`,
-`ae-style`, `ae-text`, `ae-url`, `ae-wasm`, `ae-webidl`, `ae-xml`, plus
-`ae-testing` in `test_deps`.
+Workspace-internal only: `ae-agent`, `ae-base`, `ae-codec`, `ae-css`,
+`ae-devtools`, `ae-encoding`, `ae-extensions`, `ae-gc`, `ae-html`, `ae-idl`,
+`ae-ipc`, `ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`, `ae-js-syntax`, `ae-js-vm`,
+`ae-kernel`, `ae-layout`, `ae-net`, `ae-pdf`, `ae-regex`, `ae-runtime`,
+`ae-shader`, `ae-storage`, `ae-storage-kv`, `ae-style`, `ae-text`, `ae-url`,
+`ae-wasm`, `ae-webidl`, `ae-xml`, `ae-xslt`, plus `ae-testing` in `test_deps`.
 
 `ae-testing` is declared in `test_deps`, and the IPC target module
 (`ipc_schema_decode.blood`) is in the manifest's `tests` `.Test` batch, because
