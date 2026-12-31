@@ -5,13 +5,16 @@ namespace ae.webrtc
 //
 // Spec: W3C WebRTC 1.0 §4.4.1 (`RTCPeerConnection` states), RFC 8866 session
 // descriptions, RFC 8829 (JSEP offer/answer state machine), RFC 8841
-// (`m=application ... UDP/DTLS/SCTP webrtc-datachannel`), and RFC 8839
-// candidate attributes. `loopback_deliver` copies bytes between two agents in
-// this process. Port 9 is the trickle-ICE discard placeholder, not a bound
-// socket. `stun.blood` adds an RFC 5389 STUN binding message codec and
-// `IceCandidate.parse` parses SDP candidate lines; DTLS, SRTP, SCTP, TURN, and
-// sockets are still not implemented, and STUN messages are not exchanged by
-// `Agent`.
+// (`m=application ... UDP/DTLS/SCTP webrtc-datachannel`), RFC 8839 candidate
+// attributes, and RFC 8122 SDP FINGERPRINT. `loopback_deliver` copies bytes
+// between two agents in this process. Port 9 is the trickle-ICE discard
+// placeholder, not a bound socket. `stun.blood` implements RFC 5389 STUN
+// messages (attributes, MESSAGE-INTEGRITY, FINGERPRINT); `ice.blood`,
+// `turn.blood`, `dtls.blood`, `srtp.blood`, and `sctp.blood` add bounded
+// protocol state models. `Agent.create_ice_check`/`handle_ice_packet` exchange
+// signed STUN connectivity checks in-process or through a caller's transport;
+// `Agent` itself does not open sockets, and full DTLS/SRTP/SCTP/TURN transport
+// binding remains external to the crate.
 
 /// Marker for the Blood edition of the Rust crate `ae-webrtc`.
 pub const CRATE_NAME: str = "ae-webrtc"
@@ -45,7 +48,9 @@ pub enum DescriptionKind {
 /// ICE connection state for the in-process pair.
 ///
 /// `Connected` means both descriptions and one remote candidate have been
-/// applied. No STUN check is sent by `Agent`; the `stun_*` codec is opt-in.
+/// applied. `Agent` can also build and validate signed STUN connectivity
+/// checks through `create_ice_check`/`handle_ice_packet`; applying a candidate
+/// still marks the pair `Connected` for compatibility with the Rust reference.
 @derive(Copy, Eq)
 pub enum IceState {
     /// No remote description yet.
@@ -276,6 +281,20 @@ pub fn IceCandidate.to_sdp(c: IceCandidate) -> str {
     "candidate:${c.foundation} ${c.component} ${c.transport} ${c.priority} ${c.address} ${c.port} typ ${c.kind}"
 }
 
+/// Result of feeding one STUN packet to `Agent.handle_ice_packet`.
+@derive(Eq)
+pub enum IceAction {
+    /// Send these bytes to the peer.
+    Send(Vec<u8>)
+    /// The pending connectivity check succeeded.
+    Accepted
+    /// The packet was authenticated but not relevant (for example a stale
+    /// transaction id).
+    Ignored
+    /// The peer answered the pending check with a non-487 error code.
+    Failed(u16)
+}
+
 /// Signaling or loopback failure.
 @derive(Copy, Eq)
 pub enum WebrtcError {
@@ -291,6 +310,8 @@ pub enum WebrtcError {
     Pending
     /// The payload was empty or larger than `MAX_MESSAGE_BYTES`.
     Message
+    /// A STUN/ICE packet was malformed, unauthenticated, or unavailable.
+    Ice
 }
 
 impl std.Show for WebrtcError {
@@ -302,6 +323,7 @@ impl std.Show for WebrtcError {
             .Mismatch => s.push("WebRTC agents are not a pair")
             .Pending => s.push("a loopback payload is already waiting")
             .Message => s.push("data message length is out of range")
+            .Ice => s.push("STUN/ICE packet is invalid or unavailable")
         }
     }
 }
@@ -309,6 +331,7 @@ impl std.Show for WebrtcError {
 priv struct RemoteDesc {
     ufrag: str
     pwd: str
+    fingerprint: str
 }
 
 /// One side of an in-process data exchange.
@@ -318,6 +341,14 @@ pub struct Agent {
     session_version: u64
     local_ufrag: str
     local_pwd: str
+    local_fingerprint: str
+    ice_role: IceRole
+    tie_breaker: u64
+    next_check_seq: u64
+    pending_check_tx: Option<[u8; 12]>
+    peer_reflexive: Option<StunEndpoint>
+    checks_completed: bool
+    nominated: bool
     local_kind: Option<DescriptionKind>
     negotiated_local: Option<DescriptionKind>
     remote: Option<RemoteDesc>
@@ -331,9 +362,11 @@ pub struct Agent {
     closed: bool
 }
 
-/// Builds an agent with deterministic ICE credentials from `id`.
+/// Builds an agent with deterministic ICE credentials, tie-breaker, and
+/// placeholder DTLS certificate fingerprint from `id`.
 ///
-/// Credentials are not secret and are not a DTLS certificate.
+/// Credentials and the fingerprint are deterministic placeholders, not secret
+/// key material or a real DTLS certificate.
 pub fn Agent.new(role: Role, id: u64) -> Agent {
     Agent {
         role,
@@ -341,6 +374,14 @@ pub fn Agent.new(role: Role, id: u64) -> Agent {
         session_version: 2,
         local_ufrag: "u${hex_pad(id, 8)}",
         local_pwd: "p${hex_pad(id, 16)}${hex_pad(id, 16)}",
+        local_fingerprint: ice_dtls_fingerprint(id),
+        ice_role: if role == Role.Offerer { IceRole.Controlling } else { IceRole.Controlled },
+        tie_breaker: ice_tie_breaker(id),
+        next_check_seq: 0,
+        pending_check_tx: .None,
+        peer_reflexive: .None,
+        checks_completed: false,
+        nominated: false,
         local_kind: .None,
         negotiated_local: .None,
         remote: .None,
@@ -394,6 +435,44 @@ pub fn Agent.connection_state(a: Agent) -> ConnectionState {
 /// Whether `close` has run.
 pub fn Agent.is_closed(a: Agent) -> bool {
     a.closed
+}
+
+/// Placeholder DTLS certificate fingerprint advertised in this agent's SDP.
+pub fn Agent.local_fingerprint(a: Agent) -> view str from { a } {
+    a.local_fingerprint
+}
+
+/// Remote description fingerprint, if one has been applied.
+pub fn Agent.remote_fingerprint(a: Agent) -> Option<str> {
+    match a.remote {
+        .Some(remote) => .Some(remote.fingerprint.clone())
+        .None => .None
+    }
+}
+
+/// Current ICE role.
+pub fn Agent.ice_role(a: Agent) -> IceRole {
+    a.ice_role
+}
+
+/// Deterministic ICE tie-breaker.
+pub fn Agent.tie_breaker(a: Agent) -> u64 {
+    a.tie_breaker
+}
+
+/// Whether a valid connectivity check has completed.
+pub fn Agent.ice_checks_completed(a: Agent) -> bool {
+    a.checks_completed
+}
+
+/// Whether the remote controlling agent nominated this pair.
+pub fn Agent.ice_nominated(a: Agent) -> bool {
+    a.nominated
+}
+
+/// Source endpoint observed in a validated success response.
+pub fn Agent.ice_peer_reflexive(a: Agent) -> Option<StunEndpoint> {
+    a.peer_reflexive
 }
 
 /// This agent's placeholder host candidate.
@@ -566,6 +645,147 @@ pub fn Agent.send(mut a: Agent, bytes: [u8]) fails { WebrtcError } {
     a.outbound.push_bytes(bytes)
 }
 
+/// Builds and signs an ICE connectivity-check Binding request.
+///
+/// The request carries USERNAME, PRIORITY, the local role and tie-breaker,
+/// USE-CANDIDATE when controlling, MESSAGE-INTEGRITY, and FINGERPRINT.
+///
+/// # Errors
+/// Returns `WebrtcError.State` without a remote description or after close,
+/// and `WebrtcError.Ice` if encoding fails.
+pub fn Agent.create_ice_check(mut a: Agent) -> Result<Vec<u8>, WebrtcError> {
+    if a.closed || a.remote.is_none() || a.local_kind.is_none() {
+        return .Err(WebrtcError.State)
+    }
+    let .Some(remote) = a.remote else { return .Err(WebrtcError.State) }
+    a.next_check_seq = std.u64.saturating_add(a.next_check_seq, 1)
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(b"ae-webrtc-ice-check")
+    seed.push_bytes(std.bytes.of_str(a.local_ufrag).view_of())
+    seed.push_bytes(std.bytes.of_str(remote.ufrag).view_of())
+    seed.push_u64_be(a.next_check_seq)
+    let digest = std.crypto.sha256(seed.view_of())
+    let tx: [u8; 12] = [0; 12]
+    for i in 0..12 {
+        tx[i] = digest[i]
+    }
+    let username = ice_request_username(a.local_ufrag, remote.ufrag)
+    let use_candidate = a.ice_role == IceRole.Controlling
+    match ice_build_request(
+        tx,
+        username,
+        a.candidate.priority,
+        a.ice_role,
+        a.tie_breaker,
+        use_candidate,
+        a.local_pwd,
+    ) {
+        .Ok(bytes) => {
+            a.pending_check_tx = .Some(tx)
+            .Ok(bytes)
+        }
+        .Err(_) => .Err(WebrtcError.Ice)
+    }
+}
+
+/// Processes one STUN Binding request or response for this agent.
+///
+/// Requests are authenticated with the remote password, checked for role
+/// conflicts (487), and answered with a signed success response carrying
+/// XOR-MAPPED-ADDRESS. Responses must match the pending transaction; a 487
+/// switches role and returns a freshly signed retry request.
+///
+/// # Errors
+/// Returns `WebrtcError.State` when closed or without a remote description,
+/// and `WebrtcError.Ice` for malformed or unauthenticated packets.
+pub fn Agent.handle_ice_packet(
+    mut a: Agent,
+    packet: [u8],
+    source: StunEndpoint,
+) -> Result<IceAction, WebrtcError> {
+    if a.closed || a.remote.is_none() {
+        return .Err(WebrtcError.State)
+    }
+    let remote_ufrag = match a.remote {
+        .Some(remote) => remote.ufrag.clone()
+        .None => return .Err(WebrtcError.State)
+    }
+    let remote_pwd = match a.remote {
+        .Some(remote) => remote.pwd.clone()
+        .None => return .Err(WebrtcError.State)
+    }
+    let key = std.bytes.of_str(remote_pwd)
+    match stun_verify_signed(packet, key.view_of(), true) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(WebrtcError.Ice)
+    }
+    let msg = match stun_decode(packet) {
+        .Ok(value) => value
+        .Err(_) => return .Err(WebrtcError.Ice)
+    }
+    let message_type = msg.message_type()
+    let tx = msg.transaction_id()
+    if message_type == STUN_BINDING_REQUEST {
+        let expected = "${a.local_ufrag}:${remote_ufrag}"
+        let request = match ice_validate_request(packet, expected, key.view_of()) {
+            .Ok(value) => value
+            .Err(_) => return .Err(WebrtcError.Ice)
+        }
+        let decision = ice_resolve_role(a.ice_role, a.tie_breaker, request.role, request.tie_breaker)
+        a.ice_role = decision.role
+        if decision.conflict {
+            let error = match ice_build_error(
+                tx,
+                487,
+                "Role Conflict",
+                .Some(decision.role),
+                a.tie_breaker,
+                a.local_pwd,
+            ) {
+                .Ok(bytes) => bytes
+                .Err(_) => return .Err(WebrtcError.Ice)
+            }
+            return .Ok(IceAction.Send(error))
+        }
+        if request.use_candidate && decision.role == IceRole.Controlled {
+            a.nominated = true
+        }
+        let response = match ice_build_response(tx, source, a.local_pwd) {
+            .Ok(bytes) => bytes
+            .Err(_) => return .Err(WebrtcError.Ice)
+        }
+        a.checks_completed = true
+        return .Ok(IceAction.Send(response))
+    }
+    if message_type == STUN_BINDING_RESPONSE || message_type == STUN_BINDING_ERROR_RESPONSE {
+        if a.pending_check_tx != .Some(tx) {
+            return .Ok(IceAction.Ignored)
+        }
+        let parsed = match ice_validate_response(packet, key.view_of()) {
+            .Ok(value) => value
+            .Err(_) => return .Err(WebrtcError.Ice)
+        }
+        if message_type == STUN_BINDING_ERROR_RESPONSE {
+            let code = parsed.error_code ?? 0
+            a.pending_check_tx = .None
+            if code == 487 {
+                a.ice_role = ice_role_after_conflict(parsed.conflict_role, a.ice_role)
+                let retry = a.create_ice_check()?
+                return .Ok(IceAction.Send(retry))
+            }
+            return .Ok(IceAction.Failed(code))
+        }
+        match parsed.mapped {
+            .Some(endpoint) => a.peer_reflexive = .Some(endpoint)
+            .None => {}
+        }
+        a.pending_check_tx = .None
+        a.checks_completed = true
+        return .Ok(IceAction.Accepted)
+    }
+    .Ok(IceAction.Ignored)
+}
+
 priv fn Agent.description(
     a: Agent,
     kind: DescriptionKind,
@@ -581,6 +801,7 @@ priv fn Agent.description(
     b.push_line("c=IN IP4 0.0.0.0")
     b.push_line("a=ice-ufrag:${a.local_ufrag}")
     b.push_line("a=ice-pwd:${a.local_pwd}")
+    b.push_line("a=fingerprint:sha-256 ${a.local_fingerprint}")
     b.push_line("a=mid:0")
     b.push_line("a=sctp-port:5000")
     b.push_line("a=setup:${setup}")
@@ -653,6 +874,11 @@ priv fn parse_sdp(sdp: str, kind: DescriptionKind) -> RemoteDesc fails { WebrtcE
     let setup_ok = false
     let ufrag: Option<str> = .None
     let pwd: Option<str> = .None
+    let fingerprint: Option<str> = .None
+    let rtcp_mux = false
+    let rtcp_seen = false
+    let bundle_only = false
+    let ice_options_seen = false
     for line in lines {
         if line.is_empty() {
             continue
@@ -769,6 +995,34 @@ priv fn parse_sdp(sdp: str, kind: DescriptionKind) -> RemoteDesc fails { WebrtcE
                 fail WebrtcError.Sdp
             }
             pwd = .Some(value.to_owned())
+        } else if line.starts_with("a=fingerprint:") {
+            let value: view str = line["a=fingerprint:".len()..]
+            if fingerprint.is_some() || !valid_fingerprint(value) {
+                fail WebrtcError.Sdp
+            }
+            fingerprint = .Some(value.to_owned())
+        } else if line.starts_with("a=rtcp-mux") {
+            if line != "a=rtcp-mux" || rtcp_mux {
+                fail WebrtcError.Sdp
+            }
+            rtcp_mux = true
+        } else if line.starts_with("a=rtcp:") {
+            let value: view str = line["a=rtcp:".len()..]
+            if rtcp_seen || !valid_rtcp_attribute(value) {
+                fail WebrtcError.Sdp
+            }
+            rtcp_seen = true
+        } else if line.starts_with("a=bundle-only") {
+            if line != "a=bundle-only" || bundle_only {
+                fail WebrtcError.Sdp
+            }
+            bundle_only = true
+        } else if line.starts_with("a=ice-options:") {
+            let value: view str = line["a=ice-options:".len()..]
+            if ice_options_seen || !valid_ice_options(value) {
+                fail WebrtcError.Sdp
+            }
+            ice_options_seen = true
         } else if line.starts_with("a=") {
             // Other session or media attributes (candidate, fingerprint,
             // ice-options, extmap, rtcp-mux, ...) are ignored here.
@@ -802,7 +1056,88 @@ priv fn parse_sdp(sdp: str, kind: DescriptionKind) -> RemoteDesc fails { WebrtcE
     }
     let .Some(ufrag_value) = ufrag else { fail WebrtcError.Sdp }
     let .Some(pwd_value) = pwd else { fail WebrtcError.Sdp }
-    RemoteDesc { ufrag: ufrag_value, pwd: pwd_value }
+    let .Some(fingerprint_value) = fingerprint else { fail WebrtcError.Sdp }
+    RemoteDesc {
+        ufrag: ufrag_value
+        pwd: pwd_value
+        fingerprint: fingerprint_value
+    }
+}
+
+priv fn valid_fingerprint(value: view str) -> bool {
+    let fields = sdp_fields(value.to_owned())
+    if fields.len() != 2 {
+        return false
+    }
+    let digest_bytes: u64 = if fields[0] == "sha-1" {
+        20
+    } else if fields[0] == "sha-256" {
+        32
+    } else if fields[0] == "sha-384" {
+        48
+    } else if fields[0] == "sha-512" {
+        64
+    } else {
+        return false
+    }
+    let hex = fields[1]
+    if hex.len() != digest_bytes * 3 - 1 {
+        return false
+    }
+    for i in 0..hex.len() {
+        let byte = hex.byte(i)
+        if i % 3 == 2 {
+            if byte != ':' {
+                return false
+            }
+        } else if !is_hex_digit(byte) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_hex_digit(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9')
+        || (byte >= 'a' && byte <= 'f')
+        || (byte >= 'A' && byte <= 'F')
+}
+
+priv fn valid_rtcp_attribute(value: view str) -> bool {
+    let fields = sdp_fields(value.to_owned())
+    if fields.len() != 4 {
+        return false
+    }
+    valid_port(fields[0])
+        && fields[1] == "IN"
+        && (fields[2] == "IP4" || fields[2] == "IP6")
+        && !fields[3].is_empty()
+}
+
+priv fn valid_ice_options(value: view str) -> bool {
+    if value.is_empty() || value.len() > 256 {
+        return false
+    }
+    let tokens = sdp_fields(value.to_owned())
+    if tokens.is_empty() || tokens.len() > 16 {
+        return false
+    }
+    for token in tokens {
+        if token.is_empty() || token.len() > 32 {
+            return false
+        }
+        for i in 0..token.len() {
+            let byte = token.byte(i)
+            let ok = (byte >= 'a' && byte <= 'z')
+                || (byte >= 'A' && byte <= 'Z')
+                || (byte >= '0' && byte <= '9')
+                || byte == '-' || byte == '_'
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
 }
 
 priv fn sdp_fields(value: str) -> Vec<str> {
@@ -1078,4 +1413,129 @@ test "close transitions all states and blocks transport" {
         sdp: ""
     })
     assert answer_closed == .Err(WebrtcError.State)
+}
+
+test "sdp advertises fingerprint and validates multiplexed attributes" {
+    let offerer = Agent.new(Role.Offerer, 21)
+    let offer = offerer.create_offer()?
+    let sdp_text = offer.sdp().to_owned()
+    assert sdp_text.contains("a=fingerprint:sha-256 ")
+    assert sdp_text.contains(offerer.local_fingerprint())
+    let answerer = Agent.new(Role.Answerer, 22)
+    let answer = answerer.create_answer(offer)?
+    assert answer.sdp().contains("a=fingerprint:sha-256 ")
+    assert answerer.remote_fingerprint() == .Some("sha-256 ${offerer.local_fingerprint()}")
+    assert offerer.remote_fingerprint() == .None
+    assert offerer.ice_role() == IceRole.Controlling
+    assert answerer.ice_role() == IceRole.Controlled
+    assert offerer.tie_breaker() != answerer.tie_breaker()
+
+    let augmented = sdp_text.replace(
+        "a=setup:actpass",
+        "a=rtcp-mux\na=rtcp:9 IN IP4 0.0.0.0\na=bundle-only\na=ice-options:trickle\na=setup:actpass",
+    )
+    let answerer2 = Agent.new(Role.Answerer, 23)
+    let parsed = answerer2.create_answer(SessionDescription {
+        kind: DescriptionKind.Offer
+        sdp: augmented
+    })?
+    assert parsed.kind() == DescriptionKind.Answer
+
+    let duplicate_mux = sdp_text.replace("a=setup:actpass", "a=rtcp-mux\na=rtcp-mux\na=setup:actpass")
+    let duplicate_rtcp = sdp_text.replace("a=setup:actpass", "a=rtcp:9 IN IP4 0.0.0.0\na=rtcp:9 IN IP4 0.0.0.0\na=setup:actpass")
+    let bad_rtcp = sdp_text.replace("a=setup:actpass", "a=rtcp:0 IN IP4 0.0.0.0\na=setup:actpass")
+    let bad_options = sdp_text.replace("a=setup:actpass", "a=ice-options:\na=setup:actpass")
+    let bad_fp = sdp_text.replace("a=fingerprint:sha-256 ", "a=fingerprint:sha-256 zz")
+    let missing_fp = sdp_text.replace(
+        "a=fingerprint:sha-256 ${offerer.local_fingerprint()}\n",
+        "",
+    )
+    let invalid_list: [str] = [duplicate_mux, duplicate_rtcp, bad_rtcp, bad_options, bad_fp, missing_fp]
+    for index in 0..invalid_list.len() {
+        let other = Agent.new(Role.Answerer, 30 + index)
+        let result = try other.create_answer(SessionDescription {
+            kind: DescriptionKind.Offer
+            sdp: invalid_list[index].clone()
+        })
+        assert result == .Err(WebrtcError.Sdp)
+    }
+}
+
+test "agent exchanges signed ice checks and resolves role conflict" {
+    let offerer = Agent.new(Role.Offerer, 41)
+    let answerer = Agent.new(Role.Answerer, 42)
+    offerer.tie_breaker = 100
+    answerer.tie_breaker = 50
+    let offer = offerer.create_offer()?
+    let answer = answerer.create_answer(offer)?
+    offerer.accept_answer(answer)?
+    assert offerer.ice_checks_completed() == false
+    assert offerer.create_ice_check().err() == .None
+    let request = offerer.create_ice_check()?
+    let source_b = StunEndpoint { port: 6000, address: .Ipv4([127, 0, 0, 1]) }
+    let answered = answerer.handle_ice_packet(request.view_of(), source_b)?
+    assert answerer.ice_nominated()
+    assert answerer.ice_checks_completed()
+    let response = match answered {
+        .Send(bytes) => bytes
+        _ => { assert false; Vec.new<u8>() }
+    }
+    let source_a = StunEndpoint { port: 5000, address: .Ipv4([127, 0, 0, 1]) }
+    let accepted = offerer.handle_ice_packet(response.view_of(), source_a)?
+    match accepted {
+        .Accepted => {}
+        _ => assert false
+    }
+    assert offerer.ice_checks_completed()
+    match offerer.ice_peer_reflexive() {
+        .Some(endpoint) => assert endpoint == source_b
+        .None => assert false
+    }
+    let request_back = answerer.create_ice_check()?
+    let answered_back = offerer.handle_ice_packet(request_back.view_of(), source_a)?
+    let response_back = match answered_back {
+        .Send(bytes) => bytes
+        _ => { assert false; Vec.new<u8>() }
+    }
+    let accepted_back = answerer.handle_ice_packet(response_back.view_of(), source_b)?
+    match accepted_back {
+        .Accepted => {}
+        _ => assert false
+    }
+
+    let conflicting_offerer = Agent.new(Role.Offerer, 43)
+    let conflicting_answerer = Agent.new(Role.Answerer, 44)
+    conflicting_offerer.tie_breaker = 50
+    conflicting_answerer.tie_breaker = 100
+    conflicting_answerer.ice_role = IceRole.Controlling
+    let conflict_offer = conflicting_offerer.create_offer()?
+    let conflict_answer = conflicting_answerer.create_answer(conflict_offer)?
+    conflicting_offerer.accept_answer(conflict_answer)?
+    let check = conflicting_offerer.create_ice_check()?
+    let conflict_reply = match conflicting_answerer.handle_ice_packet(check.view_of(), source_b)? {
+        .Send(bytes) => bytes
+        _ => { assert false; Vec.new<u8>() }
+    }
+    let retry = match conflicting_offerer.handle_ice_packet(conflict_reply.view_of(), source_a)? {
+        .Send(bytes) => bytes
+        _ => { assert false; Vec.new<u8>() }
+    }
+    assert conflicting_offerer.ice_role() == IceRole.Controlled
+    let retry_answer = match conflicting_answerer.handle_ice_packet(retry.view_of(), source_b)? {
+        .Send(bytes) => bytes
+        _ => { assert false; Vec.new<u8>() }
+    }
+    match conflicting_offerer.handle_ice_packet(retry_answer.view_of(), source_a)? {
+        .Accepted => {}
+        _ => assert false
+    }
+
+    let tampered = request.clone()
+    tampered[20] = tampered[20] ^ 0xFF
+    assert answerer.handle_ice_packet(tampered.view_of(), source_b).err() == .Some(WebrtcError.Ice)
+    let closed = Agent.new(Role.Offerer, 45)
+    closed.close()
+    assert closed.handle_ice_packet(request.view_of(), source_b).err() == .Some(WebrtcError.State)
+    let no_remote = Agent.new(Role.Offerer, 46)
+    assert no_remote.create_ice_check().err() == .Some(WebrtcError.State)
 }
