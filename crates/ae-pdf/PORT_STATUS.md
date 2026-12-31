@@ -43,16 +43,22 @@ extended with image, clipping, shading, and pattern rasterization):
 - Document value support: PDF real numbers (`Value.Real(f64)`) now parse for
   object dictionaries/arrays and page boxes alongside integers, without
   changing existing text extraction behavior.
-- Tests: 53 passing (47 prior tests preserved; 6 new Blood tests cover blend
+- Tests: 64 passing (47 prior tests preserved plus earlier coverage for blend
   modes and ExtGState Form `/SMask`, Separation/DeviceN/Lab images and content
   colors, sampled/calculator shading functions, stroke and uncolored patterns,
-  invisible text mode 3 plus font-width clipping, and Group 4 byte alignment
-  and truncated-row errors). The Rust reference at `80d9660b` carries 12 tests
-  total (`content` 1, `document` 6, `render` 5); `git diff 47e5ce48..80d9660b
-  -- crates/ae-pdf` only touches `src/document.rs`, `src/lib.rs`, and
-  `src/render.rs` (no upstream test files were added in that range), and all
-  12 reference tests are represented in this Blood package. Rust 12 tests vs
-  Blood 53 tests.
+  invisible text mode 3 plus font-width clipping, Group 4 byte alignment and
+  truncated-row errors, and new cases for CMap `/UseCMap` chains, Type 0
+  `/W`/`/DW` widths, ICCBased RGB profile transforms and Indexed palettes over
+  Lab/Separation bases, Type 1 function-based shadings plus calculator
+  loop/string operators, SoftMask `/TR`/`/BC`/image `/G`, DCT `/Decode`
+  inversion, indirect object-stream lengths, uncolored-pattern cell color
+  suppression and TilingType validation, T.6 uncompressed mode, embedded
+  Type 1 encoding parsing, and image SMask `/Matte` un-premultiplication). The
+  Rust reference at `80d9660b` carries 12 tests total (`content` 1,
+  `document` 6, `render` 5); `git diff 47e5ce48..80d9660b -- crates/ae-pdf`
+  only touches `src/document.rs`, `src/lib.rs`, and `src/render.rs` (no
+  upstream test files were added in that range), and all 12 reference tests
+  are represented in this Blood package. Rust 12 tests vs Blood 64 tests.
 
 Implemented beyond the Rust reference crate scope:
 
@@ -69,18 +75,20 @@ Implemented beyond the Rust reference crate scope:
   image decoding so image-specific parameters (`/Width`/`/Height` as CCITT
   `/Columns`/`/Rows`, color space, decode arrays) are applied correctly. DCT
   streams are JPEG-validated and decoded through `ae-codec` into canonical
-  straight RGBA8 pixels. All outputs stay under bounded limits; malformed data
-  maps to typed `PdfError` values.
+  straight RGBA8 pixels; image `/Decode` arrays (1/3 components) and ICCBased
+  RGB matrix profiles are applied to the decoded pixels. All outputs stay
+  under bounded limits; malformed data maps to typed `PdfError` values.
 - `CCITTFaxDecode`/`CCF` Group 3 1-D, Group 3 2-D mixed (T.4 line tags), and
-  Group 4 2-D (T.6 pass/horizontal/vertical modes, EOFB) fax decoding into
-  packed MSB-first 1-bit rows, honoring `/K`, `/Columns`, `/Rows`,
-  `/EndOfLine`, `/EncodedByteAlign` (aligned after rows for both Group 3 and
-  Group 4), `/EndOfBlock`, `/BlackIs1`, and `/DamagedRowsBeforeError`
-  (negative `/K` treated as Group 4). A declared `/Rows` count that is not
-  reached before input ends returns typed `Truncated("ccitt")`. Image decoding
-  defaults `/Columns`/`/Rows` to `/Width`/`/Height` when absent, then converts
-  the 1-bit samples through the image color space, decode handling, and
-  ImageMask stencil path.
+  Group 4 2-D (T.6 pass/horizontal/vertical modes, T.6 uncompressed mode
+  extension `0000001xxx` with `xxx = 111` decoding literal zero-run pels and
+  exit tag, EOFB) fax decoding into packed MSB-first 1-bit rows, honoring
+  `/K`, `/Columns`, `/Rows`, `/EndOfLine`, `/EncodedByteAlign` (aligned after
+  rows for both Group 3 and Group 4), `/EndOfBlock`, `/BlackIs1`, and
+  `/DamagedRowsBeforeError` (negative `/K` treated as Group 4). A declared
+  `/Rows` count that is not reached before input ends returns typed
+  `Truncated("ccitt")`. Image decoding defaults `/Columns`/`/Rows` to
+  `/Width`/`/Height` when absent, then converts the 1-bit samples through the
+  image color space, decode handling, and ImageMask stencil path.
 - Predictors: TIFF predictor 2 (1/2/4/8/16-bit horizontal differencing) and
   PNG predictors 10–15 (None/Sub/Up/Average/Paeth/optimum per-row tags).
 - Content extraction: `Tj`, `TJ`, `'`, `"`, `T*`, `Tf`, and `Do`; Form
@@ -109,7 +117,10 @@ Implemented beyond the Rust reference crate scope:
   from the code space ranges, so variable-length 1–4 byte codes resolve.
   Type0 `/Encoding` supports `/Identity-H`, `/Identity-V`, predefined
   `Uni*-UCS2-*`/`Uni*-UTF16-*` Unicode CMaps (decoded as UTF-16BE), and
-  encoding CMap streams mapping character codes to CIDs. `/CIDToGIDMap`
+  encoding CMap streams mapping character codes to CIDs. CMap streams follow
+  `/UseCMap` chains (stream references recursively, plus Identity-H/V and
+  predefined Unicode CMap names) for both ToUnicode and encoding CMaps, with
+  local entries overriding inherited ones. `/CIDToGIDMap`
   accepts `/Identity` or a validated 2-bytes-per-CID stream; when ToUnicode is
   absent, text extraction falls back to the mapped GID (or CID when the map is
   identity). Simple-font `/Encoding` accepts a name or dictionary (direct or
@@ -123,18 +134,25 @@ Implemented beyond the Rust reference crate scope:
   (including a six-letter subset prefix on `/BaseFont`).
 - Form XObjects are accepted with a `/Matrix`; the renderer applies it to Form
   geometry, while text extraction is content stream order only so the matrix
-  is not applied to any layout.
+  is not applied to any layout. Simple Type 1 fonts without a PDF `/Encoding`
+  (or with only `/Differences`) read the cleartext `/Encoding StandardEncoding`
+  / name / name-array / `dup code /name put` entries of an embedded `/FontFile`
+  program as their built-in base encoding.
 - Indirect `/Length` on an xref stream is resolved from a direct integer
   object at any token boundary (including irregular same-line/comment
   formatting), or from an object stream found by scanning `/Type /ObjStm`
-  containers with a direct length.
+  containers, including containers whose own `/Length` is an indirect
+  direct-integer reference (recursion bounded to 8 levels).
 - Image decoding and rasterization: image XObjects and inline images are
   decoded into straight RGBA8 and composited over the page with the CTM,
   `/Decode` arrays, and clipping. Supported color spaces are DeviceGray,
-  DeviceRGB, DeviceCMYK, Indexed (with palette lookup), CalGray, CalRGB,
+  DeviceRGB, DeviceCMYK, Indexed (palette pre-converted through any supported
+  base, including Lab, Separation, DeviceN, and ICCBased), CalGray, CalRGB,
   Lab (WhitePoint + Range, Bradford-adapted XYZ to sRGB), Separation and
   DeviceN with type 0/2/3/4 tint transforms to Gray/RGB/CMYK/Lab alternates,
-  and ICCBased profiles whose `/N` selects 1/3/4 components. The same color
+  and ICCBased profiles: `/N` selects 1/3/4 components and RGB matrix display
+  profiles are parsed through `ae-codec.parse_icc_profile` and applied to
+  image and content color samples. The same color
   resolution runs for image XObjects, inline images, shadings, and content
   `cs`/`CS` + `sc`/`scn`/`SC`/`SCN` operators. Supported sample depths are
   1/2/4/8/16 bits; unusual crop/Interpolate flags are ignored. ImageMask
@@ -145,87 +163,103 @@ Implemented beyond the Rust reference crate scope:
   clips use the current line width to clip pattern strokes to the stroked
   region. `q`/`Q` save and restore the clip stack with the rest of the
   graphics state. `Tr` modes 4–7 add an approximate text glyph-box clip using
-  the current text and CTM matrices; simple-font `/FirstChar`/`/Widths` and
-  `/FontDescriptor /MissingWidth` drive text advances and clip widths.
-- Shadings: `sh` supports ShadingType 2 (axial) and ShadingType 3 (radial)
-  with `/Extend` clamping, DeviceGray/RGB/CMYK/Indexed/Lab/Separation/DeviceN
-  shadings, and function types 0 (bounded multi-dimensional sampled
-  interpolation), 2 (exponential), 3 (stitching), and 4 (PostScript
-  calculator subset with procedures, arithmetic, stack, comparison, and
-  control operators), sampled into a 256-entry RGB LUT.
+  the current text and CTM matrices; simple-font `/FirstChar`/`/Widths`,
+  `/FontDescriptor /MissingWidth`, and Type 0 `/DW`/`/W` entries drive text
+  advances and clip widths.
+- Shadings: `sh` supports ShadingType 1 (function-based, 33x33 grid sampled
+  with `/Domain` and `/Matrix`), ShadingType 2 (axial), and ShadingType 3
+  (radial) with `/Extend` clamping, DeviceGray/RGB/CMYK/Indexed/Lab/
+  Separation/DeviceN shadings, and function types 0 (bounded multi-dimensional
+  sampled interpolation with `/Order` validated as 1), 2 (exponential),
+  3 (stitching), and 4 (PostScript calculator subset with procedures,
+  arithmetic, stack, comparison, control operators, `for`/`repeat` loops, and
+  string literals with `length`/`get`/`put`/`getinterval`/`putinterval`),
+  sampled into a 256-entry RGB LUT (or the type 1 grid).
 - Patterns: tiling PatternType 1 cells are interpreted once and repeated
   across the fill or stroke path bounding box (bounded by 4096 tiles), with
   cell `/Matrix`, `/BBox` clipping, paint fills/strokes via `scn`/`SCN`, and
   the paint clip attached to each tile; shading PatternType 2 wraps the
   shading with the paint clip. Colored patterns (PaintType 1) use cell
   colors; uncolored patterns (PaintType 2) inherit the color selected through
-  `[/Pattern base]` color spaces and `scn`/`SCN`.
+  `[/Pattern base]` color spaces and `scn`/`SCN` and suppress color-setting
+  operators inside the cell stream. `/TilingType` is validated to 1..3.
 - Transparency: ExtGState `gs` honors `/ca` and `/CA` alpha values, `/BM`
   blend modes (Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge,
   ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation,
-  Color, Luminosity), and `/SMask` Form soft masks with Alpha or Luminosity
-  semantics (Form `/G`, `/BBox`, `/Matrix`, `/Resources`); image `/SMask`
-  gray masks multiply alpha.
+  Color, Luminosity), and `/SMask` soft masks with Alpha or Luminosity
+  semantics (Form `/G` with `/BBox`, `/Matrix`, `/Resources`, or Image `/G`
+  mapped through the current CTM), `/TR` transfer functions sampled into a
+  256-entry table, and `/BC` luminosity backdrops. Image `/SMask` gray masks
+  multiply alpha and an image SMask `/Matte` array un-premultiplies the
+  parent image colors before compositing.
 
 Honest gaps:
 
 - `JPXDecode`, `JBIG2Decode`, `Crypt`, and other filters outside the list
-  above are still `Unsupported("filter")`. `CCITTFaxDecode` T.6 2-D extension
-  codes are fail-closed `Unsupported("ccitt extension")` (uncompressed-mode
-  extension is not decoded); `/DamagedRowsBeforeError` recovery only
-  resynchronizes Group 3 streams with `/EndOfLine` and `/EndOfBlock`; Group 3
-  mixed streams require the T.4 line tag bit after each EOL.
+  above are still `Unsupported("filter")`. `CCITTFaxDecode` T.6 2-D
+  extension selectors other than `xxx = 111` (uncompressed mode) are
+  fail-closed `Unsupported("ccitt extension")`, and 1-D Group 3 uncompressed
+  mode (`000000001111`) is not decoded; `/DamagedRowsBeforeError` recovery
+  only resynchronizes Group 3 streams with `/EndOfLine` and `/EndOfBlock`;
+  Group 3 mixed streams require the T.4 line tag bit after each EOL.
 - DCTDecode consumes `ae-codec`'s canonical straight RGBA8 pixels (with its
   Exif-orientation handling), verifies decoded dimensions against the image
-  dictionary, and ignores image `/Decode` arrays/color-space conversion for
-  DCT data (ae-codec already converts CMYK/YCCK JPEGs). Pixel dimensions come
-  from the JPEG frame and must match `/Width`/`/Height`.
-- Image/color spaces: ICCBased uses `/N` to choose the component count
-  without applying the profile's color transform; Indexed palettes over Lab,
-  Separation, or DeviceN bases are unsupported; Separation/DeviceN tint
-  functions are evaluated per sample with the underlying alternate limited to
-  Gray/RGB/CMYK/Lab (no Pattern alternate).
-- Shading: function type 4 accepts a bounded PostScript calculator subset
-  (arithmetic, stack, comparison, boolean, bitwise, and `if`/`ifelse`
-  procedures; no `for`/`repeat`/string operators); sampled functions reject
-  `Order != 1` implicitly (Order is ignored) and are limited to 1,000,000
-  output samples; no anti-aliasing is applied to shading or image samples.
+  dictionary, applies `/Decode` for 1- and 3-component data and RGB ICCBased
+  matrix profiles, but does not remap `/Decode` for 4-component CMYK JPEGs or
+  reconstruct non-RGB/Indexed JPEG color spaces (ae-codec already converts
+  CMYK/YCCK JPEGs). Pixel dimensions come from the JPEG frame and must match
+  `/Width`/`/Height`.
+- Image/color spaces: ICCBased applies only RGB matrix `mntr`/`spac` profiles
+  through `ae-codec`; N=1/N=4 profiles and LUT/non-matrix profiles fall back
+  to component count without a transform. Indexed palettes are pre-converted
+  through supported bases (including Lab, Separation, DeviceN, ICCBased), so
+  Separation/DeviceN tint alternates remain limited to Gray/RGB/CMYK/Lab (no
+  Pattern alternate).
+- Shading: ShadingTypes 4–7 (mesh shadings) remain `Unsupported("shading")`;
+  function type 4 still lacks a few PostScript operators (e.g. `cvs`, `cvx`,
+  `search`, `anchorsearch`, `token`), sampled functions reject `Order != 1`
+  as typed `Unsupported("function order")` rather than interpolating higher
+  orders, and inputs are limited to 1,000,000 output samples; no
+  anti-aliasing is applied to shading or image samples.
 - Patterns: tiling is expanded into display-list layers at build time and
   bounded to 4096 tiles; pattern cell recursion is bounded by the form depth
-  limit; pattern cell color operators are still honored for uncolored
-  patterns, and `/TilingType` 2/3 refinement is not distinguished. Pattern
-  cell soft masks and outer soft masks are combined by attaching the outer
-  mask to emitted tiles; SoftMask `/TR` transfer functions, `/Matte`, and
-  `/BC` backdrop are ignored, and non-Form `/G` sources are rejected as
-  `Invalid("smask")`.
+  limit; `/TilingType` 1/2/3 are all rasterized with the same vector tiling
+  geometry (device-spacing/no-distortion refinements for types 2/3 are not
+  distinguished). Pattern cell soft masks and outer soft masks are combined
+  by attaching the outer mask to emitted tiles; a soft-mask dictionary
+  `/Matte` is parsed and carried but group masks have no pre-blended matte to
+  remove (image SMask `/Matte` is applied).
 - Clipping is enforced with point-in-polygon tests on flattened clip paths
   (no anti-aliased edges), and stroke clipping uses the round-cap distance
   test of the stroke rasterizer. Text clipping for `Tr` modes 4–7 uses an
   approximate glyph box rather than glyph outlines; simple-font widths are
-  read from `/FirstChar`/`/Widths`/`/MissingWidth`, while Type0 widths use the
-  default 1000-unit advance and do not parse `/W` or `/DW`. `TextRun` carries
-  positioned text only; embedded font programs and glyph outlines are not
-  interpreted.
+  read from `/FirstChar`/`/Widths`/`/MissingWidth`, and Type 0 widths now
+  honor `/DW` and `/W` range/array entries (default 1000). `TextRun` carries
+  positioned text only; embedded font glyph outlines are not interpreted.
 - `images_skipped` remains in `DisplayList` for API compatibility but is 0
   when all encountered images are decoded and rasterized; offsets outside
   path operations are in `DisplayList.layers` rather than `operations`.
 - Named `/Properties` entries that lack `/ActualText` (or resolve to non-bytes)
   are ignored; an unknown property name on `BDC` leaves enclosed text as-is.
-- Type0 CMaps do not follow `/UseCMap` chains or load external/predefined
-  CJK encodings (e.g. `Adobe-GB1` ordering); without `ToUnicode`, CIDs/GIDs
-  are exposed as a deterministic scalar fallback rather than registry
-  Unicode. Embedded CFF/Type1 font programs, glyph outlines, and embedded
-  font `/FontFile` encodings are not interpreted.
+- Type0 CMaps follow `/UseCMap` chains for stream references plus
+  Identity-H/V and predefined Unicode CMap names, but do not load external
+  predefined CJK encodings (e.g. `GBK-EUC-H`, `Adobe-GB1` ordering); without
+  `ToUnicode`, CIDs/GIDs are exposed as a deterministic scalar fallback
+  rather than registry Unicode. Embedded CFF/Type1 font glyph outlines are
+  not interpreted; embedded Type 1 cleartext `/Encoding` names/arrays/`dup`
+  entries are parsed, but encrypted `eexec` Type 1 sections and TrueType
+  `cmap`/`post` tables are not parsed.
 - Simple font built-in defaults use the standard encoding tables
-  (Standard/WinAnsi/Symbol/ZapfDingbats/PDFDocEncoding); `MacExpertEncoding`,
-  full glyph-list names beyond the common `glyph_text` table, and arbitrary
-  embedded Type 1/TrueType built-in encodings are not parsed.
+  (Standard/WinAnsi/Symbol/ZapfDingbats/PDFDocEncoding); `MacExpertEncoding`
+  and full glyph-list names beyond the common `glyph_text` table are not
+  parsed.
 - Form `/Matrix` is accepted and applied by the renderer; text extraction has
   no text layout, so the matrix has no effect there.
 - Indirect `/Length` on an xref stream resolves direct integer objects at any
-  token boundary and compressed integers in object streams whose own
-  `/Length` is a direct integer; an object stream with an indirect
-  `/Length`, or one that requires encrypted decoding, is not resolved.
+  token boundary and compressed integers in object streams, including object
+  streams whose own `/Length` is an indirect direct-integer reference
+  (recursive with an 8-level bound); an object stream that requires
+  encrypted decoding is not resolved.
 - Encryption and linearization are out of scope.
 
 Tests: 53 passing tests covering the original reference cases (updated where
