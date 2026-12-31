@@ -8,7 +8,7 @@ commit `80d9660b`.
 
 | Rust source at `80d9660b` | Blood source | Status |
 |---|---|---|
-| `src/lib.rs` | `lib.blood`, `compat.blood` | Host-less `Embed` retained (live-document sync, CDP DOM bridge, scripts/timers/events/fetch bridge/canvas/a11y) plus `set_url_base` (partitioned Web Storage context + navigation base), `set_document_url_live`, `host_insert_text`, `host_delete_back`, `host_set_selection`, `set_module_loader`, `set_script_loader`/`drain_dynamic_scripts`, `take_pending_navigation`, `history_go`, `tick_detailed` (with `TickReport`), `next_wake_deadline_ms` (timers + pending rAF + CSS animation boundaries), `script_tier`/`set_script_tier`, `eval_js_traced`, `set_storage_runtime`, `storage_context`, `take_storage_events`, `pump_storage_events`, `set_transition_time_ms`, `cssom_state`, `set_document_view` (concrete `RuntimeView`), `set_fetch_handler`, script fetch queue. `compat.blood` installs crate-local idempotent shims over the existing arena realm for `Window` named-property access (Proxy over `globalThis` answering live ids/names), `History`/`Location` navigation + `popstate`, relative `fetch()` resolution, `document.readyState`, and the CSS animation/link lifecycle. `run_document_scripts` sets `document.currentScript`, runs async/deferred classic scripts after immediate scripts, executes module scripts through `Realm.eval_modules`, drains dynamic scripts/links, fires `DOMContentLoaded`/`load`, and marks `readyState` complete. 25 of 26 Rust `lib.rs` tests ported plus the Blood-only `script_fetch_exposes_host_handler_and_queue_bridge` test (26 total); only `set_document_view_loads_external_css_and_invalidates_style_cache` remains blocked (see gaps). |
+| `src/lib.rs` | `lib.blood`, `compat.blood` | Host-less `Embed` retained (live-document sync, CDP DOM bridge, scripts/timers/events/fetch bridge/canvas/a11y) plus `set_url_base` (partitioned Web Storage context + navigation base), `set_document_url_live`, `host_insert_text`, `host_delete_back`, `host_set_selection`, `set_module_loader`, `set_script_loader`/`drain_dynamic_scripts`, `take_pending_navigation`, `history_go`, `tick_detailed` (with `TickReport`), `next_wake_deadline_ms` (timers + pending rAF + CSS animation boundaries), `script_tier`/`set_script_tier`, `eval_js_traced`, `set_storage_runtime`, `storage_context`, `take_storage_events`, `pump_storage_events`, `set_transition_time_ms`, `cssom_state`, `set_document_view` (concrete `RuntimeView`, installs filesystem view external CSS), `request_interrupt`/`clear_interrupt`/`interrupt_requested`, `set_fetch_handler`, script fetch queue. `compat.blood` installs crate-local idempotent shims over the existing arena realm for `Window` named-property access (Proxy over `globalThis` answering live ids/names), `History`/`Location` navigation + `popstate`, relative `fetch()` resolution, `document.readyState`, and the CSS animation/link lifecycle. `run_document_scripts` sets `document.currentScript`, runs async/deferred classic scripts after immediate scripts, executes module scripts through `Realm.eval_modules`, drains dynamic scripts/links, fires `DOMContentLoaded`/`load`, and marks `readyState` complete. All 26 Rust `lib.rs` tests ported including `set_document_view_loads_external_css_and_invalidates_style_cache`, plus Blood-only `script_fetch_exposes_host_handler_and_queue_bridge` and `embed_interrupt_latch_stops_eval_and_clears` tests (28 total). `Host.tick` emits `PageEvent.LocationRequested` for script navigation. |
 | `src/json.rs` | `json.blood` | Complete: no-depth-cap RFC 8259 reader, string writer, stringifier; both unit tests ported. |
 | `src/host/ids.rs` | `host.blood` | Complete: generation handles (`PartitionHandle`, `ViewHandle`, `SurfaceGeneration`, command/navigation/prompt/download/frame/task/layout/presentation ids), `StorageScope`, `StorageKey`, storage-key namespacing. |
 | `src/host/error.rs` | `host.blood` | Complete: `HostError`, `FrameReject`, `SurfaceReject`, `InputReject`, predicates (`is_revoked`, `is_stale`, `needs_recovery`, `is_history_exhausted`, `is_frame_reject`, labels) and show text. |
@@ -20,10 +20,10 @@ commit `80d9660b`.
 | `src/host/frames.rs` | `host.blood` | Complete validation/coalescing/lease table: `DamageRect`, `PixelFormat`, `FrameDesc`, `FrameRequest`, `FrameLease` (shared consumer count via `std.hot` box, linear move release), `FrameRecord`, `FrameTable` (document/surface/sequence/extent/stride/length/damage/format/swapchain/fence validation, in-flight bound, damage accumulation, epoch releases). Blood adaptation: `FrameDesc` stores byte length only (producer bytes are never copied). |
 | `src/host/view.rs` + `src/host/mod.rs` | `host_runtime.blood` | Ported contract runtime over `Embed`: `HostConfig`, `TickOutcome`, `EventBus`, partitions (names/scope/destroy), views (create/replace/destroy/live/generation/health/owner/recover), renderer attach/detach/loss, surfaces, navigation command/event flow (started/same_document/committed/terminal, script run gating, history/reload), frame submit/present/release/retire, input (pointer/text/key/shortcuts/IME/focus/selection), pointer capture, prompts/downloads, diagnostics/events/drain, shutdown, thread affinity. `Host.tick` now drives `Embed.tick_detailed` and reports `ran_callbacks`. |
 | `src/navigation.rs` | `navigation.blood` | Complete: redaction, `NavigationMethod`, typed `NavigationFailure`/category/kinds, `NavigationCoordinator`, single-winner commit/fail/paint, history traversal, retry consent/plans, traces, error hooks; all 6 unit tests ported. Blood adaptation: owned hook payloads and generic `NavigationErrorHook`. |
-| `src/sdk.rs` | `sdk.blood` | Ported `AppearanceConfig`, `PartitionSpec.profile_dir`/`quota_bytes`, `persistent_at`, `with_quota`, `Engine.open_partition` (opens persistent profile directories, restoring the durable `localStorage` snapshot), `StoragePartition` appearance/storage runtime/process-info/sync, `create_view` installs the partition storage runtime, expanded `ViewDelegate` hooks (`on_url_reputation`, `on_permission_request`, `on_auth_challenge`, `on_download`, `on_new_window`, `on_context_menu`, `on_find_result`), `WebView.new`, `set_fetch_handler`, `set_module_loader`, `tick_detailed` (now returns `TickReport`), `next_wake_deadline_ms`, `set_transition_time_ms`, `take_storage_events`, `pump_storage_events`, reputation gating in `navigate_html`, URL-base install. All named Rust sdk tests are ported (engine/partition/view/navigation/headless/agent/delegate/importmap+deferred-module adapted to `window.location`, T246's three JS `localStorage` persistence tests, and T257's `indexed_db_spans_tabs_upgrades_and_survives_restart` plus `tab_local_storage_survives_storage_process_sigkill_without_losing_tab`); Blood adds adapted/replacement tests (`open_partition` persistent-profile open, next-wake/module loader, partition storage-runtime/event dispatch, persistent storage snapshot, and `set_storage_runtime` context close) for 17 total. |
+| `src/sdk.rs` | `sdk.blood` | Ported `AppearanceConfig`, `PartitionSpec.profile_dir`/`quota_bytes`, `persistent_at`, `with_quota`, `Engine.open_partition` (opens persistent profile directories, restoring the durable `localStorage` snapshot) and `Engine.open_partition_os_process` (real forked OS child over `storage_bridge.c` POSIX process bridge), `StoragePartition` appearance/storage runtime/process-info/sync, `simulate_storage_process_sigkill` dispatching real child SIGKILL/reap/refork for OS-backed partitions, `create_view` installs the partition storage runtime, expanded `ViewDelegate` hooks (`on_url_reputation`, `on_permission_request`, `on_auth_challenge`, `on_download`, `on_new_window`, `on_context_menu`, `on_find_result`), `WebView.new`, `set_fetch_handler`, `set_module_loader`, `tick_detailed` (now returns `TickReport`), `next_wake_deadline_ms`, `set_transition_time_ms`, `take_storage_events`, `pump_storage_events`, reputation gating in `navigate_html`, URL-base install. All named Rust sdk tests are ported (engine/partition/view/navigation/headless/agent/delegate/importmap+deferred-module adapted to `window.location`, T246's three JS `localStorage` persistence tests, and T257's `indexed_db_spans_tabs_upgrades_and_survives_restart` plus `tab_local_storage_survives_storage_process_sigkill_without_losing_tab`); Blood adds adapted/replacement tests (`open_partition` persistent-profile open, next-wake/module loader, partition storage-runtime/event dispatch, persistent storage snapshot, and `set_storage_runtime` context close) plus T268's `open_partition_os_process_forks_real_child_and_persists_across_sigkill` (real OS PID, SIGKILL restart, durable reopen) for 18 total. |
 | `src/database_thread.rs` | `database_thread.blood` | Ported `DatabaseLink` trait, `DatabaseThread`, page batching/polling backoff, generation-loss `Event::Lost`, failure synthesis, `awaiting`, and all 3 upstream unit tests. Blood adaptation: no dedicated `ae-idb-io` thread or `mpsc`; queued batches drain synchronously on `receive`/`flush` (explicit `flush` replaces `Drop` join). |
 | `src/storage_client.rs` | `storage_client.blood` | Ported storage protocol surface over in-process `ae.storage.StorageService`/`DurableStore`: `StorageScope`, UTF-16 LE codecs, `ClientToStorage` -> `StorageToClient` dispatch for `OpenBucket`/`Get`/`Put`/`Delete`/`CommitWriteSet` (strict sync)/`Scan` with credit continuation/`GetQuota`/`Persist`/`Credit`/`Idb` (`idb_step`), `idb_exchange` over `StorageService.idb`, error-code mapping, and `storage_process_binary` lookup. 3 tests cover durable reopen/persist/quota, scan credit + delete, and IDB batch open. |
-| `src/brokered.rs` | `brokered.blood` | Ported broker view-key binding, encoded batch exchange (`DatabaseThread`-compatible generation/batches shape), typed `commands` with failure synthesis, in-memory/durable profile open, and `runtime_for` returning an in-memory runtime. 2 tests cover cross-view IDB open/transaction/request events and unknown-view failure reporting. |
+| `src/brokered.rs` | `brokered.blood` | Ported broker view-key binding, encoded batch exchange (`DatabaseThread`-compatible generation/batches shape), typed `commands` with failure synthesis, in-memory/durable profile open, and `runtime_for` installing a per-view `DatabaseTransport` through `route_databases` (broker events delivered into it, `view_transport` accessor). 3 tests cover cross-view IDB open/transaction/request events, unknown-view failure reporting, and per-view transport routing. |
 | `tests/host_contract.rs` | `host_tests.blood` | All 47 upstream contract tests ported and passing (including contract 3 swapchain/fence/zero-copy/exact-once release, adapted from 10,000 iterations to 100 for Blood test runtime while preserving every assertion category). |
 | `examples/host_consumer.rs` | not ported | Examples are not part of the Blood package layout; the same flow is exercised by `host_tests.blood`. |
 
@@ -33,20 +33,23 @@ commit `80d9660b`.
   `navigation.rs` 6, `sdk.rs` 13, `database_thread.rs` 3,
   `tests/host_contract.rs` 47. Rust `ae-embed-ffi` has 8 tests in
   `tests/abi.rs`.
-- Blood now: 106 local `ae-embed` tests (all passing):
-  - `host_tests.blood`: 47 / 47 host-contract parity
+- Blood now: 111 local `ae-embed` tests (all passing):
+  - `host_tests.blood`: 48 (47 / 47 host-contract parity plus T268
+    `tick_emits_location_requested_for_script_navigation`)
   - `navigation.blood`: 6 / 6
   - `host.blood`/`host_runtime.blood`: covered through the 47 host tests
-  - `sdk.blood`: 17 (all named upstream sdk tests including the three T246
-    `localStorage` persistence tests and both T257 persistence tests, plus 4
-    adapted/replacement tests and `set_storage_runtime` context close)
-  - `lib.blood`: 26 (25 upstream + 1 Blood-only script-fetch test; all 13
-    previously blocked tick-detailed/CSS-animation/SPA/dynamic-link/
-    history_go/pending-navigation/script-tier tests now ported)
+  - `sdk.blood`: 18 (all named upstream sdk tests including the three T246
+    `localStorage` persistence tests, both T257 persistence tests, plus 5
+    adapted/replacement tests, `set_storage_runtime` context close, and the
+    T268 real-OS-child test)
+  - `lib.blood`: 28 (all 26 upstream + Blood-only script-fetch and interrupt
+    latch tests; all tick-detailed/CSS-animation/SPA/dynamic-link/
+    history_go/pending-navigation/script-tier/external-CSS tests ported)
   - `json.blood`: 2 / 2
   - `database_thread.blood`: 3 / 3 upstream
   - `storage_client.blood`: 3 (local storage + durable reopen + IDB)
-  - `brokered.blood`: 2 (real IdbServer cross-view flow + failure path)
+  - `brokered.blood`: 3 (real IdbServer cross-view flow, failure path, per-view
+    route_databases transport)
 - Blood `ae-embed-ffi`: 17 local tests (all passing; 14 prior plus
   `contract_version_matches_the_host_contract`,
   `host_roundtrip_drives_the_contract_from_c`, and
@@ -73,22 +76,27 @@ commit `80d9660b`.
 - **No `ABI_VERSION` bump.** `ABI_VERSION` stays `1` because `ae-embed-ffi`,
   `bindings`, and `ae-shell` tests pin `1` and the C ABI symbols were not
   extended; `host.CONTRACT_VERSION` is `3` as upstream.
-- **Storage (T257).** `StoragePartition.storage_runtime` remains a
+- **Storage (T257/T268).** `StoragePartition.storage_runtime` remains a
   `WebStorageRuntime`; persistent partitions wrap it with
   `ae.runtime.LocalStorageBackend.with_process` + `WebStorageRuntime.from_backend`
-  and run a dedicated storage-worker OS thread (`storage_process.blood`) that
-  owns the durable `ae.storage.StorageService` profile under
-  `profile_dir/ae-profile` and writes the serialized `localStorage`/shared-`IndexedDB`
+  and own the durable `ae.storage.StorageService` profile under
+  `profile_dir/ae-profile`, writing the serialized `localStorage`/shared-`IndexedDB`
   snapshot through a real `StorageService` bucket on every committed mutation.
-  `storage_process_pid`/`storage_process_restarts` report the deterministic
-  worker PID (kernel `StorageProcessClient` hash model) and restart count;
-  `StoragePartition.simulate_storage_process_sigkill` stops and joins the
-  worker without a tab teardown path and restarts it against the same durable
-  profile. `Engine.open_partition` restores the durable snapshot on reopen
-  (falling back to the legacy `ae-local-storage.bin` snapshot for older
-  profiles). `sync_storage` flushes the worker and still writes the legacy
-  snapshot file. The storage client/broker adapters open real durable
-  `StorageService` profile directories directly when called.
+  `Engine.open_partition` runs the thread-backed model PID fallback so
+  embedders without POSIX FFI authority keep the same pure API; Blood's effect
+  system requires dependents of an FFI package to grant `allow_ffi` and keeps
+  FFI effects out of the `ae-js-vm` Web Storage callback boundary.
+  `Engine.open_partition_os_process` (needs `StoragePosixFfi`) forks a real OS
+  child via `storage_bridge.c` (socketpair/fork/kill/wait), gives the partition
+  a real OS PID, and `StoragePartition.simulate_storage_process_sigkill`
+  dispatches to real SIGKILL/reap/refork for OS-backed partitions (real new
+  PID, restart count +1, durable profile preserved). Both variants share the
+  snapshot protocol and pure worker relay. `sync_storage` flushes the worker
+  and still writes the legacy snapshot file. The storage client/broker
+  adapters open real durable `StorageService` profile directories directly when
+  called; `BrokeredDatabases.runtime_for` now installs a per-view
+  `DatabaseTransport` through `route_databases` and delivers broker events
+  into it.
 - **Shared IndexedDB (T257).** `ae-js-vm`'s IndexedDB JS layer now has an
   embedder-enabled shared mode (`__ae_idb_shared_enabled`/`__ae_idb_client` set
   by `Embed.set_url_base`): databases, connections, and pending versionchange
@@ -147,6 +155,10 @@ commit `80d9660b`.
 
 ## Verification
 
+- T268 `blood test crates/ae-embed crates/ae-kernel crates/ae-storage crates/ae-storage-kv --timeout 180`
+  — 289 picked / 289 passed / 0 failed / 2 skipped; `blood check` — ok;
+  `blood lint crates/ae-embed crates/ae-embed-ffi` — exit 0, 0 warnings / 0
+  errors (advice-only notes remain).
 - T257 `blood test crates/ae-embed --timeout 180` — 106 picked / 106 passed /
   0 failed / 0 skipped; `blood test crates/ae-embed crates/ae-storage crates/ae-storage-kv crates/ae-js-vm --timeout 180`
   — 507 picked / 507 passed / 0 failed / 2 skipped; `blood check` — ok.
@@ -160,16 +172,21 @@ commit `80d9660b`.
 
 ## Remaining gaps (honest)
 
-1. **Storage process is an in-process worker model, not an OS-sandboxed binary.**
-   `storage_process.blood` runs the durable `StorageService` in a dedicated OS
-   thread with a deterministic model PID/restart counter matching the kernel
-   `StorageProcessClient` surface; there is still no `ae-storage-proc`
-   executable, seccomp/Landlock sandbox, inherited descriptor channel, or real
-   OS `kill -9` to an external process. `StoragePartition.simulate_storage_process_sigkill`
-   models the SIGKILL/restart semantics (worker stop/join, restart count, new
-   PID, committed data preserved and durable across profile reopen) honestly.
-   `sync_storage` still mirrors the durable snapshot to the legacy
-   `ae-local-storage.bin` file.
+1. **Default storage process fallback vs opt-in OS child.**
+   `Engine.open_partition` still uses the dedicated-thread worker with the
+   deterministic model PID/restart counter because Blood requires `allow_ffi`
+   on dependents for an FFI-capable package and the `ae-js-vm` Web Storage
+   host callbacks are pure. `Engine.open_partition_os_process` provides the
+   real forked OS child (real OS PID, SIGKILL/reap/refork, durable
+   `profile_dir/ae-profile`) for callers that can provide `StoragePosixFfi`;
+   `ae-embed-ffi` now grants `allow_ffi: true` for its `ae-embed` dependency so
+   the package's tests can provide the bridge. There is still no separate
+   `ae-storage-proc` executable, seccomp/Landlock sandbox, or kernel
+   `StorageProcessClient` descriptor channel in the embed child path (the
+   child runs its own `StorageService` profile). The default thread model's
+   `simulate_storage_process_sigkill` still models kill/restart; `sync_storage`
+   still mirrors the durable snapshot to the legacy `ae-local-storage.bin`
+   file.
 2. **`ae-runtime` Web Storage backend/route gaps.** T257 adds
    `LocalStorageBackend` (`memory`, `from_partition`, `with_process`,
    `total_quota`/`total_usage`/`sync_all`/`process_info`), `WebStorageRuntime.from_backend`,
@@ -182,8 +199,12 @@ commit `80d9660b`.
    `Box<dyn LocalStorageBackend>`, and per-write durable persistence is invoked
    by the `ae-embed` JS storage bridge after each mutation rather than by the
    runtime's direct native `WebStorage.set/remove/clear` path.
-   `BrokeredDatabases.runtime_for` cannot install the per-view database
-   transport yet.
+   `BrokeredDatabases.runtime_for` now installs a per-view
+   `DatabaseTransport` through `route_databases`; `database_send` records
+   awaiting/sent commands and broker `commands`/`exchange` events are queued
+   into the transport for `database_receive`, but the transport queue has no
+   callback into the broker, so a host must still call the broker exchange for
+   commands sent through `runtime.database_send`.
 3. **Shared IndexedDB adapter limitations.** The T257 shared IndexedDB mode
    coordinates tabs and durability through per-origin durable Web Storage keys
    and the embedding poll rather than routing JS commands to the native
@@ -200,16 +221,17 @@ commit `80d9660b`.
    composing through `DatabaseThread`. `storage_client` supports the
    `LocalStorage` store kind and inline values only (blob pipes/other store
    kinds return `InvalidArgument`).
-5. **Remaining `lib.rs`/SDK gaps.** `set_document_view_loads_external_css_and_invalidates_style_cache`
-   is the only unported Rust `lib.rs` test: Blood's `FileDocumentView` uses a
-   `NoLoader` in its `styles_with_cssom` path (so external CSS is never read
-   from `FileLoader`) and `Embed` does not bind `ae-runtime`'s synchronous
-   layout handler (`WindowProxy.install_layout_glue` is a `WindowProxy`
-   method), so `getComputedStyle(...).width` cannot reflect an external
-   stylesheet. `dom_mutation_epoch` has no public arena hook (fingerprint
-   approximation used inside `tick_detailed`), `interrupt_handle`/
-   `request_interrupt`/`clear_interrupt` have no VM safepoint interrupt
-   surface, and `Host.tick` still does not emit `PageEvent.LocationRequested`.
+5. **Remaining `lib.rs`/SDK gaps.** All 26 Rust `lib.rs` tests are ported;
+   `Embed.set_document_view` now reads filesystem view external stylesheets via
+   `FileLoader` and installs them as inline styles before CSSOM queries (the
+   `FileDocumentView` trait path itself still uses `NoLoader` because the
+   pure trait cannot carry `std.sys.Fs`). `Embed.request_interrupt`/
+   `clear_interrupt`/`interrupt_requested` drive the VM safepoint latch, but
+   there is no `interrupt_handle` shared atomic/watchdog hook exposed on
+   `Embed` (`Realm.set_interrupt_hook` is not surfaced). `dom_mutation_epoch`
+   still has no public arena hook (fingerprint approximation used inside
+   `tick_detailed`), while `Host.tick` now emits `PageEvent.LocationRequested`
+   for script navigation. The ABI_VERSION/header pin gap remains item 7.
 6. **Shim limitations (crate-local parity, not native VM support).** The
    `Window` named-properties Proxy treats any own property holding a DOM
    element as an auto-installed named property (so a script deliberately
@@ -235,14 +257,18 @@ commit `80d9660b`.
    and `aux_engine_host_roundtrip` with tests, but the C header does not yet
    declare them or `AUX_ENGINE_CONTRACT_VERSION`/`AUX_ENGINE_CONTRACT_ERROR`.
 
-## T262 storage process note
+## T262/T268 storage process note
 
-- No `ae-embed` code changes were required in T262. The kernel
-  `StorageProcessClient` now spawns, SIGKILLs, reaps, and restarts a real
-  forked OS storage child (real pid, durable profile), while
-  `ae-embed/storage_process.blood` remains the dedicated-thread worker model
-  documented above because its persistence hook runs inside `ae-js-vm` Web
-  Storage host callbacks where adding an FFI service need would propagate
-  through the VM callback boundary. `StoragePartition.simulate_storage_process_sigkill`
-  therefore still models SIGKILL/restart for the embed thread worker.
-- Blood `ae-embed` remains 106 active tests vs Rust 97; all 106 pass.
+- T262 made the kernel `StorageProcessClient` spawn, SIGKILL, reap, and
+  restart a real forked OS storage child (real pid, durable profile).
+- T268 adds the `ae-embed` real-OS-child path
+  (`Engine.open_partition_os_process` over `storage_bridge.c`), real SIGKILL
+  dispatch for OS-backed partitions, keeps the thread-backed model fallback for
+  `Engine.open_partition`, installs per-view database transports in
+  `BrokeredDatabases.runtime_for`, ports the external-CSS `lib.rs` test, adds
+  interrupt-latch APIs/tests, and emits `PageEvent.LocationRequested` from
+  `Host.tick`. `ae-embed-ffi/package.blood` adds `allow_ffi: true` on its
+  `ae-embed` dependency to grant the package FFI capability under Blood's
+  workspace rules.
+- Blood `ae-embed` now has 111 active tests vs Rust 97 (14 adapted/Blood-only
+  tests more than Rust; `ae-embed-ffi` has 17 separate tests); all 111 pass.
