@@ -420,3 +420,14 @@ lower-resolution fallback.
 ## T254 typed ComputedStyle migration
 Shell/headless style construction/access migrated to typed `ComputedStyle`
 fields; full shell-headless suite passes after merge.
+
+## T256 final SVG blocker closure
+All 5 remaining SVG blocker tests now pass: bounded nested effects/masks budget,
+device-scale filter rasterization through shell render options/paint lowering,
+tiled/clipped 600k-px dash surface lowering, shared reference output budget with
+combined draw surfaces, and separable/adaptive lower-resolution feConvolveMatrix.
+Also removed superlinear DOM/style/render hot paths exposed by large SVG
+documents (DOM index growth, layout handle pruning, import/export loops, SVG
+bounds/arena clones, style bloom ancestor walk, static large SVG-only fast path).
+`svg_delta_tests.blood` has 0 skipped; shell-headless 312 passed / 3 skipped
+(golden, phase_trace HTTP, r01 10k) and all 79 SVG tests pass.
