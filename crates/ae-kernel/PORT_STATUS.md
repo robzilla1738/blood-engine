@@ -65,13 +65,29 @@ on top of the v6 generated protocol.
   acceptance integration rejecting stale view/navigation/sequence frames
   (`RingError.Stale`). Ports the renderer `only_a_closing_view_gives_up_its_ring`
   ring retention behaviour on the kernel side.
-- 32 tests total (assign 2, frame 2, history 3, partition 1, session 1,
+- `storage_proc.blood`: kernel-scoped `StorageScopeHeader` envelope
+  (validated four-tuple fields, `encode_envelope`/`decode_envelope`,
+  `bucket_key`), `StorageServer` in-memory/durable constructors over the real
+  `ae-storage.StorageService`, full typed `ClientToStorage` dispatch
+  (OpenBucket/Get/Put/CommitWriteSet/Delete/Scan/GetQuota/Persist/Credit/Idb),
+  bounded reply handle table framing, bounded scan credit and error detail,
+  typed `StorageError` → `StorageErrorCode` mapping, `idb` batch decode →
+  `StorageService.idb_step` → `idb_wire.encode_events_within` splitting with
+  per-page unsent backlog and `idb_has_events`/`more`, plus the `ae-ipc`
+  `RendererChannel` request loop and `StorageProcessClient` (`from_channel`,
+  `send_request`, `recv_reply`, `call`, `idb_step`, `idb_exchange`, `close`).
+  Three cross-crate tests drive real `ae.ipc.channel_pair()` sockets (scope
+  envelope/bounds/out-of-band handle rejection, scoped Web Storage/quota/scan
+  credit/error mapping, IndexedDB batches over a threaded channel server
+  including multi-batch backlog draining and oversized-batch rejection without
+  restart).
+- 35 tests total (assign 2, frame 2, history 3, partition 1, session 1,
   kernel security 5, view 1, inbound 3, bulk 5, trace 2, browser 1, decoder 4,
-  ring 2).
+  ring 2, storage channel 3).
 
 ## Verification
 
-`blood check crates/ae-kernel`, `blood test crates/ae-kernel` (32/32),
+`blood check crates/ae-kernel`, `blood test crates/ae-kernel` (35/35),
 `blood lint crates/ae-kernel` (0 errors/warnings; existing baseline advice only),
 workspace `blood check`.
 
@@ -101,9 +117,19 @@ on unported SHM mapping, descriptor passing, async spare workers, and the
 - `DecoderService` runs an in-process decoder model with the real codecs, the
   modelled `Ready` sandbox handshake, and the frozen wire codecs/crash
   counters; there is no OS-sandboxed `ae-decoder` child, kernel-allocated
-  POSIX SHM ring mapping, or `SCM_RIGHTS` descriptor transport. `ae-gpu-proc`/`ae-storage-proc` services,
-  GPU surface contract 3, IOSurface/MTLSharedEvent, IndexedDB broker, and
-  storage process/session plumbing remain absent.
+  POSIX SHM ring mapping, or `SCM_RIGHTS` descriptor transport. `ae-gpu-proc`
+  services, GPU surface contract 3, IOSurface/MTLSharedEvent, and IndexedDB
+  broker (`DatabaseBroker`/`BrokerClient` renderer socket routing and
+  view→bucket binding) remain absent.
+- **Storage process.** `storage_proc.blood` now supplies the kernel-scoped
+  `ClientToStorage`/`StorageToClient` channel server/client and in-process
+  `StorageService` wiring, but there is no OS-sandboxed `ae-storage-proc`
+  child binary, `SandboxProfile::Storage` self-test/startup, `SCM_RIGHTS` blob
+  pipe transfer, or SIGKILL/EOF child restart supervisor. `StorageProcessClient`
+  therefore has no `restart_count`/`child_pid`/`spawn`/`shutdown` OS child
+  surface; callers pass an already-connected channel. Request/response is
+  synchronous over one channel; there is no concurrent renderer socket thread
+  pool (`idb_broker.blood`).
 - Frame rendering goes through the deterministic in-process `ae-page`/
   `ae-runtime` model (including brokered font materialization); it does not
   route `CreateView`/`LoadDocument`/`LoadDocumentShm`/`Eval`/`Tick`/`AttachFonts`
@@ -121,7 +147,9 @@ on unported SHM mapping, descriptor passing, async spare workers, and the
   `run_socket_renderer_worker`: the worker answers only lifecycle messages, so
   the page tests use the in-process frame model rather than child IPC.
 - `kernel-demo`, `gpu_surface_harness`, `renderer_interrupt`,
-  `storage_process`, and peer integration tests are not ported.
+  `storage_process` binary, and peer integration tests are not ported;
+  `storage_proc_tests.blood` covers the framing/IDB/credit/error behaviors
+  without a child process.
 - `RendererHandle` still exposes only lifecycle `assign_site`/`ping`/`shutdown`;
   it has no page-command send/attach-ring/attach-font/database-broker methods
   or reply demux yet.
