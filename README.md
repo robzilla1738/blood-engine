@@ -440,7 +440,8 @@ gaps are:
   real POSIX SHM/memfd/seals/SCM_RIGHTS/process primitives), `ae-kernel`
   (uses `ae-ipc`'s `posix_bridge.c` for the forked/supervised storage child),
   `ae-embed`
-  (`storage_bridge.c`, 136 lines; opt-in real OS storage child), `ae-net`
+  (uses `ae-ipc`'s `posix_bridge.c` for the opt-in real OS storage child),
+  `ae-net`
   (`keychain_bridge.c`, 683 lines; isolated-keychain probe only), `ae-text`
   (`coretext_bridge.c`, 365 lines; T209 hidden UI fonts), and `ae-embed-ffi`
   C ABI (`out_len` is `*mut u64`; T224 adds `aux_engine_contract_version`/

@@ -297,8 +297,8 @@ Several have honest limits that do not reduce port scope but matter for users:
   (`appkit_bridge.c` 1,175 lines, `sandbox_bridge.c` 1,185 lines,
   `metal_bridge.c` 2,462 lines, `vulkan_bridge.c` 2,302 lines,
   `keychain_bridge.c` 683 lines, `coretext_bridge.c` 365 lines,
-  `posix_bridge.c` 1,300 lines (shared by `ae-ipc`/`ae-kernel`),
-  `storage_bridge.c` 136 lines). See [SECURITY.md](SECURITY.md).
+  `posix_bridge.c` 1,300 lines (shared by `ae-ipc`/`ae-kernel`/`ae-embed`)).
+  See [SECURITY.md](SECURITY.md).
 
 ## How status is tracked
 
