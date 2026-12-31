@@ -27,7 +27,7 @@ implemented semantics are exposed from namespace `ae.js.vm`.
 | `exec/timers.rs` | `exec/timers.blood` | `TimerOutcome`, pump limit, delay conversions ported; timer queue + `Realm.run_due_timers`/`next_timer_deadline` implemented in `exec.blood` |
 | `exec/dom_event.rs` | `exec/dom_event.blood` | `HostMouseEvent` and type-name mapping ported; DOM event dispatch (`Event`, subclasses, capture/bubble, trusted host events) implemented in `exec/dom_events.blood` and `Realm.dom_fire_host_event`/`dom_fire_host_mouse_event` |
 | DOM platform wrappers (`exec/dom_*.rs`, `exec/css_style.rs`, `exec/custom_elements.rs`, `exec/dom_nodes_interfaces.rs`) | `exec/dom_state.blood`, `dom_api.blood`, `dom_selectors.blood`, `dom_events.blood`, `dom_css.blood`, `dom_ranges.blood`, `dom_canvas.blood`, `dom_dispatch.blood` | Arena-owned DOM tree plus script wrappers installed by `Interp.install_dom_platform`: Node/Document/Element/Text/Comment/DocumentFragment/DocumentType/Attr/ShadowRoot, selectors, MutationObserver microtasks, events, form controls/validation, `FormData`/`requestSubmit`/`formdata` events, ARIA string and element-reference reflection on `Element`/`ElementInternals`, CSSStyleDeclaration/StyleSheetList/CSSStyleSheet/CSSRule, Range/Selection, canvas 2D pixels + `CanvasRenderingContext2D`, DOMParser/XMLSerializer, FileReader shell, customElements registry with scripted `new` construction, definition upgrades, `observedAttributes` and connected/disconnected/attributeChanged callbacks, `DOMRectReadOnly`/`DOMRect` constructors/fromRect/accessors/toJSON and branded `getBoundingClientRect()`, `NodeFilter`/`TreeWalker`/`NodeIterator` wrappers, named window properties, synchronous layout/hit-test/style/font hook reads via `Realm.set_layout_handler`, and snapshot sync hooks. Covered by 13 `dom_tests.blood` tests, runtime `dom_sync_tests.blood`, and T96 follow-up DOM tests |
-| `exec/jit/mod.rs` | `exec/jit.blood` | `OsrConfig`, `Unsupported`, `DeoptReason`, report/record types, `LoopCompiler`/`LoopRequest`/`LoopCompile`, `JitState` ported; Blood has no trait objects, so executable compiler hooks are recorded but loops remain interpreted |
+| `exec/jit/mod.rs` | `exec/jit.blood`, `exec/jit_loop.blood`, `exec/jit_region.blood` | `OsrConfig`, `Unsupported`, `DeoptReason`, report/record types, `LoopCompiler`/`LoopRequest`/`LoopCompile`, `JitState`, executable loop-OSR entry (`Input`/`Output`/`ExitTest`/`CompiledLoop`/`Engine`), guarded-region plans/guards/safepoints (`ValueSource`/`Guard`/`LeafResult`/`SnapshotSlot`/`Tier1Region`/`BailoutReason`/`Tier1Execution`), property-cache execution, forced deopt/attempts, and `Realm.eval_tier1_regions_report`. Loops and regions execute through `ae.codegen` leaves with real entries/completions/bailouts/deopts; `Realm.request_interrupt`/`clear_interrupt`/`interrupt_requested`/`set_interrupt_hook` provide cooperative cancellation at interpreter safe points (`VmError.is_interrupted`). |
 | `exec/text_codec.rs` | `exec/text_codec.blood` | `TextEncoder`/`TextDecoder` implemented over `ae.encoding` (labels, BOM, fatal errors, streaming replay, `encodeInto` into Uint8Array views); all 6 Rust tests ported and passing |
 | `exec/structured_clone.rs` | `exec/structured_clone.blood` | Arena `structuredClone` plus Date/RegExp/boxed primitives/Error/Map/Set/ArrayBuffer/typed-array/DataView cloning and ArrayBuffer transfer; 10 existing tests plus extended coverage pass |
 | `exec/web_url.rs` | `exec/web_url.blood` | `URL`/`URLSearchParams` implementation + all 9 ported tests pass over `ae.url`; `Symbol.iterator` key uses the well-known symbol |
@@ -383,12 +383,15 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   `splice`/`concat`/`flat`/`flatMap`; `toSpliced`/`toSorted`/`copyWithin`/
   `toReversed`/`with` exist with generic array-like handling; extended-length
   and exotic descriptor corner cases remain simplified.
-- **JIT/GC**: tiering hooks remain metadata-only; `Realm.collect_*` now run a
-  real arena mark-and-sweep that reclaims unreachable objects and strings into
-  free lists, but collection is explicit rather than allocation-triggered and
-  the object-id/slot model has no compaction or generation tags (correctness
-  relies on the audited root set and pre-reuse purging of weak side tables),
-  and the Rust crate's moving-GC/safepoint/deopt tests are not ported.
+- **JIT/GC**: guarded regions and loop OSR now execute through the arena
+  interpreter with real runtime telemetry (T261); compiled leaves still run
+  through `ae.codegen`'s safe byte emulator rather than native pages, and a
+  host interrupt is consumed as `VmError.Host("interrupted")` at each safe
+  point. `Realm.collect_*` run a real arena mark-and-sweep that reclaims
+  unreachable objects and strings into free lists, but collection is explicit
+  rather than allocation-triggered and the object-id/slot model has no
+  compaction or generation tags (correctness relies on the audited root set
+  and pre-reuse purging of weak side tables).
 - **ShadowRealm**: each realm now bootstraps a separate intrinsic prototype and
   constructor set (with shared well-known/registered symbols) and switches it on
   evaluate and wrapped calls; module `importValue` supports source modules over
@@ -434,6 +437,38 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   window object (bare `addEventListener(...)` calls in classic scripts), and
   `Realm.dom_focused_host_handle`/`dom_set_focused_host_handle` expose the
   realm focused node handle for host sync without firing duplicate events.
+
+## T261 executable loop-OSR, guarded-region, and interrupt hooks
+
+- `exec/jit_loop.blood`: VM-owned `CompiledLoop` (inputs/outputs/exit test/
+  leaf codes/engine), backedge counters, one-decision-per-loop refusal/deopt
+  records, header exit counting, exact frame register/name capsule reads and
+  writes (including global binding/global-object synchronization), ILP64/f64
+  output materialization, and per-iteration reporting. `JitState` installs a
+  zero-capture compiler hook supplied by `LoopCompiler.hook`; the old
+  cap-only `set_loop_compiler` now reaches the real `ae.jit` compilers.
+- `exec/jit_region.blood`: VM-owned guard/plan/safepoint types, guard
+  evaluation for all planner guards, property-cache probes (ordinary and
+  array length/index), strict-equality key streams, ordinary `instanceof`,
+  deferred store/binding commit, attempts/disable policy, forced deopt,
+  safepoint register rebuild, exact script completion on terminating returns,
+  and per-region/bailout/cache telemetry. `Realm.eval_tier1_regions_report`
+  links and rebases plans for one evaluation epoch.
+- `exec.blood`: interpreter safe points poll the host interrupt latch and
+  optional `fn() -> bool` hook, invoke the region gate before loop OSR, and
+  observe branch backedges/exit branches. `Realm` APIs:
+  `request_interrupt`, `clear_interrupt`, `interrupt_requested`,
+  `set_interrupt_hook`, `VmError.is_interrupted`, and
+  `eval_tier1_regions_report`.
+- `t261_tests.blood` (3 tests) covers latch consumption, hook polling on a hot
+  loop, nested user frames, and clean resumed evaluation after clearing.
+- Remaining honest gaps: `ae.codegen` executes every leaf through its safe
+  emulator (no native executable page), arena objects never move so moving-GC
+  frame roots are not applicable, exotic `arguments` properties and custom
+  `Symbol.hasInstance` targets bail to Tier 0, strict-equality BigInt operands
+  bail `UnsupportedEqualityOperand`, and renderer/kernel still own their
+  private latches (they can wire a predicate hook or call the realm latch
+  methods; no cross-thread shared atomic is exposed).
 
 ## Verification snapshot
 
@@ -486,3 +521,5 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   helpers whose storage now delegates to typed `PropertyMap`/`CssomColorTokens`
   groups.
 - T254 verification: 277 active tests pass / 0 failed (277 declarations; local Rust tree 472 `#[test]` declarations; historical upstream count differs).
+
+- T261: `blood check crates/ae-js-vm` ok; `blood test crates/ae-js-vm` — 280 picked / 280 passed / 0 failed (277 prior + 3 `t261_tests.blood` interrupt tests); `blood test crates/ae-jit` — 267 picked / 267 passed; `blood test crates/ae-codegen` — passed.

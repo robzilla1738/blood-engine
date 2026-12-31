@@ -24,7 +24,7 @@ suites are represented except the exact gaps listed below.
 | `src/html5lib.rs` | `html5lib.blood`, `html5lib_tests.blood` | Complete; 11 tests. |
 | `src/html5lib_reconciliation.rs` | `html5lib_reconciliation.blood` | Complete reconciliation tables/matchers (owned `Vec` tables in Blood). |
 | `src/test262.rs` | `test262.blood`, `test262_tests.blood` | Complete; 14 tests. Includes `Test262TierAccounting`, `completion_passed`, `compiled_coverage`, `tier_cell_state`, per-tier accounting JSON, and upstream tier-accounting tests. |
-| `src/test262_vm.rs` | `test262_vm.blood`, `test262_vm_tests.blood` | Arena VM/JIT adaptations; 37 tests (35 Rust tests plus two added adaptation tests). Module graphs preload through `set_module_*_data`; bytes/text/JSON module data covered. `install_test262_host` API installs the `__auxCreateRealm` hook and `$262` prelude; async completions map through compiled Tier 1/3 variants, module execution per tier via `execute_module_for_tier`, and `tier1_runs_modules_honestly_and_runs_async` plus `module_loop_osr_evidence_stays_consistent` assert honest evidence; loop-OSR compiled entries remain unavailable because the arena interpreter never consults the installed loop-compiler capability. |
+| `src/test262_vm.rs` | `test262_vm.blood`, `test262_vm_tests.blood` | Arena VM/JIT adaptations; 37 tests (35 Rust tests plus two added adaptation tests). Module graphs preload through `set_module_*_data`; bytes/text/JSON module data covered. `install_test262_host` API installs the `__auxCreateRealm` hook and `$262` prelude; async completions map through compiled Tier 1/3 variants, module execution per tier via `execute_module_for_tier`, and `tier1_runs_modules_honestly_and_runs_async` plus `module_loop_osr_evidence_stays_consistent` assert honest evidence. T261 installs the real `NumericLoopCompiler`/`PeakLoopCompiler` hooks and guarded-region runtime, so Tier 1/2/3 now execute compiled cases and module loops earn real OSR entries/iterations. |
 | `src/wpt.rs` | `wpt.blood`, `wpt_tests.blood` | Complete; 4 tests. |
 | `src/url_suite.rs` | `url_suite.blood`, `url_suite_tests.blood` | Complete; 3 tests. |
 | `src/wpt_dom.rs` | `wpt_dom.blood`, `wpt_dom_prelude.blood`, `wpt_dom_tests.blood` | Complete over the arena DOM platform; 68 tests. Pre-Upload prelude updated to the 80d9660b engine-owned testharness.js subset. `RunOptions.fuel`, `run_file_with_fuel`, one-shot fuel escalation, inferred corpus root, document-markup placeholder preservation, frame attachment/decoration, named frame intrinsics publishing, and 14 upstream tests ported. Added `WptServeRunOptions`, typed `WptDomError.Unsupported`, `run_wptserve` validation with honest live-bridge refusal, and standalone `test_driver_cookie_hook_script` tested over a mocked fetch bridge. |
@@ -159,14 +159,25 @@ Remaining honest behavioral gaps:
    store). The live fetch bridge still cannot cross Blood's pure `FetchHost`
    trait, so `run_wptserve` returns the typed `WptDomError.Unsupported`; live
    document/include/test_driver execution over `wptserve` remains unimplemented.
-4. **`src/test262_vm.rs` module loop-OSR compiled entries:** `install_test262_host`
-   is now a public ae-testing API installing the realm hook and `$262` prelude
-   (tested, including `$262.createRealm`), and module loop evidence assertions
-   pin baseline/observation/variant/matrix consistency. Actual compiled loop
-   entries for module tests stay honestly unavailable because Blood's
-   `ae-js-vm` interpreter only records `compiler_installed` and never invokes the
-   loop compiler (`set_loop_compiler_for_new_scripts` is a capability marker);
-   that requires an `ae-js-vm` change outside this task's crate scope.
+4. **`src/test262_vm.rs` tier and module JIT evidence:** `install_test262_host`
+   is a public ae-testing API installing the realm hook and `$262` prelude
+   (tested, including `$262.createRealm`). T261 wired the executable VM
+   loop-OSR and guarded-region hooks: the tier runner installs
+   `NumericLoopCompiler` after the harness for Tier 1 and `PeakLoopCompiler`
+   for Tier 3, and `eval_tier1_programs_report` executes the planned regions.
+   Module tests with hot loops now earn real compiled entries/iterations;
+   Tier 1/2/3 execute compiled cases under the selected Test262 slice. Tier 0
+   remains the exact interpreter oracle and keeps 1328/1328 on the nine-suite
+   scope. T261 nine-suite runner evidence (`--tier all --jobs 3`, JSON reports
+   written under the session parity-runs directory; receipt emission refused
+   only because the task worktree is uncommitted/dirty): Tier 0 1328/1328;
+   Tier 1 337/1328 passed (337 emitted, 974 deoptimized, 17 unavailable);
+   Tier 2 1281/1328 passed (1281 emitted, 30 deoptimized, 17 unavailable);
+   Tier 3 883/1328 passed (883 emitted, 272 deoptimized, 173 unavailable);
+   no wrong/failed/harness-error accounting; Tier 2 matches Rust on
+   less-than 45/45, modulus 40/40, while 22/38, array-map 216/216,
+   array-filter 242/242 (remaining deltas are planner guard/refusal subset
+   differences, not fabricated passes).
 5. **`src/bin/wpt_reftest_runner.rs` Chrome availability:** Chrome oracle
    evaluation, capture, columns, receipt enrichment, pin parsing, and viewport
    clipping are ported and unit-tested; a host without Chrome reports per-case
