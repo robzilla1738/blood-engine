@@ -959,6 +959,10 @@ pub fn SharedTable.extern_grow(table: SharedTable, delta: u32, init: Option<u64>
 pub enum ImportValue {
     /// Host function. It cannot re-enter the store while the store is active.
     Func(HostFunc)
+    /// Cooperative host-call slot for re-entrant embedders. The slot id is
+    /// yielded as [`CallStep.HostCall.slot`] and completed through
+    /// [`Store.resume_call`].
+    HostSlot(u64)
     /// Function instance exported by another instance in the same store.
     SharedFunc(u32)
     /// Page-aligned memory image and optional maximum, in pages.
@@ -1184,6 +1188,69 @@ pub enum HostStep {
         token: u64
         /// Arguments passed by the guest.
         args: Vec<Value>
+    }
+}
+
+/// Abort signal returned when a cooperative host call throws or traps.
+///
+/// Compatibility counterpart of the Rust crate's `HostAbort` for the
+/// [`Store.resume_call`] surface. Blood's native `Instance.resume_step`
+/// reports invalid host results as [`Trap.HostSignature`]; this type adds
+/// host-initiated traps and catchable Wasm exceptions for the stepped call
+/// session API.
+pub enum HostAbort {
+    /// Immediate WebAssembly trap.
+    Trap(Trap)
+    /// Exception thrown by the host; Wasm `try_table` handlers may catch it.
+    Exception {
+        /// Linked tag identity in the store.
+        tag: u32
+        /// Exception payload matching the tag's parameter types.
+        args: Vec<Value>
+    }
+}
+
+/// Opaque suspended Wasm call continuation yielded across a cooperative host
+/// call by [`CallStep.HostCall`].
+///
+/// Blood keeps suspended activations in [`StoreInner.suspended_runs`] keyed by
+/// `call_id`; this handle also carries the invoking instance's host-function
+/// table so [`Store.resume_call`] can run the continuation without holding an
+/// `Instance` borrow across the host call.
+pub struct CallSession {
+    priv store: Store
+    priv call_id: u64
+    priv hosts: Vec<HostFunc>
+}
+
+/// Outcome of starting or resuming a stepped Wasm invocation.
+///
+/// Compatibility counterpart of the Rust crate's `CallStep`, mapped to the
+/// same host-call suspension machinery as [`HostStep`].
+pub enum CallStep {
+    /// Normal return values.
+    Done(Vec<Value>)
+    /// Uncaught Wasm or host exception that unwound past the entry frame.
+    Uncaught {
+        /// Linked store tag identity.
+        tag: u32
+        /// Exception payload values.
+        args: Vec<Value>
+        /// Store exception id if allocated by `throw`/`catch_ref`.
+        exn_id: Option<u32>
+    }
+    /// Invocation yielded to the host to run `slot` without holding the store
+    /// borrow.
+    HostCall {
+        /// Embedder-supplied slot id (the token from
+        /// [`ImportValue.HostSlot`] or [`HostFunc.suspend`]).
+        slot: u64
+        /// Arguments converted to Wasm values.
+        args: Vec<Value>
+        /// Expected result value types of the imported function.
+        results: Vec<ValType>
+        /// Continuation passed back to [`Store.resume_call`].
+        session: CallSession
     }
 }
 
@@ -1679,6 +1746,49 @@ pub fn Store.new_global(store: Store, value: Value) -> SharedGlobal {
     SharedGlobal.new(value)
 }
 
+/// Allocates a fresh store-wide tag identity for `WebAssembly.Tag` / `JSTag`.
+pub fn Store.new_tag(store: Store) -> u32 {
+    let _ = store
+    fresh_tag_identity()
+}
+
+/// Instantiate in `store` without running the module's `(start $fn)`,
+/// returning `(instance, start function address)`.
+///
+/// # Errors
+/// Fails on import, memory, table, global, element, or data link errors.
+pub fn Instance.instantiate_in_store_deferred_start(
+    module: Module,
+    move import_values: Vec<ImportValue>,
+    store: Store,
+) -> Result<(Instance, Option<u32>), Error> {
+    let start_index = module.start
+    let copy = module.clone()
+    copy.start = .None
+    let instance = Instance.instantiate_in_store(copy, move import_values, store)?
+    let start_addr: Option<u32> = match start_index {
+        .Some(index) => {
+            let at = to_index(index)?
+            let env = instance.env
+            let found = match (exec_store_read<Result<u32, Error>>(store) { inner =>
+                if env >= inner.instances.len() {
+                    return Result.Err(Error.broken("instance"))
+                }
+                if at >= inner.instances[env].funcs.len() {
+                    return Result.Err(Error.broken("start"))
+                }
+                Result.Ok(inner.instances[env].funcs[at])
+            }) {
+                .Ok(addr) => .Some(addr),
+                .Err(err) => return .Err(err),
+            }
+            found
+        }
+        .None => .None
+    }
+    .Ok((instance, start_addr))
+}
+
 /// Store containing this instance.
 pub fn Instance.store(instance: Instance) -> Store {
     instance.store
@@ -1861,6 +1971,186 @@ pub fn Instance.invoke_addr_step(
     let hosts = instance.hosts.view_of()
     exec_store_mut<Result<HostStep, Error>>(store) { mut inner =>
         inner.call_step(hosts, address, args.to_vec())
+    }
+}
+
+/// Maps a native [`HostStep`] into the upstream-shaped [`CallStep`] surface.
+priv fn exec_call_step_from_host(
+    store: Store,
+    hosts: Vec<HostFunc>,
+    move step: HostStep,
+) -> Result<CallStep, Error> {
+    match move step {
+        .Done(values) => .Ok(CallStep.Done(values)),
+        .HostCall { call_id, token, args } => {
+            let results = match (exec_store_read<Option<Vec<ValType>>>(store) { inner =>
+                StoreInner.suspended_call_results(inner, call_id)
+            }) {
+                .Some(values) => values,
+                .None => return .Err(Error.broken("host call"))
+            }
+            .Ok(CallStep.HostCall {
+                slot: token
+                args: args
+                results: results
+                session: CallSession { store: store, call_id: call_id, hosts: hosts.clone() }
+            })
+        }
+    }
+}
+
+/// Converts an uncaught-exception error into [`CallStep.Uncaught`].
+priv fn exec_call_error_to_step(store: Store, err: Error) -> Result<CallStep, Error> {
+    if err == Error.Trap(Trap.UncaughtException) {
+        let pending = exec_store_mut<Option<(u32, Vec<Value>)>>(store) { mut inner =>
+            std.mem.take(mut inner.uncaught_exception)
+        }
+        match pending {
+            .Some(pair) => {
+                return .Ok(CallStep.Uncaught {
+                    tag: pair.0
+                    args: pair.1
+                    exn_id: .None
+                })
+            }
+            .None => {}
+        }
+    }
+    .Err(err.clone())
+}
+
+/// Starts a stepped call to exported function `name` without holding the store
+/// borrow across host calls.
+///
+/// Compatibility counterpart of the Rust crate's `Instance.start_call`,
+/// mapped onto [`Instance.invoke_step`]. A suspending import (created with
+/// [`ImportValue.HostSlot`] or [`HostFunc.suspend`]) yields
+/// [`CallStep.HostCall`]; continue with [`Store.resume_call`].
+///
+/// # Errors
+/// The export is missing, arguments mismatch, or execution traps.
+pub fn Instance.start_call(
+    mut instance: Instance,
+    name: str,
+    args: [Value],
+) -> Result<CallStep, Error> {
+    let store = instance.store
+    let hosts = instance.hosts.clone()
+    match Instance.invoke_step(mut instance, name, args) {
+        .Ok(step) => exec_call_step_from_host(store, hosts, move step),
+        .Err(err) => exec_call_error_to_step(store, err),
+    }
+}
+
+/// Starts a stepped call to a store-wide function address.
+///
+/// Compatibility counterpart of the Rust crate's `Instance.start_call_addr`.
+///
+/// # Errors
+/// The address is invalid or execution traps.
+pub fn Instance.start_call_addr(
+    mut instance: Instance,
+    address: u32,
+    args: [Value],
+) -> Result<CallStep, Error> {
+    let store = instance.store
+    let hosts = instance.hosts.clone()
+    match Instance.invoke_addr_step(mut instance, address, args) {
+        .Ok(step) => exec_call_step_from_host(store, hosts, move step),
+        .Err(err) => exec_call_error_to_step(store, err),
+    }
+}
+
+/// Resumes a suspended Wasm invocation after completing a cooperative host
+/// call.
+///
+/// Compatibility counterpart of the Rust crate's `Store.resume_call`. `Ok`
+/// results are checked against `expected_results`, host traps abort the paused
+/// call with [`Error.Trap`], and host exceptions unwind through the suspended
+/// activation stack (becoming [`CallStep.Uncaught`] when no handler catches).
+///
+/// # Errors
+/// Traps on signature mismatch, host trap, wrong store, or invalid
+/// continuation state.
+pub fn Store.resume_call(
+    store: Store,
+    session: CallSession,
+    expected_results: [ValType],
+    move outcome: Result<Vec<Value>, HostAbort>,
+) -> Result<CallStep, Error> {
+    if session.store != store {
+        return .Err(Error.broken("host call"))
+    }
+    let call_id = session.call_id
+    let hosts = session.hosts.view_of()
+    match move outcome {
+        .Ok(results) => {
+            let valid = results.len() == expected_results.len()
+            if valid {
+                let empty_types: Vec<DefType> = []
+                for i in 0..results.len() {
+                    if !fits(empty_types, results[i], expected_results[i]) {
+                        valid = false
+                        break
+                    }
+                }
+            }
+            if !valid {
+                let _ = exec_store_mut<bool>(store) { mut inner =>
+                    inner.cancel_host_step(call_id)
+                }
+                return .Err(Error.from_trap(Trap.HostSignature))
+            }
+            let step = match (exec_store_mut<Result<HostStep, Error>>(store) { mut inner =>
+                inner.resume_host_step(hosts, call_id, results.clone())
+            }) {
+                .Ok(step) => step,
+                .Err(err) => return exec_call_error_to_step(store, err),
+            }
+            exec_call_step_from_host(store, session.hosts.clone(), move step)
+        }
+        .Err(HostAbort.Trap(trap)) => {
+            let _ = exec_store_mut<bool>(store) { mut inner =>
+                inner.cancel_host_step(call_id)
+            }
+            return .Err(Error.from_trap(trap))
+        }
+        .Err(HostAbort.Exception { tag, args }) => {
+            let aborted = match (exec_store_mut<Result<HostAbortOutcome, Error>>(store) { mut inner =>
+                inner.resume_host_abort(hosts, call_id, tag, args.clone())
+            }) {
+                .Ok(value) => value,
+                .Err(err) => return exec_call_error_to_step(store, err),
+            }
+            match move aborted {
+                .Done(values) => .Ok(CallStep.Done(values)),
+                .Uncaught { tag: utag, args: uargs, exn_id } => {
+                    let copy_args = uargs.clone()
+                    let _ = exec_store_mut<()>(store) { mut inner =>
+                        inner.uncaught_exception = .Some((utag, copy_args.clone()))
+                    }
+                    return .Ok(CallStep.Uncaught { tag: utag, args: uargs, exn_id: exn_id })
+                }
+                .HostCall { call_id: next_id, token, args: next_args } => {
+                    let next_results = match (exec_store_read<Option<Vec<ValType>>>(store) {
+                        inner => StoreInner.suspended_call_results(inner, next_id)
+                    }) {
+                        .Some(values) => values,
+                        .None => return .Err(Error.broken("host call"))
+                    }
+                    return .Ok(CallStep.HostCall {
+                        slot: token
+                        args: next_args
+                        results: next_results
+                        session: CallSession {
+                            store: store
+                            call_id: next_id
+                            hosts: session.hosts.clone()
+                        }
+                    })
+                }
+            }
+        }
     }
 }
 
@@ -2198,6 +2488,48 @@ pub fn Module.exported_func_type(module: Module, name: str) -> Option<(Vec<ValTy
                 }
                 .Err(_) => return .None
             }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parameter types of one module-local tag type.
+pub fn Module.tag_type(module: Module, index: u32) -> Option<Vec<ValType>> {
+    let at = match to_index(index) {
+        .Ok(value) => value,
+        .Err(_) => return .None
+    }
+    let type_index = match module.tags.get_cloned(at) {
+        .Some(value) => value,
+        .None => return .None
+    }
+    let ty = match module.types.get_cloned(type_index.to_u64()) {
+        .Some(value) => value,
+        .None => return .None
+    }
+    match ty.composite {
+        .Func(func_ty) => .Some(func_ty.params.clone()),
+        _ => .None,
+    }
+}
+
+/// Parameter types of an imported tag.
+pub fn Module.imported_tag_type(module: Module, import: Import) -> Option<Vec<ValType>> {
+    if import.kind != ImportKind.Tag {
+        return .None
+    }
+    Module.tag_type(module, import.index)
+}
+
+/// Parameter types of an exported tag.
+pub fn Module.exported_tag_type(module: Module, name: str) -> Option<Vec<ValType>> {
+    let i: u64 = 0
+    let n = module.exports.len()
+    while i < n {
+        let export = module.exports[i]
+        if export.name == name && export.kind == ExportKind.Tag {
+            return Module.tag_type(module, export.index)
         }
         i += 1
     }
