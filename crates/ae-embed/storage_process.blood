@@ -1,5 +1,20 @@
 namespace ae.embed
 
+// Real POSIX process supervision bridge (C shim `storage_bridge.c`) used by
+// the opt-in OS child backend below. ae-embed declares the service locally so
+// packages that grant `allow_ffi` can provide it at the test/host root.
+pub shareable extern service StoragePosixFfi {
+    fn socketpair(mut a: i32, mut b: i32) -> i32 = "ae_embed_storage_socketpair"
+    fn close_fd(fd: i32) -> i32 = "ae_embed_storage_close_fd"
+    fn fd_read_some(fd: i32, mut out: [u8]) -> i32 = "ae_embed_storage_fd_read_some"
+    fn fd_write(fd: i32, data: [u8]) -> i64 = "ae_embed_storage_fd_write_all"
+    fn fork_process() -> i32 = "ae_embed_storage_fork"
+    fn exit_process(code: i32) -> i32 = "ae_embed_storage_exit"
+    fn kill_process(pid: i32, sig: i32) -> i32 = "ae_embed_storage_kill"
+    fn wait_process(pid: i32, block: i32, mut status: i32) -> i32 = "ae_embed_storage_wait"
+}
+
+
 // Persistent storage worker for `StoragePartition`.
 //
 // Blood adaptation of the sandboxed `ae-storage-proc` child: the worker runs
@@ -547,4 +562,376 @@ pub fn storage_process_sigkill_restart(
         }
     }
     .Ok((pid, restarts))
+}
+
+// ----- real OS child backend ------------------------------------------------
+//
+// `storage_process_os_start` forks a real OS child through the `ae-ipc` POSIX
+// process bridge. The child owns the durable `ae.storage.StorageService`
+// profile under `profile_dir/ae-profile` and serves the same framed snapshot
+// protocol over an AF_UNIX socketpair. A dedicated OS thread relays the pure
+// host storage callbacks to the child. The child therefore has a real OS PID,
+// is killed with SIGKILL and reaped on a simulated crash, and a fresh child is
+// forked against the same durable profile. The default thread model remains
+// available for embedders that cannot provide the POSIX FFI service.
+
+
+
+priv const STORAGE_OS_MAX_FRAME_BYTES: u64 = 256 * 1024 * 1024
+priv const STORAGE_OS_PROFILE_SUBDIR: str = "ae-profile"
+
+@derive(Copy)
+priv struct StorageOsWorkerArg {
+    state: u64
+    parent_fd: i32
+    child_pid: i32
+}
+
+@derive(Copy)
+priv struct StorageOsSpawnedChild {
+    parent_fd: i32
+    child_pid: i32
+}
+
+priv fn storage_os_read_exact(
+    fd: i32,
+    len: u64,
+) -> Result<Vec<u8>, str> needs { StoragePosixFfi } {
+    let out = Vec.with_capacity<u8>(len)
+    let remaining = len
+    while remaining > 0 {
+        let chunk_cap = std.num.min(remaining, 65536)
+        let buf = Vec.filled<u8>(chunk_cap, 0)
+        let slice = buf.items.slice_mut(0, chunk_cap)
+        let got = StoragePosixFfi.fd_read_some(fd, mut slice)
+        if got < 0 {
+            return .Err("storage child channel read failed")
+        }
+        if got == 0 {
+            return .Err("storage child channel closed")
+        }
+        let got_u = got.to_u64()
+        out.push_bytes(buf.slice(0, got_u).view_of())
+        remaining -= got_u
+    }
+    .Ok(out)
+}
+
+priv fn storage_os_send_frame(
+    fd: i32,
+    payload: [u8],
+) -> bool needs { StoragePosixFfi } {
+    let header: Vec<u8> = []
+    header.push_u64_le(payload.len())
+    let wrote_header = StoragePosixFfi.fd_write(fd, header.view_of())
+    if wrote_header != 8 {
+        return false
+    }
+    if payload.len() == 0 {
+        return true
+    }
+    let wrote = StoragePosixFfi.fd_write(fd, payload)
+    wrote == payload.len().to_i64()
+}
+
+priv fn storage_os_recv_frame(
+    fd: i32,
+) -> Result<Vec<u8>, str> needs { StoragePosixFfi } {
+    let header = storage_os_read_exact(fd, 8)?
+    let len = std.bytes.load_u64_le(header.view_of(), 0)
+    if len > STORAGE_OS_MAX_FRAME_BYTES {
+        return .Err("storage child frame exceeds bound")
+    }
+    storage_os_read_exact(fd, len)
+}
+
+priv fn storage_os_child_serve(
+    child_fd: i32,
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) needs { std.sys.Fs, StoragePosixFfi } {
+    let running = true
+    while running {
+        let frame = storage_os_recv_frame(child_fd)
+        match frame {
+            .Ok(payload) => {
+                let reply = storage_worker_execute(
+                    profile_dir,
+                    total_quota,
+                    bottle_quota,
+                    payload.view_of(),
+                )
+                if !storage_os_send_frame(child_fd, reply.view_of()) {
+                    running = false
+                }
+            }
+            .Err(_) => {
+                running = false
+            }
+        }
+    }
+    let _ = StoragePosixFfi.close_fd(child_fd)
+}
+
+priv fn storage_os_spawn_child(
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Result<StorageOsSpawnedChild, EmbedError> needs { std.sys.Fs, StoragePosixFfi } {
+    let parent_fd: i32 = -1
+    let child_fd: i32 = -1
+    let pair_rc = StoragePosixFfi.socketpair(mut parent_fd, mut child_fd)
+    if pair_rc < 0 || parent_fd < 0 || child_fd < 0 {
+        return .Err(EmbedError.Response("storage process socketpair failed"))
+    }
+    let pid = StoragePosixFfi.fork_process()
+    if pid < 0 {
+        let _ = StoragePosixFfi.close_fd(parent_fd)
+        let _ = StoragePosixFfi.close_fd(child_fd)
+        return .Err(EmbedError.Response("storage process fork failed"))
+    }
+    if pid == 0 {
+        let _ = StoragePosixFfi.close_fd(parent_fd)
+        let root = std.path.join(profile_dir, STORAGE_OS_PROFILE_SUBDIR)
+        storage_os_child_serve(child_fd, root, total_quota, bottle_quota)
+        let _ = StoragePosixFfi.exit_process(0)
+        return .Err(EmbedError.Response("storage child exited"))
+    }
+    let _ = StoragePosixFfi.close_fd(child_fd)
+    .Ok(StorageOsSpawnedChild { parent_fd: parent_fd, child_pid: pid })
+}
+
+priv fn storage_os_reap_child(
+    parent_fd: i32,
+    child_pid: i32,
+) needs { StoragePosixFfi } {
+    if child_pid > 0 {
+        let _ = StoragePosixFfi.kill_process(child_pid, 9)
+        let status: i32 = 0
+        let _ = StoragePosixFfi.wait_process(child_pid, 1, mut status)
+    }
+    if parent_fd >= 0 {
+        let _ = StoragePosixFfi.close_fd(parent_fd)
+    }
+}
+
+priv fn storage_os_worker_rpc(
+    fd: i32,
+    payload: [u8],
+) -> Result<Vec<u8>, str> needs { StoragePosixFfi } {
+    if !storage_os_send_frame(fd, payload) {
+        return .Err("storage process channel closed")
+    }
+    storage_os_recv_frame(fd)
+}
+
+priv fn storage_os_worker_run(
+    move arg: StorageOsWorkerArg,
+) -> bool needs { StoragePosixFfi } {
+    let state = arg.state
+    let parent_fd = arg.parent_fd
+    let child_pid = arg.child_pid
+    let running = true
+    while running {
+        let stop_now = std.hot.try_with_box<StorageProcessQueue, bool>(state) { q =>
+            q.stop.load(std.sync.Ordering.Acquire) != 0
+        }
+        match stop_now {
+            .Some(true) => {
+                running = false
+                continue
+            }
+            _ => {}
+        }
+        let job = std.hot.try_with_box_mut<StorageProcessQueue, Option<Vec<u8>>>(state) { mut q =>
+            let seq = q.seq.load(std.sync.Ordering.Acquire)
+            let done = q.done.load(std.sync.Ordering.Acquire)
+            if seq != done {
+                Option.Some(std.mem.take(mut q.payload))
+            } else {
+                q.flag.wait_timeout(STORAGE_PROC_IDLE_WAIT_NS)
+                Option.None
+            }
+        }
+        match job {
+            .Some(Option.Some(payload)) => {
+                let reply = match storage_os_worker_rpc(parent_fd, payload.view_of()) {
+                    .Ok(bytes) => bytes
+                    .Err(message) => storage_worker_encode_error_text(message)
+                }
+                let stored = false
+                while !stored {
+                    match (std.hot.try_with_box_mut<StorageProcessQueue, bool>(state) { mut q =>
+                        q.reply = reply.clone()
+                        let seq = q.seq.load(std.sync.Ordering.Acquire)
+                        q.done.store(seq, std.sync.Ordering.Release)
+                        true
+                    }) {
+                        .Some(_) => stored = true
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    storage_os_reap_child(parent_fd, child_pid)
+    true
+}
+
+priv fn storage_os_spawn_worker(
+    state: u64,
+    parent_fd: i32,
+    child_pid: i32,
+) -> Result<u64, EmbedError> needs { std.sys.Threads, StoragePosixFfi } {
+    let arg = StorageOsWorkerArg {
+        state: state
+        parent_fd: parent_fd
+        child_pid: child_pid
+    }
+    let spawned = std.sys.Thread.spawn(arg, { move item => storage_os_worker_run(move item) })
+    match spawned {
+        .Ok(handle) => {
+            let boxed: Result<u64, std.sys.Thread<bool>> = std.hot.try_box_new_shared<std.sys.Thread<bool>>(move handle)
+            match boxed {
+                .Ok(holder) => .Ok(holder)
+                .Err(thread) => {
+                    let _healthy = std.sys.Thread.join(move thread)
+                    storage_os_reap_child(parent_fd, child_pid)
+                    .Err(EmbedError.Response("storage process worker box unavailable"))
+                }
+            }
+        }
+        .Err(failed) => {
+            let leftover = failed.arg
+            storage_os_reap_child(leftover.parent_fd, leftover.child_pid)
+            .Err(EmbedError.Response("storage process worker spawn failed"))
+        }
+    }
+}
+
+/// Starts a persistent storage child as a real forked OS process.
+///
+/// The returned handle has a real OS PID; committed snapshots live in
+/// `profile_dir/ae-profile` and survive SIGKILL and restart.
+pub fn storage_process_os_start(
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Result<u64, EmbedError>
+needs { std.sys.Fs, std.sys.Threads, StoragePosixFfi } {
+    let spawned = storage_os_spawn_child(profile_dir, total_quota, bottle_quota)?
+    let created: Result<u64, StorageProcessQueue> = std.hot.try_box_new_shared<StorageProcessQueue>(StorageProcessQueue {
+        seq: std.sync.Atomic.new(0u64)
+        done: std.sync.Atomic.new(0u64)
+        stop: std.sync.Atomic.new(0u64)
+        payload: Vec.new<u8>()
+        reply: Vec.new<u8>()
+        pid: spawned.child_pid.to_u64()
+        restarts: 0
+        thread_box: 0
+        flag: std.sync.WaitFlag.new()
+    })
+    let state = match created {
+        .Ok(value) => value
+        .Err(_queue) => {
+            storage_os_reap_child(spawned.parent_fd, spawned.child_pid)
+            return .Err(EmbedError.Response("storage process state unavailable"))
+        }
+    }
+    let holder = match storage_os_spawn_worker(state, spawned.parent_fd, spawned.child_pid) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let installed = false
+    while !installed {
+        match (std.hot.try_with_box_mut<StorageProcessQueue, ()>(state) { mut q =>
+            q.thread_box = holder
+        }) {
+            .Some(_) => installed = true
+            .None => {}
+        }
+    }
+    .Ok(state)
+}
+
+/// Kills the real OS storage child with SIGKILL, reaps it, and forks a fresh
+/// child against the same durable profile.
+pub fn storage_process_os_sigkill_restart(
+    handle: u64,
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Result<(u32, u64), EmbedError>
+needs { std.sys.Fs, std.sys.Threads, StoragePosixFfi } {
+    if handle == 0 {
+        return .Err(EmbedError.Response("ephemeral partition has no storage process"))
+    }
+    let stopping = false
+    while !stopping {
+        match (std.hot.try_with_box_mut<StorageProcessQueue, ()>(handle) { mut q =>
+            q.stop.store(1, std.sync.Ordering.Release)
+        }) {
+            .Some(_) => stopping = true
+            .None => {}
+        }
+    }
+    let holder: u64 = 0
+    let has_holder = false
+    while !has_holder {
+        match (std.hot.try_with_box<StorageProcessQueue, u64>(handle) { q =>
+            q.thread_box
+        }) {
+            .Some(value) => {
+                holder = value
+                has_holder = true
+            }
+            .None => {}
+        }
+    }
+    if holder != 0 {
+        let thread = std.hot.box_into_inner<std.sys.Thread<bool>>(holder)
+        let _healthy = std.sys.Thread.join(move thread)
+    }
+    let old_restarts: u64 = 0
+    let got_restarts = false
+    while !got_restarts {
+        match (std.hot.try_with_box<StorageProcessQueue, u64>(handle) { q =>
+            q.restarts
+        }) {
+            .Some(value) => {
+                old_restarts = value
+                got_restarts = true
+            }
+            .None => {}
+        }
+    }
+    let restarts = std.u64.saturating_add(old_restarts, 1)
+    let spawned = storage_os_spawn_child(profile_dir, total_quota, bottle_quota)?
+    let updated = false
+    while !updated {
+        match (std.hot.try_with_box_mut<StorageProcessQueue, ()>(handle) { mut q =>
+            q.restarts = restarts
+            q.pid = spawned.child_pid.to_u64()
+            q.stop.store(0, std.sync.Ordering.Release)
+            q.payload = Vec.new<u8>()
+            q.reply = Vec.new<u8>()
+            q.thread_box = 0
+        }) {
+            .Some(_) => updated = true
+            .None => {}
+        }
+    }
+    let new_holder = storage_os_spawn_worker(handle, spawned.parent_fd, spawned.child_pid)?
+    let installed = false
+    while !installed {
+        match (std.hot.try_with_box_mut<StorageProcessQueue, ()>(handle) { mut q =>
+            q.thread_box = new_holder
+        }) {
+            .Some(_) => installed = true
+            .None => {}
+        }
+    }
+    .Ok((spawned.child_pid.to_u32(), restarts))
 }
