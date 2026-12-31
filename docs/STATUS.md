@@ -156,7 +156,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   scrollend/scrollbar painting, VM animation fallback, glyph-coverage FontCheck,
   limited pseudo-element CSSOM, cooperative in-process Workers, host-driven
   WebSocket, reaction/IDB race corners, XPath/HTML streaming extras, stateful
-  host traits, deterministic CSPRNG/Intl, no native machine-code JIT execution,
+  host traits, system-entropy-seeded CSPRNG (deterministic English/Western Intl/Temporal subset), no native machine-code JIT execution,
   full Test262 corpus unmeasured).
 - **`ae-net` (503 tests):** clean-room TLS 1.3/X.509/OCSP/CRL, protected QUIC,
   HTTP/3/QPACK, DoH/DoT/DoQ, proxies, HTTP/2 pool, polled NetworkService,

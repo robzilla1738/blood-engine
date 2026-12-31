@@ -337,7 +337,7 @@ gaps are:
   without bundled TCP, custom-element reaction timing/IndexedDB race corners,
   XPath variable/namespace simplifications, HTML streaming/date/file input
   extras, stateful host trait retention, stateless `fetch()` pointer,
-  deterministic crypto CSPRNG, deterministic English/Western Intl/Temporal,
+  system-entropy-seeded realm CSPRNG, deterministic English/Western Intl/Temporal,
   no native machine-code JIT execution (safe emulator), and ShadowRealm host
   `$262` hooks outside `importValue`. See
   [docs/PARITY.md](docs/PARITY.md#ae-js-vm-the-partial-crate) and

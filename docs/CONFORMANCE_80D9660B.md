@@ -552,3 +552,22 @@ ok listed=0 picked=6445 executed=6445 passed=6445 failed=0 skipped=57 refused=0
 57 skips are documented platform/blocker declarations (macOS-target-gated
 tests plus manual golden, storage heavy gates, render-tree timing, style WPT
 skip). No failed or refused tests.
+
+## Automatic JavaScript collection and system-entropy realm seeding (2026-12-31)
+
+Two VM hardening fixes landed after the wave-2 closeout:
+
+- **Automatic GC during execution.** `Interp.run_frame` checks an allocation-debt counter at interpreter safepoints and performs a mark-sweep collection when the budget (minimum 4,096 allocations, adaptive to live cells) is exhausted. The active frame, try-region environments, host callback roots (`gc_roots`), promise jobs, and transport tasks are rooted for collection; unreachable lexical environments are now swept and reused alongside objects and strings. `Realm.set_auto_gc(false)` preserves explicit-collection tests. The real page-path proof loads HTML through the Embed SDK (`Engine`/`StoragePartition`/`WebView.navigate_html` + `run_page_scripts`), pumps 80 timer turns allocating 320,000 objects/strings/environments without any explicit collection call, and asserts live cells stay below the baseline bound while automatic collections advance (`ae.embed.long running page timer garbage keeps realm memory flat without explicit collection`).
+- **Every realm crypto seed comes from system entropy.** `Realm.new()` draws 32 bytes from `std.sys.Random`; `Realm.new_with_entropy`/`with_config_with_entropy` thread entropy through capability-free trait, WebDriver, and Test262 boundaries. `WindowProxy`, `Session`, `Embed`, `WebView`, Test262 realms, WebDriver sessions, ShadowRealm, and Worker realms are seeded; isolated realms derive keys from the host system-entropy root with a monotonic counter and realm id. Tests verify host, two ShadowRealm, and two Worker realms produce distinct UUIDs and non-zero `getRandomValues` output without calling `seed_crypto_random`.
+
+## Boat.dev Linux x86_64 verification (2026-12-31)
+
+VM: `bx_2wve93tg` (boat.dev large; Linux x86_64 Ubuntu 24.04; 8 vCPU, 16 GiB RAM; created 13:40:41 UTC, archive at 15:40:41 UTC).
+Toolchain: `blood 0.0.26 (#9278c48e, store vintage #33f2e756)`.
+Tree: 3,053 files / 48.6 MB pushed from the local Blood tree; `blood check` -> `ok: check`.
+
+Full run (`boat-linux-test-gc-crypto.json`; start `Thu Dec 31 03:01:04 PM UTC 2026`, completed 15:12:43 UTC, exit 0):
+```
+ok listed=0 picked=6448 executed=4395 passed=6448 failed=0 skipped=57 refused=0 cached=2053
+```
+The 57 skips are documented macOS-target/manual/heavy-gate declarations. No failed, crashed, or refused tests.

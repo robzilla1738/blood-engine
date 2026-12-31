@@ -374,7 +374,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - Cryptography, TLS 1.3, X.509, QUIC, HTTP/3, and the T210 Brotli decoder are
   unaudited clean-room implementations; external interop evidence is limited to
   loopback OpenSSL 3.6.3 TLS 1.3/HTTP/1.1 probes (no external QUIC/HTTP3/DNS
-  interop); JS WebCrypto defaults to a deterministic per-realm CSPRNG; seeded
+  interop); JS WebCrypto realms are seeded from system entropy with a per-realm CSPRNG (ShadowRealm/Worker derived keys); seeded
   deterministic TLS signers are unaudited; network tests are loopback-only.
 - Native Metal routes portable `Device` on macOS arm64 only when an
   `allow_ffi: true` root provides `MetalFfi`; portable Vulkan routes to native
