@@ -309,3 +309,17 @@ document carrier attributes.
 - Remaining paint gaps: `<text>` glyph outlines are still not rasterized by
   the new surface renderer; `feTile` is pass-through; turbulence/lighting are
   simplified; GPU SVG surfaces and upstream filter tiling caches are absent.
+
+## T239 inline box decorations and vertical text decoration lowering
+
+- Added `box_emit_inline_box` for cloned inline backgrounds/borders with
+  padding expansion (`box-decoration-break: clone`), emitted per line
+  fragment before glyphs.
+- `GlyphRun` carries the run's vertical-writing orientation; `TextDecoration`
+  carries the decorating box's metric font size, vertical underline side, and
+  propagated line-box baseline. Ancestor decoration lines resolve with their
+  decorating box's color/style/thickness and metrics, collapse identical
+  opaque duplicates, and lower down the column in vertical writing modes.
+- Unitless zero decoration lengths resolve to `0px`; ancestor lines snap to
+  device pixels like the Rust target while own inline lines preserve the
+  golden fixture raster behavior.

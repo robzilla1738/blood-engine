@@ -285,3 +285,14 @@ Closed the feasible R17 SVG layout gaps above:
 - Still not on the layout collector path: runtime `<text>`/`<textPath>`
   outlining into `SvgDraw` and full pattern edge anti-aliasing beyond the
   tile-clipped software surface.
+
+## T239 cloned inline edges
+
+- `RelEdge` now tracks physical start/end edge widths, edge-span ownership,
+  RTL sides, and `box-decoration-break: clone`. Inline layout tracks edges for
+  relative inlines, box edges, and cloned boxes; line fitting reserves cloned
+  edges on continuation lines and line ends; intrinsic min/max-content counts
+  cloned edges around every unbreakable piece and across forced breaks
+  (`br`).
+- Text fragments carry their line-box ascent for propagated decoration
+  baselines.
