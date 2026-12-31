@@ -471,7 +471,7 @@ with `before-{arguments,while,less-than,modulus,array-from,array-map,array-filte
   multi-chunk fix, 1+100 MiB bulk (**503 tests**); per-hop fetch timing spans/
   phase trace. Real Chrome WebDriver session/`measure_chrome_tabs`, live
   wptserve document/include/cookie bridge, module OSR evidence (**ae-testing
-  388**, `ae-devtools` **20**). Retained command-level `ViewportRenderer`,
+  390**, `ae-devtools` **20**). Retained command-level `ViewportRenderer`,
   scroll-only reuse/tile/sprite grouping, full AppKit `NSTextInputClient`/
   `interpretKeyEvents:`/screen rect, WebDriver durable storage runtime/live
   bounds, Wayland plan, 31 new upstream shell tests (**ae-shell 222 +

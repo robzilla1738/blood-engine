@@ -541,7 +541,7 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
   golden-regenerate helper, and transport-agnostic embedding) are documented
   in the relevant `PORT_STATUS.md` and
   [`../crates/ae-shell-headless/PORT_STATUS.md`](../crates/ae-shell-headless/PORT_STATUS.md).
-- `ae-testing` (388 tests) runners execute real scripts against the arena VM
+- `ae-testing` (390 tests) runners execute real scripts against the arena VM
   and report honest `ERROR`/`UNSUPPORTED` rows instead of fabricating passes.
   Curated WPT DOM fixtures report 20 PASS / 3 deliberate FAIL / 0 UNSUPPORTED
   (the three FAIL rows are deliberate failure-reporting fixtures); T97 closed

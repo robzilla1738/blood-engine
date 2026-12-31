@@ -33,8 +33,8 @@ accepts `PATH|SYM...` targets. `blood lint` accepts `NAME|FILE...` targets and
 A scoped `blood test crates/<name>` query is graph-scoped: it picks the
 package's local tests plus transitive tests from test dependencies (reported as
 `omitted=...` for the rest of the workspace). For example
-`blood test crates/ae-testing` picks 388 tests (388 passed / 0 skipped) while
-its local non-skipped declarations are 388, and the full `blood test` runs each
+`blood test crates/ae-testing` picks 390 tests (390 passed / 0 skipped) while
+its local non-skipped declarations are 390, and the full `blood test` runs each
 local declaration once. Package-attached test counts in the documentation are
 local non-skipped source declarations, which is also what the `xtask status`
 numeric-claim audit checks.

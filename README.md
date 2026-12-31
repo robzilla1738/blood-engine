@@ -183,7 +183,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   invalidation, and interrupt/LocationRequested parity. `ae-appkit` (21 tests)
   adds rich events/IME/surfaces, T266/T273 substring/screen-rect/
   `interpretKeyEvents:`/plain-key routing. `ae-devtools` (20 tests) adds
-  WebDriver Classic/BiDi protocol/transports; `ae-testing` (388 tests) adds
+  WebDriver Classic/BiDi protocol/transports; `ae-testing` (390 tests) adds
   receipt v2/replay/WPT server/perf_lab/js_micro/reftest/IDL cache/startup/
   Test262 VM/T207 R03+sandbox renderer tests/T274 real Chrome WebDriver
   session, measure_chrome_tabs, live wptserve document/include/cookie bridge,
@@ -469,7 +469,7 @@ gaps are:
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
 - **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (257 tests),
   `ae-embed` (112 tests), `ae-shell` (222 tests), `ae-shell-headless` (314
-  tests), `ae-testing` (388 tests), `ae-devtools` (20 tests), `ae-page` (127
+  tests), `ae-testing` (390 tests), `ae-devtools` (20 tests), `ae-page` (127
   tests), `ae-idl` (6 tests), `ae-storage` (93 tests), `ae-storage-kv` (38
   tests, 2 skipped heavy gates), `ae-wasm` (180 tests), `ae-webgpu` (20 tests),
   `ae-webrtc` (35 tests), `ae-a11y` (179 tests), `ae-kernel` (48 tests),

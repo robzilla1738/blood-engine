@@ -496,7 +496,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   remaining upstream tests, closing all SVG/CSSOM/phase-trace blockers, and
   adding real 8 MiB-stack 10k-deep rendering. 0 upstream tests remain unported;
   only the manual golden helper is skipped.
-- **`ae-testing` (388 tests, 388 passed):** complete harness
+- **`ae-testing` (390 tests, 390 passed):** complete harness
   surface (ratchet, Test262, WPT DOM/WASM/HTML5lib/URL selector/perf/
   repeatability/oracle/IPC-fuzz/startup/idlharness, CLI bins); T184 receipt v2/
   replay/WPT server/prelude/memory/startup/runner deltas; T197 perf_lab/

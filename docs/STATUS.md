@@ -42,14 +42,14 @@ macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 37,
 `ae-shell` 222, `ae-shell-headless` 314 (1 skip; 315 declarations),
 `ae-specgen` 9, `ae-storage` 93, `ae-storage-kv` 38 (2 upstream heavy gates
 skipped; 40 local declarations), `ae-style` 337 (1 WPT skip; 338 declarations),
-`ae-testing` 388, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
+`ae-testing` 390, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
 `ae-webidl` 3, `ae-webnn` 12, `ae-webrtc` 35, `ae-workers` 12, `ae-xml` 32,
 `ae-xslt` 69, `fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0;
 total **6,500 non-skipped source declarations**, **7 `@skip` declarations**,
 and **6,507 declarations** including skipped/target-gated tests. The macOS run
 picks 6,499 (the Linux-only Vulkan test is not picked on macOS and is reported
 as skipped) with 8 runtime skips. Scoped queries include transitive dependency
-tests (for example `blood test crates/ae-testing` reports 388 picked / 388
+tests (for example `blood test crates/ae-testing` reports 390 picked / 390
 passed / 0 skipped). All skips are listed below.
 
 **Linux caveat:** an earlier full Docker **Ubuntu 24.04 arm64** run
@@ -245,7 +245,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   skipped heavy gates) durable B+tree v2/WAL/blobs/checkpoints + T264 shared
   group commit/shared-mutex coalescing, lazy PinnedSnapshot/CoW, exact
   DurableStore.transaction base reads/bytes, and blob-local snapshot errors;
-  `ae-testing` (388 tests) receipt v2/replay/WPT server/perf_lab/js_micro/
+  `ae-testing` (390 tests) receipt v2/replay/WPT server/perf_lab/js_micro/
   reftest/IDL cache/startup/Test262 VM/T207 R03+sandbox renderer tests/T242
   Test262 VM expectations/T274 Chrome WebDriver session, measure_chrome_tabs,
   live wptserve document/include/cookie bridge, and Test262 module OSR
