@@ -708,3 +708,368 @@ test "durable an incomplete trailing frame recovers the committed prefix" {
         assert reopened.snapshot().try_get(b"c")? == .None
     }
 }
+
+priv struct DtGroupTicketArg {
+    priv shared: SharedDurableStore
+    priv gate: std.sync.Shared<std.sync.Semaphore>
+    priv tx: Transaction
+}
+
+@derive(Copy, Eq)
+priv struct DtGroupTicketOutcome {
+    priv committed: bool
+    priv conflict: bool
+    priv failed: bool
+}
+
+priv fn dt_group_ticket(
+    move arg: DtGroupTicketArg,
+) -> DtGroupTicketOutcome needs { std.sys.Fs } {
+    let DtGroupTicketArg { shared, gate, tx } = move arg
+    defer SharedDurableStore.close(move shared)
+    std.sync.Shared.with(gate) { semaphore =>
+        std.sync.Semaphore.acquire(semaphore, 1)
+    }
+    std.sync.Shared.release(move gate)
+    let outcome = DtGroupTicketOutcome {
+        committed: false
+        conflict: false
+        failed: false
+    }
+    match SharedDurableStore.commit(mut shared, move tx, .Strict) {
+        .Ok(_) => {
+            outcome.committed = true
+        }
+        .Err(KvError.Conflict { .. }) => {
+            outcome.conflict = true
+        }
+        .Err(_) => {
+            outcome.failed = true
+        }
+    }
+    outcome
+}
+
+priv fn dt_group_threads_run(root: str) -> Result<(u64, u64, bool, bool, GroupCommitStats, Result<Snapshot, KvError>), KvError> needs { std.sys.Fs, std.sys.Threads } {
+    let threads: u64 = 8
+    let payload = vec_filled(8_192, 0x5A)
+    let store = DurableStore.create(root)?
+    let shared = SharedDurableStore.new(store)
+    defer SharedDurableStore.close(move shared)
+    let gate = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0))
+    defer std.sync.Shared.release(move gate)
+    let base = SharedDurableStore.snapshot(mut shared)?
+    let tickets: Vec<(u64, Transaction)> = []
+    for tid in 0..threads {
+        let tx = base.transaction()
+        let key = "t/${tid}"
+        tx.insert(key, payload.view_of())?
+        tickets.push((tid, tx))
+    }
+    let handles: Vec<std.sys.Thread<DtGroupTicketOutcome>> = []
+    let spawned: u64 = 0
+    let spawn_failed = false
+    for ticket in move tickets {
+        let (tid, tx) = ticket
+        let arg = DtGroupTicketArg {
+            shared: SharedDurableStore.share(shared)
+            gate: std.sync.Shared.share(gate)
+            tx: tx
+        }
+        match std.sys.Thread.spawn(arg, { move item => dt_group_ticket(move item) }) {
+            .Ok(handle) => {
+                handles.push(handle)
+                spawned = std.u64.saturating_add(spawned, 1)
+            }
+            .Err(failure) => {
+                let failed_arg = failure.arg
+                SharedDurableStore.close(move failed_arg.shared)
+                std.sync.Shared.release(move failed_arg.gate)
+                spawn_failed = true
+            }
+        }
+    }
+    std.sync.Shared.with(gate) { semaphore =>
+        std.sync.Semaphore.release(semaphore, spawned)
+    }
+    let committed: u64 = 0
+    let conflicts: u64 = 0
+    let worker_failed = false
+    for handle in move handles {
+        let outcome = std.sys.Thread.join(handle)
+        if outcome.committed {
+            committed = std.u64.saturating_add(committed, 1)
+        }
+        if outcome.conflict {
+            conflicts = std.u64.saturating_add(conflicts, 1)
+        }
+        if outcome.failed {
+            worker_failed = true
+        }
+    }
+    let stats = SharedDurableStore.stats(shared)
+    let snapshot_result = SharedDurableStore.snapshot(mut shared)
+    .Ok((committed, conflicts, worker_failed, spawn_failed, stats, snapshot_result))
+}
+
+test "durable shared group commit coalesces concurrent threads" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.test.TempDir.with_prefix("kv-group-threads")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let threads: u64 = 8
+        let run = dt_group_threads_run(root)?
+        let committed = run.0
+        let conflicts = run.1
+        let worker_failed = run.2
+        let spawn_failed = run.3
+        let stats = run.4
+        let snapshot_result = run.5
+        assert !spawn_failed
+        assert !worker_failed
+        assert committed == 1
+        assert conflicts == threads - 1
+        assert stats.transactions == threads
+        assert stats.batches >= 1
+        assert stats.max_batch >= 2
+        assert stats.conflicts == threads - 1
+        assert stats.failures == 0
+        let snapshot = snapshot_result?
+        let present: u64 = 0
+        for tid in 0..threads {
+            let key = "t/${tid}"
+            if snapshot.get(key).is_some() {
+                present = std.u64.saturating_add(present, 1)
+            }
+        }
+        assert present == 1
+
+        let reopened = DurableStore.open(root)?
+        defer DurableStore.close_quiet(move reopened)
+        assert reopened.revision() == 1
+        let durable = reopened.snapshot()
+        let durable_present: u64 = 0
+        for tid in 0..threads {
+            let key = "t/${tid}"
+            if durable.get(key).is_some() {
+                durable_present = std.u64.saturating_add(durable_present, 1)
+            }
+        }
+        assert durable_present == 1
+    }
+}
+
+test "durable shared group commit isolates conflicts and clean commits" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("kv-group-conflict")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let store = DurableStore.create(root)?
+        let shared = SharedDurableStore.new(store)
+        defer SharedDurableStore.close(move shared)
+        let base = SharedDurableStore.snapshot(mut shared)?
+        let first = base.transaction()
+        first.insert(b"a", b"1")?
+        let stale = base.transaction()
+        stale.insert(b"b", b"2")?
+        assert SharedDurableStore.commit(mut shared, move first, .Strict)? == 1
+        match SharedDurableStore.commit(mut shared, move stale, .Strict) {
+            .Ok(_) => assert false
+            .Err(error) => assert error == KvError.Conflict { base: 0, current: 1 }
+        }
+        let clean = SharedDurableStore.snapshot(mut shared)?.transaction()
+        assert SharedDurableStore.commit(mut shared, move clean, .Relaxed)? == 1
+        let retry = SharedDurableStore.snapshot(mut shared)?.transaction()
+        retry.insert(b"b", b"2")?
+        assert SharedDurableStore.commit(mut shared, move retry, .Strict)? == 2
+        let stats = SharedDurableStore.stats(shared)
+        assert stats.transactions == 4
+        assert stats.conflicts == 1
+        assert stats.clean == 1
+        assert stats.failures == 0
+        let snapshot = SharedDurableStore.snapshot(mut shared)?
+        assert snapshot.get(b"a") == .Some(b"1".to_vec())
+        assert snapshot.get(b"b") == .Some(b"2".to_vec())
+    }
+}
+
+test "durable pinned snapshot keeps revision isolated across overwrites and compacts" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("kv-pinned-view")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let store = DurableStore.create(root)?
+        defer DurableStore.close_quiet(move store)
+        let first_blob = vec_filled(8_192, 11)
+        dt_put(mut store, b"inline", b"v1")?
+        dt_put(mut store, b"blob", first_blob.view_of())?
+        DurableStore.compact(mut store)?
+        let pinned_revision = store.revision()
+        let pinned_bytes = DurableStore.bytes(mut store)
+        let pinned = DurableStore.pinned_snapshot(mut store)?
+        defer PinnedSnapshot.close(move pinned)
+        for generation in 1..5u64 {
+            let next_blob = vec_filled(8_192, (generation * 17).to_u8())
+            dt_put(mut store, b"inline", "v${generation}")?
+            dt_put(mut store, b"blob", next_blob.view_of())?
+            DurableStore.compact(mut store)?
+        }
+        assert PinnedSnapshot.revision(pinned) == pinned_revision
+        assert PinnedSnapshot.try_get(mut pinned, b"inline")? == .Some(b"v1".to_vec())
+        assert PinnedSnapshot.try_get(mut pinned, b"blob")? == .Some(first_blob.clone())
+        assert PinnedSnapshot.bytes(mut pinned) == pinned_bytes
+        let scanned = PinnedSnapshot.scan(mut pinned, KeyRange.all())
+        assert Scan.error(scanned) is .None
+        let got: Vec<(Vec<u8>, Vec<u8>)> = []
+        for pair in scanned {
+            got.push(pair.clone())
+        }
+        let expected: Vec<(Vec<u8>, Vec<u8>)> = [
+            (b"blob".to_vec(), first_blob.clone()),
+            (b"inline".to_vec(), b"v1".to_vec()),
+        ]
+        assert got == expected
+        assert store.snapshot().get(b"inline") == .Some(b"v4".to_vec())
+        assert PinnedSnapshot.try_get(mut pinned, b"inline")? == .Some(b"v1".to_vec())
+        assert dt_blob_file_count(root)? >= 2
+    }
+}
+
+test "durable pinned snapshot captures uncheckpointed overlay values" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("kv-pinned-overlay")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let options = DurableOptions {
+            checkpoint_threshold_bytes: 16 * 1024 * 1024
+            wal_segment_bytes: 16 * 1024 * 1024
+            ..DurableOptions.default()
+        }
+        let store = DurableStore.create_with_options(root, options)?
+        defer DurableStore.close_quiet(move store)
+        let big = vec_filled(8_192, 0x33)
+        let tx = store.blind_transaction()
+        tx.insert(b"blob", big.view_of())?
+        tx.insert(b"inline", b"overlay")?
+        store.commit(move tx)?
+        assert DurableStore.stats(store)?.checkpoints == 0
+        let pinned = DurableStore.pinned_snapshot(mut store)?
+        defer PinnedSnapshot.close(move pinned)
+        let tx2 = store.blind_transaction()
+        tx2.insert(b"blob", b"replaced")?
+        tx2.insert(b"inline", b"new")?
+        store.commit(move tx2)?
+        DurableStore.compact(mut store)?
+        assert PinnedSnapshot.try_get(mut pinned, b"blob")? == .Some(big.clone())
+        assert PinnedSnapshot.try_get(mut pinned, b"inline")? == .Some(b"overlay".to_vec())
+        assert store.snapshot().get(b"blob") == .Some(b"replaced".to_vec())
+        assert PinnedSnapshot.bytes(mut pinned) == 4 + 8_192 + 6 + 7
+        assert PinnedSnapshot.get(mut pinned, b"inline") == .Some(b"overlay".to_vec())
+        let last = PinnedSnapshot.last(mut pinned, KeyRange.all())?
+        assert last == .Some((b"inline".to_vec(), b"overlay".to_vec()))
+    }
+}
+
+test "durable snapshot blob failures stay key local" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("kv-snapshot-blob-granular")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let bad = vec_filled(8_192, 0x21)
+        let good = vec_filled(8_192, 0x22)
+        {
+            let store = DurableStore.create(root)?
+            defer DurableStore.close_quiet(move store)
+            let tx = store.blind_transaction()
+            tx.insert(b"bad", bad.view_of())?
+            tx.insert(b"good", good.view_of())?
+            store.commit(move tx)?
+            DurableStore.compact(mut store)?
+        }
+        let bad_path = blob_path(root, 1)
+        let raw = std.sys.Fs.read(bad_path)?
+        raw[24] = raw[24] ^ 0xff
+        std.sys.Fs.write(bad_path, raw)?
+        let reopened = DurableStore.open(root)?
+        defer DurableStore.close_quiet(move reopened)
+        let snapshot = reopened.snapshot()
+        assert snapshot.try_get(b"bad") == .Err(KvError.Corrupt)
+        assert snapshot.get(b"bad") == .None
+        assert snapshot.try_get(b"good")? == .Some(good.clone())
+        assert snapshot.get(b"good") == .Some(good.clone())
+        let scanned = snapshot.scan(KeyRange.all())
+        assert Scan.error(scanned) == .Some(KvError.Corrupt)
+        let last_good = snapshot.last(KeyRange.all())?
+        assert last_good == .Some((b"good".to_vec(), good.clone()))
+        let only_bad = KeyRange {
+            lower: Bound.Included(b"bad".to_vec())
+            upper: Bound.Included(b"bad".to_vec())
+        }
+        match snapshot.last(only_bad) {
+            .Ok(_) => assert false
+            .Err(error) => assert error == KvError.Corrupt
+        }
+        let pinned = DurableStore.pinned_snapshot(mut reopened)?
+        defer PinnedSnapshot.close(move pinned)
+        assert PinnedSnapshot.try_get(mut pinned, b"bad") == .Err(KvError.Corrupt)
+        assert PinnedSnapshot.try_get(mut pinned, b"good")? == .Some(good.clone())
+
+        let overlay_dir = std.path.join(root, "overlay")
+        let overlay_root = overlay_dir.clone()
+        let options = DurableOptions {
+            checkpoint_threshold_bytes: 16 * 1024 * 1024
+            wal_segment_bytes: 16 * 1024 * 1024
+            ..DurableOptions.default()
+        }
+        let overlay_store = DurableStore.create_with_options(overlay_root, options)?
+        defer DurableStore.close_quiet(move overlay_store)
+        let tx = overlay_store.blind_transaction()
+        tx.insert(b"bad", bad.view_of())?
+        tx.insert(b"inline", b"ok")?
+        overlay_store.commit(move tx)?
+        assert DurableStore.stats(overlay_store)?.checkpoints == 0
+        let overlay_bad = blob_path(overlay_root, 1)
+        let overlay_raw = std.sys.Fs.read(overlay_bad)?
+        overlay_raw[24] = overlay_raw[24] ^ 0xff
+        std.sys.Fs.write(overlay_bad, overlay_raw)?
+        let overlay_snapshot = overlay_store.snapshot()
+        assert overlay_snapshot.try_get(b"bad") == .Err(KvError.Corrupt)
+        assert overlay_snapshot.get(b"bad") == .None
+        assert overlay_snapshot.get(b"inline") == .Some(b"ok".to_vec())
+    }
+}
+
+test "durable transaction reads committed base and reports exact bytes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("kv-tx-base")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let store = DurableStore.create(root)?
+        defer DurableStore.close_quiet(move store)
+        dt_put(mut store, b"base", b"1234")?
+        DurableStore.compact(mut store)?
+        assert store.snapshot().get(b"base") == .Some(b"1234".to_vec())
+        let tx = DurableStore.transaction(mut store)
+        assert tx.get(b"base") == .Some(b"1234".to_vec())
+        assert tx.bytes() == 8
+        tx.insert(b"new", b"xy")?
+        assert tx.get(b"base") == .Some(b"1234".to_vec())
+        assert tx.get(b"new") == .Some(b"xy".to_vec())
+        assert tx.bytes() == 13
+        assert tx.remove(b"base")?
+        assert tx.get(b"base") == .None
+        assert tx.bytes() == 5
+        assert store.commit(move tx)? == 2
+        assert store.snapshot().get(b"base") == .None
+        assert store.snapshot().get(b"new") == .Some(b"xy".to_vec())
+        assert DurableStore.bytes(mut store) == 5
+
+        let blind = DurableStore.blind_transaction(store)
+        assert blind.get(b"new") == .Some(b"xy".to_vec())
+        assert blind.get(b"base") == .None
+        blind.insert(b"blind", b"z")?
+        assert blind.bytes() == store.cached_logical_bytes
+        assert store.commit(move blind)? == 3
+        assert store.snapshot().get(b"blind") == .Some(b"z".to_vec())
+    }
+}

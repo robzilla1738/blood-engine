@@ -19,7 +19,7 @@ changed for this task; the new `ae-storage-kv` durable engine merged in
 | `src/web_storage.rs` | `web_storage.blood` | Ported cached usage metadata (`usage_key`) with exact set/remove/clear/copy-area accounting so quota checks and `web_storage_usage` stay equal to encoded area bytes. Ported upstream test. |
 | `src/lib.rs` | `lib.blood`, `durable.blood` | Added `Partition.evict`, `StorageTx.base_revision`/`is_dirty`; rewrote `DurablePartition` over `ae.storage.kv.DurableStore` with 16-byte little-endian `(id, quota)` user metadata, `commit_with_durability`, `sync`, `compact`, `evict`, and Blob reclaim; added `close`/`close_quiet` for Blood's linear lock. Kept the existing durable reopen/torn-file test adapted to the new meta format and added the upstream blob-reclaim `evict` test. |
 | `src/quota.rs` | `quota.blood` | Ported `StorageEstimate`, `StorageManager` (shared quota, logical LRU clock, persisted exemption, conflict-before-eviction, clear/estimate), and all 3 upstream tests. |
-| `src/service.rs` | `service.blood` | Ported the full bucket layer **and** the IndexedDB bridge: `StorageBucketKey` (SHA-256 directory naming, validation), profile registry and per-bucket `DurablePartition` stores cached in `StorageService.durable` for the service lifetime, fail-closed missing registry data/directory and orphan/missing bucket data checks, shared-quota LRU eviction excluding persisted and in-use buckets, explicit clear (including its `\x01idb` database bucket), estimate including database usage, persisted propagation to database buckets, `idb`/`idb_step`/`idb_has_events`/`idb_submit`/`set_idb_limits`, internal `idb_snapshot`/`idb_commit` (strict durability + registry sync counter)/`idb_compact`, and `protect_databases`. All 7 upstream service tests are covered (6 bucket tests plus the strict database-transaction registry sync test), plus a cache-ownership test and direct `idb_submit`/`idb_has_events` queue tests. |
+| `src/service.rs` | `service.blood` | Ported the full bucket layer **and** the IndexedDB bridge: `StorageBucketKey` (SHA-256 directory naming, validation), profile registry and per-bucket `DurablePartition` stores cached in `StorageService.durable` for the service lifetime, fail-closed missing registry data/directory and orphan/missing bucket data checks, shared-quota LRU eviction excluding persisted and in-use buckets, explicit clear (including its `\x01idb` database bucket), estimate including database usage, persisted propagation to database buckets, `idb`/`idb_step`/`idb_has_events`/`idb_submit`/`set_idb_limits`, internal `idb_snapshot`/`idb_commit` (strict durability + registry sync counter)/`idb_compact`, and `protect_databases`. All 7 upstream service tests are covered (6 bucket tests plus the strict database-transaction registry sync test), plus a cache-ownership test, direct `idb_submit`/`idb_has_events` queue tests, and a direct `service.idb` all-drain wrapper test. Registry writes use `DurableStore.blind_transaction()`. |
 | `src/idb_server/**` | `idb_proto.blood`, `idb_wire.blood`, `idb_server_core.blood`, `idb_server.blood` | Ported the complete server/proto/wire layer: `Command`/`Event`/`Op`/`Output`/`ErrorKind`/`Mode`/`Durability`/`Direction`/`Want`/`Source`/`Seek`/`Record`/`Schema` types, `IdbLimits`, exact Rust wire layout for command/event batches and `DatabaseMeta`, metadata catalog with numeric store/index IDs (rename without rewriting records), per-transaction copy-on-write overlay view, key-generator and auto-increment logic, unique/index maintenance and index population/drop, multi-entry indexes, cursor seek/continue/advance across all four directions, connection queues, `versionchange` blocking and `blocked` reporting, transaction scheduling by scope/creation order, bounded request/handle/backlog accounting per process/page account, result backlogs and stalled-page resume, disconnect cleanup, database deletion and blob reclaim, and `StorageService` bridge integration. |
 | `src/durable.rs` | removed upstream | Consolidated into `DurablePartition` over `ae.storage.kv` as above. |
 | `src/idb.rs`, `src/idb_cursor.rs`, `src/idb_tx.rs` | `idb.blood`, `idb_cursor.blood`, `idb_tx.blood`, `idb_tx_tests.blood` | Existing Blood IndexedDB catalog/transaction/cursor implementation is preserved unchanged for API and test compatibility (upstream replaced it with the server/proto layer below). New `IdbKey`/`IdbKeyPath` are additive; the new server layer is additive alongside the legacy partition API. |
@@ -69,41 +69,31 @@ changed for this task; the new `ae-storage-kv` durable engine merged in
 
 - `blood check` — ok (workspace)
 - `blood check crates/ae-storage` — ok
-- `blood test crates/ae-storage` — **92 passed, 0 failed, 0 skipped** (fresh run with `BLOOD_NO_VERDICT_CACHE=1`)
+- `blood test crates/ae-storage` — **93 passed, 0 failed, 0 skipped** (fresh run with `BLOOD_NO_VERDICT_CACHE=1`)
 - `blood lint crates/ae-storage` — exit 0, 0 warnings / 0 errors (advisory lints only)
 
 Test counts: Rust at `80d9660b` has 78 tests (58 unit + 20 integration in
-`tests/idb_server.rs`). Blood now has 92 active tests: all 68 tests from the
+`tests/idb_server.rs`). Blood now has 93 active tests: all 68 tests from the
 prior `ae-storage` port are preserved, plus the ported `wire.rs` unit test,
 all 20 `tests/idb_server.rs` integration-test equivalents in
 `idb_server_tests.blood`, the upstream service test
 `a_strict_database_transaction_syncs_the_registry`, a new
-`idb_submit`/`idb_has_events` queue/drain test, and a durable-handle cache
-ownership test. Upstream integration count: 20/20 ported.
+`idb_submit`/`idb_has_events` queue/drain test, a direct `service.idb`
+all-drain wrapper test, and a durable-handle cache ownership test. Upstream
+integration count: 20/20 ported.
 
 ## Remaining gaps (honest)
 
-- **Old Blood IndexedDB API retained.** `idb.blood`/`idb_tx.blood`/
+- **Legacy raw-byte IndexedDB API retained.** `idb.blood`/`idb_tx.blood`/
   `idb_cursor.blood` still expose the pre-`80d9660b` raw-byte catalog API and
-  its tests. The new `IdbServer`/proto/wire layer coexists with it; embedding
-  callers are not migrated off the legacy API in this task.
-- **Transport wiring lives in `ae-kernel`.** This crate exposes typed
-  `StorageService.idb`/`idb_step`/`idb_submit` and the wire codecs;
-  `ae-kernel/storage_proc.blood` now provides the kernel-scoped
-  `ClientToStorage`/`StorageToClient` channel adapter over a real `ae-ipc`
-  channel pair with bounded envelopes/handles, scan credit, typed error
-  mapping, IndexedDB batch decode → `idb_step` → `IdbEvents` splitting, and
-  cross-crate tests. There is still no OS-sandboxed `ae-storage-proc` child
-  binary, descriptor-passing blob pipes, or SIGKILL restart supervisor.
+  its tests; `ae-storage/durable.blood` tests and some embedders still use it.
+  The new `IdbServer`/proto/wire layer coexists with it; removing the old API
+  is an API break across `ae-storage`/`ae-embed`, not a literal port gap.
 - **Server transaction-view read class.** Windowed server reads materialize
   merged committed+overlay slices instead of streaming; observable ordering and
   visibility match upstream.
 - **`IdbLimits` result-backlog type.** `result_backlog` is `u64` rather than
-  Rust's `usize`; behavior and default value are identical on 64-bit targets.
-- **No direct test of the `StorageService.idb` drain helper itself.** The
-  upstream 20 tests exercise `idb_step`/`idb`/limits/pinning, and Blood adds
-  direct tests for `idb_submit`/`idb_has_events` queue/drain behavior; the
-  convenience `idb` all-drain wrapper is exercised through those callers but
-  not separately asserted.
+  Rust's `usize`; Blood has no `usize` scalar type, and behavior/default are
+  identical on 64-bit targets.
 - **Cache `Vary`/`ignoreSearch`.** Still not implemented upstream at
   `80d9660b`, so nothing was added.
