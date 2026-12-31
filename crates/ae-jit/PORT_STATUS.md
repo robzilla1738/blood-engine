@@ -30,16 +30,17 @@ safepoint/frame publication, and the ported test suite on top of the Blood
 
 ## Runtime gaps and honest adaptations
 
-1. **Guarded-region runtime now executes in the arena VM.** `ae.js.vm` owns
+1. **Guarded-region runtime executes in the arena VM.** `ae.js.vm` owns
    arena-side `Tier1Region`/`Guard`/safepoint/runtime types and installs plans
    through `Realm.eval_tier1_regions_report`; `vm_bridge.blood` translates
    `ae.jit` plans/reports at one boundary. `Tier1Program.eval_in`,
    `eval_in_report`, `eval_tier1_programs_report`, and the Tier 2/3 wrappers
    execute compiled leaves through the interpreter hook and return exact
    Tier 0 completions with real entries/completed/bailouts/property-cache/
-   max-frame telemetry. `LeafResult.Deferred` boundary markers carry no leaf
-   work: the interpreter dispatches the real opcode and the region claims no
-   entry or completion.
+   max-frame telemetry. `LeafResult.Deferred` boundary regions execute the
+   real opcode at the planning pc inside the region epoch and claim an entry
+   and completion only after that dispatch ran (a throw routes through the
+   interpreter's exception handler).
 2. **Bailout and deopt behavior is observed, not fabricated.**
    `runtime_tests.blood` proves typed bailouts (`AccessorProperty`,
    `MissingOwnProperty`, `NotAnObject`, `NotNumeric`, `Forced`), zero-bailout
@@ -69,25 +70,36 @@ safepoint/frame publication, and the ported test suite on top of the Blood
    `Root.release` (frame deopt releases its own roots). Arena interpreter
    registers are typed `JsValue` arenas rather than moving GC handles, so JIT
    frame register roots are not needed in the VM path.
-6. **Guard subset boundaries remain honest bailouts.** Exotic `arguments`
-   properties, custom `Symbol.hasInstance`/proxy/bound `instanceof` targets,
-   and BigInt strict-equality operands bail to Tier 0 with typed reasons rather
-   than approximating script-visible semantics. All other planner guards
-   (`Int32`, `Float64`, `Numeric`, `OwnInt32Property`, `OwnBooleanProperty`,
-   `OwnProperty`, `WritableOwnProperty`, `ToBoolean`, `IsUndefined`, `Function`,
-   `DeclareBinding`, `StrictEquality`, `OrdinaryHasInstance` for ordinary
-   functions) execute natively in the arena runtime. `max_frames` is the peak
-   observed `call_depth` while regions are installed.
+6. **Guard subset boundaries are explicit and honest.** `OwnProperty` reads
+   walk the prototype chain with the receiver's inline cache and exotic
+   array/`arguments` own-property probes (array `length`/elements, mapped
+   `arguments` bindings, indexed properties); `OwnInt32Property` /
+   `OwnBooleanProperty` use the same exotic own-property probe before the
+   ordinary receiver cache; `OrdinaryHasInstance` accepts native constructor
+   targets and resolves `prototype`/`Symbol.hasInstance` along the target
+   chain; `StrictEquality` compares BigInt operands by mathematical value with
+   a distinct key domain. Custom `Symbol.hasInstance`, bound-function/proxy
+   `instanceof` targets, proxy links, accessors, and non-list-exact exotic
+   links still bail to Tier 0 with typed reasons rather than approximating
+   script-visible semantics. All planner guards (`Int32`, `Float64`, `Numeric`,
+   `OwnInt32Property`, `OwnBooleanProperty`, `OwnProperty`,
+   `WritableOwnProperty`, `ToBoolean`, `IsUndefined`, `Function`,
+   `DeclareBinding`, `StrictEquality`, `OrdinaryHasInstance`) execute natively
+   in the arena runtime. `max_frames` is the peak observed `call_depth` while
+   regions are installed.
 7. **Ported `80d9660b` deopt/tier2 tests.** All 16 new `tests/deopt.rs` titles
    and `tests/tier2_resume.rs` are present and now exercise runtime hooks in
-   addition to planner/leaf invariants. The `runtime_tests.blood` file adds 10
-   focused runtime tests for the T227/T237/T249 gaps.
+   addition to planner/leaf invariants. The `runtime_tests.blood` file adds 16
+   focused runtime tests for the T227/T237/T249/T265 gaps (deferred boundary
+   dispatch, prototype-chain `OwnProperty`, exotic array/arguments properties,
+   native/bound/custom `instanceof`, and BigInt strict equality).
 8. **Dependency (`blood-engine/crates/ae-js-vm`) semantic gaps observed by tests.**
    - Right shift (`>>`) is evaluated as a logical shift by the arena VM in the
      tested paths (`(0 - 8) >> 1` gives `2147483644` rather than `-4`).
-   - Array holes/prototype lookup, mapped `arguments`, accessor side-effect
-     patterns, and substitute-realm (`$262`) test262 helpers are partially
-     implemented or absent in the arena VM.
+   - Prototype-chain and mapped-`arguments` property reads now execute in
+     guarded regions; array holes still bail typed (`MissingOwnProperty`),
+     and accessor side-effect patterns / substitute-realm (`$262`) test262
+     helpers remain partially implemented or absent in the arena VM.
 
    Where these prevent asserting a hard-coded Rust JS outcome, the ported tests
    assert parity with the actual Tier 0 evaluation (`Realm.eval`) instead, and
@@ -105,8 +117,13 @@ safepoint/frame publication, and the ported test suite on top of the Blood
 
 - `blood check crates/ae-jit` — ok
 - `blood lint crates/ae-jit` — 0 findings
-- `blood test crates/ae-jit` — 267 picked / 267 passed / 0 failed
+- `blood test crates/ae-jit` — 273 picked / 273 passed / 0 failed
   (upstream Rust at `80d9660b`: 249 tests; Blood includes the 4 legacy
   `dump_bytecode` tests absent upstream plus 3 extra script-tier, 1 extra
-  region boundary test, and 10 `runtime_tests.blood` runtime-hook tests)
+  region boundary test, and 16 `runtime_tests.blood` runtime-hook tests)
+- T265 Test262 selected 9-suite scope (`--tier all --jobs 3`): tier0
+  1328/1328, tier1 377/1328, tier2 1311/1328, tier3 949/1328 — exact match to
+  the Rust `80d9660b` reference counts; unavailability is unchanged and equal
+  to Rust (17/17/173). Evidence:
+  `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/parity-runs/blood-test262-t265/`.
 - `blood check` (workspace from `blood-engine/`) — ok
