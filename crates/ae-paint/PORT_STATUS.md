@@ -346,3 +346,10 @@ document carrier attributes.
   layers rather than rendering them at reduced resolution (upstream
   `SurfaceBudget` tile surfaces are not ported); `nested_filter_budget` still
   runs full-scene layer surfaces for the first four retained layers.
+
+## T254 typed `ComputedStyle` property storage (`b897d4a96`)
+
+- Paint/text test style helpers now construct `ae.style.PropertyMap`; paint
+  builder reads resolve through typed property-id groups with unchanged paint
+  output and behavior.
+- T254 verification: 165 active tests pass / 0 failed (165 declarations; local Rust tree 109 `#[test]` declarations).

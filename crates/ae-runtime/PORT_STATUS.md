@@ -218,3 +218,12 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
   same evaluation; layout snapshot still refreshes only at evaluation
   boundaries for host-side mutations; scroll offsets beyond the JS-clamped
   values are not re-clamped in snapshots.
+
+## T254 typed `ComputedStyle` property storage (`b897d4a96`)
+
+- Runtime layout-tree construction and presentational/control hints now build
+  and mutate `ae.style.PropertyMap` typed storage. `layout_tree_anonymous_style`
+  constructs the typed map directly, and `insert`/`remove` results are explicitly
+  discarded where the typed API returns the previous value. Existing runtime
+  behavior, including SVG/progressive paths, is unchanged.
+- T254 verification: 256 active tests pass / 0 failed (256 declarations; local Rust tree 224 `#[test]` declarations).

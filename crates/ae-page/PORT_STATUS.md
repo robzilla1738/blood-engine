@@ -196,3 +196,11 @@ Additional non-Rust/adapted skips:
   `send_beacon_is_non_blocking_and_enforces_keepalive_budget`,
   `an_unread_fetch_body_stops_the_producer_at_the_credit_window`,
   `a_large_streamed_fetch_body_arrives_whole`).
+
+## T254 typed `ComputedStyle` property storage (`b897d4a96`)
+
+- No `ae-page` source edits were needed for the `ComputedStyle` typed-field
+  switch: page layout/paint mutations (`insert`, `remove`, `specified.contains`)
+  now operate on typed `PropertyMap`/`PropertyIdSet` storage through the
+  compatibility helpers with unchanged output.
+- T254 verification: 110 active tests pass / 0 failed / 13 skipped (123 declarations; local Rust tree has 0 Rust `#[test]` declarations because page host tests are Blood-side integration tests).

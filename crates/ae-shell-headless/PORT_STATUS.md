@@ -391,3 +391,11 @@ intrinsic sizing is unchanged.
   scripts mutate style and immediately read geometry/`getComputedStyle` inside
   one evaluation; static scripted reads are covered by the un-adapted
   fieldset legend tests and `shadow_render` closed-root/generated-text cases.
+
+## T254 typed `ComputedStyle` property storage (`b897d4a96`)
+
+- No `ae-shell-headless` source edits were needed for the `ComputedStyle`
+  typed-field switch; render/layout scripting and SVG/progressive paths mutate
+  and read the typed storage through the compatibility helpers with unchanged
+  behavior.
+- T254 verification: 259 active tests pass / 0 failed / 49 skipped (308 declarations; local Rust tree 162 `#[test]` declarations).

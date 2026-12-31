@@ -576,3 +576,10 @@ changes, no central docs/workspace edits, no unsafe/stubs/todo):
 - **Linux Wayland native smoke**: deterministic `WaylandSmokePlan` tests pass;
   a native Linux Wayland compositor/window smoke remains platform-gated and
   cannot run on this macOS host.
+
+## T254 typed `ComputedStyle` property storage (`b897d4a96`)
+
+- No `ae-shell` source edits were needed for the `ComputedStyle` typed-field
+  switch; shell viewport/render smokes consume typed storage through the existing
+  style APIs.
+- T254 verification: 154 active tests pass / 0 failed (154 declarations; local Rust tree 42 `#[test]` declarations).
