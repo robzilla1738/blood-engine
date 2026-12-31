@@ -20,9 +20,10 @@ namespace ae.testing.wpt_dom
 //   what the realm actually does.
 // - Blood 0.0.26 cannot retain a stateful `FetchHost` trait object inside the
 //   realm. `WindowProxy.set_fetch_handler_fn` accepts a stateless function
-//   pointer; the WPT corpus loader needs `std.sys.Fs` and remains host-side
-//   script collection, so `CorpusFetchHost` validates/refuses corpus reads
-//   lexically rather than fabricating responses.
+//   pointer; offline corpus fetches remain lexical through `CorpusFetchHost`.
+//   The live `run_wptserve` bridge instead uses the host-driven
+//   `ae.runtime` script-fetch queue, draining/settling requests through the
+//   stateful `WptServeClient` outside the realm.
 // - Results still flow through `JSON.stringify(__wpt.results)` and
 //   `ae.specgen`, so a harness bug cannot silently become a pass.
 
@@ -1293,9 +1294,8 @@ priv fn is_testharness_candidate(path: str) -> bool needs { std.sys.Fs } {
 /// live `wptserve` realm. The hooks delegate to `window.fetch` against the
 /// local `test_driver` command prefix, matching upstream `run_wptserve`.
 ///
-/// Blood adaptation: the script is a standalone helper so it can be
-/// evaluated and tested independently of the unavailable stateful fetch
-/// bridge.
+/// The live `run_wptserve` path installs it over the script-fetch bridge and
+/// the standalone helper is independently unit-tested over a mocked fetch.
 pub fn test_driver_cookie_hook_script(prefix: str) -> str {
     let base = js_string_literal(prefix)
     let script = "(function(){var f=window.fetch.bind(window);var base=${base};"
@@ -1312,14 +1312,21 @@ pub fn test_driver_cookie_hook_script(prefix: str) -> str {
 
 /// Executes a single WPT test URL against a live local `wptserve` instance.
 ///
-/// The request URL and CA bundle are validated before execution. Blood's
-/// arena `FetchHost` trait is pure and cannot retain the stateful
-/// `WptServeClient` (Net/Clock effects), so live document and cookie traffic
-/// cannot cross the realm boundary; this returns an honest typed
-/// [`WptDomError.Unsupported`] instead of fabricating a report.
+/// Fetches the test document, external classic `<script>` dependencies, and all
+/// runtime `fetch()` calls through [`WptServeClient`] over real HTTP/1.1,
+/// HTTPS (CA-verified), and HTTP/2, with per-test cookie storage and
+/// nonce-scoped `test_driver` cookie commands.
+///
+/// # Errors
+/// Returns [`WptDomError.Usage`] when `options.url` is invalid or the TLS CA
+/// configuration cannot be loaded.
 pub fn run_wptserve(
     options: WptServeRunOptions,
-) -> Result<RunReport, WptDomError> needs { std.sys.Fs } {
+) -> Result<RunReport, WptDomError> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+} {
     let parsed = match ae.url.Url.parse(options.url) {
         .Ok(value) => value
         .Err(error) => {
@@ -1334,19 +1341,650 @@ pub fn run_wptserve(
             "invalid --wptserve-url: unsupported scheme '${scheme}'",
         ))
     }
-    let client = match ae.testing.wpt_server.WptServeClient.new(options.server) {
-        .Ok(value) => value
-        .Err(message) => return .Err(WptDomError.Usage(message))
-    }
-    let _ = client
     let fuel = match options.fuel {
         .Some(value) => value
         .None => INSTRUCTION_FUEL
     }
-    let _ = fuel
-    .Err(WptDomError.Unsupported(
-        "live wptserve fetch bridge is unavailable in this Blood port: the arena FetchHost trait is pure and cannot hold WptServeClient state; use --tests or run the WPT corpus offline",
+    let label = "${parsed.pathname()}${parsed.search()}"
+    let client = match ae.testing.wpt_server.WptServeClient.new(options.server) {
+        .Ok(value) => value
+        .Err(message) => return .Err(WptDomError.Usage(message))
+    }
+    let result = FileResult {
+        path: label.clone()
+        executed_scripts: 0
+        executed_externals: 0
+        externals: Vec.new<ExternalScript>()
+        notes: Vec.new<str>()
+        subtests: Vec.new<SubtestResult>()
+    }
+    let doc_req = ae.testing.wpt_server.WptRequest {
+        url: options.url.clone()
+        method: "GET"
+        headers: Vec.new<(str, str)>()
+        body: Vec.new<u8>()
+        include_credentials: true
+        is_top_level_navigation: true
+        document_origin: .Some(options.url.clone())
+        follow_redirects: true
+    }
+    let doc_resp = match client.fetch(doc_req) {
+        .Ok(resp) => resp
+        .Err(err) => {
+            result.notes.push("wptserve-fetch-error")
+            result.subtests.push(harness_row(
+                "<file>",
+                SubtestStatus.Error,
+                "wptserve fetch ${options.url}: ${err}",
+            ))
+            return .Ok(single_file_report(options.url, result))
+        }
+    }
+    if doc_resp.status < 200 || doc_resp.status >= 300 {
+        result.notes.push("wptserve-status: ${doc_resp.status}")
+        result.subtests.push(harness_row(
+            "<file>",
+            SubtestStatus.Error,
+            "wptserve ${doc_resp.url} returned HTTP ${doc_resp.status}",
+        ))
+        return .Ok(single_file_report(options.url, result))
+    }
+    let source = std.text.from_utf8(doc_resp.body) catch {
+        std.Malformed { .. } => {
+            result.notes.push("invalid-utf8")
+            std.text.from_utf8_lossy(doc_resp.body.clone())
+        }
+    }
+    let final_url = match ae.url.Url.parse(doc_resp.url) {
+        .Ok(value) => value
+        .Err(_) => parsed.clone()
+    }
+    let doc_path = final_url.pathname().clone()
+    let doc_href = ae.url.Url.href(final_url)
+    let doc_origin = ae.url.Origin.serialize(final_url.origin())
+    let extracted = extract_test_source(doc_path, source)
+    let includes = resolve_wptserve_includes(mut client, final_url, extracted.externals)
+    record_extraction(mut result, extracted, includes)
+    let any_loaded = false
+    for include in includes {
+        if include.is_loaded() {
+            any_loaded = true
+        }
+    }
+    if extracted.blocks.len() == 0 && !any_loaded {
+        return .Ok(single_file_report(options.url, result))
+    }
+    let window = match ae.runtime.WindowProxy.with_config(gc_config()) {
+        .Ok(value) => value
+        .Err(_) => {
+            result.subtests.push(harness_row(
+                "<realm>",
+                SubtestStatus.Error,
+                "the JavaScript realm could not be created",
+            ))
+            return .Ok(single_file_report(options.url, result))
+        }
+    }
+    window.set_instruction_fuel(fuel)
+    let dom_install = match options.corpus_root.clone() {
+        .Some(root) => {
+            let view = ae.runtime.FileDocumentView.new(
+                .Some(root.clone()),
+                .Some(root.clone()),
+            )
+            window.install_dom_with_view(ae.runtime.RuntimeView.File(view))
+        }
+        .None => window.install_dom()
+    }
+    match dom_install {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.subtests.push(harness_row(
+                "<realm>",
+                SubtestStatus.Error,
+                "the DOM bridge could not be installed: ${std.text.show(error)}",
+            ))
+            return .Ok(single_file_report(options.url, result))
+        }
+    }
+    match window.set_url_base(doc_href) {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.subtests.push(harness_row(
+                "<realm>",
+                SubtestStatus.Error,
+                "failed to set document URL base: ${std.text.show(error)}",
+            ))
+            return .Ok(single_file_report(options.url, result))
+        }
+    }
+    match window.install_script_fetch_bridge() {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.subtests.push(harness_row(
+                "<realm>",
+                SubtestStatus.Error,
+                "failed to install wptserve fetch bridge: ${std.text.show(error)}",
+            ))
+            return .Ok(single_file_report(options.url, result))
+        }
+    }
+    let td_prefix = "http://test-driver.invalid/${std.sys.Clock.now()}-${std.perf.now_ns()}/"
+    let td_setup = test_driver_cookie_hook_script(td_prefix)
+    if !is_any_js(doc_path) {
+        load_document(mut window, source, mut result)
+    }
+    let uses_testharness = is_any_js(doc_path)
+    if !uses_testharness {
+        for include in includes {
+            if include.status() == ExternalStatus.HarnessProvided {
+                uses_testharness = true
+            }
+        }
+    }
+    if !install_harness(mut window, mut result, label, uses_testharness) {
+        return .Ok(single_file_report(options.url, result))
+    }
+    match evaluate(mut window, td_setup) {
+        .Ok(_) => {}
+        .Err(error) => {
+            result.subtests.push(harness_row(
+                "<test_driver>",
+                SubtestStatus.Error,
+                "failed to install test_driver hooks: ${error}",
+            ))
+        }
+    }
+    let has_corpus = match options.corpus_root {
+        .Some(_) => true
+        .None => false
+    }
+    let frame_root = match options.corpus_root {
+        .Some(root) => root
+        .None => "/nonexistent-wpt-root"
+    }
+    let frame_dir = frame_root.clone()
+    if has_corpus {
+        let boot_loaded = attach_nested_frames(
+            mut window,
+            frame_root,
+            frame_dir,
+        )
+        finish_frame_navigation(mut window, boot_loaded)
+    }
+    let harness_rows = Vec.new<SubtestResult>()
+    let steps = execution_plan(extracted.blocks, includes)
+    publish_named_elements(mut window)
+    let site = WptServeSite {
+        doc_url: doc_href
+        doc_origin: doc_origin
+        td_prefix: td_prefix
+    }
+    evaluate_wptserve_steps(
+        mut window,
+        steps,
+        extracted.blocks,
+        includes,
+        mut result,
+        mut harness_rows,
+        mut client,
+        site,
+        frame_root,
+        frame_dir,
+    )
+    fire_window_load(mut window, mut harness_rows, frame_root, frame_dir)
+    pump_wptserve_async(
+        mut window,
+        mut client,
+        site.doc_url,
+        site.doc_origin,
+        site.td_prefix,
+        mut harness_rows,
+    )
+    finish_wptserve_harness(
+        mut window,
+        mut client,
+        site.doc_url,
+        site.doc_origin,
+        site.td_prefix,
+        mut result,
+        mut harness_rows,
+    )
+    .Ok(single_file_report(options.url, result))
+}
+
+priv fn wptserve_respond_request(
+    mut client: ae.testing.wpt_server.WptServeClient,
+    request: ae.js.vm.HostFetchRequest,
+    doc_url: str,
+    doc_origin: str,
+    td_prefix: str,
+) -> Result<ae.js.vm.HostFetchResponse, str> needs {
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    if request.url.starts_with(td_prefix) {
+        let op = request.url[td_prefix.len()..request.url.len()].clone()
+        let status: u16 = 200
+        let status_text = "OK"
+        let body = if op == "delete_all_cookies" {
+            ae.testing.wpt_server.WptServeClient.clear_cookies(mut client)
+            "{}"
+        } else if op == "get_all_cookies" {
+            ae.testing.wpt_server.WptServeClient.all_cookies_json(
+                client,
+                doc_url,
+            )
+        } else if op.starts_with("get_named_cookie?name=") {
+            let encoded = op["get_named_cookie?name=".len()..op.len()].clone()
+            let name = ae.url.percent_decode_str(encoded)
+            ae.testing.wpt_server.WptServeClient.named_cookie_json(
+                client,
+                doc_url,
+                name,
+            )
+        } else {
+            status = 404
+            status_text = "Not Found"
+            "null"
+        }
+        let headers = Vec.new<(str, str)>()
+        headers.push(("content-type", "application/json"))
+        headers.push(("access-control-allow-origin", "*"))
+        return .Ok(ae.js.vm.HostFetchResponse {
+            url: "http://test-driver.invalid/${op}"
+            status: status
+            status_text: status_text
+            headers: headers
+            body: std.bytes.of_str(body)
+            redirected: false
+        })
+    }
+    let req_origin = match ae.url.Url.parse(request.url) {
+        .Ok(value) => ae.url.Origin.serialize(value.origin())
+        .Err(_) => ""
+    }
+    let include_credentials = match request.credentials.clone() {
+        "include" => true
+        "omit" => false
+        _ => req_origin == doc_origin
+    }
+    let wpt_req = ae.testing.wpt_server.WptRequest {
+        url: request.url.clone()
+        method: request.method.clone()
+        headers: request.headers.clone()
+        body: request.body.clone()
+        include_credentials: include_credentials
+        is_top_level_navigation: false
+        document_origin: .Some(doc_url.clone())
+        follow_redirects: false
+    }
+    let resp = match client.fetch(wpt_req) {
+        .Ok(value) => value
+        .Err(message) => return .Err(message)
+    }
+    .Ok(ae.js.vm.HostFetchResponse {
+        url: resp.url
+        status: resp.status
+        status_text: resp.status_text
+        headers: resp.headers
+        body: resp.body
+        redirected: resp.redirected
+    })
+}
+
+priv fn pump_wptserve_fetches(
+    mut window: ae.runtime.WindowProxy,
+    mut client: ae.testing.wpt_server.WptServeClient,
+    doc_url: str,
+    doc_origin: str,
+    td_prefix: str,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Clock } {
+    let total: u64 = 0
+    let rounds: u64 = 0
+    while rounds < 64 {
+        let pending = match window.script_fetch_pending() {
+            .Ok(value) => value
+            .Err(error) => {
+                return .Err("script fetch queue: ${std.text.show(error)}")
+            }
+        }
+        if pending.is_empty() {
+            break
+        }
+        for item in move pending {
+            let outcome = wptserve_respond_request(
+                mut client,
+                item.request,
+                doc_url,
+                doc_origin,
+                td_prefix,
+            )
+            match window.settle_script_fetch(item.id, outcome) {
+                .Ok(_) => {}
+                .Err(error) => {
+                    return .Err("script fetch settle: ${std.text.show(error)}")
+                }
+            }
+            total += 1
+        }
+        rounds += 1
+    }
+    if rounds >= 64 {
+        return .Err("script fetch bridge exceeded 64 rounds")
+    }
+    .Ok(total)
+}
+
+priv fn pump_wptserve_async(
+    mut window: ae.runtime.WindowProxy,
+    mut client: ae.testing.wpt_server.WptServeClient,
+    doc_url: str,
+    doc_origin: str,
+    td_prefix: str,
+    mut harness_rows: Vec<SubtestResult>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 64 {
+        let before = match pump_wptserve_fetches(
+            mut window,
+            mut client,
+            doc_url,
+            doc_origin,
+            td_prefix,
+        ) {
+            .Ok(value) => value
+            .Err(message) => {
+                harness_rows.push(harness_row(
+                    "<fetch>",
+                    SubtestStatus.Error,
+                    message,
+                ))
+                return
+            }
+        }
+        pump_async_steps(mut window, mut harness_rows)
+        let after = match pump_wptserve_fetches(
+            mut window,
+            mut client,
+            doc_url,
+            doc_origin,
+            td_prefix,
+        ) {
+            .Ok(value) => value
+            .Err(message) => {
+                harness_rows.push(harness_row(
+                    "<fetch>",
+                    SubtestStatus.Error,
+                    message,
+                ))
+                return
+            }
+        }
+        if before == 0 && after == 0 {
+            return
+        }
+        rounds += 1
+    }
+    harness_rows.push(harness_row(
+        "<fetch>",
+        SubtestStatus.Error,
+        "script fetch and async queues exceeded 64 pump rounds",
     ))
+}
+
+@derive(Eq)
+priv struct WptServeSite {
+    doc_url: str
+    doc_origin: str
+    td_prefix: str
+}
+
+priv fn evaluate_wptserve_steps(
+    mut window: ae.runtime.WindowProxy,
+    steps: Vec<Step>,
+    blocks: Vec<ScriptBlock>,
+    includes: Vec<ResolvedInclude>,
+    mut result: FileResult,
+    mut harness_rows: Vec<SubtestResult>,
+    mut client: ae.testing.wpt_server.WptServeClient,
+    site: WptServeSite,
+    root: str,
+    test_dir: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    for step in steps {
+        let pair: Option<(str, str)> = match step.source {
+            .Inline(index) => {
+                let block = blocks[index].clone()
+                result.executed_scripts += 1
+                let label = script_label(block)
+                .Some((label, block.source))
+            }
+            .External(index) => {
+                let include = includes[index].clone()
+                match include.outcome {
+                    .Loaded { source, .. } => {
+                        result.executed_externals += 1
+                        let label = "<script src=${js_string_literal(include.reference.url)}>"
+                        .Some((label, source.clone()))
+                    }
+                    _ => .None
+                }
+            }
+        }
+        let (label, source) = match pair {
+            .Some(value) => value
+            .None => continue
+        }
+        let evaluated = window.eval(source)
+        publish_named_elements(mut window)
+        let loaded = attach_nested_frames(mut window, root, test_dir)
+        finish_frame_navigation(mut window, loaded)
+        pump_animation_frames(mut window, mut harness_rows)
+        pump_wptserve_async(
+            mut window,
+            mut client,
+            site.doc_url,
+            site.doc_origin,
+            site.td_prefix,
+            mut harness_rows,
+        )
+        let error = match evaluated {
+            .Ok(_) => continue
+            .Err(error) => error
+        }
+        let (name, message) = vm_error_parts(error)
+        let single = match evaluate(mut window, "__wpt.single !== null") {
+            .Ok(value) => value == "true"
+            .Err(_) => false
+        }
+        let folded: Result<(), str> = if single {
+            fold_single_error(mut window, name, message)
+        } else {
+            .Err("")
+        }
+        if !single || folded is .Err(_) {
+            harness_rows.push(harness_row(
+                label,
+                SubtestStatus.Error,
+                "${name}: ${message}",
+            ))
+        }
+        pump_wptserve_async(
+            mut window,
+            mut client,
+            site.doc_url,
+            site.doc_origin,
+            site.td_prefix,
+            mut harness_rows,
+        )
+    }
+}
+
+priv fn finish_wptserve_harness(
+    mut window: ae.runtime.WindowProxy,
+    mut client: ae.testing.wpt_server.WptServeClient,
+    doc_url: str,
+    doc_origin: str,
+    td_prefix: str,
+    mut result: FileResult,
+    mut harness_rows: Vec<SubtestResult>,
+) needs { std.sys.Net, std.sys.Clock } {
+    pump_wptserve_async(
+        mut window,
+        mut client,
+        doc_url,
+        doc_origin,
+        td_prefix,
+        mut harness_rows,
+    )
+    match evaluate(mut window, "__wpt.finish()") {
+        .Ok(_) => {}
+        .Err(message) => {
+            harness_rows.push(harness_row(
+                "<harness>",
+                SubtestStatus.Error,
+                "harness could not finish: ${message}",
+            ))
+        }
+    }
+    match collect_harness_results(mut window) {
+        .Ok(rows) => {
+            for row in move rows {
+                result.subtests.push(row)
+            }
+        }
+        .Err(message) => {
+            harness_rows.push(harness_row(
+                "<harness>",
+                SubtestStatus.Error,
+                "unreadable harness results: ${message}",
+            ))
+        }
+    }
+    if result.subtests.is_empty() && harness_rows.is_empty() {
+        result.notes.push("no-subtests")
+    }
+}
+
+priv fn resolve_wptserve_includes(
+    mut client: ae.testing.wpt_server.WptServeClient,
+    doc_url: ae.url.Url,
+    references: Vec<ExternalReference>,
+) -> Vec<ResolvedInclude> needs { std.sys.Net, std.sys.Clock } {
+    let resolved = Vec.new<ResolvedInclude>()
+    for reference in references {
+        resolved.push(ResolvedInclude {
+            reference: reference.clone()
+            outcome: resolve_wptserve_include(mut client, doc_url, reference)
+        })
+    }
+    let order = Vec.new<(u64, u64)>()
+    for i in 0..resolved.len() {
+        order.push((resolved[i].reference.ordinal, i))
+    }
+    order.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => a.1.cmp(b.1)
+            other => other
+        }
+    }
+    let sorted = Vec.with_capacity<ResolvedInclude>(resolved.len())
+    for pair in order {
+        sorted.push(resolved[pair.1].clone())
+    }
+    sorted
+}
+
+priv fn resolve_wptserve_include(
+    mut client: ae.testing.wpt_server.WptServeClient,
+    doc_url: ae.url.Url,
+    reference: ExternalReference,
+) -> ResolvedOutcome needs { std.sys.Net, std.sys.Clock } {
+    let target = reference.url.trim()
+    if target.is_empty() {
+        return ResolvedOutcome.Missing
+    }
+    let resolved = match ae.url.Url.parse_with_base(target, .Some(doc_url.clone())) {
+        .Ok(value) => value
+        .Err(_) => return ResolvedOutcome.Missing
+    }
+    let scheme = resolved.scheme().clone()
+    if scheme != "http" && scheme != "https" {
+        return ResolvedOutcome.Remote
+    }
+    let path = resolved.pathname().clone()
+    if is_harness_resource(path) {
+        return ResolvedOutcome.HarnessProvided
+    }
+    let req = ae.testing.wpt_server.WptRequest {
+        url: ae.url.Url.href(resolved)
+        method: "GET"
+        headers: Vec.new<(str, str)>()
+        body: Vec.new<u8>()
+        include_credentials: true
+        is_top_level_navigation: false
+        document_origin: .Some(ae.url.Url.href(doc_url))
+        follow_redirects: true
+    }
+    match client.fetch(req) {
+        .Ok(resp) => {
+            if resp.status >= 200 && resp.status < 300 {
+                let source: Option<str> = try std.text.from_utf8(resp.body)
+                let source = match source {
+                    .Some(text) => text
+                    .None => std.text.from_utf8_lossy(resp.body.clone())
+                }
+                ResolvedOutcome.Loaded {
+                    relative: path
+                    source: source
+                }
+            } else if resp.status == 404 {
+                ResolvedOutcome.Missing
+            } else {
+                ResolvedOutcome.Unreadable
+            }
+        }
+        .Err(_) => ResolvedOutcome.Unreadable
+    }
+}
+
+priv fn single_file_report(tests: str, result: FileResult) -> RunReport {
+    let files = Vec.new<FileResult>()
+    files.push(result.clone())
+    let totals = Totals {
+        files_selected: files.len()
+        ..Totals.default()
+    }
+    for file in files.clone() {
+        if file.executed_scripts > 0 || file.executed_externals > 0 {
+            totals.files_executed += 1
+        }
+        if !file.subtests.is_empty() {
+            totals.files_with_subtests += 1
+        }
+        totals.subtests += file.subtests.len()
+        totals.pass += file.count(SubtestStatus.Pass)
+        totals.fail += file.count(SubtestStatus.Fail)
+        totals.error += file.count(SubtestStatus.Error)
+        totals.unsupported += file.count(SubtestStatus.Unsupported)
+        for row in file.subtests {
+            if row.status == SubtestStatus.Unsupported
+                && missing_api_name(row.message) is .None
+            {
+                totals.unresolved_unsupported += 1
+            }
+        }
+    }
+    RunReport {
+        tests: tests.clone()
+        filter: .None
+        limit: .None
+        directories: directory_counts(files.clone())
+        missing_apis: collect_missing_apis(files)
+        files: files
+        totals: totals
+    }
 }
 
 pub fn run(options: RunOptions) -> Result<RunReport, WptDomError> needs { std.sys.Fs } {
