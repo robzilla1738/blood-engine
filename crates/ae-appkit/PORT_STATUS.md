@@ -203,3 +203,22 @@ Ported the remaining AppKit window surface and rich pump surfaces from Rust
 - **Native window frame helper**: added `ae_appkit_send_void_rect_bool` and `Window.set_frame` (`setFrame:display:`) for live resize paths; typed geometry validation rejects non-finite or non-positive sizes.
 - **Pure models + tests**: added `TextInputSubstring`, `text_input_substring_for_proposed_range`, `text_input_view_rect`, `text_input_screen_rect`, and `text_input_should_interpret_consumed_key`, covered by 2 new tests (clamped/surrogate substring behavior and caret-to-screen conversion). Blood `ae-appkit` now has **21** active tests, all passing (Rust reference remains 15).
 - **Remaining**: marked-text only substring buffer; first-rect caret x/width approximate without glyph metrics; plain consumed keys are still handled by the shell unless composition is active; no live WindowServer/system-IME smoke test; live listener still does not retain an `NSWindow` across requests.
+
+## T273 upstream deltas (80d9660b)
+
+- **Plain-key `interpretKeyEvents:` routing**: `lib.blood` adds
+  `text_input_should_route_plain_key(modifiers, has_marked_text)`;
+  `platform.blood` routes plain consumed key-down events (no
+  Command/Control/Option, non-empty text, or active marked composition) through
+  the content view's `interpretKeyEvents:` bridge, while shortcut chords and
+  Option dead keys stay on the direct/composer path. The existing text-input
+  model test covers plain routing vs shortcut suppression.
+- **Counts**: Blood `ae-appkit` remains **21** active tests, all passing; no
+  upstream `ae-appkit` test attributes are unported (upstream 15).
+
+### Remaining gaps after T273
+
+- `attributedSubstringForProposedRange` still serves the marked-text buffer only
+  (not surrounding document text); `firstRectForCharacterRange` caret x/width
+  still approximates without glyph metrics.
+- No live WindowServer/system-IME smoke test is committed on this host.

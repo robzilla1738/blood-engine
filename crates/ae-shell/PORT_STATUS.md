@@ -702,3 +702,71 @@ changes, no central docs/workspace edits, no unsafe/stubs/todo):
   stress, and full ViewportRenderer integration tests (keyframes, image
   cache eviction, sprite foreground overlays, hit-test live compositor, etc.).
 - **Linux Wayland native smoke** remains platform-gated/unported.
+
+## T273 upstream deltas (80d9660b)
+
+Closed the next feasible `ae-shell` / `ae-appkit` gaps in Blood (no Rust tree
+changes, no central docs/workspace edits, no unsafe/stubs/todo):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| Interactive query/navigation helpers | `interactive/mod.blood`, `interactive/geometry.blood`, `interactive/navigation.blood` | Added `InteractiveBrowser.visible_text` (skips `head`/`script`/`style`/`noscript`/`template`/`title`, `hidden`, and inline `display:none`/`visibility:hidden`), `visible_link_center`, `visible_same_origin_link_center` (with unsafe-journey href filtering, `_blank`/same-path fallbacks, and viewport scroll offsets), `visible_text_input_center`, `is_focused_text_entry`, `is_focused_secure_field`, `take_root_pending_navigation`, `sync_root_spa_url`, and `scroll_to_url_fragment`. Link activation now resolves same-document fragments and `target="_blank"` through `resolve_click_navigation`; click fallback consumes script-issued `Location` navigations; `scroll_to` updates the kernel scroll position used by hit testing; same-document traversal restores URL/fragment scroll. Click outcomes now carry `applied`, empty clicks return `activated=false/applied=false`, and focused-element assignment respects `Document.is_focusable`. Hit testing honors `visibility:hidden`/`collapse`, clips fragments to overflow scrollports, and orders overlapping candidates by inherited `z-index`. Live layout now runs the container-query second style/layout pass and installs local external stylesheets from the frame base directory. Wired `visible_text`, link/input centers, `sync_root_spa_url`, `tab_prev`, and `compute_tab_strip_layout` into production paths so lint reports no new warnings. |
+| Interactive/large-payload/window/chrome tests | `interactive_input_tests.blood`, `viewport_renderer.blood`, `window_chrome.blood`, `chrome_pages.blood`, `window_ui.blood` | Ported 15 interactive-input tests (inline anchor, visible text, internal about links, same-document fragment traversal, scrolled link/back restore, visible same-origin link + text-input targeting, empty-space click, z-index/hidden overlay, container queries + overflow clip, target=_blank refusal, programmatic location/`pushState` sync, external stylesheet layout, shadow-tree scene probe), 2 large-payload tests (`a_large_document_survives_leaving_and_coming_back` at 400 KiB and `a_page_with_two_thousand_buttons_opens_and_tabs_to_the_last`), 6 retained-viewport tests (compositor keyframes + offscreen culling parity, canvas-only incremental parity, backdrop child-animation dirty bound, removing elements before backdrop filter, selection move/system-font toggle parity, external image+stylesheet cache parity), 1 responsive tab-strip layout test, 1 narrow/disabled chrome test, and 1 `NavigationCoordinator` typed-error/POST-retry test. |
+| Retained scene invalidation probe | `interactive/mod.blood`, `window_ui.blood` | Added `InteractiveBrowser.scene_invalidation_probe` returning DOM outer markup including open/closed shadow-tree serializations plus a digest covering canvas revision, SMIL revision, active CSSOM rule overrides, and adopted stylesheet hashes. `window_try_retained_frame` now keys scroll-only scene reuse from this probe instead of outer HTML + canvas revision alone. Also fixed a pre-existing FNV hash bug (`saturating_mul` saturated window scene keys and tile/sprite hashes; now uses `wrapping_mul`), so DOM/shadow/CSSOM changes actually invalidate retained scenes. |
+| AppKit plain-key IME routing | `ae-appkit/lib.blood`, `ae-appkit/platform.blood`, `ae-appkit/lib_tests.blood` | Added `text_input_should_route_plain_key(modifiers, has_marked_text)` and routed plain consumed key-down events (printable, Backspace, Enter, Tab, Escape, caret keys without Command/Control/Option) through the content view's `interpretKeyEvents:` bridge, leaving shortcut chords and dead keys on the direct/composer path. Extended the existing model test with plain-key routing cases. |
+| Shadow probe dependency | `ae-shell/package.blood` | Declared `Dep { name: "ae-html" }` for the shadow-root mutation test (`ShadowOptions`/`ShadowRootMode`). |
+
+### Test count after T273
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes; Rust `ae-appkit`: **15**.
+- Blood `ae-shell`: **191** active tests, all passing (167 preserved + 24 new:
+  15 interactive-input/large-payload + 6 retained-viewport + 1 chrome layout +
+  1 chrome narrow render + 1 window navigation-coordinator probe). Blood
+  `ae-appkit`: **21** active tests, all passing (existing tests extended; count
+  unchanged). `blood test crates/ae-shell crates/ae-appkit --timeout 180`
+  reports 212 picked / 212 passed / 0 failed / 0 skipped.
+- Upstream mapping: **132/223** upstream `ae-shell` test attributes now have a
+  Blood counterpart (including the 2 ported `large_payloads` cases and the 6
+  new viewport cases); **91** upstream test functions remain unported: 10
+  `viewport_renderer` (incremental scroll/animation/input parity,
+  fixed/sticky scroll blit parity, delayed image arrival, scoped backdrop
+  eviction, aux-trigger, sprite foreground/backdrop fallback, painted-pixel and
+  live-compositor hit tests), 2 `interactive_input` (capture-free module loader
+  import map; preload standards-mode shim), 9 `large_payloads`, 3 ignored CLI
+  WindowServer smokes, 8 `cpu_waste_regression`, 7 `mac_input_journeys`, 10
+  `smil_live`, 11 `progressive_shell`, 6 `preview_cpu_journeys`, 7
+  `r16_viewport_3d`, 5 `host_child_authority`, 3 `indexeddb_profile`,
+  2 `network_session`, 2 `perf_and_recovery`, 1 each
+  `a11y_child_authority`/`hang_stop_latency`/`http_documents`/`many_tabs`/
+  `reliability_stress`/`renderer_loss_pending`. Blood additionally carries 59
+  tests covering newer shell/WebDriver/kernel/compositor surfaces. Rust vs
+  Blood attribute gap: 223 vs 191 (32).
+
+### Remaining gaps after T273
+
+- **Retained renderer**: dirty rects are still rasterized per changed scene unit
+  rather than tile-chunk hashed into the sprite/backdrop compositor; the safe
+  sprite path remains the opaque solid-rectangle subset (no static foreground
+  overlay compositing and no backdrop-entry fallback test). Fixed/sticky
+  scroll-blit parity, delayed image arrival, scoped backdrop eviction,
+  aux-trigger reuse, and live-compositor hit tests remain unported. Complex
+  nested sticky/scroll containers beyond the shared layout engine tests remain
+  unverified. Shadow DOM/CSSOM invalidation is covered by the new probe only
+  when mutations reach the host document/runtime CSSOM state (arena realm shadow
+  mutations that are not synced into the host document by `evaluate_in_frame`
+  remain an arena limitation).
+- **AppKit**: `attributedSubstringForProposedRange` still serves the
+  marked-text buffer only (not surrounding document text); `firstRect` caret
+  x/width still approximates without glyph advances; plain consumed keys are
+  now routed through `interpretKeyEvents:` as models, but there is still no live
+  WindowServer/system-IME smoke test on this host.
+- **WebDriver**: live NSWindow is still opened/read/released at CLI start, not
+  retained across requests, so `set_window_rect` updates the backend rect/bounds
+  snapshot and `Window.set_frame` exists for a future live listener; durable
+  profile storage persists the Web Storage runtime snapshot, not IndexedDB
+  beyond that snapshot.
+- **Stress/payload**: `page_text_is_reported_whole` at the upstream 40,000-word
+  scale exceeded the 180 s per-test timeout in Blood's interactive composite
+  path, so it was not kept; 2 KiB-word-scale `visible_text` is covered by
+  focused tests. The 50 MiB HTTP/document tests remain unported.
+- **Linux Wayland native smoke** remains platform-gated/unported.
