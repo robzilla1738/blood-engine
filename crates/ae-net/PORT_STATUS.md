@@ -1845,3 +1845,18 @@ The Rust tree is untouched.
   MIME/security/client behavior; remaining upstream test gaps are the service
   module and the client/cache tests listed above.
 
+
+## T258 portable client/session updates
+
+- `ClientConfig` pinned-verifier configuration is now storable/portable instead
+  of carrying a function pointer: `PeerVerifier` uses `PinnedCert(Vec<u8>)` /
+  `PinnedReject`; `client_config_with_pinned_cert` and
+  `client_config_with_rejecting_verifier` replace the callback form (all
+  in-tree tests and `fuzz/net_proxy_decode.blood` updated). This lets
+  `HttpClient` live in a shared `std.sync.Mutex` behind `NetworkProfile`.
+- `HttpClient` now tracks successful TCP+TLS transport dials
+  (`HttpClient.tls_handshakes_opened`) and exposes
+  `HttpClient.close_idle_connections`; `CookieStore.merge_from` merges shared
+  cookie jars, and `HttpClient.reputation` stores a portable
+  `Option<ReputationVerdict>` instead of a function pointer.
+- `blood test crates/ae-net --timeout 180`: 489 passed, 0 failed, 0 skipped.

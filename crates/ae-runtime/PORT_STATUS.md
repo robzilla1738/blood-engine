@@ -218,3 +218,20 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
   same evaluation; layout snapshot still refreshes only at evaluation
   boundaries for host-side mutations; scroll offsets beyond the JS-clamped
   values are not re-clamped in snapshots.
+
+
+## T258 runtime fetch bridge updates
+
+- `script_fetch.blood`'s installed bridge now handles `AbortController`
+  (pre-aborted fetch rejects immediately; aborting a queued fetch rejects with
+  `AbortError`, removes the queue entry, and filters it when the host drains),
+  exposes response bodies through the VM `ReadableStream` reader, wraps
+  `XMLHttpRequest` over the same queued fetch transport
+  (open/setRequestHeader/send/abort/status/headers/responseText/load/error
+  events), and provides `navigator.sendBeacon` with a 64 KiB budget. The
+  native arena `XMLHttpRequest` remains installed for direct VM use; page
+  bridge tests are in `ae-page/tests_integration.blood`.
+- Remaining: the page XHR wrapper does not implement timeout/upload-progress or
+  synchronous requests; response bodies are delivered to the VM as one chunk;
+  abort cannot cancel an already-started host socket; `blood test
+  crates/ae-runtime --timeout 180` -> 256 passed, 0 failed, 0 skipped.
