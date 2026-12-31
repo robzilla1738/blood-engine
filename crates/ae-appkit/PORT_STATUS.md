@@ -144,3 +144,22 @@ Ported the remaining AppKit window surface and rich pump surfaces from Rust
 - Metal `CAMetalLayer`/`IOSurface` zero-copy presentation remains out of scope
   as in Rust; CPU BGRA opaque full/patch uploads are now available.
 - The non-macOS bridge remains typed stubs returning `UnsupportedPlatform`.
+
+## T251 upstream deltas (80d9660b)
+
+- Added the stepwise rich-event pump model requested by the shell live-window
+  wiring: `RichPump` (persistent `DeadKeyComposer` + `EventCounts` + last
+  appearance/visibility), `RichPumpOutcome`, `RichPumpStep`, `RichPump.new`,
+  `RichPump.counts`, and `Window.rich_pump_step`. Each step checks visibility/
+  appearance changes, drains one event burst through the existing rich
+  extractor/composer/disposition path, applies `ForwardToAppKit`/`Handled`/
+  drag/zoom dispositions, polls resize, and returns `Continue`/`TimedOut`/
+  `Closed`; the shell keeps its linear `WindowSession` on its own stack and
+  queues events through a Copy hot-box handle.
+- Added 1 test (`rich pump state starts idle with zero event tallies`); Blood
+  `ae-appkit` now has **17** active tests, all passing. Rust reference remains
+  **15** test attributes.
+- Remaining: no `NSTextInputClient` protocol conformance for macOS system IME
+  marked-text callbacks (the rich composer/dead-key path is wired live); no
+  live WindowServer smoke test is committed; Metal/CAMetalLayer zero-copy
+  presentation remains out of scope as upstream.
