@@ -101,16 +101,18 @@ opt-in `LinuxSandboxFfi`;
 ### Arena JavaScript VM (`ae-js-vm`)
 
 The Rust VM uses NaN-boxed values, GC cells, trait-object host sinks, and a
-four-tier JIT pipeline. The Blood port (`ae.js.vm`, 281 tests) uses a safe arena
+four-tier JIT pipeline. The Blood port (`ae.js.vm`, 284 tests) uses a safe arena
 and has grown well beyond the initial core:
 
 - Values are a typed `JsValue` enum; objects, strings, environments, and
   functions live in `Vec` arenas addressed by IDs. No `unsafe`, no NaN boxing,
-  and no moving collector. Arena IDs replace `Gc<T>` handles; T153's explicit
-  mark-and-sweep pass on `Realm.collect_minor`/`collect_major` reclaims
-  unreachable objects and interned strings into reuse free lists, clears
-  unreachable `WeakRef` targets, and invokes `FinalizationRegistry` cleanup
-  callbacks. There is still no background/incremental GC or moving compaction.
+  and no moving collector. Arena IDs replace `Gc<T>` handles; T153's
+  mark-and-sweep pass on `Realm.collect_minor`/`collect_major` and the automatic
+  allocation-debt collection at `Interp.run_frame` safepoints reclaim
+  unreachable objects, interned strings, and lexical environments into reuse
+  free lists, clear unreachable `WeakRef` targets, and invoke
+  `FinalizationRegistry` cleanup callbacks. There is still no
+  background/incremental GC or moving compaction.
 - Implemented language/runtime surfaces include real Symbols and symbol-keyed
   properties, `Map`/`Set`/`WeakMap`/`WeakSet` and live iterators, typed arrays/
   `ArrayBuffer`/`SharedArrayBuffer`/`DataView`/`Atomics`, classes/private fields/
@@ -204,17 +206,19 @@ and has grown well beyond the initial core:
   `DomHost`/`ConsoleHost`/`WebStorageHost` trait delivery (snapshot sync is used
   instead); a stateless function-pointer `fetch()` handler; some exotic
   byte-stream/tee/pipe/autoAllocateChunkSize edges; XHTML non-streaming;
-  default crypto CSPRNG is deterministic per realm and deterministic signers
+  realm crypto CSPRNGs are seeded from system entropy at creation (isolated
+  ShadowRealm/Worker realms derive distinct keys) and deterministic signers
   are unaudited (RSA key sizes/exponents follow storage limits); Intl/Temporal
   is a deterministic English/Western subset with simplified DST gap/overlap
   disambiguation and legacy bound-accessor prototype leniency; ShadowRealm
   host `$262` source-phase hooks remain outside `importValue`; native
   machine-code JIT execution is absent (T261/T265 wire guarded-region
   eval/telemetry/forced deopt, loop-OSR interpreter hooks, the interrupt latch,
-  and script-tier execution through the safe emulator); the full Test262 corpus
-  remains unmeasured though the selected 9-suite scope matches Rust tier-for-
-  tier (tier0 1,328/1,328, tier1 377/1,328, tier2 1,311/1,328, tier3
-  949/1,328).
+  and script-tier execution through the safe emulator); the selected 9-suite
+  scope matches Rust tier-for-tier (tier0 1,328/1,328, tier1 377/1,328, tier2
+  1,311/1,328, tier3 949/1,328), and a full tier0 corpus run recorded
+  36,794/52,336 passed, 14,459 failed, 953 harness errors, and 130
+  timeout/crash (full tiers 1–3 remain unmeasured).
 - Blood cannot store capturing trait objects. Host installers accept generic
   `H: Host` bounds and record capability installation or use in-memory arena
   state. `Realm` does not retain a `DomHost`, `FetchHost`, `ConsoleHost`, or
@@ -482,7 +486,7 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
   `contentWindow` exposing only `{document}` (no full child Window realm or
   cross-origin isolation; a stateless function-pointer fetch handler also
   remains available).
-- `ae-embed` (111 local tests) owns `RuntimeDomHost` directly and answers CDP
+- `ae-embed` (112 local tests) owns `RuntimeDomHost` directly and answers CDP
   `DOM.*` commands from the live tree, with the T178/T189 host contract
   v2/v3/navigation/storage adapter surface, T224 tick_detailed/CSS animations/
   SPA/history/dynamic scripts/script tiers, T257 shared IndexedDB/final
@@ -537,7 +541,7 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
   golden-regenerate helper, and transport-agnostic embedding) are documented
   in the relevant `PORT_STATUS.md` and
   [`../crates/ae-shell-headless/PORT_STATUS.md`](../crates/ae-shell-headless/PORT_STATUS.md).
-- `ae-testing` (387 tests) runners execute real scripts against the arena VM
+- `ae-testing` (388 tests) runners execute real scripts against the arena VM
   and report honest `ERROR`/`UNSUPPORTED` rows instead of fabricating passes.
   Curated WPT DOM fixtures report 20 PASS / 3 deliberate FAIL / 0 UNSUPPORTED
   (the three FAIL rows are deliberate failure-reporting fixtures); T97 closed

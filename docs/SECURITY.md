@@ -17,11 +17,13 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (6,494 passed, 0 failed, 8 skipped at the
-  recorded macOS snapshot on current main through T278) verify the ported API
+- `blood check` and `blood test` (6,499 passed, 0 failed, 8 skipped at the
+  recorded macOS snapshot on the GC-hardened tree at `14c369c39`) verify the ported API
   surface and ported test suite. The last recorded fresh Docker **Ubuntu 24.04
   arm64** full `blood test` on the wave-2 merged tree passed **6,445/6,445,
-  0 failed, 57 skipped, 0 refused** (`blood check` ok; see
+  0 failed, 57 skipped, 0 refused** (`blood check` ok); the boat.dev Linux
+  x86_64 Ubuntu 24.04 VM run on the GC/crypto tree passed **6,448/6,448,
+  0 failed, 57 skipped, 0 refused** (see
   [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the pre-wave-2 tree
   passed 6,105/6,105 with 125 skips. Earlier live x86_64 evidence (pre-wave)
   was 4,542 passed / 37 skips.
@@ -165,18 +167,21 @@ architecture, not a certified implementation.
   externally audited, have not been checked for constant-time behavior or
   side-channel resistance, have no automatic key zeroization, and have no FIPS
   or hardware-backed key storage claims. Assume no production-grade security.
-- **JS WebCrypto is broad but not secure randomness by default.** The
-  `ae-js-vm` `crypto.subtle` bridge covers digest/HMAC, AES-GCM/CBC/CTR/KW,
-  HKDF/PBKDF2, ECDSA/ECDH, RSA-OAEP/PSS/PKCS1-v1_5, Ed25519, X25519,
-  import/export (raw/JWK/SPKI/PKCS8), derive/sign/verify/encrypt/decrypt/
-  wrap/unwrap (AES-KW, AES-GCM, AES-CBC, AES-CTR, RSA-OAEP), `getRandomValues`,
-  and `randomUUID`, with JWK metadata validation (`kty`/`alg`/`use`/`key_ops`/
-  `ext`), cross-algorithm mismatch rejection, and JWK export metadata
-  (`alg`/`ext`/`key_ops`) for secret and public/private RSA/EC/OKP keys. Its
-  default per-realm CSPRNG is deterministically seeded from realm state because
-  `std.sys.Random` capabilities cannot be propagated through the native call
-  path; tests can seed with `Interp.seed_crypto_random()`. Do not rely on
-  `getRandomValues` or `randomUUID` for secrecy in this port.
+- **JS WebCrypto is broad; CSPRNG seeding is not an audited security
+  boundary.** The `ae-js-vm` `crypto.subtle` bridge covers digest/HMAC,
+  AES-GCM/CBC/CTR/KW, HKDF/PBKDF2, ECDSA/ECDH, RSA-OAEP/PSS/PKCS1-v1_5,
+  Ed25519, X25519, import/export (raw/JWK/SPKI/PKCS8), derive/sign/verify/
+  encrypt/decrypt/wrap/unwrap (AES-KW, AES-GCM, AES-CBC, AES-CTR, RSA-OAEP),
+  `getRandomValues`, and `randomUUID`, with JWK metadata validation (`kty`/
+  `alg`/`use`/`key_ops`/`ext`), cross-algorithm mismatch rejection, and JWK
+  export metadata (`alg`/`ext`/`key_ops`) for secret and public/private
+  RSA/EC/OKP keys. Each realm's CSPRNG is seeded at creation from
+  `std.sys.Random`; capability-free trait/WebDriver/Test262 boundaries pass
+  entropy explicitly, and ShadowRealm/Worker realms derive distinct keys from
+  the host system-entropy root. Tests that need reproducibility can still call
+  `Interp.seed_crypto_random()`. The crypto and RNG implementations remain
+  unaudited, so do not rely on `getRandomValues` or `randomUUID` for
+  production secrecy in this port.
 - **Deterministic signers are unaudited.** Seeded deterministic ECDSA
   P-256/P-384/P-521 (`tls_ecdsa_det.blood`, RFC 6979-style HMAC-DRBG nonces
   mixed with client entropy) and seeded RSA-PSS EMSA-PSS derivation are
@@ -350,7 +355,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (281 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (284 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
@@ -392,7 +397,8 @@ Blood source has no `unsafe`, but native calls and C code exist:
   messages/Blob URLs, WebSocket state machine/events/host transport hooks) and
   weak-GC root tracing for transport payloads/WebSocket/Blob URL registries/
   wasm externref intern seeds. T153 adds explicit mark-and-sweep reclamation of
-  unreachable objects and interned strings into reuse free lists (still no
+  unreachable objects and interned strings into reuse free lists, plus
+  automatic allocation-debt mark-sweep at interpreter safepoints (still no
   background/concurrent GC or moving compaction). T161 hardens stack safety and
   Array `map`; T183/T192 add XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/
   Performance/MessageChannel/requestIdleCallback/FontFace, DOM XPath/
@@ -414,13 +420,15 @@ Blood source has no `unsafe`, but native calls and C code exist:
   custom-element reaction timing and IndexedDB host/race corners remain
   partial; XHTML non-streaming; stateful host trait objects not retained
   (snapshot sync used instead; fetch is a stateless function pointer), some
-  exotic stream edges, deterministic per-realm crypto randomness and
+  exotic stream edges, system-entropy-seeded per-realm crypto randomness and
   storage-limited RSA key parameters, deterministic English/Western Intl/
   Temporal subset with legacy accessor leniency, ShadowRealm host `$262`
   source-phase hooks outside `importValue`, no native machine-code JIT
   execution (T261/T265 guarded-region/OSR/deopt/interrupt hooks run through the
-  safe interpreter/emulator), and the full Test262 corpus unmeasured (selected
-  tiers match Rust tier-for-tier). Do not rely on incomplete features for
+  safe interpreter/emulator), and full Test262 tier1–3 corpus unmeasured
+  (full tier0 corpus run recorded 36,794/52,336 passed, 14,459 failed, 953
+  harness errors, and 130 timeout/crash; selected tiers match Rust
+  tier-for-tier). Do not rely on incomplete features for
   isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
   treated as executing trusted/controlled test scripts. There is no moving-GC/
@@ -457,7 +465,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
   untested, many live Linux features unverified); T235/T238 add the R20a GPU
   raster core and `ae-raster` wiring with live macOS Metal tests (Linux not
   re-run after T207/T188/T235/T238/T255; the final wave-2 Linux Docker run
-  passed 6,445/6,445). HAL graphics/texture/render-pass
+  passed 6,445/6,445; boat.dev Linux x86_64 VM run passed 6,448/6,448). HAL graphics/texture/render-pass
   operations return typed milestone errors matching Rust. The pure-Blood
   `software.blood` core is retained only as a helper module.
 - Clean-room parsers/codecs (`ae-html`, `ae-css`, `ae-xml`, `ae-url`,

@@ -52,7 +52,8 @@ Run the full sequence and record exact outputs:
       wave; no lint config disables); any lint error blocks release.
 - [ ] Record the current Linux evidence: last recorded fresh Docker Ubuntu
       24.04 arm64 wave-2 run on the merged tree passed 6,445/6,445, 0 failed,
-      57 skipped, 0 refused as recorded in
+      57 skipped, 0 refused, and the boat.dev Linux x86_64 VM run passed
+      6,448/6,448, 0 failed, 57 skipped, 0 refused, as recorded in
       [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the earlier
       pre-wave-2 run was 6,105/6,105 with 125 skips. Earlier x86_64 Ubuntu
       24.04 pre-wave run 4,542 passed

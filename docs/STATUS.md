@@ -14,15 +14,14 @@ exact remaining gaps are documented per crate in `PORT_STATUS.md` files and
 ## Verification snapshot
 
 Taken on **2026-12-31** on **Darwin arm64 (macOS)** with Blood **0.0.26**
-(`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) in worktree
-`worktrees/T279/blood-engine` on branch `sg/T279` from current `main` at
-`1c6b421c8` (includes T149–T278). No Rust files were modified or built for
-these checks.
+(`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) from `blood-engine/`
+at `14c369c39` (includes T149–T278 plus automatic GC hardening and
+entropy-seeded realm fixes). No Rust files were modified or built for these checks.
 
 | Command (run from `blood-engine/`) | Result |
 | --- | --- |
 | `blood check` | `ok: check` (whole workspace) |
-| `blood test --timeout 180` | `ok listed=0 picked=6494 executed=6494 passed=6494 failed=0 skipped=8 refused=0` (uncached run) |
+| `blood test --timeout 240` | `ok listed=0 picked=6499 executed=4698 passed=6499 failed=0 skipped=8 refused=0 cached=1801` (final passing run) |
 | `blood test fuzz --fuzz 8` | `ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0` — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
 | `blood lint --json` | Exit 1 because findings exist: `count=2655 errors=0 warnings=202 advice=2453` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (workspace membership, relative links, package-attached numeric claims) |
@@ -32,39 +31,40 @@ A warm test cache can report fewer executed tests and a cache count; picked,
 passed, failed, and skipped counts are meaningful. Per-package non-skipped
 source declarations: `ae-a11y` 179, `ae-agent` 14, `ae-appkit` 21, `ae-audio`
 30, `ae-base` 5, `ae-codec` 109, `ae-codegen` 61, `ae-compositor` 15, `ae-css`
-336, `ae-devtools` 20, `ae-dom` 198, `ae-embed` 111, `ae-embed-ffi` 17,
+336, `ae-devtools` 20, `ae-dom` 198, `ae-embed` 112, `ae-embed-ffi` 17,
 `ae-encoding` 68, `ae-extensions` 27, `ae-gc` 79, `ae-gpu` 56 (55
 macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 37,
 `ae-ipc-schema` 58, `ae-jit` 273, `ae-jit-masm` 2, `ae-js-bytecode` 12,
-`ae-js-syntax` 32, `ae-js-vm` 281, `ae-kernel` 48, `ae-layout` 572, `ae-net`
+`ae-js-syntax` 32, `ae-js-vm` 284, `ae-kernel` 48, `ae-layout` 572, `ae-net`
 503, `ae-page` 127 (1 skip; 128 declarations), `ae-paint` 165, `ae-pdf` 64,
 `ae-raster` 91, `ae-regex` 60, `ae-render-tree` 35 (2 skips; 37 declarations),
 `ae-renderer` 28, `ae-runtime` 257, `ae-sandbox` 30, `ae-shader` 19,
 `ae-shell` 222, `ae-shell-headless` 314 (1 skip; 315 declarations),
 `ae-specgen` 9, `ae-storage` 93, `ae-storage-kv` 38 (2 upstream heavy gates
 skipped; 40 local declarations), `ae-style` 337 (1 WPT skip; 338 declarations),
-`ae-testing` 387, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
+`ae-testing` 388, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
 `ae-webidl` 3, `ae-webnn` 12, `ae-webrtc` 35, `ae-workers` 12, `ae-xml` 32,
 `ae-xslt` 69, `fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0;
-total **6,495 non-skipped source declarations**, **7 `@skip` declarations**,
-and **6,502 declarations** including skipped/target-gated tests. The macOS run
-picks 6,494 (the Linux-only Vulkan test is not picked on macOS and is reported
+total **6,500 non-skipped source declarations**, **7 `@skip` declarations**,
+and **6,507 declarations** including skipped/target-gated tests. The macOS run
+picks 6,499 (the Linux-only Vulkan test is not picked on macOS and is reported
 as skipped) with 8 runtime skips. Scoped queries include transitive dependency
-tests (for example `blood test crates/ae-testing` reports 387 picked / 387
+tests (for example `blood test crates/ae-testing` reports 388 picked / 388
 passed / 0 skipped). All skips are listed below.
 
-**Linux caveat:** the last recorded full Docker **Ubuntu 24.04 arm64** run
+**Linux caveat:** an earlier full Docker **Ubuntu 24.04 arm64** run
 (native arm64, Blood 0.0.26 linux-arm64) on the pre-wave-2 tree passed **6,105
 picked / 6,105 passed / 0 failed / 125 skipped / 0 refused** (`blood check`
 ok), with the Linux-only Vulkan test passing on lavapipe; see
 [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md) for the fixlog
 (cross-signed root selection and macOS-only test gating). The final wave-2
 Linux Docker run on the merged tree passed **6,445/6,445, 0 failed, 57 skipped,
-0 refused** (`blood check` ok; see
-[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)). Earlier live x86_64 Ubuntu 24.04
-evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only skips / 0
-refused. No physical GPU was exercised, non-coherent memory paths were not
-forced, and many live Linux features remain unverified.
+0 refused** (`blood check` ok). The boat.dev Linux x86_64 Ubuntu 24.04 VM run
+on the GC/crypto tree passed **6,448/6,448, 0 failed, 57 skipped, 0 refused**
+(see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)). Earlier live x86_64
+Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only
+skips / 0 refused. No physical GPU was exercised, non-coherent memory paths
+were not forced, and many live Linux features remain unverified.
 
 ### Intentional/document gaps skips (8)
 
@@ -118,7 +118,7 @@ blocking check/test. See [TESTING.md](TESTING.md#lint-status).
 | --- | ---: | --- |
 | Rust workspace crates mirrored | 56 | 56/56 Blood packages exist (54 pre-80d + `ae-idl`, `ae-page`) |
 | Complete port scope | 55 | Public API/module coverage and ported tests pass (with documented reference/Blood gaps and limits; not full 80d9660b parity) |
-| Partial crates | 1 | `ae-js-vm` — arena interpreter (281 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
+| Partial crates | 1 | `ae-js-vm` — arena interpreter (284 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
 | Ancillary packages | 5 | `xtask` (22 tests), `bindings` (19 tests), `devtools-ui` (7 tests), `fuzz` (262 tests; 88 seeded targets, 82 seed files), and `cli` (0 tests; thin root CLI wrapper for `ae-shell-headless`) |
 | Packages with `PORT_STATUS.md` | 52 | Listed below; `ae-base`, `ae-jit-masm`, `ae-js-syntax`, and `ae-render-tree` record limits in module comments/docs |
 
@@ -142,7 +142,7 @@ or erases reference-scope limits.
 
 Several have honest limits that do not reduce port scope but matter for users:
 
-- **`ae-js-vm` (partial, 281 tests):** arena interpreter with `JsValue`/`Vec`
+- **`ae-js-vm` (partial, 284 tests):** arena interpreter with `JsValue`/`Vec`
   arenas, WebAssembly JS API, broad WebCrypto, Intl/Temporal subset, modules/
   source-phase/ShadowRealm, Worker/WebSocket interfaces, streams/fetch objects,
   DOM platform with XPath/XSLTProcessor/HTML extras/IndexedDB JS, mark-and-sweep
@@ -156,8 +156,10 @@ Several have honest limits that do not reduce port scope but matter for users:
   scrollend/scrollbar painting, VM animation fallback, glyph-coverage FontCheck,
   limited pseudo-element CSSOM, cooperative in-process Workers, host-driven
   WebSocket, reaction/IDB race corners, XPath/HTML streaming extras, stateful
-  host traits, system-entropy-seeded CSPRNG (deterministic English/Western Intl/Temporal subset), no native machine-code JIT execution,
-  full Test262 corpus unmeasured).
+  host traits, system-entropy-seeded CSPRNG and GC stress mode (deterministic
+  English/Western Intl/Temporal subset), no native machine-code JIT execution,
+  full tier0 Test262 corpus result recorded (36,794/52,336 passed, 14,459
+  failed, 953 harness errors, 130 timeout/crash; full tier1–3 unmeasured)).
 - **`ae-net` (503 tests):** clean-room TLS 1.3/X.509/OCSP/CRL, protected QUIC,
   HTTP/3/QPACK, DoH/DoT/DoQ, proxies, HTTP/2 pool, polled NetworkService,
   NET-08 privacy/cache/cookies/206, NET-12 typed cert errors/CT/CRLite/session
@@ -188,7 +190,9 @@ Several have honest limits that do not reduce port scope but matter for users:
   quad integration; T255 adds tight layer bounds, persistent glyph-atlas buffer
   cache, and render-pass wrapper. Earlier T138/T141 lavapipe compute verified on
   x86_64 Ubuntu 24.04 and aarch64 Docker; the final wave-2 Linux Docker run
-  passed 6,445/6,445 (0 failed, 57 skipped, 0 refused), including lavapipe;
+  passed 6,445/6,445 (0 failed, 57 skipped, 0 refused), including lavapipe; the
+  final boat.dev Linux x86_64 run passed 6,448/6,448 (0 failed, 57 skipped,
+  0 refused);
   Linux was re-run after T207/T188/T235/T238/T255 on this
   tree. No physical GPU, non-coherent paths, async fence waits, or
   cross-process surface handoff verified; HAL graphics/texture/render-pass
@@ -241,12 +245,12 @@ Several have honest limits that do not reduce port scope but matter for users:
   skipped heavy gates) durable B+tree v2/WAL/blobs/checkpoints + T264 shared
   group commit/shared-mutex coalescing, lazy PinnedSnapshot/CoW, exact
   DurableStore.transaction base reads/bytes, and blob-local snapshot errors;
-  `ae-testing` (387 tests) receipt v2/replay/WPT server/perf_lab/js_micro/
+  `ae-testing` (388 tests) receipt v2/replay/WPT server/perf_lab/js_micro/
   reftest/IDL cache/startup/Test262 VM/T207 R03+sandbox renderer tests/T242
   Test262 VM expectations/T274 Chrome WebDriver session, measure_chrome_tabs,
   live wptserve document/include/cookie bridge, and Test262 module OSR
   evidence; `ae-devtools` (20) WebDriver Classic/BiDi protocol and transports;
-  `ae-embed` (111) host contract v2/v3/navigation/storage adapters/database
+  `ae-embed` (112) host contract v2/v3/navigation/storage adapters/database
   thread/broker + T224 tick_detailed/CSS animations/SPA/history/dynamic
   scripts/script tiers + T257 shared IndexedDB/LocalStorageBackend/final 2
   persistence tests + T268 opt-in real OS storage child/per-view DB

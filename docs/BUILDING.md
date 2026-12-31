@@ -12,7 +12,7 @@ Rust build instructions separate.
 - **Blood 0.0.26** (pinned in [`../workspace.blood`](../workspace.blood) as
   `toolchain: "0.0.26"`).
 - A POSIX shell and macOS or Linux host. The primary recorded verification
-  snapshot is from **macOS arm64** (Darwin) on current main through T278. The
+  snapshot is from **macOS arm64** (Darwin) on the GC-hardened tree at `14c369c39`. The
   last recorded Docker **Ubuntu 24.04 arm64** (native arm64, Blood 0.0.26
   linux-arm64) full `blood test` on the pre-wave-2 tree passed
   **6,105/6,105 tests, 0 failed, 125 skipped, 0 refused** (`blood check` ok);
@@ -81,12 +81,13 @@ blood test fuzz --fuzz 8
 blood lint
 ```
 
-Expected results for the recorded 0.0.26 snapshot (current main through T278):
+Expected results for the recorded 0.0.26 snapshot (GC-hardened tree at
+`14c369c39`):
 
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test --timeout 180` | `6494 passed, 0 failed, 0 refused, 8 skipped` (`picked=6494 executed=6494 passed=6494 failed=0 skipped=8 refused=0` uncached; 7 `@skip` declarations plus the Linux-only Vulkan test skipped on macOS) |
+| `blood test --timeout 240` | `6499 passed, 0 failed, 0 refused, 8 skipped` (`picked=6499 executed=4698 passed=6499 failed=0 skipped=8 refused=0 cached=1801` final passing run; 7 `@skip` declarations plus the Linux-only Vulkan test skipped on macOS) |
 | `blood test fuzz --fuzz 8` | picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0 — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
 | `blood lint` | Exit 1 with 0 errors, 202 warnings, 2,453 advice (2,655 findings; not a build failure) |
 
@@ -307,7 +308,8 @@ the Blood Engine verification runner and does not build Blood packages. Use
   lavapipe in T138/T141 (x86_64 Ubuntu 24.04 in-tree test returning
   `[7, 11, 17, 27]`; native aarch64 Docker probe returning 42); Linux was not
   re-run after T207/T188/T235/T238/T255; the final wave-2 Linux Docker run
-  passed 6,445/6,445, including lavapipe. T188 added live macOS Metal IOSurface
+  passed 6,445/6,445, including lavapipe; the boat.dev Linux x86_64 VM run
+  later passed 6,448/6,448. T188 added live macOS Metal IOSurface
   shared surfaces and `MTLSharedEvent` timeline fences (`metal_bridge.c`, 2,462
   lines); T235/T238 added the R20a GPU raster core and `ae-raster` wiring with
   live macOS Metal parity tests. No

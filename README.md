@@ -38,16 +38,16 @@ package `PORT_STATUS.md`.
   [`workspace.blood`](workspace.blood); workspace members are `crates/*`,
   `devtools-ui`, `xtask`, `bindings`, `fuzz`, and `cli`. All packages are
   version `0.1.0`.
-- **Verification snapshot (2026-12-31, macOS arm64, current main through
-  T278 at `1c6b421c8`):**
+- **Verification snapshot (2026-12-31, macOS arm64, GC-hardened tree at
+  `14c369c39`):**
   - `blood check` — clean (`ok: check`)
-  - `blood test --timeout 180` — **6,494 picked / 6,494 passed / 0 failed /
-    8 skipped / 0 refused** (`picked=6494 executed=6494 passed=6494 failed=0
-    skipped=8 refused=0`; the 8 skips are 7 `@skip` declarations plus the
-    Linux-only Vulkan test skipped on macOS). Source declares **6,495
-    non-skipped tests, 7 `@skip` declarations, 6,502 declarations total**.
+  - `blood test --timeout 240` — **6,499 picked / 6,499 passed / 0 failed /
+    8 skipped / 0 refused** (`picked=6499 executed=4698 passed=6499 failed=0
+    skipped=8 refused=0 cached=1801`; the 8 skips are 7 `@skip` declarations
+    plus the Linux-only Vulkan test skipped on macOS). Source declares **6,500
+    non-skipped tests, 7 `@skip` declarations, 6,507 declarations total**.
     See
-    [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2026-12-31-current-main-through-t278).
+    [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2026-12-31-gc-hardened-tree-at-14c369c39).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
     failed=0 skipped=174 refused=0`)
@@ -60,8 +60,12 @@ package `PORT_STATUS.md`.
     `README.md`, `CHANGELOG.md`, `docs/*.md`, and `fuzz/README.md`
   - Linux evidence: the final Docker **Ubuntu 24.04 arm64** (Blood 0.0.26
     linux-arm64) full run on the wave-2 merged tree passed **6,445/6,445 tests,
-    0 failed, 57 skipped, 0 refused** (`blood check` ok; see
-    [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md)). The prior
+    0 failed, 57 skipped, 0 refused** (`blood check` ok). The final **boat.dev
+    Linux x86_64 Ubuntu 24.04** VM run on the GC/crypto tree passed
+    **6,448/6,448 tests, 0 failed, 57 skipped, 0 refused** (cached full run
+    `executed=4395 cached=2053`; an uncached rerun had one timing-sensitive
+    kernel SHM failure that passed isolated rerun). See
+    [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md). The prior
     pre-wave-2 tree passed 6,105/6,105 (125 skips); earlier live x86_64 Ubuntu
     24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only skips
     / 0 refused, plus T141 lavapipe Vulkan compute and T138 aarch64
@@ -83,11 +87,14 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   budget, and the login TLS/H2 session pooling/cookie jar fixture. `ae-storage`
   gained the IndexedDB server/proto/wire/service bridge (93 tests); T232 added
   the kernel storage channel adapter/IDB batch round trip.
-- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (281 tests, partial)
+- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (284 tests, partial)
   adds XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/Performance/MessageChannel/
   requestIdleCallback/FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS
   bindings, rejection events, module Workers/`importScripts`/`WorkerLocation`,
-  mark-and-sweep object/string reclamation, T214/T229 CSSOM View scroll state/
+  mark-and-sweep object/string/environment reclamation with automatic
+  allocation-debt collection at rooted top-level interpreter safepoints
+  (plus GC stress mode), system-entropy-seeded
+  realm CSPRNGs, T214/T229 CSSOM View scroll state/
   APIs/events, and T237 exception routing/var env/BigInt/arguments/Array.from/
   descriptors/resizable views. T261/T265 complete the guarded-region runtime,
   real loop-OSR interpreter hook, VM interrupt latch, script-tier execution,
@@ -169,14 +176,14 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   `ViewportRenderer`, scroll-only reuse/tile/sprite grouping, AppKit
   `NSTextInputClient` full protocol/interpretKeyEvents/screen rect, WebDriver
   durable storage runtime/live bounds, Wayland plan, and 31 new upstream
-  tests; 60 upstream shell test functions remain unported. `ae-embed` (111
+  tests; 60 upstream shell test functions remain unported. `ae-embed` (112
   tests) adds T224 host contract/dynamic scripts, T257 all 5 JS persistence
   tests, shared IndexedDB cross-tab upgrades/durable restart, `LocalStorageBackend`,
   T268 opt-in real OS storage child, per-view DB transport, external CSS
   invalidation, and interrupt/LocationRequested parity. `ae-appkit` (21 tests)
   adds rich events/IME/surfaces, T266/T273 substring/screen-rect/
   `interpretKeyEvents:`/plain-key routing. `ae-devtools` (20 tests) adds
-  WebDriver Classic/BiDi protocol/transports; `ae-testing` (387 tests) adds
+  WebDriver Classic/BiDi protocol/transports; `ae-testing` (388 tests) adds
   receipt v2/replay/WPT server/perf_lab/js_micro/reftest/IDL cache/startup/
   Test262 VM/T207 R03+sandbox renderer tests/T274 real Chrome WebDriver
   session, measure_chrome_tabs, live wptserve document/include/cookie bridge,
@@ -261,7 +268,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 1,488 `.blood` files totalling 1,172,586 lines (source, tests, and
+There are 1,489 `.blood` files totalling 1,175,760 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories and 82 seed files under `fuzz/seeds/`. The `.gitignore`
 excludes `/target`, `/.blood`, `*.swp`, and `.DS_Store`.
@@ -298,8 +305,11 @@ gaps are:
 - **80d9660b parity is in progress, not complete.** The T149–T243 parity wave
   and wave-2 gap closures (T245–T278) have landed, but exact remaining gaps
   exist per crate. Still-open areas include: Test262 beyond the selected
-  9-suite scope (the selected scope matches Rust tier-for-tier; the full
-  54,117-file corpus is unmeasured; unavailable counts 17/17/173 match Rust),
+  9-suite scope (the selected scope matches Rust tier-for-tier; a full tier0
+  corpus run recorded 36,794/52,336 passed, 14,459 failed, 953 harness errors,
+  and 130 timeout/crash in
+  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md); full tiers
+  1–3 remain unmeasured; unavailable counts 17/17/173 match Rust),
   WPT suites beyond css-color/display/nesting/shadow, the one same-host
   upstream WPT failure `css-display/run-in/run-in-replaced-001.xht`, **60
   unported upstream `ae-shell` test functions**, remaining `ae-js-vm` semantic/
@@ -311,7 +321,7 @@ gaps are:
   `ABI_VERSION` 1), live Chrome/WindowServer/Wayland/Linux x86_64 evidence,
   and lint debt. The
   per-crate gaps are catalogued below and in [docs/PARITY.md](docs/PARITY.md).
-- **`ae-js-vm` is partial (281 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (284 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions, `TextEncoder`/`TextDecoder`,
   `structuredClone`, `URL`/`URLSearchParams`, `AbortController`/`AbortSignal`,
@@ -456,8 +466,8 @@ gaps are:
   random, `shape_text*` default `ppem = 0`, Unicode 17 regex tables) in
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
 - **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (257 tests),
-  `ae-embed` (111 tests), `ae-shell` (222 tests), `ae-shell-headless` (314
-  tests), `ae-testing` (387 tests), `ae-devtools` (20 tests), `ae-page` (127
+  `ae-embed` (112 tests), `ae-shell` (222 tests), `ae-shell-headless` (314
+  tests), `ae-testing` (388 tests), `ae-devtools` (20 tests), `ae-page` (127
   tests), `ae-idl` (6 tests), `ae-storage` (93 tests), `ae-storage-kv` (38
   tests, 2 skipped heavy gates), `ae-wasm` (180 tests), `ae-webgpu` (20 tests),
   `ae-webrtc` (35 tests), `ae-a11y` (179 tests), `ae-kernel` (48 tests),

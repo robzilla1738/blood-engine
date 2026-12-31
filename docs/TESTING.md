@@ -33,24 +33,24 @@ accepts `PATH|SYM...` targets. `blood lint` accepts `NAME|FILE...` targets and
 A scoped `blood test crates/<name>` query is graph-scoped: it picks the
 package's local tests plus transitive tests from test dependencies (reported as
 `omitted=...` for the rest of the workspace). For example
-`blood test crates/ae-testing` picks 387 tests (387 passed / 0 skipped) while
-its local non-skipped declarations are 387, and the full `blood test` runs each
+`blood test crates/ae-testing` picks 388 tests (388 passed / 0 skipped) while
+its local non-skipped declarations are 388, and the full `blood test` runs each
 local declaration once. Package-attached test counts in the documentation are
 local non-skipped source declarations, which is also what the `xtask status`
 numeric-claim audit checks.
 
-### Recorded verification snapshot (2026-12-31, current main through T278)
+### Recorded verification snapshot (2026-12-31, GC-hardened tree at 14c369c39)
 
-Taken in worktree `worktrees/T279/blood-engine` (branch `sg/T279`) from current
-`main` at `1c6b421c8` (includes T149–T278) on macOS arm64 with Blood 0.0.26:
+Taken from `blood-engine/` at `14c369c39` (includes T149–T278 plus automatic
+GC hardening and entropy-seeded realm fixes) on macOS arm64 with Blood 0.0.26:
 
 ```text
 $ blood check
 ok: check
 
-$ blood test --timeout 180
+$ blood test --timeout 240
 ...
-ok listed=0 picked=6494 executed=6494 passed=6494 failed=0 skipped=8 refused=0
+ok listed=0 picked=6499 executed=4698 passed=6499 failed=0 skipped=8 refused=0 cached=1801
 
 $ blood test fuzz --fuzz 8   # abridged
 ... 88 seeded targets each pass cases=8 ...
@@ -61,11 +61,13 @@ $ blood lint --json
 (exit status 1 because warnings/advice exist)
 ```
 
-Source declarations total 6,502: 6,495 non-skipped plus 7 `@skip`. The macOS
-run picks 6,494 (the Linux-only Vulkan test is not picked and is reported
+Source declarations total 6,507: 6,500 non-skipped plus 7 `@skip`. The macOS
+run picks 6,499 (the Linux-only Vulkan test is not picked and is reported
 skipped) and reports 8 runtime skips. Fresh Docker **Ubuntu 24.04 arm64**
 (native arm64, Blood 0.0.26 linux-arm64) wave-2 evidence on the merged tree is
 6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood check`
+ok). The boat.dev Linux x86_64 Ubuntu 24.04 VM run on the GC/crypto tree is
+6,448 picked / 6,448 passed / 0 failed / 57 skipped / 0 refused (`blood check`
 ok; see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the pre-wave-2
 tree passed 6,105/6,105 with 125 skips).
 Earlier live x86_64 Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0
@@ -80,6 +82,22 @@ picked/passed/failed/skipped are the tracked numbers. The current snapshot
 numbers are also in [STATUS.md](STATUS.md). Conformance evidence for the T237
 Test262 tier0, T243 WPT, and T265 Test262 selected-scope tier1–3 runs is
 recorded in [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md).
+
+### GC stress mode
+
+`Realm.set_gc_stress(true)` forces automatic collection at every
+allocation-triggered safepoint (threshold 1 instead of the adaptive budget).
+`test262_runner --gc-stress` enables it for each Test262 realm.
+`Realm.set_auto_gc(false)` still disables automatic collection; explicit
+`collect_minor`/`collect_major` remain available. Automatic collection runs
+only at a top-level interpreter safepoint (`run_frame_depth == 1`,
+`call_depth <= 1`, `native_call_depth == 0`), so nested JS frames and native
+callbacks suppress it while their temporaries are active. Stress verification
+on `14c369c39`: the `ae-js-vm` package passed **284/284** tests with stress
+collection forced on (`Interp.new` stress default in that run;
+`parity-runs/final/js-vm-gc-stress.log`), and the selected 9-suite Test262
+tier0 scope passed **1,328/1,328** with `--gc-stress` and 0 failed/0 harness
+errors (`parity-runs/final/gc-stress-test262-final/`).
 
 ### Intentional/document gaps skips
 
@@ -334,8 +352,8 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 6,495
-non-skipped declarations; the macOS full run picks 6,494 because the
+claims against non-skipped source `test "..."` declarations (currently 6,500
+non-skipped declarations; the macOS full run picks 6,499 because the
 Linux-only Vulkan test is skipped on macOS). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all
 61 entries: 56 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and
 `cli`. The

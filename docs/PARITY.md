@@ -18,7 +18,7 @@ reference limits carry over unless noted here.
 
 ## ae-js-vm: the partial crate
 
-`ae-js-vm` (`ae.js.vm`, 281 tests) is the only crate marked **Partial**. It
+`ae-js-vm` (`ae.js.vm`, 284 tests) is the only crate marked **Partial**. It
 replaces Rust's NaN-boxed values and moving GC cells with a typed `JsValue`
 enum and `Vec` arenas, and uses explicit `fails` values instead of panics. The
 full module map is in
@@ -50,7 +50,9 @@ full module map is in
   T149 adds classic and module Workers (module graphs, `importScripts`,
   `WorkerLocation`, realm-switched timers) and transport GC roots. T153 adds
   explicit mark-and-sweep reclamation of unreachable objects and interned
-  strings into reuse free lists (while still not being a moving/concurrent GC).
+  strings into reuse free lists and automatic allocation-debt collection at
+  interpreter safepoints (reclaiming environments too; still not a
+  moving/concurrent GC).
   T183 adds Base64, `PromiseRejectionEvent`, `DOMMatrix`, Performance Timeline,
   Screen/postMessage, `requestIdleCallback`, `MessageChannel`/`MessagePort`,
   XHR, Canvas2D/OffscreenCanvas/ImageData/PNG/Path2D, `FontFace`/`FontFaceSet`.
@@ -108,8 +110,9 @@ full module map is in
   `FetchHost`) is replaced by snapshot sync and a stateless function-pointer
   `fetch()` handler; some exotic byte-stream/tee/pipe/autoAllocateChunkSize
   edges remain; XHTML is not streamed.
-- Default crypto CSPRNG is deterministic per realm; seeded deterministic TLS
-  signers and RSA key-size/exponent limits remain; Intl/Temporal is a
+- Realm crypto CSPRNGs are seeded from system entropy (`std.sys.Random`) at
+  realm creation, including isolated ShadowRealm and Worker realms; seeded
+  deterministic TLS signers and RSA key-size/exponent limits remain; Intl/Temporal is a
   deterministic English/Western subset with simplified DST gap/overlap
   disambiguation and legacy bound-accessor leniency.
 - No native machine-code JIT execution: guarded regions, loop OSR, forced
@@ -118,9 +121,10 @@ full module map is in
   hooks remain outside `importValue`.
 - The curated WPT DOM fixtures report 20 PASS / 3 deliberate FAIL / 0
   UNSUPPORTED (the three FAIL rows are deliberate failure-reporting fixtures);
-  `corpus fetch()` stays host-lexical. Full Test262/WPT semantic gaps remain
-  beyond the selected 9-suite tier0–tier3 scope (the full 54,117-file corpus
-  remains unmeasured; other WPT suites are not run).
+  `corpus fetch()` stays host-lexical. Full Test262/WPT semantic gaps remain:
+  a full tier0 corpus run recorded 36,794/52,336 passed, 14,459 failed, 953
+  harness errors, and 130 timeout/crash; full tier1–3 corpus runs remain
+  unmeasured; other WPT suites are not run.
 
 ## JavaScript pipeline beyond the VM
 
@@ -287,7 +291,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   evidence: live lavapipe compute on x86_64 Ubuntu 24.04 (`[7, 11, 17, 27]`)
   and aarch64 Docker (42), `spirv-val` clean; Linux was not re-run after
   T207/T188/T235/T238/T255; the final wave-2 Linux Docker run passed
-  6,445/6,445 (0 failed, 57 skipped, 0 refused). No physical GPU was exercised; non-coherent paths, async fence waits,
+  6,445/6,445 (0 failed, 57 skipped, 0 refused); the boat.dev Linux x86_64 VM run passed 6,448/6,448. No physical GPU was exercised; non-coherent paths, async fence waits,
   and cross-process IOSurface handoff remain untested; Linux dmabuf and Windows
   D3D12 shared surfaces are typed `BackendUnavailable`; HAL graphics/texture/
   render-pass entries remain typed milestone errors matching Rust; full
@@ -435,7 +439,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   shaping, pseudo-element CSSOM beyond `::before`/`::after`, shell animation
   timeline/events, stateful host trait objects, child Window realm/cross-origin
   isolation, SMIL syncbase/keyTimes/repeat/animateMotion/root box projection.
-- **`ae-embed` (111 tests):** live-document CDP DOM bridge, SDK, T178/T189 host
+- **`ae-embed` (112 tests):** live-document CDP DOM bridge, SDK, T178/T189 host
   contract v2/v3 (partitions/views/surfaces/frames/input/prompts/downloads,
   navigation coordinator, storage adapters, database thread, broker, storage
   client, module script loading), T224 tick_detailed/CSS animations/SPA/
@@ -492,7 +496,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   remaining upstream tests, closing all SVG/CSSOM/phase-trace blockers, and
   adding real 8 MiB-stack 10k-deep rendering. 0 upstream tests remain unported;
   only the manual golden helper is skipped.
-- **`ae-testing` (387 tests, 387 passed):** complete harness
+- **`ae-testing` (388 tests, 388 passed):** complete harness
   surface (ratchet, Test262, WPT DOM/WASM/HTML5lib/URL selector/perf/
   repeatability/oracle/IPC-fuzz/startup/idlharness, CLI bins); T184 receipt v2/
   replay/WPT server/prelude/memory/startup/runner deltas; T197 perf_lab/
@@ -652,8 +656,9 @@ parity harness, not a libFuzzer replacement:
 
 ## Recommended follow-up order
 
-1. Continue `ae-js-vm` gaps: full 54,117-file Test262 corpus/WPT suites beyond
-   the selected 9-suite scope (the selected scope matches Rust tier-for-tier),
+1. Continue `ae-js-vm` gaps: full tier1–3 Test262 corpus/WPT suites beyond
+   the selected 9-suite scope (the selected scope matches Rust tier-for-tier;
+   full tier0 result is recorded in CONFORMANCE_80D9660B.md),
    WPT DOM rows, full IndexedDB host wiring, HTML streaming/date/file inputs,
    window accessor semantics, XPath edge cases, smooth scroll/scrollend/
    scrollbar painting, native machine-code JIT execution, and real GC
@@ -667,7 +672,8 @@ parity harness, not a libFuzzer replacement:
    coverage, stateful fetch/async NetworkService streaming, and
    transport-agnostic embedding.
 3. Extend live Linux verification beyond the passed wave-2 Docker Ubuntu 24.04
-   arm64 run (6,445/6,445, 0 failed, 57 skipped; pre-wave-2 was 6,105/6,105)
+   arm64 run (6,445/6,445, 0 failed, 57 skipped; pre-wave-2 was 6,105/6,105) and
+   the boat.dev Linux x86_64 run (6,448/6,448, 0 failed, 57 skipped)
    to physical GPU hardware, non-coherent paths, native Windows/macOS shared
    surfaces, and live x86_64 hardware.
 4. Harden/interop-test `ae-net`: external QUIC/HTTP/3/DNS/TLS interop, crypto
@@ -697,13 +703,14 @@ parity harness, not a libFuzzer replacement:
 
 ## Current verification context
 
-The macOS arm64 snapshot on current main through T278 (`1c6b421c8`) is
-**6,494 picked / 6,494 passed / 0 failed / 8 skipped / 0 refused** (uncached;
+The macOS arm64 snapshot on the GC-hardened tree (`14c369c39`) is
+**6,499 picked / 6,499 passed / 0 failed / 8 skipped / 0 refused** (final passing run; cached=1801;
 `blood check` ok; `blood test fuzz --fuzz 8`: 88 seeded targets passed, 174
 skipped; `blood lint --json`: 0 errors, 202 warnings, 2,453 advice = 2,655
 findings; `blood run xtask -- status`: 0 violations). The last recorded Linux
 Docker Ubuntu 24.04 arm64 wave-2 run on the merged tree passed
-**6,445/6,445, 0 failed, 57 skipped, 0 refused** (`blood check` ok; see
+**6,445/6,445, 0 failed, 57 skipped, 0 refused** (`blood check` ok), with a
+later boat.dev Linux x86_64 VM run passing **6,448/6,448** (see
 [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the pre-wave-2 tree run
 passed 6,105/6,105 with 125 skips. Earlier live x86_64
 Ubuntu 24.04 evidence (pre-wave) was 4,542/4,542 with 37 skips. See

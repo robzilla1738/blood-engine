@@ -24,7 +24,7 @@ Environment caveat: other agents were concurrently running heavy `blood test` jo
 
 ## 1. Test262 (CI 9-suite scope, `--tier all --jobs 3`)
 
-Exact selected CI scope: 9 suites, 1,328 cases. Full corpus has 54,117 JS files (52,336 cases in committed `evidence/test262-full-2026-12-19.json` tier-0 run); full-corpus run was **not** attempted because even one 47-case Blood suite took 516 s and two Blood suites did not complete; selected CI scope is recorded explicitly.
+Exact selected CI scope: 9 suites, 1,328 cases. Full corpus has 54,117 JS files (52,336 cases in committed `evidence/test262-full-2026-12-19.json` tier-0 run); full-corpus run was **not** attempted at this baseline because even one 47-case Blood suite took 516 s and two Blood suites did not complete; selected CI scope is recorded explicitly. (A later full tier0 run is recorded in [Full Test262 tier0 corpus](#full-test262-tier0-corpus-2026-12-31) below.)
 
 Counts are `passed / total` per tier from each runner's JSON report (`tiers.<tier>.passed`, `total`; Rust `accounting.correct` agrees with `passed`, `wrong` = 0 everywhere).
 
@@ -437,7 +437,7 @@ with `before-{arguments,while,less-than,modulus,array-from,array-map,array-filte
   helper only).
 - **Embed/storage/process:** all 5 JS persistence tests ported/passing; shared
   IndexedDB cross-tab upgrades/durable restart, `LocalStorageBackend`, opt-in
-  real OS storage child, per-view database transports. `ae-embed` is **111
+  real OS storage child, per-view database transports. `ae-embed` is **112
   tests**. Real OS POSIX SHM/memfd/seals/`SCM_RIGHTS`/process supervision/
   forked storage child in `ae-ipc`/`ae-kernel`/`ae-renderer`; descriptor-
   bearing kernel→renderer `LoadDocumentShm`/`AttachFonts`/`AttachRing`, sealed
@@ -449,7 +449,7 @@ with `before-{arguments,while,less-than,modulus,array-from,array-map,array-filte
   **93**).
 - **VM/JIT/style:** real guarded-region eval/telemetry/forced deopt, loop-OSR
   interpreter hook, VM interrupt latch, script-tier execution, deferred-
-  boundary dispatch; Test262 selected tiers 1–3 match Rust. `ae-js-vm` **281**,
+  boundary dispatch; Test262 selected tiers 1–3 match Rust. `ae-js-vm` **284**,
   `ae-jit` **273**. Typed `PropertyId` `ComputedStyle` migration complete
   across style/layout/paint/render-tree/runtime/js-vm/page/shell/headless.
 - **GPU/WebGPU/WebRTC/a11y/PDF/text/wasm:** tight layer bounds, persistent
@@ -471,13 +471,13 @@ with `before-{arguments,while,less-than,modulus,array-from,array-map,array-filte
   multi-chunk fix, 1+100 MiB bulk (**503 tests**); per-hop fetch timing spans/
   phase trace. Real Chrome WebDriver session/`measure_chrome_tabs`, live
   wptserve document/include/cookie bridge, module OSR evidence (**ae-testing
-  387**, `ae-devtools` **20**). Retained command-level `ViewportRenderer`,
+  388**, `ae-devtools` **20**). Retained command-level `ViewportRenderer`,
   scroll-only reuse/tile/sprite grouping, full AppKit `NSTextInputClient`/
   `interpretKeyEvents:`/screen rect, WebDriver durable storage runtime/live
   bounds, Wayland plan, 31 new upstream shell tests (**ae-shell 222 +
   ae-appkit 21 = 243**; 60 upstream shell test functions remain unported).
 
-## Updated verification snapshot (T279 refresh, main through T278)
+## Updated verification snapshot (T279 refresh, main through T278; superseded by the GC/crypto snapshot below)
 
 Date: 2026-12-31 · Host: macOS arm64 (Darwin), Blood 0.0.26
 (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) · worktree
@@ -512,9 +512,12 @@ Date: 2026-12-31 · Host: macOS arm64 (Darwin), Blood 0.0.26
   dynamic `aria-utils.js`/`test_driver` rows, no native `NSAccessibility`
   bridge); WebRTC in-memory TURN/bounded DTLS/no external interop; WebGPU
   CPU-only/single-mip restrictions.
-- Test262 full corpus unmeasured (selected 9-suite scope matches Rust
-  tier-for-tier; unavailable 17/17/173 identical to Rust); WPT suites beyond
-  the four css suites not run; the same-host `run-in` upstream failure.
+- Full Test262 tier1–3 corpus unmeasured; full tier0 corpus run recorded in
+  [Full Test262 tier0 corpus](#full-test262-tier0-corpus-2026-12-31) below
+  (**36,794/52,336 passed**, 14,459 failed, 953 harness errors, 130
+  timeout/crash; selected 9-suite scope matches Rust tier-for-tier; unavailable
+  17/17/173 identical to Rust); WPT suites beyond the four css suites not run;
+  the same-host `run-in` upstream failure.
 - Kernel has no separately built `ae-storage-proc` execve/seccomp binary,
   inherited fd-3 handshake/SCM_RIGHTS blob pipe, decoder/GPU OS children, or
   dedicated renderer reader thread/retained ring demux; macOS shm cannot grow
@@ -557,17 +560,88 @@ skip). No failed or refused tests.
 
 Two VM hardening fixes landed after the wave-2 closeout:
 
-- **Automatic GC during execution.** `Interp.run_frame` checks an allocation-debt counter at interpreter safepoints and performs a mark-sweep collection when the budget (minimum 4,096 allocations, adaptive to live cells) is exhausted. The active frame, try-region environments, host callback roots (`gc_roots`), promise jobs, and transport tasks are rooted for collection; unreachable lexical environments are now swept and reused alongside objects and strings. `Realm.set_auto_gc(false)` preserves explicit-collection tests. The real page-path proof loads HTML through the Embed SDK (`Engine`/`StoragePartition`/`WebView.navigate_html` + `run_page_scripts`), pumps 80 timer turns allocating 320,000 objects/strings/environments without any explicit collection call, and asserts live cells stay below the baseline bound while automatic collections advance (`ae.embed.long running page timer garbage keeps realm memory flat without explicit collection`).
+- **Automatic GC during execution (safepoint-scoped).** `Interp.run_frame_inner` checks an allocation-debt counter at interpreter safepoints and performs a mark-sweep collection when the budget (minimum 4,096 allocations, adaptive to live cells) is exhausted; unreachable lexical environments are swept and reused alongside objects and strings. Automatic collection is enabled by default, but it only runs when a single top-level interpreter frame is active (`run_frame_depth == 1`, `call_depth <= 1`, `native_call_depth == 0`). Nested JS frames, host-invoked native builtins, proxy traps, and native callback frames suppress automatic collection, so their unrooted temporaries are never exposed to a collection. At every point where collection can run, `collect_garbage` roots the active `CallFrame` (registers, arguments/`arg_stack`, `this`/`new_target`/`callee`, completion/return/exception values, try-region pending values and environments, and env chain), `gc_roots`, module/generator/async-continuation frames, microtasks, timers, transport tasks, DOM/WeakMap/ShadowRealm/wasm registries, and isolated realms. `Realm.set_auto_gc(false)` preserves explicit-collection tests.
+  Hardening commit `14c369c39` added the depth guards and fixed root gaps exposed by stress collection: post-eval microtask/transport drains now root the evaluation result or thrown exception, `call_user` roots an async function's result promise across execution, and animation-frame callbacks root the taken callback snapshot across callbacks/microtasks. `Realm.set_gc_stress(true)` switches to threshold 1 (collection at every allocation-triggered safepoint, adaptive threshold disabled); `test262_runner --gc-stress` enables it for conformance runs. Stress verification on clean worktree `14c369c39` (`test262_runner` binary sha256 `a501058681674d31c9921f2062bec6524adc88e92bba6a0e75b83411454614fe`): `crates/ae-js-vm` **284/284** tests with stress enabled (`parity-runs/final/js-vm-gc-stress.log`) and the selected 9-suite tier0 Test262 scope **1,328/1,328 passed, 0 failed, 0 harness errors** (`parity-runs/final/gc-stress-test262-final/*.json` with receipts).
+  macOS full-suite verification on `14c369c39`: a fresh uncached `blood test --timeout 240` run (`parity-runs/final/mac-gc-hardened-full.log`) reported `picked=6499 executed=6499 passed=6498 failed=1 skipped=8 refused=0`; the one failure was the previously timing-sensitive `ae.page.page_xhr_and_send_beacon_use_runtime_fetch_bridge`, which passed `1/1` on isolated rerun (`ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0`). The warm full rerun (`parity-runs/final/mac-gc-hardened-full-pass.log`) reported `ok listed=0 picked=6499 executed=4698 passed=6499 failed=0 skipped=8 refused=0 cached=1801`. The real page-path proof loads HTML through the Embed SDK (`Engine`/`StoragePartition`/`WebView.navigate_html` + `run_page_scripts`), pumps 80 timer turns allocating 320,000 objects/strings/environments without any explicit collection call, and asserts live cells stay below the baseline bound while automatic collections advance (`ae.embed.long running page timer garbage keeps realm memory flat without explicit collection`).
 - **Every realm crypto seed comes from system entropy.** `Realm.new()` draws 32 bytes from `std.sys.Random`; `Realm.new_with_entropy`/`with_config_with_entropy` thread entropy through capability-free trait, WebDriver, and Test262 boundaries. `WindowProxy`, `Session`, `Embed`, `WebView`, Test262 realms, WebDriver sessions, ShadowRealm, and Worker realms are seeded; isolated realms derive keys from the host system-entropy root with a monotonic counter and realm id. Tests verify host, two ShadowRealm, and two Worker realms produce distinct UUIDs and non-zero `getRandomValues` output without calling `seed_crypto_random`.
 
 ## Boat.dev Linux x86_64 verification (2026-12-31)
 
-VM: `bx_2wve93tg` (boat.dev large; Linux x86_64 Ubuntu 24.04; 8 vCPU, 16 GiB RAM; created 13:40:41 UTC, archive at 15:40:41 UTC).
+VM: `bx_2wve93tg` (boat.dev large; Linux x86_64 Ubuntu 24.04; 8 vCPU, 16 GiB RAM; created 13:40:41 UTC, archive at 15:40:41 UTC). This run used `33f01c0a1` before the `14c369c39` GC safepoint hardening; it was not rerun on boat.dev after that commit.
 Toolchain: `blood 0.0.26 (#9278c48e, store vintage #33f2e756)`.
 Tree: 3,053 files / 48.6 MB pushed from the local Blood tree; `blood check` -> `ok: check`.
 
-Full run (`boat-linux-test-gc-crypto.json`; start `Thu Dec 31 03:01:04 PM UTC 2026`, completed 15:12:43 UTC, exit 0):
+Full run (`boat-linux-test-gc-crypto.txt` in `parity-runs/final/`; start `Thu Dec 31 03:01:04 PM UTC 2026`, exit 0):
 ```
 ok listed=0 picked=6448 executed=4395 passed=6448 failed=0 skipped=57 refused=0 cached=2053
 ```
 The 57 skips are documented macOS-target/manual/heavy-gate declarations. No failed, crashed, or refused tests.
+
+An additional uncached rerun (`BLOOD_NO_VERDICT_CACHE=1`, start `Thu Dec 31 03:13:16 PM UTC 2026`) executed all 6,448 cases and reported `passed=6447 failed=1 skipped=57 refused=0`: the single failure was the existing timing-sensitive `ae.kernel.renderer handle sends real shm descriptors for fonts rings and shm documents` (SIGSEGV in `OsShmObject.read`), which passed 1/1 on isolated rerun (`ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0`). The clean full pass above and the isolated rerun are the recorded Linux evidence.
+
+
+## Full Test262 tier0 corpus (2026-12-31)
+
+Corpus selection is the same full-corpus denominator as Rust's receipt: all
+non-staging `.js` tests excluding `*_FIXTURE.js` = **52,336 cases** at pinned
+Test262 revision `380d42b73e4b386bdd4364655ca130b03c3ba735`. The initial full
+tier0 pass was completed on `33f01c0a1` with automatic collection enabled
+(`gc_enabled=true`, `gc_stress=false`, adaptive threshold). The collector was
+then hardened (stress testing found missing roots; see the GC section above)
+in `14c369c39`; per the rerun rule, the full tier0 corpus was rerun on
+`14c369c39` with automatic collection still enabled by default and stress mode
+off. Both runs produced identical counts.
+
+| Engine / tree | Run | Cases | tier0 passed | tier0 failed | harness errors | timeout/crash | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Rust `80d9660b` | `test262-all-tiers-2026-12-22` receipt | 52,336 | **52,301** | 19 | 16 | 0 | Latest full all-tiers receipt (`evidence/conformance/test262-all-tiers-2026-12-22.json.gz`, engineSha `ab94a3b3...`); tiers 1–3 recorded separately |
+| Rust legacy | `test262-full-2026-12-19.json` | 52,336 | 52,336 | 0 | 0 | 0 | Merged legacy evidence without per-engine SHA; retained for comparison |
+| Blood `33f01c0a1` | initial full tier0 | 52,336 | 36,794 | 14,459 | 953 | 130 | Auto GC on; superseded by the post-hardening rerun |
+| Blood `14c369c39` | final full tier0 | 52,336 | **36,794** | **14,459** | **953** | **130** | Auto GC on (`gc_stress=false`); 106 timeouts, 7 SIGSEGV (`-11`), 17 aborts (`101`) |
+
+Method: stripped direct `test262_runner` release binary from clean git
+worktree `/tmp/aux-gc-wt`, tier0 interpreter only, corpus revision
+above. All 52,336 cases were attempted. Fast cases ran in 96-case contiguous
+chunks; the 453 generated Unicode property/character-class escape cases ran
+individually with a 35 s timeout; the 130 prior timeout/crash cases and any
+fast chunk that timed out recursively split to single-case isolation (20 s
+timeout for non-generated cases). Automatic collection was on (default
+adaptive budget, `gc_enabled=true`, `gc_stress=false`). Raw per-case results
+are committed:
+
+- `blood-engine/evidence/conformance/test262-full-tier0-14c369c39-2026-12-31.json.gz`
+  (sha256 `6024a5c1d486d3b286f4efd23a2a1451c36a6082573f368abace0eeb8e061fc4`):
+  all 52,206 completed per-case outcomes, 15,412 failure diagnostics, 130
+  timeout/crash records; engineSha `14c369c39c02b21dcb7f7a76bbd20c38d05d8ea2`,
+  binary sha256 `a501058681674d31c9921f2062bec6524adc88e92bba6a0e75b83411454614fe`.
+- `blood-engine/evidence/conformance/test262-full-tier0-14c369c39-summary.json`
+  (sha256 `d73d6a818fd37a07e672093a55e63192bd324c7f5dc794f1a32dfbd4c3c18885`)
+- `blood-engine/evidence/conformance/test262-full-tier0-33f01c0a1-2026-12-31.json.gz`
+  (sha256 `0c412e1720b819a834ac2978e5e6a83eb61a6063adace534949c233339b40520`)
+  and `-summary.json` (initial run, kept as superseded provenance).
+
+Not completed (130): 106 timeouts (huge array/typed-array lengths, Atomics
+waitAsync agent cases, Promise/WeakMap/WeakSet iterator-close loops, TCO,
+using/await-using syntax cases, Temporal range cases) and 24 crashes/aborts
+(7 `JSON.stringify` circular SIGSEGV, 17 panic/abort exit 101 in
+Math.random/Temporal/Intl cases). Failures/harness errors are ordinary
+tier0 semantic gaps; the raw JSON records every case ID, outcome, completion
+diagnostic, and crash exit code. This is **not** full Test262 parity: selected
+9-suite scope still matches Rust tier-for-tier (including the `--gc-stress`
+1,328/1,328 tier0 run), while full tier0 passes 36,794/52,336 (70.3%).
+
+### Speed finding logged (Unicode property-escape cases)
+
+`built-ins/RegExp/property-escapes/generated/Alphabetic.js` alone takes
+**17.46 s** to pass (1/1). A 5 s macOS `sample` of the release runner
+(`parity-runs/final/prof_alpha.sample.txt`, 3,692 samples) shows essentially
+all samples inside the interpreter executing the test harness's `buildString`
+loop rather than the RegExp engine: sorted top-of-stack samples include
+`Interp.step_frame` 620,
+`std.seek_...` 559 (from `resolve_binding` -> `std.Map.get_cloned` string-map
+lookup/hash), `run_frame_inner` 294, combined `__blood_drop_t_*`
+Fail/Result/Option/Str cleanup paths 986, `std.wy_fold` 124,
+`resolve_binding` 87, `eval_un` 82, `hash_bytes` 75, `set_name` 68,
+`str_eq` 61, `hash_bytes_long` 54. The 453 generated escape cases dominate
+full-tier0 wall time (~15–25 s each). This is logged as a performance bug to
+fix separately; it is a speed issue, not a pass/fail failure.

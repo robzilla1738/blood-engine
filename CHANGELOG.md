@@ -50,10 +50,10 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   `main` with `needs` as a binary entry.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
-  embedded full corpora in `.blood` files. Current source totals: **1,488
-  `.blood` files, 1,172,586 lines** across 56 crates and 5 ancillary packages
-  (61 entries), declaring **6,495 non-skipped tests and 7 `@skip`
-  declarations** (6,502 declarations). The full macOS run picks 6,494 (the
+  embedded full corpora in `.blood` files. Current source totals: **1,489
+  `.blood` files, 1,175,760 lines** across 56 crates and 5 ancillary packages
+  (61 entries), declaring **6,500 non-skipped tests and 7 `@skip`
+  declarations** (6,507 declarations). The full macOS run picks 6,499 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
@@ -88,7 +88,7 @@ new packages or changing the workspace version/toolchain:
   added shared IndexedDB cross-tab upgrades/durable restart,
   `LocalStorageBackend`, opt-in real OS storage child, per-view database
   transport, external CSS invalidation, and interrupt/LocationRequested
-  parity: **111 tests**. `ae-ipc`/`ae-kernel`/`ae-renderer` gained real POSIX
+  parity: **112 tests**. `ae-ipc`/`ae-kernel`/`ae-renderer` gained real POSIX
   SHM/memfd/seals/`SCM_RIGHTS`/process supervision, forked OS storage child
   SIGKILL recovery, descriptor-bearing `LoadDocumentShm`/`AttachFonts`/
   `AttachRing`, sealed `BulkCommand`/bulk credit, socket timeouts,
@@ -100,7 +100,7 @@ new packages or changing the workspace version/toolchain:
 - **VM/JIT/style:** `ae-js-vm` completed guarded-region runtime execution/
   telemetry/forced deopt, loop-OSR interpreter hook, VM interrupt latch, and
   script-tier execution, and closed test262 tier1–3 parity on the selected
-  9-suite scope (**281 tests**; `ae-jit` **273 tests**). Typed `PropertyId`
+  9-suite scope (**284 tests**; `ae-jit` **273 tests**). Typed `PropertyId`
   `ComputedStyle` storage (`PropertyMap`/`PropertyIdSet`/`CssomColorTokens` +
   `property_index`) migrated across style/layout/paint/render-tree/runtime/
   js-vm/page/shell/headless (`ae-style` **337 tests**).
@@ -126,17 +126,19 @@ new packages or changing the workspace version/toolchain:
   (**503 tests**); per-hop fetch timing spans/phase trace landed in T260.
   `ae-testing` added a real Chrome WebDriver session/`measure_chrome_tabs`,
   live wptserve document/include/cookie bridge, and Test262 module OSR
-  evidence (**387 tests**; `ae-devtools` 20).
-- **Verification snapshot (2026-12-31, macOS arm64, main through T278 at
-  `1c6b421c8`):** `blood check` ok; `blood test --timeout 180` ->
-  `ok listed=0 picked=6494 executed=6494 passed=6494 failed=0 skipped=8
-  refused=0` (uncached); `blood test fuzz --fuzz 8` -> `picked=88 executed=88
+  evidence (**388 tests**; `ae-devtools` 20).
+- **Verification snapshot (2026-12-31, macOS arm64, GC-hardened tree at
+  `14c369c39`):** `blood check` ok; `blood test --timeout 240` ->
+  `ok listed=0 picked=6499 executed=4698 passed=6499 failed=0 skipped=8
+  refused=0 cached=1801`; `blood test fuzz --fuzz 8` -> `picked=88 executed=88
   passed=88 failed=0 skipped=174 refused=0`; `blood lint --json` ->
   `count=2655 errors=0 warnings=202 advice=2453`; `blood run xtask -- status`
   -> 0 violations; Markdown links/anchors -> 0 broken. Linux: final wave-2
   Docker Ubuntu 24.04 arm64 run on the merged tree passed
   **6,445/6,445 passed / 0 failed / 57 skipped / 0 refused** (`blood check`
-  ok; see [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md)); the
+  ok); the boat.dev Linux x86_64 Ubuntu 24.04 VM run on the GC/crypto tree
+  passed **6,448/6,448 passed / 0 failed / 57 skipped / 0 refused** (see
+  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md)); the
   pre-wave-2 tree run was 6,105/6,105 with 125 skips.
 - **Conformance:** selected 9-suite Test262 scope matches Rust `80d9660b`
   exactly: tier0 1,328/1,328, tier1 377/1,328, tier2 1,311/1,328, tier3
@@ -144,7 +146,8 @@ new packages or changing the workspace version/toolchain:
   deoptimized 934/0/206); WPT remains **677/678** and top-sites 100/100.
 - **Remaining honest gaps:** live Chrome/WindowServer/Wayland/Linux x86_64
   evidence; 60 unported upstream `ae-shell` test functions; PDF JPX/JBIG2/
-  encryption/linearization/full CFF-CID/remote fetch; Test262 full corpus;
+  encryption/linearization/full CFF-CID/remote fetch; Test262 full tier1–3
+  corpus (full tier0 result in [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md));
   kernel no separately built execve/seccomp storage binary, decoder/GPU OS
   children, or renderer reader thread; net no mio/OS reactor thread or
   in-flight cancellation, caller-driven Happy Eyeballs/resolver; security
@@ -170,7 +173,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   `ae-storage` adds the IndexedDB server/proto/wire/service bridge (93 tests,
   all 20 upstream integration tests), and T232 adds the kernel storage channel
   adapter/IDB batch round trip and durable bucket handle cache.
-- **JavaScript runtime and compiler pipeline (`ae-js-vm`, 281 tests,
+- **JavaScript runtime and compiler pipeline (`ae-js-vm`, 284 tests,
   partial):** XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix, Performance
   Timeline, MessageChannel, requestIdleCallback, FontFace, XPath/XSLTProcessor,
   HTML extras, IndexedDB JS bindings, rejection events; classic/module Workers
@@ -271,11 +274,11 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   deltas including 71 ported upstream tests, `SharedSubresourceCache`, and
   stylesheet URL bases (wave-2 ported all 14 remaining upstream tests). `ae-devtools` (20
   tests) adds WebDriver Classic HTTP router, BiDi dispatcher/events, and
-  HTTP/WebSocket transports; `ae-embed` (111 tests) adds host contract v2/v3,
+  HTTP/WebSocket transports; `ae-embed` (112 tests) adds host contract v2/v3,
   navigation coordinator, storage adapters/database thread/broker, module
   scripts, and T224 tick_detailed/CSS animations/SPA/history/dynamic scripts/
   script tiers; `ae-embed-ffi` (17 tests) adds contract-version/host-roundtrip
-  exports. `ae-testing` (387 tests) adds receipt v2/replay/WPT server/prelude/
+  exports. `ae-testing` (388 tests) adds receipt v2/replay/WPT server/prelude/
   memory/startup/runner deltas, perf_lab/js_micro/reftest/IDL cache/startup/
   Test262 VM deltas, T207 R03/sandbox renderer tests, and T242 Test262 VM
   expectation alignment.
@@ -315,11 +318,11 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 ### Verification
 
 - `blood check` — `ok: check` (whole workspace).
-- `blood test --timeout 180` — `ok listed=0 picked=6494 executed=6494
-  passed=6494 failed=0 skipped=8 refused=0` on macOS arm64, current main
-  through T278 at `1c6b421c8` (uncached). Source declares 6,495 non-skipped
-  tests and 7 `@skip` declarations (6,502 declarations); the macOS run picks
-  6,494 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan portable
+- `blood test --timeout 240` — `ok listed=0 picked=6499 executed=4698
+  passed=6499 failed=0 skipped=8 refused=0 cached=1801` on macOS arm64, the
+  GC-hardened tree at `14c369c39`. Source declares 6,500 non-skipped
+  tests and 7 `@skip` declarations (6,507 declarations); the macOS run picks
+  6,499 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan portable
   device computes via wgsl spirv`) is skipped on macOS, which reports 8 runtime
   skips. Skips are documented platform/upstream `@skip` declarations (1 manual
   golden helper each in `ae-page`/`ae-shell-headless`, 2 `ae-render-tree`
@@ -335,15 +338,16 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   membership, relative links, package-attached numeric claims).
 - Markdown link/anchor checker — 0 broken relative links/anchors across
   `README.md`, `CHANGELOG.md`, `docs/*.md`, and `fuzz/README.md`.
-- Linux evidence: the last recorded full Docker **Ubuntu 24.04 arm64** run
-  (native arm64, Blood 0.0.26 linux-arm64) on the pre-wave-2 tree passed
-  **6,105 picked / 6,105 passed / 0 failed / 125 skipped / 0 refused** (`blood
-  check` ok); the final wave-2 Linux Docker run passed **6,445/6,445, 0
-  failed, 57 skipped, 0 refused** (`blood check` ok; recorded in
-  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md));
-  earlier live x86_64 Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0
-  failed / 37 skips / 0 refused, with T141 lavapipe compute and T138/T141
-  aarch64 seccomp/Landlock probes.
+- Linux evidence: an earlier pre-wave-2 full Docker **Ubuntu 24.04 arm64**
+  run passed **6,105 picked / 6,105 passed / 0 failed / 125 skipped / 0
+  refused** (`blood check` ok); the final wave-2 Linux Docker run passed
+  **6,445/6,445, 0 failed, 57 skipped, 0 refused** (`blood check` ok); the
+  boat.dev Linux x86_64 Ubuntu 24.04 VM run passed **6,448/6,448, 0 failed,
+  57 skipped, 0 refused** (recorded in
+  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md)); earlier live
+  x86_64 Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37
+  skips / 0 refused, with T141 lavapipe compute and T138/T141 aarch64
+  seccomp/Landlock probes.
 - Buildable entry points verified during the T149–T243 wave: `blood build
   cli.headless.main -o ae-shell-headless`, `blood build ae.shell.main -o
   ae-shell`, and `blood build ae.embed.ffi --emit cdylib|staticlib` exporting
@@ -361,7 +365,10 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   [docs/SECURITY.md](docs/SECURITY.md).
 - Not full 80d9660b parity and not full browser conformance. Remaining gaps
   include Test262 beyond the selected 9-suite scope (the selected scope matches
-  Rust tier-for-tier; the full 54,117-file corpus is unmeasured), WPT suites
+  Rust tier-for-tier; the full tier0 corpus run recorded 36,794/52,336 passed,
+  14,459 failed, 953 harness errors, and 130 timeout/crash in
+  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md); full tiers 1–3
+  remain unmeasured), WPT suites
   beyond css-color/display/nesting/shadow, the same-host upstream `run-in`
   failure, **60 unported upstream `ae-shell` test functions**, PDF JPX/JBIG2/
   encryption/linearization/full CFF-CID/remote fetch, kernel no separately
@@ -374,7 +381,9 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - Cryptography, TLS 1.3, X.509, QUIC, HTTP/3, and the T210 Brotli decoder are
   unaudited clean-room implementations; external interop evidence is limited to
   loopback OpenSSL 3.6.3 TLS 1.3/HTTP/1.1 probes (no external QUIC/HTTP3/DNS
-  interop); JS WebCrypto realms are seeded from system entropy with a per-realm CSPRNG (ShadowRealm/Worker derived keys); seeded
+  interop); JS WebCrypto realms are seeded from system entropy with a per-realm CSPRNG
+  (ShadowRealm/Worker derived keys), and automatic allocation-debt GC at
+  interpreter safepoints keeps long-running page memory flat; seeded
   deterministic TLS signers are unaudited; network tests are loopback-only.
 - Native Metal routes portable `Device` on macOS arm64 only when an
   `allow_ffi: true` root provides `MetalFfi`; portable Vulkan routes to native
