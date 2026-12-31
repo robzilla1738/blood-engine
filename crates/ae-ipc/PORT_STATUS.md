@@ -100,3 +100,41 @@ model.
   authority into shareable layers. Protocol framing, deadline reads, and all
   existing Unix-pair APIs are unchanged.
 - Test count unchanged: Blood `ae-ipc` = **29** active tests vs Rust **20**.
+
+## T262 real POSIX shared memory, SCM_RIGHTS, and OS process primitives
+
+- Added `posix_bridge.c` + `posix_shm.blood` with the shareable `PosixIpcFfi`
+  C ABI boundary (all `mmap`/`shm_open`/`memfd_create`/`fcntl`/`sendmsg`/
+  `recvmsg`/`fork`/`kill`/`waitpid` unsafe stays in C, bounded by a fixed
+  128-handle table and size checks):
+  - `OsShmObject.create`/`create_memfd`/`open`/`adopt_fd`, `raw_fd`, `write`,
+    `read`, `resize`, `add_seal`/`has_seal`/`seals`, `unlink`, `close` exercise
+    real named POSIX shm (`0600`) and Linux `memfd_create` with `F_ADD_SEALS`;
+    macOS uses `shm_open`+`mmap` with table-enforced seals and
+    `mprotect(PROT_READ)` for write seals.
+  - `os_socket_pair`, `os_send_fd`/`os_recv_fd`, `os_send_frame`/`os_recv_frame`
+    move real descriptors over AF_UNIX `SCM_RIGHTS` and validate/close extra
+    descriptors; `KernelChannel.send_v6_with_fd`/`send_raw_with_fd` and
+    `RendererChannel.recv_v6_with_fd`/`recv_raw_with_fd` transport framed
+    messages with attached descriptors.
+  - `PosixIpcFfi` real process supervision: `fork_process`, `exit_process`,
+    `spawn_process` (argv/env NUL blobs + optional inherited fd 3),
+    `kill_process`, `wait_process`, status decoding and `process_alive`.
+- `ShmRing.buffer_copy` exposes the validated header+slot layout for
+  descriptor-backed publishing while the existing pure `ShmObject`/`ShmRing`
+  models remain the deterministic fallback on non-POSIX hosts.
+- Tests: Blood `ae-ipc` = **35** active tests (29 prior + 6 live POSIX tests
+  for shm object/seals/resize/unlink, memfd fallback, SCM_RIGHTS, framed fd
+  transport, SIGKILL/waitpid process supervision, and fork/exit) vs Rust
+  `80d9660b` **20**. `blood test crates/ae-ipc` 35/35, `blood check` ok,
+  `blood lint crates/ae-ipc` exit 0; C bridge compiles clean with
+  `clang -std=c11 -Wall -Wextra -Werror` and `zig cc` x86_64 Linux.
+
+Remaining ae-ipc gaps after T262:
+- On macOS POSIX shm `ftruncate` cannot change an existing object size
+  (`EINVAL`); resize is enforced within the already-mapped page range and
+  growth beyond it fails closed. Cross-process logical size is still carried
+  by protocol metadata (e.g. `LoadDocumentShm`/`AttachRing` byte counts).
+- `ShmRing`/`ShmObject` pure models remain the default for non-descriptor
+  callers; no `SharedSurfaceHandle`/`GpuFenceHandle` OS descriptor ownership,
+  bulk payload sealing, or `SO_RCVTIMEO`/`SO_SNDTIMEO` socket options.

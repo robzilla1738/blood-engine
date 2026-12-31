@@ -234,3 +234,15 @@ commit `80d9660b`.
    `3` as upstream. `ae-embed-ffi` now exports `aux_engine_contract_version`
    and `aux_engine_host_roundtrip` with tests, but the C header does not yet
    declare them or `AUX_ENGINE_CONTRACT_VERSION`/`AUX_ENGINE_CONTRACT_ERROR`.
+
+## T262 storage process note
+
+- No `ae-embed` code changes were required in T262. The kernel
+  `StorageProcessClient` now spawns, SIGKILLs, reaps, and restarts a real
+  forked OS storage child (real pid, durable profile), while
+  `ae-embed/storage_process.blood` remains the dedicated-thread worker model
+  documented above because its persistence hook runs inside `ae-js-vm` Web
+  Storage host callbacks where adding an FFI service need would propagate
+  through the VM callback boundary. `StoragePartition.simulate_storage_process_sigkill`
+  therefore still models SIGKILL/restart for the embed thread worker.
+- Blood `ae-embed` remains 106 active tests vs Rust 97; all 106 pass.
