@@ -151,6 +151,44 @@ pub struct DurableStore {
     priv checkpoints: u64
     priv pending_checkpoint: Option<IncrementalCheckpoint>
     priv replaying: bool
+    priv pins: std.sync.Shared<std.sync.Mutex<PinRegistry>>
+}
+
+priv struct PinRegistry {
+    priv counts: std.BTreeMap<u64, u64>
+}
+
+priv fn pin_registry_pin(mut registry: PinRegistry, tx_id: u64) {
+    let current = match registry.counts.get_cloned(tx_id) {
+        .Some(value) => value
+        .None => 0
+    }
+    registry.counts.insert(tx_id, std.u64.saturating_add(current, 1))
+}
+
+priv fn pin_registry_unpin(mut registry: PinRegistry, tx_id: u64) {
+    let current = match registry.counts.get_cloned(tx_id) {
+        .Some(value) => value
+        .None => 0
+    }
+    if current <= 1 {
+        let _ = registry.counts.remove(tx_id)
+    } else {
+        registry.counts.insert(tx_id, current - 1)
+    }
+}
+
+priv fn pin_registry_oldest(registry: PinRegistry) -> u64 {
+    match registry.counts.first_key_value_cloned() {
+        .Some(pair) => pair.0
+        .None => std.u64.MAX
+    }
+}
+
+priv fn new_pin_registry() -> std.sync.Shared<std.sync.Mutex<PinRegistry>> {
+    std.sync.Shared.new_mutex<PinRegistry>(PinRegistry {
+        counts: std.BTreeMap.new<u64, u64>()
+    })
 }
 
 priv fn acquire_store_lock(dir: str) -> Result<std.sys.Fs.Lock, KvError> needs { std.sys.Fs } {
@@ -179,14 +217,16 @@ priv fn generate_store_id(dir: str) -> u64 {
     }
 }
 
-/// Releases the store lock.
+/// Releases the store lock and pin registry handle.
 pub fn DurableStore.close(move store: DurableStore) needs { std.sys.Fs } {
     std.sys.Fs.Lock.release(move store.lock)
+    std.sync.Shared.release_mutex(store.pins)
 }
 
 /// Releases the store lock (alias of [`close`]).
 pub fn DurableStore.close_quiet(move store: DurableStore) needs { std.sys.Fs } {
     std.sys.Fs.Lock.release(move store.lock)
+    std.sync.Shared.release_mutex(store.pins)
 }
 
 pub fn DurableStore.create(directory: str) -> Result<DurableStore, KvError> needs { std.sys.Fs } {
@@ -272,6 +312,7 @@ pub fn DurableStore.create_with_options(
         checkpoints: 0
         pending_checkpoint: .None
         replaying: false
+        pins: new_pin_registry()
     })
 }
 
@@ -353,6 +394,7 @@ pub fn DurableStore.open_with_options(
         checkpoints: 0
         pending_checkpoint: .None
         replaying: true
+        pins: new_pin_registry()
     }
     let outcome = DurableStore.open_replay(mut store)
     match outcome {
@@ -452,37 +494,45 @@ pub fn DurableStore.snapshot(mut store: DurableStore) -> Snapshot needs { std.sy
         .Ok(_) => {}
         .Err(error) => scan_error = .Some(error)
     }
-    if scan_error is .None {
-        let layers = DurableStore.current_layers(store)
-        let layer_index = layers.len()
-        while layer_index > 0 {
-            layer_index -= 1
-            let entries = layers[layer_index].entries_cloned()
-            for entry_index in 0..entries.len() {
-                let (key, value) = entries[entry_index].clone()
-                match value {
-                    .Delete => {
-                        let _ = base.remove(key.clone())
-                        let _ = errors.remove(key)
-                    }
-                    .Put(stored) => {
-                        let materialized = StoredValue.materialize(stored, store.pager, store.dir)
-                        match materialized {
-                            .Ok(bytes) => {
-                                let _ = errors.remove(key.clone())
-                                base.insert(key, bytes)
-                            }
-                            .Err(error) => {
-                                let _ = base.remove(key.clone())
-                                errors.insert(key, error)
-                            }
-                        }
-                    }
-                }
+    match store.pending_checkpoint {
+        .Some(checkpoint) => {
+            let layer_index = checkpoint.captured_layers.len()
+            while layer_index > 0 {
+                layer_index -= 1
+                apply_snapshot_overlay(
+                    checkpoint.captured_layers[layer_index],
+                    store.pager,
+                    store.dir,
+                    mut base,
+                    mut errors,
+                )
             }
         }
+        .None => {}
     }
-    let items = base.entries_cloned()
+    for frozen_index in 0..store.frozen_overlays.len() {
+        apply_snapshot_overlay(
+            store.frozen_overlays[frozen_index],
+            store.pager,
+            store.dir,
+            mut base,
+            mut errors,
+        )
+    }
+    apply_snapshot_overlay(
+        store.head_overlay,
+        store.pager,
+        store.dir,
+        mut base,
+        mut errors,
+    )
+    let items: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(base.len())
+    while base.len() > 0 {
+        match base.pop_first() {
+            .Some(pair) => items.push(pair)
+            .None => break
+        }
+    }
     let total: u64 = 0
     for index in 0..items.len() {
         total += items[index].0.len() + items[index].1.len()
@@ -499,8 +549,55 @@ pub fn DurableStore.snapshot(mut store: DurableStore) -> Snapshot needs { std.sy
     }
 }
 
-/// Write overlay based on the current committed revision.
-pub fn DurableStore.transaction(store: DurableStore) -> Transaction needs { std.sys.Fs } {
+priv fn apply_snapshot_overlay(
+    map: std.BTreeMap<Vec<u8>, OverlayValue>,
+    pager: Pager,
+    dir: str,
+    mut base: std.BTreeMap<Vec<u8>, Vec<u8>>,
+    mut errors: std.BTreeMap<Vec<u8>, KvError>,
+) needs { std.sys.Fs } {
+    let entries = map.entries_cloned()
+    for pair in move entries {
+        let (key, value) = pair
+        match value {
+            .Delete => {
+                let _ = base.remove(key.clone())
+                let _ = errors.remove(key)
+            }
+            .Put(stored) => {
+                let materialized = StoredValue.materialize(stored, pager, dir)
+                match materialized {
+                    .Ok(bytes) => {
+                        let _ = errors.remove(key.clone())
+                        base.insert(key, bytes)
+                    }
+                    .Err(error) => {
+                        let _ = base.remove(key.clone())
+                        errors.insert(key, error)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Write overlay based on the current committed revision, including every
+/// committed base-tree entry so reads and `Transaction.bytes` are exact.
+pub fn DurableStore.transaction(
+    mut store: DurableStore,
+) -> Transaction needs { std.sys.Fs } {
+    let snapshot = DurableStore.snapshot(mut store)
+    Snapshot.transaction(snapshot)
+}
+
+/// Zero-disk blind-write overlay based only on the current uncheckpointed
+/// overlay layers and write set.
+///
+/// Reads only see overlay values; use [`DurableStore.transaction`] (or a
+/// snapshot transaction) when committed base-tree reads are needed. Blind
+/// inserts and removes stay disk-free, matching upstream's blind-insert
+/// commit scaling path.
+pub fn DurableStore.blind_transaction(store: DurableStore) -> Transaction needs { std.sys.Fs } {
     let base_map = std.BTreeMap.new<Vec<u8>, Vec<u8>>()
     let layers = DurableStore.current_layers(store)
     let layer_index = layers.len()
@@ -542,6 +639,361 @@ pub fn DurableStore.transaction(store: DurableStore) -> Transaction needs { std.
         paged_base_bytes: store.cached_logical_bytes
         paged_cached_bytes: cached
     }
+}
+
+
+priv fn DurableStore.oldest_pinned_tx(store: DurableStore) -> u64 {
+    std.sync.Shared.with_mutex(store.pins) { registry =>
+        pin_registry_oldest(registry)
+    }
+}
+
+priv enum PinnedOverlayValue {
+    Put(Vec<u8>)
+    Delete
+    Error(KvError)
+}
+
+/// Lazy copy-on-write snapshot of one committed durable revision.
+///
+/// Creation pins the store's current tree transaction id and captures only the
+/// uncheckpointed overlay layers (materializing their values); base-tree pages
+/// and blobs stay on disk and are read on demand through this snapshot's own
+/// pager while the store advances. Freed pages and blobs stay protected until
+/// [`PinnedSnapshot.close`] releases the pin.
+pub struct PinnedSnapshot {
+    priv dir: str
+    priv data_path: str
+    priv pager: Pager
+    priv revision: u64
+    priv root_page: u64
+    priv tx_id: u64
+    priv base_logical_bytes: u64
+    priv cached_bytes: Option<u64>
+    priv bytes_hint: u64
+    priv layers: Vec<std.BTreeMap<Vec<u8>, PinnedOverlayValue>>
+    priv pins: std.sync.Shared<std.sync.Mutex<PinRegistry>>
+}
+
+/// Revision this snapshot observes.
+pub fn PinnedSnapshot.revision(snapshot: PinnedSnapshot) -> u64 {
+    snapshot.revision
+}
+
+/// Sum of key and value lengths at this revision.
+pub fn PinnedSnapshot.bytes(mut snapshot: PinnedSnapshot) -> u64 needs { std.sys.Fs } {
+    match snapshot.cached_bytes {
+        .Some(value) => return value
+        .None => {}
+    }
+    match compute_pinned_overlay_bytes(
+        mut snapshot.pager,
+        snapshot.dir,
+        snapshot.root_page,
+        snapshot.base_logical_bytes,
+        snapshot.layers.view_of(),
+    ) {
+        .Ok(value) => value
+        .Err(_) => snapshot.base_logical_bytes
+    }
+}
+
+/// Owned copy of the value stored at `key`, surfacing page, checksum, or blob
+/// failures for that key.
+pub fn PinnedSnapshot.try_get(
+    mut snapshot: PinnedSnapshot,
+    key: [u8],
+) -> Result<Option<Vec<u8>>, KvError> needs { std.sys.Fs } {
+    for layer_index in 0..snapshot.layers.len() {
+        match snapshot.layers[layer_index].get_view(key.to_vec()) {
+            .Some(entry) => match entry {
+                .Put(bytes) => return .Ok(.Some(bytes.clone()))
+                .Delete => return .Ok(.None)
+                .Error(error) => return .Err(error.clone())
+            }
+            .None => {}
+        }
+    }
+    btree_get(mut snapshot.pager, snapshot.dir, snapshot.root_page, key)
+}
+
+/// Owned copy of the value, returning `None` on absence or read failure.
+pub fn PinnedSnapshot.get(
+    mut snapshot: PinnedSnapshot,
+    key: [u8],
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match PinnedSnapshot.try_get(mut snapshot, key) {
+        .Ok(value) => value
+        .Err(_) => .None
+    }
+}
+
+/// Ordered scan of this pinned revision inside `range`.
+pub fn PinnedSnapshot.scan(
+    mut snapshot: PinnedSnapshot,
+    range: KeyRange,
+) -> Scan needs { std.sys.Fs } {
+    let effective = std.BTreeMap.new<Vec<u8>, PinnedOverlayValue>()
+    let layer_index = snapshot.layers.len()
+    while layer_index > 0 {
+        layer_index -= 1
+        let entries = snapshot.layers[layer_index].entries_cloned()
+        for index in 0..entries.len() {
+            let (key, value) = entries[index].clone()
+            effective.insert(key, value)
+        }
+    }
+    let cursor = PagedCursor.new(
+        Pager.for_snapshot(snapshot.data_path),
+        snapshot.dir,
+        snapshot.root_page,
+        range.lower,
+        range.upper.clone(),
+    )
+    let collected = PagedCursor.collect(mut cursor)
+    let base_items = collected.0
+    let base_error = collected.1
+    let merged = std.BTreeMap.new<Vec<u8>, Vec<u8>>()
+    for pair in move base_items {
+        let (key, value) = pair
+        merged.insert(key, value)
+    }
+    let overlay_error: Option<KvError> = .None
+    let overlay_entries = effective.entries_cloned()
+    for index in 0..overlay_entries.len() {
+        let (key, value) = overlay_entries[index].clone()
+        if !key_in_range(key.view_of(), range) {
+            continue
+        }
+        match value {
+            .Delete => {
+                let _ = merged.remove(key)
+            }
+            .Put(bytes) => {
+                merged.insert(key, bytes)
+            }
+            .Error(error) => {
+                let _ = merged.remove(key)
+                if overlay_error is .None {
+                    overlay_error = .Some(error)
+                }
+            }
+        }
+    }
+    let items: Vec<(Vec<u8>, Vec<u8>)> = []
+    while merged.len() > 0 {
+        match merged.pop_first() {
+            .Some(pair) => items.push(pair)
+            .None => break
+        }
+    }
+    let error: Option<KvError> = match base_error {
+        .Some(error) => .Some(error)
+        .None => overlay_error
+    }
+    Scan {
+        items: items
+        at: 0
+        error: error
+    }
+}
+
+/// The greatest key inside `range` with its value at this pinned revision.
+pub fn PinnedSnapshot.last(
+    mut snapshot: PinnedSnapshot,
+    range: KeyRange,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvError> needs { std.sys.Fs } {
+    let scanned = PinnedSnapshot.scan(mut snapshot, range)
+    match Scan.error(scanned) {
+        .Some(error) => return .Err(error)
+        .None => {}
+    }
+    let last: Option<(Vec<u8>, Vec<u8>)> = .None
+    for pair in scanned {
+        last = .Some(pair)
+    }
+    .Ok(last)
+}
+
+/// Releases this snapshot's pin so later checkpoints may reuse its pages and
+/// reclaim its blobs.
+pub fn PinnedSnapshot.close(move snapshot: PinnedSnapshot) {
+    let tx_id = snapshot.tx_id
+    std.sync.Shared.with_mutex(snapshot.pins) { mut registry =>
+        pin_registry_unpin(mut registry, tx_id)
+    }
+    std.sync.Shared.release_mutex(snapshot.pins)
+}
+
+priv fn pinned_layer_from(
+    map: std.BTreeMap<Vec<u8>, OverlayValue>,
+    pager: Pager,
+    dir: str,
+) -> std.BTreeMap<Vec<u8>, PinnedOverlayValue> needs { std.sys.Fs } {
+    let out = std.BTreeMap.new<Vec<u8>, PinnedOverlayValue>()
+    let entries = map.entries_cloned()
+    for index in 0..entries.len() {
+        let (key, value) = entries[index].clone()
+        let pinned_value = match value {
+            .Delete => PinnedOverlayValue.Delete
+            .Put(stored) => match StoredValue.materialize(stored, pager, dir) {
+                .Ok(bytes) => PinnedOverlayValue.Put(bytes)
+                .Err(error) => PinnedOverlayValue.Error(error)
+            }
+        }
+        out.insert(key, pinned_value)
+    }
+    out
+}
+
+priv fn pinned_capture_layers(
+    store: DurableStore,
+) -> Vec<std.BTreeMap<Vec<u8>, PinnedOverlayValue>> needs { std.sys.Fs } {
+    let layers: Vec<std.BTreeMap<Vec<u8>, PinnedOverlayValue>> = []
+    layers.push(pinned_layer_from(store.head_overlay, store.pager, store.dir))
+    let frozen_index = store.frozen_overlays.len()
+    while frozen_index > 0 {
+        frozen_index -= 1
+        layers.push(pinned_layer_from(
+            store.frozen_overlays[frozen_index],
+            store.pager,
+            store.dir,
+        ))
+    }
+    match store.pending_checkpoint {
+        .Some(checkpoint) => {
+            for layer_index in 0..checkpoint.captured_layers.len() {
+                layers.push(pinned_layer_from(
+                    checkpoint.captured_layers[layer_index],
+                    store.pager,
+                    store.dir,
+                ))
+            }
+        }
+        .None => {}
+    }
+    layers
+}
+
+priv fn compute_pinned_overlay_bytes(
+    mut pager: Pager,
+    store_dir: str,
+    root_page: u64,
+    base_logical_bytes: u64,
+    layers: [std.BTreeMap<Vec<u8>, PinnedOverlayValue>],
+) -> Result<u64, KvError> needs { std.sys.Fs } {
+    let base_i64 = match i64_len_u64(base_logical_bytes) {
+        .Ok(value) => value
+        .Err(_) => return .Err(KvError.LengthOverflow)
+    }
+    let total: i64 = base_i64
+    let seen = std.BTreeMap.new<Vec<u8>, PinnedOverlayValue>()
+    let layer_index = layers.len()
+    while layer_index > 0 {
+        layer_index -= 1
+        let entries = layers[layer_index].entries_cloned()
+        for index in 0..entries.len() {
+            let (key, value) = entries[index].clone()
+            seen.insert(key, value)
+        }
+    }
+    let entries = seen.entries_cloned()
+    for index in 0..entries.len() {
+        let (key, val) = entries[index].clone()
+        let old = btree_get_value_len(mut pager, store_dir, root_page, key.view_of())?
+        let key_len = match i64_len_u64(key.len()) {
+            .Ok(value) => value
+            .Err(_) => return .Err(KvError.LengthOverflow)
+        }
+        match val {
+            .Error(error) => return .Err(error)
+            .Delete => match old {
+                .None => {}
+                .Some(old_len) => {
+                    let remove = match checked_add_i64(key_len, match i64_len_u64(old_len) {
+                        .Ok(value) => value
+                        .Err(_) => return .Err(KvError.LengthOverflow)
+                    }) {
+                        .Some(value) => value
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                    total = match checked_sub_i64(total, remove) {
+                        .Some(value) => value
+                        .None => return .Err(KvError.LengthOverflow)
+                    }
+                }
+            }
+            .Put(new_val) => {
+                let new_len = match i64_len_u64(new_val.len()) {
+                    .Ok(value) => value
+                    .Err(_) => return .Err(KvError.LengthOverflow)
+                }
+                match old {
+                    .None => {
+                        let add = match checked_add_i64(key_len, new_len) {
+                            .Some(value) => value
+                            .None => return .Err(KvError.LengthOverflow)
+                        }
+                        total = match checked_add_i64(total, add) {
+                            .Some(value) => value
+                            .None => return .Err(KvError.LengthOverflow)
+                        }
+                    }
+                    .Some(old_len) => {
+                        let difference = match checked_sub_i64(new_len, match i64_len_u64(old_len) {
+                            .Ok(value) => value
+                            .Err(_) => return .Err(KvError.LengthOverflow)
+                        }) {
+                            .Some(value) => value
+                            .None => return .Err(KvError.LengthOverflow)
+                        }
+                        total = match checked_add_i64(total, difference) {
+                            .Some(value) => value
+                            .None => return .Err(KvError.LengthOverflow)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if total < 0 {
+        return .Ok(0)
+    }
+    .Ok(total.to_u64())
+}
+
+/// Read-only lazy MVCC view pinned to the current committed revision.
+///
+/// Unlike [`DurableStore.snapshot`], which materializes every key for the
+/// effect-free `Snapshot` API, this pins the tree transaction id and captures
+/// only the overlay layers, so creation is O(overlay) rather than O(database).
+/// Call [`PinnedSnapshot.close`] exactly once to release the pin.
+pub fn DurableStore.pinned_snapshot(
+    mut store: DurableStore,
+) -> Result<PinnedSnapshot, KvError> needs { std.sys.Fs } {
+    let tx_id = store.meta.tx_id
+    std.sync.Shared.with_mutex(store.pins) { mut registry =>
+        pin_registry_pin(mut registry, tx_id)
+    }
+    let layers = pinned_capture_layers(store)
+    let cached: Option<u64> = if store.overlay_dirty_bytes_cache {
+        .None
+    } else {
+        .Some(store.cached_logical_bytes)
+    }
+    .Ok(PinnedSnapshot {
+        dir: store.dir.clone()
+        data_path: store.pager.path.clone()
+        pager: Pager.for_snapshot(store.pager.path)
+        revision: store.revision
+        root_page: store.meta.root_page
+        tx_id: tx_id
+        base_logical_bytes: store.meta.logical_bytes
+        cached_bytes: cached
+        bytes_hint: store.cached_logical_bytes
+        layers: layers
+        pins: std.sync.Shared.share(store.pins)
+    })
 }
 
 pub fn DurableStore.commit(
@@ -729,7 +1181,8 @@ pub fn DurableStore.checkpoint_step(
     let temp_meta = store.meta.clone()
     temp_meta.page_count = state.alloc_page_count
     temp_meta.free_list_head = state.alloc_free_head
-    let alloc = PageAllocator.new(mut store.pager, temp_meta, state.staging_tx_id)?
+    let oldest_pin = DurableStore.oldest_pinned_tx(store)
+    let alloc = PageAllocator.new(mut store.pager, temp_meta, state.staging_tx_id, oldest_pin)?
     let res = apply_batch(
         mut store.pager,
         store.dir,
@@ -1197,7 +1650,12 @@ priv fn DurableStore.finish_checkpoint(
 }
 
 priv fn DurableStore.reclaim_dead_blobs(mut store: DurableStore) -> Result<(), KvError> needs { std.sys.Fs } {
-    let safe_tx = std.u64.saturating_sub(store.meta.tx_id, 1)
+    // A blob removed from the tree may still be referenced by the alternate
+    // meta page (meta.tx_id - 1) or a pinned snapshot; keep it until both are
+    // past the checkpoint that freed it.
+    let pinned = DurableStore.oldest_pinned_tx(store)
+    let meta_safe = std.u64.saturating_sub(store.meta.tx_id, 1)
+    let safe_tx = if meta_safe < pinned { meta_safe } else { pinned }
     while store.dead_blobs.len() > 0 {
         let entry = store.dead_blobs[0]
         if entry.0 > safe_tx {
@@ -1206,8 +1664,13 @@ priv fn DurableStore.reclaim_dead_blobs(mut store: DurableStore) -> Result<(), K
         let _ = store.dead_blobs.try_remove(0)
         let _ = remove_blob(store.dir, entry.1)
     }
+    // Overlay-superseded blobs were never in a tree root; only pinned
+    // snapshots can still reference them.
     while store.superseded_blobs.len() > 0 {
         let entry = store.superseded_blobs[0]
+        if entry.0 > pinned {
+            break
+        }
         let _ = store.superseded_blobs.try_remove(0)
         let _ = remove_blob(store.dir, entry.1)
     }
@@ -1388,21 +1851,100 @@ priv fn DurableStore.sweep_unreferenced_blobs(
     .Ok(())
 }
 
-/// Thread-safe handle surface for a [`DurableStore`]. Blood's linear file
-/// descriptors and lock guard stay owned by this handle; commits serialize
-/// through it without an external mutex.
+/// Runtime accounting for a [`SharedDurableStore`]'s group-commit queue.
+@derive(Copy, Eq)
+pub struct GroupCommitStats {
+    /// Number of coalesced batches handed to the store.
+    pub batches: u64
+    /// Number of writer transactions accepted into batches.
+    pub transactions: u64
+    /// Largest number of writers committed together in one WAL batch.
+    pub max_batch: u64
+    /// Transactions rejected with [`KvError::Conflict`].
+    pub conflicts: u64
+    /// Clean transactions that observed the current revision.
+    pub clean: u64
+    /// Transactions or batches that failed with another error.
+    pub failures: u64
+}
+
+priv struct GroupRequest {
+    priv id: u64
+    priv tx: Option<Transaction>
+    priv durability: Durability
+}
+
+priv struct GroupQueue {
+    priv pending: Vec<GroupRequest>
+    priv done: std.BTreeMap<u64, Result<u64, KvError>>
+    priv next_ticket: u64
+    priv flushing: bool
+    priv batches: u64
+    priv transactions: u64
+    priv max_batch: u64
+    priv conflicts: u64
+    priv clean: u64
+    priv failures: u64
+}
+
+/// Thread-safe handle sharing one [`DurableStore`] with leader-based group
+/// commit across concurrent writers, mirroring Rust's `Arc<Mutex<_>>` shape
+/// with linear `std.sync.Shared` handles. A leader drains every queued writer
+/// into one `commit_batch` call (one WAL flush and at most one strict sync).
 pub struct SharedDurableStore {
-    priv store: DurableStore
+    priv inner_store: std.sync.Shared<std.sync.Mutex<DurableStore>>
+    priv queue: std.sync.Shared<std.sync.Mutex<GroupQueue>>
+    priv wake: std.sync.Shared<std.sync.Semaphore>
 }
 
 pub fn SharedDurableStore.new(move store: DurableStore) -> SharedDurableStore {
-    SharedDurableStore { store: store }
+    SharedDurableStore {
+        inner_store: std.sync.Shared.new_mutex<DurableStore>(move store)
+        queue: std.sync.Shared.new_mutex<GroupQueue>(GroupQueue {
+            pending: Vec.new<GroupRequest>()
+            done: std.BTreeMap.new<u64, Result<u64, KvError>>()
+            next_ticket: 1
+            flushing: false
+            batches: 0
+            transactions: 0
+            max_batch: 0
+            conflicts: 0
+            clean: 0
+            failures: 0
+        })
+        wake: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0))
+    }
+}
+
+/// Adds another shared owner for concurrent callers; each owner must be closed.
+pub fn SharedDurableStore.share(store: SharedDurableStore) -> SharedDurableStore {
+    SharedDurableStore {
+        inner_store: std.sync.Shared.share(store.inner_store)
+        queue: std.sync.Shared.share(store.queue)
+        wake: std.sync.Shared.share(store.wake)
+    }
+}
+
+pub fn SharedDurableStore.stats(store: SharedDurableStore) -> GroupCommitStats {
+    std.sync.Shared.with_mutex(store.queue) { queue =>
+        GroupCommitStats {
+            batches: queue.batches
+            transactions: queue.transactions
+            max_batch: queue.max_batch
+            conflicts: queue.conflicts
+            clean: queue.clean
+            failures: queue.failures
+        }
+    }
 }
 
 pub fn SharedDurableStore.snapshot(
     mut store: SharedDurableStore,
 ) -> Result<Snapshot, KvError> needs { std.sys.Fs } {
-    .Ok(DurableStore.snapshot(mut store.store))
+    let snapshot = std.sync.Shared.with_mutex(store.inner_store) { mut inner =>
+        DurableStore.snapshot(mut inner)
+    }
+    .Ok(snapshot)
 }
 
 pub fn SharedDurableStore.commit(
@@ -1410,11 +1952,163 @@ pub fn SharedDurableStore.commit(
     move tx: Transaction,
     durability: Durability,
 ) -> Result<u64, KvError> needs { std.sys.Fs } {
-    DurableStore.commit_with_durability(mut store.store, move tx, durability)
+    let (ticket, leader) = std.sync.Shared.with_mutex(store.queue) { mut queue =>
+        let ticket = queue.next_ticket
+        queue.next_ticket = std.u64.saturating_add(queue.next_ticket, 1)
+        queue.pending.push(GroupRequest {
+            id: ticket
+            tx: .Some(move tx)
+            durability: durability
+        })
+        let leader = !queue.flushing
+        if leader {
+            queue.flushing = true
+        }
+        (ticket, leader)
+    }
+    if leader {
+        SharedDurableStore.drain_queue(store)
+    }
+    let outcome: Option<Result<u64, KvError>> = .None
+    while outcome is .None {
+        let maybe = std.sync.Shared.with_mutex(store.queue) { mut queue =>
+            queue.done.remove(ticket)
+        }
+        match maybe {
+            .Some(result) => {
+                outcome = .Some(result)
+            }
+            .None => {
+                std.sync.Shared.with(store.wake) { semaphore =>
+                    let _ = std.sync.Semaphore.acquire_timeout(
+                        semaphore,
+                        1,
+                        std.time.nanos(10_000_000),
+                    )
+                }
+            }
+        }
+    }
+    match outcome {
+        .Some(result) => result
+        .None => .Err(KvError.Corrupt)
+    }
+}
+
+priv fn SharedDurableStore.drain_queue(
+    store: SharedDurableStore,
+) needs { std.sys.Fs } {
+    loop {
+        let taken: Option<Vec<GroupRequest>> = std.sync.Shared.with_mutex(store.queue) { mut queue =>
+            if queue.pending.len() == 0 {
+                queue.flushing = false
+                .None
+            } else {
+                .Some(std.mem.take(mut queue.pending))
+            }
+        }
+        let batch = match taken {
+            .Some(value) => value
+            .None => return
+        }
+        let strict = false
+        let clean_count: u64 = 0
+        let valid_ids: Vec<u64> = Vec.with_capacity<u64>(batch.len())
+        let txs: Vec<Transaction> = Vec.with_capacity<Transaction>(batch.len())
+        let orphan_ids: Vec<u64> = []
+        for request in move batch {
+            let GroupRequest { id, tx, durability } = request
+            match durability {
+                .Strict => {
+                    strict = true
+                }
+                .Relaxed => {}
+            }
+            match tx {
+                .Some(transaction) => {
+                    if !Transaction.is_dirty(transaction) {
+                        clean_count = std.u64.saturating_add(clean_count, 1)
+                    }
+                    valid_ids.push(id)
+                    txs.push(transaction)
+                }
+                .None => {
+                    orphan_ids.push(id)
+                }
+            }
+        }
+        if orphan_ids.len() > 0 {
+            std.sync.Shared.with_mutex(store.queue) { mut queue =>
+                for id in orphan_ids.clone() {
+                    queue.done.insert(id, .Err(KvError.Corrupt))
+                    queue.failures = std.u64.saturating_add(queue.failures, 1)
+                }
+            }
+            std.sync.Shared.with(store.wake) { semaphore =>
+                std.sync.Semaphore.release(semaphore, orphan_ids.len())
+            }
+        }
+        if valid_ids.len() == 0 {
+            continue
+        }
+        let mode = if strict { Durability.Strict } else { Durability.Relaxed }
+        let outcomes = std.sync.Shared.with_mutex(store.inner_store) { mut inner =>
+            DurableStore.commit_batch(mut inner, txs, mode)
+        }
+        let batch_count = valid_ids.len()
+        std.sync.Shared.with_mutex(store.queue) { mut queue =>
+            queue.batches = std.u64.saturating_add(queue.batches, 1)
+            queue.transactions = std.u64.saturating_add(queue.transactions, batch_count)
+            if batch_count > queue.max_batch {
+                queue.max_batch = batch_count
+            }
+            queue.clean = std.u64.saturating_add(queue.clean, clean_count)
+            match outcomes {
+                .Ok(per_tx) => {
+                    let count = if per_tx.len() < valid_ids.len() {
+                        per_tx.len()
+                    } else {
+                        valid_ids.len()
+                    }
+                    for index in 0..count {
+                        let id = valid_ids[index]
+                        let result = per_tx[index].clone()
+                        match result {
+                            .Err(KvError.Conflict { .. }) => {
+                                queue.conflicts = std.u64.saturating_add(queue.conflicts, 1)
+                            }
+                            .Err(_) => {
+                                queue.failures = std.u64.saturating_add(queue.failures, 1)
+                            }
+                            .Ok(_) => {}
+                        }
+                        queue.done.insert(id, result)
+                    }
+                    for index in count..valid_ids.len() {
+                        queue.done.insert(valid_ids[index], .Err(KvError.Corrupt))
+                        queue.failures = std.u64.saturating_add(queue.failures, 1)
+                    }
+                }
+                .Err(error) => {
+                    for index in 0..valid_ids.len() {
+                        queue.done.insert(valid_ids[index], .Err(error.clone()))
+                        queue.failures = std.u64.saturating_add(queue.failures, 1)
+                    }
+                }
+            }
+        }
+        std.sync.Shared.with(store.wake) { semaphore =>
+            std.sync.Semaphore.release(semaphore, batch_count)
+        }
+    }
 }
 
 pub fn SharedDurableStore.close(move store: SharedDurableStore) needs { std.sys.Fs } {
-    DurableStore.close(store.store)
+    std.sync.Shared.release_mutex(store.queue)
+    std.sync.Shared.release(store.wake)
+    std.sync.Shared.release_mutex_with(move store.inner_store) { move inner =>
+        DurableStore.close(inner)
+    }
 }
 
 priv fn overlay_to_batch(value: OverlayValue) -> BatchOp {
