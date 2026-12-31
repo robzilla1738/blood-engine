@@ -89,3 +89,14 @@ model.
   `ae-ipc` = **29** active tests (28 prior + 1 `ShmObject` seal/resize/unlink
   lifecycle test). Verification: `blood test crates/ae-ipc` 29/29,
   `blood lint crates/ae-ipc` 0 warnings (existing advice only).
+
+## T259 loopback channel pair for background workers
+
+- `lib.blood`: added `channel_pair_net_fds` and `channel_pair_net` creating a
+  connected socket pair over loopback TCP using only the shareable
+  `std.sys.Net` service. This lets async kernel spare workers spawn in-process
+  renderer workers where `std.sys.Unix` cannot cross a thread boundary, and
+  lets sandboxed child spawning use the same FDs without leaking Unix service
+  authority into shareable layers. Protocol framing, deadline reads, and all
+  existing Unix-pair APIs are unchanged.
+- Test count unchanged: Blood `ae-ipc` = **29** active tests vs Rust **20**.

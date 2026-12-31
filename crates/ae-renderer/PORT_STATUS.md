@@ -144,3 +144,28 @@ This package is the Blood 0.0.26 edition of `crates/ae-renderer` (namespace
 - `Focusables` disabled fieldset/optgroup/option filtering and shadow-boundary
   ordering remain absent; DOM accessibility uses runtime layout rects rather
   than a dedicated a11y tree.
+
+## T259 pending navigation delta
+
+- `page.blood`: installs a per-document `Location`/`History` shim
+  (WHATWG HTML §7.2.4) before running page scripts, tracking
+  `location.href`/`location = ...`, `assign`, `replace`, and `reload` in a
+  pending queue while ignoring fragment-only and `pushState`/`replaceState`
+  changes. `DomOp::TakeNavigation` drains the oldest queued navigation into
+  `LegacyDomResult.Navigation(Some(LegacyPendingNavigation { url, replace,
+  reload }))`, omits URLs above `MAX_URL_BYTES`, and returns `None` when no
+  navigation is pending.
+- Test count: Rust `ae-renderer` at `80d9660b` = **11** test attributes;
+  Blood `ae-renderer` = **24** active tests (23 preserved + 1 pending
+  navigation test covering assign/replace/reload/hash/pushState and drain
+  consumption). Verification: `blood test crates/ae-renderer` 24/24.
+
+### Remaining gaps after T259
+
+- Pending navigation URLs are returned to the kernel but not yet followed by a
+  kernel-side navigation state machine; cross-origin `Location` security
+  behavior follows the runtime's non-throwing shim.
+- No live reader thread/Condvar queue, VM interrupt consumption, or cancel
+  request mapping remain as listed in the T252 section; socket `AttachRing`,
+  `LoadDocumentShm`, and `AttachFonts` still fail closed without descriptor
+  transport.

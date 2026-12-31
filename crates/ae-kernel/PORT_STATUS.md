@@ -268,3 +268,84 @@ implementations and cross-crate tests (no stubs/unsafe/Rust-tree edits):
   charging, and `BrowserKernel` re-wiring to it remain absent.
 - `kernel-demo`, `gpu_surface_harness`, `renderer_interrupt`,
   `storage_process` binary, and upstream OS child peer tests remain unported.
+
+## T259 live peer, broker lifecycle, and async spare worker deltas
+
+Closed the T252 standalone-surface gaps by wiring the existing implementations
+into the live kernel lifecycle (no stubs, no `unsafe`, no Rust-tree edits):
+
+- `lib.blood` / `peer.blood`: `RendererHandle` now owns a live `PeerLink`
+  instead of a bare channel and exposes page-command send, inline
+  `LoadDocument` send, database view bind/unbind, `attach_ring`/`has_ring`
+  (tracking attached ring views), `attach_font_bundle`, `destroy_view`/
+  `close_view`, view-demultiplexed `take_page_reply`, `pump_reply`,
+  `take_control`, pending-request count, `poll_hangs`, `cancel_request`/
+  `cancel_task`, and `awaiting_cancel_ack`. `PeerLink` adds
+  `take_within_for_view` (replies for other views are queued and charged),
+  `cancel_task`, `take_channel`, and task→view routing for `Cancelled` replies
+  whose renderer reports request 0. `RendererHandle.from_channel` supports
+  scripted live-peer tests; `shutdown`/`destroy` release route bindings and
+  close the broker client before closing the channel.
+- `browser.blood`: replaced the inline single spare with a real background
+  spare worker thread owning a `RendererPool`; `wait_for_spare` blocks on a
+  semaphore/Condvar-style ready handoff (no busy polling), `set_target` trims
+  excess spares off-thread, take/spawn/stop lifecycle is serialized through
+  shared state, and worker exit returns its shared handles for cleanup.
+  `BrowserKernel` now starts the worker lazily, takes async spares before
+  sync fallback (preserving zero sync spawns in the twenty-tab test),
+  forwards peer page/ring/font/reply/hang/cancel/queue operations to a
+  process handle, exposes `open_tab_with_databases` (attaches
+  `DatabaseBroker`, binds the root view) and `process_bound_views`, and shuts
+  the worker and all live renderers down cleanly.
+- `idb_broker.blood`: `DatabaseBroker.connect` now uses the loopback TCP
+  channel pair (`ae.ipc.channel_pair_net`) so it no longer needs the
+  non-shareable Unix service; the broker worker still serves the real socket
+  protocol and disconnect cleanup. `BrokerClient.close` joins its worker with
+  `std.sys.Net` only (Thread join needs no extra service).
+- `ae-ipc/lib.blood` + `ae-sandbox/lib.blood`: added
+  `channel_pair_net_fds`/`channel_pair_net` over loopback TCP so the async
+  spare worker can create renderer channels from a background thread where
+  `std.sys.Unix` is unavailable; `spawn_sandboxed_child` uses those FDs and
+  `KernelSandbox`/`OsSandbox` are now shareable services. `ChildFd` handoff
+  semantics and the protocol are unchanged.
+- New tests in `t259_wiring_tests.blood` (4): live page reply demux and
+  hang/cancel acknowledgement through the task→view route; ring
+  failed/attached, font bundle announcement control reply, and broker
+  bind/unbind on LoadDocument/destroy/close; other-view inbox charging and
+  budget fail-closed; BrowserKernel broker root-view binding, font
+  forwarding/control demux, and peer hang/queue monitors over the in-process
+  worker.
+- Test counts: Rust `ae-kernel` at `80d9660b` = **51** test attributes;
+  Blood `ae-kernel` = **47** active tests (43 preserved + 4 new). Full
+  allowed-crate run: **188** passed, 0 failed.
+
+### Remaining gaps after T259
+
+- No OS-descriptor-passing SHM (`mmap`/`memfd_create`/seals/`SCM_RIGHTS`):
+  rings and font bundles are still announced over the socket without an
+  attached descriptor; kernel `AttachRing` removals are model-only and
+  `LoadDocumentShm`/`AttachFonts` still fail closed typed in the renderer.
+- The in-process socket renderer worker still serves only lifecycle plus
+  `Cancel`/`AttachFonts` error replies; `BrowserKernel` page commands are
+  wired to `PeerLink`, but the in-process backend does not run the full
+  `ae-renderer` page pipeline. `RendererHandle`/`BrowserKernel` page commands
+  are exercised against scripted live peers in `t259_wiring_tests.blood`;
+  `IsolatedSession` frame loads/evals still use the in-process `ae-page`
+  model rather than routing through `RendererHandle.send_load_document`.
+- The async spare worker spawns real renderer worker/sandbox endpoints off
+  the UI thread, but uses a loopback TCP channel pair and synthetic process
+  IDs; there is no POSIX socketpair/descriptor-permission model, no real
+  SIGKILL child supervision, and no OS-sandboxed `ae-storage-proc`,
+  `ae-decoder`, `ae-gpu-proc`, `gpu_service`/`GpuService`,
+  `gpu_surface_harness`, `kernel-demo`, or `renderer_interrupt` integration
+  test. Storage `child_pid` remains a synthetic model id.
+- Renderer still uses a single synchronous protocol loop: `CommandQueue`
+  remains off the live reader path, `Cancel` replies immediately with
+  request 0 (the peer derives the view from the task route), and no VM
+  interrupt flag is consumed mid-eval. `TakeNavigation` is now implemented in
+  `ae-renderer`; the kernel does not yet forward pending navigations into a
+  live session.
+- `BrowserKernel` does not own a persistent `DatabaseBroker`/profile service
+  registry; `open_tab_with_databases` takes a broker borrowed from the
+  caller and attaches it to the renderer process. `limit_databases`/
+  `use_profile` are not forwarded from `BrowserKernel`.

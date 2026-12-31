@@ -13,12 +13,12 @@ pub const CRATE_NAME: str = "ae-kernel"
 /// service model keeps that FFI-bearing launch behind a service so the
 /// in-process Unix-socket worker backend can run without granting FFI
 /// capability to the kernel package.
-pub service KernelSandbox {
+pub shareable service KernelSandbox {
     fn spawn_renderer(executable: str) -> Result<ae.sandbox.SandboxedChild, ae.sandbox.SandboxError>
 }
 
 /// Production layer that spawns real OS-sandboxed renderer children.
-pub layer KernelSandbox.Live: KernelSandbox needs { ae.sandbox.OsSandbox, std.sys.Unix, std.sys.Process } {
+pub layer KernelSandbox.Live: KernelSandbox needs { ae.sandbox.OsSandbox, std.sys.Net, std.sys.Process } {
     fn spawn_renderer(executable: str) -> Result<ae.sandbox.SandboxedChild, ae.sandbox.SandboxError> {
         ae.sandbox.spawn_sandboxed_child(executable, ae.sandbox.SandboxProfile.Renderer)
     }
@@ -162,8 +162,43 @@ pub struct RendererHandle {
     priv process_id: ae.base.ProcessId
     priv assigned_site: Option<ae.base.SiteKey>
     priv endpoint: RendererEndpoint
-    priv channel: ae.ipc.KernelChannel
+    priv peer: PeerLink
     priv accepted_version: u16
+    priv documents: Option<RendererDocuments>
+    priv broker_client: Option<BrokerClient>
+    priv rings: Map<u64, u64>
+}
+
+/// Wraps a connected kernel channel as a renderer handle for tests and
+/// scripted peers.
+pub fn RendererHandle.from_channel(
+    process_id: ae.base.ProcessId,
+    move channel: ae.ipc.KernelChannel,
+) -> RendererHandle {
+    RendererHandle {
+        process_id: process_id
+        assigned_site: Option.None
+        endpoint: RendererEndpoint {
+            kind: EndpointKind.SocketWorker
+            child: Option.None
+            worker: Option.None
+        }
+        peer: PeerLink.new(process_id, move channel)
+        accepted_version: ae.ipc.schema.PROTOCOL_MAX_VERSION
+        documents: Option.None
+        broker_client: Option.None
+        rings: Map.new<u64, u64>()
+    }
+}
+
+priv fn renderer_str_bytes(value: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        out.push(value.byte(i))
+        i += 1
+    }
+    out
 }
 
 /// Kernel-assigned process identifier.
@@ -200,7 +235,7 @@ pub fn RendererHandle.assign_site(
     }
     let scheme = site.scheme().to_owned()
     let host = site.host().to_owned()
-    match handle.channel.send_v6(
+    match handle.peer.channel.send_v6(
         ae.ipc.schema.generated.legacy_v5.LegacyKernel.AssignSite {
             partition_id: partition_id.raw()
             scheme: scheme.clone()
@@ -211,7 +246,7 @@ pub fn RendererHandle.assign_site(
         .Ok(_) => {}
         .Err(err) => return .Err(KernelError.Ipc(err)),
     }
-    let reply = match handle.channel.recv_v6() {
+    let reply = match handle.peer.channel.recv_v6() {
         .Ok(message) => message
         .Err(err) => return .Err(KernelError.Ipc(err)),
     }
@@ -240,13 +275,13 @@ pub fn RendererHandle.ping(
     mut handle: RendererHandle,
     nonce: u64,
 ) -> Result<(), KernelError> needs { std.sys.Net, std.sys.Process } {
-    match handle.channel.send_v6(
+    match handle.peer.channel.send_v6(
         ae.ipc.schema.generated.legacy_v5.LegacyKernel.Ping { nonce: nonce },
     ) {
         .Ok(_) => {}
         .Err(err) => return .Err(KernelError.Ipc(err)),
     }
-    let reply = match handle.channel.recv_v6() {
+    let reply = match handle.peer.channel.recv_v6() {
         .Ok(message) => message
         .Err(err) => return .Err(KernelError.Ipc(err)),
     }
@@ -272,31 +307,411 @@ pub fn RendererHandle.ping(
 pub fn RendererHandle.shutdown(
     move handle: RendererHandle,
 ) -> Result<std.sys.Exit, KernelError> needs { std.sys.Net, std.sys.Process } {
-    let RendererHandle { endpoint, channel, .. } = move handle
-    match channel.send_v6(
+    let RendererHandle { endpoint, peer, documents, broker_client, .. } = move handle
+    match peer.channel.send_v6(
         ae.ipc.schema.generated.legacy_v5.LegacyKernel.Shutdown {
             reason: ae.ipc.schema.generated.legacy_v5.LegacyShutdownReason.Clean
         },
     ) {
         .Ok(_) => {}
         .Err(err) => {
+            let channel = PeerLink.take_channel(move peer)
+            renderer_close_bindings(move documents, move broker_client)
             discard_renderer_endpoint(endpoint, channel)
             return .Err(KernelError.Ipc(err))
         }
     }
-    let reply = match channel.recv_v6() {
+    let reply = match peer.channel.recv_v6() {
         .Ok(message) => message
         .Err(err) => {
+            let channel = PeerLink.take_channel(move peer)
+            renderer_close_bindings(move documents, move broker_client)
             discard_renderer_endpoint(endpoint, channel)
             return .Err(KernelError.Ipc(err))
         }
     }
+    let channel = PeerLink.take_channel(move peer)
+    renderer_close_bindings(move documents, move broker_client)
     match reply {
         .ShuttingDown { .. } => finish_renderer_shutdown(endpoint, channel),
         _ => {
             discard_renderer_endpoint(endpoint, channel)
             .Err(KernelError.ProtocolViolation("unexpected response to Shutdown"))
         }
+    }
+}
+
+/// Sends one page/lifecycle v6 command through the peer link, charging pending
+/// request state and the shared unread-answer budget.
+///
+/// # Errors
+/// Returns [`KernelError.Ipc`] on transport or encoding failure.
+pub fn RendererHandle.send_page_command(
+    mut handle: RendererHandle,
+    move command: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+    now_ns: u64,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    handle.peer.send(move command, now_ns)
+}
+
+/// Records that `view` shows `url` under `top_url` and sends `LoadDocument`.
+///
+/// # Errors
+/// Returns [`KernelError`] when the document exceeds the inline HTML bound or
+/// transport fails.
+pub fn RendererHandle.send_load_document(
+    mut handle: RendererHandle,
+    view: ae.ipc.schema.generated.types.ViewId,
+    nav: ae.ipc.schema.generated.types.NavId,
+    task: ae.ipc.schema.generated.types.TaskId,
+    request: u64,
+    url: str,
+    top_url: str,
+    html: str,
+    scroll_x: i32,
+    scroll_y: i32,
+    first_frame: u64,
+    now_ns: u64,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    if html.len() > ae.ipc.schema.generated.legacy_v5.MAX_HTML_BYTES {
+        return .Err(KernelError.Inbound("document exceeds inline HTML bound"))
+    }
+    match handle.documents {
+        .Some(documents) => documents.bind(view.raw(), url, top_url)
+        .None => {}
+    }
+    handle.peer.send(
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.LoadDocument {
+            view: view
+            nav: nav
+            task: task
+            request: request
+            url: url.clone()
+            html: renderer_str_bytes(html)
+            scroll_x: scroll_x
+            scroll_y: scroll_y
+            first_frame: first_frame
+        },
+        now_ns,
+    )
+}
+
+/// Records, before navigation, that `view` shows `url` under `top_url`.
+pub fn RendererHandle.bind_document(
+    mut handle: RendererHandle,
+    view: ae.ipc.schema.generated.types.ViewId,
+    url: str,
+    top_url: str,
+) {
+    match handle.documents {
+        .Some(documents) => documents.bind(view.raw(), url, top_url)
+        .None => {}
+    }
+}
+
+/// Views currently bound to database keys on this renderer.
+pub fn RendererHandle.bound_views(handle: RendererHandle) -> Vec<u64> {
+    match handle.documents {
+        .Some(documents) => documents.bound_views()
+        .None => Vec.new<u64>()
+    }
+}
+
+/// Drops `view`'s database key while its renderer generation survives.
+pub fn RendererHandle.unbind_document(
+    mut handle: RendererHandle,
+    view: ae.ipc.schema.generated.types.ViewId,
+) {
+    match handle.documents {
+        .Some(documents) => documents.unbind(view.raw())
+        .None => {}
+    }
+}
+
+/// Connects this renderer to `broker` for `partition` if it has no database
+/// socket yet.
+///
+/// # Errors
+/// Returns [`KernelError`] when the broker socket cannot be created.
+pub fn RendererHandle.attach_database_broker(
+    mut handle: RendererHandle,
+    broker: DatabaseBroker,
+    partition: ae.base.StoragePartitionId,
+) -> Result<(), KernelError>
+needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    match handle.documents {
+        .Some(_) => return .Ok(())
+        .None => {}
+    }
+    let connected = broker.connect(partition)?
+    let documents = connected.0
+    let client = connected.1
+    let old_documents = std.mem.replace(mut handle.documents, Option.Some(documents))
+    match old_documents {
+        .Some(old) => RendererDocuments.close(move old)
+        .None => {}
+    }
+    let old_client = std.mem.replace(mut handle.broker_client, Option.Some(client))
+    match old_client {
+        .Some(old) => BrokerClient.close(move old)
+        .None => {}
+    }
+    .Ok(())
+}
+
+/// Locks the renderer to a site and attaches `broker` before the first
+/// navigation, matching the browser kernel's database handoff.
+///
+/// # Errors
+/// Returns [`KernelError`] when assignment or broker connection fails.
+pub fn RendererHandle.assign_site_with_databases(
+    mut handle: RendererHandle,
+    partition: ae.base.StoragePartitionId,
+    site: ae.base.SiteKey,
+    capability_token: ae.base.CapabilityToken,
+    broker: DatabaseBroker,
+) -> Result<(), KernelError>
+needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+} {
+    match handle.attach_database_broker(broker, partition) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(error)
+    }
+    match handle.assign_site(partition, site, capability_token) {
+        .Ok(_) => .Ok(())
+        .Err(error) => {
+            let documents = std.mem.replace(mut handle.documents, Option.None)
+            let client = std.mem.replace(mut handle.broker_client, Option.None)
+            renderer_close_bindings(move documents, move client)
+            .Err(error)
+        }
+    }
+}
+
+/// Ask the renderer to own a frame ring for `view`; returns `false` when the
+/// renderer answers `RingFailed` (for example, no descriptor transport).
+///
+/// # Errors
+/// Returns [`KernelError`] on transport, timeout, or protocol failure.
+pub fn RendererHandle.attach_ring(
+    mut handle: RendererHandle,
+    view: ae.ipc.schema.generated.types.ViewId,
+    width: u32,
+    height: u32,
+    timeout: std.time.Duration,
+    now_ns: u64,
+) -> Result<bool, KernelError> needs { std.sys.Net, std.sys.Clock } {
+    let stride = width.saturating_mul(4)
+    let raw_bytes = stride.to_u64().saturating_mul(height.to_u64())
+    let bytes = if raw_bytes > std.u32.MAX.to_u64() { std.u32.MAX } else { raw_bytes.to_u32() }
+    match handle.rings.lookup(view.raw()) {
+        .Some(existing) => {
+            if existing == bytes.to_u64() {
+                return .Ok(true)
+            }
+            let _ = handle.rings.shift_remove(view.raw())
+        }
+        .None => {}
+    }
+    handle.peer.send(
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.AttachRing {
+            view: view
+            name: "ae-ring-k"
+            bytes: bytes
+        },
+        now_ns,
+    )?
+    let reply = handle.peer.take_within_for_view(view, timeout, now_ns)?
+    match reply {
+        .Some(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.RingAttached { .. }) => {
+            handle.rings.insert(view.raw(), bytes.to_u64())
+            .Ok(true)
+        }
+        .Some(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.RingFailed { .. }) => {
+            let _ = handle.rings.shift_remove(view.raw())
+            .Ok(false)
+        }
+        .Some(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.Error { detail, .. }) => {
+            .Err(KernelError.Render(detail))
+        }
+        .Some(_) => .Err(KernelError.ProtocolViolation("expected a ring answer")),
+        .None => .Err(KernelError.ProtocolViolation("renderer did not answer AttachRing")),
+    }
+}
+
+/// Whether `view` has an attached ring.
+pub fn RendererHandle.has_ring(handle: RendererHandle, view: ae.ipc.schema.generated.types.ViewId) -> bool {
+    handle.rings.contains(view.raw())
+}
+
+/// Sends a host-brokered `AEFB` font bundle descriptor announcement.
+///
+/// # Errors
+/// Returns [`KernelError`] when the bundle exceeds the font SHM bound or
+/// transport fails.
+pub fn RendererHandle.attach_font_bundle(
+    mut handle: RendererHandle,
+    bundle: [u8],
+    now_ns: u64,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    if bundle.len() > ae.ipc.schema.generated.legacy_v5.MAX_FONT_SHM_BYTES {
+        return .Err(KernelError.Inbound("font bundle exceeds 64 MiB"))
+    }
+    if bundle.len() > std.u32.MAX.to_u64() {
+        return .Err(KernelError.Inbound("font bundle overflow"))
+    }
+    handle.peer.send(
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.AttachFonts {
+            bytes: bundle.len().to_u32()
+        },
+        now_ns,
+    )
+}
+
+/// Drops a view's document generation while keeping its frame ring mapped.
+///
+/// # Errors
+/// Returns [`KernelError`] when the destroy command cannot be written.
+pub fn RendererHandle.destroy_view(
+    mut handle: RendererHandle,
+    view: ae.ipc.schema.generated.types.ViewId,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    match handle.documents {
+        .Some(documents) => documents.unbind(view.raw())
+        .None => {}
+    }
+    handle.peer.send(
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.DestroyView {
+            view: view
+            keep_ring: true
+        },
+        0,
+    )
+}
+
+/// Destroys a view for good, releasing its frame ring and database key.
+///
+/// # Errors
+/// Returns [`KernelError`] when the destroy command cannot be written.
+pub fn RendererHandle.close_view(
+    mut handle: RendererHandle,
+    view: ae.ipc.schema.generated.types.ViewId,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    let _ = handle.rings.shift_remove(view.raw())
+    match handle.documents {
+        .Some(documents) => documents.unbind(view.raw())
+        .None => {}
+    }
+    handle.peer.send(
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.DestroyView {
+            view: view
+            keep_ring: false
+        },
+        0,
+    )
+}
+
+/// Waits up to `timeout` for the next reply routed to `view`.
+///
+/// # Errors
+/// Returns [`KernelError`] on transport, protocol, or budget failure.
+pub fn RendererHandle.take_page_reply(
+    mut handle: RendererHandle,
+    view: ae.ipc.schema.generated.types.ViewId,
+    timeout: std.time.Duration,
+    now_ns: u64,
+) -> Result<Option<ae.ipc.schema.generated.legacy_v5.LegacyRenderer>, KernelError>
+needs { std.sys.Net, std.sys.Clock } {
+    handle.peer.take_within_for_view(view, timeout, now_ns)
+}
+
+/// Takes the oldest non-view control reply (for example `Pong` or `Error`).
+pub fn RendererHandle.take_control(
+    mut handle: RendererHandle,
+) -> Option<ae.ipc.schema.generated.legacy_v5.LegacyRenderer> {
+    handle.peer.take_control()
+}
+
+/// Pumps at most one frame through the peer demultiplexer.
+///
+/// # Errors
+/// Returns [`KernelError`] on transport, protocol, or budget failure.
+pub fn RendererHandle.pump_reply(
+    mut handle: RendererHandle,
+    timeout: std.time.Duration,
+    now_ns: u64,
+) -> Result<bool, KernelError> needs { std.sys.Net, std.sys.Clock } {
+    handle.peer.pump_once(timeout, now_ns)
+}
+
+/// Open requests on this renderer's pending queue.
+pub fn RendererHandle.pending_count(handle: RendererHandle) -> u64 {
+    handle.peer.pending_count()
+}
+
+/// Requests whose deadlines elapsed without a cancel.
+pub fn RendererHandle.poll_hangs(mut handle: RendererHandle, now_ns: u64) -> Vec<u64> {
+    handle.peer.poll_hangs(now_ns)
+}
+
+/// Sends `Cancel` for a pending request's task.
+///
+/// # Errors
+/// Returns [`KernelError.Ipc`] when the cancel frame cannot be sent.
+pub fn RendererHandle.cancel_request(
+    mut handle: RendererHandle,
+    request: u64,
+    now_ns: u64,
+) -> Result<bool, KernelError> needs { std.sys.Net } {
+    handle.peer.cancel_request(request, now_ns)
+}
+
+/// Sends `Cancel` for a task and releases any streamed answer for it.
+///
+/// # Errors
+/// Returns [`KernelError.Ipc`] when the cancel frame cannot be sent.
+pub fn RendererHandle.cancel_task(
+    mut handle: RendererHandle,
+    task: ae.ipc.schema.generated.types.TaskId,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    handle.peer.cancel_task(task)
+}
+
+/// Whether the renderer still owes a `Cancelled` acknowledgement.
+pub fn RendererHandle.awaiting_cancel_ack(handle: RendererHandle, request: u64) -> bool {
+    handle.peer.awaiting_cancel_ack(request)
+}
+
+/// Bounds unread answers held in this renderer's view inboxes.
+pub fn RendererHandle.set_queued_budget(mut handle: RendererHandle, bytes: u64) {
+    handle.peer.set_queued_budget(bytes)
+}
+
+/// Bytes charged for unread answers.
+pub fn RendererHandle.queued_bytes(handle: RendererHandle) -> u64 {
+    handle.peer.queued_bytes()
+}
+
+/// Unread answers currently queued.
+pub fn RendererHandle.queued_messages(handle: RendererHandle) -> u64 {
+    handle.peer.queued_messages()
+}
+
+priv fn renderer_close_bindings(
+    move documents: Option<RendererDocuments>,
+    move broker_client: Option<BrokerClient>,
+) needs { std.sys.Net } {
+    match broker_client {
+        .Some(client) => BrokerClient.close(move client)
+        .None => {}
+    }
+    match documents {
+        .Some(docs) => RendererDocuments.close(move docs)
+        .None => {}
     }
 }
 
@@ -382,7 +797,9 @@ priv fn discard_renderer_endpoint(
 }
 
 priv fn destroy_renderer(move handle: RendererHandle) needs { std.sys.Net, std.sys.Process } {
-    let RendererHandle { endpoint, channel, .. } = move handle
+    let RendererHandle { endpoint, peer, documents, broker_client, .. } = move handle
+    let channel = PeerLink.take_channel(move peer)
+    renderer_close_bindings(move documents, move broker_client)
     discard_renderer_endpoint(endpoint, channel)
 }
 
@@ -423,7 +840,7 @@ pub fn RendererPool.in_process_ipc() -> RendererPool {
 pub fn RendererPool.warm_spare(
     mut pool: RendererPool,
 ) -> Result<(), KernelError>
-    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
+    needs { std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
     if pool.spare.is_some() {
         return .Ok(())
     }
@@ -450,7 +867,7 @@ pub fn RendererPool.acquire_for_site(
     partition_id: ae.base.StoragePartitionId,
     site: ae.base.SiteKey,
 ) -> Result<RendererHandle, KernelError>
-    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
+    needs { std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
     let handle = match pool_take_spare(mut pool) {
         .Some(spare) => spare,
         .None => match pool.spawn_verified_renderer() {
@@ -471,7 +888,7 @@ pub fn RendererPool.acquire_for_site(
 priv fn RendererPool.spawn_verified_renderer(
     mut pool: RendererPool,
 ) -> Result<RendererHandle, KernelError>
-    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
+    needs { std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
     let process_id = ae.base.ProcessId.new(pool.next_process_id)
     pool.next_process_id = std.u64.saturating_add(pool.next_process_id, 1)
 
@@ -491,7 +908,7 @@ priv fn RendererPool.spawn_verified_renderer(
             (endpoint, kernel_chan)
         }
         .SocketWorker => {
-            let pair = match ae.ipc.channel_pair() {
+            let pair = match ae.ipc.channel_pair_net() {
                 .Ok(pair) => pair,
                 .Err(err) => return .Err(KernelError.Ipc(err)),
             }
@@ -575,27 +992,97 @@ priv fn RendererPool.spawn_verified_renderer(
         }
     }
 
-    let handle = RendererHandle {
-        process_id: process_id
-        assigned_site: .None
-        endpoint: endpoint
-        channel: channel
-        accepted_version: accepted_version
-    }
-
-    let reply = match handle.channel.recv_v6() {
+    let reply = match channel.recv_v6() {
         .Ok(message) => message
         .Err(err) => {
-            destroy_renderer(handle)
+            discard_renderer_endpoint(endpoint, channel)
             return .Err(KernelError.Ipc(err))
         }
     }
     match validate_renderer_ready_v6(process_id, reply) {
-        .Ok(_) => .Ok(handle)
+        .Ok(_) => .Ok(RendererHandle {
+            process_id: process_id
+            assigned_site: .None
+            endpoint: endpoint
+            peer: PeerLink.new(process_id, move channel)
+            accepted_version: accepted_version
+            documents: Option.None
+            broker_client: Option.None
+            rings: Map.new<u64, u64>()
+        })
         .Err(err) => {
-            destroy_renderer(handle)
+            discard_renderer_endpoint(endpoint, channel)
             .Err(err)
         }
+    }
+}
+
+priv fn renderer_pool_new_sync(renderer_binary: str) -> RendererPool {
+    RendererPool {
+        backend: PoolBackend.SandboxedBinary(renderer_binary.clone())
+        next_process_id: 100_000
+        next_capability_seed: 0x2000_0001
+        spare: Option.None
+    }
+}
+
+priv fn renderer_pool_in_process_sync() -> RendererPool {
+    RendererPool {
+        backend: PoolBackend.SocketWorker
+        next_process_id: 100_000
+        next_capability_seed: 0x2000_0001
+        spare: Option.None
+    }
+}
+
+priv fn renderer_pool_for_worker(
+    renderer_binary: str,
+    socket_worker: bool,
+    next_process_id: u64,
+    next_seed: u64,
+) -> RendererPool needs { std.sys.Net, std.sys.Process } {
+    let base = if socket_worker {
+        RendererPool.in_process_ipc()
+    } else {
+        RendererPool.new(renderer_binary)
+    }
+    let RendererPool { backend, next_process_id: _old, next_capability_seed: _seed, spare } = move base
+    match spare {
+        .Some(handle) => destroy_renderer(handle)
+        .None => {}
+    }
+    RendererPool {
+        backend: backend
+        next_process_id: next_process_id
+        next_capability_seed: next_seed
+        spare: Option.None
+    }
+}
+
+priv fn renderer_pool_mint_capability_token(
+    mut pool: RendererPool,
+) -> ae.base.CapabilityToken {
+    pool.mint_capability_token()
+}
+
+priv fn renderer_pool_spawn_verified(
+    mut pool: RendererPool,
+) -> Result<RendererHandle, KernelError>
+needs { std.sys.Net, std.sys.Process, std.sys.Threads, KernelSandbox } {
+    pool.spawn_verified_renderer()
+}
+
+priv fn renderer_pool_with_sync_counters(move pool: RendererPool) -> RendererPool needs { std.sys.Net, std.sys.Process } {
+    let RendererPool { backend, next_process_id: _old, next_capability_seed: _seed, spare } = move pool
+    match spare {
+        .Some(handle) => destroy_renderer(handle)
+        .None => {}
+    }
+    RendererPool {
+        backend: backend
+        next_process_id: 100_000
+        next_capability_seed: 0x2000_0001
+        spare: Option.None
     }
 }
 
@@ -824,7 +1311,29 @@ priv fn run_socket_renderer_worker(
                     .Err(_) => return false,
                 }
             }
-            ae.ipc.schema.generated.legacy_v5.LegacyKernel.Cancel { .. } => {}
+            ae.ipc.schema.generated.legacy_v5.LegacyKernel.Cancel { task } => {
+                match channel.send_v6(
+                    ae.ipc.schema.generated.legacy_v5.LegacyRenderer.Cancelled {
+                        task: task
+                        request: 0
+                    },
+                ) {
+                    .Ok(_) => {}
+                    .Err(_) => return false,
+                }
+            }
+            ae.ipc.schema.generated.legacy_v5.LegacyKernel.AttachFonts { .. } => {
+                match channel.send_v6(
+                    ae.ipc.schema.generated.legacy_v5.LegacyRenderer.Error {
+                        code: ae.ipc.schema.generated.legacy_v5.LegacyErrorCode.UnexpectedMessage
+                        request: 0
+                        detail: "AttachFonts missing SHM descriptor"
+                    },
+                ) {
+                    .Ok(_) => {}
+                    .Err(_) => return false,
+                }
+            }
             ae.ipc.schema.generated.legacy_v5.LegacyKernel.Shutdown { .. } => {
                 match channel.send_v6(
                     ae.ipc.schema.generated.legacy_v5.LegacyRenderer.ShuttingDown {

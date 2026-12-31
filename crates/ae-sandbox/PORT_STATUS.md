@@ -103,3 +103,15 @@ unsandboxed self-test report.
   C probes.
 - `is_sandbox_enforced()` mirrors 80d9660b (macOS only); Linux full enforcement
   remains gated on opt-in callers.
+
+## T259 shareable sandbox spawn path
+
+- `lib.blood`: `spawn_sandboxed_child_with_env` now obtains the inherited IPC
+  descriptor pair from `ae.ipc.channel_pair_net_fds` (loopback TCP) instead
+  of `std.sys.Unix.pair`, and `spawn_sandboxed_child*` declare
+  `std.sys.Net` instead of `std.sys.Unix`. `OsSandbox` is declared a
+  `shareable` extern service so `KernelSandbox` can be a shareable service
+  invoked from the kernel's async spare worker. Process spawning, descriptor
+  inheritance, sandbox profiles, and probes are unchanged.
+- Test count unchanged: Blood `ae-sandbox` = **30** active tests vs Rust
+  reference **21** test attributes in the 80d9660b tree.
