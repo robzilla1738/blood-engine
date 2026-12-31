@@ -137,6 +137,242 @@ pub struct TabRegistration {
     pub cluster: AgentClusterKey
 }
 
+priv struct SpareWorkerState {
+    spares: Vec<RendererHandle>
+    to_shutdown: Vec<RendererHandle>
+    target: u64
+    spawning: u64
+    stopping: bool
+    trimmed: u64
+}
+
+priv struct SpareWorkerArg {
+    state: std.sync.Shared<std.sync.Mutex<SpareWorkerState>>
+    worker_wake: std.sync.Shared<std.sync.Semaphore>
+    spare_ready: std.sync.Shared<std.sync.Semaphore>
+    binary: str
+    socket_worker: bool
+}
+
+priv struct SpareWorkerExit {
+    state: std.sync.Shared<std.sync.Mutex<SpareWorkerState>>
+    worker_wake: std.sync.Shared<std.sync.Semaphore>
+    spare_ready: std.sync.Shared<std.sync.Semaphore>
+    healthy: bool
+}
+
+priv struct SpareWorker {
+    state: std.sync.Shared<std.sync.Mutex<SpareWorkerState>>
+    worker_wake: std.sync.Shared<std.sync.Semaphore>
+    spare_ready: std.sync.Shared<std.sync.Semaphore>
+    worker: Option<std.sys.Thread<SpareWorkerExit>>
+}
+
+priv fn spare_state_discard(move state: SpareWorkerState) needs { std.sys.Net, std.sys.Process } {
+    let SpareWorkerState { spares, to_shutdown, .. } = move state
+    std.Vec.drain_with(move spares, { move handle => destroy_renderer(handle) })
+    std.Vec.drain_with(move to_shutdown, { move handle => destroy_renderer(handle) })
+}
+
+priv fn spare_worker_arg_discard(move arg: SpareWorkerArg) needs { std.sys.Net, std.sys.Process } {
+    let SpareWorkerArg { state, worker_wake, spare_ready, .. } = move arg
+    std.sync.Shared.release_mutex_with(move state, { move s => spare_state_discard(move s) })
+    std.sync.Shared.release(move worker_wake)
+    std.sync.Shared.release(move spare_ready)
+}
+
+priv fn spare_worker_loop(move arg: SpareWorkerArg) -> SpareWorkerExit needs {
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    let SpareWorkerArg { state, worker_wake, spare_ready, binary, socket_worker } = move arg
+    let pool = renderer_pool_for_worker(binary, socket_worker, 1, 0x1000_0001)
+    let healthy = true
+    loop {
+        let (boxes, stopping) = std.sync.Shared.with_mutex(state) { mut s =>
+            if s.stopping {
+                let drained = std.mem.take(mut s.spares)
+                for id in move drained {
+                    s.to_shutdown.push(id)
+                }
+            }
+            let taken = std.mem.take(mut s.to_shutdown)
+            (taken, s.stopping)
+        }
+        let had_boxes = boxes.len() > 0
+        std.Vec.drain_with(move boxes, { move handle =>
+            match handle.shutdown() {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        })
+        if had_boxes {
+            if stopping {
+                break
+            }
+            continue
+        }
+        if stopping {
+            break
+        }
+        let spawn_now = std.sync.Shared.with_mutex(state) { mut s =>
+            if s.spares.len().saturating_add(s.spawning) < s.target {
+                s.spawning = s.spawning.saturating_add(1)
+                true
+            } else {
+                false
+            }
+        }
+        if spawn_now {
+            let spawned = renderer_pool_spawn_verified(mut pool)
+            std.sync.Shared.with_mutex(state) { mut s =>
+                s.spawning = s.spawning.saturating_sub(1)
+            }
+            match spawned {
+                .Ok(handle) => {
+                    std.sync.Shared.with_mutex(state) { mut s =>
+                        if !s.stopping && s.spares.len() < s.target {
+                            s.spares.push(handle)
+                        } else {
+                            s.to_shutdown.push(handle)
+                        }
+                    }
+                }
+                .Err(_) => {
+                    std.sync.Shared.with(worker_wake) { sem =>
+                        let _ = std.sync.Semaphore.acquire_timeout(sem, 1, std.time.nanos(25_000_000))
+                    }
+                }
+            }
+            std.sync.Shared.with(spare_ready) { sem =>
+                std.sync.Semaphore.release(sem, 1)
+            }
+            continue
+        }
+        std.sync.Shared.with(worker_wake) { sem =>
+            let _ = std.sync.Semaphore.acquire_timeout(sem, 1, std.time.nanos(50_000_000))
+        }
+    }
+    RendererPool.close(move pool)
+    SpareWorkerExit {
+        state: state
+        worker_wake: worker_wake
+        spare_ready: spare_ready
+        healthy: healthy
+    }
+}
+
+priv fn SpareWorker.idle_len(worker: SpareWorker) -> u64 {
+    std.sync.Shared.with_mutex(worker.state) { s => s.spares.len() }
+}
+
+priv fn SpareWorker.take_spare(mut worker: SpareWorker) -> Option<RendererHandle> {
+    let taken: Option<RendererHandle> = std.sync.Shared.with_mutex(worker.state) { mut s =>
+        if s.spares.is_empty() {
+            Option.None
+        } else {
+            match std.Vec.try_remove(mut s.spares, 0) {
+                .Some(handle) => Option.Some(handle)
+                .None => Option.None
+            }
+        }
+    }
+    match taken {
+        .Some(handle) => {
+            std.sync.Shared.with(worker.worker_wake) { sem => std.sync.Semaphore.release(sem, 1) }
+            Option.Some(handle)
+        }
+        .None => Option.None
+    }
+}
+
+priv fn SpareWorker.set_target(mut worker: SpareWorker, target: u64) -> u64 {
+    let trimmed = std.sync.Shared.with_mutex(worker.state) { mut s =>
+        s.target = target
+        let count: u64 = 0
+        while s.spares.len() > target {
+            let last = s.spares.len() - 1
+            match std.Vec.try_remove(mut s.spares, last) {
+                .Some(handle) => {
+                    s.to_shutdown.push(handle)
+                    count += 1
+                }
+                .None => {}
+            }
+        }
+        s.trimmed = s.trimmed.saturating_add(count)
+        count
+    }
+    std.sync.Shared.with(worker.worker_wake) { sem => std.sync.Semaphore.release(sem, 1) }
+    trimmed
+}
+
+priv fn SpareWorker.wait_for_spare(
+    mut worker: SpareWorker,
+    timeout: std.time.Duration,
+) -> bool {
+    if timeout.ns <= 0 {
+        return false
+    }
+    let wait_ns = timeout.ns.to_u64()
+    loop {
+        let idle = std.sync.Shared.with_mutex(worker.state) { s => s.spares.len() }
+        if idle > 0 {
+            return true
+        }
+        if wait_ns == 0 {
+            return false
+        }
+        let step = std.num.min(wait_ns, 10_000_000)
+        std.sync.Shared.with(worker.spare_ready) { sem =>
+            let _ = std.sync.Semaphore.acquire_timeout(sem, 1, std.time.nanos(step))
+        }
+        wait_ns -= step
+    }
+}
+
+priv fn spare_worker_stop_quiet(move worker: SpareWorker) needs { std.sys.Net, std.sys.Process } {
+    let SpareWorker { state, worker_wake, spare_ready, worker: thread_opt } = move worker
+    let _ = std.sync.Shared.with_mutex(state) { mut s =>
+        s.stopping = true
+        s.target = 0
+    }
+    std.sync.Shared.with(worker_wake) { sem => std.sync.Semaphore.release(sem, 1) }
+    match thread_opt {
+        .Some(thread) => {
+            let exit = std.sys.Thread.join(move thread)
+            let leftover = std.sync.Shared.with_mutex(state) { mut s =>
+                let all = std.mem.take(mut s.to_shutdown)
+                let drained = std.mem.take(mut s.spares)
+                for handle in move drained {
+                    all.push(handle)
+                }
+                all
+            }
+            for handle in move leftover {
+                match handle.shutdown() {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            let _ = exit.healthy
+            std.sync.Shared.release_mutex_with(move exit.state, { move s => spare_state_discard(move s) })
+            std.sync.Shared.release(move exit.worker_wake)
+            std.sync.Shared.release(move exit.spare_ready)
+            std.sync.Shared.release_mutex_with(move state, { move s => spare_state_discard(move s) })
+            std.sync.Shared.release(move worker_wake)
+            std.sync.Shared.release(move spare_ready)
+        }
+        .None => {
+            std.sync.Shared.release_mutex_with(move state, { move s => spare_state_discard(move s) })
+            std.sync.Shared.release(move worker_wake)
+            std.sync.Shared.release(move spare_ready)
+        }
+    }
+}
+
 /// Shared services owned once by the browser-wide kernel.
 pub struct KernelServices {
     /// Site-scoped storage partitions and cookie jars.
@@ -235,6 +471,9 @@ priv struct TabSlot {
 pub struct BrowserKernel {
     priv services: KernelServices
     priv pool: RendererPool
+    priv spare_worker: Option<SpareWorker>
+    priv renderer_binary: str
+    priv socket_worker: bool
     priv process_map: Map<AgentClusterKey, ae.base.ProcessId>
     priv processes: Vec<ProcessSlot>
     priv tabs: Vec<TabSlot>
@@ -244,7 +483,10 @@ pub struct BrowserKernel {
 pub fn BrowserKernel.new(renderer_binary: str) -> BrowserKernel {
     BrowserKernel {
         services: kernel_services_new(SparePolicy.default())
-        pool: RendererPool.new(renderer_binary)
+        pool: renderer_pool_new_sync(renderer_binary)
+        spare_worker: Option.None
+        renderer_binary: renderer_binary.clone()
+        socket_worker: false
         process_map: Map.new<AgentClusterKey, ae.base.ProcessId>()
         processes: Vec.new_linear<ProcessSlot>()
         tabs: Vec.new<TabSlot>()
@@ -255,10 +497,109 @@ pub fn BrowserKernel.new(renderer_binary: str) -> BrowserKernel {
 pub fn BrowserKernel.in_process_ipc() -> BrowserKernel {
     BrowserKernel {
         services: kernel_services_new(SparePolicy.default())
-        pool: RendererPool.in_process_ipc()
+        pool: renderer_pool_in_process_sync()
+        spare_worker: Option.None
+        renderer_binary: ""
+        socket_worker: true
         process_map: Map.new<AgentClusterKey, ae.base.ProcessId>()
         processes: Vec.new_linear<ProcessSlot>()
         tabs: Vec.new<TabSlot>()
+    }
+}
+
+priv fn BrowserKernel.start_spare_worker(
+    mut kernel: BrowserKernel,
+) -> Result<(), KernelError> needs {
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    match kernel.spare_worker {
+        .Some(_) => return .Ok(())
+        .None => {}
+    }
+    let target = kernel.services.spare_policy.target_for(kernel.services.memory_pressure)
+    let state = std.sync.Shared.new_mutex<SpareWorkerState>(SpareWorkerState {
+        spares: Vec.new_linear<RendererHandle>()
+        to_shutdown: Vec.new_linear<RendererHandle>()
+        target: target
+        spawning: 0
+        stopping: false
+        trimmed: 0
+    })
+    let worker_wake_sem = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0u64))
+    let spare_ready_sem = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0u64))
+    let worker_state = std.sync.Shared.share(state)
+    let worker_wake_share = std.sync.Shared.share(worker_wake_sem)
+    let spare_ready_share = std.sync.Shared.share(spare_ready_sem)
+    let arg = SpareWorkerArg {
+        state: worker_state
+        worker_wake: worker_wake_share
+        spare_ready: spare_ready_share
+        binary: kernel.renderer_binary.clone()
+        socket_worker: kernel.socket_worker
+    }
+    let spawned = std.sys.Thread.spawn(arg, { move a => spare_worker_loop(move a) })
+    match spawned {
+        .Ok(thread) => {
+            let old = std.mem.replace(mut kernel.spare_worker, Option.Some(SpareWorker {
+                state: state
+                worker_wake: worker_wake_sem
+                spare_ready: spare_ready_sem
+                worker: Option.Some(thread)
+            }))
+            match old {
+                .Some(previous) => spare_worker_stop_quiet(previous)
+                .None => {}
+            }
+            .Ok(())
+        }
+        .Err(error) => {
+            let failed = error.arg
+            spare_worker_arg_discard(move failed)
+            std.sync.Shared.release_mutex_with(move state, { move s => spare_state_discard(move s) })
+            std.sync.Shared.release(move worker_wake_sem)
+            std.sync.Shared.release(move spare_ready_sem)
+            .Err(KernelError.ProtocolViolation("spare worker spawn failed"))
+        }
+    }
+}
+
+priv fn BrowserKernel.take_spare_handle(
+    mut kernel: BrowserKernel,
+) -> Option<RendererHandle> needs { std.sys.Net, std.sys.Process } {
+    let held = std.mem.replace(mut kernel.spare_worker, Option.None)
+    match held {
+        .Some(worker) => {
+            let taken = worker.take_spare()
+            let old = std.mem.replace(mut kernel.spare_worker, Option.Some(worker))
+            match old {
+                .Some(previous) => spare_worker_stop_quiet(previous)
+                .None => {}
+            }
+            taken
+        }
+        .None => Option.None
+    }
+}
+
+priv fn BrowserKernel.update_spare_target(
+    mut kernel: BrowserKernel,
+    target: u64,
+) -> u64 needs { std.sys.Net, std.sys.Process } {
+    let held = std.mem.replace(mut kernel.spare_worker, Option.None)
+    match held {
+        .Some(worker) => {
+            let trimmed = worker.set_target(target)
+            let old = std.mem.replace(mut kernel.spare_worker, Option.Some(worker))
+            match old {
+                .Some(previous) => spare_worker_stop_quiet(previous)
+                .None => {}
+            }
+            trimmed
+        }
+        .None => 0
     }
 }
 
@@ -269,7 +610,7 @@ pub fn BrowserKernel.set_spare_policy(
 ) -> u64 needs { std.sys.Net, std.sys.Process } {
     kernel.services.spare_policy = policy
     let target = policy.target_for(kernel.services.memory_pressure)
-    let trimmed = kernel.trim_spares_to(target)
+    let trimmed = kernel.update_spare_target(target)
     kernel.services.stats.spares_trimmed = kernel.services.stats.spares_trimmed.saturating_add(trimmed)
     trimmed
 }
@@ -281,21 +622,9 @@ pub fn BrowserKernel.set_memory_pressure(
 ) -> u64 needs { std.sys.Net, std.sys.Process } {
     kernel.services.memory_pressure = pressure
     let target = kernel.services.spare_policy.target_for(pressure)
-    let trimmed = kernel.trim_spares_to(target)
+    let trimmed = kernel.update_spare_target(target)
     kernel.services.stats.spares_trimmed = kernel.services.stats.spares_trimmed.saturating_add(trimmed)
     trimmed
-}
-
-priv fn BrowserKernel.trim_spares_to(
-    mut kernel: BrowserKernel,
-    target: u64,
-) -> u64 needs { std.sys.Net, std.sys.Process } {
-    if target == 0 && RendererPool.has_spare(kernel.pool) {
-        if RendererPool.trim_spare(mut kernel.pool) {
-            return 1
-        }
-    }
-    0
 }
 
 /// Waits up to `timeout` for the spare pool to finish warming one spare.
@@ -303,21 +632,27 @@ pub fn BrowserKernel.wait_for_spare(
     mut kernel: BrowserKernel,
     timeout: std.time.Duration,
 ) -> bool needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
     KernelSandbox,
 } {
-    if RendererPool.has_spare(kernel.pool) {
-        return true
+    match kernel.start_spare_worker() {
+        .Ok(_) => {}
+        .Err(_) => return false
     }
-    if timeout.ns <= 0 {
-        return false
-    }
-    match kernel.pool.warm_spare() {
-        .Ok(_) => RendererPool.has_spare(kernel.pool)
-        .Err(_) => false
+    let held = std.mem.replace(mut kernel.spare_worker, Option.None)
+    match held {
+        .Some(worker) => {
+            let ready = worker.wait_for_spare(timeout)
+            let old = std.mem.replace(mut kernel.spare_worker, Option.Some(worker))
+            match old {
+                .Some(previous) => spare_worker_stop_quiet(previous)
+                .None => {}
+            }
+            ready
+        }
+        .None => false
     }
 }
 
@@ -331,7 +666,10 @@ pub fn BrowserKernel.stats(kernel: BrowserKernel) -> BrowserKernelStats {
     }
     BrowserKernelStats {
         live_renderers: kernel.processes.view_linear().len()
-        idle_spares: if RendererPool.has_spare(kernel.pool) { 1 } else { 0 }
+        idle_spares: match kernel.spare_worker {
+            .Some(worker) => worker.idle_len()
+            .None => 0
+        }
         tabs: kernel.tabs.len()
         discarded_tabs: discarded
         site_reuses: kernel.services.stats.site_reuses
@@ -379,7 +717,6 @@ pub fn BrowserKernel.open_tab(
     mode: IsolationMode,
     now_ns: u64,
 ) -> Result<TabRegistration, KernelError> needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
@@ -433,7 +770,6 @@ priv fn BrowserKernel.acquire_for_cluster(
     mut kernel: BrowserKernel,
     cluster: AgentClusterKey,
 ) -> Result<(ae.base.ProcessId, bool), KernelError> needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
@@ -454,12 +790,27 @@ priv fn BrowserKernel.acquire_for_cluster(
         .Err(err) => return .Err(KernelError.Isolation(err))
     }
     let partition = cluster.partition()
-    let had_spare = RendererPool.has_spare(kernel.pool)
-    let handle = match kernel.pool.acquire_for_site(partition, site) {
-        .Ok(handle) => handle
-        .Err(err) => return .Err(err)
+    match kernel.start_spare_worker() {
+        .Ok(_) => {}
+        .Err(_) => {}
     }
-    if had_spare {
+    let spare_opt = kernel.take_spare_handle()
+    let (handle, from_spare) = match spare_opt {
+        .Some(spare) => (spare, true)
+        .None => match renderer_pool_spawn_verified(mut kernel.pool) {
+            .Ok(fresh) => (fresh, false)
+            .Err(err) => return .Err(err)
+        }
+    }
+    let token = renderer_pool_mint_capability_token(mut kernel.pool)
+    match handle.assign_site(partition, site, token) {
+        .Ok(_) => {}
+        .Err(err) => {
+            destroy_renderer(handle)
+            return .Err(err)
+        }
+    }
+    if from_spare {
         kernel.services.stats.spare_hits = kernel.services.stats.spare_hits.saturating_add(1)
     } else {
         kernel.services.stats.sync_spawns = kernel.services.stats.sync_spawns.saturating_add(1)
@@ -547,6 +898,492 @@ priv fn BrowserKernel.release_process_ref(
     }
 }
 
+/// Registers a new tab and attaches `broker` to its renderer's database
+/// socket, binding the root view to the initial document.
+///
+/// # Errors
+/// Returns [`KernelError`] when tab registration or broker connection fails.
+pub fn BrowserKernel.open_tab_with_databases(
+    mut kernel: BrowserKernel,
+    partition: ae.base.StoragePartitionId,
+    url: str,
+    mode: IsolationMode,
+    now_ns: u64,
+    broker: DatabaseBroker,
+) -> Result<TabRegistration, KernelError> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Threads,
+    KernelSandbox,
+} {
+    let top_url = url.clone()
+    let reg = kernel.open_tab(partition, url, mode, now_ns)?
+    let pid = reg.process_id
+    let view = reg.view_id
+    let index = match process_index(kernel.processes, pid) {
+        .Some(value) => value,
+        .None => return .Err(KernelError.MissingProcess(pid)),
+    }
+    let slot = match std.Vec.try_remove(mut kernel.processes, index) {
+        .Some(value) => value,
+        .None => return .Err(KernelError.MissingProcess(pid)),
+    }
+    let ProcessSlot { process_id, handle, refs } = slot
+    let attached = handle.attach_database_broker(broker, partition)
+    match attached {
+        .Ok(_) => {
+            handle.bind_document(view, top_url, top_url)
+        }
+        .Err(_) => {}
+    }
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: process_id
+        handle: handle
+        refs: refs
+    })
+    match attached {
+        .Ok(_) => .Ok(reg)
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn BrowserKernel.take_process_slot(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+) -> Option<ProcessSlot> {
+    match process_index(kernel.processes, process_id) {
+        .Some(index) => std.Vec.try_remove(mut kernel.processes, index)
+        .None => Option.None
+    }
+}
+
+/// Records that `view` of `process_id` shows `url` under `top_url` and sends
+/// `LoadDocument` through the renderer's peer link.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or transport fails.
+pub fn BrowserKernel.send_load_document(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    view: ae.ipc.schema.generated.types.ViewId,
+    nav: ae.ipc.schema.generated.types.NavId,
+    task: ae.ipc.schema.generated.types.TaskId,
+    request: u64,
+    url: str,
+    top_url: str,
+    html: str,
+    scroll_x: i32,
+    scroll_y: i32,
+    first_frame: u64,
+    now_ns: u64,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value,
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.send_load_document(
+        view,
+        nav,
+        task,
+        request,
+        url,
+        top_url,
+        html,
+        scroll_x,
+        scroll_y,
+        first_frame,
+        now_ns,
+    )
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Sends one v6 page command through the process's peer link.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or transport fails.
+pub fn BrowserKernel.send_page_command(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    move command: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+    now_ns: u64,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.send_page_command(move command, now_ns)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Asks `process_id` to own a frame ring for `view`.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or the ring fails.
+pub fn BrowserKernel.attach_ring(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    view: ae.ipc.schema.generated.types.ViewId,
+    width: u32,
+    height: u32,
+    timeout: std.time.Duration,
+    now_ns: u64,
+) -> Result<bool, KernelError> needs { std.sys.Net, std.sys.Clock } {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.attach_ring(view, width, height, timeout, now_ns)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Whether `view` of `process_id` has an attached ring.
+pub fn BrowserKernel.has_ring(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    view: ae.ipc.schema.generated.types.ViewId,
+) -> bool {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return false
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.has_ring(view)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Sends a host-brokered font bundle announcement to `process_id`.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or transport fails.
+pub fn BrowserKernel.attach_font_bundle(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    bundle: [u8],
+    now_ns: u64,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.attach_font_bundle(bundle, now_ns)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Drops `view`'s document generation on `process_id` while keeping its ring.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or transport fails.
+pub fn BrowserKernel.destroy_view(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    view: ae.ipc.schema.generated.types.ViewId,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.destroy_view(view)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Destroys `view` on `process_id` for good, releasing its ring and database
+/// key.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or transport fails.
+pub fn BrowserKernel.close_view(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    view: ae.ipc.schema.generated.types.ViewId,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.close_view(view)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Waits for the next reply routed to `view` on `process_id`.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or transport fails.
+pub fn BrowserKernel.take_page_reply(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    view: ae.ipc.schema.generated.types.ViewId,
+    timeout: std.time.Duration,
+    now_ns: u64,
+) -> Result<Option<ae.ipc.schema.generated.legacy_v5.LegacyRenderer>, KernelError>
+needs { std.sys.Net, std.sys.Clock } {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.take_page_reply(view, timeout, now_ns)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Pumps at most one frame from `process_id`'s peer link.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or transport fails.
+pub fn BrowserKernel.pump_reply(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    timeout: std.time.Duration,
+    now_ns: u64,
+) -> Result<bool, KernelError> needs { std.sys.Net, std.sys.Clock } {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.pump_reply(timeout, now_ns)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Takes the oldest non-view control reply on `process_id`.
+pub fn BrowserKernel.take_control(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+) -> Option<ae.ipc.schema.generated.legacy_v5.LegacyRenderer> {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return Option.None
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.take_control()
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Pending request count on `process_id`.
+pub fn BrowserKernel.pending_count(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+) -> u64 {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return 0
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.pending_count()
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Polls every live renderer's hang monitor and returns `(process, request)`
+/// pairs whose deadlines elapsed without a cancel.
+pub fn BrowserKernel.poll_hangs(
+    mut kernel: BrowserKernel,
+    now_ns: u64,
+) -> Vec<(ae.base.ProcessId, u64)> {
+    let out = Vec.new<(ae.base.ProcessId, u64)>()
+    let count = kernel.processes.len()
+    let i: u64 = 0
+    while i < count {
+        match std.Vec.try_remove(mut kernel.processes, 0) {
+            .Some(slot) => {
+                let ProcessSlot { process_id, handle, refs } = slot
+                let hung = handle.poll_hangs(now_ns)
+                for request in hung {
+                    out.push((process_id, request))
+                }
+                kernel.processes.push_linear(ProcessSlot {
+                    process_id: process_id
+                    handle: handle
+                    refs: refs
+                })
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+/// Sends `Cancel` for a pending request on `process_id`.
+///
+/// # Errors
+/// Returns [`KernelError`] when the process is unknown or transport fails.
+pub fn BrowserKernel.cancel_request(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    request: u64,
+    now_ns: u64,
+) -> Result<bool, KernelError> needs { std.sys.Net } {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return .Err(KernelError.MissingProcess(process_id)),
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.cancel_request(request, now_ns)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Whether `process_id` still owes a `Cancelled` acknowledgement.
+pub fn BrowserKernel.awaiting_cancel_ack(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    request: u64,
+) -> bool {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return false
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.awaiting_cancel_ack(request)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Bounds unread answers held for `process_id`.
+pub fn BrowserKernel.set_process_queued_budget(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+    bytes: u64,
+) {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    handle.set_queued_budget(bytes)
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+}
+
+/// Bytes charged for unread answers on `process_id`.
+pub fn BrowserKernel.process_queued_bytes(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+) -> u64 {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return 0
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.queued_bytes()
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Unread answers currently queued on `process_id`.
+pub fn BrowserKernel.process_queued_messages(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+) -> u64 {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return 0
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.queued_messages()
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
+/// Database-bound views on `process_id`, in insertion order.
+pub fn BrowserKernel.process_bound_views(
+    mut kernel: BrowserKernel,
+    process_id: ae.base.ProcessId,
+) -> Vec<u64> {
+    let slot = match kernel.take_process_slot(process_id) {
+        .Some(value) => value
+        .None => return Vec.new<u64>()
+    }
+    let ProcessSlot { process_id: pid, handle, refs } = slot
+    let outcome = handle.bound_views()
+    kernel.processes.push_linear(ProcessSlot {
+        process_id: pid
+        handle: handle
+        refs: refs
+    })
+    outcome
+}
+
 /// Allocates a globally unique frame id across all tabs sharing this kernel.
 pub fn BrowserKernel.alloc_frame_id(
     mut kernel: BrowserKernel,
@@ -598,7 +1435,6 @@ pub fn BrowserKernel.acquire_process_for_tab(
     tab: TabId,
     cluster: AgentClusterKey,
 ) -> Result<ae.base.ProcessId, KernelError> needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
@@ -630,7 +1466,6 @@ pub fn BrowserKernel.restart_process(
     crashed_pid: ae.base.ProcessId,
     ping_nonce: u64,
 ) -> Result<ae.base.ProcessId, KernelError> needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
@@ -667,12 +1502,27 @@ pub fn BrowserKernel.restart_process(
     let ProcessSlot { process_id: _old_pid, handle: old_handle, refs: old_refs } = old_slot
     destroy_renderer(old_handle)
 
-    let had_spare = RendererPool.has_spare(kernel.pool)
-    let replacement = match kernel.pool.acquire_for_site(partition, site) {
-        .Ok(value) => value,
-        .Err(err) => return .Err(err),
+    match kernel.start_spare_worker() {
+        .Ok(_) => {}
+        .Err(_) => {}
     }
-    if had_spare {
+    let spare_opt = kernel.take_spare_handle()
+    let (replacement, from_spare) = match spare_opt {
+        .Some(spare) => (spare, true)
+        .None => match renderer_pool_spawn_verified(mut kernel.pool) {
+            .Ok(fresh) => (fresh, false)
+            .Err(err) => return .Err(err)
+        }
+    }
+    let token = renderer_pool_mint_capability_token(mut kernel.pool)
+    match replacement.assign_site(partition, site, token) {
+        .Ok(_) => {}
+        .Err(err) => {
+            destroy_renderer(replacement)
+            return .Err(err)
+        }
+    }
+    if from_spare {
         kernel.services.stats.spare_hits = kernel.services.stats.spare_hits.saturating_add(1)
     } else {
         kernel.services.stats.sync_spawns = kernel.services.stats.sync_spawns.saturating_add(1)
@@ -840,7 +1690,6 @@ pub fn BrowserKernel.restore_tab(
     mode: IsolationMode,
     now_ns: u64,
 ) -> Result<ae.base.ProcessId, KernelError> needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
@@ -982,7 +1831,6 @@ pub fn SharedBrowserKernel.open_tab(
     mode: IsolationMode,
     now_ns: u64,
 ) -> Result<TabRegistration, KernelError> needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
@@ -1004,7 +1852,6 @@ pub fn SharedBrowserKernel.acquire_process_for_tab(
     tab: TabId,
     cluster: AgentClusterKey,
 ) -> Result<ae.base.ProcessId, KernelError> needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
@@ -1041,7 +1888,6 @@ pub fn SharedBrowserKernel.restart_process(
     crashed_pid: ae.base.ProcessId,
     ping_nonce: u64,
 ) -> Result<ae.base.ProcessId, KernelError> needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
@@ -1119,7 +1965,6 @@ pub fn SharedBrowserKernel.wait_for_spare(
     handle: SharedBrowserKernel,
     timeout: std.time.Duration,
 ) -> bool needs {
-    std.sys.Unix,
     std.sys.Net,
     std.sys.Process,
     std.sys.Threads,
@@ -1135,7 +1980,11 @@ pub fn SharedBrowserKernel.wait_for_spare(
 pub fn BrowserKernel.shutdown(
     move kernel: BrowserKernel,
 ) needs { std.sys.Net, std.sys.Process } {
-    let BrowserKernel { processes, pool, .. } = move kernel
+    let BrowserKernel { processes, pool, spare_worker, .. } = move kernel
+    match spare_worker {
+        .Some(worker) => spare_worker_stop_quiet(worker)
+        .None => {}
+    }
     std.Vec.drain_with(move processes, { move slot =>
         match slot.handle.shutdown() {
             .Ok(_) => {}
