@@ -416,3 +416,44 @@ image-orientation, and SVG `<style>`. Unskipped 41 of 46 SVG blocker tests:
 deeply nested effects/masks budget, device-scale filter resolution, 600k-px
 tiled dashes, 20k use/4k dash shared budget fast path, and costly feConvolve
 lower-resolution fallback.
+
+## T256 SVG blocker completion pass
+
+Unskipped and passed all 5 remaining SVG blocker tests in
+`svg_delta_tests.blood`; the SVG suite now has 0 skipped tests:
+
+- `deeply_nested_effects_and_masks_are_drawn`: slice-based SVG bounds traversal
+  (no deep group clones), O(1) flat arena color/attr lookups, iterative
+  bounded style bloom (64 ancestors with an overflow flag that disables
+  negative rejections), iterative static `<svg>` DOM import, and a bounded
+  static SVG-only render path for documents with more than 256 elements.
+- `filters_run_at_the_resolution_they_are_shown_at`: added
+  `RenderOptions.device_scale` to the shell, wired it into `ImagePaintStore`,
+  SVG surface rasterization/clip transforms, filter graph mapping, and
+  `ae-paint.lower_display_list_with_text_scaled` (scene dimensions, item
+  transforms, clips, and layer filters scale).
+- `thousands_of_dashes_draw_in_pieces`: SVG surfaces clip to the visible
+  canvas bounds, and stroke runs with zero-length round/square caps and large
+  non-dashed run counts use the spatial grid.
+- `output_past_the_budget_is_left_out_without_failing_the_page`: referenced
+  shapes charge path commands, dash entries, and gradient stops to a shared
+  command budget (truncates once exhausted), and SVG box emission batches
+  contiguous vector draws onto one surface; DOM index/tag-bucket growth,
+  layout-handle pruning, and the DOM import/export hot paths were made linear.
+- `a_filter_too_costly_for_its_area_runs_at_lower_resolution`: added
+  separable-kernel convolution, filter work estimation, adaptive
+  lower-resolution filter evaluation with kernel resampling/divisor
+  normalization, and downsample/upsample helpers.
+
+Verification: `blood test crates/ae-shell-headless` reports `picked=312
+passed=312 failed=0 skipped=3` over 315 declarations (previously 5 of the 8
+skipped declarations were the SVG blockers; the remaining 3 skips are the
+golden regeneration helper, HTTP phase-trace timing, and the 10k-deep stack
+helper). `blood test crates/ae-shell-headless -k svg` passes 79/79. The
+affected dependency crates also pass: `ae-layout`, `ae-paint`, `ae-raster`,
+`ae-page`, `ae-runtime` (1,202 tests), `ae-dom` + `ae-style` (533 tests,
+1 skipped), and `ae-js-vm` (277 tests). Rust 80d9660b reference comparison:
+`crates/ae-shell-headless` has 242 `#[test]` functions (1 ignored) and its
+four SVG test files have 78 tests (`svg_effects` 53, `svg_scopes` 7,
+`svg_smil` 14, `svg_text` 4); Blood's SVG suites have 79 declarations, all
+passing.
