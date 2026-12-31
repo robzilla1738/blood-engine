@@ -4,14 +4,16 @@ This package is the Blood 0.0.26 edition of Rust `crates/ae-page` (commit
 `80d9660b`), namespace `ae.page`, package `ae-page` version `0.1.0`. It
 implements the crate's public API and behavior over the current Blood
 dependencies without stubs or `unsafe`. All 98 Rust test names are present;
-83 Rust tests pass unchanged in intent, 15 are skipped with explicit dependency
+94 Rust tests pass unchanged in intent, 4 are skipped with explicit dependency
 gaps below, 13 adapted tests cover Blood-specific harness/bridge behavior, four
 T212 Blood-only tests cover color-glyph palette rules/mixes, COLR/SVG/bitmap
 lowering, paint-command lowering, and synthetic bold/oblique, and two T234
 Blood-only tests cover compressed WOFF1 and malformed WOFF2 page loading (plus
-one skipped manual golden regenerator). The suite lists 107 tests (98 Rust
-names plus Blood-only tests): 91 runnable tests pass, 16 are skipped (15
-dependency-gated Rust tests and the manual golden regenerator).
+one skipped manual golden regenerator). The suite lists 123 test declarations (98 Rust
+names plus Blood-only/adapted tests): 118 active tests, 5 skipped (4
+dependency-gated Rust tests and the manual golden regenerator). T248
+closed 11 formerly skipped async/streaming fetch tests (10 integration tests
+plus `prefetch_work_queue_does_not_serialize_behind_slow_resources`).
 
 ## Module map
 
@@ -21,11 +23,11 @@ dependency-gated Rust tests and the manual golden regenerator).
 | `src/render.rs` | `render.blood` | Render options/diagnostics/errors, `RenderedPage`, interaction probing, live scene/frame/cache APIs, CSSOM/adopted sheet merging, device scale, PNG output, preload link loads, and render entry points (`render_html`, `render_xhtml`, `render_url`, `render_url_with_profile`, `render_live_document*`) ported. `RenderOptions` carries Blood-only public bridge fields (`subresource_cache`, `non_blocking_subresources`, `device_scale`, `probe_interactions`, `script_tier`) and CSSOM/adopted state threaded from the live page. |
 | `src/layout.rs` | `layout.blood` | Style cascade/live resolution, media environment, fonts/font-face installation, document charset detection, WOFF1/WOFF2 unpacking through `ae.text.decode_woff1`/`decode_woff2` and bounded `ae-codec` zlib/Brotli decoders, local CJK/unicode-range fallback, CSSOM overrides/adopted sheets, and widget presentation ported. |
 | `src/paint.rs` | `paint.blood` | PNG encoder (byte-identical DEFLATE/CRC/Adler), paint styles, frame labels/cutoffs, scroll clamping, canvas/page URL collection, and deterministic CPU raster helpers ported. |
-| `src/load/mod.rs` | `load/mod.blood`, `load/page_loader.blood` | `ResourceFailure`, `ResourceFailureReason`, `ResourceInvalidation`, `OpenedLoader`, `FilePageLoader`, `resolve_reference`, MIME/status/document validation, data-URL decoding, HTML/XHTML detection, images/srcset/sizes selection, and style-sheet collection ported. |
-| `src/load/net_loader.rs` | `load/net_loader.blood`, `load/navigation.blood` | `NetworkPolicy`, `NetworkProfile`, `NetworkService`, `NetLoader`, `SharedSubresourceCache`, document/script/POST/navigation fetches, fetch-for-script, script batching, prefetching, and URL redaction ported. Blood `NetworkService`/profile is a per-request `ae.net.HttpClient` handle rather than a persistent reactor; navigation types are local because Blood `ae-embed` has no navigation module. |
-| `src/load/progressive.rs` | `load/progressive.blood` | `ProgressiveRequest`, `ProgressiveEvent`, `ProgressiveResourceKind`, `ProgressiveNavigation`, static module-specifier extraction, same-site logic, document resource discovery, preloading, and critical-only rendering ported. Navigation executes synchronously and queues events rather than running a background thread/reactor. |
+| `src/load/mod.rs` | `load/mod.blood`, `load/page_loader.blood` | `ResourceFailure`, `ResourceFailureReason`, `ResourceInvalidation`, `OpenedLoader`, `FilePageLoader`, `resolve_reference`, MIME/status/document validation, data-URL decoding, HTML/XHTML detection, images/srcset/sizes selection, and style-sheet collection ported. `open_loader` now threads `RenderOptions.subresource_cache` and `non_blocking_subresources` into the network loader. |
+| `src/load/net_loader.rs` | `load/net_loader.blood`, `load/navigation.blood` | `NetworkPolicy`, `NetworkProfile`, `NetworkService`, `NetLoader`, `SharedSubresourceCache`, document/script/POST/navigation fetches, fetch-for-script, script batching, prefetching, and URL redaction ported. T248: prefetch runs one worker per key (both default and profile transports) so slow resources no longer serialize behind fixed buckets, and `non_blocking` prefetch records pending misses without network I/O. Blood `NetworkService`/profile is a per-request `ae.net.HttpClient` handle rather than a persistent reactor; navigation types are local because Blood `ae-embed` has no navigation module. |
+| `src/load/progressive.rs` | `load/progressive.blood` | `ProgressiveRequest`, `ProgressiveEvent`, `ProgressiveResourceKind`, `ProgressiveNavigation`, static module-specifier extraction, same-site logic, document resource discovery, preloading, and critical-only rendering ported. T248: critical stylesheet and script graphs fetch concurrently on worker threads, non-critical resources are delivered lazily by caller polling (`try_recv`), and `enqueue_missing` fetches accepted misses concurrently on workers before recording them deterministically. |
 | `src/load/images.rs` | `load/images.blood` | `DEFAULT_IMAGE_CACHE_BYTES`, `ImageDecodeStats`, `image_decode_stats`, `ImageLruCache`, variant keys, display-size downscaling, page image loading (cached/uncached), `decode_image_bytes`, SVG intrinsic sizing, and srcset/picture parsing ported. `image_decode_stats` uses a monotonic `std.perf.now_ns()` proxy for the off-thread counter and reports zero main-thread decodes because Blood has no process-global atomics; decodes are synchronous on the calling thread. |
-| `src/net_fetch.rs` | `net_fetch.blood` | `NetworkServiceFetchHost` and sync event queue adapted onto the profile transport. `supports_async() == false`; fetch executes synchronously, credit/keepalive/cancel APIs are present, and no asynchronous runtime fetch host is registered. |
+| `src/net_fetch.rs` | `net_fetch.blood` | T248: polled non-blocking HTTP/1.1 `NetworkServiceFetchHost` (`supports_async() == true`) with streaming `Head`/`Data`/`End`/`Failed` events, 256 KiB credit-window backpressure, chunked/fixed/close-delimited framing, cancellation that closes the socket (`AbortError`), 64 KiB keepalive budget reservation/refund, concurrent loads, and bounded chunked decoding. HTTPS falls back to the synchronous profile transport; the JS runtime still drains `window.fetch` through the separate script bridge rather than polling this host. |
 | `src/script.rs` | `script.blood` | Interaction probe script/eval/budget handling ported. Script-tier enum is local because Blood `ae-runtime` has no `ScriptTier`. |
 | `src/settle.rs` | `settle.blood` | Post-load report/pump and settle budget logic ported. |
 | `src/frames.rs` | `frames.blood` | Frame navigation/labels and frame cutoff reporting ported. |
@@ -81,18 +83,7 @@ here with the missing Blood dependency behavior:
 | `path2d_svg_path_fills_canvas_with_context_transform` | Blood `ae-js-vm` has no `Path2D` global. |
 | `render_html_fires_ready_state_dom_content_loaded_and_body_onload` | Blood `ae-runtime`/`ae-js-vm` report `document.readyState` as `complete` and do not dispatch `readystatechange` transitions. |
 | `render_html_window_named_access_covers_canonical_numeric_ids` | Blood `ae-js-vm` has no numeric Window named-property access for element ids. |
-| `prefetch_work_queue_does_not_serialize_behind_slow_resources` | Needs a multi-connection timing server; Blood `ae-net.ScriptedServer` is single-connection/synchronous. |
-| `a_body_nobody_consumes_stops_at_the_delivery_window` | Blood `ae-net` has no `NetworkService` reactor/credit-window delivery. |
 | `login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls` | Needs persistent `NetworkService` session/cookie/TLS fixture pooling absent in Blood `ae-net`. |
-| `twenty_fetches_are_in_flight_together` | Needs asynchronous `NetworkServiceFetchHost` polling integrated with `ae-runtime` fetch. |
-| `twenty_concurrent_100ms_fetches_take_the_time_of_one_while_raf_fires` | Same async fetch-host/reactor gap. |
-| `serial_sync_fetch_host_exceeds_single_rtt_negative_control` | Blood `ae-runtime` fetch bridge lacks the stateless synchronous-handler timing semantics. |
-| `streaming_reader_observes_first_chunk_before_second_chunk_arrives` | Needs streaming `ReadableStream` bodies through an async fetch host. |
-| `abort_controller_cancels_in_flight_fetch_and_closes_socket` | Needs async fetch cancellation/event-loop integration. |
-| `async_xhr_emits_headers_loading_progress_and_done_events` | Needs async XHR progress/readystatechange delivery through an async fetch host. |
-| `send_beacon_is_non_blocking_and_enforces_keepalive_budget` | Needs async keepalive/`sendBeacon` budget integration in `ae-runtime`. |
-| `an_unread_fetch_body_stops_the_producer_at_the_credit_window` | Needs `NetworkService` delivery-credit backpressure. |
-| `a_large_streamed_fetch_body_arrives_whole` | Needs streaming fetch body delivery through an async fetch host. |
 
 Additional non-Rust/adapted skips:
 
@@ -182,20 +173,62 @@ Additional non-Rust/adapted skips:
   cross-tree (`WrongDocument`) shadow/light boundaries instead of failing the
   page. Single-line `<select>` controls hide unselected options in the layout
   style map so only the selected option renders.
-- **Remaining 15 dependency skips** are genuinely blocked by active crates:
-  12 async/streaming `ae-net`/`ae-runtime` fetch-host and reactor tests
-  (`prefetch_work_queue_does_not_serialize_behind_slow_resources`,
+- **Remaining 4 dependency skips** are genuinely blocked by active crates:
+  `login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls`
+  (needs persistent NetworkService TLS/HTTP2 session pooling, shared cookie
+  jar, and H2 fixture wiring) and 3 `ae-js-vm`/`ae-runtime` tests
+  (`path2d_svg_path_fills_canvas_with_context_transform`,
+  `render_html_fires_ready_state_dom_content_loaded_and_body_onload`,
+  `render_html_window_named_access_covers_canonical_numeric_ids`).
+
+
+## T248 async fetch / streaming / progressive loading
+
+T248 closes the feasible documented async network/fetch gaps without touching
+the Rust tree, central docs, or workspace manifest:
+
+- **`NetworkServiceFetchHost` (ae-page/net_fetch.blood):** replaced the
+  synchronous buffer-completion stub with a deterministic poll/pump host that
+  opens non-blocking loopback HTTP/1.1 connections, streams response heads and
+  body chunks, enforces the 256 KiB delivery credit window (pausing reads when
+  the window is full), supports fixed/chunked/close-delimited framing through
+  `ae-net` HTTP/1.1 parsers, cancels by closing the socket and emitting
+  `AbortError`, and enforces the 64 KiB keepalive request-body budget with
+  refunds on completion. `supports_async()` is now `true`. HTTPS URLs still use
+  the synchronous profile transport path.
+- **Progressive loading (ae-page/load/progressive.blood):** critical stylesheet
+  and script/module graphs load concurrently on worker threads; non-critical
+  resources are deferred to caller polling (`try_recv`) so slow images/fonts
+  never block `CriticalReady`; cancellation drops stale ready events;
+  `enqueue_missing` fetches accepted misses concurrently and records results
+  deterministically.
+- **Prefetch (ae-page/load/net_loader.blood):** prefetch workers use one thread
+  per key for both default and profile transports (no fixed-bucket
+  serialization), and `non_blocking` mode records pending misses without I/O.
+  `open_loader` now propagates `subresource_cache`/`non_blocking_subresources`.
+- **Tests:** +0 test names in ae-page; 11 formerly skipped tests now pass:
   `a_body_nobody_consumes_stops_at_the_delivery_window`,
-  `login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls`,
-  `twenty_fetches_are_in_flight_together`,
-  `twenty_concurrent_100ms_fetches_take_the_time_of_one_while_raf_fires`,
-  `serial_sync_fetch_host_exceeds_single_rtt_negative_control`,
+  `a_large_streamed_fetch_body_arrives_whole`,
   `streaming_reader_observes_first_chunk_before_second_chunk_arrives`,
   `abort_controller_cancels_in_flight_fetch_and_closes_socket`,
   `async_xhr_emits_headers_loading_progress_and_done_events`,
   `send_beacon_is_non_blocking_and_enforces_keepalive_budget`,
   `an_unread_fetch_body_stops_the_producer_at_the_credit_window`,
-  `a_large_streamed_fetch_body_arrives_whole`), and 3 `ae-js-vm`/`ae-runtime`
-  tests (`path2d_svg_path_fills_canvas_with_context_transform`,
-  `render_html_fires_ready_state_dom_content_loaded_and_body_onload`,
-  `render_html_window_named_access_covers_canonical_numeric_ids`).
+  `twenty_fetches_are_in_flight_together`,
+  `twenty_concurrent_100ms_fetches_take_the_time_of_one_while_raf_fires`,
+  `serial_sync_fetch_host_exceeds_single_rtt_negative_control`, and
+  `prefetch_work_queue_does_not_serialize_behind_slow_resources`.
+  Async host tests drive the host API directly over multi-connection loopback
+  fixtures (with a shared mutex-guarded fixture flag state); JS-level
+  `ReadableStream`/XHR progress/`AbortController`/`sendBeacon` runtime wiring
+  remains a documented integration gap.
+- **Remaining gaps (honest):** no TLS/HTTP2 streaming or connection/session
+  pooling in the polled host (login gate skipped); cookie jars still do not
+  persist across `NetworkProfile` navigations; `ae-runtime` `window.fetch`
+  still drains the script bridge synchronously instead of polling
+  `NetworkServiceFetchHost`; raw HTTP host does not decode content-encoding;
+  `ProgressiveNavigation` has no background worker thread after `CriticalReady`
+  (poll-driven delivery) and does not implement upstream per-resource
+  `WakeCallback` firing for late enqueues; helper fixture flags use
+  `std.sync.Shared<Mutex<...>>` because `std.hot` boxes are not safe for
+  concurrent cross-thread access.

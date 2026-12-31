@@ -213,7 +213,9 @@ behavior.
 ## Tests
 
 `blood test crates/ae-shell-headless` runs **243 passing tests plus 58 skipped
-declarations** (301 declarations). T240 ported 71 of the 85 upstream 80d9660b
+declarations** (301 declarations) before T248; T248 adds 7 passing
+`progressive_loading` tests (`progressive_loading_tests.blood`), leaving 58
+skipped declarations and 7 upstream async-reactor cases closed. T240 ported 71 of the 85 upstream 80d9660b
 tests left unported by T236: 16 SVG cases now pass (`svg_smil` 6, `svg_effects`
 10), both remaining `navigation_reliability` cases pass, both `network_page`
 loader cases pass with the new shared subresource cache and stylesheet-base URL
@@ -221,7 +223,7 @@ rewrite, and the 51 remaining ported SVG/CSSOM cases are declared `@skip` with
 the exact active-crate blockers below. 14 upstream tests remain unported: 1
 dynamic-stylesheet `network_page` case (module scripts/top-level await and live
 link CSSOM in `ae-runtime`), 6 `network_prefetch` module-graph cases, and 7
-`progressive_loading` async-reactor cases. T236 unskipped `r14_text_layout`
+`progressive_loading` async-reactor cases (all 7 now pass after T248). T236 unskipped `r14_text_layout`
 (both cases)
 and `bounded_hydration` after T208 text-layout and T192 MessageChannel landed,
 added the shell `console` mirror needed by `console_messages` tests (the
@@ -241,8 +243,11 @@ transform cases (`ae-runtime` routes rect-only SVG to its legacy rect path),
 8 SMIL text/outer-box/timing cases (`ae-runtime`/`ae-page`), and 35
 `svg_effects` cases (legacy rect-path filters/masks/transforms, text-glyph
 effects, vector path dashing/caps, 3D projection, and slow dash/mask paths).
-Upstream Rust has 242 active `#[test]` functions; Blood has 301 declarations;
-14 upstream 80d9660b tests remain unported, with the per-file gaps listed below. Additional passing Blood
+Upstream Rust has 242 active `#[test]` functions; Blood had 301 declarations
+before T248 and adds 7 `progressive_loading` passing tests (308 declarations,
+58 skipped); 7 upstream 80d9660b tests remain unported (6 `network_prefetch`
+module-graph cases and 1 dynamic-stylesheet `network_page` case), with the
+per-file gaps listed below. Additional passing Blood
 tests beyond the active reference tests come from splitting the single 100-app
 top-sites test into 20 batches (+19), five `net_loader` adaptation tests, two
 `@color-profile` tests (file and network), one nested-frame
@@ -267,7 +272,7 @@ the added 80d9660b/flags/report coverage.
 | `navigation_reliability.rs` | 8 | 8 | 0 | 0 | All 8 cases ported and passing: offline retry recovery, malformed content (gzip/HTTP framing/MIME/500 error body/broken HTML), redirect loops + disallowed scheme + redacted hop trace, failed image isolation, non-idempotent POST consent, renderer-exit history recovery, the scripted-server late-request helper, and the delayed-A/fast-B coordinator race (adapted to join the fast fetch and commit B before joining slow A, with the concurrency-observing loopback server serving both routes in flight). The shell `fetch_document_navigation`/`fetch_document_post_navigation` wrappers classify `ae-net.ClientError` directly instead of collapsing every non-timeout failure to `Transport`. |
 | `network_page.rs` | 3 | 2 | 0 | 1 | `shared_subresource_cache_reuses_fetched_assets_across_renders` passes via the new `SharedSubresourceCache` wired into `NetLoader`/`RenderOptions`; `stylesheet_relative_urls_resolve_against_stylesheet_base_over_http` passes via CSS `url(...)` rewriting against each stylesheet URL. Unported: `dynamic_stylesheet_link_fires_load_and_error_over_http_and_exposes_cssom_rules` needs executable `<script type="module">`/top-level await, dynamic link load/error fetching, and live `link.sheet.cssRules` in `ae-runtime`. |
 | `network_prefetch.rs` | 6 | 0 | 0 | 6 | ES module graph fetching (level-by-level, inline/preload, dynamic import, mapped/quoted imports, deep chains, import failure) is unimplemented in Blood `ae-runtime` modules. |
-| `progressive_loading.rs` | 7 | 0 | 0 | 7 | Progressive first-paint/delayed-font/streaming navigation events rely on the async `NetworkService` reactor and async fetch host absent from Blood `ae-net`/`ae-runtime`; Blood `ae-page` progressive loading is synchronous. |
+| `progressive_loading.rs` | 7 | 7 | 0 | 0 | T248 ports all 7 tests into `progressive_loading_tests.blood` using the new poll-driven `ae.page.ProgressiveNavigation` (concurrent critical stylesheet/script workers, deferred polled non-critical delivery, concurrent late `enqueue_missing`) and a multi-connection loopback fixture. Script/mode ordering is executed from the in-memory `preloaded_scripts` map through `ae.js.vm.Realm.eval_modules` because `ae-embed.run_document_scripts` does not resolve static module graph edges on its own. |
 | `svg_effects.rs` | 46 | 11 | 35 | 0 | Passing: the earlier missing-reference case plus 10 T240 passes (`marker_end`, `circular_references`, `elements_with_nothing_to_draw`, `a_figma_style_frame_clips_its_shapes_and_text`, `the_outermost_svg_transforms_its_box_once`, `a_tall_filter_has_no_seams_between_its_strips`, `reference_expansion_shares_one_budget_across_the_document`, and SMIL `set`/frozen `animate`/frozen `animateTransform`). 35 skipped with exact blockers in `svg_delta_tests.blood`: rect-only SVGs stay on `ae-runtime`'s legacy rect path (no `feOffset`/`feImage`/`feMorphology`/`feConvolveMatrix`/`feColorMatrix`/multi-primitive filters, masks, CSS transforms, `use` expansion, visibility, `<image>`); vector path gaps (zero-length square caps, exact dash RGBA, dropped text in vector collector, standalone SVG image CSS transforms, 3D filtered projection); SMIL syncbase `begin="a.end"` parsing; and 180s timeout on extreme dash/mask paths. |
 | `svg_scopes.rs` | 3 | 0 | 3 | 0 | All 3 transform cases are declared `@skip`: `ae-runtime`'s `svg_vector_has_graphic` only routes path/line/circle/ellipse/polyline/polygon or SMIL subtrees to the vector collector, so rect-only SVGs stay on the legacy rect path which rejects transform attributes and CSS transforms and reports unsupported counts instead of using `ae-layout`'s vector transform pipeline. |
 | `svg_smil.rs` | 14 | 6 | 8 | 0 | Passing: `smil_animates_outer_svg_transform`, `smil_transform_overrides_css_transform`, `additive_transforms_sum`, `additive_transform_adds_to_static_and_non_additive_replaces`, `smil_animates_shape_geometry_paint_and_opacity`, `smil_animates_stroke_and_root_viewbox`. Skipped: 2 text cases (legacy text path counts `<animate>` unsupported and does not sample SMIL on text), `smil_transform_respects_css_transform_origin` (`unsupported_svg_elements > 0` in vector walk), 3 outer-box cases (SMIL width/identity/beyond-box transforms not applied by `ae-page` outer SVG box/paint), and `smil_rotates_the_outer_svg_box...` (static root transform attribute rejected by `Viewport.draw`). |
@@ -391,3 +396,18 @@ intrinsic sizing is unchanged.
   scripts mutate style and immediately read geometry/`getComputedStyle` inside
   one evaluation; static scripted reads are covered by the un-adapted
   fieldset legend tests and `shadow_render` closed-root/generated-text cases.
+
+
+## T248 progressive loading closure
+
+- Ported all 7 upstream `crates/ae-shell-headless/tests/progressive_loading.rs`
+  cases into `progressive_loading_tests.blood`: slow image first paint arrives
+  before the 320 ms image and invalidates images only, delayed `@font-face`
+  swaps in after `FontsAndLayout` invalidation, script-heavy classic/defer/
+  module ordering runs from `preloaded_scripts` memory without network,
+  deep 10-edge module graphs preload, critical stylesheet+script load
+  concurrently, late enqueued subresources fetch concurrently and settle a 404,
+  and cancel/replace rejects stale events with deduplicated `dup.png`.
+- Requires `std.sys.Threads.Live` for the fixture/concurrent critical workers.
+- Remaining gap: no JS-level streaming fetch/XHR/AbortController/sendBeacon
+  runtime integration in this package; those live in `ae-page` host-level tests.
