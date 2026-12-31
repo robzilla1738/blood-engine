@@ -51,30 +51,61 @@ Source target: Rust Aux Engine commit `80d9660b`.
 - Typed interned `PropertyId` `ComputedStyle` storage (`b897d4a96`) is not ported:
   Blood `ComputedStyle.properties` remains `Map<str, PropertyValue>`, and
   `specified` remains `Set<str>`. Cross-crate consumers in `ae-layout`,
-  `ae-paint`, `ae-render-tree`, and `ae-runtime` still address style fields by
-  string; changing storage requires coordinated edits outside T182's file set.
-  The generated `PropertyId` registry and lookup helpers are in place for that
-  migration. The upstream `computed_style_is_typed_interned_and_smaller_than_baseline`
-  and `interner_deduplicates_preserves_cow_and_handles_sets` tests are not ported.
-- Copy-on-write `CustomProperties` overlay (64fe009d3) and its tree-counting test
-  are not ported; Blood still stores custom properties in `Map<str, Vec<...>>`.
-- Cascade/@scope performance caching (`413be442c`, `188f80c81`, `fea87f246`)
-  was not ported in T182.
-- CSSOM `transform` `matrix()`/`matrix3d()` serialization (`094a0b737`) is not
-  ported; `cssom.blood` keeps the existing transform handling.
-- Some probe-regression tests (for example cached scope matching, env safe-area,
-  viewport units in font-size, content `attr()`, property length-zero calc,
-  style-release counting) are already represented or partially covered in
-  `resolver_tests.blood`; any remaining upstream-only probe tests are not ported.
+  `ae-paint`, `ae-render-tree`, `ae-runtime`, `ae-js-vm`, and `ae-shell-headless`
+  construct styles with `properties: Map.new()` / `custom_properties: Map.new()`
+  and read/mutate those maps directly (including `.lookup_str`, `.keys_view`,
+  `.insert`, `.contains_str`). Changing the field types requires a coordinated
+  cross-crate migration outside T219's `ae-style`/`ae-css` allowlist. The
+  generated `PropertyId` registry and `property_id` / `property_spec` lookup
+  helpers are in place. Plan: add `PropertyMap` / `PropertyIdSet` in `ae-style`
+  backed by dense `PropertyId` groups with string-keyed compatibility methods
+  keyed through `property_id`, migrate the cross-crate literals/reads, then port
+  the upstream `computed_style_is_typed_interned_and_smaller_than_baseline` and
+  `interner_deduplicates_preserves_cow_and_handles_sets` tests (adapting
+  `Arc` pointer identity to Blood value/dedup equivalence). These two tests are
+  the only upstream `ae-style` tests not represented at `80d9660b`.
+- `CustomProperties` copy-on-write overlay (`64fe009d3`) is implemented and used
+  during custom-property cascade/substitution (`CustomProperties`,
+  `CustomPropertyOverlay`, `CustomPropertyLookup`, `substitute_var<L>`), with the
+  upstream shadowing/flattening/tree-counting test ported. Blood has no `Arc`:
+  overlay frames are value-owned `Vec` parents with an 8-frame flatten bound that
+  preserves the semantics while copying only change frames. `ComputedStyle.
+  custom_properties` remains `Map<str, Vec<ComponentValue>>` because cross-crate
+  literals construct it as `Map.new()` and `ae-render-tree` mutates it directly;
+  the `CustomProperties` API mirrors the Map subset used (`lookup`, `lookup_str`,
+  `contains`, `contains_str`, `insert`, `remove`, `keys_view`, `values_view`,
+  `len`, `is_empty`, `entries`, `effective_map`) for a future field-type switch.
+- Cascade/@scope performance caching is partially ported: `SheetIndex.rule_cache`
+  pre-expands and validates rule declarations once per sheet (`413be442c`
+  pre-expansion), per-element `@scope` root/proximity evaluation is cached per
+  scope group with selector-first short-circuiting (`fea87f246`), and
+  `StyleResolver.finish_pass` evicts sharing-cache records unused for
+  `RETAINED_PASSES = 2`. Not ported from `188f80c81`: `StyleResolver::with_reuse`,
+  `built_from`, cross-pass compiled-sheet identity reuse, and the rule-tree size
+  rebuild. Matcher hashed-name combinator short-circuit and `@scope` Bloom-mask
+  pruning are not wired, though `StyleBloom.hashes_with` / `push_with` /
+  `mask_with` / `may_contain_mask` and the upstream `push_with` test are present.
+  The upstream `styles_no_recent_cascade_used_are_released` probe is adapted to
+  content equality and bounded cache size because Blood has no `Arc` pointer
+  identity.
+- CSSOM `transform` `matrix()` / `matrix3d()` serialization (`094a0b737`) is
+  ported in `cssom.blood` with the upstream 2D/3D test.
 - `WritingMode::SidewaysRl/SidewaysLr` (`anchor.rs`) is deferred because
   `ae-layout` exhaustive `WritingMode` matches must add matching arms. Also the
   background-origin/clip/SVG-sizing and image-orientation consumption fixes live
-  in layout/paint/runtime (T181/T173) and remain cross-crate gaps.
+  in layout/paint/runtime (T181/T173) and remain cross-crate gaps; layout
+  consumption of `transpose_shape_outside` for vertical writing modes is also
+  still cross-crate.
 - `ae-style` `probe_regressions.rs` split into `resolver/{cascade,conditions,
   matching,presentational,share}.rs` is a structural refactor; Blood keeps its
-  existing file layout with equivalent behavior covered by current tests.
+  existing file layout (with `resolver/presentational.blood` added) and
+  equivalent behavior covered by tests.
+- `text-emphasis` shorthand is kept as tokens (paint consumes it) and is not
+  expanded into longhands by the cascade; `font-display` / `unicode-range`
+  descriptors are parsed by `ae-css` and applied by the font-loader layer, not
+  style cascade.
 
-## Verification
+## Verification (T182 baseline)
 
 - `blood check` passes.
 - `blood test crates/ae-css crates/ae-style crates/ae-specgen`: 642 passed,
@@ -97,10 +128,84 @@ Source target: Rust Aux Engine commit `80d9660b`.
 - `resolver.blood`: `::first-letter` now accepts `initial-letter`,
   `initial-letter-align`, and `initial-letter-wrap` (upstream
   `resolver/share.rs` fix).
-- `ae-style` local tests: 297 passed, 0 failed, 1 pre-existing WPT skip
+- `ae-style` local tests at T208: 297 passed, 0 failed, 1 pre-existing WPT skip
   (upstream `crates/ae-style` has 329 `#[test]` declarations at `80d9660b`).
 - Remaining `ae-style` gaps: typed interned `PropertyId` storage and CSS
   performance caching remain T182 gaps; `font-display`/`unicode-range` are
   descriptors parsed by `ae-css` and applied by the font-loader layer, not style
   cascade; `text-emphasis` shorthand is kept as tokens (paint consumes it) and
   is not expanded into longhands by the cascade.
+
+
+## T219 additions (source target `80d9660b`, remaining `ae-style`/`ae-css` gaps)
+
+- `computed.blood`: `CustomProperties` overlay map with shadowing, bounded
+  flattening, semantic `Eq`, tree-counting tracking, and Map-compatible helpers;
+  `CustomPropertyOverlay` and `CustomPropertyLookup` trait; generic
+  `substitute_var`; `env()` resolution (`safe-area-inset-*`, `titlebar-area-*`,
+  `keyboard-inset-*` → `0px`, unknown names use fallback or invalidate) and
+  `env()` in `contains_var_reference_pub`; `ComputedStyle.viewport_width` /
+  `viewport_height` fields. Tests: `computed custom_properties_overlay_shadowing_
+  flattening_and_tree_counting`, `computed shape_image_threshold_computes_and_
+  clamps_like_opacity`, marker-animation tests below.
+- `resolver.blood`: overlay-backed custom-property computation with registered
+  fallback and `<length>`/`<length-percentage>` unitless-zero canonicalization to
+  `0px` (`6a47f6d12`); `content: attr()` per-element resolution after style
+  sharing (`1493da295`); viewport-relative `font-size` resolution against
+  `MediaEnvironment` (`d1825d632`); pre-expanded rule input cache and per-element
+  `@scope` evaluation cache; `finish_pass` sharing-cache retention; HTML/SVG
+  presentational hints wired into pre-layer author cascade and SVG `viewBox`
+  default width.
+- `resolver/presentational.blood` (+ `presentational_tests.blood`): full port of
+  upstream `resolver/presentational.rs` (HTML `bgcolor`, dimensions, table
+  `cellspacing`/`cellpadding`/`border`/`valign`, `align`/`<center>`, quirks table
+  `text-align` reset; SVG presentation attributes with `var()`/`currentColor`
+  and `viewBox`-only SVG width; 4 ported tests). Outer SVG `transform`
+  presentation attributes are parsed (`presentational_collect_outer_svg_transform`)
+  but not injected into the cascade yet because `ae-runtime`/`ae-shell-headless`
+  still count root SVG `transform` attributes as unsupported; wiring the
+  upstream consumer behavior is a cross-crate gap. `TestTree`
+  gained `add_with_namespace`, `set_quirks_mode`, and `assign` (flattened slot
+  assignment) support; `Element` for `TestElement` implements `in_quirks_mode`
+  and `any_flattened_assignment`.
+- `cssom.blood` (+ `cssom_tests.blood`): CSSOM `transform` serialization to
+  `matrix()` / `matrix3d()` with the upstream test.
+- `cascade.blood`: ported `flex`, `flex-flow`, `container`, `grid-template`,
+  `grid`, `grid-column`, `grid-row`, `grid-area` shorthand expansions; single
+  position/image background shorthands and full multi-layer `background`
+  grammar; 7 ported cascade tests (flex/flex-flow, container, grid template/grid/
+  placement, background position/image resets, multi-layer background).
+- `ua.blood` (+ `ua_tests.blood`): UA stylesheet parity for hidden
+  `datalist`/`area`/`noframes`, closed `dialog`/`[popover]`, `<search>`/`<center>`
+  flow blocks, table `vertical-align`, button `width: fit-content`, hidden
+  input, `noscript { display: none !important }`, and `[dir]` direction rules;
+  3 ported UA tests.
+- `marker_animation.blood` (+ tests): property-specific keyframe interval
+  interpolation with missing endpoints drawn from underlying computed style;
+  scroll/view/named timeline handling in `progress_for_timeline`,
+  `animation_timelines`, `is_time_active`, and `evaluate_active`; 3 ported tests.
+- `bloom.blood` (+ test): `hashes_with`, `push_with`, `mask_with`,
+  `may_contain_mask`, and the upstream `push_with_matches_equivalent_formatted_keys`
+  test.
+- `resolver_tests.blood` (+ marker/background/invalidation/matcher tests):
+  ported probe regressions `property_length_zero_canonicalizes_to_px_for_calc`,
+  `env_safe_area_and_fallbacks_substitute_in_calc_and_shorthands`,
+  `viewport_units_in_font_size_resolve_against_media_environment`,
+  `content_attr_resolves_per_element_without_poisoning_style_sharing`,
+  `cached_scope_matching_preserves_proximity_limits_and_scope_pseudo`,
+  `styles_no_recent_cascade_used_are_released` (adapted), plus slotted-selector
+  invalidation/matcher tests (`:has-slotted`).
+- `ae-css`: `values.blood` ported `LengthUnit.is_viewport_relative`,
+  `LengthPercentage.absolutize_viewport`, and `CalcExpr.absolutize_viewport`
+  with nested-calc test.
+
+## Verification
+
+- `blood check` passes (full workspace).
+- `blood test crates/ae-style crates/ae-css`: 666 passed, 0 failed, 1 skipped
+  (pre-existing WPT skip); `ae-style` 330 active tests (331 declarations,
+  1 skipped) vs upstream 329 `#[test]` declarations (only the two typed-interner
+  tests remain unported); `ae-css` 336 active tests vs upstream 331 `#[test]`
+  declarations (extra Blood-side coverage).
+- `blood lint crates/ae-style crates/ae-css`: no warnings in T219-edited files
+  (two pre-existing `shape.blood` warnings remain).
