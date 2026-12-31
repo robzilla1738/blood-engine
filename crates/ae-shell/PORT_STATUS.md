@@ -583,3 +583,69 @@ changes, no central docs/workspace edits, no unsafe/stubs/todo):
   switch; shell viewport/render smokes consume typed storage through the existing
   style APIs.
 - T254 verification: 154 active tests pass / 0 failed (154 declarations; local Rust tree 42 `#[test]` declarations).
+
+
+## T263 upstream deltas (80d9660b)
+
+Closed the next feasible `ae-shell` / `ae-appkit` gaps in Blood (no Rust tree
+changes, no central docs/workspace edits, no unsafe/stubs/todo):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| Full command-level `ViewportRenderer` lowering/paint | `viewport_renderer.blood`, `window_ui.blood` | `build_viewport_scene_scaled` now prepares the live scene through `ae.page.prepare_live_document_scene` (scroll clamp, sticky constraint, system fonts, external stylesheets/images, canvas/frame images), lowers at explicit `device_scale`, records glyph-run/backdrop/clip bounds and blur/backdrop pads, and translates every `DisplayCommand` variant when clipping dirty rects. Added `CachedViewport.try_present_retained_frame` for arbitrary command scenes: full cold raster on first/size/unbounded changes, zero-paint reuse for unchanged scenes, and reference-`CpuRasterizer` dirty-rect repaint for changed/multi-unit/scroll-baked scenes. The live window pump now calls `window_try_retained_frame` continuously (with error-page/error fallback to headless and the older animated single-sprite fast path preserved). |
+| Command/Live pixel parity tests | `viewport_renderer.blood` | Added 3 tests: gradients + rotated rounded path + backdrop-filter + glyph text + fixed/sticky overlays across scroll and multi-unit edit at 1x and 2x device scale match `render_live_document_view` bit-for-bit; manual `DisplayCommand::Image` unit matches the raster reference; external-file DOM `<img>` scene matches headless and paints the decoded red pixel. No-op frames report zero dirty pixels. |
+| Shell `--profile-dir` persistent storage | `interactive/mod.blood`, `window_ui.blood` | `window_ui_run_config` opens `ae.embed.Engine.open_partition(PartitionSpec.persistent_at(...))` through the durable storage-process worker and passes the `StoragePartition` into every tab via new `InteractiveBrowser.open_with_base_kernel_and_partition`; shutdown calls `sync_storage`. Replaced the old loud refusal with typed profile errors and added a profile-partition test (storage PID present, sync ok). |
+| WebDriver `--profile-dir` + real window bounds | `webdriver.blood` | `webdriver_command` now also opens the durable profile `StoragePartition` (storage process + `sync_storage` at exit) alongside the shell snapshot file. Added WebDriver window bounds from a real `NSWindow`: on macOS/main thread it opens a real window, reads `NSWindow.frame`, `NSScreen.visibleFrame`, and `NSScreen.frame`, releases it, and threads those bounds to maximize/fullscreen actions; off macOS/off main thread it keeps the deterministic 1920x1080 virtual fallback. Added tests for the profile partition and supplied native bounds transitions. |
+| Linux Wayland deterministic plan | `main.blood` | `wayland_smoke_plan_with_runtime` resolves the compositor socket path from `XDG_RUNTIME_DIR` or keeps an absolute `WAYLAND_DISPLAY` path; extended the existing smoke-plan test with runtime/absolute/empty-runtime cases. |
+
+### Test count after T263
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes; Rust `ae-appkit`: **15**.
+- Blood `ae-shell`: **160** active tests, all passing (154 preserved + 6 new:
+  retained command frame parity 1, image command parity 1, DOM image parity 1,
+  window profile partition 1, webdriver profile partition 1, webdriver native
+  window bounds 1). Blood `ae-appkit`: **19** active tests, all passing (17
+  preserved + 2 new: text-input state/selection/clause model 1, command
+  selector mapping 1). `blood test crates/ae-shell crates/ae-appkit --timeout
+  180` reports 179 picked / 179 passed / 0 failed / 0 skipped.
+
+### Remaining gaps after T263
+
+- **Retained renderer performance/semantics**: the live retained path now
+  matches the headless oracle bit-for-bit across gradients, paths, glyphs,
+  images, backdrops, fixed/sticky overlays, scrolls, and multi-unit edits, but
+  scroll frames still rebuild the lowered scene (damage comes from changed
+  units) instead of doc-space scroll-only reuse, and dirty rects are not
+  tile-chunk-hashed into the sprite/backdrop compositor for arbitrary content.
+  The older single-sprite cache remains only for animated solid-rect scenes at
+  scroll origin. Sticky layout now follows the shared layout engine for live
+  scenes, but containing-block edge cases outside the tested HTML remain
+  unverified.
+- **Native system IME**: the AppKit bridge now implements the full
+  `NSTextInputClient` protocol surface on an `AeSurfaceView` subclass
+  (`insertText`, `setMarkedText`, `unmarkText`, `hasMarkedText`,
+  `markedRange`, `selectedRange`, `attributedSubstringForProposedRange`,
+  `firstRectForCharacterRange`, `characterIndexForPoint`,
+  `doCommandBySelector`, `validAttributesForMarkedText`,
+  `acceptsFirstResponder`), installs it as the window content view/first
+  responder, and the rich pump polls its marked-text/commit/cancel/command
+  callbacks into `RichEvent`s. `attributedSubstringForProposedRange` returns
+  `nil`, `firstRectForCharacterRange` uses window/view frame arithmetic rather
+  than full `convertRect:toScreen:`, and consumed key events are not fed
+  through `interpretKeyEvents:`; a live WindowServer/system-IME smoke test is
+  still absent.
+- **WebDriver window/storage**: maximize/fullscreen use real AppKit window and
+  screen frames only when a real window can be opened at CLI start; the
+  bounds snapshot is not a live resizable `NSWindow` (set_window_rect still
+  updates the shell rect record only), and off-main-thread/headless runs keep
+  the 1920x1080 virtual fallback. The WebDriver durable profile partition is
+  opened and synced, but `ShellWebDriverBackend`'s rehydrated `Embed` sessions
+  do not yet bind that partition's storage runtime for page `localStorage`
+  across requests (the shell snapshot still persists URL/document/cookies/etc).
+- **Linux Wayland native smoke**: socket-path planning is deterministic and
+  tested; a native Linux Wayland compositor/window smoke remains
+  platform-gated and cannot run on this macOS host.
+- **Upstream test parity**: Rust `ae-shell` still has 63 more test attributes
+  than Blood (223 vs 160), including live WindowServer smoke tests, host page
+  broker/network/perf/live-window integration tests, and the unported
+  remaining viewport renderer keyframe/underline/backdrop sprite-cache tests.

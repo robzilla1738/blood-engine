@@ -392,6 +392,530 @@ void ae_appkit_post_event(
     );
 }
 
+// ---------------------------------------------------------------------------
+// NSTextInputClient content-view subclass and callback queue
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    unsigned long location;
+    unsigned long length;
+} ae_nsrange;
+
+typedef struct {
+    uint32_t kind;
+    uint64_t selected_location;
+    uint64_t selected_length;
+    uint64_t marked_location;
+    uint64_t marked_length;
+    size_t text_len;
+    uint8_t text[1024];
+    size_t command_len;
+    char command[128];
+} ae_text_input_event;
+
+typedef struct {
+    uint16_t text[512];
+    size_t text_len;
+    uint64_t marked_location;
+    uint64_t marked_length;
+    uint64_t selected_location;
+    uint64_t selected_length;
+    uint8_t has_marked;
+} ae_text_input_state;
+
+static ae_text_input_event ae_ti_queue[32];
+static size_t ae_ti_head = 0;
+static size_t ae_ti_tail = 0;
+static size_t ae_ti_count = 0;
+static ae_text_input_event ae_ti_current;
+static uint8_t ae_ti_has_current = 0;
+static ae_text_input_state ae_ti_state;
+static uint64_t ae_ti_view_class = 0;
+
+static size_t ae_ti_u16_to_u8(const uint16_t *src, size_t len, uint8_t *out, size_t cap) {
+    size_t used = 0;
+    size_t i = 0;
+    while (i < len) {
+        uint32_t cp = src[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len && src[i + 1] >= 0xDC00 && src[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (src[i + 1] - 0xDC00);
+            i += 1;
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
+        }
+        i += 1;
+        uint8_t tmp[4];
+        size_t n = 0;
+        if (cp < 0x80) {
+            tmp[0] = (uint8_t)cp;
+            n = 1;
+        } else if (cp < 0x800) {
+            tmp[0] = (uint8_t)(0xC0 | (cp >> 6));
+            tmp[1] = (uint8_t)(0x80 | (cp & 0x3F));
+            n = 2;
+        } else if (cp < 0x10000) {
+            tmp[0] = (uint8_t)(0xE0 | (cp >> 12));
+            tmp[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+            tmp[2] = (uint8_t)(0x80 | (cp & 0x3F));
+            n = 3;
+        } else {
+            tmp[0] = (uint8_t)(0xF0 | (cp >> 18));
+            tmp[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+            tmp[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+            tmp[3] = (uint8_t)(0x80 | (cp & 0x3F));
+            n = 4;
+        }
+        if (used + n > cap) break;
+        for (size_t j = 0; j < n; j += 1) out[used + j] = tmp[j];
+        used += n;
+    }
+    return used;
+}
+
+static size_t ae_ti_nsstring_utf16(id str, uint16_t *out, size_t cap) {
+    if (!str) return 0;
+    unsigned long len = ((unsigned long (*)(id, SEL))objc_msgSend)(
+        str,
+        sel_registerName("length")
+    );
+    if (len > cap) len = cap;
+    for (unsigned long i = 0; i < len; i += 1) {
+        out[i] = (uint16_t)((unsigned short (*)(id, SEL, unsigned long))objc_msgSend)(
+            str,
+            sel_registerName("characterAtIndex:"),
+            i
+        );
+    }
+    return (size_t)len;
+}
+
+static void ae_ti_push(
+    uint32_t kind,
+    const uint8_t *text,
+    size_t text_len,
+    uint64_t sel_loc,
+    uint64_t sel_len,
+    uint64_t marked_loc,
+    uint64_t marked_len,
+    const char *command
+) {
+    if (ae_ti_count >= 32) {
+        ae_ti_head = (ae_ti_head + 1) % 32;
+        ae_ti_count -= 1;
+    }
+    ae_text_input_event *ev = &ae_ti_queue[ae_ti_tail];
+    ev->kind = kind;
+    ev->selected_location = sel_loc;
+    ev->selected_length = sel_len;
+    ev->marked_location = marked_loc;
+    ev->marked_length = marked_len;
+    if (text_len > sizeof(ev->text)) text_len = sizeof(ev->text);
+    ev->text_len = text_len;
+    for (size_t i = 0; i < text_len; i += 1) ev->text[i] = text[i];
+    ev->command_len = 0;
+    if (command) {
+        size_t clen = 0;
+        while (command[clen] && clen + 1 < sizeof(ev->command)) clen += 1;
+        ev->command_len = clen;
+        for (size_t i = 0; i < clen; i += 1) ev->command[i] = command[i];
+    }
+    ae_ti_tail = (ae_ti_tail + 1) % 32;
+    ae_ti_count += 1;
+}
+
+static void ae_ti_clear_marked(void) {
+    ae_ti_state.has_marked = 0;
+    ae_ti_state.text_len = 0;
+    ae_ti_state.marked_location = 0;
+    ae_ti_state.marked_length = 0;
+}
+
+static void ae_view_insert_text(id self, SEL _cmd, id string, ae_nsrange range) {
+    (void)self;
+    (void)_cmd;
+    (void)range;
+    uint16_t buf[512];
+    size_t n = ae_ti_nsstring_utf16(string, buf, 512);
+    uint8_t utf8[1024];
+    size_t ulen = ae_ti_u16_to_u8(buf, n, utf8, sizeof(utf8));
+    ae_ti_clear_marked();
+    ae_ti_state.selected_location = (uint64_t)n;
+    ae_ti_state.selected_length = 0;
+    ae_ti_push(2, utf8, ulen, ae_ti_state.selected_location, 0, 0, 0, NULL);
+}
+
+static void ae_view_set_marked_text(
+    id self,
+    SEL _cmd,
+    id string,
+    ae_nsrange selected,
+    ae_nsrange replacement
+) {
+    (void)self;
+    (void)_cmd;
+    (void)replacement;
+    uint16_t buf[512];
+    size_t n = ae_ti_nsstring_utf16(string, buf, 512);
+    for (size_t i = 0; i < n; i += 1) ae_ti_state.text[i] = buf[i];
+    ae_ti_state.text_len = n;
+    ae_ti_state.has_marked = n > 0 ? 1 : 0;
+    ae_ti_state.marked_location = 0;
+    ae_ti_state.marked_length = (uint64_t)n;
+    if (selected.location == 0x7fffffffffffffffUL) {
+        selected.location = n;
+        selected.length = 0;
+    }
+    if (selected.location > n) selected.location = n;
+    if (selected.location + selected.length > n) selected.length = n - selected.location;
+    ae_ti_state.selected_location = (uint64_t)selected.location;
+    ae_ti_state.selected_length = (uint64_t)selected.length;
+    if (n == 0) {
+        ae_ti_push(3, NULL, 0, ae_ti_state.selected_location, 0, 0, 0, NULL);
+        return;
+    }
+    uint8_t utf8[1024];
+    size_t ulen = ae_ti_u16_to_u8(buf, n, utf8, sizeof(utf8));
+    ae_ti_push(
+        1,
+        utf8,
+        ulen,
+        ae_ti_state.selected_location,
+        ae_ti_state.selected_length,
+        0,
+        (uint64_t)n,
+        NULL
+    );
+}
+
+static void ae_view_unmark_text(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    ae_ti_clear_marked();
+    ae_ti_state.selected_location = 0;
+    ae_ti_state.selected_length = 0;
+    ae_ti_push(3, NULL, 0, 0, 0, 0, 0, NULL);
+}
+
+static uint8_t ae_view_has_marked_text(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return ae_ti_state.has_marked ? 1 : 0;
+}
+
+static ae_nsrange ae_view_marked_range(id self, SEL _cmd) {
+    ae_nsrange r;
+    (void)self;
+    (void)_cmd;
+    if (!ae_ti_state.has_marked) {
+        r.location = 0x7fffffffffffffffUL;
+        r.length = 0;
+    } else {
+        r.location = ae_ti_state.marked_location;
+        r.length = ae_ti_state.marked_length;
+    }
+    return r;
+}
+
+static ae_nsrange ae_view_selected_range(id self, SEL _cmd) {
+    ae_nsrange r;
+    (void)self;
+    (void)_cmd;
+    r.location = ae_ti_state.selected_location;
+    r.length = ae_ti_state.selected_length;
+    return r;
+}
+
+static id ae_view_attributed_substring(
+    id self,
+    SEL _cmd,
+    ae_nsrange proposed,
+    ae_nsrange *actual
+) {
+    (void)self;
+    (void)_cmd;
+    (void)proposed;
+    if (actual) {
+        actual->location = 0;
+        actual->length = 0;
+    }
+    return (id)0;
+}
+
+static ae_rect ae_view_first_rect(id self, SEL _cmd, ae_nsrange range, ae_nsrange *actual) {
+    (void)_cmd;
+    (void)range;
+    ae_rect out;
+    out.origin.x = 0.0;
+    out.origin.y = 0.0;
+    out.size.width = 1.0;
+    out.size.height = 16.0;
+    if (actual) {
+        actual->location = 0;
+        actual->length = ae_ti_state.marked_length;
+    }
+    id window = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("window"));
+    if (window) {
+        ae_rect win_frame = ((ae_rect (*)(id, SEL))objc_msgSend)(
+            window,
+            sel_registerName("frame")
+        );
+        ae_rect view_frame = ((ae_rect (*)(id, SEL))objc_msgSend)(
+            self,
+            sel_registerName("frame")
+        );
+        out.origin.x = win_frame.origin.x + view_frame.origin.x;
+        out.origin.y = win_frame.origin.y + view_frame.size.height - 16.0;
+    }
+    return out;
+}
+
+static unsigned long ae_view_character_index_for_point(
+    id self,
+    SEL _cmd,
+    ae_point point
+) {
+    (void)self;
+    (void)_cmd;
+    (void)point;
+    return (unsigned long)ae_ti_state.selected_location;
+}
+
+static void ae_view_do_command_by_selector(id self, SEL _cmd, SEL command) {
+    (void)self;
+    (void)_cmd;
+    const char *name = command ? sel_getName(command) : "";
+    uint8_t utf8[1024];
+    size_t ulen = 0;
+    if (name) {
+        size_t n = 0;
+        while (name[n] && n < 512) {
+            uint16_t ch = (uint16_t)(unsigned char)name[n];
+            if (ch < 0x80) {
+                if (ulen + 1 > sizeof(utf8)) break;
+                utf8[ulen] = (uint8_t)ch;
+                ulen += 1;
+            }
+            n += 1;
+        }
+    }
+    ae_ti_push(
+        4,
+        utf8,
+        ulen,
+        ae_ti_state.selected_location,
+        ae_ti_state.selected_length,
+        ae_ti_state.marked_location,
+        ae_ti_state.marked_length,
+        name
+    );
+}
+
+static id ae_view_valid_attributes_for_marked_text(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    Class nsarray = objc_getClass("NSArray");
+    if (!nsarray) return (id)0;
+    return ((id (*)(id, SEL))objc_msgSend)((id)nsarray, sel_registerName("array"));
+}
+
+static uint8_t ae_view_accepts_first_responder(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return 1;
+}
+
+uint64_t ae_appkit_text_input_view_class(void) {
+    if (ae_ti_view_class != 0) return ae_ti_view_class;
+    Class existing = objc_getClass("AeSurfaceView");
+    if (existing != NULL) {
+        ae_ti_view_class = ae_u64_ptr(existing);
+        return ae_ti_view_class;
+    }
+    Class base = objc_getClass("NSView");
+    if (base == NULL) return 0;
+    Class cls = objc_allocateClassPair(base, "AeSurfaceView", 0);
+    if (cls == NULL) return 0;
+    class_addMethod(
+        cls,
+        sel_registerName("insertText:replacementRange:"),
+        (IMP)ae_view_insert_text,
+        "v@:@{_NSRange=QQ}"
+    );
+    class_addMethod(
+        cls,
+        sel_registerName("setMarkedText:selectedRange:replacementRange:"),
+        (IMP)ae_view_set_marked_text,
+        "v@:@{_NSRange=QQ}{_NSRange=QQ}"
+    );
+    class_addMethod(cls, sel_registerName("unmarkText"), (IMP)ae_view_unmark_text, "v@:");
+    class_addMethod(
+        cls,
+        sel_registerName("hasMarkedText"),
+        (IMP)ae_view_has_marked_text,
+        "B@:"
+    );
+    class_addMethod(
+        cls,
+        sel_registerName("markedRange"),
+        (IMP)ae_view_marked_range,
+        "{_NSRange=QQ}@:"
+    );
+    class_addMethod(
+        cls,
+        sel_registerName("selectedRange"),
+        (IMP)ae_view_selected_range,
+        "{_NSRange=QQ}@:"
+    );
+    class_addMethod(
+        cls,
+        sel_registerName("attributedSubstringForProposedRange:actualRange:"),
+        (IMP)ae_view_attributed_substring,
+        "@@:{_NSRange=QQ}^{_NSRange=QQ}"
+    );
+    class_addMethod(
+        cls,
+        sel_registerName("firstRectForCharacterRange:actualRange:"),
+        (IMP)ae_view_first_rect,
+        "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}"
+    );
+    class_addMethod(
+        cls,
+        sel_registerName("characterIndexForPoint:"),
+        (IMP)ae_view_character_index_for_point,
+        "Q@:{CGPoint=dd}"
+    );
+    class_addMethod(
+        cls,
+        sel_registerName("doCommandBySelector:"),
+        (IMP)ae_view_do_command_by_selector,
+        "v@::"
+    );
+    class_addMethod(
+        cls,
+        sel_registerName("validAttributesForMarkedText"),
+        (IMP)ae_view_valid_attributes_for_marked_text,
+        "@@:"
+    );
+    class_addMethod(
+        cls,
+        sel_registerName("acceptsFirstResponder"),
+        (IMP)ae_view_accepts_first_responder,
+        "B@:"
+    );
+    Protocol *protocol = objc_getProtocol("NSTextInputClient");
+    if (protocol != NULL) {
+        class_addProtocol(cls, protocol);
+    }
+    objc_registerClassPair(cls);
+    ae_ti_view_class = ae_u64_ptr(cls);
+    return ae_ti_view_class;
+}
+
+uint64_t ae_appkit_text_input_create_view(double x, double y, double width, double height) {
+    uint64_t class_raw = ae_appkit_text_input_view_class();
+    if (class_raw == 0) return 0;
+    id cls = ae_obj(class_raw);
+    id alloc = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("alloc"));
+    if (!alloc) return 0;
+    ae_rect frame;
+    frame.origin.x = x;
+    frame.origin.y = y;
+    frame.size.width = width;
+    frame.size.height = height;
+    return ae_u64(
+        ((id (*)(id, SEL, ae_rect))objc_msgSend)(
+            alloc,
+            sel_registerName("initWithFrame:"),
+            frame
+        )
+    );
+}
+
+uint32_t ae_appkit_text_input_poll(void) {
+    if (ae_ti_count == 0) {
+        ae_ti_has_current = 0;
+        return 0;
+    }
+    ae_ti_current = ae_ti_queue[ae_ti_head];
+    ae_ti_head = (ae_ti_head + 1) % 32;
+    ae_ti_count -= 1;
+    ae_ti_has_current = 1;
+    return ae_ti_current.kind;
+}
+
+uint64_t ae_appkit_text_input_event_selected_location(void) {
+    return ae_ti_has_current ? ae_ti_current.selected_location : 0;
+}
+
+uint64_t ae_appkit_text_input_event_selected_length(void) {
+    return ae_ti_has_current ? ae_ti_current.selected_length : 0;
+}
+
+uint64_t ae_appkit_text_input_event_marked_location(void) {
+    return ae_ti_has_current ? ae_ti_current.marked_location : 0;
+}
+
+uint64_t ae_appkit_text_input_event_marked_length(void) {
+    return ae_ti_has_current ? ae_ti_current.marked_length : 0;
+}
+
+uint64_t ae_appkit_text_input_event_text_len(void) {
+    return ae_ti_has_current ? (uint64_t)ae_ti_current.text_len : 0;
+}
+
+uint8_t ae_appkit_text_input_event_text_byte(uint64_t index) {
+    if (!ae_ti_has_current || index >= (uint64_t)ae_ti_current.text_len) return 0;
+    return ae_ti_current.text[index];
+}
+
+uint64_t ae_appkit_text_input_event_command_len(void) {
+    return ae_ti_has_current ? (uint64_t)ae_ti_current.command_len : 0;
+}
+
+uint8_t ae_appkit_text_input_event_command_byte(uint64_t index) {
+    if (!ae_ti_has_current || index >= (uint64_t)ae_ti_current.command_len) return 0;
+    return (uint8_t)ae_ti_current.command[index];
+}
+
+uint8_t ae_appkit_text_input_has_marked_text(uint64_t view) {
+    (void)view;
+    return ae_ti_state.has_marked ? 1 : 0;
+}
+
+uint64_t ae_appkit_text_input_marked_location(uint64_t view) {
+    (void)view;
+    return ae_ti_state.has_marked ? ae_ti_state.marked_location : 0;
+}
+
+uint64_t ae_appkit_text_input_marked_length(uint64_t view) {
+    (void)view;
+    return ae_ti_state.has_marked ? ae_ti_state.marked_length : 0;
+}
+
+uint64_t ae_appkit_text_input_selected_location(uint64_t view) {
+    (void)view;
+    return ae_ti_state.selected_location;
+}
+
+uint64_t ae_appkit_text_input_selected_length(uint64_t view) {
+    (void)view;
+    return ae_ti_state.selected_length;
+}
+
+void ae_appkit_text_input_reset(void) {
+    ae_ti_head = 0;
+    ae_ti_tail = 0;
+    ae_ti_count = 0;
+    ae_ti_has_current = 0;
+    ae_ti_state.text_len = 0;
+    ae_ti_state.marked_location = 0;
+    ae_ti_state.marked_length = 0;
+    ae_ti_state.selected_location = 0;
+    ae_ti_state.selected_length = 0;
+    ae_ti_state.has_marked = 0;
+}
+
+
 #else
 
 // Non-Apple builds compile the bridge with the same symbols; the Blood
@@ -506,5 +1030,25 @@ uint64_t ae_appkit_key_event(
 void ae_appkit_post_event(uint64_t a, uint64_t s, uint64_t e, uint8_t st) {
     (void)a; (void)s; (void)e; (void)st;
 }
+
+uint64_t ae_appkit_text_input_view_class(void) { return 0; }
+uint64_t ae_appkit_text_input_create_view(double x, double y, double w, double h) {
+    (void)x; (void)y; (void)w; (void)h; return 0;
+}
+uint32_t ae_appkit_text_input_poll(void) { return 0; }
+uint64_t ae_appkit_text_input_event_selected_location(void) { return 0; }
+uint64_t ae_appkit_text_input_event_selected_length(void) { return 0; }
+uint64_t ae_appkit_text_input_event_marked_location(void) { return 0; }
+uint64_t ae_appkit_text_input_event_marked_length(void) { return 0; }
+uint64_t ae_appkit_text_input_event_text_len(void) { return 0; }
+uint8_t ae_appkit_text_input_event_text_byte(uint64_t i) { (void)i; return 0; }
+uint64_t ae_appkit_text_input_event_command_len(void) { return 0; }
+uint8_t ae_appkit_text_input_event_command_byte(uint64_t i) { (void)i; return 0; }
+uint8_t ae_appkit_text_input_has_marked_text(uint64_t v) { (void)v; return 0; }
+uint64_t ae_appkit_text_input_marked_location(uint64_t v) { (void)v; return 0; }
+uint64_t ae_appkit_text_input_marked_length(uint64_t v) { (void)v; return 0; }
+uint64_t ae_appkit_text_input_selected_location(uint64_t v) { (void)v; return 0; }
+uint64_t ae_appkit_text_input_selected_length(uint64_t v) { (void)v; return 0; }
+void ae_appkit_text_input_reset(void) {}
 
 #endif
