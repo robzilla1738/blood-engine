@@ -283,3 +283,11 @@ ComputedStyle now stores `properties` in typed `PropertyMap`, `specified` in
 `PropertyIdSet`, and `cssom_color_tokens` in `CssomColorTokens` with
 `get_id`/`intern` wrappers; all page/layout/paint/runtime construction and
 access sites were migrated and verified.
+
+## T260 timing/phase trace update
+Measured per-hop fetch timing (Dns/Connect/Tls/Request/Response) added to
+`ae-net.HttpClient` and propagated into `ae-page` phase traces for `render_url`
+(Dns/Connect/Tls spans measured; Request/Response in typed metadata). 10k-deep
+render performance fixed with tolerant layout, cached ancestor bloom, linear DOM
+snapshot sync, and idle animation-frame fast path; r01 and phase_trace HTTP
+tests unskipped and passing.

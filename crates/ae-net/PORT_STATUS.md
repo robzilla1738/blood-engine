@@ -1,7 +1,7 @@
 # ae-net Blood port status (T30b + T76 + T81 + T85 + T89 + T92 + T100 + T102 + T105 + T108 + T114 + T119 + T123 + T127 + T130 + T135 + T151 + T172 + T185 + T190 + T194 + T203 + T215 + T228)
 
 This edition keeps the pre-existing tests passing, retains T76/T81/T85/T89/T92
-coverage, and now runs **489 tests** (489 passed in `blood test crates/ae-net`). T228 closes the `Content-Encoding: br` gap: `HttpClient` advertises `gzip, deflate, br`, decodes Brotli via `ae-codec.decompress_brotli` under the 256 MiB response cap, reports malformed/oversized/unsupported codings as typed `ClientError.ContentDecoding` (gzip/deflate/br), and the raw TLS DoH body decoder now also accepts `br` within the 65,535-byte DNS-message bound (see the T228 section below). T215 closes the T203 residual cache/service polish gaps: RFC 5861 §4 `stale-if-error` fallback on 5xx and network errors, bounded deterministic SWR refresh queue with per-attempt telemetry and `NetworkService.pump` auto-draining, per-entry SHA-256 digests in `index.bin`, and disk persistence/promotion of incomplete partial sets (see the T215 section below). T203 adds the two-tier disk cache, memory byte-budget LRU, deterministic stale-while-revalidate queue, cookie disk persistence, No-Vary-Search disk/partial lookup, and multipart 206 decomposition (see the T203 section below). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
+coverage, and now runs **490 tests** (490 passed in `blood test crates/ae-net`). T260 adds real per-hop fetch timing metadata (`FetchTiming`) and loopback/TLS timing assertions. T228 closes the `Content-Encoding: br` gap: `HttpClient` advertises `gzip, deflate, br`, decodes Brotli via `ae-codec.decompress_brotli` under the 256 MiB response cap, reports malformed/oversized/unsupported codings as typed `ClientError.ContentDecoding` (gzip/deflate/br), and the raw TLS DoH body decoder now also accepts `br` within the 65,535-byte DNS-message bound (see the T228 section below). T215 closes the T203 residual cache/service polish gaps: RFC 5861 §4 `stale-if-error` fallback on 5xx and network errors, bounded deterministic SWR refresh queue with per-attempt telemetry and `NetworkService.pump` auto-draining, per-entry SHA-256 digests in `index.bin`, and disk persistence/promotion of incomplete partial sets (see the T215 section below). T203 adds the two-tier disk cache, memory byte-budget LRU, deterministic stale-while-revalidate queue, cookie disk persistence, No-Vary-Search disk/partial lookup, and multipart 206 decomposition (see the T203 section below). T194 adds the Blood polled `NetworkService`, `H2Pool`, resolver coalescing, shared cookie loader, disk-cache hooks, and 27 service tests. T190 ports the feasible upstream `ae-net` network-core deltas from `80d9660b`: SVCB/HTTPS DNS parsing/candidate ordering/cache, HTTP/2 protocol/window/GOAWAY fixes, H3 SETTINGS validation, HTTP/1.1 64 KiB header lines, MIME groups/PNG minimization, CSP/CORS security fixes, and client H2 upload/1xx/retry/address-interleaving behavior. T185 adds NET-08 network privacy/state parity (disk-persistent cache snapshots, HSTS persistence, No-Vary-Search, code cache, RFC 9110 byte ranges/206 partial cache, Clear-Site-Data enforcement, and the cookie same-site/third-party policy model). T172 adds NET-12 TLS completion/hardening parity (typed certificate error classification, strong-crypto chain checks, CT SCT parsing/verification, CRLite cascading Bloom filters, partition-isolated session/KX-hint store, certificate exceptions/interstitials, ECH config/policy/acceptance, and client-certificate import/resolver selection).
 T151 makes certificate issuer verification the default on every product TLS
 path: `HttpClient.new`, `HttpClient.new_with_system_entropy`, encrypted DNS
 resolver defaults, HTTPS proxy defaults, and default CRL/OCSP revocation
@@ -1860,3 +1860,28 @@ The Rust tree is untouched.
   cookie jars, and `HttpClient.reputation` stores a portable
   `Option<ReputationVerdict>` instead of a function pointer.
 - `blood test crates/ae-net --timeout 180`: 489 passed, 0 failed, 0 skipped.
+
+
+## T260 per-hop fetch timing hooks
+
+- `FetchResponse.timing: FetchTiming` exposes ordered measured
+  `FetchTimingEntry` rows (`Dns`, `Connect`, `Tls`, `Request`,
+  `ResponseHeaders`, `ResponseBody`) recorded from real monotonic clock
+  readings in `HttpClient` (literal/DNS resolution, each TCP connect attempt,
+  TLS/proxy/nested TLS handshakes, HTTP/1.1 request write, response headers/
+  body reads, H2 request/response passes, H3 resolution/TLS). Cache hits and
+  untouched stages produce no entries; durations are recorded per operation
+  with no fabricated spans.
+- Focused coverage: `client fetch timing records real dns connect request and
+  response stages` (loopback HTTP, cache hit empty timing) and the existing
+  TLS loopback fixtures now assert Dns/Connect/Tls/Request/Response timings.
+- **Tests**: `blood test crates/ae-net --timeout 180` -> 490 passed, 0 failed,
+  0 skipped. `blood check` clean. Rust comparison: upstream ae-net at
+  80d9660b has 296 unit/integration tests; Blood retains 490 including
+  pre-existing loopback/security/cache/service coverage.
+- **Exact remaining timing gaps**: HTTP/3 request/response header-vs-body timing
+  is not split because `h3_client_connection_request` performs send and
+  response receive in one call (Dns/Tls are measured); HTTP/2 body timing
+  covers the first-to-complete response interval after headers rather than
+  each DATA frame; timing metadata is per-response (redirect hops accumulate
+  in the final response) and is not persisted to cache entries.

@@ -431,3 +431,12 @@ documents (DOM index growth, layout handle pruning, import/export loops, SVG
 bounds/arena clones, style bloom ancestor walk, static large SVG-only fast path).
 `svg_delta_tests.blood` has 0 skipped; shell-headless 312 passed / 3 skipped
 (golden, phase_trace HTTP, r01 10k) and all 79 SVG tests pass.
+
+## T260 timing and 10k-deep render update
+Measured fetch timing spans wired into phase-trace receipts; `phase_trace
+http_page_records_network_and_render_phases` unskipped/passing. `r01
+deep_10k_documents_render_without_layout_error_or_abort_on_8mib_stack` now runs
+on real 8 MiB stack threads via `std.sys.Thread.Options` and passes (~103 s for
+five cases) after linearizing style/dom-sync/layout hot paths and adding idle
+rAF fast path. Shell-headless now 312 passed / 1 skipped (manual golden helper);
+all SVG, CSSOM, progressive, phase-trace and r01 blocker tests are closed.
