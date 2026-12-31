@@ -442,10 +442,17 @@ priv struct AtlasEntry {
 }
 
 /// Persistent GPU glyph atlas with coverage-byte deduplication.
+///
+/// The backing GPU storage buffer lives behind an explicit `std.hot` handle so
+/// the atlas (and its owning [`GpuRasterCore`]) remains a non-linear affine
+/// value while still reusing the uploaded atlas across glyph passes whenever
+/// no new coverage was interned. Call [`GpuGlyphAtlas.release`] when
+/// deterministic teardown of the cached GPU buffer is required.
 pub struct GpuGlyphAtlas {
     priv cpu_words: Vec<u32>
     priv used_bytes: u64
     priv entries: Vec<AtlasEntry>
+    priv gpu_buffer_handle: Option<u64>
     priv dirty: bool
 }
 
@@ -455,7 +462,16 @@ pub fn GpuGlyphAtlas.new() -> GpuGlyphAtlas {
         cpu_words: Vec.filled<u32>(INITIAL_ATLAS_WORDS, 0)
         used_bytes: 0
         entries: []
+        gpu_buffer_handle: .None
         dirty: true
+    }
+}
+
+/// Whether a persistent GPU backing buffer is currently cached.
+pub fn GpuGlyphAtlas.has_gpu_buffer(atlas: GpuGlyphAtlas) -> bool {
+    match atlas.gpu_buffer_handle {
+        .Some(_) => true
+        .None => false
     }
 }
 
@@ -565,25 +581,71 @@ pub fn GpuGlyphAtlas.intern(
     .Ok(byte_offset)
 }
 
-/// Marks the atlas upload state clean; the glyph pass uploads the packed
-/// backing words for each run so the CPU atlas stays a non-linear affine value.
+/// Uploads dirty atlas words into a persistent storage-read GPU buffer.
+///
+/// A clean atlas with an existing cache returns without allocating or
+/// uploading. Interning a new mask marks the atlas dirty so the next glyph
+/// pass replaces the cached buffer with the grown backing words.
 pub fn GpuGlyphAtlas.sync_buffer(
     mut atlas: GpuGlyphAtlas,
     device: Device,
 ) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
-    let _ = device
+    match atlas.gpu_buffer_handle {
+        .Some(_) => {
+            if !atlas.dirty {
+                return .Ok(())
+            }
+        }
+        .None => {}
+    }
+    let raw: Vec<u8> = Vec.with_capacity(atlas.cpu_words.len() * 4)
+    for index in 0..atlas.cpu_words.len() {
+        raw.push_u32_le(atlas.cpu_words[index])
+    }
+    let buffer = device.create_buffer_with_data(raw.view_of(), BufferUsage.STORAGE_READ)?
+    let previous = atlas.gpu_buffer_handle
+    atlas.gpu_buffer_handle = .None
+    match previous {
+        .Some(handle) => {
+            match std.hot.try_box_into_inner<Buffer>(handle) {
+                .Some(old) => Buffer.release(move old)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let handle = match std.hot.try_box_new<Buffer>(move buffer) {
+        .Ok(value) => value
+        .Err(returned) => {
+            Buffer.release(move returned)
+            return .Err(GpuError.ResourceCreation(
+                "GPU glyph atlas cache handle allocation failed",
+            ))
+        }
+    }
+    atlas.gpu_buffer_handle = .Some(handle)
     atlas.dirty = false
     .Ok(())
 }
 
-/// Releases any GPU resources held by the atlas.
+/// Releases the cached GPU buffer and handle held by the atlas.
 pub fn GpuGlyphAtlas.release(move atlas: GpuGlyphAtlas) needs { MetalFfi, VulkanFfi } {
     let GpuGlyphAtlas {
         cpu_words: _
         used_bytes: _
         entries: _
+        gpu_buffer_handle: gpu_buffer_handle
         dirty: _
     } = move atlas
+    match gpu_buffer_handle {
+        .Some(handle) => {
+            match std.hot.try_box_into_inner<Buffer>(handle) {
+                .Some(buffer) => Buffer.release(move buffer)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
 }
 
 /// Disjoint horizontal coverage span `(x0..x1, y, coverage)`.
@@ -1499,10 +1561,6 @@ pub fn GpuRasterCore.dispatch_glyph_run(
         .None => return .Ok(())
     }
     core.atlas.sync_buffer(core.device)?
-    let atlas_raw: Vec<u8> = Vec.with_capacity(core.atlas.cpu_words.len() * 4)
-    for index in 0..core.atlas.cpu_words.len() {
-        atlas_raw.push_u32_le(core.atlas.cpu_words[index])
-    }
     let eff_clip = match clip {
         .Some(c) => c
         .None => RasterRect {
@@ -1541,20 +1599,40 @@ pub fn GpuRasterCore.dispatch_glyph_run(
     defer Buffer.release(move params_buf)
     let place_buf = core.device.create_buffer_with_data(p_bytes.view_of(), BufferUsage.STORAGE_READ)?
     defer Buffer.release(move place_buf)
-    let atlas_buf = core.device.create_buffer_with_data(atlas_raw.view_of(), BufferUsage.STORAGE_READ)?
-    defer Buffer.release(move atlas_buf)
+    let handle = match core.atlas.gpu_buffer_handle {
+        .Some(value) => value
+        .None => return .Err(validation("GPU glyph atlas missing cached buffer"))
+    }
+    let atlas_buf = match std.hot.try_box_take<Buffer>(handle) {
+        .Some(value) => value
+        .None => return .Err(validation("GPU glyph atlas cached buffer unavailable"))
+    }
     let bindings = [
         BufferBinding { buffer: params_buf, offset: 0, index: 0 },
         BufferBinding { buffer: place_buf, offset: 0, index: 1 },
         BufferBinding { buffer: atlas_buf, offset: 0, index: 2 },
         BufferBinding { buffer: dst, offset: 0, index: 3 },
     ]
-    core.device.execute_compute(ComputeDispatch {
+    let outcome = core.device.execute_compute(ComputeDispatch {
         pipeline: core.glyph_pipeline
         bindings: bindings
         threads: Extent3d.new(pass_region.width(), pass_region.height(), 1)
         threads_per_workgroup: Extent3d.new(WORKGROUP_2D, WORKGROUP_2D, 1)
     })
+    let restore_failed = false
+    match std.hot.try_box_put<Buffer>(handle, move atlas_buf) {
+        .Some(returned) => {
+            Buffer.release(move returned)
+            restore_failed = true
+        }
+        .None => {}
+    }
+    if restore_failed {
+        core.atlas.gpu_buffer_handle = .None
+        core.atlas.dirty = true
+        return .Err(validation("GPU glyph atlas cached buffer could not be restored"))
+    }
+    outcome
 }
 
 /// Dispatches an axis-aligned or repeated GPU image blit.
