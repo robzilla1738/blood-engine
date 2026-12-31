@@ -284,7 +284,9 @@ pub struct Interp {
     pub gc_allocation_debt: u64
     pub gc_threshold: u64
     pub gc_enabled: bool
+    pub gc_stress: bool
     pub gc_in_progress: bool
+    pub native_call_depth: u64
     pub gc_current_frame: Option<CallFrame>
     pub gc_roots: Vec<JsValue>
     pub run_frame_depth: u64
@@ -547,7 +549,9 @@ pub fn Interp.new() -> Result<Interp, VmError> {
         gc_allocation_debt: 0
         gc_threshold: 4096
         gc_enabled: true
+        gc_stress: false
         gc_in_progress: false
+        native_call_depth: 0
         gc_current_frame: .None
         gc_roots: Vec.new<JsValue>()
         run_frame_depth: 0
@@ -2500,7 +2504,21 @@ priv fn Interp.call_value_inner(mut vm: Interp, callee: JsValue, this_val: JsVal
         fail Fail.Throw(vm.make_error("TypeError", "value is not a function"))
     }
     match vm.objects[id.to_u64()].kind {
-        KIND_PROXY => vm.proxy_call(id, this_val, args)?,
+        KIND_PROXY => {
+            vm.native_call_depth += 1
+            let result = vm.proxy_call(id, this_val, args) catch {
+                Fail.Throw(err) => {
+                    vm.native_call_depth -= 1
+                    fail Fail.Throw(err)
+                }
+                Fail.Host(message) => {
+                    vm.native_call_depth -= 1
+                    fail Fail.Host(message)
+                }
+            }
+            vm.native_call_depth -= 1
+            result
+        }
         KIND_NATIVE => {
             let native_id = vm.objects[id.to_u64()].native_id
             vm.call_native(native_id, id, this_val, args)?
@@ -2688,8 +2706,15 @@ pub fn Interp.call_user(
         stop_pc: NO_DST
     }
     vm.clear_suspension()
+    let gc_root_base = vm.gc_roots.len()
+    if is_async_fn {
+        vm.gc_roots.push(.Object(promise_id))
+    }
     let result = vm.run_frame(mut frame) catch {
         Fail.Throw(err) => {
+            if vm.gc_roots.len() >= gc_root_base {
+                vm.gc_roots.truncate(gc_root_base)
+            }
             vm.call_depth -= 1
             vm.current_env = saved_env
             vm.strict_depth = saved_strict
@@ -2700,11 +2725,17 @@ pub fn Interp.call_user(
             fail Fail.Throw(err)
         }
         Fail.Host(message) => {
+            if vm.gc_roots.len() >= gc_root_base {
+                vm.gc_roots.truncate(gc_root_base)
+            }
             vm.call_depth -= 1
             vm.current_env = saved_env
             vm.strict_depth = saved_strict
             fail Fail.Host(message)
         }
+    }
+    if vm.gc_roots.len() >= gc_root_base {
+        vm.gc_roots.truncate(gc_root_base)
     }
     if vm.suspended_kind != 0 {
         let suspended_opt: Option<CallFrame> = vm.suspended_frame.clone()
@@ -3974,6 +4005,22 @@ pub fn Interp.step_frame(mut vm: Interp, mut frame: CallFrame, op: ae.js.bytecod
 }
 
 pub fn Interp.run_frame(mut vm: Interp, mut frame: CallFrame) -> JsValue fails { Fail } {
+    vm.run_frame_depth += 1
+    let result = vm.run_frame_inner(mut frame) catch {
+        Fail.Throw(err) => {
+            vm.run_frame_depth -= 1
+            fail Fail.Throw(err)
+        }
+        Fail.Host(message) => {
+            vm.run_frame_depth -= 1
+            fail Fail.Host(message)
+        }
+    }
+    vm.run_frame_depth -= 1
+    result
+}
+
+priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue fails { Fail } {
     loop {
         if frame.stop_pc != NO_DST && frame.pc == frame.stop_pc {
             vm.suspended_frame = .Some(frame.clone())
@@ -4029,9 +4076,15 @@ pub fn Interp.run_frame(mut vm: Interp, mut frame: CallFrame) -> JsValue fails {
                 continue
             }
         }
+        // Automatic collection is confined to the single active top-level
+        // interpreter frame: no nested run_frame, native callback, or host
+        // builtin frame is on the stack at this safepoint.  All state held by
+        // the active frame is rooted through gc_current_frame.
         if vm.gc_enabled
             && !vm.gc_in_progress
+            && vm.run_frame_depth == 1
             && vm.call_depth <= 1
+            && vm.native_call_depth == 0
             && vm.gc_allocation_debt >= vm.gc_threshold
         {
             let frame_root = frame.clone()
@@ -5180,6 +5233,66 @@ pub fn Interp.display_for_outcome(mut vm: Interp, value: JsValue) -> str fails {
 }
 
 
+priv fn Interp.run_post_eval_tasks(mut vm: Interp) -> () fails { Fail } {
+    match try { vm.drain_microtasks()? } {
+        .Ok(_) => {}
+        .Err(Fail.Throw(_)) => {}
+        .Err(Fail.Host(message)) => fail Fail.Host(message)
+    }
+    match try { vm.run_transport_tasks()? } {
+        .Ok(_) => {}
+        .Err(Fail.Throw(_)) => {}
+        .Err(Fail.Host(message)) => fail Fail.Host(message)
+    }
+    match try { vm.drain_microtasks()? } {
+        .Ok(_) => {}
+        .Err(Fail.Throw(_)) => {}
+        .Err(Fail.Host(message)) => fail Fail.Host(message)
+    }
+    ()
+}
+
+/// Roots an evaluation result while post-eval microtasks/transport callbacks
+/// can run, then materializes the host-facing outcome before dropping the root.
+priv fn Interp.finish_eval_value(mut vm: Interp, value: JsValue) -> Result<EvalOutcome, VmError> {
+    let root_base = vm.gc_roots.len()
+    vm.gc_roots.push(value)
+    let drained = vm.run_post_eval_tasks() catch {
+        Fail.Throw(err) => {
+            if vm.gc_roots.len() >= root_base {
+                vm.gc_roots.truncate(root_base)
+            }
+            return .Err(vm.exception_to_vm(err))
+        }
+        Fail.Host(message) => {
+            if vm.gc_roots.len() >= root_base {
+                vm.gc_roots.truncate(root_base)
+            }
+            return .Err(VmError.Host(message))
+        }
+    }
+    let _ = drained
+    let outcome_value = vm.display_for_outcome(value) catch {
+        Fail.Throw(err) => {
+            if vm.gc_roots.len() >= root_base {
+                vm.gc_roots.truncate(root_base)
+            }
+            return .Err(vm.exception_to_vm(err))
+        }
+        Fail.Host(message) => {
+            if vm.gc_roots.len() >= root_base {
+                vm.gc_roots.truncate(root_base)
+            }
+            return .Err(VmError.Host(message))
+        }
+    }
+    let kind = vm.type_of(value)
+    if vm.gc_roots.len() >= root_base {
+        vm.gc_roots.truncate(root_base)
+    }
+    .Ok(EvalOutcome { value: outcome_value, type_of: kind })
+}
+
 /// Creates a realm with the default configuration, seeded from the host
 /// system-entropy service.
 pub fn Realm.new() -> Result<Realm, VmError> needs { std.sys.Random } {
@@ -5596,27 +5709,7 @@ pub fn Realm.eval(mut r: Realm, source: str) -> Result<EvalOutcome, VmError> {
         Fail.Throw(err) => return .Err(r.interp.exception_to_vm(err))
         Fail.Host(message) => return .Err(VmError.Host(message))
     }
-    match try { r.interp.drain_microtasks()? } {
-        .Ok(_) => {}
-        .Err(Fail.Throw(_)) => {}
-        .Err(Fail.Host(message)) => return .Err(VmError.Host(message))
-    }
-    match try { r.interp.run_transport_tasks()? } {
-        .Ok(_) => {}
-        .Err(Fail.Throw(_)) => {}
-        .Err(Fail.Host(message)) => return .Err(VmError.Host(message))
-    }
-    match try { r.interp.drain_microtasks()? } {
-        .Ok(_) => {}
-        .Err(Fail.Throw(_)) => {}
-        .Err(Fail.Host(message)) => return .Err(VmError.Host(message))
-    }
-    let outcome_value = r.interp.display_for_outcome(value) catch {
-        Fail.Throw(err) => return .Err(r.interp.exception_to_vm(err))
-        Fail.Host(message) => return .Err(VmError.Host(message))
-    }
-    let kind = r.interp.type_of(value)
-    .Ok(EvalOutcome { value: outcome_value, type_of: kind })
+    r.interp.finish_eval_value(value)
 }
 
 /// Evaluates `source` with installed guarded Tier 1 regions and returns the
@@ -5677,36 +5770,28 @@ pub fn Realm.eval_tier1_regions_report(
     r.interp.install_regions(installed, options)
     let program_outcome: Result<JsValue, Fail> = try { r.interp.eval_program(program)? }
     let outcome: Result<EvalOutcome, VmError> = match program_outcome {
-        .Ok(value) => {
-            match try { r.interp.drain_microtasks()? } {
-                .Ok(_) => {}
-                .Err(Fail.Throw(_)) => {}
-                .Err(Fail.Host(message)) => return finish_tier1_error(mut r, VmError.Host(message))
-            }
-            match try { r.interp.run_transport_tasks()? } {
-                .Ok(_) => {}
-                .Err(Fail.Throw(_)) => {}
-                .Err(Fail.Host(message)) => return finish_tier1_error(mut r, VmError.Host(message))
-            }
-            match try { r.interp.drain_microtasks()? } {
-                .Ok(_) => {}
-                .Err(Fail.Throw(_)) => {}
-                .Err(Fail.Host(message)) => return finish_tier1_error(mut r, VmError.Host(message))
-            }
-            let display: Result<str, Fail> = try { r.interp.display_for_outcome(value)? }
-            match display {
-                .Ok(text) => .Ok(EvalOutcome { value: text, type_of: r.interp.type_of(value) })
-                .Err(.Throw(err)) => .Err(r.interp.exception_to_vm(err))
-                .Err(.Host(message)) => .Err(VmError.Host(message))
-            }
+        .Ok(value) => match r.interp.finish_eval_value(value) {
+            .Ok(outcome) => .Ok(outcome)
+            .Err(error) => .Err(error)
         }
         .Err(.Throw(err)) => {
-            match try { r.interp.drain_microtasks()? } {
-                .Ok(_) => {}
-                .Err(Fail.Throw(_)) => {}
-                .Err(Fail.Host(message)) => return finish_tier1_error(mut r, VmError.Host(message))
+            let root_base = r.interp.gc_roots.len()
+            r.interp.gc_roots.push(err)
+            let drained = r.interp.drain_microtasks() catch {
+                Fail.Throw(_) => {}
+                Fail.Host(message) => {
+                    if r.interp.gc_roots.len() >= root_base {
+                        r.interp.gc_roots.truncate(root_base)
+                    }
+                    return finish_tier1_error(mut r, VmError.Host(message))
+                }
             }
-            .Err(r.interp.exception_to_vm(err))
+            let _ = drained
+            let converted = r.interp.exception_to_vm(err)
+            if r.interp.gc_roots.len() >= root_base {
+                r.interp.gc_roots.truncate(root_base)
+            }
+            .Err(converted)
         }
         .Err(.Host(message)) => .Err(VmError.Host(message))
     }
@@ -5766,27 +5851,7 @@ pub fn Realm.eval_page_module(
         .Ok(v) => v,
         .Err(err) => return .Err(err)
     }
-    match try { r.interp.drain_microtasks()? } {
-        .Ok(_) => {}
-        .Err(Fail.Throw(_)) => {}
-        .Err(Fail.Host(message)) => return .Err(VmError.Host(message))
-    }
-    match try { r.interp.run_transport_tasks()? } {
-        .Ok(_) => {}
-        .Err(Fail.Throw(_)) => {}
-        .Err(Fail.Host(message)) => return .Err(VmError.Host(message))
-    }
-    match try { r.interp.drain_microtasks()? } {
-        .Ok(_) => {}
-        .Err(Fail.Throw(_)) => {}
-        .Err(Fail.Host(message)) => return .Err(VmError.Host(message))
-    }
-    let outcome_value = r.interp.display_for_outcome(value) catch {
-        Fail.Throw(err) => return .Err(r.interp.exception_to_vm(err))
-        Fail.Host(message) => return .Err(VmError.Host(message))
-    }
-    let kind = r.interp.type_of(value)
-    .Ok(EvalOutcome { value: outcome_value, type_of: kind })
+    r.interp.finish_eval_value(value)
 }
 
 /// Loads, instantiates, and evaluates the module graph whose entry id is `entry`.
@@ -5797,27 +5862,7 @@ pub fn Realm.eval_modules(mut r: Realm, modules: [(str, str)], entry: str) -> Re
         .Ok(v) => v
         .Err(err) => return .Err(err)
     }
-    match try { r.interp.drain_microtasks()? } {
-        .Ok(_) => {}
-        .Err(Fail.Throw(_)) => {}
-        .Err(Fail.Host(message)) => return .Err(VmError.Host(message))
-    }
-    match try { r.interp.run_transport_tasks()? } {
-        .Ok(_) => {}
-        .Err(Fail.Throw(_)) => {}
-        .Err(Fail.Host(message)) => return .Err(VmError.Host(message))
-    }
-    match try { r.interp.drain_microtasks()? } {
-        .Ok(_) => {}
-        .Err(Fail.Throw(_)) => {}
-        .Err(Fail.Host(message)) => return .Err(VmError.Host(message))
-    }
-    let outcome_value = r.interp.display_for_outcome(value) catch {
-        Fail.Throw(err) => return .Err(r.interp.exception_to_vm(err))
-        Fail.Host(message) => return .Err(VmError.Host(message))
-    }
-    let kind = r.interp.type_of(value)
-    .Ok(EvalOutcome { value: outcome_value, type_of: kind })
+    r.interp.finish_eval_value(value)
 }
 
 /// Runs every timer due at `now_ms`.
@@ -6132,6 +6177,13 @@ pub fn Realm.free_cell_count(r: Realm) -> u64 {
 /// collection still works while automatic collection is disabled.
 pub fn Realm.set_auto_gc(mut r: Realm, enabled: bool) {
     r.interp.gc_enabled = enabled
+}
+
+/// Enables stress collection: every allocation-triggered safepoint asks the
+/// collector to run (threshold 1) instead of waiting for the adaptive budget.
+pub fn Realm.set_gc_stress(mut r: Realm, enabled: bool) {
+    r.interp.gc_stress = enabled
+    r.interp.gc_threshold = if enabled { 1 } else { 4096 }
 }
 
 /// Live out-of-cage resources.
