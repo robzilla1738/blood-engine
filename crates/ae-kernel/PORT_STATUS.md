@@ -384,3 +384,51 @@ Remaining kernel storage gaps after T262:
   PORT_STATUS); the kernel's `StorageProcessClient` still uses one channel per
   child without a concurrent renderer socket thread pool, and `ae-storage-proc`
   binary/peer harness wiring remains absent.
+
+## T277 live descriptor-bearing sends and bulk command routing
+
+- `peer.blood`: `PeerLink.send` now encodes first and automatically seals
+  payloads larger than `MAX_HTML_BYTES` into a read-only sealed shared-memory
+  object announced as `BulkCommand` with the descriptor attached, charging the
+  payload bytes through `BulkLedger.admit` until the answer settles. Added
+  `send_with_fd_accounted`/`send_with_fd` (descriptor-bearing frame + pending
+  route + shared-byte accounting) and `shared_bytes()`.
+- `lib.blood`: `RendererHandle.attach_font_bundle` creates a real read-only
+  sealed shm object holding the `AEFB` bundle and sends `AttachFonts` with its
+  descriptor; `attach_ring` creates the writable named `SHM_HEADER+slot` object
+  and sends `AttachRing` with its descriptor, closing the sender copy after
+  send and keeping the model bytes for `has_ring`/reply acceptance;
+  `send_load_document` sends `LoadDocument` inline when HTML fits
+  `MAX_HTML_BYTES` and otherwise seals `url || html` and sends
+  `LoadDocumentShm` with its descriptor and shared-byte accounting; added
+  `RendererHandle.shared_bytes` and `RendererHandle.close`.
+- `browser.blood`: propagated `ae.ipc.PosixIpcFfi` through the descriptor/page
+  command wrappers (`send_load_document`, `send_page_command`, `attach_ring`,
+  `attach_font_bundle`, `destroy_view`, `close_view`, `cancel_request`,
+  `restart_process`/`open_tab_with_databases` where reached).
+- Tests: Blood `ae-kernel` = **48** active tests (47 prior +
+  `t277_wiring_tests.blood` scripted live peer that checks real descriptor
+  payloads for `AttachFonts`/`AttachRing`/`LoadDocumentShm`) plus the
+  cross-crate `ae-renderer` test that drives a real renderer through
+  `RendererHandle` for descriptors and a large `BulkCommand`. Rust `ae-kernel`
+  at `80d9660b` = **51** test attributes. `blood test crates/ae-kernel` 48/48,
+  `blood check` ok, `blood lint crates/ae-kernel` no warnings/errors (existing
+  advice only).
+
+Remaining kernel gaps after T277:
+- The in-process `run_socket_renderer_worker` still reads plain `recv_v6` and
+  does not adopt descriptor frames or run the full renderer page pipeline;
+  descriptor acceptance is verified against the real renderer package and
+  scripted peers, not the in-process worker.
+- `RendererHandle.attach_ring` closes the kernel's sender object after sending;
+  there is no retained kernel mapping/FrameReady demux to read published ring
+  frames yet.
+- Storage child is still fork-based (no separately built `ae-storage-proc`
+  executable/execve, seccomp/Landlock/Seatbelt self-test, inherited fd-3
+  handshake, or `SCM_RIGHTS` blob-pipe transfer); decoder/GPU-proc OS children,
+  IndexedDB broker OS descriptor handoff, and binary harnesses
+  (`kernel-demo`/`gpu_surface_harness`/`renderer_interrupt`/`storage_process`)
+  remain unported.
+- `BrowserKernel` still lacks full async shared inbox/multi-frame workspace
+  and the kernel hang monitor is exercised through live/scripted peer APIs
+  rather than a host event loop forwarding pending navigations.

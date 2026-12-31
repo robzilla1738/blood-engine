@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 
 #if !defined(_WIN32)
@@ -1010,6 +1011,40 @@ int64_t ae_ipc_fd_write_all(int32_t fd, const uint8_t *data, size_t len) {
     return (int64_t)len;
 }
 
+static struct timeval ae_ipc_timeval_from_ns(int64_t ns) {
+    struct timeval tv;
+    if (ns <= 0) {
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+        return tv;
+    }
+    tv.tv_sec = (time_t)(ns / 1000000000LL);
+    tv.tv_usec = (suseconds_t)((ns % 1000000000LL) / 1000LL);
+    if (tv.tv_sec == 0 && tv.tv_usec == 0) {
+        tv.tv_usec = 1;
+    }
+    return tv;
+}
+
+int32_t ae_ipc_fd_set_timeouts(int32_t fd, int64_t read_ns, int64_t write_ns) {
+    if (fd < 0 || read_ns < 0 || write_ns < 0) {
+        return -EINVAL;
+    }
+    struct timeval rt = ae_ipc_timeval_from_ns(read_ns);
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rt, sizeof(rt)) != 0) {
+        if (errno != EINVAL) {
+            return -errno;
+        }
+    }
+    struct timeval wt = ae_ipc_timeval_from_ns(write_ns);
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wt, sizeof(wt)) != 0) {
+        if (errno != EINVAL) {
+            return -errno;
+        }
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Real OS process supervision (fork/exec, SIGKILL, waitpid)
 // ---------------------------------------------------------------------------
@@ -1260,5 +1295,6 @@ int32_t ae_ipc_shm_seal(uint64_t h, int32_t b) { (void)h; (void)b; return -95; }
 int32_t ae_ipc_shm_seals(uint64_t h) { (void)h; return -95; }
 int32_t ae_ipc_shm_unlink(const uint8_t *n, size_t l) { (void)n; (void)l; return -95; }
 int32_t ae_ipc_shm_close(uint64_t h) { (void)h; return -95; }
+int32_t ae_ipc_fd_set_timeouts(int32_t fd, int64_t r, int64_t w) { (void)fd; (void)r; (void)w; return -95; }
 
 #endif

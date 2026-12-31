@@ -138,3 +138,34 @@ Remaining ae-ipc gaps after T262:
 - `ShmRing`/`ShmObject` pure models remain the default for non-descriptor
   callers; no `SharedSurfaceHandle`/`GpuFenceHandle` OS descriptor ownership,
   bulk payload sealing, or `SO_RCVTIMEO`/`SO_SNDTIMEO` socket options.
+
+## T277 sealed bulk payloads, socket timeouts, and descriptor-owning handles
+
+- `posix_bridge.c`/`posix_shm.blood`: added `ae_ipc_fd_set_timeouts` applying
+  real `SO_RCVTIMEO`/`SO_SNDTIMEO` through `setsockopt`; `KernelChannel.set_deadline`
+  and `RendererChannel.set_deadline` now call it (still validating zero/negative
+  deadlines) after `fd_set_timeouts` on the live socket.
+- Added `OsShmObject.create_readonly(name_seed, payload)` (Linux anonymous
+  `memfd` with `Shrink`/`Grow`/`Write`/`Seal`; macOS `shm_open`+unlink+seal),
+  `seal_bulk_command(payload)` returning a `BulkCommand` announcement plus the
+  sealed object, and `open_bulk_command(fd, bytes)` adopting a received
+  descriptor, checking the announced length, closing the mapping, and decoding
+  one ordinary (non-nested) kernel command.
+- `handles.blood`: added descriptor-owning `SharedSurfaceHandle`
+  (`IoSurfaceId`/`DmaBuf`/`ShmSurface`/`D3d12Shared` metadata, raw fd, close) and
+  `GpuFenceHandle` (`SharedEvent`/`SyncFile`/`ShmTimeline`/`D3d12Fence`) models
+  whose fd variants own a real received/created descriptor and close it through
+  the POSIX bridge; invalid metadata closes a supplied fd fail-closed.
+- Tests: Blood `ae-ipc` = **37** active tests (35 prior + sealed bulk/SCM_RIGHTS
+  test + surface/fence descriptor ownership test) vs Rust `80d9660b` **20**.
+  `blood test crates/ae-ipc` 37/37, `blood check` ok, `blood lint crates/ae-ipc`
+  no warnings/errors (existing advice only); `posix_bridge.c` compiles clean with
+  `clang -std=c11 -Wall -Wextra -Werror`.
+
+Remaining ae-ipc gaps after T277:
+- macOS POSIX shm still cannot grow past its initial mapping on resize.
+- `SharedSurfaceHandle`/`GpuFenceHandle` expose owned raw descriptors and close,
+  but there is no dedicated send/receive helper pairing them with their metadata
+  frame in one call (callers combine metadata codec with `send_raw_with_fd`).
+- Socket timeout setters are exercised for validation/application; blocking
+  `std.sys.Net` channel reads still rely primarily on per-call `*_within`.

@@ -341,6 +341,12 @@ pub fn RendererHandle.shutdown(
     }
 }
 
+/// Closes the renderer endpoint and channel without another protocol round
+/// trip (used after a peer has already shut down or been driven directly).
+pub fn RendererHandle.close(move handle: RendererHandle) needs { std.sys.Net, std.sys.Process } {
+    destroy_renderer(move handle)
+}
+
 /// Sends one page/lifecycle v6 command through the peer link, charging pending
 /// request state and the shared unread-answer budget.
 ///
@@ -350,15 +356,19 @@ pub fn RendererHandle.send_page_command(
     mut handle: RendererHandle,
     move command: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
     now_ns: u64,
-) -> Result<(), KernelError> needs { std.sys.Net } {
+) -> Result<(), KernelError> needs { std.sys.Net, ae.ipc.PosixIpcFfi } {
     handle.peer.send(move command, now_ns)
 }
 
-/// Records that `view` shows `url` under `top_url` and sends `LoadDocument`.
+/// Records that `view` shows `url` under `top_url` and sends `LoadDocument`
+/// inline when the HTML fits [`ae.ipc.schema.MAX_HTML_BYTES`], or the URL and
+/// markup over a read-only sealed shared-memory object announced by
+/// `LoadDocumentShm` with its descriptor attached.
 ///
 /// # Errors
-/// Returns [`KernelError`] when the document exceeds the inline HTML bound or
-/// transport fails.
+/// Returns [`KernelError`] when the document exceeds the bulk bound, shared
+/// memory cannot be created, the renderer's unanswered-bytes budget is full,
+/// or transport fails.
 pub fn RendererHandle.send_load_document(
     mut handle: RendererHandle,
     view: ae.ipc.schema.generated.types.ViewId,
@@ -372,9 +382,53 @@ pub fn RendererHandle.send_load_document(
     scroll_y: i32,
     first_frame: u64,
     now_ns: u64,
-) -> Result<(), KernelError> needs { std.sys.Net } {
+) -> Result<(), KernelError> needs { std.sys.Net, ae.ipc.PosixIpcFfi } {
     if html.len() > ae.ipc.schema.generated.legacy_v5.MAX_HTML_BYTES {
-        return .Err(KernelError.Inbound("document exceeds inline HTML bound"))
+        if html.len() > ae.ipc.schema.MAX_BULK_BYTES
+            || url.len() > std.u32.MAX.to_u64()
+            || html.len() > std.u32.MAX.to_u64() {
+            return .Err(KernelError.Inbound("document exceeds bulk bound"))
+        }
+        let url_bytes = renderer_str_bytes(url)
+        let html_bytes = renderer_str_bytes(html)
+        let payload = Vec.with_capacity<u8>(url_bytes.len() + html_bytes.len())
+        payload.push_bytes(url_bytes.view_of())
+        payload.push_bytes(html_bytes.view_of())
+        let shared_bytes = payload.len()
+        let seed = "ae-doc-${request}"
+        let object = match ae.ipc.OsShmObject.create_readonly(seed, payload.view_of()) {
+            .Ok(value) => value
+            .Err(_) => return .Err(KernelError.Inbound("HTML SHM create failed")),
+        }
+        let raw_fd = match object.raw_fd() {
+            .Ok(fd) => fd
+            .Err(error) => {
+                let _ = object.close()
+                return .Err(KernelError.Ipc(error))
+            }
+        }
+        match handle.documents {
+            .Some(documents) => documents.bind(view.raw(), url, top_url)
+            .None => {}
+        }
+        let outcome = handle.peer.send_with_fd_accounted(
+            ae.ipc.schema.generated.legacy_v5.LegacyKernel.LoadDocumentShm {
+                view: view
+                nav: nav
+                task: task
+                request: request
+                url_bytes: url_bytes.len().to_u32()
+                html_bytes: html_bytes.len().to_u32()
+                scroll_x: scroll_x
+                scroll_y: scroll_y
+                first_frame: first_frame
+            },
+            raw_fd,
+            shared_bytes,
+            now_ns,
+        )
+        let _ = object.close()
+        return outcome
     }
     match handle.documents {
         .Some(documents) => documents.bind(view.raw(), url, top_url)
@@ -505,7 +559,11 @@ pub fn RendererHandle.attach_ring(
     height: u32,
     timeout: std.time.Duration,
     now_ns: u64,
-) -> Result<bool, KernelError> needs { std.sys.Net, std.sys.Clock } {
+) -> Result<bool, KernelError> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    ae.ipc.PosixIpcFfi,
+} {
     let stride = width.saturating_mul(4)
     let raw_bytes = stride.to_u64().saturating_mul(height.to_u64())
     let bytes = if raw_bytes > std.u32.MAX.to_u64() { std.u32.MAX } else { raw_bytes.to_u32() }
@@ -518,14 +576,31 @@ pub fn RendererHandle.attach_ring(
         }
         .None => {}
     }
-    handle.peer.send(
+    let capacity = ae.ipc.SHM_HEADER_BYTES.saturating_add(bytes.to_u64())
+    let seed = "ae-ring-${view.raw()}-${handle.process_id.raw()}"
+    let object = match ae.ipc.OsShmObject.create(seed, capacity) {
+        .Ok(value) => value
+        .Err(_) => return .Err(KernelError.Inbound("ring create failed")),
+    }
+    let raw_fd = match object.raw_fd() {
+        .Ok(fd) => fd
+        .Err(error) => {
+            let _ = object.close()
+            return .Err(KernelError.Ipc(error))
+        }
+    }
+    let name = object.name()
+    let sent = handle.peer.send_with_fd(
         ae.ipc.schema.generated.legacy_v5.LegacyKernel.AttachRing {
             view: view
-            name: "ae-ring-k"
+            name: name
             bytes: bytes
         },
+        raw_fd,
         now_ns,
-    )?
+    )
+    let _ = object.close()
+    sent?
     let reply = handle.peer.take_within_for_view(view, timeout, now_ns)?
     match reply {
         .Some(ae.ipc.schema.generated.legacy_v5.LegacyRenderer.RingAttached { .. }) => {
@@ -549,28 +624,44 @@ pub fn RendererHandle.has_ring(handle: RendererHandle, view: ae.ipc.schema.gener
     handle.rings.contains(view.raw())
 }
 
-/// Sends a host-brokered `AEFB` font bundle descriptor announcement.
+/// Sends a host-brokered `AEFB` font bundle over a read-only sealed
+/// shared-memory object announced by `AttachFonts` with its descriptor
+/// attached.
 ///
 /// # Errors
-/// Returns [`KernelError`] when the bundle exceeds the font SHM bound or
-/// transport fails.
+/// Returns [`KernelError`] when the bundle exceeds the font SHM bound, shared
+/// memory cannot be created, or transport fails.
 pub fn RendererHandle.attach_font_bundle(
     mut handle: RendererHandle,
     bundle: [u8],
     now_ns: u64,
-) -> Result<(), KernelError> needs { std.sys.Net } {
+) -> Result<(), KernelError> needs { std.sys.Net, ae.ipc.PosixIpcFfi } {
     if bundle.len() > ae.ipc.schema.generated.legacy_v5.MAX_FONT_SHM_BYTES {
         return .Err(KernelError.Inbound("font bundle exceeds 64 MiB"))
     }
     if bundle.len() > std.u32.MAX.to_u64() {
         return .Err(KernelError.Inbound("font bundle overflow"))
     }
-    handle.peer.send(
+    let object = match ae.ipc.OsShmObject.create_readonly("ae-fonts", bundle) {
+        .Ok(value) => value
+        .Err(_) => return .Err(KernelError.Inbound("font SHM create failed")),
+    }
+    let raw_fd = match object.raw_fd() {
+        .Ok(fd) => fd
+        .Err(error) => {
+            let _ = object.close()
+            return .Err(KernelError.Ipc(error))
+        }
+    }
+    let outcome = handle.peer.send_with_fd(
         ae.ipc.schema.generated.legacy_v5.LegacyKernel.AttachFonts {
             bytes: bundle.len().to_u32()
         },
+        raw_fd,
         now_ns,
     )
+    let _ = object.close()
+    outcome
 }
 
 /// Drops a view's document generation while keeping its frame ring mapped.
@@ -580,7 +671,7 @@ pub fn RendererHandle.attach_font_bundle(
 pub fn RendererHandle.destroy_view(
     mut handle: RendererHandle,
     view: ae.ipc.schema.generated.types.ViewId,
-) -> Result<(), KernelError> needs { std.sys.Net } {
+) -> Result<(), KernelError> needs { std.sys.Net, ae.ipc.PosixIpcFfi } {
     match handle.documents {
         .Some(documents) => documents.unbind(view.raw())
         .None => {}
@@ -601,7 +692,7 @@ pub fn RendererHandle.destroy_view(
 pub fn RendererHandle.close_view(
     mut handle: RendererHandle,
     view: ae.ipc.schema.generated.types.ViewId,
-) -> Result<(), KernelError> needs { std.sys.Net } {
+) -> Result<(), KernelError> needs { std.sys.Net, ae.ipc.PosixIpcFfi } {
     let _ = handle.rings.shift_remove(view.raw())
     match handle.documents {
         .Some(documents) => documents.unbind(view.raw())
@@ -667,7 +758,7 @@ pub fn RendererHandle.cancel_request(
     mut handle: RendererHandle,
     request: u64,
     now_ns: u64,
-) -> Result<bool, KernelError> needs { std.sys.Net } {
+) -> Result<bool, KernelError> needs { std.sys.Net, ae.ipc.PosixIpcFfi } {
     handle.peer.cancel_request(request, now_ns)
 }
 
@@ -678,7 +769,7 @@ pub fn RendererHandle.cancel_request(
 pub fn RendererHandle.cancel_task(
     mut handle: RendererHandle,
     task: ae.ipc.schema.generated.types.TaskId,
-) -> Result<(), KernelError> needs { std.sys.Net } {
+) -> Result<(), KernelError> needs { std.sys.Net, ae.ipc.PosixIpcFfi } {
     handle.peer.cancel_task(task)
 }
 
@@ -695,6 +786,12 @@ pub fn RendererHandle.set_queued_budget(mut handle: RendererHandle, bytes: u64) 
 /// Bytes charged for unread answers.
 pub fn RendererHandle.queued_bytes(handle: RendererHandle) -> u64 {
     handle.peer.queued_bytes()
+}
+
+/// Bytes of unanswered commands currently charged to the renderer's shared
+/// memory budget.
+pub fn RendererHandle.shared_bytes(handle: RendererHandle) -> u64 {
+    handle.peer.shared_bytes()
 }
 
 /// Unread answers currently queued.
