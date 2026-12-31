@@ -163,3 +163,36 @@ Ported the remaining AppKit window surface and rich pump surfaces from Rust
   marked-text callbacks (the rich composer/dead-key path is wired live); no
   live WindowServer smoke test is committed; Metal/CAMetalLayer zero-copy
   presentation remains out of scope as upstream.
+
+
+## T263 upstream deltas (80d9660b)
+
+- **`NSTextInputClient` protocol bridge**: `appkit_bridge.c` now registers an
+  `AeSurfaceView` `NSView` subclass conforming to `NSTextInputClient` with
+  safe monomorphic C IMPs for `insertText:replacementRange:`,
+  `setMarkedText:selectedRange:replacementRange:`, `unmarkText`,
+  `hasMarkedText`, `markedRange`, `selectedRange`,
+  `attributedSubstringForProposedRange:actualRange:`,
+  `firstRectForCharacterRange:actualRange:`, `characterIndexForPoint:`,
+  `doCommandBySelector:`, `validAttributesForMarkedText`, and
+  `acceptsFirstResponder`. It maintains marked text/selection state plus a
+  bounded callback queue exposed through the `AppKitFfi` service
+  (`text_input_*` symbols, with non-Apple stubs). `platform.blood` installs
+  the subclass as the window content view and first responder, resets the
+  queue on open/release, and the rich pump drains marked-text preedit/commit/
+  cancel and command-selector callbacks into `RichEvent`s (mapping common
+  command selectors such as `insertNewline:`/`deleteBackward:` back to key
+  events). Added pure `TextInputClientState`/`TextInputRange`/
+  `TextInputClause` models for marked text, clamped selection, clause ranges,
+  and commit/unmark transitions.
+- **Tests**: added 2 tests (text-input marked/selection/clause state and
+  command-selector mapping). Blood `ae-appkit` now has **19** active tests, all
+  passing (Rust reference remains 15 test attributes). `blood lint
+  crates/ae-shell crates/ae-appkit` exits 0 with zero warnings.
+- **Remaining**: no live WindowServer/system-IME smoke test is committed;
+  `attributedSubstringForProposedRange` returns `nil` and
+  `firstRectForCharacterRange` approximates from window/view frames; consumed
+  key events are not routed through `interpretKeyEvents:`, so OS input methods
+  only receive marked-text callbacks when AppKit forwards the event to the
+  first responder. `Window.frame`/`screen_frame`/`visible_screen_frame` were
+  added for real AppKit bounds consumption by the shell WebDriver.
