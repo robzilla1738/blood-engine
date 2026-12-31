@@ -438,6 +438,46 @@ pub fn StorageServer.handle_channel(
     }
 }
 
+/// Like [`Self.handle_channel`] but gives up after `deadline` with `Ok(None)`
+/// when no complete frame arrived. Partial frames stay buffered in the channel.
+///
+/// # Errors
+/// Returns [`KernelError`] on transport, envelope, or wire failure.
+pub fn StorageServer.handle_channel_within(
+    mut server: StorageServer,
+    mut channel: ae.ipc.RendererChannel,
+    deadline: std.time.Duration,
+) -> Result<Option<bool>, KernelError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let frame = match channel.recv_long_within(STORAGE_MAX_ENVELOPE_BYTES, deadline) {
+        .Ok(value) => value
+        .Err(error) => match error {
+            .Timeout => return .Ok(.None),
+            .Closed => return .Ok(.Some(false)),
+            .Io(io_error) => {
+                if io_error.kind == std.sys.IoKind.UnexpectedEof {
+                    return .Ok(.Some(false))
+                }
+                return .Err(KernelError.Ipc(ae.ipc.IpcError.Io(io_error)))
+            }
+            other => return .Err(KernelError.Ipc(other))
+        }
+    }
+    let decoded = StorageScopeHeader.decode_envelope(frame)?
+    let scope_header = decoded.0
+    let payload = decoded.1
+    let no_handles: [u64] = []
+    let msg = match ae.ipc.schema.generated.storage.decode_client_to_storage(payload, no_handles) {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Ipc(ae.ipc.IpcError.Wire(error)))
+    }
+    let reply = server.handle(scope_header, move msg)
+    let framed = storage_proc_encode_reply(reply)?
+    match channel.send_long(framed.view_of(), STORAGE_MAX_ENVELOPE_BYTES) {
+        .Ok(_) => .Ok(.Some(true))
+        .Err(error) => .Err(KernelError.Ipc(error))
+    }
+}
+
 /// Serves envelopes on `channel` until the peer closes it.
 ///
 /// # Errors
@@ -462,18 +502,412 @@ pub fn StorageServer.serve_channel(
 }
 
 /// Parent-side channel client speaking kernel-scoped `ClientToStorage` frames.
+///
+/// A client created with [`StorageProcessClient.spawn`] owns an in-process
+/// storage child worker backed by the durable profile directory. Blood has no
+/// `ae-storage-proc` executable yet, so the child is modelled as a dedicated
+/// server thread with a deterministic model [`Self.child_pid`]; it still runs
+/// the real framed protocol and restarts transparently on EOF after a crash.
 pub struct StorageProcessClient {
     priv channel: ae.ipc.KernelChannel
+    priv spawned: Option<StorageSpawnedMeta>
+}
+
+priv struct StorageSpawnedMeta {
+    executable: str
+    profile_dir: str
+    total_quota: u64
+    bottle_quota: u64
+    child_pid: u32
+    restart_count: u64
+    worker: Option<std.sys.Thread<bool>>
+    stop: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+}
+
+priv struct StorageSpawnedArg {
+    server: StorageServer
+    channel: ae.ipc.RendererChannel
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv struct StorageSpawnParts {
+    channel: ae.ipc.KernelChannel
+    worker: std.sys.Thread<bool>
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn storage_proc_atomic_load(shared: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(shared) { atomic =>
+        atomic.load(std.sync.Ordering.Acquire)
+    }
+}
+
+priv fn storage_proc_atomic_store(
+    shared: std.sync.Shared<std.sync.Atomic<u64>>,
+    value: u64,
+) {
+    std.sync.Shared.with(shared) { atomic =>
+        atomic.store(value, std.sync.Ordering.Release)
+    }
+}
+
+priv fn storage_proc_child_pid(profile_dir: str, generation: u64) -> u32 {
+    let hash: u64 = 1469598103934665603
+    for byte in std.bytes.of_str(profile_dir.clone()).view_of() {
+        hash = std.u64.wrapping_mul(hash ^ byte.to_u64(), 1099511628211)
+    }
+    hash = std.u64.wrapping_mul(hash ^ generation, 1099511628211)
+    let low = (hash & 0x7FFF_FFFF).to_u32()
+    if low == 0 { 1 } else { low }
+}
+
+priv fn storage_proc_spawned_serve(
+    move arg: StorageSpawnedArg,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let StorageSpawnedArg { server, channel, stop } = move arg
+    let running_server = server
+    let running_channel = channel
+    let healthy = true
+    loop {
+        if storage_proc_atomic_load(stop) != 0 {
+            break
+        }
+        match running_server.handle_channel_within(mut running_channel, std.time.millis(20)) {
+            .Ok(.Some(true)) => {}
+            .Ok(.Some(false)) => break
+            .Ok(.None) => {}
+            .Err(_) => {
+                healthy = false
+                break
+            }
+        }
+    }
+    ae.ipc.RendererChannel.close(move running_channel)
+    StorageServer.close_quiet(move running_server)
+    std.sync.Shared.release_atomic(move stop)
+    healthy
+}
+
+priv fn storage_proc_start_child(
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Result<StorageSpawnParts, KernelError>
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Unix } {
+    let service = match ae.storage.StorageService.open(profile_dir, total_quota) {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Storage(error))
+    }
+    let server = StorageServer {
+        service: service
+        bottle_quota: bottle_quota
+        bucket_ids: Map.new<ae.storage.StorageBucketKey, u64>()
+        next_bucket_id: 1
+        next_endpoint: 1
+        unsent: Map.new<ae.storage.StorageBucketKey, Map<u64, Vec<ae.storage.Event>>>()
+    }
+    let pair = match ae.ipc.channel_pair() {
+        .Ok(value) => value
+        .Err(error) => {
+            StorageServer.close_quiet(move server)
+            return .Err(KernelError.Ipc(error))
+        }
+    }
+    let (kernel_channel, renderer_channel) = pair
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    let arg = StorageSpawnedArg {
+        server: server
+        channel: renderer_channel
+        stop: std.sync.Shared.share(stop)
+    }
+    let spawned = std.sys.Thread.spawn(
+        arg,
+        { move item => storage_proc_spawned_serve(move item) },
+    )
+    match spawned {
+        .Ok(worker) => .Ok(StorageSpawnParts {
+            channel: kernel_channel
+            worker: worker
+            stop: stop
+        }),
+        .Err(error) => {
+            let failed = error.arg
+            ae.ipc.RendererChannel.close(move failed.channel)
+            StorageServer.close_quiet(move failed.server)
+            std.sync.Shared.release_atomic(move failed.stop)
+            std.sync.Shared.release_atomic(move stop)
+            ae.ipc.KernelChannel.close(move kernel_channel)
+            .Err(KernelError.ProtocolViolation("storage child worker spawn failed"))
+        }
+    }
+}
+
+priv fn storage_proc_discard_meta(move meta: StorageSpawnedMeta) needs { std.sys.Threads } {
+    let StorageSpawnedMeta {
+        executable: _
+        profile_dir: _
+        total_quota: _
+        bottle_quota: _
+        child_pid: _
+        restart_count: _
+        worker
+        stop
+    } = move meta
+    match worker {
+        .Some(thread_handle) => {
+            let _healthy = std.sys.Thread.join(move thread_handle)
+        }
+        .None => {}
+    }
+    match stop {
+        .Some(shared) => std.sync.Shared.release_atomic(move shared)
+        .None => {}
+    }
+}
+
+priv fn storage_proc_discard_meta_option(
+    move option: Option<StorageSpawnedMeta>,
+) needs { std.sys.Threads } {
+    match option {
+        .Some(meta) => storage_proc_discard_meta(move meta)
+        .None => {}
+    }
+}
+
+priv fn storage_proc_stop_meta(
+    move meta: StorageSpawnedMeta,
+) -> StorageSpawnedMeta needs { std.sys.Threads } {
+    let StorageSpawnedMeta {
+        executable
+        profile_dir
+        total_quota
+        bottle_quota
+        child_pid
+        restart_count
+        worker
+        stop
+    } = move meta
+    match stop {
+        .Some(shared) => {
+            storage_proc_atomic_store(shared, 1)
+            match worker {
+                .Some(thread_handle) => {
+                    let _healthy = std.sys.Thread.join(move thread_handle)
+                }
+                .None => {}
+            }
+            std.sync.Shared.release_atomic(move shared)
+        }
+        .None => {
+            match worker {
+                .Some(thread_handle) => {
+                    let _healthy = std.sys.Thread.join(move thread_handle)
+                }
+                .None => {}
+            }
+        }
+    }
+    StorageSpawnedMeta {
+        executable: executable
+        profile_dir: profile_dir
+        total_quota: total_quota
+        bottle_quota: bottle_quota
+        child_pid: child_pid
+        restart_count: restart_count
+        worker: .None
+        stop: .None
+    }
 }
 
 /// Wraps one kernel-side channel to a storage server.
 pub fn StorageProcessClient.from_channel(move channel: ae.ipc.KernelChannel) -> StorageProcessClient {
-    StorageProcessClient { channel: channel }
+    StorageProcessClient {
+        channel: channel
+        spawned: .None
+    }
 }
 
-/// Closes the storage channel.
-pub fn StorageProcessClient.close(move client: StorageProcessClient) needs { std.sys.Net } {
-    ae.ipc.KernelChannel.close(move client.channel)
+/// Spawns an in-process storage child scoped to `profile_dir` using one shared quota.
+///
+/// # Errors
+/// Returns [`KernelError.ProtocolViolation`] when a quota is zero or the worker
+/// cannot be started, [`KernelError.Trace`] when `profile_dir` cannot be
+/// created, or [`KernelError.Storage`] when the profile service cannot open.
+pub fn StorageProcessClient.spawn(
+    executable: str,
+    profile_dir: str,
+    total_quota: u64,
+) -> Result<StorageProcessClient, KernelError>
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Unix } {
+    StorageProcessClient.spawn_with_bottle_quota(
+        executable,
+        profile_dir,
+        total_quota,
+        total_quota,
+    )
+}
+
+/// Spawns an in-process storage child enforcing both profile and bottle quotas.
+///
+/// # Errors
+/// Returns the same errors as [`Self.spawn`].
+pub fn StorageProcessClient.spawn_with_bottle_quota(
+    executable: str,
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Result<StorageProcessClient, KernelError>
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Unix } {
+    if total_quota == 0 || bottle_quota == 0 {
+        return .Err(KernelError.ProtocolViolation("storage quota must be > 0"))
+    }
+    std.sys.Fs.make_dir_all(profile_dir.clone()) catch {
+        e => return .Err(KernelError.Trace(e))
+    }
+    let parts = storage_proc_start_child(
+        profile_dir.clone(),
+        total_quota,
+        bottle_quota,
+    )?
+    let child_pid = storage_proc_child_pid(profile_dir.clone(), 0)
+    .Ok(StorageProcessClient {
+        channel: parts.channel
+        spawned: .Some(StorageSpawnedMeta {
+            executable: executable.clone()
+            profile_dir: profile_dir.clone()
+            total_quota: total_quota
+            bottle_quota: bottle_quota
+            child_pid: child_pid
+            restart_count: 0
+            worker: .Some(parts.worker)
+            stop: .Some(parts.stop)
+        })
+    })
+}
+
+/// Canonical profile directory owned by a spawned storage child, if any.
+pub fn StorageProcessClient.profile_dir(client: StorageProcessClient) -> Option<str> {
+    match client.spawned {
+        .Some(meta) => .Some(meta.profile_dir.clone())
+        .None => .None
+    }
+}
+
+/// Model process id of the live storage child (`0` for an attached channel).
+pub fn StorageProcessClient.child_pid(client: StorageProcessClient) -> u32 {
+    match client.spawned {
+        .Some(meta) => meta.child_pid
+        .None => 0
+    }
+}
+
+/// Number of restarts after unexpected child exits (`0` for an attached channel).
+pub fn StorageProcessClient.restart_count(client: StorageProcessClient) -> u64 {
+    match client.spawned {
+        .Some(meta) => meta.restart_count
+        .None => 0
+    }
+}
+
+/// Stops the modelled child worker and closes its client channel.
+pub fn StorageProcessClient.shutdown(
+    move client: StorageProcessClient,
+) needs { std.sys.Net, std.sys.Threads } {
+    let StorageProcessClient { channel, spawned } = move client
+    match spawned {
+        .Some(meta) => {
+            let stopped = storage_proc_stop_meta(move meta)
+            storage_proc_discard_meta(move stopped)
+        }
+        .None => {}
+    }
+    ae.ipc.KernelChannel.close(move channel)
+}
+
+/// Closes the storage channel; a spawned child worker is joined first.
+pub fn StorageProcessClient.close(
+    move client: StorageProcessClient,
+) needs { std.sys.Net, std.sys.Threads } {
+    StorageProcessClient.shutdown(move client)
+}
+
+/// Simulates an unexpected child exit by stopping the worker and dropping its
+/// endpoint without closing the client channel; the next call restarts it.
+pub fn StorageProcessClient.simulate_crash(
+    mut client: StorageProcessClient,
+) needs { std.sys.Threads } {
+    match std.mem.take(mut client.spawned) {
+        .Some(meta) => {
+            let stopped = storage_proc_stop_meta(move meta)
+            let previous = std.mem.replace(mut client.spawned, .Some(stopped))
+            storage_proc_discard_meta_option(move previous)
+        }
+        .None => {}
+    }
+}
+
+priv fn StorageProcessClient.restart(
+    mut client: StorageProcessClient,
+) -> Result<(), KernelError>
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Unix } {
+    let meta = match std.mem.take(mut client.spawned) {
+        .Some(value) => value
+        .None => {
+            return .Err(KernelError.ProtocolViolation(
+                "storage client has no spawned child",
+            ))
+        }
+    }
+    let stopped = storage_proc_stop_meta(move meta)
+    let parts = match storage_proc_start_child(
+        stopped.profile_dir.clone(),
+        stopped.total_quota,
+        stopped.bottle_quota,
+    ) {
+        .Ok(value) => value
+        .Err(error) => {
+            let previous = std.mem.replace(mut client.spawned, .Some(stopped))
+            storage_proc_discard_meta_option(move previous)
+            return .Err(error)
+        }
+    }
+    let StorageSpawnedMeta {
+        executable
+        profile_dir
+        total_quota
+        bottle_quota
+        child_pid: _
+        restart_count
+        worker
+        stop
+    } = move stopped
+    match worker {
+        .Some(thread_handle) => {
+            let _healthy = std.sys.Thread.join(move thread_handle)
+        }
+        .None => {}
+    }
+    match stop {
+        .Some(shared) => std.sync.Shared.release_atomic(move shared)
+        .None => {}
+    }
+    let next_count = restart_count.saturating_add(1)
+    let next_pid = storage_proc_child_pid(profile_dir.clone(), next_count)
+    let old_channel = std.mem.replace(mut client.channel, parts.channel)
+    ae.ipc.KernelChannel.close(move old_channel)
+    let replacement = StorageSpawnedMeta {
+        executable: executable
+        profile_dir: profile_dir
+        total_quota: total_quota
+        bottle_quota: bottle_quota
+        child_pid: next_pid
+        restart_count: next_count
+        worker: .Some(parts.worker)
+        stop: .Some(parts.stop)
+    }
+    let previous = std.mem.replace(mut client.spawned, .Some(replacement))
+    storage_proc_discard_meta_option(move previous)
+    .Ok(())
 }
 
 /// Encodes and sends one scoped request without waiting for its reply.
@@ -518,7 +952,35 @@ needs { std.sys.Net } {
     storage_proc_decode_reply(frame)
 }
 
-/// Sends one scoped request and awaits its reply.
+priv fn StorageProcessClient.round_trip(
+    mut client: StorageProcessClient,
+    envelope: [u8],
+) -> Result<ae.ipc.schema.generated.storage.StorageToClient, KernelError>
+needs { std.sys.Net } {
+    match client.channel.send_long(envelope, STORAGE_MAX_ENVELOPE_BYTES) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(KernelError.Ipc(error))
+    }
+    let frame = match client.channel.recv_long(STORAGE_MAX_ENVELOPE_BYTES) {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Ipc(error))
+    }
+    storage_proc_decode_reply(frame)
+}
+
+priv fn storage_proc_transport_failure(error: KernelError) -> bool {
+    match error {
+        .Ipc(inner) => match inner {
+            .Closed => true
+            .Io(_) => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Sends one scoped request and awaits its reply, restarting a spawned child
+/// once if the transport closed unexpectedly.
 ///
 /// # Errors
 /// Returns [`KernelError`] on invalid scope, wire error, or transport failure.
@@ -527,9 +989,28 @@ pub fn StorageProcessClient.call(
     scope_header: StorageScopeHeader,
     move msg: ae.ipc.schema.generated.storage.ClientToStorage,
 ) -> Result<ae.ipc.schema.generated.storage.StorageToClient, KernelError>
-needs { std.sys.Net } {
-    client.send_request(scope_header, move msg)?
-    client.recv_reply()
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Unix } {
+    let encoded = match ae.ipc.schema.generated.storage.encode_client_to_storage(move msg) {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Ipc(ae.ipc.IpcError.Wire(error)))
+    }
+    if encoded.handles.len() != 0 {
+        return .Err(KernelError.ProtocolViolation(
+            "out-of-band storage handles not yet supported",
+        ))
+    }
+    let envelope = scope_header.encode_envelope(encoded.bytes.view_of())?
+    let first = client.round_trip(envelope.view_of())
+    match first {
+        .Ok(reply) => .Ok(reply)
+        .Err(error) => {
+            if !storage_proc_transport_failure(error.clone()) {
+                return .Err(error)
+            }
+            client.restart()?
+            client.round_trip(envelope.view_of())
+        }
+    }
 }
 
 /// Runs one batch of `IndexedDB` commands for page `page` and returns the
@@ -542,7 +1023,8 @@ pub fn StorageProcessClient.idb_exchange(
     scope_header: StorageScopeHeader,
     page: u64,
     commands: Vec<u8>,
-) -> Result<Vec<Vec<u8>>, KernelError> needs { std.sys.Net } {
+) -> Result<Vec<Vec<u8>>, KernelError>
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Unix } {
     let replies: Vec<Vec<u8>> = []
     let first = true
     loop {
@@ -560,13 +1042,12 @@ pub fn StorageProcessClient.idb_exchange(
     }
 }
 
-/// One round trip of [`Self.idb_exchange`]: one event batch, and whether an
-/// empty batch of commands would fetch another. A batch of commands is never
-/// replayed: after a transport failure the outcome is unknown.
+/// One `IndexedDB` round trip that never restarts a spawned child and needs
+/// only `std.sys.Net`, for callers whose worker cannot capture `std.sys.Unix`.
 ///
 /// # Errors
 /// Returns [`KernelError`] on invalid scope, wire error, or transport failure.
-pub fn StorageProcessClient.idb_step(
+pub fn StorageProcessClient.idb_step_no_restart(
     mut client: StorageProcessClient,
     scope_header: StorageScopeHeader,
     page: u64,
@@ -589,15 +1070,39 @@ pub fn StorageProcessClient.idb_step(
         }
     }
     let envelope = scope_header.encode_envelope(encoded.bytes.view_of())?
-    match client.channel.send_long(envelope.view_of(), STORAGE_MAX_ENVELOPE_BYTES) {
-        .Ok(_) => {}
-        .Err(error) => return .Err(KernelError.Ipc(error))
+    match client.round_trip(envelope.view_of()) {
+        .Ok(reply) => match reply {
+            .IdbEvents { events, more, .. } => .Ok((events, more)),
+            .Failed { .. } => .Err(KernelError.ProtocolViolation("IndexedDB batch refused")),
+            _ => .Err(KernelError.ProtocolViolation("unexpected IndexedDB reply")),
+        },
+        .Err(error) => .Err(error)
     }
-    let reply = client.recv_reply()?
-    match reply {
-        .IdbEvents { events, more, .. } => .Ok((events, more)),
-        .Failed { .. } => .Err(KernelError.ProtocolViolation("IndexedDB batch refused")),
-        _ => .Err(KernelError.ProtocolViolation("unexpected IndexedDB reply")),
+}
+
+/// One round trip of [`Self.idb_exchange`]: one event batch, and whether an
+/// empty batch of commands would fetch another. A batch of commands is never
+/// replayed: after a transport failure the outcome is unknown, so a spawned
+/// child is restarted and the error returned.
+///
+/// # Errors
+/// Returns [`KernelError`] on invalid scope, wire error, or transport failure.
+pub fn StorageProcessClient.idb_step(
+    mut client: StorageProcessClient,
+    scope_header: StorageScopeHeader,
+    page: u64,
+    move commands: Vec<u8>,
+) -> Result<(Vec<u8>, bool), KernelError>
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Unix } {
+    let outcome = client.idb_step_no_restart(scope_header, page, move commands)
+    match outcome {
+        .Ok(value) => .Ok(value)
+        .Err(error) => {
+            if storage_proc_transport_failure(error.clone()) {
+                client.restart()?
+            }
+            .Err(error)
+        }
     }
 }
 

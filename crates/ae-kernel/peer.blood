@@ -1,0 +1,504 @@
+// Kernel-side live renderer peer: request queue, view-routed reply inbox,
+// hang monitor, cancellation acknowledgement state, and streamed answers
+// (`SharedRenderer`, pending queue, and hang monitoring in Rust `browser.rs`
+// and `lib.rs`).
+//
+// The link owns one real `ae.ipc.KernelChannel`. Replies are demultiplexed by
+// view id through the existing bounded `BulkLedger`, and queued answers are
+// charged with `queued_charge` so an unread renderer cannot exhaust memory.
+
+namespace ae.kernel
+
+/// Default deadline for an unanswered request (ten seconds).
+pub const PEER_REQUEST_TIMEOUT_NS: u64 = DEFAULT_REQUEST_TIMEOUT_NS
+
+/// One command the kernel has sent and not yet had answered.
+@derive(Copy, Eq)
+pub struct PeerPending {
+    /// View the request targets.
+    pub view: ae.ipc.schema.generated.types.ViewId
+    /// Task id, when the command carries one.
+    pub task: Option<ae.ipc.schema.generated.types.TaskId>
+    /// Monotonic deadline in nanoseconds.
+    pub deadline_ns: u64
+    /// Whether a `Cancel` for this task was sent.
+    pub cancel_sent: bool
+    /// Whether the renderer still owes a `Cancelled` acknowledgement.
+    pub awaiting_cancel_ack: bool
+}
+
+/// One queued reply and the bytes charged for it.
+priv struct PeerInboxEntry {
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyRenderer
+    charge: u64
+}
+
+/// Live kernel-side peer connection to one renderer.
+pub struct PeerLink {
+    priv process_id: ae.base.ProcessId
+    priv channel: ae.ipc.KernelChannel
+    priv bulk: BulkLedger
+    priv pending: Map<u64, PeerPending>
+    priv inbox: Map<u64, Vec<PeerInboxEntry>>
+    priv tracked_views: Map<u64, bool>
+    priv queued_bytes: u64
+    priv queued_messages: u64
+    priv queued_budget: u64
+    priv closed: bool
+}
+
+/// Wraps a connected kernel channel after the handshake has completed.
+pub fn PeerLink.new(
+    process_id: ae.base.ProcessId,
+    move channel: ae.ipc.KernelChannel,
+) -> PeerLink {
+    PeerLink {
+        process_id: process_id
+        channel: channel
+        bulk: BulkLedger.new()
+        pending: Map.new<u64, PeerPending>()
+        inbox: Map.new<u64, Vec<PeerInboxEntry>>()
+        tracked_views: Map.new<u64, bool>()
+        queued_bytes: 0
+        queued_messages: 0
+        queued_budget: MAX_QUEUED_ANSWER_BYTES
+        closed: false
+    }
+}
+
+/// Renderer process controlled by this link.
+pub fn PeerLink.process_id(link: PeerLink) -> ae.base.ProcessId {
+    link.process_id
+}
+
+/// Overrides the bounded unread-answer budget.
+pub fn PeerLink.set_queued_budget(mut link: PeerLink, bytes: u64) {
+    link.queued_budget = bytes
+}
+
+/// Bytes currently charged for unread answers.
+pub fn PeerLink.queued_bytes(link: PeerLink) -> u64 {
+    link.queued_bytes
+}
+
+/// Unread answers currently queued.
+pub fn PeerLink.queued_messages(link: PeerLink) -> u64 {
+    link.queued_messages
+}
+
+/// Records that a view exists for reply routing.
+pub fn PeerLink.track_view(mut link: PeerLink, view: ae.ipc.schema.generated.types.ViewId) {
+    link.tracked_views.insert(view.raw(), true)
+}
+
+/// Drops a view's queued replies and pending-routing state.
+pub fn PeerLink.forget_view(mut link: PeerLink, view: ae.ipc.schema.generated.types.ViewId) {
+    let _ = link.tracked_views.shift_remove(view.raw())
+    match link.inbox.shift_remove(view.raw()) {
+        .Some(entries) => {
+            for entry in entries {
+                link.queued_bytes = link.queued_bytes.saturating_sub(entry.charge)
+                link.queued_messages = link.queued_messages.saturating_sub(1)
+            }
+        }
+        .None => {}
+    }
+    link.bulk.forget_view(view)
+}
+
+/// Number of requests awaiting an answer.
+pub fn PeerLink.pending_count(link: PeerLink) -> u64 {
+    link.pending.len()
+}
+
+/// Pending request metadata, if the request is still open.
+pub fn PeerLink.pending(link: PeerLink, request: u64) -> Option<PeerPending> {
+    match link.pending.lookup(request) {
+        .Some(value) => .Some(value)
+        .None => .None
+    }
+}
+
+/// Whether the link saw EOF or a transport failure.
+pub fn PeerLink.is_closed(link: PeerLink) -> bool {
+    link.closed
+}
+
+/// Bytes of a streamed answer assembled so far.
+pub fn PeerLink.stream_held_bytes(link: PeerLink) -> u64 {
+    link.bulk.held_bytes()
+}
+
+/// Bytes of a streamed answer received so far.
+pub fn PeerLink.stream_received_bytes(link: PeerLink) -> u64 {
+    link.bulk.received_bytes()
+}
+
+pub fn PeerLink.set_stall_deadline_ns(
+    mut link: PeerLink,
+    deadline_ns: u64,
+    now_ns: u64,
+) {
+    link.bulk.set_stall_deadline_ns(deadline_ns, now_ns)
+}
+
+pub fn PeerLink.expire_stream(mut link: PeerLink, now_ns: u64) {
+    link.bulk.expire(now_ns)
+}
+
+/// Sends one command and records it in the pending-request queue.
+///
+/// # Errors
+/// Returns [`KernelError.Ipc`] on transport or encoding failure.
+pub fn PeerLink.send(
+    mut link: PeerLink,
+    move msg: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+    now_ns: u64,
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    let view_opt = peer_command_view(msg.clone())
+    let route = peer_command_route(msg.clone())
+    match view_opt {
+        .Some(view) => {
+            let destroy = match msg {
+                ae.ipc.schema.generated.legacy_v5.LegacyKernel.DestroyView { .. } => true
+                _ => false
+            }
+            if destroy {
+                link.forget_view(view)
+            } else {
+                link.track_view(view)
+            }
+        }
+        .None => {}
+    }
+    link.bulk.sent(msg.clone(), 0)
+    match route {
+        .Some(route) => {
+            link.pending.insert(route.0, PeerPending {
+                view: route.1
+                task: route.2
+                deadline_ns: now_ns.saturating_add(PEER_REQUEST_TIMEOUT_NS)
+                cancel_sent: false
+                awaiting_cancel_ack: false
+            })
+        }
+        .None => {}
+    }
+    match link.channel.send_v6(move msg) {
+        .Ok(_) => .Ok(())
+        .Err(error) => {
+            match route {
+                .Some(route) => {
+                    let _ = link.pending.shift_remove(route.0)
+                }
+                .None => {}
+            }
+            .Err(KernelError.Ipc(error))
+        }
+    }
+}
+
+/// Reads at most one transport frame and routes any complete reply into the
+/// view inbox. Returns `true` when a message was queued, `false` on timeout or
+/// when the frame was a bulk-stream control message that did not finish a reply.
+///
+/// # Errors
+/// Returns [`KernelError`] on transport, protocol, or queue-budget failure.
+pub fn PeerLink.pump_once(
+    mut link: PeerLink,
+    timeout: std.time.Duration,
+    now_ns: u64,
+) -> Result<bool, KernelError> needs { std.sys.Net, std.sys.Clock } {
+    let frame = match link.channel.recv_v6_within(timeout) {
+        .Ok(value) => value
+        .Err(error) => match error {
+            .Timeout => return .Ok(false)
+            other => {
+                link.closed = true
+                link.release_bulk()
+                return .Err(KernelError.Ipc(other))
+            }
+        }
+    }
+    let wire_bytes = match ae.ipc.schema.generated.legacy_v5.encode_legacy_renderer(
+        frame.clone(),
+    ) {
+        .Ok(encoded) => encoded.bytes.len()
+        .Err(_) => 0
+    }
+    match link.bulk.receive(frame.clone(), wire_bytes) {
+        .Ok(.Some(pair)) => {
+            peer_ingest_reply(mut link, move pair.0, wire_bytes, now_ns)?
+            .Ok(true)
+        }
+        .Ok(.None) => .Ok(false)
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Pumps frames until a reply is queued or `timeout` elapses.
+///
+/// # Errors
+/// Returns [`KernelError`] from [`Self.pump_once`].
+pub fn PeerLink.receive_reply(
+    mut link: PeerLink,
+    timeout: std.time.Duration,
+    now_ns: u64,
+) -> Result<bool, KernelError> needs { std.sys.Net, std.sys.Clock } {
+    let started = std.time.Timer.start()
+    loop {
+        let step = std.time.nanos(2_000_000)
+        let got = link.pump_once(step, now_ns)?
+        if got {
+            return .Ok(true)
+        }
+        if started.elapsed_ns() >= timeout.ns.to_u64() {
+            return .Ok(false)
+        }
+        if link.closed {
+            return .Ok(false)
+        }
+    }
+}
+
+/// Takes the oldest queued message for `view`.
+pub fn PeerLink.take_for_view(
+    mut link: PeerLink,
+    view: ae.ipc.schema.generated.types.ViewId,
+) -> Option<ae.ipc.schema.generated.legacy_v5.LegacyRenderer> {
+    peer_inbox_pop(mut link, view.raw())
+}
+
+/// Takes the oldest non-view control reply (for example `Pong`).
+pub fn PeerLink.take_control(
+    mut link: PeerLink,
+) -> Option<ae.ipc.schema.generated.legacy_v5.LegacyRenderer> {
+    peer_inbox_pop(mut link, 0)
+}
+
+/// Returns requests whose deadline passed without being cancelled, oldest first.
+pub fn PeerLink.poll_hangs(mut link: PeerLink, now_ns: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for key in link.pending.keys_view() {
+        match link.pending.lookup(key) {
+            .Some(entry) => {
+                if !entry.cancel_sent && now_ns >= entry.deadline_ns {
+                    out.push(key)
+                }
+            }
+            .None => {}
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Sends `Cancel` for the pending request's task and marks it awaiting
+/// acknowledgement. Returns `false` when the request is unknown, has no task,
+/// or was already cancelled.
+///
+/// # Errors
+/// Returns [`KernelError.Ipc`] when the cancel frame cannot be sent.
+pub fn PeerLink.cancel_request(
+    mut link: PeerLink,
+    request: u64,
+    now_ns: u64,
+) -> Result<bool, KernelError> needs { std.sys.Net } {
+    let entry = match link.pending.lookup(request) {
+        .Some(value) => value
+        .None => return .Ok(false)
+    };
+    if entry.cancel_sent {
+        return .Ok(false)
+    }
+    let task = match entry.task {
+        .Some(value) => value
+        .None => return .Ok(false)
+    }
+    match link.channel.send_v6(
+        ae.ipc.schema.generated.legacy_v5.LegacyKernel.Cancel { task: task },
+    ) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(KernelError.Ipc(error)),
+    }
+    let updated = PeerPending {
+        view: entry.view
+        task: entry.task
+        deadline_ns: now_ns.saturating_add(PEER_REQUEST_TIMEOUT_NS)
+        cancel_sent: true
+        awaiting_cancel_ack: true
+    }
+    link.pending.insert(request, updated)
+    link.bulk.cancel(task)
+    .Ok(true)
+}
+
+/// Whether the link still owes a `Cancelled` acknowledgement for `request`.
+pub fn PeerLink.awaiting_cancel_ack(link: PeerLink, request: u64) -> bool {
+    match link.pending.lookup(request) {
+        .Some(entry) => entry.awaiting_cancel_ack
+        .None => false
+    }
+}
+
+/// Closes the channel and releases ledger state.
+pub fn PeerLink.close(move link: PeerLink) needs { std.sys.Net } {
+    let PeerLink {
+        process_id: _
+        channel
+        bulk
+        pending: _
+        inbox: _
+        tracked_views: _
+        queued_bytes: _
+        queued_messages: _
+        queued_budget: _
+        closed: _
+    } = move link
+    let released = bulk
+    released.release()
+    ae.ipc.KernelChannel.close(move channel)
+}
+
+priv fn PeerLink.release_bulk(mut link: PeerLink) {
+    link.bulk.release()
+    link.pending.clear()
+    link.inbox.clear()
+    link.queued_bytes = 0
+    link.queued_messages = 0
+}
+
+priv fn peer_inbox_pop(
+    mut link: PeerLink,
+    key: u64,
+) -> Option<ae.ipc.schema.generated.legacy_v5.LegacyRenderer> {
+    let entries = match link.inbox.shift_remove(key) {
+        .Some(value) => value
+        .None => return Option.None
+    };
+    if entries.len() == 0 {
+        return Option.None
+    }
+    let taken = match std.Vec.try_remove(mut entries, 0) {
+        .Some(value) => value
+        .None => return Option.None
+    }
+    if entries.len() > 0 {
+        link.inbox.insert(key, entries)
+    }
+    link.queued_bytes = link.queued_bytes.saturating_sub(taken.charge)
+    link.queued_messages = link.queued_messages.saturating_sub(1)
+    Option.Some(taken.msg)
+}
+
+priv fn peer_ingest_reply(
+    mut link: PeerLink,
+    move reply: ae.ipc.schema.generated.legacy_v5.LegacyRenderer,
+    wire_bytes: u64,
+    now_ns: u64,
+) -> Result<(), KernelError> {
+    let _ = now_ns
+    let answered = renderer_answered_request(reply.clone())
+    match answered {
+        .Some(request) => {
+            let _ = link.pending.shift_remove(request)
+        }
+        .None => {}
+    }
+    let key: u64 = match peer_reply_view(reply.clone()) {
+        .Some(view) => {
+            if !link.tracked_views.contains(view.raw()) {
+                return .Ok(())
+            }
+            view.raw()
+        }
+        .None => 0
+    }
+    let charge = queued_charge(reply.clone(), wire_bytes)
+    if link.queued_bytes.saturating_add(charge) > link.queued_budget {
+        link.inbox.clear()
+        link.queued_bytes = 0
+        link.queued_messages = 0
+        return .Err(KernelError.ProtocolViolation(
+            "renderer queued too many unread answers",
+        ))
+    }
+    link.queued_bytes = link.queued_bytes.saturating_add(charge)
+    link.queued_messages = link.queued_messages.saturating_add(1)
+    let entries: Vec<PeerInboxEntry> = match link.inbox.shift_remove(key) {
+        .Some(value) => value
+        .None => Vec.new<PeerInboxEntry>()
+    }
+    entries.push(PeerInboxEntry { msg: reply, charge: charge })
+    link.inbox.insert(key, entries)
+    .Ok(())
+}
+
+priv fn peer_command_route(
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+) -> Option<(u64, ae.ipc.schema.generated.types.ViewId, Option<ae.ipc.schema.generated.types.TaskId>)> {
+    match msg {
+        .LoadDocument { view, task, request, .. }
+        | .LoadDocumentShm { view, task, request, .. }
+        | .Tick { view, task, request, .. }
+        | .Eval { view, task, request, .. } => .Some((request, view, .Some(task))),
+        .Scroll { view, request, .. }
+        | .HitTest { view, request, .. }
+        | .Focusables { view, request, .. }
+        | .VisibleText { view, request, .. }
+        | .Accessibility { view, request, .. }
+        | .Dom { view, request, .. }
+        | .Pointer { view, request, .. }
+        | .Key { view, request, .. }
+        | .Ime { view, request, .. } => .Some((request, view, .None)),
+        _ => .None
+    }
+}
+
+priv fn peer_command_view(
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyKernel,
+) -> Option<ae.ipc.schema.generated.types.ViewId> {
+    match msg {
+        .CreateView { view, .. }
+        | .DestroyView { view, .. }
+        | .LoadDocument { view, .. }
+        | .LoadDocumentShm { view, .. }
+        | .Tick { view, .. }
+        | .Scroll { view, .. }
+        | .Resize { view, .. }
+        | .Eval { view, .. }
+        | .HitTest { view, .. }
+        | .Focusables { view, .. }
+        | .VisibleText { view, .. }
+        | .Pointer { view, .. }
+        | .Key { view, .. }
+        | .AttachRing { view, .. }
+        | .FrameRelease { view, .. }
+        | .Ime { view, .. }
+        | .Accessibility { view, .. }
+        | .Dom { view, .. } => .Some(view),
+        _ => .None
+    }
+}
+
+priv fn peer_reply_view(
+    msg: ae.ipc.schema.generated.legacy_v5.LegacyRenderer,
+) -> Option<ae.ipc.schema.generated.types.ViewId> {
+    match msg {
+        .DocLoaded { view, .. }
+        | .FrameHeader { view, .. }
+        | .FrameChunk { view, .. }
+        | .TickDone { view, .. }
+        | .EvalDone { view, .. }
+        | .HitTestDone { view, .. }
+        | .FocusablesDone { view, .. }
+        | .VisibleTextDone { view, .. }
+        | .InputDone { view, .. }
+        | .RingAttached { view, .. }
+        | .RingFailed { view, .. }
+        | .FrameReady { view, .. }
+        | .AccessibilityDone { view, .. }
+        | .DomDone { view, .. } => .Some(view),
+        _ => .None
+    }
+}

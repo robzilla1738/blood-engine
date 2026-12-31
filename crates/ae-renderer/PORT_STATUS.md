@@ -94,3 +94,53 @@ This package is the Blood 0.0.26 edition of `crates/ae-renderer` (namespace
   modelled; `Ime` preedit/cancel do not maintain composition state and
   `CompositionEvent` is unavailable in the current runtime (uses `Event`).
 - No live `PayloadTooLarge` streaming path tested against a kernel handle.
+
+## T252 DOM, AEFB fonts, and interrupt latch deltas
+
+- `page.blood` `Dom` ops now route through the real runtime DOM: `Focus`
+  (`None`/`Handle`/`ElementId`/`SetVisible`), `Geometry`
+  (`Handle`/`ElementId`/`FragmentTarget` via `getBoundingClientRect`),
+  `Selection` (`Clear`/`SelectAllText`/`SelectTextById`/`SetRange`/`DragRange`/
+  `SelectElementText`/`Extract`), `FindText` (Unicode-insensitive
+  `Document.find_text` matches with handles/UTF-16 offsets), `Activate`
+  (trusted click dispatch, link target, checkbox/radio toggle, form submission
+  via `form_submission`/`implicit_submission`), `ControlWrite`
+  (`set_control_value_from_user` plus optional attribute reflect), and
+  `Editable` (`insert_text`/`delete_data` on editing hosts and control-value
+  append/backspace for input/textarea). `ReadText` now distinguishes
+  `Document`, `Selection`, and `FocusedValue`. The prior unsupported-`FindText`
+  expectation was updated to the new match result.
+- `page.blood` brokered `AEFB` font materialization: `RendererState.
+  attach_font_bundle` validates the frozen `AEFB` wire format, writes
+  referenced blobs into a private temp directory, builds `@font-face` CSS, and
+  injects it into subsequent `LoadDocument` documents; malformed bundles fail
+  closed without replacing installed fonts. `attach_font_bundle` is an
+  in-process bundle entry point (socket `AttachFonts` still has no descriptor/
+  payload transport and fails closed typed).
+- `queue.blood`: `InterruptFlag` (`Atomic<u64>`) is raised on active-task
+  cancellation and cleared by `begin_active`/`finish_active`; it is not yet
+  wired to a JS VM `AtomicBool` eval loop.
+- Test count: Rust `ae-renderer` at `80d9660b` = **11** test attributes; Blood
+  `ae-renderer` = **23** active tests (20 prior + DOM focus/geometry/selection/
+  activation/control/edit test + AEFB materialization test + interrupt flag
+  test). Verification: `blood test crates/ae-renderer` 23/23; `blood lint
+  crates/ae-renderer` has 0 warnings in edited files (existing advice only).
+
+### Remaining gaps after T252
+
+- No POSIX SHM mapping or `SCM_RIGHTS` descriptor transport: socket
+  `LoadDocumentShm`, `AttachFonts`, and `AttachRing` still fail closed with
+  typed missing-descriptor errors; brokered database descriptors passed with
+  `AssignSite` and a live kernel `PeerLink` reader thread are not wired into
+  `run_protocol_v6`. `Cancel` still acknowledges immediately with `request: 0`.
+- No dedicated IPC reader thread/Condvar wakeup; `CommandQueue` remains off
+  the live reader path, and the interrupt flag is not consumed by a VM eval
+  loop.
+- `Activate` fires a trusted click event and models checkbox/radio/link/form
+  results, but runtime single-activation-target default actions (summary
+  toggle, submit event dispatch, navigation drain) are partial; `TakeNavigation`
+  still returns `None`. `Pointer` hover/wheel and `Ime` composition state gaps
+  remain; `Eval` mutation detection remains 0/1 HTML snapshot inequality.
+- `Focusables` disabled fieldset/optgroup/option filtering and shadow-boundary
+  ordering remain absent; DOM accessibility uses runtime layout rects rather
+  than a dedicated a11y tree.

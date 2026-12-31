@@ -1,0 +1,750 @@
+// The browser process's `IndexedDB` server, as its sandboxed renderers reach
+// it (`idb_broker.rs` in Rust).
+//
+// Each renderer gets one socket of its own, served by one worker thread, so
+// database work never waits for the window's event loop. A renderer names the
+// view a document runs in; the storage key is the one the browser process
+// recorded when it sent that document there. Persistent profiles keep the
+// databases in the spawned storage child, the others in the browser process.
+//
+// Blood adaptation: there is no descriptor passing over the site-assignment
+// message, so `DatabaseBroker.connect` hands the kernel side of a connected
+// `ae.ipc.channel_pair()` to the renderer worker and returns the other end to
+// the caller as a `RendererChannel` wrapped by [`BrokerClient`]. The worker
+// thread handle lives on [`BrokerClient`] so it can be joined explicitly.
+
+namespace ae.kernel
+
+/// Longest message either side of a renderer's storage socket accepts.
+priv const BROKER_MAX_MESSAGE_BYTES: u64 = 128 * 1024 * 1024
+/// Longest command batch: what still fits in the storage process's envelope.
+priv const BROKER_MAX_COMMAND_BYTES: u64 = BROKER_MAX_MESSAGE_BYTES - 64 * 1024
+/// View and page numbers ahead of the commands.
+priv const BROKER_REQUEST_HEADER_BYTES: u64 = 16
+/// Status and server generation ahead of an event batch.
+priv const BROKER_REPLY_HEADER_BYTES: u64 = 9
+/// The last reply to a request, and one followed by another.
+priv const BROKER_DONE: u8 = 0
+priv const BROKER_MORE: u8 = 1
+priv const BROKER_REFUSED: u8 = 2
+/// Documents of one renderer that may use databases at once.
+priv const BROKER_MAX_DOCUMENTS: u64 = 4096
+
+/// Where the databases live.
+priv enum BrokerStore {
+    Memory(ae.storage.StorageService)
+    Process(StorageProcessClient)
+    Closed
+}
+
+/// Broker state guarded by one `std.sync.Mutex`.
+priv struct DatabaseBrokerState {
+    store: BrokerStore
+    /// Renderers connected so far; page numbers carry the renderer number.
+    next_renderer: u64
+}
+
+/// Encoded event batches, how often their server has been restarted, and
+/// whether more wait.
+priv struct BrokerStep {
+    generation: u64
+    batches: Vec<Vec<u8>>
+    more: bool
+}
+
+/// One profile's database server, shared across renderer sockets.
+pub struct DatabaseBroker {
+    priv state: std.sync.Shared<std.sync.Mutex<DatabaseBrokerState>>
+}
+
+/// Databases that last as long as the browser process.
+pub fn DatabaseBroker.in_memory() -> DatabaseBroker {
+    DatabaseBroker {
+        state: std.sync.Shared.new_mutex<DatabaseBrokerState>(DatabaseBrokerState {
+            store: BrokerStore.Memory(ae.storage.StorageService.in_memory(
+                ae.storage.DEFAULT_STORAGE_QUOTA,
+            ))
+            next_renderer: 0
+        })
+    }
+}
+
+/// Databases kept under `profile_dir` by a spawned storage child.
+///
+/// # Errors
+/// Returns [`KernelError`] when the storage child cannot start.
+pub fn DatabaseBroker.persistent(
+    storage_binary: str,
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Result<DatabaseBroker, KernelError>
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Unix } {
+    let client = StorageProcessClient.spawn_with_bottle_quota(
+        storage_binary,
+        profile_dir,
+        total_quota,
+        bottle_quota,
+    )?
+    .Ok(DatabaseBroker {
+        state: std.sync.Shared.new_mutex<DatabaseBrokerState>(DatabaseBrokerState {
+            store: BrokerStore.Process(client)
+            next_renderer: 0
+        })
+    })
+}
+
+/// Ends the storage child, releasing its profile.
+pub fn DatabaseBroker.close(
+    move broker: DatabaseBroker,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    let outcome: Option<BrokerStore> = std.sync.Shared.try_with_mutex(broker.state) { mut state =>
+        std.mem.replace(mut state.store, BrokerStore.Closed)
+    }
+    match outcome {
+        .Some(store) => database_broker_store_close(move store)
+        .None => {}
+    }
+    std.sync.Shared.release_mutex_with(move broker.state, { move state =>
+        let DatabaseBrokerState { store, next_renderer: _ } = move state
+        database_broker_discard_store(move store)
+    })
+}
+
+priv fn database_broker_discard_store(
+    move store: BrokerStore,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    database_broker_store_close(move store)
+}
+
+priv fn database_broker_put_store(
+    mut state: DatabaseBrokerState,
+    move replacement: BrokerStore,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    let old = std.mem.replace(mut state.store, replacement)
+    database_broker_discard_store(move old)
+}
+
+/// Bounds what one renderer can make in-memory databases hold.
+pub fn DatabaseBroker.limit(
+    broker: DatabaseBroker,
+    limits: ae.storage.IdbLimits,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    let outcome: Option<()> = std.sync.Shared.try_with_mutex(broker.state) { mut state =>
+        let store = std.mem.replace(mut state.store, BrokerStore.Closed)
+        match move store {
+            .Memory(service) => {
+                let limited = database_broker_limit_service(move service, limits.clone())
+                database_broker_put_store(mut state, BrokerStore.Memory(limited))
+            }
+            .Process(client) => {
+                database_broker_put_store(mut state, BrokerStore.Process(client))
+            }
+            .Closed => {}
+        }
+    }
+    let _ = outcome
+}
+
+priv fn database_broker_limit_service(
+    move service: ae.storage.StorageService,
+    limits: ae.storage.IdbLimits,
+) -> ae.storage.StorageService {
+    service.set_idb_limits(limits)
+    service
+}
+
+priv fn database_broker_store_close(
+    move store: BrokerStore,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    match store {
+        .Memory(service) => service.close_quiet()
+        .Process(client) => StorageProcessClient.shutdown(move client)
+        .Closed => {}
+    }
+}
+
+/// Gives a renderer of `partition` its socket, served until the renderer
+/// closes it.
+///
+/// # Errors
+/// Returns [`KernelError`] when the channel pair or worker thread cannot be created.
+pub fn DatabaseBroker.connect(
+    broker: DatabaseBroker,
+    partition: ae.base.StoragePartitionId,
+) -> Result<(RendererDocuments, BrokerClient), KernelError>
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Unix } {
+    let number_opt: Option<u64> = std.sync.Shared.try_with_mutex(broker.state) { mut state =>
+        match state.store {
+            .Closed => 0u64
+            _ => {
+                state.next_renderer = state.next_renderer.saturating_add(1)
+                state.next_renderer
+            }
+        }
+    }
+    let number = match number_opt {
+        .Some(value) => value
+        .None => return .Err(KernelError.ProtocolViolation("database broker is closed"))
+    }
+    if number == 0 {
+        return .Err(KernelError.ProtocolViolation("database broker is closed"))
+    }
+    let pair = match ae.ipc.channel_pair() {
+        .Ok(value) => value
+        .Err(error) => return .Err(KernelError.Ipc(error))
+    }
+    let (server_channel, renderer_channel) = pair
+    let views = std.sync.Shared.new_mutex<Map<u64, ae.storage.StorageBucketKey>>(
+        Map.new<u64, ae.storage.StorageBucketKey>()
+    )
+    let documents = RendererDocuments {
+        partition: partition
+        views: views
+    }
+    let arg = BrokerServeArg {
+        state: std.sync.Shared.share(broker.state)
+        views: std.sync.Shared.share(documents.views)
+        partition: partition
+        number: number
+        documents_seen: 0
+        channel: server_channel
+    }
+    let spawned = std.sys.Thread.spawn(
+        arg,
+        { move item => database_broker_serve_renderer(move item) },
+    )
+    match spawned {
+        .Ok(worker) => .Ok((documents, BrokerClient {
+            channel: renderer_channel
+            worker: .Some(worker)
+        })),
+        .Err(error) => {
+            let failed = error.arg
+            ae.ipc.KernelChannel.close(move failed.channel)
+            ae.ipc.RendererChannel.close(move renderer_channel)
+            std.sync.Shared.release_mutex_with(move failed.views, { move map =>
+                let _ = map
+            })
+            std.sync.Shared.release_mutex_with(move failed.state, { move state =>
+                let DatabaseBrokerState { store, next_renderer: _ } = move state
+                database_broker_discard_store(move store)
+            })
+            std.sync.Shared.release_mutex_with(move documents.views, { move map =>
+                let _ = map
+            })
+            .Err(KernelError.ProtocolViolation("database broker worker spawn failed"))
+        }
+    }
+}
+
+/// What the browser process has sent to one renderer's views.
+pub struct RendererDocuments {
+    priv partition: ae.base.StoragePartitionId
+    priv views: std.sync.Shared<std.sync.Mutex<Map<u64, ae.storage.StorageBucketKey>>>
+}
+
+/// Records that `view` is about to show the document at `url` under the
+/// top-level document at `top_url`. A document with an opaque origin or site
+/// gets no databases.
+pub fn RendererDocuments.bind(
+    documents: RendererDocuments,
+    view: u64,
+    url: str,
+    top_url: str,
+) {
+    let key = database_broker_key_of(documents.partition, url, top_url)
+    let outcome: Option<()> = std.sync.Shared.try_with_mutex(documents.views) { mut views =>
+        match key {
+            .Some(value) => views.insert(view, value)
+            .None => {
+                let _ = views.shift_remove(view)
+            }
+        }
+    }
+    let _ = outcome
+}
+
+/// Drops the view's database key.
+pub fn RendererDocuments.unbind(documents: RendererDocuments, view: u64) {
+    let outcome: Option<()> = std.sync.Shared.try_with_mutex(documents.views) { mut views =>
+        let _ = views.shift_remove(view)
+    }
+    let _ = outcome
+}
+
+/// Views currently bound to a database key, in insertion order.
+pub fn RendererDocuments.bound_views(documents: RendererDocuments) -> Vec<u64> {
+    let outcome: Option<Vec<u64>> = std.sync.Shared.try_with_mutex(documents.views) { views =>
+        let out: Vec<u64> = []
+        for key in views.keys_view() {
+            out.push(key)
+        }
+        out
+    }
+    match outcome {
+        .Some(value) => value
+        .None => Vec.new<u64>()
+    }
+}
+
+/// Releases this document handle's shared view table.
+pub fn RendererDocuments.close(move documents: RendererDocuments) {
+    std.sync.Shared.release_mutex_with(move documents.views, { move map =>
+        let _ = map
+    })
+}
+
+priv fn database_broker_key_of(
+    partition: ae.base.StoragePartitionId,
+    url: str,
+    top_url: str,
+) -> Option<ae.storage.StorageBucketKey> {
+    let parsed_url = match ae.url.Url.parse(url) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    let origin = parsed_url.origin()
+    if origin.is_opaque() {
+        return .None
+    }
+    let parsed_top = match ae.url.Url.parse(top_url) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    let site = match parsed_top.origin().to_site_key() {
+        .Some(value) => value
+        .None => return .None
+    }
+    match ae.storage.StorageBucketKey.default_bucket(
+        partition,
+        site,
+        origin.serialize(),
+    ) {
+        .Ok(key) => .Some(key)
+        .Err(_) => .None
+    }
+}
+
+/// One document that has used a database.
+priv struct BrokerDocument {
+    view: u64
+    key: ae.storage.StorageBucketKey
+    page: u64
+}
+
+/// Server worker state for one renderer socket.
+priv struct BrokerServeArg {
+    state: std.sync.Shared<std.sync.Mutex<DatabaseBrokerState>>
+    views: std.sync.Shared<std.sync.Mutex<Map<u64, ae.storage.StorageBucketKey>>>
+    partition: ae.base.StoragePartitionId
+    number: u64
+    documents_seen: u64
+    channel: ae.ipc.KernelChannel
+}
+
+priv struct BrokerRenderer {
+    state: std.sync.Shared<std.sync.Mutex<DatabaseBrokerState>>
+    views: std.sync.Shared<std.sync.Mutex<Map<u64, ae.storage.StorageBucketKey>>>
+    partition: ae.base.StoragePartitionId
+    channel: ae.ipc.KernelChannel
+    pages: Map<u64, BrokerDocument>
+    number: u64
+    documents_seen: u64
+}
+
+priv fn database_broker_serve_renderer(
+    move arg: BrokerServeArg,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    let BrokerServeArg {
+        state
+        views
+        partition
+        number
+        documents_seen
+        channel
+    } = move arg
+    let renderer = BrokerRenderer {
+        state: state
+        views: views
+        partition: partition
+        channel: channel
+        pages: Map.new<u64, BrokerDocument>()
+        number: number
+        documents_seen: documents_seen
+    }
+    let running = renderer
+    let healthy = true
+    loop {
+        let request = match running.channel.recv_long(BROKER_MAX_MESSAGE_BYTES) {
+            .Ok(value) => value
+            .Err(_) => break
+        }
+        match database_broker_answer(mut running, request) {
+            .Ok(_) => {}
+            .Err(_) => {
+                healthy = false
+                break
+            }
+        }
+    }
+    // A renderer that left ends what its documents held.
+    for key in running.pages.keys_view() {
+        match running.pages.get_view(key) {
+            .Some(document) => {
+                let disconnect = ae.storage.encode_commands([ae.storage.Command.Disconnect])
+                let ignored = database_broker_step(
+                    running.state,
+                    document.key.clone(),
+                    document.page,
+                    disconnect,
+                )
+                let _ = ignored
+            }
+            .None => {}
+        }
+    }
+    ae.ipc.KernelChannel.close(move running.channel)
+    std.sync.Shared.release_mutex_with(move running.views, { move map =>
+        let _ = map
+    })
+    std.sync.Shared.release_mutex_with(move running.state, { move broker_state =>
+        let DatabaseBrokerState { store, next_renderer: _ } = move broker_state
+        database_broker_discard_store(move store)
+    })
+    healthy
+}
+
+/// Sends the replies to one request, one batch of results at a time.
+priv fn database_broker_answer(
+    mut renderer: BrokerRenderer,
+    request: Vec<u8>,
+) -> Result<(), KernelError> needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    if request.len() < BROKER_REQUEST_HEADER_BYTES {
+        return database_broker_send_reply(
+            mut renderer.channel,
+            BROKER_REFUSED,
+            0,
+            Vec.new<u8>().view_of(),
+        )
+    }
+    let view = std.bytes.load_u64_le(request.view_of(), 0)
+    let page = std.bytes.load_u64_le(request.view_of(), 8)
+    let commands = request.slice(BROKER_REQUEST_HEADER_BYTES, request.len())
+    if commands.len() > BROKER_MAX_COMMAND_BYTES {
+        return database_broker_send_reply(
+            mut renderer.channel,
+            BROKER_REFUSED,
+            0,
+            Vec.new<u8>().view_of(),
+        )
+    }
+    let disconnect = ae.storage.encode_commands([ae.storage.Command.Disconnect])
+    let leaving = std.slice.cmp(commands.view_of(), disconnect.view_of()) == .Equal
+    let resolved = database_broker_document(mut renderer, view, page, commands.view_of(), leaving)
+    let key: ae.storage.StorageBucketKey = match resolved.clone() {
+        .Some(value) => value.0
+        .None => {
+            let status = if commands.is_empty() || leaving { BROKER_DONE } else { BROKER_REFUSED }
+            return database_broker_send_reply(
+                mut renderer.channel,
+                status,
+                0,
+                Vec.new<u8>().view_of(),
+            )
+        }
+    }
+    let server_page = match resolved {
+        .Some(value) => value.1
+        .None => 0
+    }
+    loop {
+        let step = match database_broker_step(
+            renderer.state,
+            key,
+            server_page,
+            commands.clone(),
+        ) {
+            .Some(value) => value
+            .None => {
+                return database_broker_send_reply(
+                    mut renderer.channel,
+                    BROKER_REFUSED,
+                    0,
+                    Vec.new<u8>().view_of(),
+                )
+            }
+        }
+        if leaving {
+            let _ = renderer.pages.shift_remove(page)
+        }
+        let last: u64 = if step.batches.len() > 0 { step.batches.len() - 1 } else { 0 }
+        let at: u64 = 0
+        while at < step.batches.len() {
+            let batch = step.batches[at].clone()
+            let status = if step.more || at < last { BROKER_MORE } else { BROKER_DONE }
+            database_broker_send_reply(
+                mut renderer.channel,
+                status,
+                step.generation,
+                batch.view_of(),
+            )?
+            at += 1
+        }
+        if !step.more {
+            if step.batches.is_empty() {
+                database_broker_send_reply(
+                    mut renderer.channel,
+                    BROKER_DONE,
+                    step.generation,
+                    Vec.new<u8>().view_of(),
+                )?
+            }
+            return .Ok(())
+        }
+        commands = Vec.new<u8>()
+    }
+}
+
+/// The storage key and server page number of the renderer's page `page` in
+/// `view`, known from its first commands on.
+priv fn database_broker_document(
+    mut renderer: BrokerRenderer,
+    view: u64,
+    page: u64,
+    commands: [u8],
+    leaving: bool,
+) -> Option<(ae.storage.StorageBucketKey, u64)> {
+    match renderer.pages.get_view(page) {
+        .Some(document) => {
+            if document.view == view {
+                return .Some((document.key.clone(), document.page))
+            }
+            return .None
+        }
+        .None => {}
+    }
+    if commands.is_empty() || leaving || renderer.pages.len() >= BROKER_MAX_DOCUMENTS {
+        return .None
+    }
+    let key_opt: Option<Option<ae.storage.StorageBucketKey>> = std.sync.Shared.try_with_mutex(renderer.views) { views =>
+        match views.lookup(view) {
+            .Some(value) => .Some(value.clone())
+            .None => .None
+        }
+    }
+    let key = match key_opt {
+        .Some(inner) => match inner {
+            .Some(value) => value
+            .None => return .None
+        }
+        .None => return .None
+    }
+    renderer.documents_seen = renderer.documents_seen.saturating_add(1)
+    let server_page = (renderer.number << 32)
+        | (renderer.documents_seen & 0xFFFF_FFFF)
+    renderer.pages.insert(page, BrokerDocument {
+        view: view
+        key: key.clone()
+        page: server_page
+    })
+    .Some((key, server_page))
+}
+
+priv fn database_broker_send_reply(
+    mut channel: ae.ipc.KernelChannel,
+    status: u8,
+    generation: u64,
+    batch: [u8],
+) -> Result<(), KernelError> needs { std.sys.Net } {
+    let reply = Vec.with_capacity<u8>(BROKER_REPLY_HEADER_BYTES + batch.len())
+    reply.push(status)
+    reply.push_u64_le(generation)
+    reply.push_bytes(batch)
+    match channel.send_long(reply.view_of(), BROKER_MAX_MESSAGE_BYTES) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(KernelError.Ipc(error))
+    }
+}
+
+/// Carries out one encoded command batch for `page`; an empty one asks what is
+/// waiting. `None` if the outcome is unknown or the broker is closed.
+priv fn database_broker_step(
+    state: std.sync.Shared<std.sync.Mutex<DatabaseBrokerState>>,
+    key: ae.storage.StorageBucketKey,
+    page: u64,
+    commands: Vec<u8>,
+) -> Option<BrokerStep> needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    let outcome: Option<Option<BrokerStep>> = std.sync.Shared.try_with_mutex(state) {
+        mut broker_state =>
+        database_broker_step_locked(mut broker_state, key.clone(), page, commands)
+    }
+    match outcome {
+        .Some(inner) => inner
+        .None => .None
+    }
+}
+
+priv fn database_broker_step_locked(
+    mut broker_state: DatabaseBrokerState,
+    key: ae.storage.StorageBucketKey,
+    page: u64,
+    commands: Vec<u8>,
+) -> Option<BrokerStep> needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    let store = std.mem.replace(mut broker_state.store, BrokerStore.Closed)
+    match move store {
+        .Memory(service) => {
+            let decoded_opt: Option<Vec<ae.storage.Command>> = if commands.is_empty() {
+                .Some(Vec.new<ae.storage.Command>())
+            } else {
+                match ae.storage.decode_commands(commands.view_of()) {
+                    .Ok(value) => .Some(value)
+                    .Err(_) => .None
+                }
+            }
+            let outcome: Option<BrokerStep> = match decoded_opt {
+                .Some(decoded) => {
+                    let stepped = service.idb_step(key, page, decoded)
+                    let more = stepped.1
+                    let remaining = stepped.0
+                    let batches: Vec<Vec<u8>> = []
+                    while remaining.len() > 0 {
+                        let encode_input = remaining.clone()
+                        let encoded = ae.storage.encode_events_within(
+                            mut encode_input,
+                            BROKER_MAX_COMMAND_BYTES,
+                        )
+                        batches.push(encoded.0)
+                        let taken = encoded.1
+                        let rest: Vec<ae.storage.Event> = []
+                        let at = taken
+                        while at < remaining.len() {
+                            rest.push(remaining[at].clone())
+                            at += 1
+                        }
+                        remaining = move rest
+                    }
+                    .Some(BrokerStep {
+                        generation: 0
+                        batches: batches
+                        more: more
+                    })
+                }
+                .None => .None
+            }
+            database_broker_put_store(mut broker_state, BrokerStore.Memory(service))
+            outcome
+        }
+        .Process(client) => {
+            let scope = match StorageScopeHeader.from_parts(
+                key.partition.raw(),
+                key.top_level_site.clone(),
+                key.origin.clone(),
+                key.bucket.clone(),
+            ) {
+                .Ok(value) => value
+                .Err(_) => {
+                    database_broker_put_store(mut broker_state, BrokerStore.Process(client))
+                    return .None
+                }
+            }
+            let generation = client.restart_count()
+            let result = database_broker_step_process(move client, scope, page, commands.clone())
+            let client_back = result.1
+            database_broker_put_store(mut broker_state, BrokerStore.Process(client_back))
+            match result.0 {
+                .Some(stepped) => {
+                    let batches: Vec<Vec<u8>> = []
+                    batches.push(stepped.0)
+                    .Some(BrokerStep {
+                        generation: generation
+                        batches: batches
+                        more: stepped.1
+                    })
+                }
+                .None => .None
+            }
+        }
+        .Closed => .None
+    }
+}
+
+priv fn database_broker_step_process(
+    move client: StorageProcessClient,
+    scope: StorageScopeHeader,
+    page: u64,
+    move commands: Vec<u8>,
+) -> ((Option<(Vec<u8>, bool)>), StorageProcessClient) needs { std.sys.Net } {
+    let outcome = client.idb_step_no_restart(scope, page, move commands)
+    match outcome {
+        .Ok(stepped) => (.Some((stepped.0, stepped.1)), client)
+        .Err(_) => (.None, client)
+    }
+}
+
+/// The renderer's end of its storage socket.
+pub struct BrokerClient {
+    priv channel: ae.ipc.RendererChannel
+    priv worker: Option<std.sys.Thread<bool>>
+}
+
+/// Takes a renderer-side socket for a broker connection.
+pub fn BrokerClient.new(move channel: ae.ipc.RendererChannel) -> BrokerClient {
+    BrokerClient { channel: channel, worker: .None }
+}
+
+/// Closes the socket and joins a worker created by [`DatabaseBroker.connect`].
+pub fn BrokerClient.close(
+    move client: BrokerClient,
+) needs { std.sys.Net, std.sys.Threads } {
+    let BrokerClient { channel, worker } = move client
+    ae.ipc.RendererChannel.close(move channel)
+    match worker {
+        .Some(thread_handle) => {
+            let _healthy = std.sys.Thread.join(move thread_handle)
+        }
+        .None => {}
+    }
+}
+
+/// Sends the commands of page `page` in `view` and returns the server's
+/// generation and the event batches waiting for that page.
+///
+/// # Errors
+/// Returns [`KernelError`] on transport failure or a refused batch.
+pub fn BrokerClient.exchange(
+    mut client: BrokerClient,
+    view: u64,
+    page: u64,
+    commands: [u8],
+) -> Result<(u64, Vec<Vec<u8>>), KernelError> needs { std.sys.Net } {
+    let request = Vec.with_capacity<u8>(BROKER_REQUEST_HEADER_BYTES + commands.len())
+    request.push_u64_le(view)
+    request.push_u64_le(page)
+    request.push_bytes(commands)
+    match client.channel.send_long(request.view_of(), BROKER_MAX_COMMAND_BYTES) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(KernelError.Ipc(error))
+    }
+    let batches: Vec<Vec<u8>> = []
+    loop {
+        let reply = match client.channel.recv_long(BROKER_MAX_MESSAGE_BYTES) {
+            .Ok(value) => value
+            .Err(error) => return .Err(KernelError.Ipc(error))
+        }
+        if reply.len() < BROKER_REPLY_HEADER_BYTES {
+            return .Err(KernelError.ProtocolViolation("malformed database reply"))
+        }
+        let status = reply[0]
+        let generation = std.bytes.load_u64_le(reply.view_of(), 1)
+        let body = reply.slice(BROKER_REPLY_HEADER_BYTES, reply.len())
+        if !body.is_empty() {
+            batches.push(body.clone())
+        }
+        match status {
+            BROKER_MORE => {}
+            BROKER_DONE => return .Ok((generation, batches)),
+            _ => return .Err(KernelError.ProtocolViolation("database batch refused")),
+        }
+    }
+}

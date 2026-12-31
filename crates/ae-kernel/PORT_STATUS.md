@@ -203,3 +203,68 @@ Rust-tree edits:
 - `window_ui` window tabs still construct their own `IsolatedSession` per tab;
   only `InteractiveBrowser` shared-kernel entry points, `perf-lab`, and
   `SharedKernelLiveTabs` use the shared kernel so far.
+
+## T252 peer, database broker, and storage child model deltas (80d9660b)
+
+Ported the feasible remaining kernel IPC/broker slices with genuine
+implementations and cross-crate tests (no stubs/unsafe/Rust-tree edits):
+
+- `idb_broker.blood`: browser `DatabaseBroker.in_memory`/`persistent`
+  (`Shared<Mutex<DatabaseBrokerState>>` over the real `ae-storage.StorageService`
+  or spawned `StorageProcessClient`), `DatabaseBroker.connect` over a real
+  `ae.ipc.channel_pair()` socket, `RendererDocuments.bind`/`unbind`/
+  `bound_views` keyed by `(partition, site, origin, "default")`, renderer
+  worker routing (`view`/`page` request header, `DONE`/`MORE`/`REFUSED`
+  replies, per-renderer server page numbers, `MAX_DOCUMENTS`, encoded command
+  batches split with `encode_events_within`), disconnect cleanup sending
+  `Disconnect` for every page a renderer held, and `BrokerClient.new`/
+  `exchange`/`close` with generation reporting and bounded `send_long`/
+  `recv_long` frames. Three tests in `idb_broker_tests.blood` cover view
+  confinement, unbound/unknown-view rejection, disconnected-renderer release
+  allowing a waiting upgrade, and unbind/disconnect key cleanup.
+- `storage_proc.blood`: `StorageProcessClient.spawn`/
+  `spawn_with_bottle_quota`/`profile_dir`/`child_pid`/`restart_count`/
+  `shutdown`/`simulate_crash` child-process surface modelled as an in-process
+  worker thread over a real socket pair backed by the durable
+  `StorageService.open(profile_dir, total_quota)` (synthetic deterministic
+  model pid, not an OS pid), transparent restart in `call`/`idb_step`,
+  `idb_step_no_restart` for workers that cannot capture `std.sys.Unix`, and
+  `handle_channel_within` for cancellable serving. One crash-recovery test
+  verifies zero-quota rejection, pid/restart counters, durable value survival
+  across a simulated crash, pid change, and shutdown.
+- `peer.blood`: live kernel-side `PeerLink` over a real `ae.ipc.KernelChannel`
+  with request `PeerPending` queue, view-routed reply inbox, bounded unread
+  answer charging via `queued_charge`/`MAX_QUEUED_ANSWER_BYTES`, dropped
+  replies for unknown/forgotten views, `Pong` control routing, hang monitor
+  `poll_hangs`, `cancel_request`/`awaiting_cancel_ack`, streamed bulk-answer
+  reassembly through `BulkLedger.receive`, and explicit close. Tests in
+  `peer_tests.blood` cover demux/budget fail-closed, hang cancel/ack, and a
+  200 KB streamed `EvalDone` answer.
+- Test count: Rust `ae-kernel` at `80d9660b` = **51** test attributes; Blood
+  `ae-kernel` = **43** active tests (35 prior + 3 broker + 1 storage child +
+  3 peer + 1 from earlier T241 session delta).
+
+### Remaining gaps after T252
+
+- No OS-sandboxed `ae-storage-proc` child executable, `SandboxProfile::Storage`
+  startup self-test, `SCM_RIGHTS` blob-pipe transfer, or OS SIGKILL supervisor:
+  `StorageProcessClient.spawn` models the child as an in-process thread and
+  `child_pid` is a synthetic model id; `simulate_crash` models EOF, not OS
+  signal delivery.
+- No POSIX SHM `mmap`/`memfd_create`/seals/`SCM_RIGHTS` descriptor transport;
+  `ShmRing`/`ShmObject`/`ShmDescriptorTable` are validated models. Broker
+  sockets are returned as `BrokerClient` rather than passed as renderer OS
+  descriptors, and `RendererHandle`/`BrowserKernel` are not yet wired to
+  `DatabaseBroker`/`RendererDocuments` or `PeerLink`; their existing lifecycle
+  surface and in-process T207 frame model remain unchanged.
+- `DatabaseBroker` persistent workers route IndexedDB via
+  `StorageProcessClient.idb_step_no_restart` (no transparent child restart
+  inside the broker worker because `std.sys.Unix` is not shareable across
+  worker threads); broker-owned view binding/unbind is not yet invoked from
+  `RendererHandle` navigation/destroy paths.
+- `RendererHandle` still has no page-command send/attach-ring/attach-font/
+  broker reply demux path; `PeerLink` is a standalone integration surface and
+  the async spare pool/Condvar worker (`SharedRenderer`), shared-kernel inbox
+  charging, and `BrowserKernel` re-wiring to it remain absent.
+- `kernel-demo`, `gpu_surface_harness`, `renderer_interrupt`,
+  `storage_process` binary, and upstream OS child peer tests remain unported.
