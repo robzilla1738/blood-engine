@@ -310,3 +310,20 @@ including its R15/R16/R17/R19 suites.
   Metal plus prior T141 lavapipe compute evidence.
 - **Direct clear** remains a GPU compute pass; `rasterize_to_target` performs
   zero CPU readback internally.
+
+
+## T247 large projected path fallback and composite memo
+
+- `CpuRasterizer` `FillPath` uses the existing exact signed-area analytic
+  coverage path as a bounded fallback when the path control bounds cover at
+  least 500,000 pixels; smaller paths keep the canonical 8x8 supersampling path.
+- Analytic solid fills and `composite_top_layer` memoize the exact sRGB
+  composite result for repeated `(src, dst)` pairs (one-entry cache), avoiding
+  redundant gamma conversions over flat large regions while staying
+  bit-identical for cached values.
+- Verification: `blood test crates/ae-raster --timeout 180` passes (88 local
+  tests); `nested_filter_budget` passes in ~14 s.
+- Remaining gaps (exact): very large paths above the threshold use analytic
+  coverage instead of the 8x8 oracle (minor edge-coverage differences); nested
+  filter layers are still allocated at full scene size rather than tight
+  per-layer bounds/tiles.

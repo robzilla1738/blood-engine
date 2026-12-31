@@ -296,3 +296,24 @@ Closed the feasible R17 SVG layout gaps above:
   (`br`).
 - Text fragments carry their line-box ascent for propagated decoration
   baselines.
+
+
+## T247 3D rendering-context flattening fragments
+
+- Added `FragmentKind.InlineBoundary`: `block_push_mixed_inline` wraps block
+  fragments placed for split inline elements with the inline element's node
+  and union rect, so paint installs the inline's flat transform context between
+  a 3D container and the inline's block descendants.
+- Added `FragmentKind.TableRowGroup`: `table_place_rows` wraps contiguous rows
+  of a row group (including the HTML-implied `tbody` element node) in a
+  `TableRowGroup` fragment carrying the group node, so the row group's
+  `transform-style: flat` is a rendering-context boundary.
+- `FragmentKind` exhaustive consumers in `ae-paint` and `ae-runtime` hit tests
+  were updated for both new variants.
+- Verification: `blood test crates/ae-layout --timeout 180` passes (569 local
+  tests); `ae-paint` 158, `ae-raster` 88, `ae-runtime` 266; shell
+  `css_transforms_context` all 3 pass.
+- Remaining gaps (exact): only plain block-level children split inlines;
+  table-internal boxes inside an inline still report the previous unsupported
+  layout value. Inline boundary wrappers cover split block children, not
+  arbitrary inline-only 3D transforms on non-replaced inline boxes.

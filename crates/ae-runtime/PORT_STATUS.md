@@ -188,3 +188,33 @@ projection on top of the ported `ae-dom`, `ae-layout`, `ae-render-tree`,
   repeat/durEnd, animateMotion, and layout-tree root width/height projection
   (`dom/layout_tree.blood` is owned by T229, deliberately untouched); SMIL
   overrides are not yet applied to the legacy text path.
+
+
+## T247 nested frame viewport metrics and scroll-aware geometry
+
+- `RuntimeDomHost.nested_frame_layouts` lays out every attached nested frame
+  document in its frame's content viewport (computed from the parent iframe
+  fragment border/padding box) and exposes per-element box metrics in tree
+  order; `install_nested_frame_documents` injects viewport/client/scroll
+  accessors and clamps/persists child scroll offsets onto the internal carrier
+  attributes. `WindowProxy.set_document_html` imports those carrier attributes
+  into the canonical element scroll map so child paint/scroll state survives
+  the DOM sync round trip.
+- `ae-render-tree` resolves viewport-relative lengths against the cascade media
+  viewport so child-frame `vw`/`vh` metrics and layout match the frame box.
+- `layout_host_refresh` records containing scrollport elements, translates the
+  snapshot by document scroll while restoring fixed boxes, and applies live
+  scroll offsets to `getBoundingClientRect`/`getClientRects`/hit tests in the
+  same evaluation (scroll port updates mutate the box payload).
+- Added `dom_host_sync_import_layout`/`dom_host_sync_export_layout` for embedders
+  that drive a realm directly; `ae-embed` uses them when an eval references
+  layout APIs.
+- Verification: `blood test crates/ae-runtime --timeout 180` passes (266 local
+  tests); combined `ae-layout ae-paint ae-raster ae-runtime` 1,081 passed;
+  shell `cssom_view` 6/6, `ae-embed` 100/100.
+- Remaining gaps (exact): child-frame metric injection is a JS shim over
+  DOMParser child documents rather than a second host layout snapshot, so child
+  DOM mutations made after the initial metrics are not re-measured during the
+  same evaluation; layout snapshot still refreshes only at evaluation
+  boundaries for host-side mutations; scroll offsets beyond the JS-clamped
+  values are not re-clamped in snapshots.
