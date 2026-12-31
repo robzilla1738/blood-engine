@@ -75,3 +75,17 @@ model.
 - `RendererWriter` does not duplicate the descriptor (`std.sys.Net` has no
   `dup`); it is a non-owning raw handle and must not outlive its channel.
 - No fuzzing target wiring for `decode_bulk_command_payload` in this package.
+
+## T252 SHM object policy model delta
+
+- `shm.blood`: added `ShmSeal` (`Seal`/`Shrink`/`Grow`/`Write`) and
+  `ShmObject` modelling named `0600` POSIX/`memfd_create` shared-memory policy:
+  name generation from a seed, `slot_bytes`, seal add/query with duplicate and
+  `F_SEAL_SEAL` rejection, grow/shrink-seal enforcement on `resize`, write-seal
+  denial of `publish`/writable mappings, immediate `unlink`, and readonly
+  snapshot rings. Real OS mapping and descriptor passing remain unported
+  because `ae-ipc` has no Tier 1 FFI grant.
+- Test count: Rust `ae-ipc` at `80d9660b` = **20** test attributes; Blood
+  `ae-ipc` = **29** active tests (28 prior + 1 `ShmObject` seal/resize/unlink
+  lifecycle test). Verification: `blood test crates/ae-ipc` 29/29,
+  `blood lint crates/ae-ipc` 0 warnings (existing advice only).
