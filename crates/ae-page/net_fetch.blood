@@ -48,6 +48,12 @@ const FETCH_WINDOW: u64 = 256 * 1024
 const FETCH_CHUNK_MAX: u64 = 65_536
 /// RFC 9110 careful keepalive request-body budget.
 const KEEPALIVE_BUDGET: u64 = 65_536
+/// Maximum encoded body buffered before content-decoding.
+const ENCODED_BODY_MAX: u64 = 16 * 1024 * 1024
+/// Maximum decoded body bytes accepted from one response.
+const DECODED_BODY_MAX: u64 = 64 * 1024 * 1024
+/// Fetch redirect limit.
+const REDIRECT_LIMIT: u16 = 20
 
 @derive(Copy, Eq)
 priv enum FetchFraming {
@@ -60,6 +66,12 @@ priv enum FetchFraming {
 struct NetFetchLoad {
     id: FetchId
     url: str
+    method: str
+    req_headers: Vec<(str, str)>
+    req_body: Vec<u8>
+    redirect_mode: str
+    credentials: str
+    redirects: u16
     raw_fd: i32
     phase: u8
     head_buf: Vec<u8>
@@ -73,6 +85,8 @@ struct NetFetchLoad {
     fixed_remaining: u64
     chunked: ae.net.ChunkedDecoder
     body: Vec<u8>
+    encodings: Vec<str>
+    encoding_pending: bool
     consumed: u64
     credit: u64
     ended: bool
@@ -156,7 +170,11 @@ priv fn build_fetch_request(
     fetch_request.include_credentials = request.credentials != "omit"
     fetch_request.is_top_level_navigation = false
     fetch_request.same_site_for_cookies = true
-    fetch_request.redirect_mode = ae.net.RedirectMode.Manual
+    fetch_request.redirect_mode = match request.redirect.clone() {
+        "error" => ae.net.RedirectMode.Error
+        "manual" => ae.net.RedirectMode.Manual
+        _ => ae.net.RedirectMode.Follow
+    }
     for pair in request.headers {
         let name = std.text.ascii_lower_str(pair.0.clone())
         match fetch_request.headers.append_str(name, pair.1.clone()) {
@@ -316,8 +334,13 @@ priv fn nf_set_nonblocking(raw: i32, on: bool) -> Result<(), std.sys.IoError> ne
     outcome
 }
 
-priv fn nf_build_request(request: ae.js.vm.HostFetchRequest) -> Result<(Vec<u8>, str, u16), str> {
-    let parsed = match ae.url.Url.parse(request.url.clone()) {
+priv fn nf_build_wire(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> Result<(Vec<u8>, str, u16), str> {
+    let parsed = match ae.url.Url.parse(url.clone()) {
         .Ok(value) => value
         .Err(_) => return .Err("invalid fetch URL"),
     }
@@ -337,17 +360,18 @@ priv fn nf_build_request(request: ae.js.vm.HostFetchRequest) -> Result<(Vec<u8>,
         }
         .None => {}
     }
-    let head: str = request.method.clone()
+    let head: str = method.clone()
     head.push(" ")
     head.push(mut_target.clone())
     head.push(" HTTP/1.1\r\nHost: ")
     head.push(host.clone())
-    if port != 80 {
+    let default_port = parsed.scheme() == "http" && port == 80
+    if !default_port {
         head.push(":")
         std.text.push_u64(mut head, port.to_u64())
     }
     head.push("\r\nConnection: close\r\n")
-    for pair in request.headers.clone() {
+    for pair in headers.clone() {
         let lower = std.text.ascii_lower_str(pair.0.clone())
         if lower == "host" || lower == "connection" || lower == "content-length" {
             continue
@@ -357,57 +381,34 @@ priv fn nf_build_request(request: ae.js.vm.HostFetchRequest) -> Result<(Vec<u8>,
         head.push(pair.1.clone())
         head.push("\r\n")
     }
-    if request.body.len() > 0 {
+    if body.len() > 0 {
         head.push("Content-Length: ")
-        std.text.push_u64(mut head, request.body.len())
+        std.text.push_u64(mut head, body.len())
         head.push("\r\n")
     }
     head.push("\r\n")
     let bytes = Vec.new<u8>()
     bytes.push_bytes(ae.encoding.utf8_encode(head).view_of())
-    bytes.push_bytes(request.body.view_of())
+    bytes.push_bytes(body)
     .Ok((bytes, host.clone(), port))
 }
 
-priv fn net_fetch_open_load(
-    id: FetchId,
-    request: ae.js.vm.HostFetchRequest,
-    keepalive_reserved: u64,
-) -> NetFetchLoad needs {
+priv fn net_fetch_connect_current(move load: NetFetchLoad) -> NetFetchLoad needs {
     std.sys.Net,
     std.sys.Dns,
     std.sys.Clock,
 } {
-    let base_load = NetFetchLoad {
-        id: id
-        url: request.url.clone()
-        raw_fd: -1
-        phase: 0
-        head_buf: Vec.new<u8>()
-        head_ready: false
-        head_sent: false
-        status: 0
-        status_text: ""
-        headers: Vec.new<(str, str)>()
-        redirected: false
-        framing: FetchFraming.CloseDelimited
-        fixed_remaining: 0
-        chunked: ae.net.ChunkedDecoder.new()
-        body: Vec.new<u8>()
-        consumed: 0
-        credit: FETCH_WINDOW
-        ended: false
-        failed: .None
-        failed_sent: false
-        done: false
-        keepalive_reserved: keepalive_reserved
-        cancelled: false
-    }
-    let built = match nf_build_request(request) {
+    let body_bytes = load.req_body.clone()
+    let built = match nf_build_wire(
+        load.method.clone(),
+        load.url.clone(),
+        load.req_headers.clone(),
+        body_bytes.view_of(),
+    ) {
         .Ok(value) => value
         .Err(message) => {
-            base_load.failed = .Some(message.clone())
-            return base_load
+            load.failed = .Some(message.clone())
+            return load
         }
     }
     let wire = built.0
@@ -424,19 +425,19 @@ priv fn net_fetch_open_load(
             } else {
                 let resolved = std.sys.Dns.resolve(host.clone()) catch {
                     error => {
-                        base_load.failed = .Some(std.text.show(error))
-                        return base_load
+                        load.failed = .Some(std.text.show(error))
+                        return load
                     }
                 }
                 if resolved.len() == 0 {
-                    base_load.failed = .Some("DNS resolution returned no addresses")
-                    return base_load
+                    load.failed = .Some("DNS resolution returned no addresses")
+                    return load
                 }
                 match try std.sys.SocketAddr.parse_ip(resolved[0].clone(), port) {
                     .Ok(parsed) => parsed
                     .Err(_) => {
-                        base_load.failed = .Some("DNS address parse failed")
-                        return base_load
+                        load.failed = .Some("DNS address parse failed")
+                        return load
                     }
                 }
             }
@@ -445,8 +446,8 @@ priv fn net_fetch_open_load(
     let fd = match try std.sys.Net.connect(addr, Option.None) {
         .Ok(value) => value
         .Err(_) => {
-            base_load.failed = .Some("fetch connect failed")
-            return base_load
+            load.failed = .Some("fetch connect failed")
+            return load
         }
     }
     let raw = std.os.into_raw(move fd)
@@ -454,13 +455,58 @@ priv fn net_fetch_open_load(
         .Ok(_) => {}
         .Err(_) => {
             nf_close_raw(raw)
-            base_load.failed = .Some("fetch send failed")
-            return base_load
+            load.failed = .Some("fetch send failed")
+            return load
         }
     }
     let _ = nf_set_nonblocking(raw, true)
-    base_load.raw_fd = raw
-    base_load
+    load.raw_fd = raw
+    load
+}
+
+priv fn net_fetch_open_load(
+    id: FetchId,
+    request: ae.js.vm.HostFetchRequest,
+    keepalive_reserved: u64,
+) -> NetFetchLoad needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+} {
+    let base_load = NetFetchLoad {
+        id: id
+        url: request.url.clone()
+        method: request.method.clone()
+        req_headers: request.headers.clone()
+        req_body: request.body.clone()
+        redirect_mode: request.redirect.clone()
+        credentials: request.credentials.clone()
+        redirects: 0
+        raw_fd: -1
+        phase: 0
+        head_buf: Vec.new<u8>()
+        head_ready: false
+        head_sent: false
+        status: 0
+        status_text: ""
+        headers: Vec.new<(str, str)>()
+        redirected: false
+        framing: FetchFraming.CloseDelimited
+        fixed_remaining: 0
+        chunked: ae.net.ChunkedDecoder.new()
+        body: Vec.new<u8>()
+        encodings: Vec.new<str>()
+        encoding_pending: false
+        consumed: 0
+        credit: FETCH_WINDOW
+        ended: false
+        failed: .None
+        failed_sent: false
+        done: false
+        keepalive_reserved: keepalive_reserved
+        cancelled: false
+    }
+    net_fetch_connect_current(move base_load)
 }
 
 priv fn nf_header_value_text(value: ae.net.HeaderValue) -> str {
@@ -475,11 +521,26 @@ priv fn nf_apply_head(mut load: NetFetchLoad, head: ae.net.ResponseHead) {
     load.head_ready = true
     load.status = head.status
     load.status_text = head.reason.clone()
+    let encodings = Vec.new<str>()
     let entries = head.headers.iter()
     for i in 0..entries.len() {
         let raw_name = std.text.show(entries[i].0)
         let name = std.text.ascii_lower_str(raw_name)
-        load.headers.push((name, nf_header_value_text(entries[i].1.clone())))
+        let value = nf_header_value_text(entries[i].1.clone())
+        if name == "content-encoding" {
+            for part in value.split(",") {
+                let token = std.text.ascii_lower_str(part.trim())
+                if !token.is_empty() && token != "identity" {
+                    encodings.push(token)
+                }
+            }
+        } else if name != "content-length" {
+            load.headers.push((name, value))
+        }
+    }
+    if encodings.len() > 0 {
+        load.encodings = encodings.clone()
+        load.encoding_pending = true
     }
     match ae.net.response_body_framing(head.clone()) {
         .Ok(value) => {
@@ -552,7 +613,144 @@ priv fn nf_ingest_body(mut load: NetFetchLoad, data: Vec<u8>, eof: bool) {
     let _ = consumed_bytes
 }
 
-priv fn nf_read_step(mut load: NetFetchLoad) needs { std.sys.Net } {
+priv fn nf_decode_encoded(mut load: NetFetchLoad) {
+    if !load.encoding_pending {
+        return
+    }
+    load.encoding_pending = false
+    let encodings = load.encodings.clone()
+    load.encodings = Vec.new<str>()
+    let encoded = load.body.clone()
+    let mut_body = encoded.clone()
+    let skip = load.method == "HEAD" || encoded.len() == 0
+    if !skip {
+        let index: u64 = 0
+        while index < encodings.len() {
+            let coding = encodings[encodings.len() - 1 - index].clone()
+            let decoded: Result<Vec<u8>, str> = if coding == "gzip" || coding == "x-gzip" {
+                match ae.codec.inflate_gzip(mut_body.view_of(), DECODED_BODY_MAX) {
+                    .Ok(value) => .Ok(value)
+                    .Err(e) => .Err(std.text.concat("gzip decode: ", std.text.show(e)))
+                }
+            } else if coding == "deflate" {
+                match ae.codec.inflate_http_deflate(mut_body.view_of(), DECODED_BODY_MAX) {
+                    .Ok(value) => .Ok(value)
+                    .Err(e) => .Err(std.text.concat("deflate decode: ", std.text.show(e)))
+                }
+            } else if coding == "br" {
+                match ae.codec.decompress_brotli(mut_body.view_of(), DECODED_BODY_MAX) {
+                    .Ok(value) => .Ok(value)
+                    .Err(e) => .Err(std.text.concat("brotli decode: ", std.text.show(e)))
+                }
+            } else {
+                let message: str = "unsupported content-encoding "
+                message.push(coding.clone())
+                .Err(message)
+            }
+            match decoded {
+                .Ok(value) => {
+                    mut_body = value
+                }
+                .Err(message) => {
+                    load.body = Vec.new<u8>()
+                    load.failed = .Some(message)
+                    return
+                }
+            }
+            index += 1
+        }
+    } else {
+        mut_body = Vec.new<u8>()
+    }
+    load.body = mut_body
+}
+
+priv fn nf_strip_listed(headers: Vec<(str, str)>, name: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for i in 0..headers.len() {
+        if headers[i].0 != name {
+            out.push(headers[i].clone())
+        }
+    }
+    out
+}
+
+priv fn nf_handle_redirect(move load: NetFetchLoad, location: str) -> NetFetchLoad needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+} {
+    if load.redirects >= REDIRECT_LIMIT {
+        load.failed = .Some("too many redirects")
+        return load
+    }
+    let base = match ae.url.Url.parse(load.url.clone()) {
+        .Ok(value) => value
+        .Err(_) => {
+            load.failed = .Some("invalid redirect base URL")
+            return load
+        }
+    }
+    let next = match ae.url.Url.parse_with_base(location.clone(), .Some(base.clone())) {
+        .Ok(value) => value
+        .Err(_) => {
+            load.failed = .Some("invalid redirect location")
+            return load
+        }
+    }
+    let scheme = next.scheme()
+    if scheme != "http" && scheme != "https" {
+        let message: str = "unsupported redirect scheme "
+        message.push(scheme.clone())
+        load.failed = .Some(message)
+        return load
+    }
+    let cross_origin = base.origin() != next.origin()
+    let rewrite = (load.status == 303 && !(load.method == "GET" || load.method == "HEAD"))
+        || ((load.status == 301 || load.status == 302) && load.method == "POST")
+    if rewrite {
+        load.method = "GET"
+        load.req_body = Vec.new<u8>()
+        load.req_headers = nf_strip_listed(load.req_headers.clone(), "content-encoding")
+        load.req_headers = nf_strip_listed(load.req_headers.clone(), "content-language")
+        load.req_headers = nf_strip_listed(load.req_headers.clone(), "content-location")
+        load.req_headers = nf_strip_listed(load.req_headers.clone(), "content-type")
+        load.req_headers = nf_strip_listed(load.req_headers.clone(), "content-length")
+    }
+    if cross_origin {
+        load.req_headers = nf_strip_listed(load.req_headers.clone(), "authorization")
+        load.req_headers = nf_strip_listed(load.req_headers.clone(), "proxy-authorization")
+        load.req_headers = nf_strip_listed(load.req_headers.clone(), "cookie")
+    }
+    load.req_headers = nf_strip_listed(load.req_headers.clone(), "if-none-match")
+    load.req_headers = nf_strip_listed(load.req_headers.clone(), "if-modified-since")
+    load.redirects += 1
+    load.redirected = true
+    load.url = next.serialize(true)
+    if load.raw_fd >= 0 {
+        nf_close_raw(load.raw_fd)
+        load.raw_fd = -1
+    }
+    load.phase = 0
+    load.head_buf = Vec.new<u8>()
+    load.head_ready = false
+    load.head_sent = false
+    load.status = 0
+    load.status_text = ""
+    load.headers = Vec.new<(str, str)>()
+    load.framing = FetchFraming.CloseDelimited
+    load.fixed_remaining = 0
+    load.chunked = ae.net.ChunkedDecoder.new()
+    load.body = Vec.new<u8>()
+    load.encodings = Vec.new<str>()
+    load.encoding_pending = false
+    load.consumed = 0
+    load.credit = FETCH_WINDOW
+    load.ended = false
+    net_fetch_connect_current(move load)
+}
+
+priv fn nf_read_step(mut load: NetFetchLoad) needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     if load.done || load.cancelled || load.failed.is_some() || load.ended {
         return
     }
@@ -560,7 +758,11 @@ priv fn nf_read_step(mut load: NetFetchLoad) needs { std.sys.Net } {
         return
     }
     let buffered = load.body.len() - load.consumed
-    if load.phase == 1 && buffered >= FETCH_WINDOW {
+    if load.phase == 1 && !load.encoding_pending && buffered >= FETCH_WINDOW {
+        return
+    }
+    if load.encoding_pending && load.body.len() > ENCODED_BODY_MAX {
+        load.failed = .Some("encoded response body too large")
         return
     }
     let received = match nf_recv_raw(load.raw_fd, FETCH_CHUNK_MAX) {
@@ -580,6 +782,9 @@ priv fn nf_read_step(mut load: NetFetchLoad) needs { std.sys.Net } {
             load.failed = .Some("connection closed before response head")
         } else {
             nf_ingest_body(mut load, Vec.new<u8>(), true)
+            if load.ended && load.encoding_pending {
+                nf_decode_encoded(mut load)
+            }
             if load.raw_fd >= 0 {
                 nf_close_raw(load.raw_fd)
                 load.raw_fd = -1
@@ -604,9 +809,47 @@ priv fn nf_read_step(mut load: NetFetchLoad) needs { std.sys.Net } {
                 let consumed = pair.1
                 let rest = load.head_buf.slice(consumed, load.head_buf.len())
                 load.head_buf = Vec.new<u8>()
+                let redirect_status = head.status == 301 || head.status == 302
+                    || head.status == 303 || head.status == 307 || head.status == 308
+                let location_opt: Option<str> = match head.headers.get("location") {
+                    .Some(value) => value.as_str()
+                    .None => .None
+                }
+                let mut_handled = false
+                if redirect_status && location_opt.is_some() {
+                    if load.redirect_mode == "error" {
+                        load.failed = .Some("redirect blocked by redirect mode 'error'")
+                        if load.raw_fd >= 0 {
+                            nf_close_raw(load.raw_fd)
+                            load.raw_fd = -1
+                        }
+                        mut_handled = true
+                    } else if load.redirect_mode != "manual" {
+                        match location_opt {
+                            .Some(location) => {
+                                load.status = head.status
+                                load = nf_handle_redirect(move load, location)
+                                mut_handled = true
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                if mut_handled {
+                    // Redirect hop consumed the head; the next connection is
+                    // already open (or the load failed).
+                    if load.failed.is_some() && load.raw_fd >= 0 {
+                        nf_close_raw(load.raw_fd)
+                        load.raw_fd = -1
+                    }
+                    return
+                }
                 nf_apply_head(mut load, head)
                 if rest.len() > 0 {
                     nf_ingest_body(mut load, rest, false)
+                }
+                if load.ended && load.encoding_pending {
+                    nf_decode_encoded(mut load)
                 }
             }
             .Ok(.None) => {}
@@ -618,6 +861,9 @@ priv fn nf_read_step(mut load: NetFetchLoad) needs { std.sys.Net } {
         }
     } else {
         nf_ingest_body(mut load, received, false)
+        if load.ended && load.encoding_pending {
+            nf_decode_encoded(mut load)
+        }
     }
     if load.ended || load.failed.is_some() {
         if load.raw_fd >= 0 {
@@ -629,7 +875,7 @@ priv fn nf_read_step(mut load: NetFetchLoad) needs { std.sys.Net } {
 
 pub fn NetworkServiceFetchHost.poll(
     mut r#self: NetworkServiceFetchHost,
-) -> Vec<(FetchId, FetchEvent)> needs { std.sys.Net } {
+) -> Vec<(FetchId, FetchEvent)> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let out = Vec.new<(FetchId, FetchEvent)>()
     let pending = std.mem.take(mut r#self.pending)
     for item in move pending {
@@ -653,7 +899,7 @@ pub fn NetworkServiceFetchHost.poll(
             load.failed_sent = true
             load.done = true
         } else {
-            if load.head_ready && !load.head_sent {
+            if load.head_ready && !load.head_sent && !load.encoding_pending {
                 out.push((load.id, FetchEvent.Head(HostFetchHead {
                     url: load.url.clone()
                     status: load.status
@@ -663,7 +909,7 @@ pub fn NetworkServiceFetchHost.poll(
                 })))
                 load.head_sent = true
             }
-            while load.head_sent && load.credit > 0 && load.consumed < load.body.len() {
+            while load.head_sent && !load.encoding_pending && load.credit > 0 && load.consumed < load.body.len() {
                 let available = load.body.len() - load.consumed
                 let take = std.num.min(load.credit, std.num.min(available, FETCH_CHUNK_MAX))
                 if take == 0 {
@@ -780,4 +1026,81 @@ pub fn NetworkServiceFetchHost.has_pending(r#self: NetworkServiceFetchHost) -> b
         }
     }
     false
+}
+
+
+/// Runs one script fetch through the deterministic polled host (raw
+/// non-blocking HTTP/1.1 for `http://`; synchronous profile fallback for
+/// other schemes), accumulating the complete body for the runtime bridge.
+pub fn fetch_host_with_polled_transport(
+    profile: NetworkProfile,
+    partition: ae.net.NetworkPartitionKey,
+    input: ae.js.vm.HostFetchRequest,
+    budget: std.time.Duration,
+) -> Result<ae.js.vm.HostFetchResponse, str> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+} {
+    let host = NetworkServiceFetchHost.from_service(profile.service(), partition, .None)
+    let id = match host.start(input.clone()) {
+        .Ok(value) => value
+        .Err(message) => return .Err(message),
+    }
+    let bounded = if budget.ns <= 0 { 0u64 } else { budget.ns.to_u64() }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), bounded)
+    let head_opt: Option<HostFetchHead> = .None
+    let body = Vec.new<u8>()
+    let failed = ""
+    let ended = false
+    while !ended && failed.is_empty() && std.sys.Clock.now() < deadline {
+        let events = host.poll()
+        let got: u64 = 0
+        for i in 0..events.len() {
+            match events.get_cloned(i) {
+                .Some(pair) => match pair.1 {
+                    .Head(head) => head_opt = .Some(head),
+                    .Data(chunk) => {
+                        got += chunk.len()
+                        body.push_bytes(chunk.view_of())
+                    }
+                    .End => ended = true,
+                    .Failed(message) => failed = message.clone(),
+                },
+                .None => {}
+            }
+        }
+        if got > 0 {
+            host.credit(id, got)
+        } else if !ended && failed.is_empty() {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    if failed.is_empty() && !ended {
+        host.cancel(id)
+        return .Err("fetch timed out")
+    }
+    if !failed.is_empty() {
+        return .Err(failed)
+    }
+    let head = match head_opt {
+        .Some(value) => value,
+        .None => return .Err("fetch produced no response head"),
+    }
+    let headers = Vec.new<(str, str)>()
+    for pair in head.headers {
+        if pair.0 == "set-cookie" || pair.0 == "set-cookie2" {
+            continue
+        }
+        headers.push((pair.0.clone(), pair.1.clone()))
+    }
+    .Ok(ae.js.vm.HostFetchResponse {
+        url: head.url.clone()
+        status: head.status
+        status_text: head.status_text.clone()
+        headers: headers
+        body: body
+        redirected: head.redirected
+    })
 }

@@ -511,27 +511,51 @@ pub fn NetLoader.load(
     }
 }
 
-priv struct NetProfileBucketArg {
+@derive(Copy)
+priv struct PrefetchCursor {
+    next: u64
+    total: u64
+}
+
+priv struct NetProfilePoolArg {
     keys: Vec<str>
     profile: NetworkProfile
     partition: ae.net.NetworkPartitionKey
     policy: NetworkPolicy
     deadline_ns: u64
+    cursor: std.sync.Shared<std.sync.Mutex<PrefetchCursor>>
 }
 
-priv fn net_profile_fetch_bucket(move arg: NetProfileBucketArg) -> Vec<(str, NetSlot)> needs {
+priv fn net_profile_pool_worker(
+    move arg: NetProfilePoolArg,
+) -> Vec<(str, NetSlot)> needs {
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
     std.sys.Fs,
 } {
+    let NetProfilePoolArg { keys, profile, partition, policy, deadline_ns, cursor } = move arg
     let slots = Vec.new<(str, NetSlot)>()
-    for key in arg.keys {
-        let remaining = net_remaining(arg.deadline_ns, std.sys.Clock.now())
+    let resource_ns = net_clamped_budget(policy.resource_timeout).ns
+    loop {
+        let index_opt = std.sync.Shared.with_mutex(cursor) { mut state =>
+            if state.next >= state.total {
+                Option.None
+            } else {
+                let i = state.next
+                state.next += 1
+                Option.Some(i)
+            }
+        }
+        let index = match index_opt {
+            .Some(value) => value,
+            .None => break,
+        }
+        let key = keys[index].clone()
+        let remaining = net_remaining(deadline_ns, std.sys.Clock.now())
         if remaining == 0 {
             break
         }
-        let resource_ns = net_clamped_budget(arg.policy.resource_timeout).ns
         let budget_ns: u64 = if resource_ns <= 0 {
             0
         } else if resource_ns.to_u64() < remaining {
@@ -540,45 +564,47 @@ priv fn net_profile_fetch_bucket(move arg: NetProfileBucketArg) -> Vec<(str, Net
             remaining
         }
         let budget = std.time.Duration { ns: budget_ns.to_i64() }
-        let outcome = profile_fetch_body(arg.profile, arg.partition, key.clone(), key.clone(), budget)
+        let outcome = profile_fetch_body(profile, partition, key.clone(), key.clone(), budget)
         match outcome {
             .Ok(body) => slots.push((key.clone(), NetSlot.Ready {
                 content_type: body.content_type
                 body: body.body
                 final_url: body.final_url
             })),
-            .Err(failure) => slots.push((key.clone(), NetSlot.Failed(failure)))
+            .Err(failure) => slots.push((key.clone(), NetSlot.Failed(failure))),
         }
     }
+    std.sync.Shared.release_mutex(move cursor)
     slots
 }
 
 /// One prefetch worker's ordered share of the uncached keys.
-priv struct NetBucket {
+priv struct NetPoolArg {
     keys: Vec<str>
     partition: ae.net.NetworkPartitionKey
     policy: NetworkPolicy
     deadline_ns: u64
     entropy_seed: Vec<u8>
+    cursor: std.sync.Shared<std.sync.Mutex<PrefetchCursor>>
 }
 
-/// Fetches one bucket in order with a worker-owned client.
-///
-/// Spec: CSS/HTML resource loading leaves independent subresource order
-/// unconstrained; only the page cache is authoritative for later reads.
-priv fn net_fetch_bucket(move bucket: NetBucket) -> Vec<(str, NetSlot)> needs {
+/// Fetches claimed keys with one worker-owned client, bounded by the shared
+/// dynamic cursor and `prefetch_workers`.
+priv fn net_pool_worker(move arg: NetPoolArg) -> Vec<(str, NetSlot)> needs {
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
     std.sys.Fs,
 } {
+    let NetPoolArg { keys, partition, policy, deadline_ns, entropy_seed, cursor } = move arg
     let slots: Vec<(str, NetSlot)> = []
-    let resource_ns = net_clamped_budget(bucket.policy.resource_timeout).ns
-    let client = match new_client(bucket.policy.resource_timeout) {
-        .Ok(value) => value.with_entropy_seed(bucket.entropy_seed)
+    let resource_ns = net_clamped_budget(policy.resource_timeout).ns
+    let client = match new_client(policy.resource_timeout) {
+        .Ok(value) => value.with_entropy_seed(entropy_seed),
         .Err(error) => {
             let message = std.text.show(error)
-            for key in bucket.keys {
+            std.sync.Shared.release_mutex(move cursor)
+            for key in keys {
                 slots.push((
                     key.clone(),
                     NetSlot.Failed(ResourceFailure.new(
@@ -591,8 +617,22 @@ priv fn net_fetch_bucket(move bucket: NetBucket) -> Vec<(str, NetSlot)> needs {
             return slots
         }
     }
-    for key in bucket.keys {
-        let remaining = net_remaining(bucket.deadline_ns, std.sys.Clock.now())
+    loop {
+        let index_opt = std.sync.Shared.with_mutex(cursor) { mut state =>
+            if state.next >= state.total {
+                Option.None
+            } else {
+                let i = state.next
+                state.next += 1
+                Option.Some(i)
+            }
+        }
+        let index = match index_opt {
+            .Some(value) => value,
+            .None => break,
+        }
+        let key = keys[index].clone()
+        let remaining = net_remaining(deadline_ns, std.sys.Clock.now())
         if remaining == 0 {
             break
         }
@@ -606,7 +646,7 @@ priv fn net_fetch_bucket(move bucket: NetBucket) -> Vec<(str, NetSlot)> needs {
         let budget = std.time.Duration { ns: budget_ns.to_i64() }
         let slot = match fetch_body(
             mut client,
-            bucket.partition,
+            partition,
             key.clone(),
             key.clone(),
             budget,
@@ -620,6 +660,7 @@ priv fn net_fetch_bucket(move bucket: NetBucket) -> Vec<(str, NetSlot)> needs {
         }
         slots.push((key.clone(), slot))
     }
+    std.sync.Shared.release_mutex(move cursor)
     slots
 }
 
@@ -657,106 +698,93 @@ pub fn NetLoader.prefetch(
     let partition = r#self.partition.clone()
     let policy = r#self.policy
     let deadline_ns = r#self.deadline_ns
+    let workers = std.num.min(policy.workers(), keys.len())
+    if workers == 0 {
+        return
+    }
+    let cursor = std.sync.Shared.new_mutex<PrefetchCursor>(PrefetchCursor {
+        next: 0
+        total: keys.len()
+    })
+    let results = Vec.new<(str, NetSlot)>()
     match r#self.profile {
         .Some(profile) => {
-            // Dynamic work queue bounded by prefetch_workers: a slow key
-            // never blocks the remaining keys behind a fixed bucket.
-            let bucket_results: Vec<Vec<(str, NetSlot)>> = Vec.new()
-            let bucket_handles: Vec<std.sys.Thread<Vec<(str, NetSlot)>>> = Vec.new()
-            let bucket_fallbacks: Vec<Vec<(str, NetSlot)>> = Vec.new()
-            let bucket_index: u64 = 0
-            while bucket_index < keys.len() {
-                let one_key = Vec.new<str>()
-                one_key.push(keys[bucket_index].clone())
-                let bucket_arg = NetProfileBucketArg {
-                    keys: one_key
+            let handles = Vec.new<std.sys.Thread<Vec<(str, NetSlot)>>>()
+            let worker_index: u64 = 0
+            while worker_index < workers {
+                let arg = NetProfilePoolArg {
+                    keys: keys.clone()
                     profile: profile
                     partition: partition.clone()
                     policy: policy
                     deadline_ns: deadline_ns
+                    cursor: std.sync.Shared.share(cursor)
                 }
-                match std.sys.Thread.spawn(move bucket_arg, { move item => net_profile_fetch_bucket(move item) }) {
-                    .Ok(handle) => bucket_handles.push(move handle),
+                match std.sys.Thread.spawn(move arg, { move item => net_profile_pool_worker(move item) }) {
+                    .Ok(handle) => handles.push(move handle),
                     .Err(error) => {
                         let std.sys.Thread.SpawnError { arg: failed, .. } = move error
-                        bucket_fallbacks.push(net_profile_fetch_bucket(move failed))
+                        let inline = net_profile_pool_worker(move failed)
+                        for pair in move inline {
+                            results.push(pair)
+                        }
                     }
                 }
-                bucket_index += 1
+                worker_index += 1
             }
-            for handle in move bucket_handles {
-                bucket_results.push(std.sys.Thread.join(move handle))
-            }
-            for item in move bucket_fallbacks {
-                bucket_results.push(item)
-            }
-            for batch in move bucket_results {
-                for pair in batch {
-                    let key = pair.0
-                    match pair.1 {
-                        .Ready { content_type, body, final_url } => r#self.store_ready(key, ReadyBody {
-                            content_type: content_type.clone()
-                            body: body.clone()
-                            final_url: final_url.clone()
-                        }),
-                        .Failed(failure) => r#self.store_failed(key, failure)
-                    }
-                }
-            }
-            return
-        }
-        .None => {}
-    }
-    let seed_count = r#self.entropy_seeds.len()
-    let results: Vec<(str, NetSlot)> = []
-    let handles: Vec<std.sys.Thread<Vec<(str, NetSlot)>>> = []
-    let bucket_index: u64 = 0
-    while bucket_index < keys.len() {
-        let seed_index = if seed_count == 0 {
-            0
-        } else if bucket_index + 1 < seed_count {
-            bucket_index + 1
-        } else {
-            0
-        }
-        let entropy_seed = if seed_count == 0 {
-            Vec.new<u8>()
-        } else {
-            r#self.entropy_seeds[seed_index].clone()
-        }
-        let one_key = Vec.new<str>()
-        one_key.push(keys[bucket_index].clone())
-        let arg = NetBucket {
-            keys: one_key
-            partition: partition.clone()
-            policy: policy
-            deadline_ns: deadline_ns
-            entropy_seed: entropy_seed.clone()
-        }
-        match std.sys.Thread.spawn(move arg, { move item => net_fetch_bucket(move item) }) {
-            .Ok(handle) => handles.push(move handle),
-            .Err(error) => {
-                let std.sys.Thread.SpawnError { arg: failed, .. } = move error
-                let inline = net_fetch_bucket(NetBucket {
-                    keys: failed.keys
-                    partition: partition.clone()
-                    policy: policy
-                    deadline_ns: deadline_ns
-                    entropy_seed: entropy_seed
-                })
-                for pair in move inline {
+            for handle in move handles {
+                let joined = std.sys.Thread.join(move handle)
+                for pair in move joined {
                     results.push(pair)
                 }
             }
         }
-        bucket_index += 1
-    }
-    for handle in move handles {
-        let joined = std.sys.Thread.join(move handle)
-        for pair in move joined {
-            results.push(pair)
+        .None => {
+            let seed_count = r#self.entropy_seeds.len()
+            let handles = Vec.new<std.sys.Thread<Vec<(str, NetSlot)>>>()
+            let worker_index: u64 = 0
+            while worker_index < workers {
+                let seed_index = if seed_count == 0 {
+                    0
+                } else if worker_index + 1 < seed_count {
+                    worker_index + 1
+                } else {
+                    0
+                }
+                let entropy_seed = if seed_count == 0 {
+                    Vec.new<u8>()
+                } else {
+                    r#self.entropy_seeds[seed_index].clone()
+                }
+                let arg = NetPoolArg {
+                    keys: keys.clone()
+                    partition: partition.clone()
+                    policy: policy
+                    deadline_ns: deadline_ns
+                    entropy_seed: entropy_seed.clone()
+                    cursor: std.sync.Shared.share(cursor)
+                }
+                match std.sys.Thread.spawn(move arg, { move item => net_pool_worker(move item) }) {
+                    .Ok(handle) => handles.push(move handle),
+                    .Err(error) => {
+                        let std.sys.Thread.SpawnError { arg: failed, .. } = move error
+                        let inline = net_pool_worker(move failed)
+                        for pair in move inline {
+                            results.push(pair)
+                        }
+                    }
+                }
+                worker_index += 1
+            }
+            for handle in move handles {
+                let joined = std.sys.Thread.join(move handle)
+                for pair in move joined {
+                    results.push(pair)
+                }
+            }
         }
     }
+    std.sync.Shared.release_mutex(move cursor)
     for pair in move results {
         let key = pair.0
         match pair.1 {
@@ -963,6 +991,7 @@ pub fn NetLoader.fetch_for_script(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Fs,
 } {
     let mut_request = ae.net.FetchRequest.get(input.url, r#self.partition)
     mut_request.method = input.method.clone()
@@ -986,6 +1015,15 @@ pub fn NetLoader.fetch_for_script(
     let budget = match r#self.next_budget() {
         .Some(value) => value
         .None => return .Err("Page fetch deadline exceeded")
+    }
+    if r#self.profile is .Some(profile) {
+        return execute_script_fetch_profile(
+            profile,
+            r#self.base.clone(),
+            r#self.partition.clone(),
+            input,
+            budget,
+        )
     }
     r#self.client.timeouts.total = Option.Some(budget)
     let response = if input.mode == "same-origin" {
@@ -2012,13 +2050,15 @@ test "net_loader seeded post and script fetches draw OS entropy and complete" {
 
 /// State owned by one profile handle.
 ///
-/// Blood adaptation: `ae-net` 0.0.26 has no `service::NetworkService` reactor
-/// and its `HttpClient` carries a non-storable reputation callback, so the
-/// profile keeps the shared counters in a hot box and constructs one pooled
-/// `HttpClient` per operation. Cookies and connection pooling therefore do not
-/// persist across navigations; see PORT_STATUS.md.
+/// Holds a reusable client pool, the shared partitioned cookie jar, and the
+/// TLS configuration template so cookies, TLS sessions, and idle pooled
+/// connections persist across navigations through the same profile.
 struct NetProfileState {
     tls_handshakes: u64
+    clients: Vec<ae.net.HttpClient>
+    cookies: ae.net.CookieStore
+    tls_config: Option<ae.net.ClientConfig>
+    user_agent: ae.net.UserAgent
 }
 
 /// Profile-scoped handle to a shared HTTP transport configuration.
@@ -2046,7 +2086,8 @@ pub struct PoolStats {
 /// Handle to the profile's shared network transport.
 ///
 /// Blood adaptation for `ae_net::service::NetworkService`; it exposes profile
-/// statistics and the shared partition without a separate reactor thread.
+/// statistics, the shared partition, and a reusable TLS client pool while
+/// keeping deterministic synchronous fetch delivery.
 @derive(Copy, Eq)
 pub struct NetworkService {
     priv handle: u64
@@ -2054,14 +2095,41 @@ pub struct NetworkService {
 }
 
 pub fn NetworkService.pool_stats(r#self: NetworkService) -> Result<PoolStats, NetworkError> {
-    let state = std.hot.with_box<NetProfileState, PoolStats>(r#self.handle) { state =>
-        PoolStats { tcp_tls_handshakes: state.tls_handshakes }
+    let state = std.hot.try_with_box<std.sync.Shared<std.sync.Mutex<NetProfileState>>, PoolStats>(r#self.handle) { shared =>
+        std.sync.Shared.with_mutex(shared) { state =>
+            PoolStats { tcp_tls_handshakes: state.tls_handshakes }
+        }
     }
-    .Ok(state)
+    match state {
+        .Some(value) => .Ok(value),
+        .None => .Err(NetworkError.Transport("profile box unavailable")),
+    }
 }
 
 pub fn NetworkService.storage_partition(r#self: NetworkService) -> ae.base.StoragePartitionId {
     ae.base.StoragePartitionId.new(r#self.partition_raw)
+}
+
+/// Builds a shared transport with a caller-supplied TLS configuration.
+pub fn NetworkService.new(
+    user_agent: ae.net.UserAgent,
+    tls_config: ae.net.ClientConfig,
+) -> Result<NetworkService, NetworkError> {
+    let shared = std.sync.Shared.new_mutex<NetProfileState>(NetProfileState {
+        tls_handshakes: 0
+        clients: Vec.new<ae.net.HttpClient>()
+        cookies: ae.net.CookieStore.default()
+        tls_config: .Some(tls_config.clone())
+        user_agent: user_agent.clone()
+    })
+    let boxed = std.hot.try_box_new<std.sync.Shared<std.sync.Mutex<NetProfileState>>>(move shared)
+    match boxed {
+        .Ok(handle) => .Ok(NetworkService { handle: handle, partition_raw: 0 }),
+        .Err(shared_err) => {
+            std.sync.Shared.release_mutex(shared_err)
+            .Err(NetworkError.Transport("profile box allocation failed"))
+        }
+    }
 }
 
 /// Wraps an existing [`NetworkService`].
@@ -2077,12 +2145,20 @@ pub fn NetworkProfile.from_service(
 
 /// Creates a fresh isolated profile handle.
 pub fn NetworkProfile.new() -> Result<NetworkProfile, NetworkError> {
-    let boxed = std.hot.try_box_new_shared<NetProfileState>(NetProfileState {
+    let shared = std.sync.Shared.new_mutex<NetProfileState>(NetProfileState {
         tls_handshakes: 0
+        clients: Vec.new<ae.net.HttpClient>()
+        cookies: ae.net.CookieStore.default()
+        tls_config: .None
+        user_agent: user_agent()
     })
+    let boxed = std.hot.try_box_new<std.sync.Shared<std.sync.Mutex<NetProfileState>>>(move shared)
     match boxed {
-        .Ok(handle) => .Ok(NetworkProfile { handle: handle, partition_raw: 0 })
-        .Err(_) => .Err(NetworkError.Transport("profile box allocation failed"))
+        .Ok(handle) => .Ok(NetworkProfile { handle: handle, partition_raw: 0 }),
+        .Err(shared_err) => {
+            std.sync.Shared.release_mutex(shared_err)
+            .Err(NetworkError.Transport("profile box allocation failed"))
+        }
     }
 }
 
@@ -2095,6 +2171,22 @@ pub fn NetworkProfile.default_profile() -> Result<NetworkProfile, NetworkError> 
     NetworkProfile.new()
 }
 
+/// Closes idle pooled connections held by this profile.
+pub fn NetworkProfile.close_connections(profile: NetworkProfile) needs { std.sys.Net } {
+    let _ = std.hot.try_with_box<std.sync.Shared<std.sync.Mutex<NetProfileState>>, ()>(profile.handle) { shared =>
+        std.sync.Shared.with_mutex(shared) { mut state =>
+            loop {
+                match try state.clients.pop() {
+                    .Ok(client) => {
+                        client.close_idle_connections()
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+    }
+}
+
 /// Shared network service handle for this profile.
 pub fn NetworkProfile.service(r#self: NetworkProfile) -> NetworkService {
     NetworkService { handle: r#self.handle, partition_raw: r#self.partition_raw }
@@ -2103,6 +2195,75 @@ pub fn NetworkProfile.service(r#self: NetworkProfile) -> NetworkService {
 /// Storage partition identifier associated with this profile.
 pub fn NetworkProfile.storage_partition(r#self: NetworkProfile) -> ae.base.StoragePartitionId {
     ae.base.StoragePartitionId.new(r#self.partition_raw)
+}
+
+priv fn profile_checkout(
+    profile: NetworkProfile,
+) -> Result<ae.net.HttpClient, ae.net.ClientError> needs { std.sys.Fs } {
+    let outcome = std.hot.try_with_box<std.sync.Shared<std.sync.Mutex<NetProfileState>>, Result<Option<ae.net.HttpClient>, ae.net.ClientError>>(profile.handle) { shared =>
+        std.sync.Shared.with_mutex(shared) { mut state =>
+            let popped: Option<ae.net.HttpClient> = match try state.clients.pop() {
+                .Ok(value) => Option.Some(value)
+                .Err(_) => Option.None
+            }
+            match popped {
+                .Some(client) => .Ok(.Some(client)),
+                .None => {
+                    let config_opt = state.tls_config.clone()
+                    match config_opt {
+                        .Some(config) => {
+                            .Ok(.Some(ae.net.HttpClient.with_tls_config(
+                                state.user_agent.clone(),
+                                config,
+                            )))
+                        }
+                        .None => {
+                            match ae.net.HttpClient.new(state.user_agent.clone()) {
+                                .Ok(client) => .Ok(.Some(client)),
+                                .Err(error) => .Err(error),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let resolved = match outcome {
+        .Some(value) => value,
+        .None => return .Err(ae.net.ClientError.Transport("profile box unavailable")),
+    }
+    match resolved {
+        .Ok(.Some(client)) => .Ok(client),
+        .Ok(.None) => .Err(ae.net.ClientError.Transport("profile client unavailable")),
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn profile_checkin(
+    profile: NetworkProfile,
+    move client: ae.net.HttpClient,
+    handshake_delta: u64,
+) {
+    let cookies = client.cookies.clone()
+    let _ = std.hot.try_with_box<std.sync.Shared<std.sync.Mutex<NetProfileState>>, ()>(profile.handle) { shared =>
+        std.sync.Shared.with_mutex(shared) { mut state =>
+            state.cookies.merge_from(cookies.clone())
+            state.clients.push(move client)
+            state.tls_handshakes = state.tls_handshakes.saturating_add(handshake_delta)
+        }
+    }
+}
+
+priv fn profile_shared_cookies(profile: NetworkProfile) -> ae.net.CookieStore {
+    let cookies = std.hot.try_with_box<std.sync.Shared<std.sync.Mutex<NetProfileState>>, ae.net.CookieStore>(profile.handle) { shared =>
+        std.sync.Shared.with_mutex(shared) { state =>
+            state.cookies.clone()
+        }
+    }
+    match cookies {
+        .Some(value) => value,
+        .None => ae.net.CookieStore.default(),
+    }
 }
 
 priv fn profile_request(
@@ -2117,10 +2278,9 @@ priv fn profile_request(
     std.sys.Fs,
 } {
     let bounded = net_clamped_budget(budget)
-    let is_https = request.url.starts_with("https://")
-    let client = match ae.net.HttpClient.new(user_agent()) {
+    let client = match profile_checkout(profile) {
         .Ok(value) => value
-        .Err(error) => return .Err(ae.net.ClientError.Tls(error_to_tls(error)))
+        .Err(error) => return .Err(error)
     }
     client.timeouts = ae.net.Timeouts {
         connect: bounded
@@ -2128,21 +2288,15 @@ priv fn profile_request(
         write: bounded
         total: .Some(bounded)
     }
+    client.cookies = profile_shared_cookies(profile)
+    let before = client.tls_handshakes_opened()
     let outcome = match same_origin_base {
         .Some(base) => client.fetch_same_origin(request, base)
         .None => client.fetch(request)
     }
-    match outcome {
-        .Ok(response) => {
-            if is_https {
-                std.hot.with_box_mut<NetProfileState, ()>(profile.handle) { mut state =>
-                    state.tls_handshakes += 1
-                }
-            }
-            .Ok(response)
-        }
-        .Err(error) => .Err(error)
-    }
+    let delta = client.tls_handshakes_opened().saturating_sub(before)
+    profile_checkin(profile, move client, delta)
+    outcome
 }
 
 priv fn error_to_tls(error: ae.net.ClientError) -> ae.net.AuxTlsError {
@@ -2672,6 +2826,25 @@ pub fn fetch_for_script_url(
     fetch_for_script_url_with_profile(profile, document_url, input)
 }
 
+priv fn script_response_header(
+    headers: Vec<(str, str)>,
+    name: str,
+) -> Option<str> {
+    for i in 0..headers.len() {
+        if headers[i].0 == name {
+            return .Some(headers[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn script_origin_of(url_text: str) -> str {
+    match ae.url.Url.parse(url_text) {
+        .Ok(parsed) => parsed.origin().serialize(),
+        .Err(_) => "null"
+    }
+}
+
 priv fn execute_script_fetch_profile(
     profile: NetworkProfile,
     base: ae.url.Url,
@@ -2684,56 +2857,65 @@ priv fn execute_script_fetch_profile(
     std.sys.Dns,
     std.sys.Fs,
 } {
-    let request = ae.net.FetchRequest.get(input.url.clone(), partition)
-    request.method = input.method.clone()
-    request.body = input.body.clone()
-    request.include_credentials = input.credentials != "omit"
-    request.redirect_mode = match input.redirect.clone() {
-        "error" => ae.net.RedirectMode.Error
-        "manual" => ae.net.RedirectMode.Manual
-        _ => ae.net.RedirectMode.Follow
-    }
-    for pair in input.headers {
+    let filtered = Vec.new<(str, str)>()
+    for pair in input.headers.clone() {
         let lower = std.text.ascii_lower_str(pair.0.clone())
         if script_header_allowed(lower.clone(), pair.1.clone()) {
-            match request.headers.append_str(lower, pair.1) {
-                .Ok(_) => {}
-                .Err(error) => return .Err(std.text.show(error))
+            filtered.push((lower, pair.1.clone()))
+        }
+    }
+    let forwarded = ae.js.vm.HostFetchRequest {
+        url: input.url.clone()
+        method: input.method.clone()
+        headers: filtered
+        body: input.body.clone()
+        mode: input.mode.clone()
+        credentials: input.credentials.clone()
+        redirect: input.redirect.clone()
+    }
+    let response = match fetch_host_with_polled_transport(
+        profile,
+        partition,
+        forwarded,
+        budget,
+    ) {
+        .Ok(value) => value
+        .Err(message) => return .Err(message),
+    }
+    if input.mode == "same-origin" {
+        if script_origin_of(input.url.clone()) != script_origin_of(response.url.clone()) {
+            return .Err("same-origin fetch policy")
+        }
+    }
+    if input.mode == "cors" {
+        let request_origin = script_origin_of(input.url.clone())
+        let response_origin = script_origin_of(response.url.clone())
+        if request_origin != "null" && response_origin != "null" && request_origin != response_origin {
+            let allowed = match script_response_header(response.headers.clone(), "access-control-allow-origin") {
+                .Some(value) => {
+                    let trimmed = value.trim().clone()
+                    if input.credentials == "include" {
+                        let credentials_ok = match script_response_header(
+                            response.headers.clone(),
+                            "access-control-allow-credentials",
+                        ) {
+                            .Some(flag) => flag.trim() == "true",
+                            .None => false,
+                        }
+                        trimmed == request_origin && credentials_ok
+                    } else {
+                        trimmed == "*" || trimmed == request_origin
+                    }
+                }
+                .None => false,
+            }
+            if !allowed {
+                return .Err("CORS check failed for cross-origin response")
             }
         }
     }
-    let same_origin: Option<ae.url.Url> = if input.mode == "same-origin" {
-        .Some(base.clone())
-    } else {
-        .None
-    }
-    let response = match profile_request(profile, request, budget, same_origin) {
-        .Ok(value) => value
-        .Err(error) => return .Err(map_client(input.url.clone(), error).show_text())
-    }
-    let headers = Vec.new<(str, str)>()
-    let entries = response.headers.iter()
-    for i in 0..entries.len() {
-        let raw_name = std.text.show(entries[i].0)
-        let name = std.text.ascii_lower_str(raw_name)
-        if name == "set-cookie" || name == "set-cookie2" {
-            continue
-        }
-        let value = match entries[i].1.as_str() {
-            .Some(text) => text.clone()
-            .None => entries[i].1.as_lossy_string()
-        }
-        headers.push((name, value))
-    }
-    let redirected = response.redirected || response.url != input.url
-    .Ok(ae.js.vm.HostFetchResponse {
-        url: response.url.clone()
-        status: response.status
-        status_text: response.status_text.clone()
-        headers: headers
-        body: response.body.clone()
-        redirected: redirected
-    })
+    let _ = base
+    .Ok(response)
 }
 
 priv fn NetworkError.show_text(r#self: NetworkError) -> str {

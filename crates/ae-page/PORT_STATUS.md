@@ -76,8 +76,10 @@ crates/ae-page` reports 110 runnable tests passing and 13 skipped declarations
 
 ## Exact dependency and behavior gaps (skipped tests)
 
-All skipped Rust tests carry an `@skip("...")` reason in source and are listed
-here with the missing Blood dependency behavior:
+Earlier T231/T239 snapshots listed 12 dependency skips; T248 and T258 closed
+all of them. The current suite has **128 test declarations: 127 pass and 1
+skipped** (`golden_pages regenerate_goldens`, manual golden regenerator).
+The historical dependency table below is retained for traceability:
 
 | Rust test | Reason |
 |---|---|
@@ -120,11 +122,14 @@ Additional non-Rust/adapted skips:
 - Synthetic bold dilates masks horizontally and synthetic oblique shears
   outlines/masks; synthetic bold on `glyph_outline` (transformed-text path) is
   not applied, matching the upstream provider.
-- `NetworkService` does not persist cookies/connections across navigations and
-  has no HTTP/2, streaming credit window, async cancellation, or keepalive
-  budget.
-- `ProgressiveNavigation` has no background worker/reactor; it fetches and
-  emits events synchronously and relies on `wake` callbacks.
+- `NetworkProfile`/`NetworkService` persist cookies, TLS sessions, and pooled
+  HTTP/1.1/HTTP/2 connections across navigations through a reusable client
+  pool (T258), but the polled `NetworkServiceFetchHost` raw HTTP/1.1 path is
+  plain `http://` only, opens one socket per load (no polled keep-alive pool),
+  and falls back to the synchronous profile transport for `https://`.
+- `ProgressiveNavigation` has no background worker/reactor; non-critical
+  delivery is poll-driven and late enqueues fetch on temporary threads, and
+  `WakeCallback` remains a bare no-capture function pointer.
 - `PhaseTrace` is a minimal receipt serializer rather than an instrumented
   per-phase timing trace.
 - `image_decode_stats` counters are proxy/incomplete as noted above.
@@ -209,3 +214,66 @@ TLS/H2 session pooling and the manual golden regenerator). Remaining gaps:
 TLS/H2 streaming/connection pooling/cross-navigation cookie jar, JS runtime
 fetch/XHR/streams/AbortController wiring, content-encoding decoding, poll-driven
 late enqueue delivery, and strict prefetch worker cap.
+
+
+## T258 persistent session, polled host extensions, and runtime fetch bridge
+
+- **Persistent profile transport / cross-navigation cookies + pooling + TLS/H2**:
+  `NetworkProfile` state is now a shared mutex holding a reusable
+  `ae.net.HttpClient` pool, the shared partitioned `CookieStore`, and the
+  caller's TLS configuration template (`NetworkService.new(ua, tls_config)`,
+  `NetworkService.with_tls_config`-equivalent `from_service`). Requests check
+  clients out of the pool, seed the client cookie jar from the shared jar,
+  and merge cookies/actual TCP+TLS handshake deltas back on return, so cookies,
+  TLS session tickets, idle HTTP/1.1 connections, and HTTP/2 streams persist
+  across navigations. `render_url_with_profile` now threads its profile into
+  `RenderOptions.network_profile` so subresources, iframes, and script fetches
+  all share that session.
+- **`login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls`**:
+  unskipped and passing against a real loopback TLS 1.3 + ALPN `h2` server
+  fixture in `tests_integration.blood`: POST `/login` -> 302 `/home?welcome=1`,
+  nav1 `/page1` iframe `/embed` + credentialed `fetch('/api/me?v=1')`, nav2
+  `/page2` iframe + fetch share `sid=session42`; `pool_stats` reports exactly
+  1 TCP+TLS handshake and the server accepts exactly 1 TCP connection across
+  login plus both navigations.
+- **Polled `NetworkServiceFetchHost`**: added `follow`/`manual`/`error`
+  redirect handling (301/302/303/307/308, POST rewrite, cross-origin
+  credential-header stripping, 20-hop limit), `gzip`/`deflate`/`br` body
+  decoding via `ae-codec` (headers stripped, typed failures for malformed or
+  unsupported codings), and bounded encoded-body buffering. Plain `http://`
+  bodies still stream with the existing 256 KiB credits; encoded bodies are
+  decoded after framing completes.
+- **Strict prefetch bound**: both profile and non-profile prefetch now run a
+  dynamic shared work queue with at most `NetworkPolicy.workers()` threads
+  (bounded by `prefetch_workers`, clamped 1-16); a slow key no longer
+  serializes later keys and the thread count cannot exceed the policy cap.
+  New test `prefetch_worker_count_is_strictly_bounded` observes peak active
+  connections == 2 for `workers=2`.
+- **Runtime fetch/XHR/stream/abort/beacon bridge**: page script fetches with a
+  profile are executed through `fetch_host_with_polled_transport` (polled raw
+  HTTP/1.1 host for `http://`, synchronous persistent-profile fallback for
+  `https://`), with same-origin/CORS checks retained. `ae-runtime`'s
+  `script_fetch` bridge now supports `AbortController` signals (pre-aborted and
+  queued requests reject with `AbortError` and are removed from the host
+  queue), `ReadableStream` response bodies (VM stream reader over the fetched
+  body), an async `XMLHttpRequest` wrapper over the same queue with
+  status/headers/responseText/load/error/abort events, and
+  `navigator.sendBeacon` with a 64 KiB enqueue budget. New real page tests:
+  `page_script_fetch_uses_polled_host_for_redirect_and_content_encoding`,
+  `page_fetch_abort_controller_and_readable_stream_body`,
+  `page_xhr_and_send_beacon_use_runtime_fetch_bridge`.
+- **Tests**: `blood test crates/ae-page --timeout 180` -> 127 passed, 0 failed,
+  1 skipped (manual golden); `blood test crates/ae-net --timeout 180` -> 489
+  passed; `blood test crates/ae-runtime --timeout 180` -> 256 passed;
+  `blood check` clean. Rust comparison: 98 upstream ae-page test names plus
+  adapted/Blood-only tests; 127 active Blood tests pass.
+- **Exact remaining gaps**: `NetworkServiceFetchHost` still has no TLS/H2
+  streaming implementation (https requests use the synchronous persistent
+  profile transport) and no raw-socket keep-alive pool reuse between polled
+  loads; page-script response bodies arrive as one buffered body to the VM
+  stream rather than incremental `ReadableStream` chunks; script abort rejects
+  the promise/removes queued requests but cannot cancel an already-dispatched
+  polled socket (host `cancel()` API exists); the XHR wrapper lacks timeout,
+  upload progress, and sync-request support in the page bridge; `sendBeacon`
+  enforces the 64 KiB budget in the JS bridge while host keepalive socket
+  framing remains via the queued fetch.
