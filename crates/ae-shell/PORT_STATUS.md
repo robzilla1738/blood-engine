@@ -521,3 +521,58 @@ changes, no unsafe/stubs/trait objects, no other crate edits):
 - **Linux Wayland**: the Wayland replay surface and deterministic smoke plan
   helper are tested; a native Linux Wayland compositor/window smoke remains
   platform-gated and cannot run on this macOS host.
+
+## T251 upstream deltas (80d9660b)
+
+Closed the next feasible `ae-shell` / `ae-appkit` slice in Blood (no Rust tree
+changes, no central docs/workspace edits, no unsafe/stubs/todo):
+
+| Upstream area | Blood file | What landed |
+|---|---|---|
+| Shared-kernel window tabs | `window_ui.blood` | `WindowSession` now owns one `SharedBrowserKernel` reference created/warmed by `window_shared_kernel`; initial file/URL tabs, blank tabs, and the live replay window open through `window_open_tab_with_kernel`/`InteractiveBrowser.open_with_base_and_kernel` on one site-isolated kernel, and the owner reference is released after all tab browsers shut down. Added a live 2-tab test proving same-site renderer pid sharing, distinct frames/realms, peer survival after closing one tab, and final kernel release (`tabs`/`live_renderers` drop to zero). |
+| Continuous retained sprite present path | `viewport_renderer.blood`, `window_ui.blood` | Split `CachedViewport` pixel and scene retained caches; added `RetainedSpriteFrame` and `CachedViewport.try_present_retained_sprite`: unchanged safe scenes reuse previous pixels with zero paint, and a single changed opaque-solid-rect unit is composited through `SpriteCompositorCache` over a cached clean background built from the other retained units. `window_present` tries this path for animated frames via `window_try_retained_animated_frame` (only tracked active animations, scroll origin, and opaque unclipped solid-rect scenes) and falls back to the headless rasterizer for glyphs/images/backdrops/fixed-or-sticky/scrolled/multi-unit changes. Test proves bit-for-bit equality with `render_live_document_view`, background reuse, no-op reuse, and glyph fallback. |
+| Rich AppKit pump + dead-key/IME bridge | `ae-appkit/lib.blood`, `ae-appkit/platform.blood`, `window_ui.blood` | Added stepwise `RichPump`/`RichPumpOutcome`/`RichPumpStep` and `Window.rich_pump_step`, sharing the same `extract_rich_raw_event`/`DeadKeyComposer`/disposition/visibility/appearance/resize-poll pipeline as `run_rich_with_schedule` while keeping the linear Blood `WindowSession` on the caller's stack (Blood cannot capture a linear session in the two schedule closures). `window_pump_window` now runs the rich pump loop instead of the manual `WindowEvent` slice loop, routes `ImePreedit`/`ImeCommit`/`ImeCancel` into the focused page control or address/find editors, maps rich key codes for control keys, and drains queued rich events in order before idle/script ticks. Added rich key-map, IME/key queue, and `RichPump` idle-state tests. |
+| Contenteditable mid-text parity | `interactive/input_edit.blood`, `interactive/mod.blood` | Added `ControlEditSession` UTF-16 active/backspace/delete ranges and DOM selection mapping across a contenteditable host's flattened text nodes; `type_into_focused`, `backspace_in_focused`, `delete_forward_in_focused`, `move_caret_in_focused`, `ime_preedit`/`ime_commit`/`ime_cancel`, `select_all_in_focused`, `selected_text_in_focused`, and `has_marked_text_in_focused` now edit contenteditable hosts at the active caret/selection/marked range instead of only end-of-text. Added a live contenteditable test covering mid-text insertion, Shift-selection, selection/delete, select-all DOM extraction, and IME preedit/commit/cancel. |
+| WebDriver `--profile-dir` persistence | `webdriver.blood` | `webdriver` CLI now creates the profile directory and persists a length-safe base64 snapshot (`webdriver-profile.txt`) of the active session's URL/HTML/title/globals/forms/history/rect/window state/elements/cookies/clock/async ids/prefetch across connections; newly created listener sessions restore the profile snapshot before serving requests, and each connection writes the latest snapshot. Added a profile snapshot save/load/restore round-trip test across a simulated restart (URL, title, cookies, history). |
+| Upstream pure behaviors/tests | `window_ui.blood` | `window_document_title` skips foreign `<svg>` subtrees (HTML §3.2.5); find-in-page matching uses `window_collect_text_matches` skipping `hidden`, `head`/`title`/`script`/`style`/`noscript`/`template`; ported upstream tests for SVG title skipping, hidden/script/style/head find matches, shared subresource cache clone/clear, and journey-plan step order/counts. |
+
+### Test count after T251
+
+- Rust `ae-shell` at `80d9660b`: **223** test attributes; Rust `ae-appkit`: **15**.
+- Blood `ae-shell`: **154** active tests, all passing (144 preserved + 10 new:
+  shared-kernel window tabs 1, retained sprite present path 1, contenteditable
+  mid-text/IME 1, WebDriver profile snapshot 1, text matches 1, SVG title skip
+  1, shared cache clone/clear 1, rich key map 1, rich event queue 1, journey
+  plan order 1). Blood `ae-appkit`: **17** active tests, all passing (16
+  preserved + 1 new rich-pump state test). `blood test crates/ae-shell
+  crates/ae-appkit --timeout 180` reports 171 picked / 171 passed / 0 failed.
+
+### Remaining gaps after T251
+
+- **Retained renderer coverage**: the continuous `window_ui` present path now
+  uses retained scene-diff/sprite composition for tracked active animations on
+  unclipped opaque solid-rectangle scenes at scroll origin and reuses unchanged
+  scenes; gradient/path/glyph/image/backdrop/fixed-or-sticky/scrolled/multi-unit
+  frames still fall back to the headless rasterizer. Sticky containing-block
+  clamping remains conservative (fixed anchoring only), and the upstream
+  command-level sprite/backdrop/keyframe tests beyond the safe subset remain
+  unported.
+- **Rich pump literal entry point / OS IME**: the live window now uses the
+  rich-event pipeline stepwise (persistent dead-key composer, IME preedit/
+  commit/cancel delivery, dispositions, visibility/appearance/resize polls);
+  Blood's linear session cannot be captured by the two closures of
+  `Window.run_rich_with_schedule`, which remains available for non-linear
+  callers. Full AppKit `NSTextInputClient` protocol conformance/system IME
+  marked-text callbacks are not implemented in `ae-appkit` (matching upstream's
+  current platform bridge), and no live WindowServer smoke test is committed.
+- **Contenteditable rich markup**: flattened text-node boundary mapping edits
+  mid-text across text nodes, but insertion exactly at an element boundary in
+  nested rich markup chooses the adjacent text boundary conservatively.
+- **WebDriver profile/window geometry**: the shell profile snapshot persists
+  the WebDriver JSON/document/cookie/window-state snapshot, not the persistent
+  `ae-storage-proc` IndexedDB/origin storage service; maximize/minimize/
+  fullscreen still use the documented 1920x1080 virtual bounds rather than a
+  real OS `NSWindow` frame.
+- **Linux Wayland native smoke**: deterministic `WaylandSmokePlan` tests pass;
+  a native Linux Wayland compositor/window smoke remains platform-gated and
+  cannot run on this macOS host.
