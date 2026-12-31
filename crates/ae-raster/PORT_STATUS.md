@@ -13,7 +13,7 @@ Blood edition of the Rust crate `crates/ae-raster`, namespace `ae.raster`.
 | `src/glyph.rs` | `glyph.blood` | Complete: glyph atlas, 8x8 outline coverage masks, bilinear fractional placement sampling |
 | `src/cpu.rs` | `cpu.blood` | Complete for the ported tier: analytic fractional rectangle/clip coverage, 8x8 sampled paths and clip layers, glyph runs, gradients, images, opacity/filter/blend layers, blur/invert/grayscale/drop-shadow filters |
 | `src/scene.rs` | `scene.blood` | Complete for the ported tier: display commands, validation, images, linear gradients, layer filters, all 16 CSS blend modes, analytic clip layers, drop-shadow |
-| `src/gpu.rs` | `gpu.blood` | Complete: Tier A instanced rectangles/gradients and Tier B sparse-strip path compute over `ae-gpu`/`ae-shader`; live Metal parity tests |
+| `src/gpu.rs` | `gpu.blood` | Complete for the Blood display-command model: R20a `ae.gpu.GpuRasterCore` retained-target compute path (`rasterize_to_target`/`rasterize`), path strips, gradients, glyphs/images/projected warp, layers/filters/clip/alpha/backdrop; live Metal parity tests |
 
 ## Parity notes
 
@@ -238,3 +238,75 @@ including its R15/R16/R17/R19 suites.
   analytic path coverage, so `ae-paint` SVG surfaces get exact fill-edge
   antialiasing without duplicating the rasterizer. Existing scalar/GPU/tiling
   gaps remain as listed above.
+
+## T238 R20a GPU raster core wiring (`crates/ae-raster`)
+
+- `HybridRasterizer` now owns `ae.gpu.GpuRasterCore` and exposes
+  `create_target`, `readback_target`, `rasterize_to_target`, `rasterize`, and
+  `release`; `readback_target` converts the core's RGBA8 readback bytes into an
+  `ae.raster.Image`. The older in-crate Tier A/Tier B WGSL pipelines and shader
+  sources were removed from `gpu.blood`.
+- Display-list traversal now runs the real R20a compute/render-pass primitives:
+  - `SolidRect`/`LinearGradientRect` batch into `GpuRasterCore.dispatch_rects`
+    using unsnapped payloads so fractional edges match the Blood canonical CPU
+    analytic-coverage oracle.
+  - `FillPath` builds 8x8 CPU-oracle coverage strips in `gpu.blood` and
+    dispatches `dispatch_strips`; `LinearGradientPath` maps two-stop gradients
+    to `dispatch_gradient_path` (sRGB/linear-sRGB).
+  - `GlyphRun` uploads placements through the persistent CPU glyph atlas and
+    `dispatch_glyph_run`; `Image`/`RepeatedImage` use `dispatch_image`;
+    `ProjectedImage` warps through the same bilinear homography sampling as the
+    CPU oracle and then blits through the GPU image pass.
+  - `BeginLayer`/`EndLayer` run isolated targets with all per-pixel filters plus
+    three-pass GPU blur; `BeginClipLayer`/`EndClipLayer` use strip mode 1;
+    `BeginAlphaMask`/`EndAlphaMask` use the alpha-mask composite pass;
+    `BackdropFilter` uses GPU copy/filter/blur with rect or path-mask
+    compositing.
+- Unsupported features stay explicit and typed, matching upstream:
+  `EndLayer`/`BackdropFilter` `drop-shadow()` and `EndBlendLayer` blend-mode
+  layers return `RasterError.Unsupported`; a live test verifies the CPU
+  rasterizer still succeeds for the same scenes.
+- Consolidated duplicated WGSL constants: deleted `gpu_shaders.blood`; the
+  closed-list R20a shader source has one owner in `ae-gpu/raster_shaders.blood`.
+  `gpu_shaders_tests.blood` now verifies those `ae.gpu` sources through
+  `ae-shader` MSL/SPIR-V compilation and validation.
+- Tests added (live Metal, `@target(os: "macos")`):
+  `live_metal_all_display_commands_match_cpu_within_one_lsb` (all Blood display
+  command variants, fractional edges/clips, target mismatch validation) and
+  `live_metal_unsupported_filters_stay_typed_and_cpu_fallback_works`.
+- Test counts: Rust `80d9660b` has 70 `#[test]` attributes in `ae-raster`
+  (including 4 in `gpu.rs`); Blood `ae-raster` now has 88 test declarations
+  (all runnable on macOS, including existing R15/R16/R17/R19 suites), all
+  passing.
+  `blood check` (workspace), `blood test crates/ae-raster crates/ae-gpu
+  --timeout 180` (141 picked, 0 failed, 1 skipped Linux Vulkan test), and
+  `blood lint crates/ae-raster crates/ae-gpu` (only the pre-existing
+  `scene.blood` `Projection` `large_copy_struct` advice; 0 findings in edited
+  files) pass.
+
+### T238 remaining gaps (exact)
+
+- **Upstream display-command breadth:** Blood `scene.blood` still models
+  `LinearGradientPath`, not upstream 80d9660b `TextLines` or multi-stop
+  `FillGradient`; those commands are not present to traverse. Blend-mode
+  (`EndBlendLayer`) layers remain typed `Unsupported` on GPU exactly like
+  upstream, while CPU supports them.
+- **Tight per-layer bounds:** Blood allocates each isolated layer target at
+  full scene dimensions with root bounds; upstream's `compute_layer_bounds`
+  tight per-command bounds/blur-padding allocation is not ported (same pixels,
+  higher memory for large nested layers).
+- **Glyph atlas GPU upload caching:** `ae.gpu.GpuGlyphAtlas` keeps persistent
+  CPU words/dedup/entries but uploads the backing words per glyph run instead
+  of retaining a cached GPU storage buffer (done to keep `GpuRasterCore`
+  non-linear so existing non-consuming `HybridRasterizer` callers keep their
+  API); the CPU atlas stays persistent.
+- **Render-pass fast path:** `ae.gpu.GpuRasterCore.rasterize_strips_render_pass`/
+  `rasterize_quads_render_pass` are ported and live-tested in `ae-gpu`, but the
+  matching `ae-raster.HybridRasterizer.rasterize_strips_render_pass` wrapper is
+  not yet exposed; the default scene/target path uses compute passes and works
+  on Metal (live-tested) and by construction on Vulkan compute.
+- **Live Linux Vulkan:** the new scene/target compute path was not re-run live
+  on a Linux Vulkan host in this task; live parity evidence is macOS arm64
+  Metal plus prior T141 lavapipe compute evidence.
+- **Direct clear** remains a GPU compute pass; `rasterize_to_target` performs
+  zero CPU readback internally.
