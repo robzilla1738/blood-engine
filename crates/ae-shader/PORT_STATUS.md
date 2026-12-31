@@ -69,3 +69,15 @@ Blood 0.0.26 edition of the Rust crate `crates/ae-shader`
   SPIR-V execution is only exercised through `ae-gpu`, GLSL remains ES 3.00
   vertex/fragment only, and `validate_spirv` is an in-tree structural validator
   rather than full `spirv-val`.
+
+## T235 R20a shader corpus
+
+- No `ae-shader` source changes were required: the existing WGSL parser,
+  MSL emitter, SPIR-V emitter, and validator compile all 12 R20a GPU raster
+  shaders (`TIER_A_WGSL`, `STRIP_RENDER_WGSL`, and the ten `CS_*` bodies with
+  shared helpers) to MSL and valid SPIR-V. The corpus check is exercised from
+  the new `ae-gpu` `raster_tests.blood` suite, and the live macOS Metal path
+  creates all 12 pipelines (2 render + 10 compute) from this output.
+- Test count unchanged at 19; `blood test crates/ae-gpu crates/ae-shader
+  --timeout 180` passes with 0 failures and `blood lint crates/ae-gpu
+  crates/ae-shader` reports 0 findings.

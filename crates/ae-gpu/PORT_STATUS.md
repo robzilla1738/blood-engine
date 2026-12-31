@@ -350,3 +350,76 @@ already ported and live-verified in T177/T188 above (40 test declarations, 39
 runnable on macOS with 1 Linux-only live Vulkan test skipped). No additional
 upstream `ae-gpu` code changes remained for T220; no `ae-gpu` files were
 modified.
+
+## T235: R20a GPU raster core (`crates/ae-gpu`)
+
+- Added `raster_shaders.blood`: the 12 closed-list R20a WGSL raster shader
+  sources from Rust `crates/ae-raster/src/gpu.rs` (`TIER_A_WGSL`,
+  `STRIP_RENDER_WGSL`, `WGSL_SRGB_HELPERS`, the ten `CS_*_BODY` compute bodies,
+  and `with_helpers`), exposed from `ae.gpu` so the GPU HAL can compile the AOT
+  pipeline set without depending on `ae-raster`.
+- Added `raster_core.blood`: the feasible R20a GPU raster core over the owned
+  HAL:
+  - `GpuTarget` retained framebuffer with `width`/`height`/`buffer` and explicit
+    `release`, plus `surface_byte_len`, `premul_srgb_from_linear`,
+    `premul_srgb_to_rgba8`, and `readback_target`/`readback_target_premul`.
+  - `GpuRasterCore.new()`/`with_device(device)`: creates the 10 compute
+    pipelines on every backend (Metal + Vulkan) and, on Metal, both render
+    pipelines (`TIER_A_WGSL` quad and `STRIP_RENDER_WGSL` strip), for 12 AOT
+    pipelines on Metal / 10 compute on Vulkan; includes pipeline/device
+    accessors and full `release`.
+  - Exact shader command encoders and live compute dispatch methods:
+    `clear_buffer`, `dispatch_rects`, `dispatch_strips`,
+    `dispatch_gradient_path`, `dispatch_glyph_run`, `dispatch_image`,
+    `dispatch_layer_composite`, `dispatch_alpha_mask`,
+    `dispatch_copy_region`, `dispatch_filter_inplace`, `run_gpu_blur`,
+    `apply_backdrop_filters` (typed unsupported error for drop-shadow).
+  - `GpuGlyphAtlas`: persistent coverage atlas with FNV-1a deduplication,
+    little-endian byte packing into u32 words, growth, dirty tracking, and GPU
+    storage-buffer upload; `GpuGlyphMask`/`GlyphPlacement` models.
+  - Strip/quad render-pass command encoding and execution:
+    `StripSpan`, `encode_strips`, `QuadInstanceData` solid/gradient encoders,
+    `encode_quad_instances`, `encode_viewport_params`,
+    `encode_strip_render_params`, `rasterize_strips_render_pass`, and
+    `rasterize_quads_render_pass`.
+  - `RasterRect`/`PixelBounds`/`RasterImage` geometry/image models,
+    `RasterLayerFilter` + `encode_layer_filter`, `RasterGradientKind`/
+    `RasterGradientSpace`/`RasterGradientStop`, `blur_box_radius`,
+    `BlurOptions`.
+- Added `raster_tests.blood` (10 tests): all 12 WGSL sources parse and compile
+  to MSL + SPIR-V and validate through `ae.shader`; pure validation/encoding
+  tests; and 5 `@target(os: "macos")` live Metal tests covering AOT pipeline
+  creation (12 pipelines), clear/readback, rect + fractional clip + empty clip,
+  instanced strip and quad render passes, gradient path, GPU glyph atlas run,
+  image blit, layer filter composite + alpha mask, filter-inplace, three-pass
+  box blur, GPU-to-GPU copy region, backdrop filter chain, and typed
+  drop-shadow rejection.
+- Test comparison: Rust reference at `80d9660b` has 17 tests in `crates/ae-gpu`
+  (and 4 in `crates/ae-raster/src/gpu.rs`, 15 in `crates/ae-shader`). Blood
+  `ae-gpu` now has 54 test declarations (53 runnable on macOS + 1 Linux-only
+  live Vulkan test skipped; up from 44/43 before T235) and `ae-shader` remains
+  19 tests. `blood test crates/ae-gpu crates/ae-shader --timeout 180` passes
+  (72 picked, 0 failed, 1 skipped); `blood lint crates/ae-gpu crates/ae-shader`
+  reports 0 findings; workspace `blood check` passes.
+- Exact remaining gaps:
+  - Full `DisplayScene` traversal (`rasterize_to_target(scene)`/`rasterize`)
+    and path flattening still live in `ae-raster`; T235 was scoped to
+    `ae-gpu`/`ae-shader` only, so Blood's `ae-raster.HybridRasterizer` remains
+    the older Tier A/B path. The `ae-gpu` core now owns every R20a GPU pass
+    primitive needed for a follow-up `ae-raster` wiring task.
+  - `readback_target` returns RGBA8 bytes rather than `ae-raster.Image` (crate
+    boundary); quantize/un-premultiply behavior matches `premul_srgb_to_rgba8`.
+  - Live Metal parity is exercised per pass and with representative scenes
+    (solid, fractional/edit clip, strip/quad render pass, gradient, glyph, image,
+    layer filter, blur, backdrop), not the full upstream
+    `live_metal_all_display_commands_match_cpu_within_one_lsb` display-list
+    corpus, which requires the `ae-raster` scene model.
+  - `raster_shaders.blood` duplicates the shader constants already present in
+    `ae-raster/gpu_shaders.blood`; consolidation belongs to an `ae-raster`
+    follow-up.
+  - Linux Vulkan portability is preserved by construction (render pipelines
+    are Metal-only and the ten compute pipelines use the existing Vulkan
+    compute path), but T235 did not re-run a live Linux host; live evidence is
+    macOS arm64 Metal plus prior T141 lavapipe compute evidence.
+  - `DropShadow` backdrop filters remain typed unsupported, matching upstream.
+

@@ -1,0 +1,2165 @@
+namespace ae.gpu
+
+// R20a GPU raster core ported from Rust `crates/ae-raster/src/gpu.rs`
+// (`47e5ce48..80d9660b`).
+//
+// Upstream owns the hybrid GPU rasterizer inside `ae-raster`; the Blood
+// edition keeps the R20a GPU-side core in `ae-gpu` so the GPU HAL owns the
+// retained target, AOT pipeline creation for the 12 closed-list WGSL shaders,
+// strip render-pass encoding, persistent GPU glyph atlas, and every compute
+// pass encoder without a dependency edge back into `ae-raster`.
+//
+// This module is a real, typed command/parameter model over the owned `ae-gpu`
+// HAL. Every dispatch below builds the exact byte layout consumed by the
+// corresponding WGSL pipeline and executes it through `Device.execute_compute`
+// or `Device.execute_render_pass`; readback un-premultiplies and quantizes the
+// retained premultiplied sRGB `vec4<f32>` target. Display-list traversal and
+// path flattening stay in `ae-raster`.
+//
+// Spec: Aux Engine SPEC §13 (Direct Bare-Metal GPU HAL; hybrid GPU raster).
+
+/// Maximum quads in one Tier A rect compute dispatch.
+pub const MAX_RECT_BATCH: u64 = 64
+/// 2D compute workgroup edge used by rect/image/glyph/layer/blur/copy shaders.
+pub const WORKGROUP_2D: u32 = 8
+/// 1D compute workgroup width used by clear/strip/gradient/filter shaders.
+pub const WORKGROUP_1D: u32 = 64
+/// Initial GPU glyph atlas backing-word capacity.
+pub const INITIAL_ATLAS_WORDS: u64 = 4096
+
+/// Integer pixel bounds `[x0, x1) x [y0, y1)`.
+@derive(Copy, Eq)
+pub struct PixelBounds {
+    /// Left edge in pixels.
+    pub x0: u32
+    /// Top edge in pixels.
+    pub y0: u32
+    /// Right edge in pixels (exclusive).
+    pub x1: u32
+    /// Bottom edge in pixels (exclusive).
+    pub y1: u32
+}
+
+/// Creates non-empty pixel bounds.
+pub fn PixelBounds.new(
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> Option<PixelBounds> {
+    if x1 > x0 && y1 > y0 {
+        .Some(PixelBounds { x0: x0, y0: y0, x1: x1, y1: y1 })
+    } else {
+        .None
+    }
+}
+
+/// Width in pixels.
+pub fn PixelBounds.width(bounds: PixelBounds) -> u32 {
+    std.u32.saturating_sub(bounds.x1, bounds.x0)
+}
+
+/// Height in pixels.
+pub fn PixelBounds.height(bounds: PixelBounds) -> u32 {
+    std.u32.saturating_sub(bounds.y1, bounds.y0)
+}
+
+/// Intersection or `None` when disjoint.
+pub fn PixelBounds.intersection(
+    bounds: PixelBounds,
+    other: PixelBounds,
+) -> Option<PixelBounds> {
+    PixelBounds.new(
+        std.num.max(bounds.x0, other.x0),
+        std.num.max(bounds.y0, other.y0),
+        std.num.min(bounds.x1, other.x1),
+        std.num.min(bounds.y1, other.y1),
+    )
+}
+
+/// Smallest bounds containing both inputs.
+pub fn PixelBounds.union(bounds: PixelBounds, other: PixelBounds) -> PixelBounds {
+    PixelBounds {
+        x0: std.num.min(bounds.x0, other.x0)
+        y0: std.num.min(bounds.y0, other.y0)
+        x1: std.num.max(bounds.x1, other.x1)
+        y1: std.num.max(bounds.y1, other.y1)
+    }
+}
+
+/// Expands by `pad` pixels and clamps to `width` x `height`.
+pub fn PixelBounds.expand(
+    bounds: PixelBounds,
+    pad: u32,
+    width: u32,
+    height: u32,
+) -> PixelBounds {
+    PixelBounds {
+        x0: std.u32.saturating_sub(bounds.x0, pad)
+        y0: std.u32.saturating_sub(bounds.y0, pad)
+        x1: std.num.min(std.u32.saturating_add(bounds.x1, pad), width)
+        y1: std.num.min(std.u32.saturating_add(bounds.y1, pad), height)
+    }
+}
+
+/// Axis-aligned rectangle represented by minimum and maximum edges.
+@derive(Copy, Eq, Default)
+pub struct RasterRect {
+    /// Left edge.
+    pub x0: f32
+    /// Top edge.
+    pub y0: f32
+    /// Right edge.
+    pub x1: f32
+    /// Bottom edge.
+    pub y1: f32
+}
+
+/// Creates a normalized rectangle after finite validation.
+pub fn RasterRect.new(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> Result<RasterRect, GpuError> {
+    if !std.f32.is_finite(x0)
+        || !std.f32.is_finite(y0)
+        || !std.f32.is_finite(x1)
+        || !std.f32.is_finite(y1)
+    {
+        return .Err(validation("rect edges must be finite"))
+    }
+    if x1 < x0 || y1 < y0 {
+        return .Err(validation("rect max edges must not precede min edges"))
+    }
+    .Ok(RasterRect { x0: x0, y0: y0, x1: x1, y1: y1 })
+}
+
+/// Width.
+pub fn RasterRect.width(rect: RasterRect) -> f32 {
+    rect.x1 - rect.x0
+}
+
+/// Height.
+pub fn RasterRect.height(rect: RasterRect) -> f32 {
+    rect.y1 - rect.y0
+}
+
+/// Returns true when the rectangle has zero area.
+pub fn RasterRect.is_empty(rect: RasterRect) -> bool {
+    rect.x1 <= rect.x0 || rect.y1 <= rect.y0
+}
+
+/// Intersection or `None` when disjoint.
+pub fn RasterRect.intersection(
+    rect: RasterRect,
+    other: RasterRect,
+) -> Option<RasterRect> {
+    let x0 = std.f32.max(rect.x0, other.x0)
+    let y0 = std.f32.max(rect.y0, other.y0)
+    let x1 = std.f32.min(rect.x1, other.x1)
+    let y1 = std.f32.min(rect.y1, other.y1)
+    if x1 > x0 && y1 > y0 {
+        .Some(RasterRect { x0: x0, y0: y0, x1: x1, y1: y1 })
+    } else {
+        .None
+    }
+}
+
+/// Conservative integer pixel bounding box clipped to `width` x `height`.
+pub fn RasterRect.pixel_bounds(
+    rect: RasterRect,
+    width: u32,
+    height: u32,
+) -> Option<PixelBounds> {
+    let scene = RasterRect {
+        x0: 0.0
+        y0: 0.0
+        x1: std.u32.to_f32(width)
+        y1: std.u32.to_f32(height)
+    }
+    let clipped = match rect.intersection(scene) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let x0 = std.f32.max(std.f32.floor(clipped.x0), 0.0).to_u32()
+    let y0 = std.f32.max(std.f32.floor(clipped.y0), 0.0).to_u32()
+    let x1 = std.f32.min(std.f32.ceil(clipped.x1), std.u32.to_f32(width)).to_u32()
+    let y1 = std.f32.min(std.f32.ceil(clipped.y1), std.u32.to_f32(height)).to_u32()
+    PixelBounds.new(x0, y0, x1, y1)
+}
+
+priv fn snap_axis_f32(near: f32, far: f32) -> (f32, f32) {
+    if far <= near {
+        return (std.f32.floor(near + 0.5), std.f32.floor(far + 0.5))
+    }
+    let snapped_near = std.f32.floor(near + 0.5)
+    let snapped_far = std.f32.floor(far + 0.5)
+    if snapped_far <= snapped_near {
+        (snapped_near, snapped_near + 1.0)
+    } else {
+        (snapped_near, snapped_far)
+    }
+}
+
+/// Snaps both axes to the nearest device pixel boundary; non-empty axes never
+/// collapse.
+pub fn RasterRect.pixel_snap(rect: RasterRect) -> RasterRect {
+    let x = snap_axis_f32(rect.x0, rect.x1)
+    let y = snap_axis_f32(rect.y0, rect.y1)
+    RasterRect { x0: x.0, y0: y.0, x1: x.1, y1: y.1 }
+}
+
+/// RGBA8 source image for the GPU image compute pass.
+pub struct RasterImage {
+    /// Width in pixels.
+    pub width: u32
+    /// Height in pixels.
+    pub height: u32
+    /// `width * height * 4` sRGB-encoded RGBA8 bytes.
+    pub pixels: Vec<u8>
+}
+
+/// Creates an image after exact size validation.
+pub fn RasterImage.new(
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+) -> Result<RasterImage, GpuError> {
+    let expected = surface_byte_len(width, height)? / 4
+    if pixels.len() != expected {
+        return .Err(validation(
+            "image byte length ${pixels.len()} does not match expected $expected",
+        ))
+    }
+    .Ok(RasterImage { width: width, height: height, pixels: pixels })
+}
+
+/// Convert a `u32` pixel coordinate to binary32 (exact below 2^24).
+pub fn exact_u32_to_f32(value: u32) -> f32 {
+    std.u32.to_f32(value)
+}
+
+priv fn i32_to_f32(value: i32) -> f32 {
+    value.to_f32()
+}
+
+priv fn push_f32(mut out: Vec<u8>, value: f32) {
+    out.push_u32_le(std.f32.to_bits(value))
+}
+
+/// Byte size of a premultiplied sRGB `vec4<f32>` target.
+pub fn surface_byte_len(width: u32, height: u32) -> Result<u64, GpuError> {
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > std.u64.MAX / 16 {
+        return .Err(validation("GPU surface byte size overflows usize"))
+    }
+    .Ok(pixels * 16)
+}
+
+/// Box-blur kernel radius for a CSS Gaussian standard deviation.
+pub fn blur_box_radius(radius: f32) -> Result<u32, GpuError> {
+    if !std.f32.is_finite(radius) || radius < 0.0 {
+        return .Err(validation(
+            "blur radius must be finite and non-negative, got $radius",
+        ))
+    }
+    if radius < 0.5 {
+        return .Ok(0)
+    }
+    let ideal = std.f32.sqrt((12.0 * radius * radius / 3.0) + 1.0)
+    let box_width = std.f32.round(ideal).to_i64() | 1
+    if box_width < 1 {
+        return .Ok(0)
+    }
+    .Ok(((box_width - 1) / 2).to_u32())
+}
+
+/// Encodes linear-light straight color into premultiplied sRGB.
+pub fn premul_srgb_from_linear(
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> [f32; 4] {
+    [srgb_encode_f32(r) * a, srgb_encode_f32(g) * a, srgb_encode_f32(b) * a, a]
+}
+
+priv fn srgb_encode_f32(c: f32) -> f32 {
+    let sign = if c < 0.0 { -1.0 } else { 1.0 }
+    let a = std.f32.abs(c)
+    if a <= 0.0031308 {
+        c * 12.92
+    } else {
+        sign * (1.055 * std.f32.pow(a, 1.0 / 2.4) - 0.055)
+    }
+}
+
+priv fn quantize_u8(value: f32) -> u8 {
+    let clamped = std.f32.clamp(value, 0.0, 1.0)
+    std.f32.floor((clamped * 255.0) + 0.5).to_u8()
+}
+
+/// Un-premultiplies and quantizes a premultiplied sRGB framebuffer to RGBA8.
+pub fn premul_srgb_to_rgba8(encoded: [u8]) -> Result<Vec<u8>, GpuError> {
+    if encoded.len() % 16 != 0 {
+        return .Err(validation(
+            "premultiplied sRGB framebuffer byte length is not vec4-aligned",
+        ))
+    }
+    let out: Vec<u8> = Vec.with_capacity((encoded.len() / 16) * 4)
+    for texel_index in 0..(encoded.len() / 16) {
+        let start = texel_index * 16
+        let r = std.f32.from_bits(std.bytes.load_u32_le(encoded, start))
+        let g = std.f32.from_bits(std.bytes.load_u32_le(encoded, start + 4))
+        let b = std.f32.from_bits(std.bytes.load_u32_le(encoded, start + 8))
+        let a = std.f32.from_bits(std.bytes.load_u32_le(encoded, start + 12))
+        let alpha = std.f32.clamp(a, 0.0, 1.0)
+        if alpha <= 0.0 {
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            out.push(0)
+        } else {
+            out.push(quantize_u8(std.f32.clamp(r / alpha, 0.0, 1.0)))
+            out.push(quantize_u8(std.f32.clamp(g / alpha, 0.0, 1.0)))
+            out.push(quantize_u8(std.f32.clamp(b / alpha, 0.0, 1.0)))
+            out.push(quantize_u8(alpha))
+        }
+    }
+    .Ok(out)
+}
+
+/// Retained GPU framebuffer storing premultiplied sRGB `vec4<f32>` texels.
+///
+/// Rendering into a target performs zero CPU readback; call
+/// [`GpuRasterCore.readback_target`] only when CPU pixels are needed.
+pub struct GpuTarget {
+    priv width: u32
+    priv height: u32
+    priv buffer: Buffer
+}
+
+/// Width in physical pixels.
+pub fn GpuTarget.width(target: GpuTarget) -> u32 {
+    target.width
+}
+
+/// Height in physical pixels.
+pub fn GpuTarget.height(target: GpuTarget) -> u32 {
+    target.height
+}
+
+/// Retained GPU buffer backing this target (`width * height * 16` bytes).
+pub fn GpuTarget.buffer(target: GpuTarget) -> view Buffer {
+    target.buffer
+}
+
+/// Creates a retained GPU framebuffer of `width` x `height`.
+pub fn GpuRasterCore.create_target(
+    core: GpuRasterCore,
+    width: u32,
+    height: u32,
+) -> Result<GpuTarget, GpuError> needs { MetalFfi, VulkanFfi } {
+    if width == 0 || height == 0 {
+        return .Err(validation("GPU target dimensions must be non-zero"))
+    }
+    let byte_len = surface_byte_len(width, height)?
+    let usage = BufferUsage.STORAGE_READ
+        .union(BufferUsage.STORAGE_WRITE)
+        .union(BufferUsage.COPY_SRC)
+        .union(BufferUsage.COPY_DST)
+    let buffer = core.device.create_buffer(byte_len, usage)?
+    .Ok(GpuTarget { width: width, height: height, buffer: buffer })
+}
+
+/// Releases the retained buffer of a target.
+pub fn GpuTarget.release(move target: GpuTarget) needs { MetalFfi, VulkanFfi } {
+    let GpuTarget { width: _, height: _, buffer: buffer } = move target
+    Buffer.release(move buffer)
+}
+
+/// Glyph coverage mask uploaded to the persistent GPU glyph atlas.
+pub struct GpuGlyphMask {
+    /// Left edge of the mask in device pixels, relative to the glyph origin.
+    pub left: i32
+    /// Top edge of the mask in device pixels, relative to the glyph origin.
+    pub top: i32
+    /// Mask width in device pixels.
+    pub width: u32
+    /// Mask height in device pixels.
+    pub height: u32
+    /// `width * height` coverage bytes, row-major.
+    pub coverage: Vec<u8>
+}
+
+/// An empty mask with no ink.
+pub fn GpuGlyphMask.empty() -> GpuGlyphMask {
+    GpuGlyphMask { left: 0, top: 0, width: 0, height: 0, coverage: [] }
+}
+
+/// Whether the mask carries no ink.
+pub fn GpuGlyphMask.is_empty(mask: GpuGlyphMask) -> bool {
+    mask.width == 0 || mask.height == 0 || mask.coverage.is_empty()
+}
+
+/// Copies a mask and its coverage bytes.
+pub fn GpuGlyphMask.duplicate(mask: GpuGlyphMask) -> GpuGlyphMask {
+    GpuGlyphMask {
+        left: mask.left
+        top: mask.top
+        width: mask.width
+        height: mask.height
+        coverage: mask.coverage.clone()
+    }
+}
+
+/// One placed glyph coverage mask and its device-pixel pen origin.
+pub struct GlyphPlacement {
+    /// Coverage mask for this glyph at the run's device size.
+    pub mask: GpuGlyphMask
+    /// Pen origin `x` in device pixels.
+    pub x: f32
+    /// Pen origin `y` in device pixels.
+    pub y: f32
+}
+
+priv fn fnv1a_bytes(bytes: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    let out = h
+    for index in 0..bytes.len() {
+        out = std.u64.wrapping_mul(out ^ bytes[index].to_u64(), 0x0100_0000_01B3)
+    }
+    out
+}
+
+priv struct AtlasEntry {
+    width: u32
+    height: u32
+    hash: u64
+    byte_offset: u32
+    coverage: Vec<u8>
+}
+
+/// Persistent GPU glyph atlas with coverage-byte deduplication.
+pub struct GpuGlyphAtlas {
+    priv cpu_words: Vec<u32>
+    priv used_bytes: u64
+    priv entries: Vec<AtlasEntry>
+    priv gpu_buffer: Option<Buffer>
+    priv dirty: bool
+}
+
+/// Creates an empty atlas with the initial 4096-word capacity.
+pub fn GpuGlyphAtlas.new() -> GpuGlyphAtlas {
+    GpuGlyphAtlas {
+        cpu_words: Vec.filled<u32>(INITIAL_ATLAS_WORDS, 0)
+        used_bytes: 0
+        entries: []
+        gpu_buffer: .None
+        dirty: true
+    }
+}
+
+/// Number of bytes currently packed into the atlas.
+pub fn GpuGlyphAtlas.used_bytes(atlas: GpuGlyphAtlas) -> u64 {
+    atlas.used_bytes
+}
+
+/// Number of backing u32 words.
+pub fn GpuGlyphAtlas.word_count(atlas: GpuGlyphAtlas) -> u64 {
+    atlas.cpu_words.len()
+}
+
+/// Number of distinct interned masks.
+pub fn GpuGlyphAtlas.entry_count(atlas: GpuGlyphAtlas) -> u64 {
+    atlas.entries.len()
+}
+
+/// Whether the CPU words changed since the last GPU upload.
+pub fn GpuGlyphAtlas.is_dirty(atlas: GpuGlyphAtlas) -> bool {
+    atlas.dirty
+}
+
+/// Reads one packed coverage byte at `byte_offset`.
+pub fn GpuGlyphAtlas.coverage_byte(
+    atlas: GpuGlyphAtlas,
+    byte_offset: u64,
+) -> Result<u8, GpuError> {
+    if byte_offset >= atlas.used_bytes {
+        return .Err(validation("glyph atlas byte offset is outside used bytes"))
+    }
+    let word_index = byte_offset / 4
+    if word_index >= atlas.cpu_words.len() {
+        return .Err(validation("glyph atlas word index is outside allocation"))
+    }
+    let word = atlas.cpu_words[word_index]
+    let shift = (byte_offset % 4).to_u32() * 8
+    .Ok(((word >> shift) & 255).to_u8())
+}
+
+/// Interns one mask and returns its byte offset in the atlas.
+pub fn GpuGlyphAtlas.intern(
+    mut atlas: GpuGlyphAtlas,
+    mask: GpuGlyphMask,
+) -> Result<u32, GpuError> {
+    let expected = mask.width.to_u64() * mask.height.to_u64()
+    if expected != mask.coverage.len() {
+        return .Err(validation(
+            "glyph mask coverage length ${mask.coverage.len()} does not match $expected",
+        ))
+    }
+    let hash = fnv1a_bytes(mask.coverage.view_of())
+    for entry in atlas.entries {
+        if entry.width == mask.width
+            && entry.height == mask.height
+            && entry.hash == hash
+            && entry.coverage == mask.coverage
+        {
+            return .Ok(entry.byte_offset)
+        }
+    }
+    if atlas.used_bytes > std.u32.MAX.to_u64() {
+        return .Err(validation("GPU glyph atlas exceeds u32 byte range"))
+    }
+    let byte_offset = atlas.used_bytes.to_u32()
+    let coverage_len = mask.coverage.len()
+    let end_bytes = match checked_add_u64(atlas.used_bytes, coverage_len) {
+        .Some(value) => value
+        .None => return .Err(validation("GPU glyph atlas size overflows usize"))
+    }
+    let needed_words_u64 = match checked_add_u64(end_bytes, 3) {
+        .Some(value) => value / 4
+        .None => return .Err(validation("GPU glyph atlas size overflows usize"))
+    }
+    if needed_words_u64 > atlas.cpu_words.len() {
+        let current = atlas.cpu_words.len()
+        let doubled = if current > std.u64.MAX / 2 { std.u64.MAX } else { current * 2 }
+        let grown = std.num.max(doubled, needed_words_u64)
+        if grown > std.u64.MAX / 4 {
+            return .Err(validation("GPU glyph atlas size overflows usize"))
+        }
+        let words: Vec<u32> = Vec.filled<u32>(grown, 0)
+        for index in 0..atlas.cpu_words.len() {
+            words[index] = atlas.cpu_words[index]
+        }
+        atlas.cpu_words = words
+    }
+    for index in 0..mask.coverage.len() {
+        let pos = atlas.used_bytes + index
+        let word_index = pos / 4
+        let shift = (pos % 4).to_u32() * 8
+        let packed = mask.coverage[index].to_u32() << shift
+        atlas.cpu_words[word_index] = atlas.cpu_words[word_index] | packed
+    }
+    atlas.used_bytes = (end_bytes / 4) * 4
+    if end_bytes % 4 != 0 {
+        atlas.used_bytes = atlas.used_bytes + 4
+    }
+    atlas.dirty = true
+    atlas.entries.push(AtlasEntry {
+        width: mask.width
+        height: mask.height
+        hash: hash
+        byte_offset: byte_offset
+        coverage: mask.coverage.clone()
+    })
+    .Ok(byte_offset)
+}
+
+/// Uploads dirty atlas words into a storage-read GPU buffer.
+pub fn GpuGlyphAtlas.sync_buffer(
+    mut atlas: GpuGlyphAtlas,
+    device: Device,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    match atlas.gpu_buffer {
+        .Some(_) => {
+            if !atlas.dirty {
+                return .Ok(())
+            }
+        }
+        .None => {}
+    }
+    let raw: Vec<u8> = Vec.with_capacity(atlas.cpu_words.len() * 4)
+    for index in 0..atlas.cpu_words.len() {
+        raw.push_u32_le(atlas.cpu_words[index])
+    }
+    let buffer = device.create_buffer_with_data(raw.view_of(), BufferUsage.STORAGE_READ)?
+    let old = move atlas.gpu_buffer
+    match old {
+        .Some(previous) => Buffer.release(move previous)
+        .None => {}
+    }
+    atlas.gpu_buffer = .Some(buffer)
+    atlas.dirty = false
+    .Ok(())
+}
+
+/// Releases any uploaded atlas buffer.
+pub fn GpuGlyphAtlas.release(move atlas: GpuGlyphAtlas) needs { MetalFfi, VulkanFfi } {
+    let GpuGlyphAtlas {
+        cpu_words: _
+        used_bytes: _
+        entries: _
+        gpu_buffer: gpu_buffer
+        dirty: _
+    } = move atlas
+    match gpu_buffer {
+        .Some(buffer) => Buffer.release(move buffer)
+        .None => {}
+    }
+}
+
+/// Disjoint horizontal coverage span `(x0..x1, y, coverage)`.
+@derive(Copy)
+pub struct StripSpan {
+    /// First covered pixel column.
+    pub x0: u32
+    /// Pixel row.
+    pub y: u32
+    /// One-past-last covered pixel column.
+    pub x1: u32
+    /// Linear coverage in `0..=1`.
+    pub coverage: f32
+}
+
+/// Creates a validated strip span.
+pub fn StripSpan.new(
+    x0: u32,
+    y: u32,
+    x1: u32,
+    coverage: f32,
+) -> Result<StripSpan, GpuError> {
+    if x1 < x0 {
+        return .Err(validation("strip span x1 precedes x0"))
+    }
+    if !std.f32.is_finite(coverage) || coverage < 0.0 || coverage > 1.0 {
+        return .Err(validation("strip coverage must be finite in [0, 1]"))
+    }
+    .Ok(StripSpan { x0: x0, y: y, x1: x1, coverage: coverage })
+}
+
+/// Encodes strips as tightly packed `vec4<f32>` spans `(x0, y, x1, coverage)`.
+pub fn encode_strips(strips: [StripSpan]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(strips.len() * 16)
+    for index in 0..strips.len() {
+        let span = strips[index]
+        push_f32(mut out, exact_u32_to_f32(span.x0))
+        push_f32(mut out, exact_u32_to_f32(span.y))
+        push_f32(mut out, exact_u32_to_f32(span.x1))
+        push_f32(mut out, span.coverage)
+    }
+    out
+}
+
+/// Tier A quadrant instance payload (`24 f32` = `96` bytes).
+pub struct QuadInstanceData {
+    /// Raw 24-float media payload consumed by `TIER_A_WGSL` / `CS_RECT_BODY`.
+    pub values: [f32; 24]
+}
+
+/// Builds a solid rectangle instance with pixel-snapped edges.
+pub fn QuadInstanceData.solid(
+    rect: RasterRect,
+    color: [f32; 4],
+    clip: RasterRect,
+) -> QuadInstanceData {
+    let snapped = rect.pixel_snap()
+    let values: [f32; 24] = [0.0; 24]
+    values[0] = snapped.x0
+    values[1] = snapped.y0
+    values[2] = snapped.x1
+    values[3] = snapped.y1
+    values[4] = color[0]
+    values[5] = color[1]
+    values[6] = color[2]
+    values[7] = color[3]
+    values[8] = color[0]
+    values[9] = color[1]
+    values[10] = color[2]
+    values[11] = color[3]
+    values[12] = 0.0
+    values[13] = 0.0
+    values[14] = 1.0
+    values[15] = 0.0
+    values[16] = clip.x0
+    values[17] = clip.y0
+    values[18] = clip.x1
+    values[19] = clip.y1
+    values[20] = 0.0
+    QuadInstanceData { values: values }
+}
+
+/// Builds a two-stop linear-gradient rectangle instance.
+pub fn QuadInstanceData.gradient(
+    rect: RasterRect,
+    start_color: [f32; 4],
+    end_color: [f32; 4],
+    line: [f32; 4],
+    clip: RasterRect,
+    srgb_space: bool,
+    start_pos: f32,
+    end_pos: f32,
+) -> QuadInstanceData {
+    let snapped = rect.pixel_snap()
+    let values: [f32; 24] = [0.0; 24]
+    values[0] = snapped.x0
+    values[1] = snapped.y0
+    values[2] = snapped.x1
+    values[3] = snapped.y1
+    values[4] = start_color[0]
+    values[5] = start_color[1]
+    values[6] = start_color[2]
+    values[7] = start_color[3]
+    values[8] = end_color[0]
+    values[9] = end_color[1]
+    values[10] = end_color[2]
+    values[11] = end_color[3]
+    values[12] = line[0]
+    values[13] = line[1]
+    values[14] = line[2]
+    values[15] = line[3]
+    values[16] = clip.x0
+    values[17] = clip.y0
+    values[18] = clip.x1
+    values[19] = clip.y1
+    values[20] = 1.0
+    values[21] = if srgb_space { 1.0 } else { 0.0 }
+    values[22] = start_pos
+    values[23] = end_pos
+    QuadInstanceData { values: values }
+}
+
+/// Appends this instance's 96 bytes to `out`.
+pub fn QuadInstanceData.encode_into(
+    instance: QuadInstanceData,
+    mut out: Vec<u8>,
+) {
+    for index in 0..24 {
+        push_f32(mut out, instance.values[index])
+    }
+}
+
+/// Encodes a batch of instances into tightly packed 96-byte records.
+pub fn encode_quad_instances(instances: [QuadInstanceData]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(instances.len() * 96)
+    for index in 0..instances.len() {
+        QuadInstanceData.encode_into(instances[index], mut out)
+    }
+    out
+}
+
+/// Gradient geometry kind for the multi-stop gradient path pass.
+@derive(Copy, Eq)
+pub enum RasterGradientKind {
+    /// Linear gradient along `(x0,y0)->(x1,y1)`.
+    Linear {
+        /// Start x.
+        x0: f32
+        /// Start y.
+        y0: f32
+        /// End x.
+        x1: f32
+        /// End y.
+        y1: f32
+    }
+    /// Elliptical radial gradient.
+    Radial {
+        /// Center x.
+        cx: f32
+        /// Center y.
+        cy: f32
+        /// Radius x.
+        rx: f32
+        /// Radius y.
+        ry: f32
+    }
+    /// Conic gradient.
+    Conic {
+        /// Center x.
+        cx: f32
+        /// Center y.
+        cy: f32
+        /// Starting angle in radians.
+        angle_rad: f32
+    }
+}
+
+/// Interpolation color space for multi-stop gradients.
+@derive(Copy, Eq)
+pub enum RasterGradientSpace {
+    /// Gamma-encoded sRGB interpolation.
+    Srgb
+    /// Linear-light sRGB interpolation.
+    LinearSrgb
+    /// Oklab perceptual interpolation.
+    Oklab
+}
+
+/// One multi-stop gradient stop.
+@derive(Copy)
+pub struct RasterGradientStop {
+    /// Offset in `[0, 1]`.
+    pub offset: f32
+    /// Linear-light straight-alpha color `[r, g, b, a]`.
+    pub color: [f32; 4]
+}
+
+/// CSS-style layer filter model matching upstream `LayerFilter` encoding.
+@derive(Copy, Eq)
+pub enum RasterLayerFilter {
+    /// No filter.
+    None
+    /// `invert(amount)`.
+    Invert {
+        /// Filter amount.
+        amount: f32
+    }
+    /// `grayscale(amount)`.
+    Grayscale {
+        /// Filter amount.
+        amount: f32
+    }
+    /// `brightness(amount)`.
+    Brightness {
+        /// Filter amount.
+        amount: f32
+    }
+    /// `contrast(amount)`.
+    Contrast {
+        /// Filter amount.
+        amount: f32
+    }
+    /// `saturate(amount)`.
+    Saturate {
+        /// Filter amount.
+        amount: f32
+    }
+    /// `sepia(amount)`.
+    Sepia {
+        /// Filter amount.
+        amount: f32
+    }
+    /// `hue-rotate(degrees)`.
+    HueRotate {
+        /// Rotation in degrees.
+        degrees: f32
+    }
+    /// `opacity(amount)`.
+    Opacity {
+        /// Filter amount.
+        amount: f32
+    }
+    /// `blur(radius)`.
+    Blur {
+        /// Gaussian standard deviation in CSS pixels.
+        radius: f32
+    }
+    /// `drop-shadow(dx dy blur color)`.
+    DropShadow {
+        /// Horizontal shadow offset.
+        dx: f32
+        /// Vertical shadow offset.
+        dy: f32
+        /// Blur standard deviation.
+        blur: f32
+    }
+}
+
+/// Encodes a layer filter into the shader `(kind, amount)` pair.
+pub fn encode_layer_filter(filter: RasterLayerFilter) -> (u32, f32) {
+    match filter {
+        .None | .Blur { .. } | .DropShadow { .. } => (0, 0.0)
+        .Invert { amount } => (1, amount)
+        .Grayscale { amount } => (2, amount)
+        .Brightness { amount } => (3, amount)
+        .Contrast { amount } => (4, amount)
+        .Saturate { amount } => (5, amount)
+        .Sepia { amount } => (6, amount)
+        .HueRotate { degrees } => (7, degrees)
+        .Opacity { amount } => (8, amount)
+    }
+}
+
+/// Creates the preferred live GPU backend and compiles the closed 12-pipeline
+/// raster list ahead of time.
+///
+/// Returns GPU backend, shader, or pipeline errors without falling back to CPU.
+pub fn GpuRasterCore.new() -> Result<GpuRasterCore, GpuError> needs { MetalFfi, VulkanFfi } {
+    let device = Device.new_preferred()?
+    GpuRasterCore.with_device(device)
+}
+
+priv fn compile_compute(
+    device: Device,
+    wgsl: str,
+    entry: str,
+) -> Result<ComputePipeline, GpuError> needs { MetalFfi, VulkanFfi } {
+    let library = device.compile_wgsl(wgsl)?
+    let pipeline = match device.create_compute_pipeline(library, entry) {
+        .Ok(value) => value
+        .Err(error) => {
+            ShaderLibrary.release(move library)
+            return .Err(error)
+        }
+    }
+    ShaderLibrary.release(move library)
+    .Ok(pipeline)
+}
+
+/// GPU rasterizer core holding all closed-list pipelines, the dummy source
+/// buffer, and the persistent glyph atlas.
+pub struct GpuRasterCore {
+    priv device: Device
+    priv quad_render_pipeline: Option<RenderPipeline>
+    priv strip_render_pipeline: Option<RenderPipeline>
+    priv clear_pipeline: ComputePipeline
+    priv rect_pipeline: ComputePipeline
+    priv strip_pipeline: ComputePipeline
+    priv gradient_path_pipeline: ComputePipeline
+    priv glyph_pipeline: ComputePipeline
+    priv image_pipeline: ComputePipeline
+    priv layer_composite_pipeline: ComputePipeline
+    priv blur_h_pipeline: ComputePipeline
+    priv blur_v_pipeline: ComputePipeline
+    priv copy_region_pipeline: ComputePipeline
+    priv filter_inplace_pipeline: ComputePipeline
+    priv dummy_buf: Buffer
+    priv atlas: GpuGlyphAtlas
+}
+
+/// Creates the core on an existing device, precompiling the closed pipeline
+/// list once. Render pipelines are created only on Metal; compute pipelines are
+/// created on both Metal and Vulkan.
+pub fn GpuRasterCore.with_device(
+    device: Device,
+) -> Result<GpuRasterCore, GpuError> needs { MetalFfi, VulkanFfi } {
+    let quad_render_pipeline: Option<RenderPipeline> = .None
+    let strip_render_pipeline: Option<RenderPipeline> = .None
+    if device.backend() == BackendKind.Metal {
+        let quad_lib = device.compile_wgsl(TIER_A_WGSL)?
+        let quad = match device.create_render_pipeline(
+            quad_lib,
+            RenderEntryPoints { vertex: "vs_main", fragment: "fs_main" },
+            PixelFormat.Rgba32Float,
+        ) {
+            .Ok(value) => value
+            .Err(error) => {
+                ShaderLibrary.release(move quad_lib)
+                return .Err(error)
+            }
+        }
+        ShaderLibrary.release(move quad_lib)
+        quad_render_pipeline = .Some(quad)
+
+        let strip_lib = device.compile_wgsl(STRIP_RENDER_WGSL)?
+        let strip = match device.create_render_pipeline(
+            strip_lib,
+            RenderEntryPoints { vertex: "vs_strip", fragment: "fs_strip" },
+            PixelFormat.Rgba32Float,
+        ) {
+            .Ok(value) => value
+            .Err(error) => {
+                ShaderLibrary.release(move strip_lib)
+                return .Err(error)
+            }
+        }
+        ShaderLibrary.release(move strip_lib)
+        strip_render_pipeline = .Some(strip)
+    }
+
+    let clear_pipeline = compile_compute(device, with_helpers(CS_CLEAR_BODY), "cs_clear")?
+    let rect_pipeline = compile_compute(device, with_helpers(CS_RECT_BODY), "cs_rect")?
+    let strip_pipeline = compile_compute(device, with_helpers(CS_STRIP_BODY), "cs_strip")?
+    let gradient_path_pipeline = compile_compute(
+        device,
+        with_helpers(CS_GRADIENT_PATH_BODY),
+        "cs_gradient_path",
+    )?
+    let glyph_pipeline = compile_compute(
+        device,
+        with_helpers(CS_GLYPH_BODY),
+        "cs_glyph_run",
+    )?
+    let image_pipeline = compile_compute(device, with_helpers(CS_IMAGE_BODY), "cs_image")?
+    let layer_composite_pipeline = compile_compute(
+        device,
+        with_helpers(CS_LAYER_COMPOSITE_BODY),
+        "cs_layer_composite",
+    )?
+    let blur_h_pipeline = compile_compute(device, with_helpers(CS_BLUR_BODY), "cs_blur_h")?
+    let blur_v_pipeline = compile_compute(device, with_helpers(CS_BLUR_BODY), "cs_blur_v")?
+    let copy_region_pipeline = compile_compute(
+        device,
+        with_helpers(CS_COPY_REGION_BODY),
+        "cs_copy_region",
+    )?
+    let filter_inplace_pipeline = compile_compute(
+        device,
+        with_helpers(CS_FILTER_INPLACE_BODY),
+        "cs_filter_inplace",
+    )?
+    let zeros = [0u8; 16]
+    let dummy_buf = device.create_buffer_with_data(zeros, BufferUsage.STORAGE_READ)?
+    .Ok(GpuRasterCore {
+        device: device
+        quad_render_pipeline: quad_render_pipeline
+        strip_render_pipeline: strip_render_pipeline
+        clear_pipeline: clear_pipeline
+        rect_pipeline: rect_pipeline
+        strip_pipeline: strip_pipeline
+        gradient_path_pipeline: gradient_path_pipeline
+        glyph_pipeline: glyph_pipeline
+        image_pipeline: image_pipeline
+        layer_composite_pipeline: layer_composite_pipeline
+        blur_h_pipeline: blur_h_pipeline
+        blur_v_pipeline: blur_v_pipeline
+        copy_region_pipeline: copy_region_pipeline
+        filter_inplace_pipeline: filter_inplace_pipeline
+        dummy_buf: dummy_buf
+        atlas: GpuGlyphAtlas.new()
+    })
+}
+
+/// Backend in use.
+pub fn GpuRasterCore.backend(core: GpuRasterCore) -> BackendKind {
+    core.device.backend()
+}
+
+/// Device used by this core.
+pub fn GpuRasterCore.device(core: GpuRasterCore) -> Device {
+    core.device
+}
+
+/// Number of AOT pipelines successfully created (`12` on Metal, `10` compute on
+/// Vulkan).
+pub fn GpuRasterCore.pipeline_count(core: GpuRasterCore) -> u32 {
+    let count: u32 = 10
+    match core.quad_render_pipeline {
+        .Some(_) => count += 1
+        .None => {}
+    }
+    match core.strip_render_pipeline {
+        .Some(_) => count += 1
+        .None => {}
+    }
+    count
+}
+
+/// Whether the Tier A quad render pipeline exists.
+pub fn GpuRasterCore.has_quad_render_pipeline(core: GpuRasterCore) -> bool {
+    match core.quad_render_pipeline {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Whether the instanced strip render pipeline exists.
+pub fn GpuRasterCore.has_strip_render_pipeline(core: GpuRasterCore) -> bool {
+    match core.strip_render_pipeline {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Releases every pipeline, buffer, and the device held by the core.
+pub fn GpuRasterCore.release(move core: GpuRasterCore) needs { MetalFfi, VulkanFfi } {
+    let GpuRasterCore {
+        device: device
+        quad_render_pipeline: quad_render_pipeline
+        strip_render_pipeline: strip_render_pipeline
+        clear_pipeline: clear_pipeline
+        rect_pipeline: rect_pipeline
+        strip_pipeline: strip_pipeline
+        gradient_path_pipeline: gradient_path_pipeline
+        glyph_pipeline: glyph_pipeline
+        image_pipeline: image_pipeline
+        layer_composite_pipeline: layer_composite_pipeline
+        blur_h_pipeline: blur_h_pipeline
+        blur_v_pipeline: blur_v_pipeline
+        copy_region_pipeline: copy_region_pipeline
+        filter_inplace_pipeline: filter_inplace_pipeline
+        dummy_buf: dummy_buf
+        atlas: atlas
+    } = move core
+    match quad_render_pipeline {
+        .Some(pipeline) => RenderPipeline.release(move pipeline)
+        .None => {}
+    }
+    match strip_render_pipeline {
+        .Some(pipeline) => RenderPipeline.release(move pipeline)
+        .None => {}
+    }
+    ComputePipeline.release(move clear_pipeline)
+    ComputePipeline.release(move rect_pipeline)
+    ComputePipeline.release(move strip_pipeline)
+    ComputePipeline.release(move gradient_path_pipeline)
+    ComputePipeline.release(move glyph_pipeline)
+    ComputePipeline.release(move image_pipeline)
+    ComputePipeline.release(move layer_composite_pipeline)
+    ComputePipeline.release(move blur_h_pipeline)
+    ComputePipeline.release(move blur_v_pipeline)
+    ComputePipeline.release(move copy_region_pipeline)
+    ComputePipeline.release(move filter_inplace_pipeline)
+    Buffer.release(move dummy_buf)
+    GpuGlyphAtlas.release(move atlas)
+    Device.release(move device)
+}
+
+/// Reads raw premultiplied sRGB `vec4<f32>` bytes back from a target.
+pub fn GpuRasterCore.readback_target_premul(
+    core: GpuRasterCore,
+    target: GpuTarget,
+) -> Result<Vec<u8>, GpuError> needs { MetalFfi, VulkanFfi } {
+    let byte_len = surface_byte_len(target.width, target.height)?
+    core.device.read_buffer(target.buffer, 0, byte_len)
+}
+
+/// Reads back a target and un-premultiplies/quantizes it to RGBA8 pixels.
+pub fn GpuRasterCore.readback_target(
+    core: GpuRasterCore,
+    target: GpuTarget,
+) -> Result<Vec<u8>, GpuError> needs { MetalFfi, VulkanFfi } {
+    let raw = core.readback_target_premul(target)?
+    premul_srgb_to_rgba8(raw.view_of())
+}
+
+/// Fills a GPU buffer with one premultiplied sRGB `vec4<f32>` color.
+pub fn GpuRasterCore.clear_buffer(
+    core: GpuRasterCore,
+    dst: Buffer,
+    width: u32,
+    height: u32,
+    color: [f32; 4],
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    let count = width * height
+    if count == 0 {
+        return .Ok(())
+    }
+    let p: Vec<u8> = Vec.with_capacity(32)
+    for value in [
+        color[0],
+        color[1],
+        color[2],
+        color[3],
+        exact_u32_to_f32(count),
+        0.0,
+        0.0,
+        0.0,
+    ] {
+        push_f32(mut p, value)
+    }
+    let pbuf = core.device.create_buffer_with_data(p.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move pbuf)
+    let bindings = [
+        BufferBinding { buffer: pbuf, offset: 0, index: 0 },
+        BufferBinding { buffer: dst, offset: 0, index: 1 },
+    ]
+    core.device.execute_compute(ComputeDispatch {
+        pipeline: core.clear_pipeline
+        bindings: bindings
+        threads: Extent3d.new(count, 1, 1)
+        threads_per_workgroup: Extent3d.new(WORKGROUP_1D, 1, 1)
+    })
+}
+
+/// Dispatches one Tier A rect/quad compute pass over `pass_region`.
+pub fn GpuRasterCore.dispatch_rects(
+    core: GpuRasterCore,
+    dst: Buffer,
+    dst_bounds: PixelBounds,
+    pass_region: PixelBounds,
+    instances: [QuadInstanceData],
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    if instances.len() == 0 {
+        return .Ok(())
+    }
+    match dst_bounds.intersection(pass_region) {
+        .Some(inter) => {
+            if inter.x0 != pass_region.x0
+                || inter.y0 != pass_region.y0
+                || inter.x1 != pass_region.x1
+                || inter.y1 != pass_region.y1
+            {
+                return .Err(validation("rect pass_region lies outside destination bounds"))
+            }
+        }
+        .None => return .Err(validation("rect pass_region lies outside destination bounds"))
+    }
+    let ibytes: Vec<u8> = Vec.with_capacity(instances.len() * 96)
+    for index in 0..instances.len() {
+        QuadInstanceData.encode_into(instances[index], mut ibytes)
+    }
+    let ibuf = core.device.create_buffer_with_data(ibytes.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move ibuf)
+    let pbytes: Vec<u8> = Vec.with_capacity(48)
+    for value in [
+        exact_u32_to_f32(dst_bounds.width()),
+        exact_u32_to_f32(dst_bounds.height()),
+        exact_u32_to_f32(pass_region.x0),
+        exact_u32_to_f32(pass_region.y0),
+        exact_u32_to_f32(pass_region.width()),
+        exact_u32_to_f32(pass_region.height()),
+        exact_u32_to_f32(instances.len().to_u32()),
+        0.0,
+        exact_u32_to_f32(dst_bounds.x0),
+        exact_u32_to_f32(dst_bounds.y0),
+        0.0,
+        0.0,
+    ] {
+        push_f32(mut pbytes, value)
+    }
+    let pbuf = core.device.create_buffer_with_data(pbytes.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move pbuf)
+    let bindings = [
+        BufferBinding { buffer: pbuf, offset: 0, index: 0 },
+        BufferBinding { buffer: ibuf, offset: 0, index: 1 },
+        BufferBinding { buffer: dst, offset: 0, index: 2 },
+    ]
+    core.device.execute_compute(ComputeDispatch {
+        pipeline: core.rect_pipeline
+        bindings: bindings
+        threads: Extent3d.new(pass_region.width(), pass_region.height(), 1)
+        threads_per_workgroup: Extent3d.new(WORKGROUP_2D, WORKGROUP_2D, 1)
+    })
+}
+
+/// Dispatches strip coverage spans in mode `0` (fill), `1` (clip-layer
+/// composite), or `2` (backdrop mask composite).
+pub fn GpuRasterCore.dispatch_strips(
+    core: GpuRasterCore,
+    dst: Buffer,
+    dst_bounds: PixelBounds,
+    strips: [StripSpan],
+    mode: u32,
+    color: [f32; 4],
+    src: Buffer,
+    src_bounds: PixelBounds,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    if mode > 2 {
+        return .Err(validation("strip pass mode must be 0, 1, or 2"))
+    }
+    if strips.len() == 0 {
+        return .Ok(())
+    }
+    let strip_count = strips.len().to_u32()
+    let sbytes = encode_strips(strips)
+    let sbuf = core.device.create_buffer_with_data(sbytes.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move sbuf)
+    let p: Vec<u8> = Vec.with_capacity(64)
+    for value in [
+        exact_u32_to_f32(dst_bounds.width()),
+        exact_u32_to_f32(dst_bounds.height()),
+        exact_u32_to_f32(mode),
+        exact_u32_to_f32(strip_count),
+        color[0],
+        color[1],
+        color[2],
+        color[3],
+        exact_u32_to_f32(src_bounds.x0),
+        exact_u32_to_f32(src_bounds.y0),
+        exact_u32_to_f32(src_bounds.width()),
+        exact_u32_to_f32(src_bounds.height()),
+        exact_u32_to_f32(dst_bounds.x0),
+        exact_u32_to_f32(dst_bounds.y0),
+        0.0,
+        0.0,
+    ] {
+        push_f32(mut p, value)
+    }
+    let pbuf = core.device.create_buffer_with_data(p.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move pbuf)
+    let bindings = [
+        BufferBinding { buffer: pbuf, offset: 0, index: 0 },
+        BufferBinding { buffer: sbuf, offset: 0, index: 1 },
+        BufferBinding { buffer: src, offset: 0, index: 2 },
+        BufferBinding { buffer: dst, offset: 0, index: 3 },
+    ]
+    core.device.execute_compute(ComputeDispatch {
+        pipeline: core.strip_pipeline
+        bindings: bindings
+        threads: Extent3d.new(strip_count, 1, 1)
+        threads_per_workgroup: Extent3d.new(WORKGROUP_1D, 1, 1)
+    })
+}
+
+/// Dispatches the multi-stop gradient path compute pass.
+pub fn GpuRasterCore.dispatch_gradient_path(
+    core: GpuRasterCore,
+    dst: Buffer,
+    dst_bounds: PixelBounds,
+    strips: [StripSpan],
+    kind: RasterGradientKind,
+    stops: [RasterGradientStop],
+    repeating: bool,
+    space: RasterGradientSpace,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    if strips.len() == 0 || stops.len() < 2 {
+        return .Err(validation("gradient path requires strips and at least two stops"))
+    }
+    if strips.len() > std.u32.MAX.to_u64() {
+        return .Err(validation("too many strips for u32"))
+    }
+    let strip_count = strips.len().to_u32()
+    let stop_count = stops.len().to_u32()
+    let kind_id: u32 = match kind {
+        .Linear { .. } => 0
+        .Radial { .. } => 1
+        .Conic { .. } => 2
+    }
+    let g: [f32; 4] = match kind {
+        .Linear { x0, y0, x1, y1 } => [x0, y0, x1, y1]
+        .Radial { cx, cy, rx, ry } => [cx, cy, rx, ry]
+        .Conic { cx, cy, angle_rad } => [cx, cy, angle_rad, 0.0]
+    }
+    let space_id: u32 = match space {
+        .Srgb => 0
+        .LinearSrgb => 1
+        .Oklab => 2
+    }
+    let p: Vec<u8> = Vec.with_capacity(64)
+    for value in [
+        exact_u32_to_f32(dst_bounds.width()),
+        exact_u32_to_f32(dst_bounds.height()),
+        exact_u32_to_f32(kind_id),
+        exact_u32_to_f32(strip_count),
+        g[0],
+        g[1],
+        g[2],
+        g[3],
+        exact_u32_to_f32(stop_count),
+        if repeating { 1.0 } else { 0.0 },
+        exact_u32_to_f32(space_id),
+        0.0,
+        exact_u32_to_f32(dst_bounds.x0),
+        exact_u32_to_f32(dst_bounds.y0),
+        0.0,
+        0.0,
+    ] {
+        push_f32(mut p, value)
+    }
+    let stop_bytes: Vec<u8> = Vec.with_capacity(stops.len() * 32)
+    for index in 0..stops.len() {
+        let stop = stops[index]
+        for value in [
+            stop.offset,
+            0.0,
+            0.0,
+            0.0,
+            stop.color[0],
+            stop.color[1],
+            stop.color[2],
+            stop.color[3],
+        ] {
+            push_f32(mut stop_bytes, value)
+        }
+    }
+    let pbuf = core.device.create_buffer_with_data(p.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move pbuf)
+    let strip_bytes = encode_strips(strips)
+    let strip_buf = core.device.create_buffer_with_data(strip_bytes.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move strip_buf)
+    let stop_buf = core.device.create_buffer_with_data(stop_bytes.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move stop_buf)
+    let bindings = [
+        BufferBinding { buffer: pbuf, offset: 0, index: 0 },
+        BufferBinding { buffer: strip_buf, offset: 0, index: 1 },
+        BufferBinding { buffer: stop_buf, offset: 0, index: 2 },
+        BufferBinding { buffer: dst, offset: 0, index: 3 },
+    ]
+    core.device.execute_compute(ComputeDispatch {
+        pipeline: core.gradient_path_pipeline
+        bindings: bindings
+        threads: Extent3d.new(strip_count, 1, 1)
+        threads_per_workgroup: Extent3d.new(WORKGROUP_1D, 1, 1)
+    })
+}
+
+priv fn place_glyph_bounds(
+    glyph: GlyphPlacement,
+    clip: Option<RasterRect>,
+    width: u32,
+    height: u32,
+) -> Result<Option<PixelBounds>, GpuError> {
+    if glyph.mask.is_empty() {
+        return .Ok(.None)
+    }
+    let ox = glyph.x + i32_to_f32(glyph.mask.left)
+    let oy = glyph.y + i32_to_f32(glyph.mask.top)
+    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) {
+        return .Err(validation("glyph placement resolves to a non-finite origin"))
+    }
+    let bounds = RasterRect {
+        x0: ox - 1.0
+        y0: oy - 1.0
+        x1: ox + exact_u32_to_f32(glyph.mask.width) + 1.0
+        y1: oy + exact_u32_to_f32(glyph.mask.height) + 1.0
+    }
+    match clip {
+        .Some(c) => {
+            match bounds.intersection(c) {
+                .Some(inter) => bounds = inter
+                .None => return .Ok(.None)
+            }
+        }
+        .None => {}
+    }
+    match bounds.pixel_bounds(width, height) {
+        .Some(pb) => .Ok(.Some(pb))
+        .None => .Ok(.None)
+    }
+}
+
+/// Dispatches the GPU glyph run compute pass using the persistent atlas.
+pub fn GpuRasterCore.dispatch_glyph_run(
+    mut core: GpuRasterCore,
+    dst: Buffer,
+    dst_bounds: PixelBounds,
+    width: u32,
+    height: u32,
+    glyphs: [GlyphPlacement],
+    color: [f32; 4],
+    clip: Option<RasterRect>,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    if color[3] <= 0.0 || glyphs.len() == 0 {
+        return .Ok(())
+    }
+    let union: Option<PixelBounds> = .None
+    let p_bytes: Vec<u8> = Vec.with_capacity(glyphs.len() * 32)
+    let g_count: u32 = 0
+    for index in 0..glyphs.len() {
+        let glyph = glyphs[index]
+        let placed = place_glyph_bounds(glyph, clip, width, height)?
+        match placed {
+            .Some(pb) => {
+                let byte_off = core.atlas.intern(glyph.mask)?
+                let origin_x = glyph.x + i32_to_f32(glyph.mask.left)
+                let origin_y = glyph.y + i32_to_f32(glyph.mask.top)
+                for value in [
+                    origin_x,
+                    origin_y,
+                    exact_u32_to_f32(glyph.mask.width),
+                    exact_u32_to_f32(glyph.mask.height),
+                    exact_u32_to_f32(byte_off),
+                    0.0,
+                    0.0,
+                    0.0,
+                ] {
+                    push_f32(mut p_bytes, value)
+                }
+                union = .Some(match union {
+                    .Some(u) => u.union(pb)
+                    .None => pb
+                })
+                g_count += 1
+            }
+            .None => {}
+        }
+    }
+    if g_count == 0 {
+        return .Ok(())
+    }
+    let pass_region = match union {
+        .Some(u) => match u.intersection(dst_bounds) {
+            .Some(value) => value
+            .None => return .Ok(())
+        }
+        .None => return .Ok(())
+    }
+    core.atlas.sync_buffer(core.device)?
+    let eff_clip = match clip {
+        .Some(c) => c
+        .None => RasterRect {
+            x0: 0.0
+            y0: 0.0
+            x1: exact_u32_to_f32(width)
+            y1: exact_u32_to_f32(height)
+        }
+    }
+    let params: Vec<u8> = Vec.with_capacity(80)
+    for value in [
+        exact_u32_to_f32(dst_bounds.width()),
+        exact_u32_to_f32(dst_bounds.height()),
+        exact_u32_to_f32(pass_region.x0),
+        exact_u32_to_f32(pass_region.y0),
+        exact_u32_to_f32(pass_region.width()),
+        exact_u32_to_f32(pass_region.height()),
+        exact_u32_to_f32(g_count),
+        0.0,
+        color[0],
+        color[1],
+        color[2],
+        color[3],
+        eff_clip.x0,
+        eff_clip.y0,
+        eff_clip.x1,
+        eff_clip.y1,
+        exact_u32_to_f32(dst_bounds.x0),
+        exact_u32_to_f32(dst_bounds.y0),
+        0.0,
+        0.0,
+    ] {
+        push_f32(mut params, value)
+    }
+    let params_buf = core.device.create_buffer_with_data(params.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move params_buf)
+    let place_buf = core.device.create_buffer_with_data(p_bytes.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move place_buf)
+    match core.atlas.gpu_buffer {
+        .Some(atlas_buf) => {
+            let bindings = [
+                BufferBinding { buffer: params_buf, offset: 0, index: 0 },
+                BufferBinding { buffer: place_buf, offset: 0, index: 1 },
+                BufferBinding { buffer: atlas_buf, offset: 0, index: 2 },
+                BufferBinding { buffer: dst, offset: 0, index: 3 },
+            ]
+            core.device.execute_compute(ComputeDispatch {
+                pipeline: core.glyph_pipeline
+                bindings: bindings
+                threads: Extent3d.new(pass_region.width(), pass_region.height(), 1)
+                threads_per_workgroup: Extent3d.new(WORKGROUP_2D, WORKGROUP_2D, 1)
+            })
+        }
+        .None => .Err(validation("GPU glyph atlas missing"))
+    }
+}
+
+/// Dispatches an axis-aligned or repeated GPU image blit.
+pub fn GpuRasterCore.dispatch_image(
+    core: GpuRasterCore,
+    dst: Buffer,
+    dst_bounds: PixelBounds,
+    width: u32,
+    height: u32,
+    rect: RasterRect,
+    tile: Option<RasterRect>,
+    image: RasterImage,
+    opacity: f32,
+    clip: Option<RasterRect>,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    if opacity <= 0.0 || rect.is_empty() {
+        return .Ok(())
+    }
+    let bounds = rect
+    match clip {
+        .Some(c) => {
+            match bounds.intersection(c) {
+                .Some(inter) => bounds = inter
+                .None => return .Ok(())
+            }
+        }
+        .None => {}
+    }
+    let pb = match bounds.pixel_bounds(width, height) {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let pass_region = match dst_bounds.intersection(pb) {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let repeat = match tile {
+        .Some(_) => true
+        .None => false
+    }
+    let eff_clip = if repeat {
+        bounds
+    } else {
+        match clip {
+            .Some(c) => c
+            .None => RasterRect {
+                x0: 0.0
+                y0: 0.0
+                x1: exact_u32_to_f32(width)
+                y1: exact_u32_to_f32(height)
+            }
+        }
+    }
+    let tile_rect = match tile {
+        .Some(t) => t
+        .None => rect
+    }
+    if !std.f32.is_finite(tile_rect.width())
+        || !std.f32.is_finite(tile_rect.height())
+        || tile_rect.width() <= 0.0
+        || tile_rect.height() <= 0.0
+    {
+        return .Ok(())
+    }
+    let img_buf = core.device.create_buffer_with_data(image.pixels.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move img_buf)
+    let p: Vec<u8> = Vec.with_capacity(80)
+    for value in [
+        exact_u32_to_f32(dst_bounds.width()),
+        exact_u32_to_f32(dst_bounds.height()),
+        exact_u32_to_f32(pass_region.x0),
+        exact_u32_to_f32(pass_region.y0),
+        exact_u32_to_f32(pass_region.width()),
+        exact_u32_to_f32(pass_region.height()),
+        exact_u32_to_f32(image.width),
+        exact_u32_to_f32(image.height),
+        tile_rect.x0,
+        tile_rect.y0,
+        tile_rect.width(),
+        tile_rect.height(),
+        eff_clip.x0,
+        eff_clip.y0,
+        eff_clip.x1,
+        eff_clip.y1,
+        opacity,
+        if repeat { 1.0 } else { 0.0 },
+        exact_u32_to_f32(dst_bounds.x0),
+        exact_u32_to_f32(dst_bounds.y0),
+    ] {
+        push_f32(mut p, value)
+    }
+    let pbuf = core.device.create_buffer_with_data(p.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move pbuf)
+    let bindings = [
+        BufferBinding { buffer: pbuf, offset: 0, index: 0 },
+        BufferBinding { buffer: img_buf, offset: 0, index: 1 },
+        BufferBinding { buffer: dst, offset: 0, index: 2 },
+    ]
+    core.device.execute_compute(ComputeDispatch {
+        pipeline: core.image_pipeline
+        bindings: bindings
+        threads: Extent3d.new(pass_region.width(), pass_region.height(), 1)
+        threads_per_workgroup: Extent3d.new(WORKGROUP_2D, WORKGROUP_2D, 1)
+    })
+}
+
+/// Dispatches layer/backdrop/alpha-mask compositing (`mode` 0 composite, 1
+/// alpha mask, 2 backdrop).
+pub fn GpuRasterCore.dispatch_layer_composite(
+    core: GpuRasterCore,
+    dst: Buffer,
+    dst_bounds: PixelBounds,
+    src: Buffer,
+    src_bounds: PixelBounds,
+    mode: u32,
+    filter: RasterLayerFilter,
+    opacity: f32,
+    effective_rect: RasterRect,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    let pass_region = match dst_bounds.intersection(src_bounds) {
+        .Some(value) => value
+        .None => return .Ok(())
+    }
+    let encoded = encode_layer_filter(filter)
+    let fkind = encoded.0
+    let famt = encoded.1
+    let p: Vec<u8> = Vec.with_capacity(80)
+    for value in [
+        exact_u32_to_f32(dst_bounds.width()),
+        exact_u32_to_f32(dst_bounds.height()),
+        exact_u32_to_f32(pass_region.x0),
+        exact_u32_to_f32(pass_region.y0),
+        exact_u32_to_f32(pass_region.width()),
+        exact_u32_to_f32(pass_region.height()),
+        exact_u32_to_f32(src_bounds.width()),
+        exact_u32_to_f32(src_bounds.height()),
+        exact_u32_to_f32(mode),
+        exact_u32_to_f32(fkind),
+        famt,
+        opacity,
+        exact_u32_to_f32(dst_bounds.x0),
+        exact_u32_to_f32(dst_bounds.y0),
+        exact_u32_to_f32(src_bounds.x0),
+        exact_u32_to_f32(src_bounds.y0),
+        effective_rect.x0,
+        effective_rect.y0,
+        effective_rect.x1,
+        effective_rect.y1,
+    ] {
+        push_f32(mut p, value)
+    }
+    let pbuf = core.device.create_buffer_with_data(p.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move pbuf)
+    let bindings = [
+        BufferBinding { buffer: pbuf, offset: 0, index: 0 },
+        BufferBinding { buffer: src, offset: 0, index: 1 },
+        BufferBinding { buffer: dst, offset: 0, index: 2 },
+    ]
+    core.device.execute_compute(ComputeDispatch {
+        pipeline: core.layer_composite_pipeline
+        bindings: bindings
+        threads: Extent3d.new(pass_region.width(), pass_region.height(), 1)
+        threads_per_workgroup: Extent3d.new(WORKGROUP_2D, WORKGROUP_2D, 1)
+    })
+}
+
+/// Dispatches alpha-mask multiplication (`DestinationIn`) onto `dst`.
+pub fn GpuRasterCore.dispatch_alpha_mask(
+    core: GpuRasterCore,
+    dst: Buffer,
+    dst_bounds: PixelBounds,
+    mask: Buffer,
+    mask_bounds: PixelBounds,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    let p: Vec<u8> = Vec.with_capacity(80)
+    for value in [
+        exact_u32_to_f32(dst_bounds.width()),
+        exact_u32_to_f32(dst_bounds.height()),
+        exact_u32_to_f32(dst_bounds.x0),
+        exact_u32_to_f32(dst_bounds.y0),
+        exact_u32_to_f32(dst_bounds.width()),
+        exact_u32_to_f32(dst_bounds.height()),
+        exact_u32_to_f32(mask_bounds.width()),
+        exact_u32_to_f32(mask_bounds.height()),
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        exact_u32_to_f32(dst_bounds.x0),
+        exact_u32_to_f32(dst_bounds.y0),
+        exact_u32_to_f32(mask_bounds.x0),
+        exact_u32_to_f32(mask_bounds.y0),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ] {
+        push_f32(mut p, value)
+    }
+    let pbuf = core.device.create_buffer_with_data(p.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move pbuf)
+    let bindings = [
+        BufferBinding { buffer: pbuf, offset: 0, index: 0 },
+        BufferBinding { buffer: mask, offset: 0, index: 1 },
+        BufferBinding { buffer: dst, offset: 0, index: 2 },
+    ]
+    core.device.execute_compute(ComputeDispatch {
+        pipeline: core.layer_composite_pipeline
+        bindings: bindings
+        threads: Extent3d.new(dst_bounds.width(), dst_bounds.height(), 1)
+        threads_per_workgroup: Extent3d.new(WORKGROUP_2D, WORKGROUP_2D, 1)
+    })
+}
+
+/// Copies a clamped backdrop pass_region from `src` into a newly allocated `work`
+/// buffer sized `pass_region.width()` x `pass_region.height()`.
+pub fn GpuRasterCore.dispatch_copy_region(
+    core: GpuRasterCore,
+    src: Buffer,
+    src_bounds: PixelBounds,
+    pass_region: PixelBounds,
+) -> Result<Buffer, GpuError> needs { MetalFfi, VulkanFfi } {
+    let sw = pass_region.width()
+    let sh = pass_region.height()
+    let byte_len = surface_byte_len(sw, sh)?
+    let usage = BufferUsage.STORAGE_READ.union(BufferUsage.STORAGE_WRITE)
+    let work = core.device.create_buffer(byte_len, usage)?
+    let cp: Vec<u8> = Vec.with_capacity(32)
+    for value in [
+        exact_u32_to_f32(sw),
+        exact_u32_to_f32(sh),
+        exact_u32_to_f32(pass_region.x0),
+        exact_u32_to_f32(pass_region.y0),
+        exact_u32_to_f32(src_bounds.x0),
+        exact_u32_to_f32(src_bounds.y0),
+        exact_u32_to_f32(src_bounds.width()),
+        exact_u32_to_f32(src_bounds.height()),
+    ] {
+        push_f32(mut cp, value)
+    }
+    let cp_buf = match core.device.create_buffer_with_data(cp.view_of(), BufferUsage.STORAGE_READ) {
+        .Ok(value) => value
+        .Err(error) => {
+            Buffer.release(move work)
+            return .Err(error)
+        }
+    }
+    defer Buffer.release(move cp_buf)
+    let bindings = [
+        BufferBinding { buffer: cp_buf, offset: 0, index: 0 },
+        BufferBinding { buffer: src, offset: 0, index: 1 },
+        BufferBinding { buffer: work, offset: 0, index: 2 },
+    ]
+    let result = core.device.execute_compute(ComputeDispatch {
+        pipeline: core.copy_region_pipeline
+        bindings: bindings
+        threads: Extent3d.new(sw, sh, 1)
+        threads_per_workgroup: Extent3d.new(WORKGROUP_2D, WORKGROUP_2D, 1)
+    })
+    match result {
+        .Ok(_) => .Ok(work)
+        .Err(error) => {
+            Buffer.release(move work)
+            .Err(error)
+        }
+    }
+}
+
+/// Applies one CSS filter in place to a premultiplied GPU buffer.
+pub fn GpuRasterCore.dispatch_filter_inplace(
+    core: GpuRasterCore,
+    dst: Buffer,
+    count_pixels: u32,
+    filter: RasterLayerFilter,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    if count_pixels == 0 {
+        return .Ok(())
+    }
+    let encoded = encode_layer_filter(filter)
+    let fp: Vec<u8> = Vec.with_capacity(16)
+    for value in [
+        exact_u32_to_f32(count_pixels),
+        exact_u32_to_f32(encoded.0),
+        encoded.1,
+        0.0,
+    ] {
+        push_f32(mut fp, value)
+    }
+    let fp_buf = core.device.create_buffer_with_data(fp.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move fp_buf)
+    let bindings = [
+        BufferBinding { buffer: fp_buf, offset: 0, index: 0 },
+        BufferBinding { buffer: dst, offset: 0, index: 1 },
+    ]
+    core.device.execute_compute(ComputeDispatch {
+        pipeline: core.filter_inplace_pipeline
+        bindings: bindings
+        threads: Extent3d.new(count_pixels, 1, 1)
+        threads_per_workgroup: Extent3d.new(WORKGROUP_1D, 1, 1)
+    })
+}
+
+priv fn blur_passes(
+    core: GpuRasterCore,
+    input: Buffer,
+    tmp_horiz: Buffer,
+    tmp_vert: Buffer,
+    width: u32,
+    height: u32,
+    radius: u32,
+    edge_clamp: bool,
+    decode_first: bool,
+    encode_last: bool,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    let r_f = exact_u32_to_f32(radius)
+    let clamp_f = if edge_clamp { 1.0 } else { 0.0 }
+    for pass in 0..3 {
+        let hp: Vec<u8> = Vec.with_capacity(32)
+        for value in [
+            exact_u32_to_f32(width),
+            exact_u32_to_f32(height),
+            r_f,
+            clamp_f,
+            if pass == 0 && decode_first { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+            0.0,
+        ] {
+            push_f32(mut hp, value)
+        }
+        let hp_buf = core.device.create_buffer_with_data(hp.view_of(), BufferUsage.STORAGE_READ)?
+        defer Buffer.release(move hp_buf)
+        let h_bind = if pass == 0 {
+            [
+                BufferBinding { buffer: hp_buf, offset: 0, index: 0 },
+                BufferBinding { buffer: input, offset: 0, index: 1 },
+                BufferBinding { buffer: tmp_horiz, offset: 0, index: 2 },
+            ]
+        } else {
+            [
+                BufferBinding { buffer: hp_buf, offset: 0, index: 0 },
+                BufferBinding { buffer: tmp_vert, offset: 0, index: 1 },
+                BufferBinding { buffer: tmp_horiz, offset: 0, index: 2 },
+            ]
+        }
+        core.device.execute_compute(ComputeDispatch {
+            pipeline: core.blur_h_pipeline
+            bindings: h_bind
+            threads: Extent3d.new(width, height, 1)
+            threads_per_workgroup: Extent3d.new(WORKGROUP_2D, WORKGROUP_2D, 1)
+        })?
+
+        let vp: Vec<u8> = Vec.with_capacity(32)
+        for value in [
+            exact_u32_to_f32(width),
+            exact_u32_to_f32(height),
+            r_f,
+            clamp_f,
+            0.0,
+            if pass == 2 && encode_last { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+        ] {
+            push_f32(mut vp, value)
+        }
+        let vp_buf = core.device.create_buffer_with_data(vp.view_of(), BufferUsage.STORAGE_READ)?
+        defer Buffer.release(move vp_buf)
+        let v_bind = [
+            BufferBinding { buffer: vp_buf, offset: 0, index: 0 },
+            BufferBinding { buffer: tmp_horiz, offset: 0, index: 1 },
+            BufferBinding { buffer: tmp_vert, offset: 0, index: 2 },
+        ]
+        core.device.execute_compute(ComputeDispatch {
+            pipeline: core.blur_v_pipeline
+            bindings: v_bind
+            threads: Extent3d.new(width, height, 1)
+            threads_per_workgroup: Extent3d.new(WORKGROUP_2D, WORKGROUP_2D, 1)
+        })?
+    }
+    .Ok(())
+}
+
+/// Edge-transfer flags for one GPU blur invocation.
+@derive(Copy, Eq)
+pub struct BlurOptions {
+    /// Clamp samples at the image border instead of fading to transparent.
+    pub edge_clamp: bool
+    /// Decode sRGB input before the first horizontal pass.
+    pub decode_first: bool
+    /// Encode sRGB output after the last vertical pass.
+    pub encode_last: bool
+}
+
+/// Runs a three-pass separable box blur over `input` and returns the result
+/// buffer (sized `width` x `height`).
+pub fn GpuRasterCore.run_gpu_blur(
+    core: GpuRasterCore,
+    input: Buffer,
+    width: u32,
+    height: u32,
+    radius: u32,
+    options: BlurOptions,
+) -> Result<Buffer, GpuError> needs { MetalFfi, VulkanFfi } {
+    let byte_len = surface_byte_len(width, height)?
+    let usage = BufferUsage.STORAGE_READ.union(BufferUsage.STORAGE_WRITE)
+    let tmp_horiz = core.device.create_buffer(byte_len, usage)?
+    defer Buffer.release(move tmp_horiz)
+    let tmp_vert = core.device.create_buffer(byte_len, usage)?
+    let outcome = blur_passes(
+        core,
+        input,
+        tmp_horiz,
+        tmp_vert,
+        width,
+        height,
+        radius,
+        options.edge_clamp,
+        options.decode_first,
+        options.encode_last,
+    )
+    match outcome {
+        .Ok(_) => .Ok(tmp_vert)
+        .Err(error) => {
+            Buffer.release(move tmp_vert)
+            .Err(error)
+        }
+    }
+}
+
+/// Applies a chain of filters (including blur) to a backdrop pass_region, returning
+/// the filtered pass_region buffer.
+pub fn GpuRasterCore.apply_backdrop_filters(
+    core: GpuRasterCore,
+    src: Buffer,
+    src_bounds: PixelBounds,
+    pass_region: PixelBounds,
+    filters: [RasterLayerFilter],
+) -> Result<Buffer, GpuError> needs { MetalFfi, VulkanFfi } {
+    let sw = pass_region.width()
+    let sh = pass_region.height()
+    let work = match core.dispatch_copy_region(src, src_bounds, pass_region) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    for index in 0..filters.len() {
+        let filter = filters[index]
+        match filter {
+            .Blur { radius } => {
+                let r = match blur_box_radius(radius) {
+                    .Ok(value) => value
+                    .Err(error) => {
+                        Buffer.release(move work)
+                        return .Err(error)
+                    }
+                }
+                if r > 0 {
+                    let blurred = match core.run_gpu_blur(work, sw, sh, r, BlurOptions { edge_clamp: true, decode_first: true, encode_last: true }) {
+                        .Ok(value) => value
+                        .Err(error) => {
+                            Buffer.release(move work)
+                            return .Err(error)
+                        }
+                    }
+                    Buffer.release(move work)
+                    work = blurred
+                }
+            }
+            .DropShadow { .. } => {
+                Buffer.release(move work)
+                return .Err(GpuError.Validation(
+                    "GPU backend does not yet support backdrop drop-shadow() filter",
+                ))
+            }
+            .None => {}
+            other => {
+                if sh != 0 && sw > std.u32.MAX / sh {
+                    Buffer.release(move work)
+                    return .Err(validation("backdrop pixel count overflow"))
+                }
+                let count = sw * sh
+                let result = core.dispatch_filter_inplace(work, count, other)
+                match result {
+                    .Ok(_) => {}
+                    .Err(error) => {
+                        Buffer.release(move work)
+                        return .Err(error)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(work)
+}
+
+/// Encodes the Tier A quad render-pass parameters (`viewport w/h`).
+pub fn encode_viewport_params(width: u32, height: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16)
+    push_f32(mut out, exact_u32_to_f32(width))
+    push_f32(mut out, exact_u32_to_f32(height))
+    push_f32(mut out, 0.0)
+    push_f32(mut out, 0.0)
+    out
+}
+
+/// Encodes the strip render-pass parameters (`w, h, 0, 0, r, g, b, a`).
+pub fn encode_strip_render_params(
+    width: u32,
+    height: u32,
+    color: [f32; 4],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for value in [
+        exact_u32_to_f32(width),
+        exact_u32_to_f32(height),
+        0.0,
+        0.0,
+        color[0],
+        color[1],
+        color[2],
+        color[3],
+    ] {
+        push_f32(mut out, value)
+    }
+    out
+}
+
+/// Draws flat horizontal coverage strips directly into an `Rgba32Float`
+/// render-target texture as instanced quads (zero compute tiling stage).
+pub fn GpuRasterCore.rasterize_strips_render_pass(
+    core: GpuRasterCore,
+    strips: [StripSpan],
+    color: [f32; 4],
+    target: Texture,
+    width: u32,
+    height: u32,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    if target.size().width != width
+        || target.size().height != height
+        || target.format() != PixelFormat.Rgba32Float
+    {
+        return .Err(validation(
+            "render-pass target dimensions or format do not match scene",
+        ))
+    }
+    let strip_pipeline = match core.strip_render_pipeline {
+        .Some(pipeline) => pipeline
+        .None => {
+            return .Err(GpuError.BackendUnavailable(
+                "instanced render-pass strip rasterization requires Metal",
+            ))
+        }
+    }
+    if strips.len() == 0 {
+        return .Ok(())
+    }
+    if strips.len() > std.u32.MAX.to_u64() {
+        return .Err(validation("too many strips for one draw"))
+    }
+    let strip_bytes = encode_strips(strips)
+    let strip_buf = core.device.create_buffer_with_data(strip_bytes.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move strip_buf)
+    let pbytes = encode_strip_render_params(width, height, color)
+    let pbuf = core.device.create_buffer_with_data(pbytes.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move pbuf)
+    let count = strips.len().to_u32()
+    let bindings = [
+        BufferBinding { buffer: strip_buf, offset: 0, index: 0 },
+        BufferBinding { buffer: pbuf, offset: 0, index: 1 },
+    ]
+    core.device.execute_render_pass(RenderPassDesc {
+        pipeline: strip_pipeline
+        target: target
+        clear_color: .None
+        vertex_buffers: bindings
+        draw: DrawCommand {
+            topology: PrimitiveTopology.TriangleList
+            first_vertex: 0
+            vertex_count: 6
+            instance_count: count
+        }
+    })
+}
+
+/// Draws Tier A quad instances directly into an `Rgba32Float` Metal render
+/// target.
+pub fn GpuRasterCore.rasterize_quads_render_pass(
+    core: GpuRasterCore,
+    instances: [QuadInstanceData],
+    target: Texture,
+    width: u32,
+    height: u32,
+) -> Result<(), GpuError> needs { MetalFfi, VulkanFfi } {
+    if target.size().width != width
+        || target.size().height != height
+        || target.format() != PixelFormat.Rgba32Float
+    {
+        return .Err(validation(
+            "render-pass target dimensions or format do not match scene",
+        ))
+    }
+    let quad_pipeline = match core.quad_render_pipeline {
+        .Some(pipeline) => pipeline
+        .None => {
+            return .Err(GpuError.BackendUnavailable(
+                "instanced render-pass strip rasterization requires Metal",
+            ))
+        }
+    }
+    if instances.len() == 0 {
+        return .Ok(())
+    }
+    if instances.len() > std.u32.MAX.to_u64() {
+        return .Err(validation("too many quads for one draw"))
+    }
+    let inst_bytes = encode_quad_instances(instances)
+    let inst_buf = core.device.create_buffer_with_data(
+        inst_bytes.view_of(),
+        BufferUsage.STORAGE_READ.union(BufferUsage.VERTEX),
+    )?
+    defer Buffer.release(move inst_buf)
+    let vp_bytes = encode_viewport_params(width, height)
+    let vp_buf = core.device.create_buffer_with_data(vp_bytes.view_of(), BufferUsage.STORAGE_READ)?
+    defer Buffer.release(move vp_buf)
+    let count = instances.len().to_u32()
+    let bindings = [
+        BufferBinding { buffer: inst_buf, offset: 0, index: 0 },
+        BufferBinding { buffer: vp_buf, offset: 0, index: 1 },
+    ]
+    core.device.execute_render_pass(RenderPassDesc {
+        pipeline: quad_pipeline
+        target: target
+        clear_color: .None
+        vertex_buffers: bindings
+        draw: DrawCommand {
+            topology: PrimitiveTopology.TriangleList
+            first_vertex: 0
+            vertex_count: 6
+            instance_count: count
+        }
+    })
+}
