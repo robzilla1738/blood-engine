@@ -505,3 +505,27 @@ counts honest; no fabricated passes). Remaining: no native machine-code
 execution (safe emulator), deferred boundary plans dispatch through interpreter
 without entries, exotic/proxy/instanceof/equality guard bails, renderer/kernel
 shared atomic interrupt integration.
+
+## T265 guarded-region conformance closure
+
+Guarded-region runtime now closes the documented T261 gaps:
+- `OwnProperty` walks the prototype chain (receiver inline cache
+  `OwnReceiver.IndexedLoad` plus uncached list probes on links) and serves
+  exotic array and `arguments` own properties (`length`, elements, mapped
+  argument bindings) through `probe_exotic_own_property`.
+- `OrdinaryHasInstance` accepts native constructor targets, walks the target
+  chain for `prototype` and `Symbol.hasInstance`, and still bails typed on
+  bound functions, proxies, accessors, and custom `Symbol.hasInstance`.
+- `StrictEquality` compares BigInt operands by mathematical value in a
+  disjoint key domain.
+- `LeafResult.Deferred` boundary regions dispatch the real opcode inside the
+  region epoch, claim entries/completions only after the dispatch ran, and
+  route thrown values through the interpreter's exception handler.
+
+Test262 selected 9-suite scope (`--tier all --jobs 3`): tier0 1328/1328;
+tier1 337->377/1328; tier2 1281->1311/1328; tier3 883->949/1328; these match
+the Rust `80d9660b` reference exactly (including unavailable 17/17/173 and
+deoptimized 934/0/206). `blood test crates/ae-js-vm`: 281 picked / 281 passed
+(1 new `property_cache` IndexedLoad test); `blood test crates/ae-jit`: 273
+picked / 273 passed (6 new runtime regression tests). Evidence:
+`/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/parity-runs/blood-test262-t265/`.
