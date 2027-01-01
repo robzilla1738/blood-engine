@@ -101,7 +101,7 @@ opt-in `LinuxSandboxFfi`;
 ### Arena JavaScript VM (`ae-js-vm`)
 
 The Rust VM uses NaN-boxed values, GC cells, trait-object host sinks, and a
-four-tier JIT pipeline. The Blood port (`ae.js.vm`, 298 tests) uses a safe arena
+four-tier JIT pipeline. The Blood port (`ae.js.vm`, 301 tests) uses a safe arena
 and has grown well beyond the initial core:
 
 - Values are a typed `JsValue` enum; objects, strings, environments, and
@@ -110,7 +110,7 @@ and has grown well beyond the initial core:
   mark-and-sweep pass on `Realm.collect_minor`/`collect_major` and the automatic
   allocation-debt collection at `Interp.run_frame` safepoints (including nested
   interpreter frames with rooted ancestor frames; native callbacks still
-  suppress collection and `MAX_CALL_DEPTH` stays 128; the nested-call test
+  suppress collection, while plain script-to-script calls use heap frames (16,384 depth limit) and native re-entry stays capped at 128; the nested-call test
   verifies nested collection and peak live cells) reclaim
   unreachable objects, interned strings, and lexical environments into reuse
   free lists, clear unreachable `WeakRef` targets, and invoke

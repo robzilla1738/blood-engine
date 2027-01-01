@@ -297,7 +297,8 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   (suspended frames, active environments, call-boundary values, and await
   thenable frames/promises are rooted; native callbacks, native constructors,
   proxy traps, coercion hooks, and unrooted host re-entries suppress collection;
-  `MAX_CALL_DEPTH` stays 128); `Realm.set_gc_stress(true)` forces collection at
+  plain script calls use heap frames with a 16,384 `MAX_CALL_DEPTH` limit and
+  native re-entry stays capped at 128); `Realm.set_gc_stress(true)` forces collection at
   every allocation-triggered safepoint. Minor and major are both full sweeps
   that only differ in the counter advanced; functions, BigInts, symbols, and
   isolated-realm registry entries are not themselves reclaimed (shadow/worker

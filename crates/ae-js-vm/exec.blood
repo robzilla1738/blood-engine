@@ -24,10 +24,14 @@ namespace ae.js.vm
 /// Sentinel for an absent destination register.
 pub const NO_DST: u32 = 4294967295
 
-/// Maximum depth of nested JavaScript calls on the native interpreter stack
-/// before a `RangeError` is thrown. Strict-mode tail calls reuse the active
-/// frame and do not consume depth (ECMA-262 §14.6.1).
-pub const MAX_CALL_DEPTH: u64 = 128
+/// Maximum depth of nested JavaScript calls before a `RangeError` is thrown.
+/// Plain script-to-script calls use heap frames; strict-mode tail calls reuse
+/// the active frame and do not consume depth (ECMA-262 §14.6.1).
+pub const MAX_CALL_DEPTH: u64 = 16384
+
+/// Native re-entry budget for calls that still recurse through Blood frames
+/// (native callbacks, proxies, constructors, generators, and async resume).
+pub const MAX_NATIVE_CALL_DEPTH: u64 = 128
 
 /// Ordinary object.
 pub const KIND_ORDINARY: u8 = 1
@@ -296,8 +300,10 @@ pub struct Interp {
     pub fuel: u64
     pub steps: u64
     pub strict_depth: u32
-    /// Active nested `call_user` frames on the native stack.
+    /// Logical JavaScript call depth across native and heap frames.
     pub call_depth: u64
+    /// Suspended plain script-to-script caller frames.
+    pub script_frames: Vec<PendingScriptFrame>
     /// Secret root drawn from system entropy when the host realm was created.
     pub realm_entropy_root: Vec<u8>
     /// Monotonic domain-separation counter for isolated realm RNG seeds.
@@ -581,6 +587,7 @@ pub fn Interp.new() -> Result<Interp, VmError> {
         steps: 0
         strict_depth: 0
         call_depth: 0
+        script_frames: Vec.new<PendingScriptFrame>()
         realm_entropy_root: Vec.new<u8>()
         realm_entropy_counter: 0
         gc_allocation_debt: 0
@@ -2990,8 +2997,8 @@ pub fn Interp.call_user(
     if func_id.to_u64() >= vm.funcs.len() {
         fail Fail.Host("call to an unknown compiled function")
     }
-    if vm.call_depth >= MAX_CALL_DEPTH {
-        fail Fail.Throw(vm.make_error("RangeError", "Maximum call stack size exceeded"))
+    if vm.call_depth >= MAX_CALL_DEPTH || vm.run_frame_depth >= MAX_NATIVE_CALL_DEPTH {
+        fail Fail.Throw(vm.make_error("RangeError", ae.base.STACK_EXHAUSTED_MESSAGE))
     }
     vm.call_depth += 1
     let code = vm.funcs[func_id.to_u64()].code.clone()
@@ -3117,6 +3124,39 @@ pub fn Interp.call_user(
         return .Object(promise_id)
     }
     result
+}
+
+/// One suspended plain script caller frame on the heap call stack.
+pub struct PendingScriptFrame {
+    pub frame: CallFrame
+    pub dst: u32
+    pub env: u32
+    pub strict_depth: u32
+}
+
+pub fn CallFrame.replace_with(mut frame: CallFrame, move source: CallFrame) {
+    frame.pc = source.pc
+    frame.regs = source.regs
+    frame.args = source.args
+    frame.arg_stack = source.arg_stack
+    frame.arg_marks = source.arg_marks
+    frame.this_val = source.this_val
+    frame.new_target = source.new_target
+    frame.callee = source.callee
+    frame.env_base = source.env_base
+    frame.func_id = source.func_id
+    frame.program_base = source.program_base
+    frame.constants = source.constants
+    frame.code = source.code
+    frame.strict = source.strict
+    frame.script = source.script
+    frame.completion = source.completion
+    frame.tries = source.tries
+    frame.constructing = source.constructing
+    frame.return_value = source.return_value
+    frame.yielded = source.yielded
+    frame.exception = source.exception
+    frame.stop_pc = source.stop_pc
 }
 
 pub struct CallFrame {
@@ -4433,23 +4473,247 @@ pub fn Interp.step_frame(mut vm: Interp, mut frame: CallFrame, op: ae.js.bytecod
     OpOutcome.Continue
 }
 
+enum ScriptCallStart {
+    Start { frame: CallFrame, saved_env: u32, saved_strict: u32 }
+    Limit
+    NotEligible
+}
+
+priv fn Interp.make_script_frame(
+    mut vm: Interp,
+    func_id: u32,
+    closure_env: u32,
+    callee: JsValue,
+    this_val: JsValue,
+    args: Vec<JsValue>,
+) -> (CallFrame, u32, u32) {
+    let code = vm.funcs[func_id.to_u64()].code.clone()
+    let constants = vm.funcs[func_id.to_u64()].constants.clone()
+    let program_base = vm.funcs[func_id.to_u64()].program_base
+    let reg_count = code.registers.to_u64()
+    let regs: Vec<JsValue> = []
+    for i in 0..reg_count {
+        let _ = i
+        regs.push(.Undefined)
+    }
+    let saved_env = vm.current_env
+    let saved_strict = vm.strict_depth
+    vm.current_env = closure_env
+    if code.strict {
+        vm.strict_depth += 1
+    }
+    let mut_this = this_val
+    if vm.strict_depth == 0 && (mut_this is .Undefined || mut_this is .Null) {
+        mut_this = .Object(vm.global_object)
+    }
+    let frame = CallFrame {
+        pc: 0
+        regs: regs
+        args: args.clone()
+        arg_stack: Vec.new<JsValue>()
+        arg_marks: Vec.new<u64>()
+        this_val: mut_this
+        new_target: .Undefined
+        callee: callee
+        env_base: saved_env
+        func_id: func_id
+        program_base: program_base
+        constants: constants
+        code: code
+        strict: vm.strict_depth > 0
+        script: false
+        completion: .Undefined
+        tries: Vec.new<TryRec>()
+        constructing: false
+        return_value: .Undefined
+        yielded: false
+        exception: .Undefined
+        stop_pc: NO_DST
+    }
+    vm.clear_suspension()
+    (frame, saved_env, saved_strict)
+}
+
+priv fn Interp.try_start_script_frame(
+    mut vm: Interp,
+    callee: JsValue,
+    this_val: JsValue,
+    args: Vec<JsValue>,
+) -> ScriptCallStart {
+    let id = match callee {
+        .Object(value) => value
+        _ => return ScriptCallStart.NotEligible
+    }
+    if id.to_u64() >= vm.objects.len() {
+        return ScriptCallStart.NotEligible
+    }
+    if vm.objects[id.to_u64()].kind != KIND_FUNCTION {
+        return ScriptCallStart.NotEligible
+    }
+    let func_id = vm.objects[id.to_u64()].func_id
+    if func_id.to_u64() >= vm.funcs.len() {
+        return ScriptCallStart.NotEligible
+    }
+    let code = vm.funcs[func_id.to_u64()].code.clone()
+    if code.class_ctor || code.is_generator || code.is_async || code.script {
+        return ScriptCallStart.NotEligible
+    }
+    if vm.call_depth >= MAX_CALL_DEPTH {
+        return ScriptCallStart.Limit
+    }
+    let env_id = vm.objects[id.to_u64()].env_id
+    vm.call_depth += 1
+    let built = vm.make_script_frame(func_id, env_id, callee, this_val, args)
+    ScriptCallStart.Start {
+        frame: built.0
+        saved_env: built.1
+        saved_strict: built.2
+    }
+}
+
+priv fn Interp.pop_script_caller(
+    mut vm: Interp,
+    frame_base: u64,
+) -> Option<PendingScriptFrame> {
+    if vm.script_frames.len() <= frame_base {
+        return .None
+    }
+    let last = vm.script_frames.len() - 1
+    let pending = vm.script_frames[last].clone()
+    vm.script_frames.truncate(last)
+    if vm.call_depth > 0 {
+        vm.call_depth -= 1
+    }
+    vm.current_env = pending.env
+    vm.strict_depth = pending.strict_depth
+    .Some(pending)
+}
+
+priv fn Interp.discard_script_frames(
+    mut vm: Interp,
+    frame_base: u64,
+    depth_base: u64,
+) {
+    while vm.script_frames.len() > frame_base {
+        let last = vm.script_frames.len() - 1
+        let pending = vm.script_frames[last].clone()
+        vm.script_frames.truncate(last)
+        vm.current_env = pending.env
+        vm.strict_depth = pending.strict_depth
+    }
+    vm.call_depth = depth_base
+}
+
+priv fn Interp.complete_script_return(
+    mut vm: Interp,
+    mut frame: CallFrame,
+    value: JsValue,
+    frame_base: u64,
+) -> bool {
+    let pending_opt = vm.pop_script_caller(frame_base)
+    let pending = match pending_opt {
+        .Some(value) => value
+        .None => return false
+    }
+    let caller = pending.frame
+    caller.write(pending.dst, value)
+    frame.replace_with(move caller)
+    true
+}
+
+priv fn Interp.dispatch_throw(
+    mut vm: Interp,
+    mut frame: CallFrame,
+    err: JsValue,
+    frame_base: u64,
+) -> () fails { Fail } {
+    let current_err = err
+    loop {
+        let handled: bool = try {
+            vm.handle_throw(mut frame, current_err)?
+            true
+        } catch {
+            Fail.Throw(next) => {
+                current_err = next
+                false
+            }
+            Fail.Host(message) => fail Fail.Host(message)
+        }
+        if handled {
+            return ()
+        }
+        let pending_opt = vm.pop_script_caller(frame_base)
+        let pending = match pending_opt {
+            .Some(value) => value
+            .None => fail Fail.Throw(current_err)
+        }
+        let caller = pending.frame
+        frame.replace_with(move caller)
+    }
+}
+
 pub fn Interp.run_frame(mut vm: Interp, mut frame: CallFrame) -> JsValue fails { Fail } {
     vm.run_frame_depth += 1
-    let result = vm.run_frame_inner(mut frame) catch {
-        Fail.Throw(err) => {
-            vm.run_frame_depth -= 1
-            fail Fail.Throw(err)
+    let frame_base = vm.script_frames.len()
+    let depth_base = vm.call_depth
+    let outcome: Result<JsValue, Fail> = loop {
+        let inner: Result<JsValue, Fail> = try {
+            Result.Ok(vm.run_frame_inner(mut frame)?)
+        } catch {
+            Fail.Throw(err) => Result.Err(Fail.Throw(err))
+            Fail.Host(message) => Result.Err(Fail.Host(message))
         }
-        Fail.Host(message) => {
-            vm.run_frame_depth -= 1
-            fail Fail.Host(message)
+        match inner {
+            .Ok(value) => break Result.Ok(value),
+            .Err(Fail.Host(message)) => {
+                vm.discard_script_frames(frame_base, depth_base)
+                break Result.Err(Fail.Host(message))
+            }
+            .Err(Fail.Throw(err)) => {
+                let pending_opt = vm.pop_script_caller(frame_base)
+                let pending = match pending_opt {
+                    .Some(value) => value
+                    .None => {
+                        vm.discard_script_frames(frame_base, depth_base)
+                        break Result.Err(Fail.Throw(err))
+                    }
+                }
+                let caller = pending.frame
+                let routed: Result<(), Fail> = try {
+                    vm.dispatch_throw(mut caller, err, frame_base)?
+                    Result.Ok(())
+                } catch {
+                    Fail.Throw(next) => Result.Err(Fail.Throw(next))
+                    Fail.Host(message) => Result.Err(Fail.Host(message))
+                }
+                match routed {
+                    .Ok(_) => {
+                        frame.replace_with(move caller)
+                        continue
+                    }
+                    .Err(Fail.Throw(next)) => {
+                        vm.discard_script_frames(frame_base, depth_base)
+                        break Result.Err(Fail.Throw(next))
+                    }
+                    .Err(Fail.Host(message)) => {
+                        vm.discard_script_frames(frame_base, depth_base)
+                        break Result.Err(Fail.Host(message))
+                    }
+                }
+            }
         }
     }
+    vm.discard_script_frames(frame_base, depth_base)
     vm.run_frame_depth -= 1
-    result
+    match outcome {
+        .Ok(value) => value
+        .Err(Fail.Throw(err)) => fail Fail.Throw(err)
+        .Err(Fail.Host(message)) => fail Fail.Host(message)
+    }
 }
 
 priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue fails { Fail } {
+    let frame_base = vm.script_frames.len()
     loop {
         if frame.stop_pc != NO_DST && frame.pc == frame.stop_pc {
             vm.suspended_frame = .Some(frame.clone())
@@ -4486,12 +4750,16 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                 let count_tries = frame.tries.len()
             if count_tries > 0 { frame.tries.truncate(count_tries - 1) }
             }
-            return vm.finish_return(mut frame, .Undefined)?
+            let finished = vm.finish_return(mut frame, .Undefined)?
+            if vm.complete_script_return(mut frame, finished, frame_base) {
+                continue
+            }
+            return finished
         }
         if vm.region_runtime.regions.len() > 0 {
             let entered = vm.jit_try_region(mut frame) catch {
                 Fail.Throw(err) => {
-                    vm.handle_throw(mut frame, err)?
+                    vm.dispatch_throw(mut frame, err, frame_base)?
                     continue
                 }
                 Fail.Host(message) => fail Fail.Host(message)
@@ -4877,7 +5145,7 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                 frame.pc = op_pc + 1
                 let value = vm.get_name(text) catch {
                     Fail.Throw(err) => {
-                        vm.handle_throw(mut frame, err)?
+                        vm.dispatch_throw(mut frame, err, frame_base)?
                         continue
                     }
                     Fail.Host(message) => fail Fail.Host(message)
@@ -4892,7 +5160,7 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                 frame.pc = op_pc + 1
                 vm.set_name(text, value) catch {
                     Fail.Throw(err) => {
-                        vm.handle_throw(mut frame, err)?
+                        vm.dispatch_throw(mut frame, err, frame_base)?
                         continue
                     }
                     Fail.Host(message) => fail Fail.Host(message)
@@ -4928,7 +5196,7 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                         let eval_direct = vm.eval_direct_source(source) catch {
                             Fail.Throw(err) => {
                                 vm.pop_gc_frame_root(gc_root.0, gc_root.1)
-                                vm.handle_throw(mut frame, err)?
+                                vm.dispatch_throw(mut frame, err, frame_base)?
                                 continue
                             }
                             Fail.Host(message) => {
@@ -4952,12 +5220,33 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                         .None => {}
                     }
                 }
+                if mode != ae.js.bytecode.CALL_NEW {
+                    match vm.try_start_script_frame(callee_val, this_val, args.clone()) {
+                        .Start { frame: next_frame, saved_env, saved_strict } => {
+                            let caller = frame.clone()
+                            vm.script_frames.push(PendingScriptFrame {
+                                frame: caller
+                                dst: dst
+                                env: saved_env
+                                strict_depth: saved_strict
+                            })
+                            frame = next_frame
+                            continue
+                        }
+                        .Limit => {
+                            let err = vm.make_error("RangeError", ae.base.STACK_EXHAUSTED_MESSAGE)
+                            vm.dispatch_throw(mut frame, err, frame_base)?
+                            continue
+                        }
+                        .NotEligible => {}
+                    }
+                }
                 let gc_root = vm.push_gc_frame_root(frame)
                 let value = if mode == ae.js.bytecode.CALL_NEW {
                     vm.construct_value(callee_val, args) catch {
                         Fail.Throw(err) => {
                             vm.pop_gc_frame_root(gc_root.0, gc_root.1)
-                            vm.handle_throw(mut frame, err)?
+                            vm.dispatch_throw(mut frame, err, frame_base)?
                             continue
                         }
                         Fail.Host(message) => {
@@ -4969,7 +5258,7 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                     vm.call_value(callee_val, this_val, args) catch {
                         Fail.Throw(err) => {
                             vm.pop_gc_frame_root(gc_root.0, gc_root.1)
-                            vm.handle_throw(mut frame, err)?
+                            vm.dispatch_throw(mut frame, err, frame_base)?
                             continue
                         }
                         Fail.Host(message) => {
@@ -4988,7 +5277,7 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                 frame.pc = op_pc + 1
                 let callee = vm.get_name(text) catch {
                     Fail.Throw(err) => {
-                        vm.handle_throw(mut frame, err)?
+                        vm.dispatch_throw(mut frame, err, frame_base)?
                         continue
                     }
                     Fail.Host(message) => fail Fail.Host(message)
@@ -5003,11 +5292,30 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                         .None => {}
                     }
                 }
+                match vm.try_start_script_frame(callee, .Undefined, args.clone()) {
+                    .Start { frame: next_frame, saved_env, saved_strict } => {
+                        let caller = frame.clone()
+                        vm.script_frames.push(PendingScriptFrame {
+                            frame: caller
+                            dst: dst
+                            env: saved_env
+                            strict_depth: saved_strict
+                        })
+                        frame = next_frame
+                        continue
+                    }
+                    .Limit => {
+                        let err = vm.make_error("RangeError", ae.base.STACK_EXHAUSTED_MESSAGE)
+                        vm.dispatch_throw(mut frame, err, frame_base)?
+                        continue
+                    }
+                    .NotEligible => {}
+                }
                 let gc_root = vm.push_gc_frame_root(frame)
                 let value = vm.call_value(callee, .Undefined, args) catch {
                     Fail.Throw(err) => {
                         vm.pop_gc_frame_root(gc_root.0, gc_root.1)
-                        vm.handle_throw(mut frame, err)?
+                        vm.dispatch_throw(mut frame, err, frame_base)?
                         continue
                     }
                     Fail.Host(message) => {
@@ -5029,7 +5337,7 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
         frame.pc += 1
         let outcome = vm.step_frame(mut frame, op) catch {
             Fail.Throw(err) => {
-                vm.handle_throw(mut frame, err)?
+                vm.dispatch_throw(mut frame, err, frame_base)?
                 continue
             }
             Fail.Host(message) => fail Fail.Host(message)
@@ -5043,7 +5351,12 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                     }
                 }
             }
-            OpOutcome.Return(value) => return value
+            OpOutcome.Return(value) => {
+                if vm.complete_script_return(mut frame, value, frame_base) {
+                    continue
+                }
+                return value
+            }
         }
     }
 }

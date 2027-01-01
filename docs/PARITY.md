@@ -18,7 +18,7 @@ reference limits carry over unless noted here.
 
 ## ae-js-vm: the partial crate
 
-`ae-js-vm` (`ae.js.vm`, 298 tests) is the only crate marked **Partial**. It
+`ae-js-vm` (`ae.js.vm`, 301 tests) is the only crate marked **Partial**. It
 replaces Rust's NaN-boxed values and moving GC cells with a typed `JsValue`
 enum and `Vec` arenas, and uses explicit `fails` values instead of panics. The
 full module map is in
@@ -55,7 +55,7 @@ full module map is in
   ancestor frames are rooted at call boundaries (most native callbacks still
   suppress collection, but `Function.prototype.call`/`apply`, bound functions,
   and Array iteration callbacks explicitly root their state and permit
-  collection; the 128-frame `MAX_CALL_DEPTH` limit is preserved and the
+  collection; plain script calls use heap frames with a 16,384 `MAX_CALL_DEPTH` limit and native re-entry is capped at 128, and the
   `nested calls collect automatically and record peak live cells` and
   `webpack-style bundle callbacks collect and preserve results` tests verify
   nested collection and peak live cells; reclaiming environments too; still not

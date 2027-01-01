@@ -356,7 +356,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (298 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (301 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
@@ -401,7 +401,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
   unreachable objects and interned strings into reuse free lists, plus
   automatic allocation-debt mark-sweep at interpreter safepoints, including
   nested interpreter frames with rooted ancestor frames (native callbacks still
-  suppress collection; `MAX_CALL_DEPTH` stays 128; still no background/
+  suppress collection; plain script calls use heap frames with a 16,384 `MAX_CALL_DEPTH` limit and native re-entry stays capped at 128; still no background/
   concurrent GC or moving compaction). T161 hardens stack safety and
   Array `map`; T183/T192 add XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/
   Performance/MessageChannel/requestIdleCallback/FontFace, DOM XPath/

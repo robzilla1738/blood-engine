@@ -51,9 +51,9 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
   embedded full corpora in `.blood` files. Current source totals: **1,494
-  `.blood` files, 1,185,420 lines** across 56 crates and 5 ancillary packages
-  (61 entries), declaring **6,526 non-skipped tests and 7 `@skip`
-  declarations** (6,533 declarations). The full macOS run picks 6,525 (the
+  `.blood` files, 1,185,791 lines** across 56 crates and 5 ancillary packages
+  (61 entries), declaring **6,529 non-skipped tests and 7 `@skip`
+  declarations** (6,536 declarations). The full macOS run picks 6,528 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
@@ -65,6 +65,15 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
   [`fuzz/README.md`](fuzz/README.md).
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
+- **Heap script call frames (2027-01-01):** plain synchronous
+  script-to-script calls in `ae-js-vm` now suspend caller frames on a heap
+  stack and trampoline returns and throws instead of recursing through native
+  Blood frames; `sum(10000)` returns `50005000`, caller registers, lexical
+  environments, and try/catch/finally unwinding stay intact, suspended frames
+  are GC-marked, `MAX_CALL_DEPTH` is 16,384, and native re-entry remains capped
+  at 128 to protect callbacks, proxies, constructors, generators, and async
+  resume. Tests cover deep recursion, environment preservation, throw/finally
+  unwinding, and GC stress.
 - **Live window site sample (2027-01-01):** `ae-shell window` loaded ten
   signed-out public sites on macOS with PNG screenshots, timings, peak memory,
   and script-error diagnostics under
@@ -118,7 +127,7 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   hyperbolic and inverse hyperbolic functions).
 - **Nested-call GC safety (2026-12-31):** `ae-js-vm` automatic arena
   collection now runs at safepoints in nested interpreter frames whose ancestor
-  frames are rooted at call boundaries, while keeping `MAX_CALL_DEPTH = 128`.
+  frames are rooted at call boundaries, while keeping the then-current `MAX_CALL_DEPTH = 128`.
   Suspended await/thenable frames, environments, awaiting values, and async
   result promises are rooted; native callbacks, native constructors, proxy
   traps, coercion hooks, and unrooted host re-entries suppress nested
@@ -382,9 +391,9 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - `blood check` — `ok: check` (whole workspace).
 - `blood test --timeout 240` — the last recorded full run at `028245b1b` passed
   `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8
-  refused=0 cached=1802` on macOS arm64. The current tree declares 6,526 non-skipped
-  tests and 7 `@skip` declarations (6,533 declarations), so the macOS full run
-  picks 6,525 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
+  refused=0 cached=1802` on macOS arm64. The current tree declares 6,529 non-skipped
+  tests and 7 `@skip` declarations (6,536 declarations), so the macOS full run
+  picks 6,528 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
   portable device computes via wgsl spirv`) is skipped on macOS, which
   reported 8 runtime skips. Skips are documented platform/upstream
   `@skip` declarations (1 manual golden helper each in `ae-page`/
