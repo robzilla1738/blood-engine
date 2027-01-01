@@ -217,7 +217,7 @@ and has grown well beyond the initial core:
   and script-tier execution through the safe emulator); the selected 9-suite
   scope matches Rust tier-for-tier (tier0 1,328/1,328, tier1 377/1,328, tier2
   1,311/1,328, tier3 949/1,328), and a full tier0 corpus run recorded
-  36,794/52,336 passed, 14,459 failed, 953 harness errors, and 130
+  40,048/52,336 passed, 12,287 failed, 1 harness error, and 0
   timeout/crash (full tiers 1–3 remain unmeasured).
 - Blood cannot store capturing trait objects. Host installers accept generic
   `H: Host` bounds and record capability installation or use in-memory arena

@@ -514,7 +514,7 @@ Date: 2026-12-31 · Host: macOS arm64 (Darwin), Blood 0.0.26
   CPU-only/single-mip restrictions.
 - Full Test262 tier1–3 corpus unmeasured; full tier0 corpus run recorded in
   [Full Test262 tier0 corpus](#full-test262-tier0-corpus-2026-12-31) below
-  (**36,794/52,336 passed**, 14,459 failed, 953 harness errors, 130
+  (**40,048/52,336 passed**, 12,287 failed, 1 harness error, 0
   timeout/crash; selected 9-suite scope matches Rust tier-for-tier; unavailable
   17/17/173 identical to Rust); WPT suites beyond the four css suites not run;
   the same-host `run-in` upstream failure.
@@ -587,61 +587,96 @@ non-staging `.js` tests excluding `*_FIXTURE.js` = **52,336 cases** at pinned
 Test262 revision `380d42b73e4b386bdd4364655ca130b03c3ba735`. The initial full
 tier0 pass was completed on `33f01c0a1` with automatic collection enabled
 (`gc_enabled=true`, `gc_stress=false`, adaptive threshold). The collector was
-then hardened (stress testing found missing roots; see the GC section above)
-in `14c369c39`; per the rerun rule, the full tier0 corpus was rerun on
-`14c369c39` with automatic collection still enabled by default and stress mode
-off. Both runs produced identical counts.
+then hardened in `14c369c39`; the corpus was rerun on `14c369c39` with
+identical counts. After the ordered follow-up fixes (parser strictness/arrow
+handling, crash elimination, Test262 runner gaps, missing globals, live
+sandbox window wiring, and timeout/performance work) the full tier0 corpus was
+rerun a third time on `1e97898c` under the same method and corpus revision.
 
 | Engine / tree | Run | Cases | tier0 passed | tier0 failed | harness errors | timeout/crash | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Rust `80d9660b` | `test262-all-tiers-2026-12-22` receipt | 52,336 | **52,301** | 19 | 16 | 0 | Latest full all-tiers receipt (`evidence/conformance/test262-all-tiers-2026-12-22.json.gz`, engineSha `ab94a3b3...`); tiers 1–3 recorded separately |
 | Rust legacy | `test262-full-2026-12-19.json` | 52,336 | 52,336 | 0 | 0 | 0 | Merged legacy evidence without per-engine SHA; retained for comparison |
 | Blood `33f01c0a1` | initial full tier0 | 52,336 | 36,794 | 14,459 | 953 | 130 | Auto GC on; superseded by the post-hardening rerun |
-| Blood `14c369c39` | final full tier0 | 52,336 | **36,794** | **14,459** | **953** | **130** | Auto GC on (`gc_stress=false`); 106 timeouts, 7 SIGSEGV (`-11`), 17 aborts (`101`) |
+| Blood `14c369c39` | post-GC-hardening full tier0 | 52,336 | 36,794 | 14,459 | 953 | 130 | Auto GC on (`gc_stress=false`); 106 timeouts, 7 SIGSEGV (`-11`), 17 aborts (`101`) |
+| Blood `1e97898c` | final full tier0 | 52,336 | **40,048** | **12,287** | **1** | **0** | Auto GC on (`gc_stress=false`); 0 timeouts/crashes; +3,255 fixed vs `14c369c39`, 1 regression |
 
-Method: stripped direct `test262_runner` release binary from clean git
-worktree `/tmp/aux-gc-wt`, tier0 interpreter only, corpus revision
-above. All 52,336 cases were attempted. Fast cases ran in 96-case contiguous
-chunks; the 453 generated Unicode property/character-class escape cases ran
-individually with a 35 s timeout; the 130 prior timeout/crash cases and any
-fast chunk that timed out recursively split to single-case isolation (20 s
-timeout for non-generated cases). Automatic collection was on (default
-adaptive budget, `gc_enabled=true`, `gc_stress=false`). Raw per-case results
-are committed:
+Method for the `1e97898c` run: stripped direct `test262_runner` release binary
+from clean git worktree `/tmp/item7-wt4`, tier0 interpreter only, corpus
+revision above. All 52,336 cases were attempted; 1,189 chunk/single-case
+result files with 0 duplicate or missing cases and 0 crashes/timeouts. Fast
+cases ran in 96-case contiguous chunks; the 453 generated Unicode
+property/character-class escape cases ran individually with a 35 s timeout;
+the 130 prior timeout/crash cases and any recursive fast-chunk split ran
+single-case (20 s timeout for non-generated cases). Automatic collection was
+on (default adaptive budget, `gc_enabled=true`, `gc_stress=false`). Wall time
+was 307.2 s vs 2,203.5 s on `14c369c39`. Raw per-case results committed:
 
+- `blood-engine/evidence/conformance/test262-full-tier0-1e97898c-2026-12-31.json.gz`
+  (sha256 `0e91a1e70ded66b4f7ce6c5b4191371f615d304dbef4c1b45927ebfc27208283`):
+  all 52,336 per-case outcomes, 12,288 failure diagnostics, 0 timeout/crash
+  records; engineSha `1e97898ca4eecfa241b726352c2216c1cb8d1f7b`, binary sha256
+  `8745c0d281b52c66c3c1c8109c93ccfe48482bdd7b698086d1e313aa6fa2c732`.
+- `blood-engine/evidence/conformance/test262-full-tier0-1e97898c-summary.json`
+  (sha256 `13a1294dc02d80acb94433f089b01e08232ae259ea04d2a4944a82e68edbdd7b`)
 - `blood-engine/evidence/conformance/test262-full-tier0-14c369c39-2026-12-31.json.gz`
-  (sha256 `6024a5c1d486d3b286f4efd23a2a1451c36a6082573f368abace0eeb8e061fc4`):
-  all 52,206 completed per-case outcomes, 15,412 failure diagnostics, 130
-  timeout/crash records; engineSha `14c369c39c02b21dcb7f7a76bbd20c38d05d8ea2`,
-  binary sha256 `a501058681674d31c9921f2062bec6524adc88e92bba6a0e75b83411454614fe`.
-- `blood-engine/evidence/conformance/test262-full-tier0-14c369c39-summary.json`
-  (sha256 `d73d6a818fd37a07e672093a55e63192bd324c7f5dc794f1a32dfbd4c3c18885`)
+  (sha256 `6024a5c1d486d3b286f4efd23a2a1451c36a6082573f368abace0eeb8e061fc4`)
+  and `-summary.json` (previous baseline)
 - `blood-engine/evidence/conformance/test262-full-tier0-33f01c0a1-2026-12-31.json.gz`
   (sha256 `0c412e1720b819a834ac2978e5e6a83eb61a6063adace534949c233339b40520`)
   and `-summary.json` (initial run, kept as superseded provenance).
 
-Not completed (130): 106 timeouts (huge array/typed-array lengths, Atomics
-waitAsync agent cases, Promise/WeakMap/WeakSet iterator-close loops, TCO,
-using/await-using syntax cases, Temporal range cases) and 24 crashes/aborts
-(7 `JSON.stringify` circular SIGSEGV, 17 panic/abort exit 101 in
-Math.random/Temporal/Intl cases). Failures/harness errors are ordinary
-tier0 semantic gaps; the raw JSON records every case ID, outcome, completion
-diagnostic, and crash exit code. This is **not** full Test262 parity: selected
-9-suite scope still matches Rust tier-for-tier (including the `--gc-stress`
-1,328/1,328 tier0 run), while full tier0 passes 36,794/52,336 (70.3%).
+Compared with `14c369c39`: **3,255 tests moved from fail/harness-error/crash to
+pass** and **1 test regressed from pass to fail**:
+`built-ins/encodeURIComponent/S15.1.3.4_A2.4_T1.js`, where the engine's
+UTF-16 lone-surrogate sentinel scalar (`U+F0000..U+F07FF`) collides with
+legitimate astral scalars in that range; the new URI encoder fixes the 7
+surrogate-correctness cases but cannot distinguish the colliding astral text
+with the current string representation (the same known sentinel collision
+noted for `encodeURI`/`encodeURIComponent`). The prior 130 timeout/crash
+non-results are eliminated; all 52,336 cases now complete.
+
+Remaining failures by cause (12,288 non-pass outcomes; Temporal/Intl last):
+
+- `language/` — 1,772 failed + 1 harness error (1,773): parser/early-error and
+  strict-mode gaps, class/private-field semantics, direct-eval and `with`
+  scoping, dynamic import/module edge cases, generator/async suspension.
+- TypedArray / ArrayBuffer / SharedArrayBuffer / DataView / Atomics — 1,521:
+  missing or incomplete prototype methods, constructor/internal-slot and
+  buffer-transfer/atomic edge semantics.
+- Object / Reflect / Proxy property and prototype semantics — 732:
+  descriptor/defineProperty corners, integrity levels, prototype MOP, Proxy
+  traps/invariants.
+- Annex B legacy syntax and builtins — 543.
+- Date — 361.
+- Array and Array.prototype — 292.
+- RegExp — 259.
+- String — 260.
+- Promise — 249.
+- Map / Set / WeakMap / WeakSet / Iterator — 248.
+- Function / Async / Generator — 242.
+- Number / Math / JSON / BigInt / Symbol / Boolean / Error / parseInt/parseFloat / URI functions — 404.
+- Other built-ins / staging — 181.
+- Intl (non-Temporal) — 687.
+- Temporal (intl402 Temporal 1,960 + built-ins Temporal 2,577) — 4,537.
+
+This is **not** full Test262 parity: selected 9-suite scope still matches Rust
+tier-for-tier (including the `--gc-stress` 1,328/1,328 tier0 run), while full
+tier0 passes 40,048/52,336 (76.5%) with zero timeout/crash and one harness
+error (`language/statements/for-await-of/async-gen-decl-dstr-array-elem-iter-rtrn-close-null.js`,
+host `unexpected frame suspension`).
 
 ### Speed finding logged (Unicode property-escape cases)
 
-`built-ins/RegExp/property-escapes/generated/Alphabetic.js` alone takes
-**17.46 s** to pass (1/1). A 5 s macOS `sample` of the release runner
-(`parity-runs/final/prof_alpha.sample.txt`, 3,692 samples) shows essentially
-all samples inside the interpreter executing the test harness's `buildString`
-loop rather than the RegExp engine: sorted top-of-stack samples include
-`Interp.step_frame` 620,
-`std.seek_...` 559 (from `resolve_binding` -> `std.Map.get_cloned` string-map
-lookup/hash), `run_frame_inner` 294, combined `__blood_drop_t_*`
-Fail/Result/Option/Str cleanup paths 986, `std.wy_fold` 124,
-`resolve_binding` 87, `eval_un` 82, `hash_bytes` 75, `set_name` 68,
-`str_eq` 61, `hash_bytes_long` 54. The 453 generated escape cases dominate
-full-tier0 wall time (~15–25 s each). This is logged as a performance bug to
-fix separately; it is a speed issue, not a pass/fail failure.
+`built-ins/RegExp/property-escapes/generated/Alphabetic.js` took **17.46 s**
+on the baseline runner; after the interpreter fast paths and scope/arguments
+cleanup work it now passes in **2.67 s** (1/1). The earlier 5 s macOS `sample`
+of the release runner (`parity-runs/final/prof_alpha.sample.txt`, 3,692
+samples) showed essentially all time inside the interpreter executing the
+harness `buildString` loop rather than the RegExp engine (`Interp.step_frame`
+620, `std.seek_...` 559 from `resolve_binding`/`std.Map` lookups,
+`run_frame_inner` 294, combined `__blood_drop_t_*` cleanup 986, `std.wy_fold`
+124, `resolve_binding` 87, `eval_un` 82, `hash_bytes` 75, `set_name` 68,
+`str_eq` 61, `hash_bytes_long` 54). The same interpreter hot-path work removed
+all 106 full-run timeouts (including the ~1M-iteration `decodeURIComponent`
+case, now ~9 s) and reduced full-suite wall time from 2,203.5 s to 307.2 s.

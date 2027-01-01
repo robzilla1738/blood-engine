@@ -427,8 +427,8 @@ Blood source has no `unsafe`, but native calls and C code exist:
   source-phase hooks outside `importValue`, no native machine-code JIT
   execution (T261/T265 guarded-region/OSR/deopt/interrupt hooks run through the
   safe interpreter/emulator), and full Test262 tier1–3 corpus unmeasured
-  (full tier0 corpus run recorded 36,794/52,336 passed, 14,459 failed, 953
-  harness errors, and 130 timeout/crash; selected tiers match Rust
+  (full tier0 corpus run recorded 40,048/52,336 passed, 12,287 failed, 1
+  harness error, and 0 timeout/crash; selected tiers match Rust
   tier-for-tier). Do not rely on incomplete features for
   isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be

@@ -306,8 +306,8 @@ gaps are:
   and wave-2 gap closures (T245–T278) have landed, but exact remaining gaps
   exist per crate. Still-open areas include: Test262 beyond the selected
   9-suite scope (the selected scope matches Rust tier-for-tier; a full tier0
-  corpus run recorded 36,794/52,336 passed, 14,459 failed, 953 harness errors,
-  and 130 timeout/crash in
+  corpus run recorded 40,048/52,336 passed, 12,287 failed, 1 harness error,
+  and 0 timeout/crash in
   [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md); full tiers
   1–3 remain unmeasured; unavailable counts 17/17/173 match Rust),
   WPT suites beyond css-color/display/nesting/shadow, the one same-host

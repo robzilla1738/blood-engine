@@ -365,8 +365,8 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   [docs/SECURITY.md](docs/SECURITY.md).
 - Not full 80d9660b parity and not full browser conformance. Remaining gaps
   include Test262 beyond the selected 9-suite scope (the selected scope matches
-  Rust tier-for-tier; the full tier0 corpus run recorded 36,794/52,336 passed,
-  14,459 failed, 953 harness errors, and 130 timeout/crash in
+  Rust tier-for-tier; the full tier0 corpus run recorded 40,048/52,336 passed,
+  12,287 failed, 1 harness error, and 0 timeout/crash in
   [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md); full tiers 1–3
   remain unmeasured), WPT suites
   beyond css-color/display/nesting/shadow, the same-host upstream `run-in`

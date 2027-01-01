@@ -122,8 +122,8 @@ full module map is in
 - The curated WPT DOM fixtures report 20 PASS / 3 deliberate FAIL / 0
   UNSUPPORTED (the three FAIL rows are deliberate failure-reporting fixtures);
   `corpus fetch()` stays host-lexical. Full Test262/WPT semantic gaps remain:
-  a full tier0 corpus run recorded 36,794/52,336 passed, 14,459 failed, 953
-  harness errors, and 130 timeout/crash; full tier1–3 corpus runs remain
+  a full tier0 corpus run recorded 40,048/52,336 passed, 12,287 failed, 1
+  harness error, and 0 timeout/crash; full tier1–3 corpus runs remain
   unmeasured; other WPT suites are not run.
 
 ## JavaScript pipeline beyond the VM

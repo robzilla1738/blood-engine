@@ -158,8 +158,8 @@ Several have honest limits that do not reduce port scope but matter for users:
   WebSocket, reaction/IDB race corners, XPath/HTML streaming extras, stateful
   host traits, system-entropy-seeded CSPRNG and GC stress mode (deterministic
   English/Western Intl/Temporal subset), no native machine-code JIT execution,
-  full tier0 Test262 corpus result recorded (36,794/52,336 passed, 14,459
-  failed, 953 harness errors, 130 timeout/crash; full tier1–3 unmeasured)).
+  full tier0 Test262 corpus result recorded (40,048/52,336 passed, 12,287
+  failed, 1 harness error, 0 timeout/crash; full tier1–3 unmeasured)).
 - **`ae-net` (503 tests):** clean-room TLS 1.3/X.509/OCSP/CRL, protected QUIC,
   HTTP/3/QPACK, DoH/DoT/DoQ, proxies, HTTP/2 pool, polled NetworkService,
   NET-08 privacy/cache/cookies/206, NET-12 typed cert errors/CT/CRLite/session
