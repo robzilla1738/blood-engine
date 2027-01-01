@@ -44,8 +44,8 @@ package `PORT_STATUS.md`.
   - `blood test --timeout 240` — last recorded run: **6,506 picked / 6,506 passed / 0 failed /
     8 skipped / 0 refused** (`picked=6506 executed=4704 passed=6506 failed=0
     skipped=8 refused=0 cached=1802`; the 8 skips are 7 `@skip` declarations
-    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,517
-    non-skipped tests, 7 `@skip` declarations, 6,524 declarations total**. See
+    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,525
+    non-skipped tests, 7 `@skip` declarations, 6,532 declarations total**. See
     [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2026-12-31-current-tree-at-028245b1b).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
@@ -175,7 +175,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   stylesheet URL bases, T245–T260 all 14 remaining upstream tests (7
   progressive loading, 6 module graph, dynamic stylesheet), all SVG/CSSOM/
   phase-trace blockers, and real 8 MiB-stack 10k-deep rendering. `ae-shell`
-  (222 tests) adds T213/T233/T241/T263/T266/T273/T278 retained command-level
+  (230 tests) adds T213/T233/T241/T263/T266/T273/T278 retained command-level
   `ViewportRenderer`, scroll-only reuse/tile/sprite grouping, AppKit
   `NSTextInputClient` full protocol/interpretKeyEvents/screen rect, WebDriver
   durable storage runtime/live bounds, Wayland plan, and 31 new upstream
@@ -271,7 +271,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 1,493 `.blood` files totalling 1,184,435 lines (source, tests, and
+There are 1,494 `.blood` files totalling 1,185,367 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories and 82 seed files under `fuzz/seeds/`. The `.gitignore`
 excludes `/target`, `/.blood`, `*.swp`, and `.DS_Store`.
@@ -421,7 +421,7 @@ gaps are:
   chunks or in-flight socket cancel), SVG text/textPath legacy path, and SMIL
   root box animation; see
   [`crates/ae-page/PORT_STATUS.md`](crates/ae-page/PORT_STATUS.md).
-- **`ae-shell` (222 tests) and `ae-appkit` (21 tests), 243 combined.** T263/T266/T273/T278 add
+- **`ae-shell` (230 tests) and `ae-appkit` (21 tests), 251 combined.** T263/T266/T273/T278 add
   retained command-level `ViewportRenderer`, scroll-only reuse/tile/sprite
   grouping, full AppKit `NSTextInputClient` protocol/`interpretKeyEvents:`/
   screen rect/plain-key routing, WebDriver durable storage runtime/live bounds,
@@ -471,7 +471,7 @@ gaps are:
   random, `shape_text*` default `ppem = 0`, Unicode 17 regex tables) in
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
 - **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (257 tests),
-  `ae-embed` (112 tests), `ae-shell` (222 tests), `ae-shell-headless` (314
+  `ae-embed` (112 tests), `ae-shell` (230 tests), `ae-shell-headless` (314
   tests), `ae-testing` (390 tests), `ae-devtools` (20 tests), `ae-page` (127
   tests), `ae-idl` (6 tests), `ae-storage` (93 tests), `ae-storage-kv` (38
   tests, 2 skipped heavy gates), `ae-wasm` (180 tests), `ae-webgpu` (20 tests),

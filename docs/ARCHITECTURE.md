@@ -528,7 +528,7 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
   handler with host snapshots, and embed fetch bridge hooks). The root
   `cli` package exposes the buildable `cli.headless.main` entry that wraps
   `ae.shell.headless.run(args)` and needs `std.sys.Random` plus
-  `std.sys.Threads`; `ae-shell` (222 tests) declares
+  `std.sys.Threads`; `ae-shell` (230 tests) declares
   `entry: "ae.shell.main"` and runs interactive flows with host-side focus/
   toggling/navigation and the AppKit window pump, plus T213/T233/T241
   WebDriver/window/shared-kernel/retained-scene/HostPage-surface/IME work and

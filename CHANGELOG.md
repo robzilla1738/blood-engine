@@ -50,10 +50,10 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   `main` with `needs` as a binary entry.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
-  embedded full corpora in `.blood` files. Current source totals: **1,493
-  `.blood` files, 1,184,435 lines** across 56 crates and 5 ancillary packages
-  (61 entries), declaring **6,517 non-skipped tests and 7 `@skip`
-  declarations** (6,524 declarations). The full macOS run picks 6,516 (the
+  embedded full corpora in `.blood` files. Current source totals: **1,494
+  `.blood` files, 1,185,367 lines** across 56 crates and 5 ancillary packages
+  (61 entries), declaring **6,525 non-skipped tests and 7 `@skip`
+  declarations** (6,532 declarations). The full macOS run picks 6,524 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
@@ -65,6 +65,17 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
   [`fuzz/README.md`](fuzz/README.md).
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
+- **Window network content (2027-01-01):** `ae-shell` installs the queued
+  script fetch bridge in `InteractiveBrowser` and pumps fetch/XHR requests after
+  page scripts, evaluation, and timer frames; HTTP(S) external stylesheets are
+  fetched and have relative URLs rewritten before inlining for layout; window
+  render options carry the document URL and TLS entropy seeds so images and web
+  fonts load. Script fetch enforces page-origin CORS with the shared response
+  check, same-origin credentials, opaque `no-cors` responses, and preflight
+  requests; only `file:` documents may load or navigate to `file:` scripts,
+  stylesheets, links, redirects, and forms. Tests cover the bridge, credentials
+  and preflight behavior, HTTP stylesheet/image/font loading, and the four
+  local-file refusal routes.
 - **Callback GC permission (2027-01-01):** `ae-js-vm` permits automatic arena
   collection inside user callbacks invoked through `Function.prototype.call`,
   `Function.prototype.apply`, bound functions, and Array iteration callbacks
@@ -121,7 +132,7 @@ new packages or changing the workspace version/toolchain:
   command-level `ViewportRenderer`, scroll-only reuse/tile/sprite grouping,
   full AppKit `NSTextInputClient`/`interpretKeyEvents:`/screen-rect/plain-key
   routing, WebDriver durable storage runtime/live bounds, Wayland plan, and 31
-  new upstream tests: **222 active tests** (`ae-appkit` 21, 243 combined); 60
+  new upstream tests: **230 active tests** (`ae-appkit` 21, 251 combined); 60
   upstream shell test functions remain unported.
 - **Embed/storage/process:** `ae-embed` ported all 5 JS persistence tests,
   added shared IndexedDB cross-tab upgrades/durable restart,
@@ -300,7 +311,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   IDB batch round trip, and T241 `SharedBrowserKernel`/
   `IsolatedSession.with_browser_kernel`/per-tab process references. `ae-sandbox`
   (30 tests) adds per-role Seatbelt profiles and scoped policy; `ae-appkit`
-  (21 tests) adds rich events/IME/surfaces (T179/T196); `ae-shell` (222 tests)
+  (21 tests) adds rich events/IME/surfaces (T179/T196); `ae-shell` (230 tests)
   adds WebDriver backend/broker/PresentBuffer/perf-lab/retained scene cache,
   T213 WebDriver loopback CLI/window flags/context menu/find bar/icons/
   `CachedViewport` dirty chunks, T233 shared-kernel live tabs/retained viewport
@@ -359,9 +370,9 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - `blood check` — `ok: check` (whole workspace).
 - `blood test --timeout 240` — the last recorded full run at `028245b1b` passed
   `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8
-  refused=0 cached=1802` on macOS arm64. The current tree declares 6,517 non-skipped
-  tests and 7 `@skip` declarations (6,524 declarations), so the macOS full run
-  picks 6,516 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
+  refused=0 cached=1802` on macOS arm64. The current tree declares 6,525 non-skipped
+  tests and 7 `@skip` declarations (6,532 declarations), so the macOS full run
+  picks 6,524 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
   portable device computes via wgsl spirv`) is skipped on macOS, which
   reported 8 runtime skips. Skips are documented platform/upstream
   `@skip` declarations (1 manual golden helper each in `ae-page`/

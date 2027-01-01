@@ -46,9 +46,9 @@ skipped; 40 local declarations), `ae-style` 337 (1 WPT skip; 338 declarations),
 `ae-testing` 390, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
 `ae-webidl` 3, `ae-webnn` 12, `ae-webrtc` 35, `ae-workers` 12, `ae-xml` 32,
 `ae-xslt` 69, `fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0;
-total **6,517 non-skipped source declarations**, **7 `@skip` declarations**,
-and **6,524 declarations** including skipped/target-gated tests. The macOS run
-picks 6,516 (the Linux-only Vulkan test is not picked on macOS and is reported
+total **6,525 non-skipped source declarations**, **7 `@skip` declarations**,
+and **6,532 declarations** including skipped/target-gated tests. The macOS run
+picks 6,524 (the Linux-only Vulkan test is not picked on macOS and is reported
 as skipped) with 8 runtime skips. Scoped queries include
 transitive dependency tests (for example `blood test crates/ae-testing` reports
 390 picked / 390 passed / 0 skipped). All skips are listed below.

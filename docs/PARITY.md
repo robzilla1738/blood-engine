@@ -472,7 +472,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
 - **`ae-devtools` (20 tests):** CDP/BiDi session plus T193 WebDriver Classic
   HTTP router, BiDi dispatcher/events, HTTP/1.1 and RFC 6455 WebSocket
   transports; T205 shell WebDriver backend. No Perfetto or full CDP.
-- **`ae-shell` (222 tests):** interactive browser/chrome/replay/geometry/CLI/
+- **`ae-shell` (230 tests):** interactive browser/chrome/replay/geometry/CLI/
   native pump, T179 input/IME/clipboard/trace/chrome, T196 icons/pages/
   host_page/window_journey/a11y, T201 split helpers/broker/perf-lab/
   PresentBuffer/kernel sharing/viewport planning, T205 WebDriver backend,
