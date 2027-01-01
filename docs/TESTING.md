@@ -62,8 +62,8 @@ $ blood lint --json
 (exit status 1 because warnings/advice exist)
 ```
 
-Source declarations total 6,522: 6,515 non-skipped plus 7 `@skip`. The macOS
-run picks 6,514 (the Linux-only Vulkan test is not picked and is reported
+Source declarations total 6,524: 6,517 non-skipped plus 7 `@skip`. The macOS
+run picks 6,516 (the Linux-only Vulkan test is not picked and is reported
 skipped) and reports 8 runtime skips. Fresh Docker **Ubuntu 24.04 arm64**
 (native arm64, Blood 0.0.26 linux-arm64) wave-2 evidence on the merged tree is
 6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood check`
@@ -95,14 +95,18 @@ interpreter safepoints at the top level and in nested interpreter frames whose
 ancestor frames are rooted at call boundaries (`gc_rooted_frames >=
 run_frame_depth - 1`), while `native_call_depth == 0`. Suspended frames,
 activation environments, awaiting values, and async result promises stay rooted
-across `await` thenable adoption (`attach_await`); native callbacks, native
-constructors, proxy traps, coercion hooks, and unrooted host re-entries suppress
-nested collection so their Blood-local temporaries are never swept. The
-`MAX_CALL_DEPTH` limit stays 128 (deeper recursion throws `RangeError` and
-restores `call_depth`); the `nested calls collect automatically and record peak
-live cells` test covers nested collection, peak live cells, reachable globals,
-and depth-limit cleanup after a nested call, and the GC stress test covers
-thenable-await frames and native constructor iterables.
+across `await` thenable adoption (`attach_await`); native constructors, proxy
+traps, coercion hooks, and unrooted native callbacks suppress nested collection
+so their Blood-local temporaries are never swept, while `Function.prototype.call`/
+`apply`, bound functions, and Array iteration callbacks (`forEach`, `map`,
+`filter`, `reduce`, `sort`) explicitly root helper state and permit collection
+inside user callbacks. The `MAX_CALL_DEPTH` limit stays 128 (deeper recursion
+throws `RangeError` and restores `call_depth`); the `nested calls collect
+automatically and record peak live cells` test covers nested collection, peak
+live cells, reachable globals, and depth-limit cleanup after a nested call, the
+`webpack-style bundle callbacks collect and preserve results` test covers the
+webpack-style module allocation bundle, and the GC stress test covers
+thenable-await frames, native constructor iterables, and callback GC stress.
 Stress verification on `14c369c39`: the `ae-js-vm` package passed **284/284**
 tests with stress collection forced on (`Interp.new` stress default in that
 run; `parity-runs/final/js-vm-gc-stress.log`), and the selected 9-suite Test262
@@ -372,8 +376,8 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 6,515
-non-skipped declarations; the macOS full run picks 6,514 because the
+claims against non-skipped source `test "..."` declarations (currently 6,517
+non-skipped declarations; the macOS full run picks 6,516 because the
 Linux-only Vulkan test is skipped on macOS). Also confirm
 [CRATE_MAP.md](CRATE_MAP.md) lists all
 61 entries: 56 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and

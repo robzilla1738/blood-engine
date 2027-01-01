@@ -46,9 +46,9 @@ skipped; 40 local declarations), `ae-style` 337 (1 WPT skip; 338 declarations),
 `ae-testing` 390, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
 `ae-webidl` 3, `ae-webnn` 12, `ae-webrtc` 35, `ae-workers` 12, `ae-xml` 32,
 `ae-xslt` 69, `fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0;
-total **6,515 non-skipped source declarations**, **7 `@skip` declarations**,
-and **6,522 declarations** including skipped/target-gated tests. The macOS run
-picks 6,514 (the Linux-only Vulkan test is not picked on macOS and is reported
+total **6,517 non-skipped source declarations**, **7 `@skip` declarations**,
+and **6,524 declarations** including skipped/target-gated tests. The macOS run
+picks 6,516 (the Linux-only Vulkan test is not picked on macOS and is reported
 as skipped) with 8 runtime skips. Scoped queries include
 transitive dependency tests (for example `blood test crates/ae-testing` reports
 390 picked / 390 passed / 0 skipped). All skips are listed below.
@@ -119,7 +119,7 @@ documented, not blocking check/test. See [TESTING.md](TESTING.md#lint-status).
 | --- | ---: | --- |
 | Rust workspace crates mirrored | 56 | 56/56 Blood packages exist (54 pre-80d + `ae-idl`, `ae-page`) |
 | Complete port scope | 55 | Public API/module coverage and ported tests pass (with documented reference/Blood gaps and limits; not full 80d9660b parity) |
-| Partial crates | 1 | `ae-js-vm` — arena interpreter (296 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
+| Partial crates | 1 | `ae-js-vm` — arena interpreter (298 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
 | Ancillary packages | 5 | `xtask` (22 tests), `bindings` (19 tests), `devtools-ui` (7 tests), `fuzz` (262 tests; 88 seeded targets, 82 seed files), and `cli` (0 tests; thin root CLI wrapper for `ae-shell-headless`) |
 | Packages with `PORT_STATUS.md` | 53 | Listed below; `ae-base`, `ae-jit-masm`, and `ae-js-syntax` record limits in module comments/docs |
 
@@ -143,16 +143,18 @@ or erases reference-scope limits.
 
 Several have honest limits that do not reduce port scope but matter for users:
 
-- **`ae-js-vm` (partial, 296 tests):** arena interpreter with `JsValue`/`Vec`
+- **`ae-js-vm` (partial, 298 tests):** arena interpreter with `JsValue`/`Vec`
   arenas, WebAssembly JS API, broad WebCrypto, Intl/Temporal subset, modules/
   source-phase/ShadowRealm, Worker/WebSocket interfaces, streams/fetch objects,
   DOM platform with XPath/XSLTProcessor/HTML extras/IndexedDB JS, mark-and-sweep
   reclamation (T153), automatic allocation-debt collection at rooted interpreter
   safepoints including nested JS frames with rooted ancestor frames
   (`MAX_CALL_DEPTH` 128 preserved; suspended await/thenable frames stay rooted;
-  native callbacks, native constructors, proxy traps, and coercion hooks suppress
-  nested collection; covered by the `nested calls collect automatically and
-  record peak live cells` test), T214/T229 scroll state/APIs/events, T237 Test262 tier0
+  native constructors, proxy traps, coercion hooks, and unrooted native callbacks
+  suppress nested collection, while call/apply/bound and Array iteration
+  callbacks explicitly root helper state and permit collection; covered by the
+  `nested calls collect automatically and record peak live cells` and
+  `webpack-style bundle callbacks collect and preserve results` tests), T214/T229 scroll state/APIs/events, T237 Test262 tier0
   fixes, and T261/T265 guarded-region runtime, forced deopt/telemetry, loop-OSR
   interpreter hook, VM interrupt latch, script-tier execution, and selected
   Test262 tier1–3 parity (tier0 1,328/1,328, tier1 377/1,328, tier2
