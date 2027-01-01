@@ -560,9 +560,10 @@ skip). No failed or refused tests.
 
 Two VM hardening fixes landed after the wave-2 closeout:
 
-- **Automatic GC during execution (safepoint-scoped).** `Interp.run_frame_inner` checks an allocation-debt counter at interpreter safepoints and performs a mark-sweep collection when the budget (minimum 4,096 allocations, adaptive to live cells) is exhausted; unreachable lexical environments are swept and reused alongside objects and strings. Automatic collection is enabled by default, but it only runs when a single top-level interpreter frame is active (`run_frame_depth == 1`, `call_depth <= 1`, `native_call_depth == 0`). Nested JS frames, host-invoked native builtins, proxy traps, and native callback frames suppress automatic collection, so their unrooted temporaries are never exposed to a collection. At every point where collection can run, `collect_garbage` roots the active `CallFrame` (registers, arguments/`arg_stack`, `this`/`new_target`/`callee`, completion/return/exception values, try-region pending values and environments, and env chain), `gc_roots`, module/generator/async-continuation frames, microtasks, timers, transport tasks, DOM/WeakMap/ShadowRealm/wasm registries, and isolated realms. `Realm.set_auto_gc(false)` preserves explicit-collection tests.
-  Hardening commit `14c369c39` added the depth guards and fixed root gaps exposed by stress collection: post-eval microtask/transport drains now root the evaluation result or thrown exception, `call_user` roots an async function's result promise across execution, and animation-frame callbacks root the taken callback snapshot across callbacks/microtasks. `Realm.set_gc_stress(true)` switches to threshold 1 (collection at every allocation-triggered safepoint, adaptive threshold disabled); `test262_runner --gc-stress` enables it for conformance runs. Stress verification on clean worktree `14c369c39` (`test262_runner` binary sha256 `a501058681674d31c9921f2062bec6524adc88e92bba6a0e75b83411454614fe`): `crates/ae-js-vm` **284/284** tests with stress enabled (`parity-runs/final/js-vm-gc-stress.log`) and the selected 9-suite tier0 Test262 scope **1,328/1,328 passed, 0 failed, 0 harness errors** (`parity-runs/final/gc-stress-test262-final/*.json` with receipts).
+- **Automatic GC during execution (safepoint-scoped, including nested calls).** `Interp.run_frame_inner` checks an allocation-debt counter at interpreter safepoints and performs a mark-sweep collection when the budget (minimum 4,096 allocations, adaptive to live cells) is exhausted; unreachable lexical environments are swept and reused alongside objects and strings. Automatic collection is enabled by default and runs at the top level and in nested interpreter frames whose ancestor frames are rooted at call boundaries (`gc_rooted_frames >= run_frame_depth - 1`) while `native_call_depth == 0`. `push_gc_frame_root` snapshots active outer frames (registers, arguments/`arg_stack`, `this`/`new_target`/`callee`, completion/return/exception values, try-region pending values and environments, `env_base`, and `current_env`); `call_value` always roots callee/this/args, `call_user` roots its saved environment across execution, and `construct_value`/`attach_await` root construction/field-init state and suspended await frames, activation environments, awaiting values, and async result promises across thenable adoption. Native callbacks, native constructors, proxy traps, coercion hooks, and unrooted host re-entries suppress nested collection so their Blood-local temporaries are never exposed to a sweep. `MAX_CALL_DEPTH` stays 128, and the `nested calls collect automatically and record peak live cells` test verifies nested collection, peak live-cell bounds, reachable globals, RangeError depth-limit cleanup, thenable-await roots, and native-constructor iterables under GC stress (`gc_nested_collections`, `gc_max_collection_depth`, `gc_peak_live_cells`). A 100,000-object/string nested-allocation probe on the `028245b1b` release runner passed 1/1 with peak RSS 28.0 MiB (peak memory footprint 23.5 MiB), versus 253.5 MiB RSS / 220.0 MiB footprint for the prior `1e97898c` binary that suppressed nested collection; the VM test records baseline 2,270 live cells, 29 nested collections, max call depth 11, peak 6,384 live cells, final 5,793 live cells, and 38,832 objects / 38,833 strings / 29 minor collections (`evidence/conformance/nested-call-gc-028245b1-2026-12-31.json`, sha256 `69008c262270b0729661ba23b7af2dec266b74daa9793394c1fe7c1acbbe71d5`).
+  Hardening commit `14c369c39` had added top-level-only depth guards and fixed root gaps exposed by stress collection: post-eval microtask/transport drains now root the evaluation result or thrown exception, `call_user` roots an async function's result promise across execution, and animation-frame callbacks root the taken callback snapshot across callbacks/microtasks. `Realm.set_gc_stress(true)` switches to threshold 1 (collection at every allocation-triggered safepoint, adaptive threshold disabled); `test262_runner --gc-stress` enables it for conformance runs. Stress verification on clean worktree `14c369c39` (`test262_runner` binary sha256 `a501058681674d31c9921f2062bec6524adc88e92bba6a0e75b83411454614fe`): `crates/ae-js-vm` **284/284** tests with stress enabled (`parity-runs/final/js-vm-gc-stress.log`) and the selected 9-suite tier0 Test262 scope **1,328/1,328 passed, 0 failed, 0 harness errors** (`parity-runs/final/gc-stress-test262-final/*.json` with receipts).
   macOS full-suite verification on `14c369c39`: a fresh uncached `blood test --timeout 240` run (`parity-runs/final/mac-gc-hardened-full.log`) reported `picked=6499 executed=6499 passed=6498 failed=1 skipped=8 refused=0`; the one failure was the previously timing-sensitive `ae.page.page_xhr_and_send_beacon_use_runtime_fetch_bridge`, which passed `1/1` on isolated rerun (`ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0`). The warm full rerun (`parity-runs/final/mac-gc-hardened-full-pass.log`) reported `ok listed=0 picked=6499 executed=4698 passed=6499 failed=0 skipped=8 refused=0 cached=1801`. The real page-path proof loads HTML through the Embed SDK (`Engine`/`StoragePartition`/`WebView.navigate_html` + `run_page_scripts`), pumps 80 timer turns allocating 320,000 objects/strings/environments without any explicit collection call, and asserts live cells stay below the baseline bound while automatic collections advance (`ae.embed.long running page timer garbage keeps realm memory flat without explicit collection`).
+  macOS full-suite verification on the final tree `028245b1b`: `blood test --timeout 240` reported `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8 refused=0 cached=1802`; `blood test fuzz --fuzz 8` reported `picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0`; `blood lint --json` reported `count=2719 errors=0 warnings=217 advice=2502`; `blood check` is `ok: check`; `blood run xtask -- status` reports 0 violations; Markdown links/anchors report 0 broken.
 - **Every realm crypto seed comes from system entropy.** `Realm.new()` draws 32 bytes from `std.sys.Random`; `Realm.new_with_entropy`/`with_config_with_entropy` thread entropy through capability-free trait, WebDriver, and Test262 boundaries. `WindowProxy`, `Session`, `Embed`, `WebView`, Test262 realms, WebDriver sessions, ShadowRealm, and Worker realms are seeded; isolated realms derive keys from the host system-entropy root with a monotonic counter and realm id. Tests verify host, two ShadowRealm, and two Worker realms produce distinct UUIDs and non-zero `getRandomValues` output without calling `seed_crypto_random`.
 
 ## Boat.dev Linux x86_64 verification (2026-12-31)
@@ -592,6 +593,8 @@ identical counts. After the ordered follow-up fixes (parser strictness/arrow
 handling, crash elimination, Test262 runner gaps, missing globals, live
 sandbox window wiring, and timeout/performance work) the full tier0 corpus was
 rerun a third time on `1e97898c` under the same method and corpus revision.
+After the nested-call GC rooting work (commit `028245b1b`) it was rerun a
+fourth time on `028245b1b` with identical counts and zero timeouts/crashes.
 
 | Engine / tree | Run | Cases | tier0 passed | tier0 failed | harness errors | timeout/crash | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -599,10 +602,12 @@ rerun a third time on `1e97898c` under the same method and corpus revision.
 | Rust legacy | `test262-full-2026-12-19.json` | 52,336 | 52,336 | 0 | 0 | 0 | Merged legacy evidence without per-engine SHA; retained for comparison |
 | Blood `33f01c0a1` | initial full tier0 | 52,336 | 36,794 | 14,459 | 953 | 130 | Auto GC on; superseded by the post-hardening rerun |
 | Blood `14c369c39` | post-GC-hardening full tier0 | 52,336 | 36,794 | 14,459 | 953 | 130 | Auto GC on (`gc_stress=false`); 106 timeouts, 7 SIGSEGV (`-11`), 17 aborts (`101`) |
-| Blood `1e97898c` | final full tier0 | 52,336 | **40,048** | **12,287** | **1** | **0** | Auto GC on (`gc_stress=false`); 0 timeouts/crashes; +3,255 fixed vs `14c369c39`, 1 regression |
+| Blood `1e97898c` | follow-up fixes full tier0 | 52,336 | **40,048** | **12,287** | **1** | **0** | Auto GC on (`gc_stress=false`); 0 timeouts/crashes; +3,255 fixed vs `14c369c39`, 1 regression |
+| Blood `028245b1b` | nested-call GC full tier0 | 52,336 | **40,048** | **12,287** | **1** | **0** | Auto GC on (`gc_stress=false`); identical counts to `1e97898c`; 0 timeouts/crashes; 493.9 s |
 
-Method for the `1e97898c` run: stripped direct `test262_runner` release binary
-from clean git worktree `/tmp/item7-wt4`, tier0 interpreter only, corpus
+Method for the `028245b1b` run: stripped direct `test262_runner` release
+binary (sha256 `8a27535356e0e601c537a3c8901c6a7c9a4dea8e5ceffc4ed8fad6da8f9823cf`)
+from clean git worktree `/tmp/item8c-wt`, tier0 interpreter only, corpus
 revision above. All 52,336 cases were attempted; 1,189 chunk/single-case
 result files with 0 duplicate or missing cases and 0 crashes/timeouts. Fast
 cases ran in 96-case contiguous chunks; the 453 generated Unicode
@@ -610,8 +615,20 @@ property/character-class escape cases ran individually with a 35 s timeout;
 the 130 prior timeout/crash cases and any recursive fast-chunk split ran
 single-case (20 s timeout for non-generated cases). Automatic collection was
 on (default adaptive budget, `gc_enabled=true`, `gc_stress=false`). Wall time
-was 307.2 s vs 2,203.5 s on `14c369c39`. Raw per-case results committed:
+was 493.9 s, slower than 307.2 s on `1e97898c` because nested interpreter
+frames now collect when allocation pressure rises; the 12,288 non-pass
+outcomes are identical. The `1e97898c` run used the same method and binary
+sha256 `8745c0d281b52c66c3c1c8109c93ccfe48482bdd7b698086d1e313aa6fa2c732`
+from clean worktree `/tmp/item7-wt4`; `14c369c39` took 2,203.5 s. Raw per-case
+results for the final run committed:
 
+- `blood-engine/evidence/conformance/test262-full-tier0-028245b1-2026-12-31.json.gz`
+  (sha256 `16d7d0d8042021ec96129ce635af4aff0f981e6ce6f0a4d34be7db0434bf395c`):
+  all 52,336 per-case outcomes, 12,288 failure diagnostics, 0 timeout/crash
+  records; engineSha `028245b1bb2e4f2e0d15e2214d51ccdd7f7c5ebf`, binary sha256
+  `8a27535356e0e601c537a3c8901c6a7c9a4dea8e5ceffc4ed8fad6da8f9823cf`.
+- `blood-engine/evidence/conformance/test262-full-tier0-028245b1-summary.json`
+  (sha256 `010d0b2fa5dea36ce7bf82072d89acb693629514a687b1bf08237cd874ef28f9`)
 - `blood-engine/evidence/conformance/test262-full-tier0-1e97898c-2026-12-31.json.gz`
   (sha256 `0e91a1e70ded66b4f7ce6c5b4191371f615d304dbef4c1b45927ebfc27208283`):
   all 52,336 per-case outcomes, 12,288 failure diagnostics, 0 timeout/crash
@@ -661,9 +678,10 @@ Remaining failures by cause (12,288 non-pass outcomes; Temporal/Intl last):
 - Temporal (intl402 Temporal 1,960 + built-ins Temporal 2,577) — 4,537.
 
 This is **not** full Test262 parity: selected 9-suite scope still matches Rust
-tier-for-tier (including the `--gc-stress` 1,328/1,328 tier0 run), while full
-tier0 passes 40,048/52,336 (76.5%) with zero timeout/crash and one harness
-error (`language/statements/for-await-of/async-gen-decl-dstr-array-elem-iter-rtrn-close-null.js`,
+tier-for-tier (including the `--gc-stress` 1,328/1,328 tier0 run, repeated
+1,328/1,328 on `028245b1b` with the final runner binary), while full tier0
+passes 40,048/52,336 (76.5%) with zero timeout/crash and one harness error
+(`language/statements/for-await-of/async-gen-decl-dstr-array-elem-iter-rtrn-close-null.js`,
 host `unexpected frame suspension`).
 
 ### Speed finding logged (Unicode property-escape cases)

@@ -280,9 +280,9 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   possible, and `console.dir`/`table`/`group`/preview cycle formatting are
   partial.
 - **WeakRef/FinalizationRegistry and arena GC**: `Realm.collect_minor`/
-  `collect_major` perform an explicit stop-the-world mark-and-sweep of arena
-  object and string cells. Marking traces globals/intrinsics/environments and
-  frames, microtasks, active timers, promise reaction graphs, module
+  `collect_major` perform a stop-the-world mark-and-sweep of arena object,
+  string, and environment cells. Marking traces globals/intrinsics/environments
+  and frames, microtasks, active timers, promise reaction graphs, module
   environments/frames/namespaces/import.meta, DOM nodes/wrappers/observers/
   custom elements, ShadowRealm and Worker realm intrinsics, transport tasks and
   WebSocket/Blob URL registries, and per-realm wasm states; WeakRef targets,
@@ -291,13 +291,21 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   cleanup callbacks run after the sweep. Unreachable objects and strings are
   cleared, pushed onto `free_objects`/`free_strings` reuse lists, removed from
   the string intern table, and counted in `heap_stats`/`live_cell_count`;
-  `Realm.free_cell_count` exposes reusable slots. Collection is explicit (no
-  allocation-pressure automatic GC), minor and major are both full sweeps that
-  only differ in the counter advanced, and environments, functions, BigInts,
-  symbols, and isolated-realm registry entries are not themselves reclaimed
-  (shadow/worker realms and their markers stay rooted once created, and
-  finalization cleanup runs synchronously after sweep rather than as a queued
-  host job).
+  `Realm.free_cell_count` exposes reusable slots. Automatic allocation-debt
+  collection runs at interpreter safepoints at the top level and in nested
+  interpreter frames whose ancestor frames are rooted at call boundaries
+  (suspended frames, active environments, call-boundary values, and await
+  thenable frames/promises are rooted; native callbacks, native constructors,
+  proxy traps, coercion hooks, and unrooted host re-entries suppress collection;
+  `MAX_CALL_DEPTH` stays 128); `Realm.set_gc_stress(true)` forces collection at
+  every allocation-triggered safepoint. Minor and major are both full sweeps
+  that only differ in the counter advanced; functions, BigInts, symbols, and
+  isolated-realm registry entries are not themselves reclaimed (shadow/worker
+  realms and their markers stay rooted once created, and finalization cleanup
+  runs synchronously after sweep rather than as a queued host job). The
+  `nested calls collect automatically and record peak live cells` test verifies
+  nested collection, peak live cells, reachable globals, and depth-limit
+  cleanup.
 - **Streams/DOM/platform**: streams are pure-arena with byte/BYOB readers and
   BYOBRequest respond paths plus writable `size`-based backpressure; some
   exotic byte-stream/tee/pipe/autoAllocateChunkSize edge cases remain
@@ -383,12 +391,14 @@ implemented semantics are exposed from namespace `ae.js.vm`.
   `splice`/`concat`/`flat`/`flatMap`; `toSpliced`/`toSorted`/`copyWithin`/
   `toReversed`/`with` exist with generic array-like handling; extended-length
   and exotic descriptor corner cases remain simplified.
-- **JIT/GC**: tiering hooks remain metadata-only; `Realm.collect_*` now run a
-  real arena mark-and-sweep that reclaims unreachable objects and strings into
-  free lists, but collection is explicit rather than allocation-triggered and
-  the object-id/slot model has no compaction or generation tags (correctness
-  relies on the audited root set and pre-reuse purging of weak side tables),
-  and the Rust crate's moving-GC/safepoint/deopt tests are not ported.
+- **JIT/GC**: tiering hooks remain metadata-only; `Realm.collect_*` and the
+  automatic allocation-debt collection at interpreter safepoints (including
+  nested interpreter frames with rooted ancestor frames; native callbacks
+  suppress it) run a real arena mark-and-sweep that reclaims unreachable
+  objects, strings, and environments into free lists, but the object-id/slot
+  model has no moving/concurrent collector, compaction, or generation tags
+  (correctness relies on the audited root set and pre-reuse purging of weak
+  side tables), and the Rust crate's moving-GC/deopt tests are not ported.
 - **ShadowRealm**: each realm now bootstraps a separate intrinsic prototype and
   constructor set (with shared well-known/registered symbols) and switches it on
   evaluate and wrapped calls; module `importValue` supports source modules over

@@ -38,21 +38,20 @@ package `PORT_STATUS.md`.
   [`workspace.blood`](workspace.blood); workspace members are `crates/*`,
   `devtools-ui`, `xtask`, `bindings`, `fuzz`, and `cli`. All packages are
   version `0.1.0`.
-- **Verification snapshot (2026-12-31, macOS arm64, GC-hardened tree at
-  `14c369c39`):**
+- **Verification snapshot (2026-12-31, macOS arm64, current tree at
+  `028245b1b`):**
   - `blood check` — clean (`ok: check`)
-  - `blood test --timeout 240` — **6,499 picked / 6,499 passed / 0 failed /
-    8 skipped / 0 refused** (`picked=6499 executed=4698 passed=6499 failed=0
-    skipped=8 refused=0 cached=1801`; the 8 skips are 7 `@skip` declarations
-    plus the Linux-only Vulkan test skipped on macOS). Source declares **6,500
-    non-skipped tests, 7 `@skip` declarations, 6,507 declarations total**.
-    See
-    [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2026-12-31-gc-hardened-tree-at-14c369c39).
+  - `blood test --timeout 240` — **6,506 picked / 6,506 passed / 0 failed /
+    8 skipped / 0 refused** (`picked=6506 executed=4704 passed=6506 failed=0
+    skipped=8 refused=0 cached=1802`; the 8 skips are 7 `@skip` declarations
+    plus the Linux-only Vulkan test skipped on macOS). Source declares **6,507
+    non-skipped tests, 7 `@skip` declarations, 6,514 declarations total**. See
+    [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2026-12-31-current-tree-at-028245b1b).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
     failed=0 skipped=174 refused=0`)
-  - `blood lint --json` — 0 errors, **2,655 findings** (202 warnings,
-    2,453 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
+  - `blood lint --json` — 0 errors, **2,719 findings** (217 warnings,
+    2,502 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
     `shadowed_param`/`unmarked_copy` and intentional `unwired_export`/test
     debt; see [docs/TESTING.md](docs/TESTING.md#lint-status))
   - `blood run xtask -- status` — 0 violations
@@ -87,13 +86,17 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   budget, and the login TLS/H2 session pooling/cookie jar fixture. `ae-storage`
   gained the IndexedDB server/proto/wire/service bridge (93 tests); T232 added
   the kernel storage channel adapter/IDB batch round trip.
-- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (286 tests, partial)
+- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (288 tests, partial)
   adds XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/Performance/MessageChannel/
   requestIdleCallback/FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS
   bindings, rejection events, module Workers/`importScripts`/`WorkerLocation`,
   mark-and-sweep object/string/environment reclamation with automatic
-  allocation-debt collection at rooted top-level interpreter safepoints
-  (plus GC stress mode), system-entropy-seeded
+  allocation-debt collection at interpreter safepoints, including nested
+  interpreter frames while ancestor frames are rooted (suspended await/thenable
+  frames stay rooted; native callbacks, native constructors, proxy traps, and
+  coercion hooks suppress nested collection; `MAX_CALL_DEPTH` stays 128), plus
+  GC stress mode and the `nested calls collect automatically and record peak
+  live cells` test, system-entropy-seeded
   realm CSPRNGs, T214/T229 CSSOM View scroll state/
   APIs/events, and T237 exception routing/var env/BigInt/arguments/Array.from/
   descriptors/resizable views. T261/T265 complete the guarded-region runtime,
@@ -257,7 +260,7 @@ blood-engine/
 │   ├── package.blood        # Package name, version, deps, optional ffi block
 │   ├── *.blood              # Source and tests mirroring the Rust module tree
 │   ├── testdata/            # Vendored fixture slices where needed
-│   └── PORT_STATUS.md       # Adaptation and gap notes (52 packages)
+│   └── PORT_STATUS.md       # Adaptation and gap notes (53 packages)
 ├── fuzz/                    # Blood port of upstream fuzz (88 seeded targets, 262 tests)
 ├── xtask/                   # Blood port of the Rust xtask crate
 ├── bindings/                # Blood model of the upstream language bindings
@@ -268,7 +271,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 1,489 `.blood` files totalling 1,175,760 lines (source, tests, and
+There are 1,490 `.blood` files totalling 1,180,727 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories and 82 seed files under `fuzz/seeds/`. The `.gitignore`
 excludes `/target`, `/.blood`, `*.swp`, and `.DS_Store`.
@@ -321,7 +324,7 @@ gaps are:
   `ABI_VERSION` 1), live Chrome/WindowServer/Wayland/Linux x86_64 evidence,
   and lint debt. The
   per-crate gaps are catalogued below and in [docs/PARITY.md](docs/PARITY.md).
-- **`ae-js-vm` is partial (286 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (288 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions, `TextEncoder`/`TextDecoder`,
   `structuredClone`, `URL`/`URLSearchParams`, `AbortController`/`AbortSignal`,
@@ -505,8 +508,8 @@ gaps are:
   seed directories; `blood test fuzz --fuzz 8` runs the 88 seeded targets for 8
   cases each and skips 174 non-seeded tests. It is a parity tool, not a
   libFuzzer replacement. See [`fuzz/README.md`](fuzz/README.md).
-- **Lint debt.** `blood lint --json` reports **0 errors** and **2,655 findings**
-  (202 warnings, 2,453 advice; exit 1) on current main at this snapshot.
+- **Lint debt.** `blood lint --json` reports **0 errors** and **2,719 findings**
+  (217 warnings, 2,502 advice; exit 1) on current main at this snapshot.
   Dominant rules: `needless_clone` 2,154 (1 warning + 2,153 advice),
   `unwired_export` 132, `unmarked_copy` 79, `shadowed_param` 78,
   `bool_param_flag` 39, `unused_needs` 34, `manual_for_else` 26,

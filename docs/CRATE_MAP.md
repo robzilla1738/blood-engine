@@ -26,19 +26,19 @@ modules place `test "..."` blocks directly in the source file, matching the
 Rust `#[cfg(test)]` module. All package `version` fields are `0.1.0`; package
 dependencies and FFI declarations are in `package.blood`.
 
-`PORT_STATUS.md` files with detailed adaptation notes exist in **52 packages**:
+`PORT_STATUS.md` files with detailed adaptation notes exist in **53 packages**:
 `ae-a11y`, `ae-agent`, `ae-appkit`, `ae-audio`, `ae-codec`, `ae-codegen`,
 `ae-compositor`, `ae-css`, `ae-devtools`, `ae-dom`, `ae-embed`,
 `ae-embed-ffi`, `ae-encoding`, `ae-extensions`, `ae-gc`, `ae-gpu`, `ae-html`,
 `ae-idl`, `ae-ipc`, `ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`, `ae-js-vm`,
 `ae-kernel`, `ae-layout`, `ae-net`, `ae-page`, `ae-paint`, `ae-pdf`,
-`ae-raster`, `ae-regex`, `ae-renderer`, `ae-runtime`, `ae-sandbox`,
-`ae-shader`, `ae-shell`, `ae-shell-headless`, `ae-specgen`, `ae-storage`,
-`ae-storage-kv`, `ae-style`, `ae-testing`, `ae-text`, `ae-url`, `ae-wasm`,
-`ae-webgpu`, `ae-webidl`, `ae-webnn`, `ae-webrtc`, `ae-workers`, `ae-xml`,
-and `ae-xslt`. Four crates have no separate `PORT_STATUS.md` and record limits
-in module comments and [PARITY.md](PARITY.md): `ae-base`, `ae-jit-masm`,
-`ae-js-syntax`, and `ae-render-tree`.
+`ae-raster`, `ae-regex`, `ae-render-tree`, `ae-renderer`, `ae-runtime`,
+`ae-sandbox`, `ae-shader`, `ae-shell`, `ae-shell-headless`, `ae-specgen`,
+`ae-storage`, `ae-storage-kv`, `ae-style`, `ae-testing`, `ae-text`, `ae-url`,
+`ae-wasm`, `ae-webgpu`, `ae-webidl`, `ae-webnn`, `ae-webrtc`, `ae-workers`,
+`ae-xml`, and `ae-xslt`. Three crates have no separate `PORT_STATUS.md` and
+record limits in module comments and [PARITY.md](PARITY.md): `ae-base`,
+`ae-jit-masm`, and `ae-js-syntax`.
 
 Package test counts below are local non-skipped source declarations, matching
 the full workspace run. Skips are noted separately where present. The 80d9660b
@@ -83,7 +83,7 @@ Status values:
 | `ae-jit-masm` | `ae-jit-masm` → `ae.jit.masm` | Complete | arm64 threaded-interpreter dispatch skeleton assembler; no x86-64 backend and never maps or executes bytes (same scope as the Rust crate). 2 tests. |
 | `ae-js-bytecode` | `ae-js-bytecode` → `ae.js.bytecode` | Complete | Register bytecode, compiler from AST, serialization/decoding, typed compile errors; T186 shared private-name chain across functions; T218 `Op` derives `Copy, Eq`. 12 tests. Remaining gap: `a_tree_too_tall_for_the_stack_is_a_compile_error` unported (no `Script.height`/compile stack probe); private names copied per function in memory. |
 | `ae-js-syntax` | `ae-js-syntax` → `ae.js.syntax` | Complete | ECMAScript lexer, parser, AST, UTF-16-aware string/regex literal handling. 33 tests. |
-| `ae-js-vm` | `ae-js-vm` → `ae.js.vm` | **Partial** | Arena `JsValue`/`Vec`-arena interpreter (no `unsafe`, no NaN boxing, no moving GC), 287 tests. Implements WebAssembly JS API, broad `crypto.subtle`, Intl/Temporal, modules/source-phase, ShadowRealm, Worker/WebSocket, streams/fetch objects, arena DOM platform, and the T87/T109/T124/T134/T145/T149/T153/T161/T183/T192/T214/T229/T237 slices (XHR, Canvas2D/OffscreenCanvas/PNG, DOMMatrix, Performance Timeline, MessageChannel, requestIdleCallback, FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS bindings, rejection events, scroll state/APIs/events/scrollIntoView/persisted offsets, Test262 tier0 exception routing/var env/BigInt/arguments/Array.from/descriptors/resizable views). T237 reaches 1,328/1,328 in the 9-suite Test262 CI tier0 scope (0 crashes, 0 harness errors). T261/T265 add guarded-region runtime, forced deopt/telemetry, loop-OSR interpreter hook, VM interrupt latch, script-tier execution, and deferred-boundary dispatch; selected Test262 scope matches Rust exactly (tier0 1,328/1,328, tier1 377/1,328, tier2 1,311/1,328, tier3 949/1,328; full tier0 corpus run recorded 40,048/52,336 passed, 12,287 failed, 1 harness error, 0 timeout/crash; full tiers 1–3 unmeasured). Remaining gaps: same-evaluation layout reads, smooth scroll/scrollend/scrollbar painting, no native machine-code JIT execution, OS-thread Worker behavior, host trait retention, full Intl/Temporal/HTML surface, and more. Full list in `crates/ae-js-vm/PORT_STATUS.md` and [PARITY.md](PARITY.md#ae-js-vm-the-partial-crate). |
+| `ae-js-vm` | `ae-js-vm` → `ae.js.vm` | **Partial** | Arena `JsValue`/`Vec`-arena interpreter (no `unsafe`, no NaN boxing, no moving GC), 288 tests. Implements WebAssembly JS API, broad `crypto.subtle`, Intl/Temporal, modules/source-phase, ShadowRealm, Worker/WebSocket, streams/fetch objects, arena DOM platform, and the T87/T109/T124/T134/T145/T149/T153/T161/T183/T192/T214/T229/T237 slices (XHR, Canvas2D/OffscreenCanvas/PNG, DOMMatrix, Performance Timeline, MessageChannel, requestIdleCallback, FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS bindings, rejection events, scroll state/APIs/events/scrollIntoView/persisted offsets, Test262 tier0 exception routing/var env/BigInt/arguments/Array.from/descriptors/resizable views). T237 reaches 1,328/1,328 in the 9-suite Test262 CI tier0 scope (0 crashes, 0 harness errors). T261/T265 add guarded-region runtime, forced deopt/telemetry, loop-OSR interpreter hook, VM interrupt latch, script-tier execution, and deferred-boundary dispatch; selected Test262 scope matches Rust exactly (tier0 1,328/1,328, tier1 377/1,328, tier2 1,311/1,328, tier3 949/1,328; full tier0 corpus run recorded 40,048/52,336 passed, 12,287 failed, 1 harness error, 0 timeout/crash; full tiers 1–3 unmeasured). Remaining gaps: same-evaluation layout reads, smooth scroll/scrollend/scrollbar painting, no native machine-code JIT execution, OS-thread Worker behavior, host trait retention, full Intl/Temporal/HTML surface, and more. Full list in `crates/ae-js-vm/PORT_STATUS.md` and [PARITY.md](PARITY.md#ae-js-vm-the-partial-crate). |
 | `ae-kernel` | `ae-kernel` → `ae.kernel` | Complete | Browser kernel broker, pre-warmed renderer pool, site-per-process assignment, OOPIFs, site-scoped storage, capability minting, fail-closed IPC; T171 v6 handshake/protocol hardening, view/bulk/inbound/trace models, `BrowserKernel`, T207 `DecoderService` and deterministic in-process frame model; T211 ring book/decoder sandbox handshake; T232 `storage_proc` channel adapter over real `ae-ipc` channels with IDB batch decode/step/event splitting and durable bucket handle cache; T241 `SharedBrowserKernel`/`IsolatedSession.with_browser_kernel` with per-tab process references/restart/shutdown. 48 tests. T262 adds real forked/supervised storage child and POSIX descriptor transport; T277 adds descriptor-bearing LoadDocumentShm/AttachFonts/AttachRing and sealed BulkCommand routing. Remaining gaps: `SharedBrowserKernel` is single-owner `std.hot`-boxed (not cross-thread safe), no live shared-renderer socket reply demux, async spare worker/Condvar pool absent, partition service registry/limit_databases absent, no separately built `ae-storage-proc` executable/execve/seccomp binary or inherited fd-3 handshake/SCM_RIGHTS blob pipe, decoder/GPU OS children and binary harnesses unported, window_ui tabs still per-tab kernel. |
 | `ae-layout` | `ae-layout` → `ae.layout` | Complete | Fragment-tree layout for block, inline, float, flex, grid, table, multicol, ruby, basic MathML Core, inline SVG, anchors; T168 CSS Shapes float exclusion; T181 R16 3D transform value core; T200 R17 SVG path/SMIL geometry; T208 R13/R14 `ch` unit and font/text wiring; T157 depth safety/tolerant layout; T214/T229 nested scrollport state/projection/persisted offsets; T231 SVG markers/feImage/patterns/textPath APIs; T239 cloned inline edges and line-box decoration baselines. 572 tests. Remaining gaps: runtime `<text>`/`<textPath>` outlining into `SvgDraw`, full pattern edge AA, sticky positioning limited to viewport constraint space, layout does not perform programmatic scrolling or emit scroll events. |
 | `ae-net` | `ae-net` → `ae.net` | Complete | HTTP/1.1, HTTP/2, HTTP/3/QPACK, DNS wire/DoH/DoT/DoQ, TLS 1.3/X.509/OCSP/CRL, proxies, cache, cookies, HSTS. T151 default issuer verification; T172 NET-12 typed cert errors/CT/CRLite/session store/exceptions/ECH/client certs; T185 NET-08 Clear-Site-Data/persistent HSTS/cache/No-Vary-Search/206/cookie policy; T190 NET-05 DNS SVCB/HTTPS/Happy Eyeballs v3/DNS cache + H2/H3/HTTP1/MIME/CSP/CORS; T194 polled NetworkService/H2 pool/SAN + resolver coalescing/304 revalidation; T203 two-tier disk cache/memory LRU/SWR/cookie persistence/No-Vary-Search disk/multipart 206; T215 stale-if-error/bounded SWR drain+telemetry/disk index digests/partial persistence; T228 Brotli Content-Encoding. 503 tests. T275 adds resolver config/split-horizon fallback, Happy Eyeballs racer, ReactorHandle queue envelope, per-request TLS override, range revalidation, H2 multi-chunk fix, and 1/100 MiB bulk tests. Honest gaps remain (unaudited crypto, loopback-only interop, compact QUIC/QPACK, no PAC evaluation, Basic-only proxy auth, no system resolver/DNSSEC, no mio/OS reactor thread or in-flight cancellation, caller-driven Happy Eyeballs racer, caller-pumped resolver worker, logical-only H2 transport sharing, TLS override not applied to resolver TLS, no autonomous background SWR thread, stale-if-error range edge, partial disk lookup capability boundary). |
@@ -132,18 +132,18 @@ Status values:
   per-file module paths, so Rust module-private helpers carry module prefixes
   (for example `block_layout_block` in `ae.layout`) and crate-root re-exports
   are replaced by direct qualified names.
-- 52 packages carry `PORT_STATUS.md`: `ae-a11y`, `ae-agent`, `ae-appkit`,
+- 53 packages carry `PORT_STATUS.md`: `ae-a11y`, `ae-agent`, `ae-appkit`,
   `ae-audio`, `ae-codec`, `ae-codegen`, `ae-compositor`, `ae-css`,
   `ae-devtools`, `ae-dom`, `ae-embed`, `ae-embed-ffi`, `ae-encoding`,
   `ae-extensions`, `ae-gc`, `ae-gpu`, `ae-html`, `ae-idl`, `ae-ipc`,
   `ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`, `ae-js-vm`, `ae-kernel`,
   `ae-layout`, `ae-net`, `ae-page`, `ae-paint`, `ae-pdf`, `ae-raster`,
-  `ae-regex`, `ae-renderer`, `ae-runtime`, `ae-sandbox`, `ae-shader`,
-  `ae-shell`, `ae-shell-headless`, `ae-specgen`, `ae-storage`,
+  `ae-regex`, `ae-render-tree`, `ae-renderer`, `ae-runtime`, `ae-sandbox`,
+  `ae-shader`, `ae-shell`, `ae-shell-headless`, `ae-specgen`, `ae-storage`,
   `ae-storage-kv`, `ae-style`, `ae-testing`, `ae-text`, `ae-url`, `ae-wasm`,
   `ae-webgpu`, `ae-webidl`, `ae-webnn`, `ae-webrtc`, `ae-workers`, `ae-xml`,
-  and `ae-xslt`. Four crates have no separate `PORT_STATUS.md`: `ae-base`,
-  `ae-jit-masm`, `ae-js-syntax`, and `ae-render-tree`.
+  and `ae-xslt`. Three crates have no separate `PORT_STATUS.md`: `ae-base`,
+  `ae-jit-masm`, and `ae-js-syntax`.
 - `ae-gpu` documents its native-driver FFI boundaries in
   `crates/ae-gpu/metal/ffi.blood`, `crates/ae-gpu/metal/native.blood`,
   `crates/ae-gpu/metal_bridge.c`, `crates/ae-gpu/vulkan/ffi.blood`,
@@ -155,5 +155,5 @@ Status values:
   fallback. Other opt-in bridges: `ae-sandbox`
   (`sandbox_bridge.c`, `LinuxSandboxFfi`), `ae-net` (`keychain_bridge.c`,
   `KeychainFfi`), and `ae-text` (`coretext_bridge.c`, `CoreTextFfi`).
-- Total Blood source in this tree: 1,489 `.blood` files, 1,175,760 lines
+- Total Blood source in this tree: 1,490 `.blood` files, 1,180,727 lines
   including tests, generated tables, embedded corpora, and fixture data.

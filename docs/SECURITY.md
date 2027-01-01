@@ -17,8 +17,8 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (6,499 passed, 0 failed, 8 skipped at the
-  recorded macOS snapshot on the GC-hardened tree at `14c369c39`) verify the ported API
+- `blood check` and `blood test` (6,506 passed, 0 failed, 8 skipped at the
+  recorded macOS snapshot on the current tree at `028245b1b`) verify the ported API
   surface and ported test suite. The last recorded fresh Docker **Ubuntu 24.04
   arm64** full `blood test` on the wave-2 merged tree passed **6,445/6,445,
   0 failed, 57 skipped, 0 refused** (`blood check` ok); the boat.dev Linux
@@ -356,7 +356,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (286 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (288 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
@@ -399,8 +399,10 @@ Blood source has no `unsafe`, but native calls and C code exist:
   weak-GC root tracing for transport payloads/WebSocket/Blob URL registries/
   wasm externref intern seeds. T153 adds explicit mark-and-sweep reclamation of
   unreachable objects and interned strings into reuse free lists, plus
-  automatic allocation-debt mark-sweep at interpreter safepoints (still no
-  background/concurrent GC or moving compaction). T161 hardens stack safety and
+  automatic allocation-debt mark-sweep at interpreter safepoints, including
+  nested interpreter frames with rooted ancestor frames (native callbacks still
+  suppress collection; `MAX_CALL_DEPTH` stays 128; still no background/
+  concurrent GC or moving compaction). T161 hardens stack safety and
   Array `map`; T183/T192 add XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/
   Performance/MessageChannel/requestIdleCallback/FontFace, DOM XPath/
   XSLTProcessor, HTML extras, rejection events, and in-memory IndexedDB JS

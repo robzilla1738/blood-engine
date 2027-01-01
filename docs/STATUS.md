@@ -15,15 +15,16 @@ exact remaining gaps are documented per crate in `PORT_STATUS.md` files and
 
 Taken on **2026-12-31** on **Darwin arm64 (macOS)** with Blood **0.0.26**
 (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) from `blood-engine/`
-at `14c369c39` (includes T149–T278 plus automatic GC hardening and
-entropy-seeded realm fixes). No Rust files were modified or built for these checks.
+at `028245b1b` (includes T149–T278, automatic GC collection in nested calls,
+and entropy-seeded realm fixes). No Rust files were modified or built for
+these checks.
 
 | Command (run from `blood-engine/`) | Result |
 | --- | --- |
 | `blood check` | `ok: check` (whole workspace) |
-| `blood test --timeout 240` | `ok listed=0 picked=6499 executed=4698 passed=6499 failed=0 skipped=8 refused=0 cached=1801` (final passing run) |
+| `blood test --timeout 240` | `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8 refused=0 cached=1802` (current tree at `028245b1b`) |
 | `blood test fuzz --fuzz 8` | `ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0` — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
-| `blood lint --json` | Exit 1 because findings exist: `count=2655 errors=0 warnings=202 advice=2453` |
+| `blood lint --json` | Exit 1 because findings exist: `count=2719 errors=0 warnings=217 advice=2502` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (workspace membership, relative links, package-attached numeric claims) |
 | Markdown link/anchor checker | 0 broken relative links/anchors over `README.md`, `CHANGELOG.md`, `docs/*.md`, `fuzz/README.md` |
 
@@ -35,7 +36,7 @@ source declarations: `ae-a11y` 179, `ae-agent` 14, `ae-appkit` 21, `ae-audio`
 `ae-encoding` 68, `ae-extensions` 27, `ae-gc` 79, `ae-gpu` 56 (55
 macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 37,
 `ae-ipc-schema` 58, `ae-jit` 273, `ae-jit-masm` 2, `ae-js-bytecode` 12,
-`ae-js-syntax` 33, `ae-js-vm` 286, `ae-kernel` 48, `ae-layout` 572, `ae-net`
+`ae-js-syntax` 33, `ae-js-vm` 288, `ae-kernel` 48, `ae-layout` 572, `ae-net`
 503, `ae-page` 127 (1 skip; 128 declarations), `ae-paint` 165, `ae-pdf` 64,
 `ae-raster` 91, `ae-regex` 60, `ae-render-tree` 35 (2 skips; 37 declarations),
 `ae-renderer` 28, `ae-runtime` 257, `ae-sandbox` 30, `ae-shader` 19,
@@ -45,12 +46,12 @@ skipped; 40 local declarations), `ae-style` 337 (1 WPT skip; 338 declarations),
 `ae-testing` 390, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
 `ae-webidl` 3, `ae-webnn` 12, `ae-webrtc` 35, `ae-workers` 12, `ae-xml` 32,
 `ae-xslt` 69, `fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0;
-total **6,500 non-skipped source declarations**, **7 `@skip` declarations**,
-and **6,507 declarations** including skipped/target-gated tests. The macOS run
-picks 6,499 (the Linux-only Vulkan test is not picked on macOS and is reported
-as skipped) with 8 runtime skips. Scoped queries include transitive dependency
-tests (for example `blood test crates/ae-testing` reports 390 picked / 390
-passed / 0 skipped). All skips are listed below.
+total **6,507 non-skipped source declarations**, **7 `@skip` declarations**,
+and **6,514 declarations** including skipped/target-gated tests. The macOS run
+picks 6,506 (the Linux-only Vulkan test is not picked on macOS and is reported
+as skipped) with 8 runtime skips. Scoped queries include
+transitive dependency tests (for example `blood test crates/ae-testing` reports
+390 picked / 390 passed / 0 skipped). All skips are listed below.
 
 **Linux caveat:** an earlier full Docker **Ubuntu 24.04 arm64** run
 (native arm64, Blood 0.0.26 linux-arm64) on the pre-wave-2 tree passed **6,105
@@ -91,26 +92,26 @@ relative-specificity skip, and `ae-gpu` for the Linux-only Vulkan test.
 
 ### Lint status
 
-`blood lint --json` reports **0 errors** and **2,655 findings** (202 warnings,
-2,453 advice; correctness 153, style 269, perf 2,233) on current main at this
-snapshot. Exit status is 1 because findings exist. `unwired_export` (132
+`blood lint --json` reports **0 errors** and **2,719 findings** (217 warnings,
+2,502 advice; correctness 158, style 272, perf 2,289) on current main at this
+snapshot. Exit status is 1 because findings exist. `unwired_export` (133
 warnings) covers public test/fuzz/harness exports and public CLI wrappers; the
-large mechanical advice groups are `needless_clone` (2,153 advice plus 1
-warning), `unmarked_copy` (79), `shadowed_param` (78), `bool_param_flag` (39),
-`unused_needs` (34), `manual_for_else` (26), `large_copy_struct` (17),
-`swappable_str_params` (8), `clone_then_clear` (6), `unused_fails` (5),
+large mechanical advice groups are `needless_clone` (2,198 advice plus 1
+warning), `unmarked_copy` (79), `shadowed_param` (79), `bool_param_flag` (39),
+`unused_needs` (34), `manual_for_else` (27), `large_copy_struct` (17),
+`swappable_str_params` (8), `clone_then_clear` (6), `unused_fails` (6),
 `while_push_grow` (4), `redundant_overflow_wrap` (2), `needless_get_cloned`
-(1), `reverse_pop_drain` (1); warnings also include `clone_in_loop` (25),
-`redundant_self_copy` (23), `sleep_in_test` (15), `silent_catch` (4),
-`empty_catch_swallow` (2). Per package: `ae-shell` 626, `ae-page` 322,
-`ae-testing` 248, `ae-js-vm` 189, `ae-storage` 181, `fuzz` 146, `ae-layout`
-143, `ae-style` 137, `ae-paint` 100, `ae-ipc-schema` 85, `ae-embed` 82,
-`ae-text` 80, `ae-shell-headless` 70, `ae-css` 62, `ae-kernel` 52,
+(1), `silent_try_discard` (1), `reverse_pop_drain` (1); warnings also include
+`clone_in_loop` (34), `redundant_self_copy` (25), `sleep_in_test` (15),
+`silent_catch` (6), `empty_catch_swallow` (3). Per package: `ae-shell` 626,
+`ae-page` 320, `ae-testing` 289, `ae-js-vm` 212, `ae-storage` 181, `fuzz` 146,
+`ae-layout` 143, `ae-style` 137, `ae-paint` 100, `ae-ipc-schema` 85, `ae-embed`
+82, `ae-text` 80, `ae-shell-headless` 71, `ae-css` 62, `ae-kernel` 52,
 `ae-runtime` 20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14, `ae-renderer` 13,
 `ae-codegen` 12, `ae-ipc` 10, `ae-appkit` 6, `ae-render-tree` 6, `ae-raster` 3,
 2 each in `ae-a11y`, `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, and 1
-each in `ae-dom`, `ae-js-syntax`, `ae-wasm`. Lint debt is documented, not
-blocking check/test. See [TESTING.md](TESTING.md#lint-status).
+each in `ae-dom`, `ae-embed-ffi`, `ae-js-syntax`, `ae-wasm`. Lint debt is
+documented, not blocking check/test. See [TESTING.md](TESTING.md#lint-status).
 
 ## Coverage
 
@@ -118,9 +119,9 @@ blocking check/test. See [TESTING.md](TESTING.md#lint-status).
 | --- | ---: | --- |
 | Rust workspace crates mirrored | 56 | 56/56 Blood packages exist (54 pre-80d + `ae-idl`, `ae-page`) |
 | Complete port scope | 55 | Public API/module coverage and ported tests pass (with documented reference/Blood gaps and limits; not full 80d9660b parity) |
-| Partial crates | 1 | `ae-js-vm` — arena interpreter (286 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
+| Partial crates | 1 | `ae-js-vm` — arena interpreter (288 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
 | Ancillary packages | 5 | `xtask` (22 tests), `bindings` (19 tests), `devtools-ui` (7 tests), `fuzz` (262 tests; 88 seeded targets, 82 seed files), and `cli` (0 tests; thin root CLI wrapper for `ae-shell-headless`) |
-| Packages with `PORT_STATUS.md` | 52 | Listed below; `ae-base`, `ae-jit-masm`, `ae-js-syntax`, and `ae-render-tree` record limits in module comments/docs |
+| Packages with `PORT_STATUS.md` | 53 | Listed below; `ae-base`, `ae-jit-masm`, and `ae-js-syntax` record limits in module comments/docs |
 
 "Complete" means the Blood package covers the Rust crate's modules, public API
 shape, and ported test suite with documented Blood adaptations and remaining
@@ -142,11 +143,16 @@ or erases reference-scope limits.
 
 Several have honest limits that do not reduce port scope but matter for users:
 
-- **`ae-js-vm` (partial, 286 tests):** arena interpreter with `JsValue`/`Vec`
+- **`ae-js-vm` (partial, 288 tests):** arena interpreter with `JsValue`/`Vec`
   arenas, WebAssembly JS API, broad WebCrypto, Intl/Temporal subset, modules/
   source-phase/ShadowRealm, Worker/WebSocket interfaces, streams/fetch objects,
   DOM platform with XPath/XSLTProcessor/HTML extras/IndexedDB JS, mark-and-sweep
-  reclamation (T153), T214/T229 scroll state/APIs/events, T237 Test262 tier0
+  reclamation (T153), automatic allocation-debt collection at rooted interpreter
+  safepoints including nested JS frames with rooted ancestor frames
+  (`MAX_CALL_DEPTH` 128 preserved; suspended await/thenable frames stay rooted;
+  native callbacks, native constructors, proxy traps, and coercion hooks suppress
+  nested collection; covered by the `nested calls collect automatically and
+  record peak live cells` test), T214/T229 scroll state/APIs/events, T237 Test262 tier0
   fixes, and T261/T265 guarded-region runtime, forced deopt/telemetry, loop-OSR
   interpreter hook, VM interrupt latch, script-tier execution, and selected
   Test262 tier1–3 parity (tier0 1,328/1,328, tier1 377/1,328, tier2
@@ -157,7 +163,8 @@ Several have honest limits that do not reduce port scope but matter for users:
   limited pseudo-element CSSOM, cooperative in-process Workers, host-driven
   WebSocket, reaction/IDB race corners, XPath/HTML streaming extras, stateful
   host traits, system-entropy-seeded CSPRNG and GC stress mode (deterministic
-  English/Western Intl/Temporal subset), no native machine-code JIT execution,
+  English/Western Intl/Temporal subset), native-callback automatic-GC
+  suppression (no moving/concurrent GC), no native machine-code JIT execution,
   full tier0 Test262 corpus result recorded (40,048/52,336 passed, 12,287
   failed, 1 harness error, 0 timeout/crash; full tier1–3 unmeasured)).
 - **`ae-net` (503 tests):** clean-room TLS 1.3/X.509/OCSP/CRL, protected QUIC,
@@ -305,20 +312,20 @@ Several have honest limits that do not reduce port scope but matter for users:
 1. **Code, tests, and manifests are authoritative.** `package.blood` records
    package membership, dependencies, and FFI; `*.blood` files hold source and
    tests. A status claim must be backed by a passing scoped or workspace test.
-2. **52 packages carry `PORT_STATUS.md`** with module maps, deliberate
+2. **53 packages carry `PORT_STATUS.md`** with module maps, deliberate
    adaptations, and dependency gaps: `ae-a11y`, `ae-agent`, `ae-appkit`,
    `ae-audio`, `ae-codec`, `ae-codegen`, `ae-compositor`, `ae-css`,
    `ae-devtools`, `ae-dom`, `ae-embed`, `ae-embed-ffi`, `ae-encoding`,
    `ae-extensions`, `ae-gc`, `ae-gpu`, `ae-html`, `ae-idl`, `ae-ipc`,
    `ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`, `ae-js-vm`, `ae-kernel`,
    `ae-layout`, `ae-net`, `ae-page`, `ae-paint`, `ae-pdf`, `ae-raster`,
-   `ae-regex`, `ae-renderer`, `ae-runtime`, `ae-sandbox`, `ae-shader`,
-   `ae-shell`, `ae-shell-headless`, `ae-specgen`, `ae-storage`,
+   `ae-regex`, `ae-render-tree`, `ae-renderer`, `ae-runtime`, `ae-sandbox`,
+   `ae-shader`, `ae-shell`, `ae-shell-headless`, `ae-specgen`, `ae-storage`,
    `ae-storage-kv`, `ae-style`, `ae-testing`, `ae-text`, `ae-url`, `ae-wasm`,
    `ae-webgpu`, `ae-webidl`, `ae-webnn`, `ae-webrtc`, `ae-workers`, `ae-xml`,
-   and `ae-xslt`. Four crates without one (`ae-base`, `ae-jit-masm`,
-   `ae-js-syntax`, `ae-render-tree`) record limits in module comments and this
-   documentation set.
+   and `ae-xslt`. Three crates without one (`ae-base`, `ae-jit-masm`,
+   `ae-js-syntax`) record limits in module comments and this documentation
+   set.
 3. **Docs mirror those files.** [CRATE_MAP.md](CRATE_MAP.md) maps each crate
    and status (61 entries); [PARITY.md](PARITY.md) details gaps by area;
    [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md) records Test262/WPT

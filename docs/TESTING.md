@@ -39,10 +39,11 @@ local declaration once. Package-attached test counts in the documentation are
 local non-skipped source declarations, which is also what the `xtask status`
 numeric-claim audit checks.
 
-### Recorded verification snapshot (2026-12-31, GC-hardened tree at 14c369c39)
+### Recorded verification snapshot (2026-12-31, current tree at 028245b1b)
 
-Taken from `blood-engine/` at `14c369c39` (includes T149–T278 plus automatic
-GC hardening and entropy-seeded realm fixes) on macOS arm64 with Blood 0.0.26:
+Taken from `blood-engine/` at `028245b1b` (includes T149–T278, nested-call
+automatic GC collection, and entropy-seeded realm fixes) on macOS arm64 with
+Blood 0.0.26:
 
 ```text
 $ blood check
@@ -50,19 +51,19 @@ ok: check
 
 $ blood test --timeout 240
 ...
-ok listed=0 picked=6499 executed=4698 passed=6499 failed=0 skipped=8 refused=0 cached=1801
+ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8 refused=0 cached=1802
 
 $ blood test fuzz --fuzz 8   # abridged
 ... 88 seeded targets each pass cases=8 ...
 ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":2655,"errors":0,"warnings":202,"advice":2453,...}
+{"schema_version":1,"count":2719,"errors":0,"warnings":217,"advice":2502,...}
 (exit status 1 because warnings/advice exist)
 ```
 
-Source declarations total 6,507: 6,500 non-skipped plus 7 `@skip`. The macOS
-run picks 6,499 (the Linux-only Vulkan test is not picked and is reported
+Source declarations total 6,514: 6,507 non-skipped plus 7 `@skip`. The macOS
+run picks 6,506 (the Linux-only Vulkan test is not picked and is reported
 skipped) and reports 8 runtime skips. Fresh Docker **Ubuntu 24.04 arm64**
 (native arm64, Blood 0.0.26 linux-arm64) wave-2 evidence on the merged tree is
 6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood check`
@@ -89,15 +90,30 @@ recorded in [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md).
 allocation-triggered safepoint (threshold 1 instead of the adaptive budget).
 `test262_runner --gc-stress` enables it for each Test262 realm.
 `Realm.set_auto_gc(false)` still disables automatic collection; explicit
-`collect_minor`/`collect_major` remain available. Automatic collection runs
-only at a top-level interpreter safepoint (`run_frame_depth == 1`,
-`call_depth <= 1`, `native_call_depth == 0`), so nested JS frames and native
-callbacks suppress it while their temporaries are active. Stress verification
-on `14c369c39`: the `ae-js-vm` package passed **284/284** tests with stress
-collection forced on (`Interp.new` stress default in that run;
-`parity-runs/final/js-vm-gc-stress.log`), and the selected 9-suite Test262
+`collect_minor`/`collect_major` remain available. Automatic collection runs at
+interpreter safepoints at the top level and in nested interpreter frames whose
+ancestor frames are rooted at call boundaries (`gc_rooted_frames >=
+run_frame_depth - 1`), while `native_call_depth == 0`. Suspended frames,
+activation environments, awaiting values, and async result promises stay rooted
+across `await` thenable adoption (`attach_await`); native callbacks, native
+constructors, proxy traps, coercion hooks, and unrooted host re-entries suppress
+nested collection so their Blood-local temporaries are never swept. The
+`MAX_CALL_DEPTH` limit stays 128 (deeper recursion throws `RangeError` and
+restores `call_depth`); the `nested calls collect automatically and record peak
+live cells` test covers nested collection, peak live cells, reachable globals,
+and depth-limit cleanup after a nested call, and the GC stress test covers
+thenable-await frames and native constructor iterables.
+Stress verification on `14c369c39`: the `ae-js-vm` package passed **284/284**
+tests with stress collection forced on (`Interp.new` stress default in that
+run; `parity-runs/final/js-vm-gc-stress.log`), and the selected 9-suite Test262
 tier0 scope passed **1,328/1,328** with `--gc-stress` and 0 failed/0 harness
-errors (`parity-runs/final/gc-stress-test262-final/`).
+errors (`parity-runs/final/gc-stress-test262-final/`). On the final tree at
+`028245b1b` (`test262_runner` binary sha256
+`8a27535356e0e601c537a3c8901c6a7c9a4dea8e5ceffc4ed8fad6da8f9823cf`),
+`crates/ae-js-vm` passed **288/288** tests including the GC-stress thenable,
+spread, and native-constructor assertions, and the selected 9-suite tier0
+scope again passed **1,328/1,328** with 0 failed / 0 harness errors
+(`parity-runs/final/gc-stress-test262-item8/`).
 
 ### Intentional/document gaps skips
 
@@ -285,33 +301,35 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint --json` currently reports **0 errors** and **2,655 findings**:
-202 warnings and 2,453 advice entries on current main at this snapshot
-(T149–T278). Exit status is 1 because findings exist. This is measurable debt
-from the parity waves; check/test remain green and no lint config disables were
-added.
+`blood lint --json` currently reports **0 errors** and **2,719 findings**:
+217 warnings and 2,502 advice entries on current main at this snapshot
+(through `028245b1b`). Exit status is 1 because findings exist. This is
+measurable debt from the parity waves; check/test remain green and no lint
+config disables were added.
 
 | Rule | Severity | Count | Notes |
 | --- | --- | ---: | --- |
-| `needless_clone` | advice (1 warning) | 2,154 | Value-semantics clones in ports |
-| `unwired_export` | warning | 132 | Public test/fuzz/harness/CLI exports |
+| `needless_clone` | advice (1 warning) | 2,198 | Value-semantics clones in ports |
+| `unwired_export` | warning | 133 | Public test/fuzz/harness/CLI exports |
 | `unmarked_copy` | advice | 79 | Public copyable API shape |
-| `shadowed_param` | advice | 78 | Nested parameter names |
+| `shadowed_param` | advice | 79 | Nested parameter names |
 | `bool_param_flag` | advice | 39 | Public bool-parameter API shape |
 | `unused_needs` | advice | 34 | Service rows |
-| `manual_for_else` | advice | 26 | Loop/else style |
-| `clone_in_loop` | warning | 25 | Mechanical clone cleanup |
-| `redundant_self_copy` | warning | 23 | Mechanical self-copy |
+| `clone_in_loop` | warning | 34 | Mechanical clone cleanup |
+| `manual_for_else` | advice | 27 | Loop/else style |
+| `redundant_self_copy` | warning | 25 | Mechanical self-copy |
 | `large_copy_struct` | advice | 17 | Public API shape |
 | `sleep_in_test` | warning | 15 | Test timing hygiene |
 | `swappable_str_params` | advice | 8 | Public API shape |
 | `clone_then_clear` | advice | 6 | Mechanical clone cleanup |
-| `unused_fails` | advice | 5 | Failure sets |
+| `unused_fails` | advice | 6 | Failure sets |
+| `silent_catch` | warning | 6 | Catch handling |
 | `while_push_grow` | advice | 4 | Mechanical loop cleanup |
-| `silent_catch` | warning | 4 | Catch handling |
-| `empty_catch_swallow` | warning | 2 | Catch handling |
+| `empty_catch_swallow` | warning | 3 | Catch handling |
 | `redundant_overflow_wrap` | advice | 2 | Wrapping arithmetic annotation |
 | `needless_get_cloned` | advice | 1 | Mechanical clone cleanup |
+| `silent_try_discard` | advice | 1 | Failure handling |
+| `reverse_pop_drain` | advice | 1 | Mechanical loop cleanup |
 | `reverse_pop_drain` | advice | 1 | Mechanical loop cleanup |
 
 By tier: correctness 153, style 269, perf 2,233. By package: `ae-shell` 626,
@@ -344,17 +362,20 @@ Notes:
 Release checks verify that every relative Markdown link and heading anchor in
 `blood-engine/README.md`, `blood-engine/CHANGELOG.md`,
 `blood-engine/fuzz/README.md`, and `blood-engine/docs/*.md` resolves; the
-current tree has 213 relative Markdown links, 28 anchors, and 26 external
-links; the local checker reports 0 broken relative links or anchors (absolute
-upstream links are checked by format/shape, not fetched).
+current tree has 216 relative Markdown links, 149 heading anchors (30 anchor
+references), and 29 external link occurrences (26 inline HTTP(S), one
+reference-style shortcut/definition pair, and one autolink); the local checker
+reports 0 broken relative links
+or anchors (absolute upstream links are checked by format/shape, not fetched).
 The link checker is a small local/temporary script and is not committed; run
 it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 6,500
-non-skipped declarations; the macOS full run picks 6,499 because the
-Linux-only Vulkan test is skipped on macOS). Also confirm [CRATE_MAP.md](CRATE_MAP.md) lists all
+claims against non-skipped source `test "..."` declarations (currently 6,507
+non-skipped declarations; the macOS full run picks 6,506 because the
+Linux-only Vulkan test is skipped on macOS). Also confirm
+[CRATE_MAP.md](CRATE_MAP.md) lists all
 61 entries: 56 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and
 `cli`. The
 upstream Aux Engine repository's

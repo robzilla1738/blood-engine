@@ -20,7 +20,7 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
    API gains an FFI `needs` row (as `ae-gpu`'s portable `Device` did with
    `MetalFfi` and later `VulkanFfi`), also propagate `allow_ffi: true` to every
    workspace consumer and provide the services in their test/`main` roots. The
-   current tree has 1,489 `.blood` files (1,175,760 lines) across 56 crate
+   current tree has 1,490 `.blood` files (1,180,727 lines) across 56 crate
    packages and five ancillary packages (`xtask`, `bindings`, `devtools-ui`,
    `fuzz`, and `cli`).
 3. **Preserve public API and semantics.** Keep public type, constant, error
@@ -38,19 +38,19 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
 6. **Status must remain honest.** Update `PORT_STATUS.md`, [STATUS.md](STATUS.md),
    [PARITY.md](PARITY.md), [CRATE_MAP.md](CRATE_MAP.md), `README.md` counts,
    [CHANGELOG.md](../CHANGELOG.md), and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)
-   when behavior or gaps change. **52 packages currently carry `PORT_STATUS.md`**
+   when behavior or gaps change. **53 packages currently carry `PORT_STATUS.md`**
    (`ae-a11y`, `ae-agent`, `ae-appkit`, `ae-audio`, `ae-codec`, `ae-codegen`,
    `ae-compositor`, `ae-css`, `ae-devtools`, `ae-dom`, `ae-embed`,
    `ae-embed-ffi`, `ae-encoding`, `ae-extensions`, `ae-gc`, `ae-gpu`,
    `ae-html`, `ae-idl`, `ae-ipc`, `ae-ipc-schema`, `ae-jit`, `ae-js-bytecode`,
    `ae-js-vm`, `ae-kernel`, `ae-layout`, `ae-net`, `ae-page`, `ae-paint`,
-   `ae-pdf`, `ae-raster`, `ae-regex`, `ae-renderer`, `ae-runtime`,
-   `ae-sandbox`, `ae-shader`, `ae-shell`, `ae-shell-headless`, `ae-specgen`,
-   `ae-storage`, `ae-storage-kv`, `ae-style`, `ae-testing`, `ae-text`,
-   `ae-url`, `ae-wasm`, `ae-webgpu`, `ae-webidl`, `ae-webnn`, `ae-webrtc`,
-   `ae-workers`, `ae-xml`, `ae-xslt`); the four without one (`ae-base`,
-   `ae-jit-masm`, `ae-js-syntax`, `ae-render-tree`) record limits in source
-   comments and this documentation set. When a `PORT_STATUS.md` module map still
+   `ae-pdf`, `ae-raster`, `ae-regex`, `ae-render-tree`, `ae-renderer`,
+   `ae-runtime`, `ae-sandbox`, `ae-shader`, `ae-shell`, `ae-shell-headless`,
+   `ae-specgen`, `ae-storage`, `ae-storage-kv`, `ae-style`, `ae-testing`,
+   `ae-text`, `ae-url`, `ae-wasm`, `ae-webgpu`, `ae-webidl`, `ae-webnn`,
+   `ae-webrtc`, `ae-workers`, `ae-xml`, `ae-xslt`); the three without one
+   (`ae-base`, `ae-jit-masm`, `ae-js-syntax`) record limits in source comments
+   and this documentation set. When a `PORT_STATUS.md` module map still
    describes a closed gap or an older test count, refresh that file alongside
    the docs rather than copying its stale snapshot forward.
 

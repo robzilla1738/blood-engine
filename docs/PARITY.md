@@ -18,7 +18,7 @@ reference limits carry over unless noted here.
 
 ## ae-js-vm: the partial crate
 
-`ae-js-vm` (`ae.js.vm`, 286 tests) is the only crate marked **Partial**. It
+`ae-js-vm` (`ae.js.vm`, 288 tests) is the only crate marked **Partial**. It
 replaces Rust's NaN-boxed values and moving GC cells with a typed `JsValue`
 enum and `Vec` arenas, and uses explicit `fails` values instead of panics. The
 full module map is in
@@ -51,8 +51,12 @@ full module map is in
   `WorkerLocation`, realm-switched timers) and transport GC roots. T153 adds
   explicit mark-and-sweep reclamation of unreachable objects and interned
   strings into reuse free lists and automatic allocation-debt collection at
-  interpreter safepoints (reclaiming environments too; still not a
-  moving/concurrent GC).
+  interpreter safepoints, now also inside nested interpreter frames when
+  ancestor frames are rooted at call boundaries (native callbacks still
+  suppress collection; the 128-frame `MAX_CALL_DEPTH` limit is preserved and
+  the `nested calls collect automatically and record peak live cells` test
+  verifies nested collection and peak live cells; reclaiming environments too;
+  still not a moving/concurrent GC).
   T183 adds Base64, `PromiseRejectionEvent`, `DOMMatrix`, Performance Timeline,
   Screen/postMessage, `requestIdleCallback`, `MessageChannel`/`MessagePort`,
   XHR, Canvas2D/OffscreenCanvas/ImageData/PNG/Path2D, `FontFace`/`FontFaceSet`.
@@ -661,8 +665,9 @@ parity harness, not a libFuzzer replacement:
    full tier0 result is recorded in CONFORMANCE_80D9660B.md),
    WPT DOM rows, full IndexedDB host wiring, HTML streaming/date/file inputs,
    window accessor semantics, XPath edge cases, smooth scroll/scrollend/
-   scrollbar painting, native machine-code JIT execution, and real GC
-   hardening.
+   scrollbar painting, native machine-code JIT execution, and remaining GC
+   gaps (automatic collection is still suppressed inside native callbacks and
+   there is no moving or concurrent collector).
 2. Close shell/headless/embed seams: 60 unported `ae-shell` test functions
    (large payloads, progressive shell, cpu-waste regression, mac input
    journeys, preview CPU journeys, child authority, indexeddb profile, network
@@ -694,19 +699,19 @@ parity harness, not a libFuzzer replacement:
    children, renderer reader thread, retained ring mapping/FrameReady demux,
    and macOS shm growth.
 8. Continue focused `blood lint` cleanup from the current snapshot (0 errors,
-   2,655 findings: 202 warnings, 2,453 advice; see
+   2,719 findings: 217 warnings, 2,502 advice; see
    [TESTING.md](TESTING.md#lint-status)); mechanical `needless_clone`
-   (2,154), `unwired_export` (132), `unmarked_copy` (79), `shadowed_param` (78),
-   `bool_param_flag` (39) dominate.
+   (2,198 advice plus 1 warning), `unwired_export` (133), `unmarked_copy` (79),
+   `shadowed_param` (79), `bool_param_flag` (39) dominate.
 9. Re-validate clean-room parsers/codecs against pinned corpora where
    feasible and keep `blood test fuzz --fuzz 8` in the loop.
 
 ## Current verification context
 
-The macOS arm64 snapshot on the GC-hardened tree (`14c369c39`) is
-**6,499 picked / 6,499 passed / 0 failed / 8 skipped / 0 refused** (final passing run; cached=1801;
+The macOS arm64 snapshot on the current tree (`028245b1b`) is
+**6,506 picked / 6,506 passed / 0 failed / 8 skipped / 0 refused** (cached=1802;
 `blood check` ok; `blood test fuzz --fuzz 8`: 88 seeded targets passed, 174
-skipped; `blood lint --json`: 0 errors, 202 warnings, 2,453 advice = 2,655
+skipped; `blood lint --json`: 0 errors, 217 warnings, 2,502 advice = 2,719
 findings; `blood run xtask -- status`: 0 violations). The last recorded Linux
 Docker Ubuntu 24.04 arm64 wave-2 run on the merged tree passed
 **6,445/6,445, 0 failed, 57 skipped, 0 refused** (`blood check` ok), with a

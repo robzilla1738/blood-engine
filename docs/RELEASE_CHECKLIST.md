@@ -48,7 +48,7 @@ Run the full sequence and record exact outputs:
       [TESTING.md](TESTING.md#fuzz-targets).
 - [ ] `blood lint --json` — record `count`, `errors`, `warnings`, and `advice`.
       Exit status 1 with `errors=0` is the current expected state (current
-      snapshot: 2,655 findings — 202 warnings, 2,453 advice from the parity
+      snapshot: 2,719 findings — 217 warnings, 2,502 advice from the parity
       wave; no lint config disables); any lint error blocks release.
 - [ ] Record the current Linux evidence: last recorded fresh Docker Ubuntu
       24.04 arm64 wave-2 run on the merged tree passed 6,445/6,445, 0 failed,
@@ -101,7 +101,7 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
       gaps changed.
 - [ ] Confirm [CRATE_MAP.md](CRATE_MAP.md) lists all 56 crates plus `xtask`,
       `bindings`, `devtools-ui`, `fuzz`, and `cli` (61 entries), and that the
-      `PORT_STATUS.md` count (52) and package test counts match source.
+      `PORT_STATUS.md` count (53) and package test counts match source.
 - [ ] Confirm no documentation links point at the retired directory name or old paths.
 - [ ] Confirm no stale pending-worker notes remain (T149–T278 are merged;
       remaining gaps

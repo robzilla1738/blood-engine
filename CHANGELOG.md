@@ -27,9 +27,9 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
 - **56 Blood crate packages** under `crates/`, mirroring the Rust workspace
   one-for-one including the 80d9660b additions `ae-idl` and `ae-page`. 55 crates
   are classed complete for ported API/module/test scope (with documented gaps
-  and limits); `ae-js-vm` is partial. **52 packages carry `PORT_STATUS.md`**
-  (`ae-base`, `ae-jit-masm`, `ae-js-syntax`, and `ae-render-tree` record limits
-  in module comments and docs).
+  and limits); `ae-js-vm` is partial. **53 packages carry `PORT_STATUS.md`**
+  (`ae-base`, `ae-jit-masm`, and `ae-js-syntax` record limits in module
+  comments and docs).
 - **Five ancillary packages:** `xtask` (22 tests, including the Blood-native
   `xtask status` workspace/docs integrity audit), `bindings` (19 tests),
   `devtools-ui` (7 tests), the **`fuzz`** package (**262 tests; 88 targets**:
@@ -50,10 +50,10 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   `main` with `needs` as a binary entry.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
-  embedded full corpora in `.blood` files. Current source totals: **1,489
-  `.blood` files, 1,175,760 lines** across 56 crates and 5 ancillary packages
-  (61 entries), declaring **6,500 non-skipped tests and 7 `@skip`
-  declarations** (6,507 declarations). The full macOS run picks 6,499 (the
+  embedded full corpora in `.blood` files. Current source totals: **1,490
+  `.blood` files, 1,180,727 lines** across 56 crates and 5 ancillary packages
+  (61 entries), declaring **6,507 non-skipped tests and 7 `@skip`
+  declarations** (6,514 declarations). The full macOS run picks 6,506 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
@@ -65,6 +65,17 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
   [`fuzz/README.md`](fuzz/README.md).
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
+- **Nested-call GC safety (2026-12-31):** `ae-js-vm` automatic arena
+  collection now runs at safepoints in nested interpreter frames whose ancestor
+  frames are rooted at call boundaries, while keeping `MAX_CALL_DEPTH = 128`.
+  Suspended await/thenable frames, environments, awaiting values, and async
+  result promises are rooted; native callbacks, native constructors, proxy
+  traps, coercion hooks, and unrooted host re-entries suppress nested
+  collection. The new `nested calls collect automatically and record peak live
+  cells` test covers nested collection, peak live cells, reachable globals, and
+  depth-limit cleanup; a 100,000-object/string nested-allocation probe reduced
+  peak RSS from 253.5 MiB on `1e97898c` to 28.0 MiB on `028245b1b`
+  (`evidence/conformance/nested-call-gc-028245b1-2026-12-31.json`).
 
 ### Wave-2 gap closures (T245–T278, 2026-12-31)
 
@@ -309,30 +320,30 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   100/100 passing (latest recorded T152/T187; not rerun for T237/T243). Full
   records, caveats, and evidence paths are in
   [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md).
-- **Lint debt:** `blood lint --json` reports 0 errors and 2,655 findings (202
-  warnings, 2,453 advice; exit 1). Dominant rules: `needless_clone` 2,154
-  (1 warning), `unwired_export` 132, `unmarked_copy` 79, `shadowed_param` 78,
-  `bool_param_flag` 39. No lint config disables were added. See
+- **Lint debt:** `blood lint --json` reports 0 errors and 2,719 findings (217
+  warnings, 2,502 advice; exit 1). Dominant rules: `needless_clone` 2,198
+  (plus 1 warning), `unwired_export` 133, `unmarked_copy` 79, `shadowed_param`
+  79, `bool_param_flag` 39. No lint config disables were added. See
   [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ### Verification
 
 - `blood check` — `ok: check` (whole workspace).
-- `blood test --timeout 240` — `ok listed=0 picked=6499 executed=4698
-  passed=6499 failed=0 skipped=8 refused=0 cached=1801` on macOS arm64, the
-  GC-hardened tree at `14c369c39`. Source declares 6,500 non-skipped
-  tests and 7 `@skip` declarations (6,507 declarations); the macOS run picks
-  6,499 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan portable
-  device computes via wgsl spirv`) is skipped on macOS, which reports 8 runtime
-  skips. Skips are documented platform/upstream `@skip` declarations (1 manual
-  golden helper each in `ae-page`/`ae-shell-headless`, 2 `ae-render-tree`
-  timing harnesses, 2 `ae-storage-kv` heavy gates, 1 `ae-style` WPT skip, plus
-  the Linux-only `ae-gpu` test). See [docs/TESTING.md](docs/TESTING.md) for the
-  exact list.
+- `blood test --timeout 240` — the current tree at `028245b1b` passed
+  `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8
+  refused=0 cached=1802` on macOS arm64. The tree declares 6,507 non-skipped
+  tests and 7 `@skip` declarations (6,514 declarations), so the macOS full run
+  picks 6,506 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
+  portable device computes via wgsl spirv`) is skipped on macOS, which
+  reported 8 runtime skips. Skips are documented platform/upstream
+  `@skip` declarations (1 manual golden helper each in `ae-page`/
+  `ae-shell-headless`, 2 `ae-render-tree` timing harnesses, 2 `ae-storage-kv`
+  heavy gates, 1 `ae-style` WPT skip, plus the Linux-only `ae-gpu` test). See
+  [docs/TESTING.md](docs/TESTING.md) for the exact list.
 - `blood test fuzz --fuzz 8` — picked=88 executed=88 passed=88 failed=0
   skipped=174 refused=0 — 88 seeded targets × 8 cases; 174 non-seeded tests
   skipped in fuzz mode.
-- `blood lint --json` — `count=2655 errors=0 warnings=202 advice=2453` (exit
+- `blood lint --json` — `count=2719 errors=0 warnings=217 advice=2502` (exit
   1; findings documented in [docs/TESTING.md](docs/TESTING.md#lint-status)).
 - `blood run xtask -- status` — status audit passed: 0 violations (workspace
   membership, relative links, package-attached numeric claims).
@@ -367,7 +378,8 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   include Test262 beyond the selected 9-suite scope (the selected scope matches
   Rust tier-for-tier; the full tier0 corpus run recorded 40,048/52,336 passed,
   12,287 failed, 1 harness error, and 0 timeout/crash in
-  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md); full tiers 1–3
+  [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md), rerun with
+  identical counts on `028245b1b` with the nested-call GC fix; full tiers 1–3
   remain unmeasured), WPT suites
   beyond css-color/display/nesting/shadow, the same-host upstream `run-in`
   failure, **60 unported upstream `ae-shell` test functions**, PDF JPX/JBIG2/
@@ -383,7 +395,9 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   loopback OpenSSL 3.6.3 TLS 1.3/HTTP/1.1 probes (no external QUIC/HTTP3/DNS
   interop); JS WebCrypto realms are seeded from system entropy with a per-realm CSPRNG
   (ShadowRealm/Worker derived keys), and automatic allocation-debt GC at
-  interpreter safepoints keeps long-running page memory flat; seeded
+  interpreter safepoints, including nested interpreter frames with rooted
+  ancestor frames (native callbacks still suppress collection), keeps
+  long-running page memory flat; seeded
   deterministic TLS signers are unaudited; network tests are loopback-only.
 - Native Metal routes portable `Device` on macOS arm64 only when an
   `allow_ffi: true` root provides `MetalFfi`; portable Vulkan routes to native
@@ -398,7 +412,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - Opt-in Linux seccomp/Landlock bridge was live-probed on native aarch64 Docker
   (seccomp `EPERM`, Landlock apply); x86_64 seccomp only under qemu emulation;
   default Linux sandbox enforcement remains `PR_SET_NO_NEW_PRIVS` only.
-- Lint debt remains at 2,655 findings (0 errors; 202 warnings, 2,453 advice)
+- Lint debt remains at 2,719 findings (0 errors; 217 warnings, 2,502 advice)
   after the parity waves, deferred for focused cleanup.
 
 ### See also
