@@ -78,6 +78,10 @@ impl std.Default for SandboxScope {
 /// `Storage` or `Network` child processes.
 pub const SANDBOX_RW_DIR_ENV: str = "AE_SANDBOX_RW_DIR"
 
+/// Internal environment variable naming the child-side source descriptor the
+/// launcher inherited before the child moves it to [`ae.ipc.INHERITED_IPC_FD`].
+priv const INHERITED_IPC_SOURCE_ENV: str = "AE_IPC_SOURCE_FD"
+
 /// Explicit CLI flag required to open `http://` or `https://` web content
 /// on platforms where the OS kernel sandbox is not enforced yet.
 pub const ALLOW_UNSANDBOXED_WEB_FLAG: str = "--allow-unsandboxed-web"
@@ -115,6 +119,10 @@ pub shareable extern service OsSandbox {
     fn check_mach_lookup_blocked() -> i32 = "ae_sandbox_check_mach_lookup_blocked"
     fn check_posix_shm_blocked() -> i32 = "ae_sandbox_check_posix_shm_blocked"
 
+    /// Guard a descriptor against close/dup violations (macOS `change_fdguard_np`),
+    /// used by the spawn regression test to mirror framework-held fd 3 guards.
+    fn guard_fd(fd: i32, guard_id: u64, flags: u32) -> i32 = "ae_sandbox_guard_fd"
+
     /// Linux process control (`prctl`), used for `PR_SET_NO_NEW_PRIVS`.
     @target(os: "linux")
     fn prctl(
@@ -146,7 +154,6 @@ pub shareable extern service OsSandbox {
 }
 
 priv const F_DUPFD: i32 = 0
-priv const F_GETFD: i32 = 1
 priv const F_SETFD: i32 = 2
 priv const FD_CLOEXEC: i32 = 1
 priv const PR_SET_NO_NEW_PRIVS: i32 = 38
@@ -353,21 +360,14 @@ priv fn raw_close(fd: i32) needs { OsSandbox } {
     let _ = OsSandbox.close(fd)
 }
 
-/// Moves one parent socket endpoint off [`ae.ipc.INHERITED_IPC_FD`] when the
-/// pair landed there, preserving close-on-exec on the parent-held descriptor.
-priv fn move_off_inherited_fd(fd: i32) -> i32 needs { OsSandbox } fails { SandboxError } {
-    if fd != ae.ipc.INHERITED_IPC_FD {
+/// Moves a socket endpoint away from stdio so the child `dup2` never collides
+/// with the standard descriptors. Parent fd 3 is never touched here.
+priv fn lift_fd_from_stdio(fd: i32) -> i32 needs { OsSandbox } fails { SandboxError } {
+    if fd >= 3 {
         return fd
     }
-    let moved = OsSandbox.fcntl(fd, F_DUPFD, 0) catch {
+    let moved = OsSandbox.fcntl(fd, F_DUPFD, 3) catch {
         e => {
-            raw_close(fd)
-            fail SandboxError.Io(io_from_errno(e))
-        }
-    }
-    OsSandbox.fcntl(moved, F_SETFD, FD_CLOEXEC) catch {
-        e => {
-            raw_close(moved)
             raw_close(fd)
             fail SandboxError.Io(io_from_errno(e))
         }
@@ -376,18 +376,39 @@ priv fn move_off_inherited_fd(fd: i32) -> i32 needs { OsSandbox } fails { Sandbo
     moved
 }
 
-/// Reports the descriptor flags of [`ae.ipc.INHERITED_IPC_FD`], or `.None`
-/// when that descriptor is closed.
-priv fn probe_inherited_fd() -> Option<i32> needs { OsSandbox } fails { SandboxError } {
-    let flags = OsSandbox.fcntl(ae.ipc.INHERITED_IPC_FD, F_GETFD, 0) catch {
-        e => {
-            if e.code == std.os.EBADF {
-                return .None
-            }
-            fail SandboxError.Io(io_from_errno(e))
-        }
+/// Moves the inherited IPC source descriptor onto [`ae.ipc.INHERITED_IPC_FD`]
+/// inside the child, before the OS sandbox is applied.
+///
+/// # Errors
+/// Returns [`SandboxError.PolicyFailed`] if `AE_IPC_SOURCE_FD` is malformed, or
+/// [`SandboxError.Io`] if the descriptor could not be duplicated or closed.
+pub fn adopt_inherited_ipc_fd() -> Result<(), SandboxError> needs { std.sys.Env, OsSandbox } {
+    let raw = match std.sys.Env.var(INHERITED_IPC_SOURCE_ENV) {
+        .Some(value) => value
+        .None => return .Ok(())
     }
-    .Some(flags)
+    let parsed = std.num.parse_i64(raw) catch {
+        _ => return .Err(SandboxError.PolicyFailed(
+            "invalid inherited IPC source descriptor",
+        ))
+    }
+    if parsed < 0 || parsed > std.i32.MAX.to_i64() {
+        return .Err(SandboxError.PolicyFailed(
+            "invalid inherited IPC source descriptor",
+        ))
+    }
+    let source = parsed.to_i32()
+    if source == ae.ipc.INHERITED_IPC_FD {
+        OsSandbox.fcntl(source, F_SETFD, 0) catch {
+            e => return .Err(SandboxError.Io(io_from_errno(e)))
+        }
+        return .Ok(())
+    }
+    OsSandbox.dup2(source, ae.ipc.INHERITED_IPC_FD) catch {
+        e => return .Err(SandboxError.Io(io_from_errno(e)))
+    }
+    raw_close(source)
+    .Ok(())
 }
 
 /// Reads a NUL-terminated message out of a C error buffer into an owned str.
@@ -414,33 +435,6 @@ priv fn read_seatbelt_error(ptr: std.ffi.MutPtr<u8>) -> str needs { OsSandbox } 
 
 priv fn prctl_failure_message(err: std.os.Errno) -> str {
     "prctl(PR_SET_NO_NEW_PRIVS) failed: ${std.os.Errno.message(err)} (os error ${err.code})"
-}
-
-/// Closes the temporarily installed child descriptor and restores whatever
-/// descriptor previously occupied [`ae.ipc.INHERITED_IPC_FD`].
-priv fn restore_inherited_fd(
-    had_original: bool,
-    saved_fd: i32,
-    original_flags: i32,
-) -> Result<(), SandboxError> needs { OsSandbox } {
-    raw_close(ae.ipc.INHERITED_IPC_FD)
-    if !had_original {
-        return .Ok(())
-    }
-    OsSandbox.dup2(saved_fd, ae.ipc.INHERITED_IPC_FD) catch {
-        e => {
-            raw_close(saved_fd)
-            return .Err(SandboxError.Io(io_from_errno(e)))
-        }
-    }
-    OsSandbox.fcntl(ae.ipc.INHERITED_IPC_FD, F_SETFD, original_flags) catch {
-        e => {
-            raw_close(saved_fd)
-            return .Err(SandboxError.Io(io_from_errno(e)))
-        }
-    }
-    raw_close(saved_fd)
-    .Ok(())
 }
 
 /// Validates a scoped directory is absolute and not `$$HOME` or an ancestor.
@@ -478,6 +472,7 @@ pub fn validate_scoped_rw_dir(
 pub fn validate_extra_env(extra_env: [(str, str)]) -> Result<(), SandboxError> {
     for (key, _value) in extra_env {
         let reserved = key == ae.ipc.INHERITED_IPC_ENV
+            || key == INHERITED_IPC_SOURCE_ENV
             || key == "AE_SANDBOX_PROFILE"
             || key == SANDBOX_RW_DIR_ENV
             || key == "LD_PRELOAD"
@@ -560,73 +555,39 @@ priv fn spawn_sandboxed_child_with_env(
     let kernel_raw = std.os.into_raw(pair.0)
     let child_raw = std.os.into_raw(pair.1)
 
-    let kernel_fd = move_off_inherited_fd(kernel_raw) catch {
+    let kernel_fd = lift_fd_from_stdio(kernel_raw) catch {
         e => {
             raw_close(child_raw)
             return .Err(e)
         }
     }
-    let child_fd = move_off_inherited_fd(child_raw) catch {
+    let child_fd = lift_fd_from_stdio(child_raw) catch {
         e => {
             raw_close(kernel_fd)
             return .Err(e)
         }
     }
-
-    let original = probe_inherited_fd() catch {
+    // Keep the kernel endpoint private to the parent; the child endpoint must
+    // cross exec until the child moves it onto fd 3. Parent fd 3 is untouched.
+    OsSandbox.fcntl(kernel_fd, F_SETFD, FD_CLOEXEC) catch {
         e => {
-            raw_close(child_fd)
-            raw_close(kernel_fd)
-            return .Err(e)
-        }
-    }
-    let had_original = original is .Some(_)
-    let original_flags: i32 = match original {
-        .Some(flags) => flags
-        .None => 0
-    }
-    let saved_fd: i32 = -1
-    if had_original {
-        let saved = OsSandbox.fcntl(ae.ipc.INHERITED_IPC_FD, F_DUPFD, 0) catch {
-            e => {
-                raw_close(child_fd)
-                raw_close(kernel_fd)
-                return .Err(SandboxError.Io(io_from_errno(e)))
-            }
-        }
-        OsSandbox.fcntl(saved, F_SETFD, FD_CLOEXEC) catch {
-            e => {
-                raw_close(saved)
-                raw_close(child_fd)
-                raw_close(kernel_fd)
-                return .Err(SandboxError.Io(io_from_errno(e)))
-            }
-        }
-        saved_fd = saved
-    }
-
-    OsSandbox.dup2(child_fd, ae.ipc.INHERITED_IPC_FD) catch {
-        e => {
-            raw_close(saved_fd)
             raw_close(child_fd)
             raw_close(kernel_fd)
             return .Err(SandboxError.Io(io_from_errno(e)))
         }
     }
-    OsSandbox.fcntl(ae.ipc.INHERITED_IPC_FD, F_SETFD, 0) catch {
+    OsSandbox.fcntl(child_fd, F_SETFD, 0) catch {
         e => {
-            let restore_error = restore_inherited_fd(had_original, saved_fd, original_flags)
             raw_close(child_fd)
             raw_close(kernel_fd)
-            match restore_error {
-                .Ok(()) => return .Err(SandboxError.Io(io_from_errno(e)))
-                .Err(err) => return .Err(err)
-            }
+            return .Err(SandboxError.Io(io_from_errno(e)))
         }
     }
+    let child_env = env.clone()
+    child_env.push("${INHERITED_IPC_SOURCE_ENV}=${child_fd}")
 
     let cmd = std.sys.command(executable)
-    cmd.env = .Some(env.clone())
+    cmd.env = .Some(child_env)
     cmd.stdout = .Null
     cmd.stderr = .Inherit
     let options = std.sys.SpawnOptions {
@@ -639,26 +600,12 @@ priv fn spawn_sandboxed_child_with_env(
     }
     let spawned = std.sys.spawn_io(cmd, options) catch {
         e => {
-            let restore_error = restore_inherited_fd(had_original, saved_fd, original_flags)
             raw_close(child_fd)
             raw_close(kernel_fd)
-            match restore_error {
-                .Ok(()) => return .Err(SandboxError.Io(e))
-                .Err(err) => return .Err(err)
-            }
+            return .Err(SandboxError.Io(e))
         }
     }
-
     raw_close(child_fd)
-    let restored = restore_inherited_fd(had_original, saved_fd, original_flags)
-    match restored {
-        .Ok(()) => {}
-        .Err(err) => {
-            raw_close(kernel_fd)
-            spawned.abort()
-            return .Err(err)
-        }
-    }
 
     let channel = ae.ipc.KernelChannel.from_stream(std.os.from_raw(kernel_fd))
     .Ok(SandboxedChild {

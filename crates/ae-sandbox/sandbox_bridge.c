@@ -16,6 +16,7 @@
 //   int32_t ae_sandbox_check_dynamic_code_blocked(void);
 //   int32_t ae_sandbox_check_mach_lookup_blocked(void);
 //   int32_t ae_sandbox_check_posix_shm_blocked(void);
+//   int32_t ae_sandbox_guard_fd(int32_t fd, uint64_t guard_id, uint32_t flags);
 //
 // Policy code mapping (mirrored by `linux_bridge.blood`):
 //   filter_kind 0 = Strict          allowlist baseline only
@@ -180,6 +181,27 @@ int32_t ae_sandbox_check_posix_shm_blocked(void) {
     }
     int err = errno;
     return (err == EPERM || err == EACCES) ? 1 : 0;
+}
+
+extern int change_fdguard_np(
+    int fd,
+    const uint64_t *guard,
+    unsigned int guardflags,
+    const uint64_t *nguard,
+    unsigned int nguardflags,
+    int *fdflagsp
+);
+
+int32_t ae_sandbox_guard_fd(
+    int32_t fd,
+    uint64_t guard_id,
+    uint32_t flags
+) {
+    uint64_t guard = guard_id;
+    if (change_fdguard_np(fd, NULL, 0, &guard, flags, NULL) != 0) {
+        return errno ? -errno : -1;
+    }
+    return 0;
 }
 
 int32_t ae_sandbox_linux_seccomp_apply(int32_t filter_kind, int32_t allow_fs) {
@@ -1180,6 +1202,18 @@ int32_t ae_sandbox_check_mach_lookup_blocked(void) {
 
 int32_t ae_sandbox_check_posix_shm_blocked(void) {
     return 1;
+}
+
+int32_t ae_sandbox_guard_fd(
+    int32_t fd,
+    uint64_t guard_id,
+    uint32_t flags
+) {
+    (void)fd;
+    (void)guard_id;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
 }
 
 #endif
