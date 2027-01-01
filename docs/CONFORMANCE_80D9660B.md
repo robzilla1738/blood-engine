@@ -722,3 +722,34 @@ memory and peak footprint, and script-error messages are recorded in
 with the ten PNGs in the same directory. Wikipedia was rerun standalone with
 `--timeout-ms 45000` after a transient TLS timeout in the batch; all other
 sites used 60000 ms.
+
+
+### Full Test262 tier 0 rerun after items 1–7 (2027-01-01)
+
+Engine commit `c1c4d1eb0fbeaf17c0d5acd9f21ce7a5837f2da6` (runner binary sha256
+`fdb50c694345d3b847774e2e6b155ec18129ba1c2e4271ef63d8b36d04742bf5`) was run
+over the complete non-staging tier-0 corpus (52,336 cases, excluding
+`*_FIXTURE.js`): **42,410 passed, 9,923 failed, 1 harness error, 2 timeouts,
+0 missing/duplicates**. The two timeout records are the previously failing
+`built-ins/Atomics/waitAsync/bigint/good-views.js` and
+`built-ins/Atomics/waitAsync/symbol-for-value-throws-agent.js`.
+
+Compared with `14c369c39` (36,794 passed, 14,459 failed, 953 harness errors,
+130 crash/timeout non-results), **5,617 tests moved to pass** and **1
+regressed**: `built-ins/encodeURIComponent/S15.1.3.4_A2.4_T1.js`, the known
+UTF-16 lone-surrogate sentinel scalar collision also documented for the
+`028245b1b` run. A preliminary sweep on the item-6 tree had exposed 60
+additional regressions from earlier built-in changes; those were fixed before
+this final run (Math method descriptor writability/configurability, primitive
+String `@@match`/`@@search`/`@@replace`/`@@split`/`@@matchAll` lookup skipping,
+`String.prototype.matchAll` non-global validation, String-wrapper indexed own
+properties, array-length RangeError precedence, non-extensible `__proto__`
+protection, proxy `for..in` keys, `%TypedArray%.prototype.toLocaleString`, and
+`RegExp.prototype.compile` subclass receiver checks). Against `028245b1b`
+(40,048 passed) this run has 0 regressions and +2,362 improvements.
+
+Evidence:
+`blood-engine/evidence/conformance/test262-full-tier0-c1c4d1eb0-summary.json`
+(sha256 `9eadcc66ba4b4fb386df09d04e926996677d2da508045aa71bf714c3874d6151`) and
+`blood-engine/evidence/conformance/test262-full-tier0-c1c4d1eb0-2027-01-01.json.gz`
+(sha256 `f9622a01e3d3005881ff86dca368c69231169b6e91755730d4197b42f3f52da6`).

@@ -51,7 +51,7 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
   embedded full corpora in `.blood` files. Current source totals: **1,494
-  `.blood` files, 1,185,791 lines** across 56 crates and 5 ancillary packages
+  `.blood` files, 1,185,882 lines** across 56 crates and 5 ancillary packages
   (61 entries), declaring **6,529 non-skipped tests and 7 `@skip`
   declarations** (6,536 declarations). The full macOS run picks 6,528 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
@@ -65,6 +65,21 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
   [`fuzz/README.md`](fuzz/README.md).
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
+- **Full Test262 tier 0 rerun (2027-01-01):** the full non-staging tier-0
+  corpus (52,336 cases) was rerun on `c1c4d1eb0`; 42,410 passed, 9,923 failed,
+  1 harness error, 2 timeouts, 0 missing/duplicate. Versus `14c369c39`
+  (36,794 passed) this is +5,617 improvements and 1 regression, the documented
+  `built-ins/encodeURIComponent/S15.1.3.4_A2.4_T1.js` lone-surrogate sentinel
+  collision; versus `028245b1` there are 0 regressions and +2,362 improvements.
+  A preliminary sweep exposed 60 additional regressions from earlier built-in
+  work; they were fixed (Math descriptors, primitive String symbol lookups,
+  `matchAll` validation, String-wrapper own keys, array length error order,
+  proxy `for..in`, TypedArray `toLocaleString`, and `RegExp.prototype.compile`
+  subclass checks) before the final run. Evidence:
+  `evidence/conformance/test262-full-tier0-c1c4d1eb0-summary.json` (sha256
+  `9eadcc66ba4b4fb386df09d04e926996677d2da508045aa71bf714c3874d6151`) and
+  `evidence/conformance/test262-full-tier0-c1c4d1eb0-2027-01-01.json.gz` (sha256
+  `f9622a01e3d3005881ff86dca368c69231169b6e91755730d4197b42f3f52da6`).
 - **Heap script call frames (2027-01-01):** plain synchronous
   script-to-script calls in `ae-js-vm` now suspend caller frames on a heap
   stack and trampoline returns and throws instead of recursing through native

@@ -155,5 +155,5 @@ Status values:
   fallback. Other opt-in bridges: `ae-sandbox`
   (`sandbox_bridge.c`, `LinuxSandboxFfi`), `ae-net` (`keychain_bridge.c`,
   `KeychainFfi`), and `ae-text` (`coretext_bridge.c`, `CoreTextFfi`).
-- Total Blood source in this tree: 1,494 `.blood` files, 1,185,791 lines
+- Total Blood source in this tree: 1,494 `.blood` files, 1,185,882 lines
   including tests, generated tables, embedded corpora, and fixture data.
