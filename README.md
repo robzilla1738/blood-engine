@@ -44,8 +44,8 @@ package `PORT_STATUS.md`.
   - `blood test --timeout 240` — last recorded run: **6,506 picked / 6,506 passed / 0 failed /
     8 skipped / 0 refused** (`picked=6506 executed=4704 passed=6506 failed=0
     skipped=8 refused=0 cached=1802`; the 8 skips are 7 `@skip` declarations
-    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,525
-    non-skipped tests, 7 `@skip` declarations, 6,532 declarations total**. See
+    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,526
+    non-skipped tests, 7 `@skip` declarations, 6,533 declarations total**. See
     [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2026-12-31-current-tree-at-028245b1b).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
@@ -271,7 +271,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 1,494 `.blood` files totalling 1,185,367 lines (source, tests, and
+There are 1,494 `.blood` files totalling 1,185,420 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories and 82 seed files under `fuzz/seeds/`. The `.gitignore`
 excludes `/target`, `/.blood`, `*.swp`, and `.DS_Store`.

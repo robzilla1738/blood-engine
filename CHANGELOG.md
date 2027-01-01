@@ -51,9 +51,9 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
   embedded full corpora in `.blood` files. Current source totals: **1,494
-  `.blood` files, 1,185,367 lines** across 56 crates and 5 ancillary packages
-  (61 entries), declaring **6,525 non-skipped tests and 7 `@skip`
-  declarations** (6,532 declarations). The full macOS run picks 6,524 (the
+  `.blood` files, 1,185,420 lines** across 56 crates and 5 ancillary packages
+  (61 entries), declaring **6,526 non-skipped tests and 7 `@skip`
+  declarations** (6,533 declarations). The full macOS run picks 6,525 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
@@ -65,6 +65,18 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
   [`fuzz/README.md`](fuzz/README.md).
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
+- **Live window site sample (2027-01-01):** `ae-shell window` loaded ten
+  signed-out public sites on macOS with PNG screenshots, timings, peak memory,
+  and script-error diagnostics under
+  `evidence/compat-lab/live-window-10-2027-01-01/`; window receipts now include
+  truncated script error messages. The first common script error was fixed:
+  single-statement lexical restrictions no longer leak into nested function,
+  arrow, block, or class static-block bodies, removing the syntax errors on
+  MDN and rust-lang.org (rust-lang.org then reports no script errors) and
+  covered by a syntax regression test. All ten sites rendered (1024x768 PNG
+  screenshots); six had zero script errors and five errors remained across
+  Wikipedia, MDN, lite CNN, and git-scm (`report.json` sha256
+  `cb87e3eb46b89c881aaf6d853c0e8c197b81386fdf5bd52ff6211eb3b7558eaf`).
 - **Window network content (2027-01-01):** `ae-shell` installs the queued
   script fetch bridge in `InteractiveBrowser` and pumps fetch/XHR requests after
   page scripts, evaluation, and timer frames; HTTP(S) external stylesheets are
@@ -370,9 +382,9 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - `blood check` — `ok: check` (whole workspace).
 - `blood test --timeout 240` — the last recorded full run at `028245b1b` passed
   `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8
-  refused=0 cached=1802` on macOS arm64. The current tree declares 6,525 non-skipped
-  tests and 7 `@skip` declarations (6,532 declarations), so the macOS full run
-  picks 6,524 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
+  refused=0 cached=1802` on macOS arm64. The current tree declares 6,526 non-skipped
+  tests and 7 `@skip` declarations (6,533 declarations), so the macOS full run
+  picks 6,525 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
   portable device computes via wgsl spirv`) is skipped on macOS, which
   reported 8 runtime skips. Skips are documented platform/upstream
   `@skip` declarations (1 manual golden helper each in `ae-page`/

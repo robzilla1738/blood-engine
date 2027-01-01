@@ -698,3 +698,27 @@ harness `buildString` loop rather than the RegExp engine (`Interp.step_frame`
 `str_eq` 61, `hash_bytes_long` 54). The same interpreter hot-path work removed
 all 106 full-run timeouts (including the ~1M-iteration `decodeURIComponent`
 case, now ~9 s) and reduced full-suite wall time from 2,203.5 s to 307.2 s.
+
+
+### Live macOS window sample (2027-01-01)
+
+Ten signed-out public sites were opened in `ae-shell window` on macOS arm64
+(real WindowServer, sandboxed `ae-renderer`, 1024x768 content, ephemeral
+profile) with a journey script that waits 4 s, captures a PNG screenshot, and
+closes: `example.com`, `en.wikipedia.org/wiki/Main_Page`,
+`developer.mozilla.org/en-US/`, `news.ycombinator.com`, `www.python.org`,
+`www.rust-lang.org`, `lite.cnn.com`, `www.debian.org`, `www.sqlite.org`, and
+`git-scm.com`. All ten rendered; six reported zero script errors. The first
+common script error from reconnaissance was a parser context leak of the
+single-statement lexical-declaration restriction into nested function and arrow
+bodies, which caused syntax errors in minified scripts on MDN and
+rust-lang.org. After the fix (`ae-js-syntax/parse.blood`), rust-lang.org
+reported zero script errors and MDN's syntax error was gone (a module
+resolution error remained); Wikipedia reported two `TypeError`s, lite CNN and
+git-scm each one. Screenshots, per-site wall/user/sys timings, peak resident
+memory and peak footprint, and script-error messages are recorded in
+`evidence/compat-lab/live-window-10-2027-01-01/report.json` (sha256
+`cb87e3eb46b89c881aaf6d853c0e8c197b81386fdf5bd52ff6211eb3b7558eaf`)
+with the ten PNGs in the same directory. Wikipedia was rerun standalone with
+`--timeout-ms 45000` after a transient TLS timeout in the batch; all other
+sites used 60000 ms.

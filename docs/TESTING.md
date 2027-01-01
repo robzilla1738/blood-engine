@@ -62,8 +62,8 @@ $ blood lint --json
 (exit status 1 because warnings/advice exist)
 ```
 
-Source declarations total 6,532: 6,525 non-skipped plus 7 `@skip`. The macOS
-run picks 6,524 (the Linux-only Vulkan test is not picked and is reported
+Source declarations total 6,533: 6,526 non-skipped plus 7 `@skip`. The macOS
+run picks 6,525 (the Linux-only Vulkan test is not picked and is reported
 skipped) and reports 8 runtime skips. Fresh Docker **Ubuntu 24.04 arm64**
 (native arm64, Blood 0.0.26 linux-arm64) wave-2 evidence on the merged tree is
 6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood check`
@@ -376,8 +376,8 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 6,525
-non-skipped declarations; the macOS full run picks 6,524 because the
+claims against non-skipped source `test "..."` declarations (currently 6,526
+non-skipped declarations; the macOS full run picks 6,525 because the
 Linux-only Vulkan test is skipped on macOS). Also confirm
 [CRATE_MAP.md](CRATE_MAP.md) lists all
 61 entries: 56 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and
