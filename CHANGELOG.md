@@ -65,6 +65,10 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
   [`fuzz/README.md`](fuzz/README.md).
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
+- **CI workflow (2027-01-01):** add `.github/workflows/ci.yml` with separate
+  `blood check` and `blood test` jobs on macOS arm64, Linux x86-64, and Linux
+  arm64 runners; install Clang on Linux and pinned Blood 0.0.26 from the
+  release installer, then run the workspace check and test suite.
 - **Full Test262 tier 0 rerun (2027-01-01):** the full non-staging tier-0
   corpus (52,336 cases) was rerun on `c1c4d1eb0`; 42,410 passed, 9,923 failed,
   1 harness error, 2 timeouts, 0 missing/duplicate. Versus `14c369c39`

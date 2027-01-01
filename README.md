@@ -57,6 +57,9 @@ package `PORT_STATUS.md`.
   - `blood run xtask -- status` — 0 violations
   - Link/anchor checker — 0 broken relative links or anchors across
     `README.md`, `CHANGELOG.md`, `docs/*.md`, and `fuzz/README.md`
+  - GitHub Actions — [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
+    runs separate `blood check` and `blood test --timeout 240` jobs on macOS
+    arm64, Linux x86-64, and Linux arm64 runners with pinned Blood 0.0.26.
   - Linux evidence: the final Docker **Ubuntu 24.04 arm64** (Blood 0.0.26
     linux-arm64) full run on the wave-2 merged tree passed **6,445/6,445 tests,
     0 failed, 57 skipped, 0 refused** (`blood check` ok). The final **boat.dev
