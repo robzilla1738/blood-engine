@@ -50,10 +50,10 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   `main` with `needs` as a binary entry.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
-  embedded full corpora in `.blood` files. Current source totals: **1,491
-  `.blood` files, 1,182,382 lines** across 56 crates and 5 ancillary packages
-  (61 entries), declaring **6,511 non-skipped tests and 7 `@skip`
-  declarations** (6,518 declarations). The full macOS run picks 6,510 (the
+  embedded full corpora in `.blood` files. Current source totals: **1,492
+  `.blood` files, 1,184,315 lines** across 56 crates and 5 ancillary packages
+  (61 entries), declaring **6,515 non-skipped tests and 7 `@skip`
+  declarations** (6,522 declarations). The full macOS run picks 6,514 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
@@ -65,6 +65,15 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
   [`fuzz/README.md`](fuzz/README.md).
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
+- **Common built-in behavior (2027-01-01):** `ae-js-vm` fixes ECMAScript
+  whitespace handling in trim and adds trimLeft/trimRight aliases; descriptor
+  canonicalization, validation, and array/typed-array/arguments handling for
+  Object.defineProperty and Object.defineProperties; Promise combinators
+  including allKeyed and allSettledKeyed, try, withResolvers, capability and
+  species checks, observable catch/finally/then, self-resolution, and
+  asynchronous thenable adoption; RegExp prototype accessors, escape, compile,
+  species, observable symbol methods, and String Iterator; strict iterator
+  protocol for destructuring and spread with rest-object exclusion.
 - **Everyday built-ins (2027-01-01):** `ae-js-vm` adds the Date setters and
   locale/date string methods, String locale casing and `String.raw`, Set
   union/intersection/difference/symmetricDifference/isSubsetOf/isSupersetOf/
@@ -340,9 +349,9 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - `blood check` — `ok: check` (whole workspace).
 - `blood test --timeout 240` — the last recorded full run at `028245b1b` passed
   `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8
-  refused=0 cached=1802` on macOS arm64. The current tree declares 6,511 non-skipped
-  tests and 7 `@skip` declarations (6,518 declarations), so the macOS full run
-  picks 6,510 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
+  refused=0 cached=1802` on macOS arm64. The current tree declares 6,515 non-skipped
+  tests and 7 `@skip` declarations (6,522 declarations), so the macOS full run
+  picks 6,514 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
   portable device computes via wgsl spirv`) is skipped on macOS, which
   reported 8 runtime skips. Skips are documented platform/upstream
   `@skip` declarations (1 manual golden helper each in `ae-page`/
