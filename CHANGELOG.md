@@ -50,10 +50,10 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   `main` with `needs` as a binary entry.
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
-  embedded full corpora in `.blood` files. Current source totals: **1,490
-  `.blood` files, 1,180,727 lines** across 56 crates and 5 ancillary packages
-  (61 entries), declaring **6,507 non-skipped tests and 7 `@skip`
-  declarations** (6,514 declarations). The full macOS run picks 6,506 (the
+  embedded full corpora in `.blood` files. Current source totals: **1,491
+  `.blood` files, 1,182,382 lines** across 56 crates and 5 ancillary packages
+  (61 entries), declaring **6,511 non-skipped tests and 7 `@skip`
+  declarations** (6,518 declarations). The full macOS run picks 6,510 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
@@ -65,6 +65,15 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
   [RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and
   [`fuzz/README.md`](fuzz/README.md).
 - MIT [`LICENSE`](LICENSE) copied from the upstream Aux Engine license.
+- **Everyday built-ins (2027-01-01):** `ae-js-vm` adds the Date setters and
+  locale/date string methods, String locale casing and `String.raw`, Set
+  union/intersection/difference/symmetricDifference/isSubsetOf/isSupersetOf/
+  isDisjointFrom, Object.groupBy and Map.groupBy,
+  Object.getOwnPropertyDescriptors, `__defineGetter__`/`__defineSetter__`/
+  `__lookupGetter__`/`__lookupSetter__`/`__proto__`, Array.fromAsync and
+  Array.prototype.toLocaleString, Number/BigInt toLocaleString, and the
+  remaining Math functions (`cbrt`, `log2`, `log10`, `log1p`, `expm1`,
+  hyperbolic and inverse hyperbolic functions).
 - **Nested-call GC safety (2026-12-31):** `ae-js-vm` automatic arena
   collection now runs at safepoints in nested interpreter frames whose ancestor
   frames are rooted at call boundaries, while keeping `MAX_CALL_DEPTH = 128`.
@@ -329,11 +338,11 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 ### Verification
 
 - `blood check` — `ok: check` (whole workspace).
-- `blood test --timeout 240` — the current tree at `028245b1b` passed
+- `blood test --timeout 240` — the last recorded full run at `028245b1b` passed
   `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8
-  refused=0 cached=1802` on macOS arm64. The tree declares 6,507 non-skipped
-  tests and 7 `@skip` declarations (6,514 declarations), so the macOS full run
-  picks 6,506 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
+  refused=0 cached=1802` on macOS arm64. The current tree declares 6,511 non-skipped
+  tests and 7 `@skip` declarations (6,518 declarations), so the macOS full run
+  picks 6,510 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
   portable device computes via wgsl spirv`) is skipped on macOS, which
   reported 8 runtime skips. Skips are documented platform/upstream
   `@skip` declarations (1 manual golden helper each in `ae-page`/

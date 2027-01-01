@@ -38,14 +38,14 @@ package `PORT_STATUS.md`.
   [`workspace.blood`](workspace.blood); workspace members are `crates/*`,
   `devtools-ui`, `xtask`, `bindings`, `fuzz`, and `cli`. All packages are
   version `0.1.0`.
-- **Verification snapshot (2026-12-31, macOS arm64, current tree at
-  `028245b1b`):**
+- **Verification snapshot (2026-12-31, macOS arm64; last recorded full run
+  at `028245b1b`):**
   - `blood check` — clean (`ok: check`)
-  - `blood test --timeout 240` — **6,506 picked / 6,506 passed / 0 failed /
+  - `blood test --timeout 240` — last recorded run: **6,506 picked / 6,506 passed / 0 failed /
     8 skipped / 0 refused** (`picked=6506 executed=4704 passed=6506 failed=0
     skipped=8 refused=0 cached=1802`; the 8 skips are 7 `@skip` declarations
-    plus the Linux-only Vulkan test skipped on macOS). Source declares **6,507
-    non-skipped tests, 7 `@skip` declarations, 6,514 declarations total**. See
+    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,511
+    non-skipped tests, 7 `@skip` declarations, 6,518 declarations total**. See
     [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2026-12-31-current-tree-at-028245b1b).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
@@ -86,7 +86,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   budget, and the login TLS/H2 session pooling/cookie jar fixture. `ae-storage`
   gained the IndexedDB server/proto/wire/service bridge (93 tests); T232 added
   the kernel storage channel adapter/IDB batch round trip.
-- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (288 tests, partial)
+- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (292 tests, partial)
   adds XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/Performance/MessageChannel/
   requestIdleCallback/FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS
   bindings, rejection events, module Workers/`importScripts`/`WorkerLocation`,
@@ -271,7 +271,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 1,490 `.blood` files totalling 1,180,727 lines (source, tests, and
+There are 1,491 `.blood` files totalling 1,182,382 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories and 82 seed files under `fuzz/seeds/`. The `.gitignore`
 excludes `/target`, `/.blood`, `*.swp`, and `.DS_Store`.
@@ -324,7 +324,7 @@ gaps are:
   `ABI_VERSION` 1), live Chrome/WindowServer/Wayland/Linux x86_64 evidence,
   and lint debt. The
   per-crate gaps are catalogued below and in [docs/PARITY.md](docs/PARITY.md).
-- **`ae-js-vm` is partial (288 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (292 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions, `TextEncoder`/`TextDecoder`,
   `structuredClone`, `URL`/`URLSearchParams`, `AbortController`/`AbortSignal`,

@@ -18,7 +18,7 @@ architecture, not a certified implementation.
 ## What "passes" does and does not mean
 
 - `blood check` and `blood test` (6,506 passed, 0 failed, 8 skipped at the
-  recorded macOS snapshot on the current tree at `028245b1b`) verify the ported API
+  last recorded macOS snapshot at `028245b1b`) verify the ported API
   surface and ported test suite. The last recorded fresh Docker **Ubuntu 24.04
   arm64** full `blood test` on the wave-2 merged tree passed **6,445/6,445,
   0 failed, 57 skipped, 0 refused** (`blood check` ok); the boat.dev Linux
@@ -356,7 +356,7 @@ Blood source has no `unsafe`, but native calls and C code exist:
 
 ## JavaScript VM and resource limits
 
-- `ae-js-vm` is still a **partial** arena interpreter (288 tests). It now
+- `ae-js-vm` is still a **partial** arena interpreter (292 tests). It now
   implements generators/async (including async-iterator `return()` awaiting and
   async-generator `yield*` awaiting), Promise species, Proxy/Reflect with
   proxy-of-proxy forwarding and revoked-proxy paths, module linking/TLA/dynamic
