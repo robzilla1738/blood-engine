@@ -89,7 +89,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   budget, and the login TLS/H2 session pooling/cookie jar fixture. `ae-storage`
   gained the IndexedDB server/proto/wire/service bridge (93 tests); T232 added
   the kernel storage channel adapter/IDB batch round trip.
-- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (304 tests, partial)
+- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (306 tests, partial)
   adds XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/Performance/MessageChannel/
   requestIdleCallback/FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS
   bindings, rejection events, module Workers/`importScripts`/`WorkerLocation`,
@@ -327,7 +327,7 @@ gaps are:
   `ABI_VERSION` 1), live Chrome/WindowServer/Wayland/Linux x86_64 evidence,
   and lint debt. The
   per-crate gaps are catalogued below and in [docs/PARITY.md](docs/PARITY.md).
-- **`ae-js-vm` is partial (304 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (306 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions, `TextEncoder`/`TextDecoder`,
   `structuredClone`, `URL`/`URLSearchParams`, `AbortController`/`AbortSignal`,
@@ -474,7 +474,7 @@ gaps are:
   random, `shape_text*` default `ppem = 0`, Unicode 17 regex tables) in
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
 - **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (261 tests),
-  `ae-embed` (113 tests), `ae-shell` (237 tests), `ae-shell-headless` (317
+  `ae-embed` (114 tests), `ae-shell` (237 tests), `ae-shell-headless` (317
   tests), `ae-testing` (390 tests), `ae-devtools` (20 tests), `ae-page` (127
   tests), `ae-idl` (6 tests), `ae-storage` (93 tests), `ae-storage-kv` (38
   tests, 2 skipped heavy gates), `ae-wasm` (180 tests), `ae-webgpu` (20 tests),

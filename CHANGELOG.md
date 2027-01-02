@@ -7,6 +7,24 @@ Blood Engine changes.
 
 ## [Unreleased] — 2027-01-01
 
+- **Script performance and git-scm.com recursion fixes:** the window global now
+  defines its own `Symbol.toStringTag` as `"Window"`, so jQuery's
+  `$.isPlainObject(window)` no longer recurses into `globalThis` and
+  jquery-ui's `Maximum call stack size exceeded` is gone; `document.referrer`
+  and anchor/area URL components now follow the document base, removing
+  git-scm.com's session.js error. Same-evaluation layout refresh reuses
+  computed-style snapshots and cached style resolvers for style-only changes,
+  shares resolver pass caches, and serves layout reads from the cached pass,
+  cutting python.org live profile script time from 18.30 s to 13.68 s
+  (local mirror `script_run` 13.93 s to 7.78 s) with zero script errors.
+  git-scm.com release runs drop from 5.43 s script / 1.12 GB RSS with two
+  errors to 1.37 s script / 683.6 MB RSS with zero errors; evidence in
+  `evidence/compat-lab/item5-scripts-perf-2027-01-02/`. Verification:
+  `blood check` ok; `blood test --timeout 300` reported `picked=6554
+  executed=4825 passed=6554 failed=0 skipped=8 refused=0 cached=1729`;
+  `blood run xtask -- status` passed with 0 violations. Current source declares
+  6,555 non-skipped tests and 7 `@skip` declarations (6,562 declarations
+  total).
 - **Layout and content compatibility fixes:** script-side layout state now
   refreshes synchronously after same-evaluation DOM mutations in both the
   `WindowProxy` and `Embed` paths, with layout sessions, viewport propagation,

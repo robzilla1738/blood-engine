@@ -18,7 +18,7 @@ reference limits carry over unless noted here.
 
 ## ae-js-vm: the partial crate
 
-`ae-js-vm` (`ae.js.vm`, 304 tests) is the only crate marked **Partial**. It
+`ae-js-vm` (`ae.js.vm`, 306 tests) is the only crate marked **Partial**. It
 replaces Rust's NaN-boxed values and moving GC cells with a typed `JsValue`
 enum and `Vec` arenas, and uses explicit `fails` values instead of panics. The
 full module map is in
@@ -446,7 +446,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   shaping, pseudo-element CSSOM beyond `::before`/`::after`, shell animation
   timeline/events, stateful host trait objects, child Window realm/cross-origin
   isolation, SMIL syncbase/keyTimes/repeat/animateMotion/root box projection.
-- **`ae-embed` (113 tests):** live-document CDP DOM bridge, SDK, T178/T189 host
+- **`ae-embed` (114 tests):** live-document CDP DOM bridge, SDK, T178/T189 host
   contract v2/v3 (partitions/views/surfaces/frames/input/prompts/downloads,
   navigation coordinator, storage adapters, database thread, broker, storage
   client, module script loading), T224 tick_detailed/CSS animations/SPA/
