@@ -82,6 +82,23 @@ all 20 `tests/idb_server.rs` integration-test equivalents in
 all-drain wrapper test, and a durable-handle cache ownership test. Upstream
 integration count: 20/20 ported.
 
+## Track C-05 additions (events, quota hardening, pinned snapshot wrapper)
+
+- Added `storage_events.blood` (`StorageEvent`, `StorageEventBus`,
+  `StorageTx.web_storage_{set,remove,clear}_with_event`) implementing WHATWG
+  HTML §12.2.1 cross-client FIFO `storage` event queues (source client excluded,
+  zero ghost events on `.Unchanged`, missing remove, empty clear, or failed
+  quota/commit checks).
+- Wired `StorageService.storage_{subscribe,unsubscribe,unsubscribe_client,has_events,take_events,set,remove,clear}`
+  (commit-then-emit) and hardened `service_commit_quota_check` with saturating
+  subtractions.
+- Added `DurablePartition.pinned_snapshot()` forwarding to `ae-storage-kv`'s
+  O(overlay) lazy `PinnedSnapshot`.
+- Added `storage_events_tests.blood` (3 tests: sibling FIFO broadcast, quota
+  rollback with zero ghost events, durable persistence + `pinned_snapshot`);
+  `blood test crates/ae-storage-kv crates/ae-storage --timeout 180` ->
+  `134 passed, 0 failed, 2 skipped`.
+
 ## Remaining gaps (honest)
 
 - **Legacy raw-byte IndexedDB API retained.** `idb.blood`/`idb_tx.blood`/
