@@ -24,7 +24,7 @@ Blood port so the same inputs and edge cases can be exercised without Rust
 tooling. All 82 upstream seed files are copied under `fuzz/seeds/` for the
 42 targets that shipped seeds. `fuzz/registry.json` classifies all 56 crates
 (30 parser crates, 26 non-parser crates) and all 88 targets, and
-`python3 -B fuzz/check_coverage.py` verifies the registry (Blood edition of the
+`blood run xtask -- fuzz-coverage` verifies the registry (Blood edition of the
 upstream coverage check; the cargo-fuzz-specific upstream `farm.py` /
 `test_farm.py` are not ported and are listed as a gap below).
 
@@ -173,7 +173,7 @@ preserved.
   into `blood-engine/fuzz/seeds/**` (42 target directories).
 - **Registry:** `fuzz/registry.json` uses schema
   `blood-engine/fuzz-registry/1` and records the upstream mapping alongside the
-  Blood mapping; `python3 -B fuzz/check_coverage.py` validates all 56 crates,
+  Blood mapping; `blood run xtask -- fuzz-coverage` validates all 56 crates,
   all 88 targets, namespace references, and forbidden-marker absence.
 - **Partial API differences (not stubs):**
   - `data_url_decode`: Blood `ae-runtime` exposes `sniff_format`,
@@ -217,7 +217,7 @@ preserved.
   `fuzz/test_farm.py`, `fuzz/Cargo.toml`, and `cargo-fuzz` coverage/minimization
   rely on Rust nightly + libFuzzer and have no Blood equivalent in 0.0.26.
   Blood uses `blood test fuzz --fuzz N` for seeded execution and
-  `fuzz/check_coverage.py` for registry coverage; Rule-10 redaction and
+  `blood run xtask -- fuzz-coverage` for registry coverage; Rule-10 redaction and
   libFuzzer artifact minimization remain Rust-side only.
 
 ### Previously exposed upstream bugs (fixed)
