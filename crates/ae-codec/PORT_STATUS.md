@@ -147,14 +147,13 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
 
 ## Tests
 
-- 145 tests (`144` passing, `1` known WP pixel off-by-1 failure in
-  `decodes_pal8_modular_exact`): 108 prior tests preserved (updating the stale
-  `decode_image sniffs_new_containers_and_fails_closed_for_avif_jxl` test to
-  validate malformed containers and dispatch real AVIF/JXL fixtures), plus 17
-  AVIF tests (all passing vs `ffmpeg`/`libsvtav1` RGBA8) and 20 JXL tests (19
-  passing vs `djxl` v0.13.0, including 11 exact lossless fixtures, 3 VarDCT
-  lossy fixtures, multi-frame animation, and truncation sweeps; plus `mg260_mod`
-  67,600/67,600 exact verified in Python).
+- 145 tests (`145` passing, `0` failed): 108 prior tests preserved (updating the
+  stale `decode_image sniffs_new_containers_and_fails_closed_for_avif_jxl` test
+  to validate malformed containers and dispatch real AVIF/JXL fixtures), plus
+  17 AVIF tests (all passing vs `ffmpeg`/`libsvtav1` RGBA8) and 20 JXL tests
+  (all 20 passing vs `djxl` v0.13.0, including 12 exact lossless fixtures /
+  745/745 WP pixels, 3 VarDCT lossy fixtures, multi-frame animation, and
+  truncation sweeps; plus `mg260_mod` 67,600/67,600 exact verified in Python).
 
 ## Remaining gaps
 
@@ -163,9 +162,7 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   interintra, TMVP, DRL stack, superres upscaler, or 4-context MV CDFs); `pasp`
   is parsed but not applied; `decode_animation` falls back to
   `AnimatedImage.still` when no `avis` `moov` track is present.
-- **JPEG XL:** `decodes_pal8_modular_exact` fails honestly on 1/64 pixels
-  (`(3,2)` off by 1; 744/745 WP pixels across `gray4`, `rgba4`, `grad16`, and
-  `pal8` are exact). `jxl_read_icc_stream` (Annex C.2 `UnpredictICC`),
+- **JPEG XL:** `jxl_read_icc_stream` (Annex C.2 `UnpredictICC`),
   `--responsive=1` (`RCT 6 + SQ`), custom HF block context maps/dequant
   matrices/coeff orders, multi-group/multi-pass VarDCT, VarDCT extra channels,
   EPF, patches/splines/noise, and `JXL_BLEND_MULADD` fail closed with typed
