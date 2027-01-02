@@ -1,12 +1,21 @@
 # Blood Engine
 
 Blood Engine is the [Blood](https://blood-lang.org) edition of **Aux Engine**:
-a parallel, from-scratch port of the Aux Engine workspace into Blood **0.0.26**.
+a parallel, from-scratch port of the Aux Engine workspace into Blood **0.0.30**.
 `blood-engine/` is the standalone workspace root for **Blood Engine 0.1.0** (all
 Blood packages carry version `0.1.0`), pinned by
-[`workspace.blood`](workspace.blood) to Blood `0.0.26`. The Rust workspace in
-the upstream Aux Engine repository remains the reference implementation and is
-not modified by this tree.
+[`workspace.blood`](workspace.blood) to Blood `0.0.30`. Every line of engine,
+browser, build, and test code we own is written in Blood (zero owned C, C++,
+Objective-C, Rust, Python, or shell sources — enforced in CI); the operating
+system's own native libraries (such as AppKit, Metal, CoreText, CoreFoundation,
+Security, libc, and `libvulkan`) are still called directly through Blood FFI.
+The Rust workspace in the upstream Aux Engine repository remains the reference
+implementation and is not modified by this tree.
+
+> **Security notice:** Blood Engine's TLS and cryptography implementations are
+> **unaudited**. Do not enter real passwords, accounts, or payment information
+> in this browser. Read [docs/SECURITY.md](docs/SECURITY.md) before browsing
+> untrusted sites.
 
 **Parity target: Aux Engine commit `80d9660b` (Dec 24, 2026).** The port
 started from the Dec 14 commit `47e5ce48`; 730 upstream commits landed after
