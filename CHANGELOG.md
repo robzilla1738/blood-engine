@@ -7,6 +7,22 @@ Blood Engine changes.
 
 ## [Unreleased] — 2027-01-01
 
+- **CSS layout fallback audit:** page-settable layout values in `ae-layout`
+  now fall back instead of aborting or dropping content. Grid, flex, table,
+  multicol, math, shape, ruby, vertical writing-mode, alignment, gap, sizing,
+  font, and position values are normalized or caught at the block formatter
+  boundary, with fallback subtrees rewritten to block display so table/grid
+  re-entry cannot fail again. Fallbacks are counted through
+  `used_unsupported_style_count` and `LayoutResult.unsupported_values`; depth
+  guards, text shaping failures, and internal formatter invariants still
+  return errors. Added
+  `crates/ae-shell-headless/testdata/pages/unusual-values.html` and the
+  `render unusual grid flex position values fall back and are counted` test.
+  Verification: `blood check` ok; `blood test --timeout 300` reported
+  `picked=6555 executed=4825 passed=6555 failed=0 skipped=8 refused=0
+  cached=1730`; `blood run xtask -- status` passed with 0 violations. Current
+  source declares 6,556 non-skipped tests and 7 `@skip` declarations (6,563
+  declarations total).
 - **Script performance and git-scm.com recursion fixes:** the window global now
   defines its own `Symbol.toStringTag` as `"Window"`, so jQuery's
   `$.isPlainObject(window)` no longer recurses into `globalThis` and

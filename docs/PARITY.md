@@ -493,7 +493,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   WindowServer smokes), contenteditable end-of-text editing, WebDriver virtual
   window fallback, no live WindowServer/system-IME smoke, native Linux Wayland
   smoke platform-gated, live Chrome/WindowServer/Wayland/Linux x86_64 evidence.
-- **`ae-shell-headless` (317 tests, 318 declarations; 1 skipped declaration:
+- **`ae-shell-headless` (318 tests, 319 declarations; 1 skipped declaration:
   the manual golden helper):** CLI/render/serve, loaders, PNG,
   T87/T97/T125/T129/T137/T143/T144 integration, T191 phase trace/tiers/probe/
   tolerant layout, T204 WebDriver backend/CLI/loopback server, top-sites

@@ -40,7 +40,7 @@ macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 37,
 503, `ae-page` 128 (1 skip; 129 declarations), `ae-paint` 165, `ae-pdf` 64,
 `ae-raster` 91, `ae-regex` 60, `ae-render-tree` 35 (2 skips; 37 declarations),
 `ae-renderer` 28, `ae-runtime` 261, `ae-sandbox` 31, `ae-shader` 19,
-`ae-shell` 237, `ae-shell-headless` 317 (1 skip; 318 declarations),
+`ae-shell` 237, `ae-shell-headless` 318 (1 skip; 319 declarations),
 `ae-specgen` 9, `ae-storage` 93, `ae-storage-kv` 38 (2 upstream heavy gates
 skipped; 40 local declarations), `ae-style` 338 (1 WPT skip; 339 declarations),
 `ae-testing` 390, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
@@ -208,7 +208,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   tree. No physical GPU, non-coherent paths, async fence waits, or
   cross-process surface handoff verified; HAL graphics/texture/render-pass
   entries remain typed milestone errors.
-- **`ae-shell-headless` (317 active tests, 1 skipped declaration, 318
+- **`ae-shell-headless` (318 active tests, 1 skipped declaration, 319
   declarations):** CLI/render/serve, loaders, PNG, phase trace/tiers/probe/
   tolerant layout (T191), WebDriver backend/CLI/loopback server (T204), 100
   top-sites gate, seeded HTTPS integration, T236 unskips/navigation wrappers,

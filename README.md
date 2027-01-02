@@ -171,7 +171,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   sealed `BulkCommand`/bulk credit, socket timeouts, surface/fence handles,
   and renderer realm interrupt/cancel. `ae-sandbox` (31 tests) adds per-role
   profiles/scoped policy.
-- **Shell/embed/AppKit/testing:** `ae-shell-headless` (317 active tests, 1
+- **Shell/embed/AppKit/testing:** `ae-shell-headless` (318 active tests, 1
   skipped declaration: the manual golden helper) adds WebDriver backend/CLI/
   loopback server, phase trace/tiers/probe/tolerant layout, T236 unskips/
   navigation wrappers, T240 71 ported upstream tests/`SharedSubresourceCache`/
@@ -401,7 +401,7 @@ gaps are:
   remain untested; graphics/texture/render-pass entries on the HAL remain
   typed milestone errors. C bridge sizes: `metal_bridge.c` 2,462 lines,
   `vulkan_bridge.c` 2,302 lines.
-- **`ae-shell-headless` (317 active tests, 1 skipped declaration, 318
+- **`ae-shell-headless` (318 active tests, 1 skipped declaration, 319
   declarations).** CLI eval/render/serve, file/network loaders, render
   pipeline, deterministic PNG, WebDriver backend/CLI/loopback server (T204),
   phase trace/script tiers/`--probe-interactions`/tolerant layout (T191),
@@ -474,7 +474,7 @@ gaps are:
   random, `shape_text*` default `ppem = 0`, Unicode 17 regex tables) in
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
 - **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (261 tests),
-  `ae-embed` (114 tests), `ae-shell` (237 tests), `ae-shell-headless` (317
+  `ae-embed` (114 tests), `ae-shell` (237 tests), `ae-shell-headless` (318
   tests), `ae-testing` (390 tests), `ae-devtools` (20 tests), `ae-page` (127
   tests), `ae-idl` (6 tests), `ae-storage` (93 tests), `ae-storage-kv` (38
   tests, 2 skipped heavy gates), `ae-wasm` (180 tests), `ae-webgpu` (20 tests),
