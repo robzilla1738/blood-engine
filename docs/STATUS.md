@@ -67,12 +67,13 @@ refused** (`blood check` ok), with the Linux-only Vulkan test passing on
 lavapipe; see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md) for the
 fixlog (cross-signed root selection and macOS-only test gating). The wave-2
 Linux Docker run on the merged tree passed **6,445/6,445, 0 failed, 57 skipped,
-0 refused** (`blood check` ok). The boat.dev Linux x86_64 Ubuntu 24.04 VM run
-on the GC/crypto tree passed **6,448/6,448, 0 failed, 57 skipped, 0 refused**
-(see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)). Earlier live x86_64
-Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only
-skips / 0 refused. No physical GPU was exercised, non-coherent memory paths
-were not forced, and many live Linux features remain unverified.
+0 refused** (`blood check` ok). A prior cloud Linux x86_64 Ubuntu 24.04 VM
+run on the GC/crypto tree passed **6,448/6,448, 0 failed, 57 skipped,
+0 refused** (see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); active
+Linux verification now uses GitHub-hosted CI and E2B Linux). Earlier live
+x86_64 Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37
+macOS-only skips / 0 refused. No physical GPU was exercised, non-coherent
+memory paths were not forced, and many live Linux features remain unverified.
 
 ### Intentional/document gaps skips (8)
 
@@ -210,10 +211,11 @@ Several have honest limits that do not reduce port scope but matter for users:
   quad integration; T255 adds tight layer bounds, persistent glyph-atlas buffer
   cache, and render-pass wrapper. Earlier T138/T141 lavapipe compute verified on
   x86_64 Ubuntu 24.04 and aarch64 Docker; the wave-2 Linux Docker run passed
-  6,445/6,445 (0 failed, 57 skipped, 0 refused), including lavapipe; the
-  boat.dev Linux x86_64 run passed 6,448/6,448 (0 failed, 57 skipped, 0
+  6,445/6,445 (0 failed, 57 skipped, 0 refused), including lavapipe; a prior
+  cloud Linux x86_64 VM run passed 6,448/6,448 (0 failed, 57 skipped, 0
   refused), and final GitHub Actions Linux arm64 and x86-64 runs each passed
-  6,508/6,508 (57 skipped). Linux was re-run after T207/T188/T235/T238/T255 on
+  6,508/6,508 (57 skipped). Active Linux verification now uses GitHub-hosted
+  CI and E2B Linux. Linux was re-run after T207/T188/T235/T238/T255 on
   this tree. No physical GPU, non-coherent paths, async fence waits, or
   cross-process surface handoff verified; HAL graphics/texture/render-pass
   entries remain typed milestone errors.

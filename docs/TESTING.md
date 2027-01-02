@@ -72,9 +72,10 @@ cached=2527`; Linux arm64 and Linux x86-64 each `picked=6508 passed=6508
 skipped=57 cached=2527`. Earlier Docker evidence: fresh Docker **Ubuntu 24.04
 arm64** (native arm64, Blood 0.0.26 linux-arm64) wave-2 run on the merged tree
 was 6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood
-check` ok); the boat.dev Linux x86_64 Ubuntu 24.04 VM run on the GC/crypto tree
-was 6,448 picked / 6,448 passed / 0 failed / 57 skipped / 0 refused (`blood
-check` ok; see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the
+check` ok); a prior cloud Linux x86_64 Ubuntu 24.04 VM run on the GC/crypto
+tree was 6,448 picked / 6,448 passed / 0 failed / 57 skipped / 0 refused (`blood
+check` ok; see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); active
+Linux verification now runs on GitHub-hosted CI and E2B Linux; the
 pre-wave-2 tree passed 6,105/6,105 with 125 skips). Earlier live x86_64 Ubuntu
 24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only skips /
 0 refused with the Linux-only Vulkan test passed on lavapipe, and T138/T141

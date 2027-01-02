@@ -24,9 +24,10 @@ architecture, not a certified implementation.
   arm64 and Linux x86-64 each 6,508/6,508 passed (57 skipped). Historical
   Docker evidence: the fresh Docker **Ubuntu 24.04 arm64** full `blood test`
   on the wave-2 merged tree passed **6,445/6,445, 0 failed, 57 skipped,
-  0 refused** (`blood check` ok); the boat.dev Linux x86_64 Ubuntu 24.04 VM
+  0 refused** (`blood check` ok); a prior cloud Linux x86_64 Ubuntu 24.04 VM
   run on the GC/crypto tree passed **6,448/6,448, 0 failed, 57 skipped,
-  0 refused** (see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the
+  0 refused** (see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); active
+  Linux verification now uses GitHub-hosted CI and E2B Linux); the
   pre-wave-2 tree passed 6,105/6,105 with 125 skips. Earlier live x86_64
   evidence (pre-wave) was 4,542 passed / 37 skips.
   `blood test fuzz --fuzz 8` runs 88 seeded fuzz targets for 8 cases each and
@@ -249,12 +250,12 @@ architecture, not a certified implementation.
   `apply_linux_kernel_sandbox` to enforce it. Opt-in callers need
   `allow_ffi: true`, the two Linux bridge symbols in their root's
   `Ffi.symbols`, and `provide { LinuxSandboxFfi }`.
-- **Descriptor inheritance:** Blood has no `pre_exec` hook, so
-  `ae-sandbox.spawn_sandboxed_child` temporarily binds the child socket end to
-  fd 3 in the parent around the spawn and restores any prior descriptor. This
-  window is process-wide rather than confined to the forked child; avoid
-  concurrent spawns and do not assume concurrent operations cannot observe the
-  temporary descriptor layout.
+- **Descriptor inheritance:** `ae-sandbox.spawn_sandboxed_child` lifts both
+  socket endpoints away from stdio (`F_DUPFD >= 3`), keeps the parent endpoint
+  `FD_CLOEXEC`, and passes the child endpoint number in `AE_IPC_SOURCE_FD`; the
+  child calls `adopt_inherited_ipc_fd()` to `dup2` it onto fd 3 before applying
+  its sandbox (and `posix_bridge.c` likewise calls `dup2(inherit_fd, 3)` inside
+  the forked child). Parent fd 3 is never modified.
 - **In-process backend:** `ae-kernel.KernelSandbox.InProcess` is a
   socket-only test backend without OS sandboxing; it must not be used as a
   security boundary.
@@ -471,7 +472,8 @@ Blood source has no `unsafe`, but native calls and C code exist:
   untested, many live Linux features unverified); T235/T238 add the R20a GPU
   raster core and `ae-raster` wiring with live macOS Metal tests (Linux not
   re-run after T207/T188/T235/T238/T255; the wave-2 Linux Docker run
-  passed 6,445/6,445; boat.dev Linux x86_64 VM run passed 6,448/6,448; final
+  passed 6,445/6,445; a prior cloud Linux x86_64 VM run passed 6,448/6,448
+  (active Linux verification now uses GitHub-hosted CI and E2B Linux); final
   GitHub Actions Linux arm64 and x86-64 runs each passed 6,508/6,508 with
   57 skipped). HAL graphics/texture/render-pass
   operations return typed milestone errors matching Rust. The pure-Blood

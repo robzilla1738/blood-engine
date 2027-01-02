@@ -299,7 +299,9 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   evidence: live lavapipe compute on x86_64 Ubuntu 24.04 (`[7, 11, 17, 27]`)
   and aarch64 Docker (42), `spirv-val` clean; Linux was not re-run after
   T207/T188/T235/T238/T255; the final wave-2 Linux Docker run passed
-  6,445/6,445 (0 failed, 57 skipped, 0 refused); the boat.dev Linux x86_64 VM run passed 6,448/6,448. No physical GPU was exercised; non-coherent paths, async fence waits,
+  6,445/6,445 (0 failed, 57 skipped, 0 refused); a prior cloud Linux x86_64 VM
+  run passed 6,448/6,448 (active Linux verification now uses GitHub-hosted CI
+  and E2B Linux). No physical GPU was exercised; non-coherent paths, async fence waits,
   and cross-process IOSurface handoff remain untested; Linux dmabuf and Windows
   D3D12 shared surfaces are typed `BackendUnavailable`; HAL graphics/texture/
   render-pass entries remain typed milestone errors matching Rust; full
@@ -374,8 +376,9 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   directories/environment validation (T159 HOST-04/HOST-05). Earlier T138 live
   aarch64 Docker probes verified seccomp `EPERM` and Landlock apply; x86_64
   seccomp was only exercised under qemu emulation; namespace isolation remains
-  a policy model; child fd inheritance uses temporary fd-3 binding (no
-  `pre_exec` hook).
+  a policy model; child fd inheritance passes `AE_IPC_SOURCE_FD` and calls
+  `dup2` onto fd 3 inside the child (`adopt_inherited_ipc_fd` /
+  `posix_bridge.c`), leaving parent fd 3 untouched.
 - **`ae-kernel` (48 tests):** broker, renderer pool, site isolation, OOPIFs,
   v6 Hello/HelloAck/InitRenderer/RendererReady negotiation (T171), view/bulk/
   inbound/trace models, `BrowserKernel` tab sharing, T207 in-process frame
@@ -682,7 +685,8 @@ parity harness, not a libFuzzer replacement:
    transport-agnostic embedding.
 3. Extend live Linux verification beyond the passed wave-2 Docker Ubuntu 24.04
    arm64 run (6,445/6,445, 0 failed, 57 skipped; pre-wave-2 was 6,105/6,105) and
-   the boat.dev Linux x86_64 run (6,448/6,448, 0 failed, 57 skipped); final
+   a prior cloud Linux x86_64 run (6,448/6,448, 0 failed, 57 skipped); active
+   Linux verification now runs on GitHub-hosted CI and E2B Linux, and final
    GitHub Actions Linux arm64 and x86-64 runs each passed 6,508/6,508
    (57 skipped)
    to physical GPU hardware, non-coherent paths, native Windows/macOS shared
@@ -726,9 +730,10 @@ Actions run `53320817079` passed all six check/test jobs: macOS arm64
 9,908 failed, 1 harness error, 0 timeouts/crashes, and the selected 9-suite
 tier-0 `--gc-stress` scope passed 1,328/1,328. Earlier Docker Linux evidence:
 the wave-2 Linux Docker run on the merged tree passed **6,445/6,445, 0 failed,
-57 skipped, 0 refused** (`blood check` ok), with a later boat.dev Linux x86_64
+57 skipped, 0 refused** (`blood check` ok), with a prior cloud Linux x86_64
 VM run passing **6,448/6,448** (see
-[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the pre-wave-2 tree run
+[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); active Linux verification
+now uses GitHub-hosted CI and E2B Linux); the pre-wave-2 tree run
 passed 6,105/6,105 with 125 skips. Earlier live x86_64
 Ubuntu 24.04 evidence (pre-wave) was 4,542/4,542 with 37 skips. See
 [STATUS.md](STATUS.md) and [TESTING.md](TESTING.md).

@@ -54,12 +54,12 @@ Run the full sequence and record exact outputs:
       `53320817079` passed both Linux architecture test jobs (Linux arm64 and
       Linux x86-64) at 6,508/6,508, 0 failed, 57 skipped, 0 refused each;
       historical Docker evidence: fresh Ubuntu 24.04 arm64 wave-2 run passed
-      6,445/6,445, 0 failed, 57 skipped, 0 refused, and the boat.dev Linux
+      6,445/6,445, 0 failed, 57 skipped, 0 refused, and a prior cloud Linux
       x86_64 VM run passed 6,448/6,448, 0 failed, 57 skipped, 0 refused, as
-      recorded in
-      [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the earlier
-      pre-wave-2 run was 6,105/6,105 with 125 skips. Earlier x86_64 Ubuntu
-      24.04 pre-wave run 4,542 passed
+      recorded in [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md) (active
+      Linux verification now runs on GitHub-hosted CI and E2B Linux); the
+      earlier pre-wave-2 run was 6,105/6,105 with 125 skips. Earlier x86_64
+      Ubuntu 24.04 pre-wave run 4,542 passed
       / 37 macOS-only skips; T141 lavapipe compute and T138 aarch64
       seccomp/Landlock probes. Keep platform-specific skips explicit.
 - [ ] For any changed package, also run the scoped check/test/lint commands in

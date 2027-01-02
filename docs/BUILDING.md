@@ -313,9 +313,10 @@ the Blood Engine verification runner and does not build Blood packages. Use
   lavapipe in T138/T141 (x86_64 Ubuntu 24.04 in-tree test returning
   `[7, 11, 17, 27]`; native aarch64 Docker probe returning 42); Linux was not
   re-run after T207/T188/T235/T238/T255; the wave-2 Linux Docker run passed
-  6,445/6,445, including lavapipe; the boat.dev Linux x86_64 VM run later
+  6,445/6,445, including lavapipe; a prior cloud Linux x86_64 VM run later
   passed 6,448/6,448, and final GitHub Actions Linux arm64 and x86-64 runs
-  each passed 6,508/6,508 (57 skipped). T188 added live macOS Metal IOSurface
+  each passed 6,508/6,508 (57 skipped; active Linux verification now uses
+  GitHub-hosted CI and E2B Linux). T188 added live macOS Metal IOSurface
   shared surfaces and `MTLSharedEvent` timeline fences (`metal_bridge.c`, 2,462
   lines); T235/T238 added the R20a GPU raster core and `ae-raster` wiring with
   live macOS Metal parity tests. No

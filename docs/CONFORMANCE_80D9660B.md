@@ -18,7 +18,7 @@ Toolchains: rustc 1.99.0 (b940084d7), cargo 1.99.0, blood 0.0.26 (#26b18274)
 | Rust reference | `80d9660bcde8957cf01c32ba89188439f1f0ffac` (`80d9660b`) | git tree `5778722ea4b69edd441996b95e98b343a92a4629` | Clean detached worktree `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/rust-80d9660b`; target dir `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/parity-runs/rust-80d9660b/target`; `.corpora` symlinked read-only into worktree |
 | Blood | aux-engine HEAD `20eba1c150017cfc348139c34edc02b1c568ab6f` (merge T149; includes T150) | git tree `3982d2b18973a5f7d24655731bed6c100dd0aa4b`; snapshot SHA-256 `b2b14e1e46d94ce152a42b56f2f613533feb10054e07fc9cf9134878f0c52c13` | Frozen snapshot copy `/private/var/folders/f4/7r6qlts50lj6_rncg4jffq140000gn/T/opencode/blood-snapshot-20eba1c15` (rsync of `blood-engine/` excluding `target`/`.blood`; crates clean, docs had in-progress edits at copy time). Main repo later advanced to `d98e142b4` (docs only); all Blood runs below used the frozen snapshot. Source snapshot SHA-256 excludes Blood's generated `target/wpt-reftest/` render artifacts created during WPT runs; source files remained unchanged (`b2b14e1e…` verified after runs excluding `target`).
 
-Corpora used read-only from `/Users/robert/Code/aux-engine/.corpora` (test262 265M, wpt 1.1G).
+Corpora used read-only from `<aux-engine-repo>/.corpora` (test262 265M, wpt 1.1G).
 
 Environment caveat: other agents were concurrently running heavy `blood test` jobs from `worktrees/T151` and `worktrees/T153` during these runs (several hundred % CPU, multi-GB RSS, swap in use). Wall times are therefore not clean isolated benchmarks; pass/fail counts are the primary result. Blood runs were sequential within each suite loop (no Blood/Rust overlap except the Blood WPT loop vs the final `array-map --jobs 1` retry; the main Rust/Blood Test262 loops did not overlap).
 
@@ -48,7 +48,7 @@ Blood failures/blocks:
 - Blood tier0 hand-written failures per completed suite: arguments 60, less-than 13, modulus 7, array-from 17, array-filter 55, array-every 45, array-some 47 (244 total). Diagnostic samples show semantic gaps (e.g. strict-mode SyntaxError tests yielding ReferenceError, `@@toPrimitive`/coercion errors, Array callback/thisArg/property semantics), not harness load errors; `harness_errors=0` in all suites on both engines.
 
 Raw outputs: `rust-80d9660b/test262-<name>-all.json` (+ `.log`), `blood/test262-<name>-all.json` (+ `.log`; `array-map` only log, `while` crash log).
-Exact commands: Rust `target/debug/test262_runner --tests .corpora/test262/test/<suite> --harness .corpora/test262/harness --tier all --jobs 3 --out <report>` from Rust worktree; Blood `blood run ae.testing.bin.test262_runner.main -- --tests /Users/robert/Code/aux-engine/.corpora/test262/test/<suite> --harness /Users/robert/Code/aux-engine/.corpora/test262/harness --tier all --jobs 3 --out <report>` from Blood snapshot.
+Exact commands: Rust `target/debug/test262_runner --tests .corpora/test262/test/<suite> --harness .corpora/test262/harness --tier all --jobs 3 --out <report>` from Rust worktree; Blood `blood run ae.testing.bin.test262_runner.main -- --tests <aux-engine-repo>/.corpora/test262/test/<suite> --harness <aux-engine-repo>/.corpora/test262/harness --tier all --jobs 3 --out <report>` from Blood snapshot.
 
 ## 2. WPT reftests (`--artifact-paths none`)
 
@@ -69,7 +69,7 @@ Key discrepancies:
 - Blood `css-shadow` non-pass 9: 8 pixel failures (`css-scoping-shadow-slotted-nested.html`, `has-slotted-functional-001/004/006.tentative.html`, `has-slotted-functional-flattened-001/004/006.tentative.html`, `part/interaction-with-placeholder.html`) and 1 error (`part/interaction-with-nested-pseudo-class.html`: `actual: reftest-wait class remained after the deterministic event loop idled`). Rust passes all 114.
 
 Raw outputs: `rust-80d9660b/reftests/<suite>.json` (+ `.log`, `.receipt.json`), `blood/reftests/<suite>.json` (+ `.log`; css-color only `.log`).
-Exact commands: Rust `target/debug/wpt_reftest_runner --corpus-root .corpora/wpt --tests .corpora/wpt/css/<suite> --artifact-paths none --out <report>` from Rust worktree; Blood `blood run ae.testing.bin.wpt_reftest_runner.main -- --corpus-root /Users/robert/Code/aux-engine/.corpora/wpt --tests /Users/robert/Code/aux-engine/.corpora/wpt/css/<suite> --artifact-paths none --out <report>` from Blood snapshot.
+Exact commands: Rust `target/debug/wpt_reftest_runner --corpus-root .corpora/wpt --tests .corpora/wpt/css/<suite> --artifact-paths none --out <report>` from Rust worktree; Blood `blood run ae.testing.bin.wpt_reftest_runner.main -- --corpus-root <aux-engine-repo>/.corpora/wpt --tests <aux-engine-repo>/.corpora/wpt/css/<suite> --artifact-paths none --out <report>` from Blood snapshot.
 
 ## 3. "100-site list": top_sites synthetic 100-app gate vs live compat lab
 
@@ -96,8 +96,8 @@ The T152 baseline above is preserved unchanged. The records below preserve the
 historical T161–T214 runs (labeled historical/provisional where later work
 superseded them); the **final T237 Test262 and T243 WPT records at the end of
 this file supersede the provisional notes**. All runs used the same pinned
-read-only corpora (`/Users/robert/Code/aux-engine/.corpora/test262` and
-`/Users/robert/Code/aux-engine/.corpora/wpt`), macOS arm64, Blood 0.0.26, and
+read-only corpora (`<aux-engine-repo>/.corpora/test262` and
+`<aux-engine-repo>/.corpora/wpt`), macOS arm64, Blood 0.0.26, and
 `--artifact-paths none` unless noted.
 
 ## Test262 CI 9-suite scope (T161 fixes)
@@ -152,7 +152,7 @@ recorded 677/678 on this host (one committed-baseline `run-in` discrepancy).
 | T202 | css-shadow | 114 | 0 | 0 | 0 | 114 | `blood-wpt-t202/after/css-shadow.json` |
 | T202 | css-nesting | 17 | 0 | 0 | 0 | 17 | `blood-wpt-t187/after/css-nesting.json` (unchanged) |
 | **Combined main expectation (T199 + T202)** | css-color | 320 | 0 | 0 | 1 (`t31-color-text-a.xht`) | 321 | T199 + T202 combined |
-| **T214 pre-run on main ancestor `7c6859d55`** | css-color | **321** | **0** | **0** | **0** | **321** | `/Users/robert/Code/aux-engine/parity-runs/blood-wpt-t214/css-color-before.json` (+ `.receipt.json`) |
+| **T214 pre-run on main ancestor `7c6859d55`** | css-color | **321** | **0** | **0** | **0** | **321** | `<aux-engine-repo>/parity-runs/blood-wpt-t214/css-color-before.json` (+ `.receipt.json`) |
 
 Notes and caveats:
 - **T202's recorded `css-color` run (316/4/1)** was a branch-local run made
@@ -184,7 +184,7 @@ Notes and caveats:
   in `blood-wpt-fixed/`, `blood-wpt-t187/{before,after}/`,
   `blood-wpt-t199/{before,after}/`, `blood-wpt-t202/{before,after}/`, and
   `blood-wpt-t212/probe/flex-002.json` (single-test probe);
-  T214's run is under `/Users/robert/Code/aux-engine/parity-runs/blood-wpt-t214/`.
+  T214's run is under `<aux-engine-repo>/parity-runs/blood-wpt-t214/`.
 
 ## 100-site gate and full workspace reconfirmation
 
@@ -566,9 +566,9 @@ Two VM hardening fixes landed after the wave-2 closeout:
   macOS full-suite verification on the current tree `c855b60b2`: `blood test --timeout 240` reported `ok listed=0 picked=6542 executed=6541 passed=6542 failed=0 skipped=8 refused=0 cached=1`; `blood test fuzz --fuzz 8` reported `picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0`; `blood lint --json` reported `count=2719 errors=0 warnings=217 advice=2502`; `blood check` is `ok: check`; `blood run xtask -- status` reports 0 violations; Markdown links/anchors report 0 broken.
 - **Every realm crypto seed comes from system entropy.** `Realm.new()` draws 32 bytes from `std.sys.Random`; `Realm.new_with_entropy`/`with_config_with_entropy` thread entropy through capability-free trait, WebDriver, and Test262 boundaries. `WindowProxy`, `Session`, `Embed`, `WebView`, Test262 realms, WebDriver sessions, ShadowRealm, and Worker realms are seeded; isolated realms derive keys from the host system-entropy root with a monotonic counter and realm id. Tests verify host, two ShadowRealm, and two Worker realms produce distinct UUIDs and non-zero `getRandomValues` output without calling `seed_crypto_random`.
 
-## Boat.dev Linux x86_64 verification (2026-12-31)
+## Historical cloud Linux x86_64 verification (2026-12-31)
 
-VM: `bx_2wve93tg` (boat.dev large; Linux x86_64 Ubuntu 24.04; 8 vCPU, 16 GiB RAM; created 13:40:41 UTC, archive at 15:40:41 UTC). This run used `33f01c0a1` before the `14c369c39` GC safepoint hardening; it was not rerun on boat.dev after that commit.
+VM: `bx_2wve93tg` (historical cloud Linux x86_64 Ubuntu 24.04 VM; 8 vCPU, 16 GiB RAM; created 13:40:41 UTC, archived at 15:40:41 UTC). This run used `33f01c0a1` before the `14c369c39` GC safepoint hardening and is superseded by active GitHub-hosted CI and E2B Linux runs.
 Toolchain: `blood 0.0.26 (#9278c48e, store vintage #33f2e756)`.
 Tree: 3,053 files / 48.6 MB pushed from the local Blood tree; `blood check` -> `ok: check`.
 

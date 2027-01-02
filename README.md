@@ -69,14 +69,15 @@ package `PORT_STATUS.md`.
     See [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md).
   - Historical Linux evidence: the wave-2 Docker **Ubuntu 24.04 arm64**
     (Blood 0.0.26 linux-arm64) full run passed **6,445/6,445 tests, 0 failed,
-    57 skipped, 0 refused** (`blood check` ok); the boat.dev Linux x86_64 VM
-    run passed **6,448/6,448 tests, 0 failed, 57 skipped, 0 refused** (cached
-    full run `executed=4395 cached=2053`; an uncached rerun had one
-    timing-sensitive kernel SHM failure that passed isolated rerun). The prior
-    pre-wave-2 tree passed 6,105/6,105 (125 skips); earlier live x86_64 Ubuntu
-    24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only skips
-    / 0 refused, plus T141 lavapipe Vulkan compute and T138 aarch64
-    seccomp/Landlock probes.
+    57 skipped, 0 refused** (`blood check` ok); an earlier cloud Linux x86_64
+    Ubuntu 24.04 VM run passed **6,448/6,448 tests, 0 failed, 57 skipped,
+    0 refused** (cached full run `executed=4395 cached=2053`; an uncached rerun
+    had one timing-sensitive kernel SHM failure that passed isolated rerun).
+    Active Linux verification now runs on GitHub-hosted CI and E2B Linux. The
+    prior pre-wave-2 tree passed 6,105/6,105 (125 skips); earlier live x86_64
+    Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37
+    macOS-only skips / 0 refused, plus T141 lavapipe Vulkan compute and T138
+    aarch64 seccomp/Landlock probes.
 Exact counts for a local run may differ with caching; see
 [docs/STATUS.md](docs/STATUS.md) for how the snapshot was taken.
 
