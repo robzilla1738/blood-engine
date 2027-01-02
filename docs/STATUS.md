@@ -181,7 +181,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   full tier0 Test262 corpus result recorded (42,427/52,336 passed, 9,908
   failed, 1 harness error, 0 timeout/crash; selected 9-suite `--gc-stress`
   1,328/1,328; full tier1–3 unmeasured)).
-- **`ae-net` (525 tests):** clean-room TLS 1.3/X.509/OCSP/CRL, protected QUIC,
+- **`ae-net` (526 tests):** clean-room TLS 1.3/X.509/OCSP/CRL, protected QUIC,
   HTTP/3/QPACK, DoH/DoT/DoQ, proxies, HTTP/2 pool, polled NetworkService,
   NET-08 privacy/cache/cookies/206, NET-12 typed cert errors/CT/CRLite/session
   store/ECH/client certs, T203 two-tier disk cache/LRU/SWR/cookie
