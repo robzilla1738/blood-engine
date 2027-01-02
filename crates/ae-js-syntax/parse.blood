@@ -8,6 +8,18 @@ namespace ae.js.syntax
 
 priv const MAX_DEPTH: u32 = 100_000
 
+/// Stack bytes that one level of tree height may cost the passes that walk a
+/// parsed tree (early-error scans, compiler binding/capture scans, and drop).
+pub const WALK_BYTES_PER_LEVEL: u64 = 768
+
+/// Conservative bytes per recursive parser frame in debug builds.
+/// Empirically `Parser.parse_unary` overflows an 8 MiB stack at ~1,018 frames.
+priv const PARSE_FRAME_BYTES: u64 = 10_240
+
+priv fn usable_stack_bytes(thread_stack_bytes: u64) -> u64 {
+    thread_stack_bytes - thread_stack_bytes / 4
+}
+
 /// Syntax error in untrusted source. Carries a 1-based line and column.
 @derive(Eq)
 pub struct SyntaxError {
@@ -17,6 +29,13 @@ pub struct SyntaxError {
     pub line: u32
     /// 1-based column.
     pub column: u32
+}
+
+/// Whether the source was refused because it nests deeper than the native
+/// stack allows, which script observes as a `RangeError`, rather than for
+/// breaking the grammar.
+pub fn SyntaxError.is_stack_exhausted(err: SyntaxError) -> bool {
+    err.message == ae.base.STACK_EXHAUSTED_MESSAGE
 }
 
 impl std.Show for SyntaxError {
@@ -83,7 +102,19 @@ pub fn parse_script_with_strict(
     source: str,
     inherited_strict: bool,
 ) -> Result<Script, SyntaxError> {
-    parse_script_source(source, .None, inherited_strict)
+    parse_script_source(source, .None, inherited_strict, ae.base.STACK_PAGE_THREAD_BYTES)
+}
+
+/// Parses `source` as a script using an explicit thread-stack budget in bytes.
+///
+/// # Errors
+/// Returns `SyntaxError` for invalid syntax, strict early errors, rejected
+/// language features, or a stack-budget trip. Does not panic.
+pub fn parse_script_with_stack_budget(
+    source: str,
+    thread_stack_bytes: u64,
+) -> Result<Script, SyntaxError> {
+    parse_script_source(source, .None, false, thread_stack_bytes)
 }
 
 /// Parses exact UTF-16 code units as a script.
@@ -101,7 +132,12 @@ pub fn parse_script_units(units: [u16], inherited_strict: bool) -> Result<Script
     let strict_text = std.utf16.utf16_to_utf8_strict(units) catch {
         std.Malformed { .. } => {
             let transcoded = transcoded_from_units(units)
-            return parse_script_source(transcoded.text.clone(), .Some(transcoded), inherited_strict)
+            return parse_script_source(
+                transcoded.text.clone(),
+                .Some(transcoded),
+                inherited_strict,
+                ae.base.STACK_PAGE_THREAD_BYTES,
+            )
         }
     }
     parse_script_with_strict(strict_text, inherited_strict)
@@ -111,8 +147,10 @@ priv fn parse_script_source(
     source: str,
     move transcoded: Option<Transcoded>,
     inherited_strict: bool,
+    thread_stack_bytes: u64,
 ) -> Result<Script, SyntaxError> {
     let parser = Parser.open_source(source, move transcoded, true, inherited_strict)?
+    parser.stack_budget = usable_stack_bytes(thread_stack_bytes)
     let body = parser.parse_body_list(0, true)?
     if !(parser.cur.kind is .Eof) {
         return .Err(parser.err("unexpected token after script"))
@@ -125,6 +163,7 @@ priv fn parse_script_source(
         body,
         strict,
         module: false,
+        height: parser.height(),
     })
 }
 
@@ -150,6 +189,7 @@ pub fn parse_module(source: str) -> Result<Script, SyntaxError> {
         body,
         strict: true,
         module: true,
+        height: parser.height(),
     })
 }
 
@@ -293,6 +333,14 @@ priv struct Parser {
     allow_arrow: bool
     /// Current strict-mode context (inherited or `"use strict"` prologue).
     strict: bool
+    /// Deepest parser recursion depth observed so far.
+    deepest: u32
+    /// Height of the tallest operator or member chain parsed since the last `take_chain`.
+    chain: u32
+    /// Set once the stack budget has been exceeded.
+    exhausted: bool
+    /// Usable stack budget in bytes for depth and chain growth.
+    stack_budget: u64
 }
 
 priv fn Parser.new(source: str) -> Result<Parser, SyntaxError> {
@@ -332,6 +380,10 @@ priv fn Parser.open_source(
         last_regex_flag: true,
         allow_arrow: false,
         strict,
+        deepest: 0,
+        chain: 0,
+        exhausted: false,
+        stack_budget: usable_stack_bytes(ae.base.STACK_PAGE_THREAD_BYTES),
     })
 }
 
@@ -343,11 +395,47 @@ priv fn Parser.cur_line(p: Parser) -> u32 {
     lexer_source_line(p.lex.src, p.lex.line_starts, p.cur.offset)
 }
 
-priv fn Parser.depth(p: Parser, depth: u32) -> Result<(), SyntaxError> {
-    if depth > MAX_DEPTH {
-        return .Err(p.err("expression nesting exceeded the host parser stack"))
+priv fn Parser.stack_exhausted(mut p: Parser) -> SyntaxError {
+    p.exhausted = true
+    p.err(ae.base.STACK_EXHAUSTED_MESSAGE)
+}
+
+priv fn Parser.depth(mut p: Parser, depth: u32) -> Result<(), SyntaxError> {
+    if depth > p.deepest {
+        p.deepest = depth
+    }
+    let limit = p.stack_budget / PARSE_FRAME_BYTES
+    if p.exhausted || depth > MAX_DEPTH || depth.to_u64() > limit {
+        return .Err(p.stack_exhausted())
     }
     .Ok(())
+}
+
+/// Starts measuring a new chain and returns the height recorded so far.
+priv fn Parser.take_chain(mut p: Parser) -> u32 {
+    let prev = p.chain
+    p.chain = 0
+    prev
+}
+
+/// Adds one link on top of the tallest chain recorded so far.
+priv fn Parser.grow_chain(mut p: Parser) -> Result<(), SyntaxError> {
+    if p.chain < std.u32.MAX {
+        p.chain += 1
+    }
+    if p.exhausted || p.chain.to_u64() > p.stack_budget / WALK_BYTES_PER_LEVEL {
+        return .Err(p.stack_exhausted())
+    }
+    .Ok(())
+}
+
+/// Upper bound on the height of the tree parsed so far.
+priv fn Parser.height(p: Parser) -> u32 {
+    if p.deepest > std.u32.MAX - p.chain {
+        std.u32.MAX
+    } else {
+        p.deepest + p.chain
+    }
 }
 
 priv fn Parser.mark(p: Parser) -> Mark {
@@ -2056,7 +2144,7 @@ priv fn Parser.parse_assign(mut p: Parser, depth: u32, allow_in: bool) -> Result
 
 priv fn Parser.parse_cond(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let r#test = p.parse_or(depth + 1, allow_in)?
+    let r#test = p.parse_or(depth, allow_in)?
     if !p.bump_if(.Question)? {
         return .Ok(r#test)
     }
@@ -2072,7 +2160,8 @@ priv fn Parser.parse_cond(mut p: Parser, depth: u32, allow_in: bool) -> Result<E
 
 priv fn Parser.parse_or(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_nullish(depth + 1, allow_in)?
+    let outer = p.take_chain()
+    let left = p.parse_nullish(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .OrOr { .Some(BinOp.Or) } else { .None }
         if op_opt is .None {
@@ -2081,10 +2170,11 @@ priv fn Parser.parse_or(mut p: Parser, depth: u32, allow_in: bool) -> Result<Exp
         let op = op_opt ?? BinOp.Or
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_nullish(depth + 1, allow_in)?
+        let right = p.parse_nullish(depth, allow_in)?
         if check_logical_mix(op, left, right) {
             return .Err(p.err("cannot mix '??' with '&&' or '||' without parentheses"))
         }
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2092,12 +2182,15 @@ priv fn Parser.parse_or(mut p: Parser, depth: u32, allow_in: bool) -> Result<Exp
         }
         left = combined
     }
+    if p.chain < outer {
+        p.chain = outer
+    }
     .Ok(left)
 }
 
 priv fn Parser.parse_nullish(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_and(depth + 1, allow_in)?
+    let left = p.parse_and(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .Qq { .Some(BinOp.Nullish) } else { .None }
         if op_opt is .None {
@@ -2106,10 +2199,11 @@ priv fn Parser.parse_nullish(mut p: Parser, depth: u32, allow_in: bool) -> Resul
         let op = op_opt ?? BinOp.Nullish
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_and(depth + 1, allow_in)?
+        let right = p.parse_and(depth, allow_in)?
         if check_logical_mix(op, left, right) {
             return .Err(p.err("cannot mix '??' with '&&' or '||' without parentheses"))
         }
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2122,7 +2216,7 @@ priv fn Parser.parse_nullish(mut p: Parser, depth: u32, allow_in: bool) -> Resul
 
 priv fn Parser.parse_and(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_bitor(depth + 1, allow_in)?
+    let left = p.parse_bitor(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .AndAnd { .Some(BinOp.And) } else { .None }
         if op_opt is .None {
@@ -2131,10 +2225,11 @@ priv fn Parser.parse_and(mut p: Parser, depth: u32, allow_in: bool) -> Result<Ex
         let op = op_opt ?? BinOp.And
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_bitor(depth + 1, allow_in)?
+        let right = p.parse_bitor(depth, allow_in)?
         if check_logical_mix(op, left, right) {
             return .Err(p.err("cannot mix '??' with '&&' or '||' without parentheses"))
         }
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2147,7 +2242,7 @@ priv fn Parser.parse_and(mut p: Parser, depth: u32, allow_in: bool) -> Result<Ex
 
 priv fn Parser.parse_bitor(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_bitxor(depth + 1, allow_in)?
+    let left = p.parse_bitxor(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .Pipe { .Some(BinOp.BitOr) } else { .None }
         if op_opt is .None {
@@ -2156,10 +2251,11 @@ priv fn Parser.parse_bitor(mut p: Parser, depth: u32, allow_in: bool) -> Result<
         let op = op_opt ?? BinOp.BitOr
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_bitxor(depth + 1, allow_in)?
+        let right = p.parse_bitxor(depth, allow_in)?
         if check_logical_mix(op, left, right) {
             return .Err(p.err("cannot mix '??' with '&&' or '||' without parentheses"))
         }
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2172,7 +2268,7 @@ priv fn Parser.parse_bitor(mut p: Parser, depth: u32, allow_in: bool) -> Result<
 
 priv fn Parser.parse_bitxor(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_bitand(depth + 1, allow_in)?
+    let left = p.parse_bitand(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .Caret { .Some(BinOp.BitXor) } else { .None }
         if op_opt is .None {
@@ -2181,10 +2277,11 @@ priv fn Parser.parse_bitxor(mut p: Parser, depth: u32, allow_in: bool) -> Result
         let op = op_opt ?? BinOp.BitXor
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_bitand(depth + 1, allow_in)?
+        let right = p.parse_bitand(depth, allow_in)?
         if check_logical_mix(op, left, right) {
             return .Err(p.err("cannot mix '??' with '&&' or '||' without parentheses"))
         }
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2197,7 +2294,7 @@ priv fn Parser.parse_bitxor(mut p: Parser, depth: u32, allow_in: bool) -> Result
 
 priv fn Parser.parse_bitand(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_eq(depth + 1, allow_in)?
+    let left = p.parse_eq(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .Amp { .Some(BinOp.BitAnd) } else { .None }
         if op_opt is .None {
@@ -2206,10 +2303,11 @@ priv fn Parser.parse_bitand(mut p: Parser, depth: u32, allow_in: bool) -> Result
         let op = op_opt ?? BinOp.BitAnd
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_eq(depth + 1, allow_in)?
+        let right = p.parse_eq(depth, allow_in)?
         if check_logical_mix(op, left, right) {
             return .Err(p.err("cannot mix '??' with '&&' or '||' without parentheses"))
         }
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2222,7 +2320,7 @@ priv fn Parser.parse_bitand(mut p: Parser, depth: u32, allow_in: bool) -> Result
 
 priv fn Parser.parse_eq(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_rel(depth + 1, allow_in)?
+    let left = p.parse_rel(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .EqEq {
             .Some(BinOp.Eq)
@@ -2241,7 +2339,8 @@ priv fn Parser.parse_eq(mut p: Parser, depth: u32, allow_in: bool) -> Result<Exp
         let op = op_opt ?? BinOp.Eq
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_rel(depth + 1, allow_in)?
+        let right = p.parse_rel(depth, allow_in)?
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2268,14 +2367,15 @@ priv fn Parser.parse_rel(mut p: Parser, depth: u32, allow_in: bool) -> Result<Ex
         }
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_shift(depth + 1, allow_in)?
+        let right = p.parse_shift(depth, allow_in)?
+        p.grow_chain()?
         Expr.Binary {
             op: BinOp.In,
             left: Box.new(Expr.PrivateName(priv_name)),
             right: Box.new(right),
         }
     } else {
-        p.parse_shift(depth + 1, allow_in)?
+        p.parse_shift(depth, allow_in)?
     }
     let out = left
     loop {
@@ -2300,7 +2400,8 @@ priv fn Parser.parse_rel(mut p: Parser, depth: u32, allow_in: bool) -> Result<Ex
         let op = op_opt ?? BinOp.Lt
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_shift(depth + 1, allow_in)?
+        let right = p.parse_shift(depth, allow_in)?
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(out),
@@ -2313,7 +2414,7 @@ priv fn Parser.parse_rel(mut p: Parser, depth: u32, allow_in: bool) -> Result<Ex
 
 priv fn Parser.parse_shift(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_add(depth + 1, allow_in)?
+    let left = p.parse_add(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .Shl {
             .Some(BinOp.Shl)
@@ -2330,7 +2431,8 @@ priv fn Parser.parse_shift(mut p: Parser, depth: u32, allow_in: bool) -> Result<
         let op = op_opt ?? BinOp.Shl
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_add(depth + 1, allow_in)?
+        let right = p.parse_add(depth, allow_in)?
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2343,7 +2445,7 @@ priv fn Parser.parse_shift(mut p: Parser, depth: u32, allow_in: bool) -> Result<
 
 priv fn Parser.parse_add(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_mul(depth + 1, allow_in)?
+    let left = p.parse_mul(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .Plus {
             .Some(BinOp.Add)
@@ -2358,7 +2460,8 @@ priv fn Parser.parse_add(mut p: Parser, depth: u32, allow_in: bool) -> Result<Ex
         let op = op_opt ?? BinOp.Add
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_mul(depth + 1, allow_in)?
+        let right = p.parse_mul(depth, allow_in)?
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2371,7 +2474,7 @@ priv fn Parser.parse_add(mut p: Parser, depth: u32, allow_in: bool) -> Result<Ex
 
 priv fn Parser.parse_mul(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_pow(depth + 1, allow_in)?
+    let left = p.parse_pow(depth, allow_in)?
     loop {
         let op_opt: Option<BinOp> = if p.cur.kind is .Star {
             .Some(BinOp.Mul)
@@ -2388,7 +2491,8 @@ priv fn Parser.parse_mul(mut p: Parser, depth: u32, allow_in: bool) -> Result<Ex
         let op = op_opt ?? BinOp.Mul
         p.allow_arrow = false
         p.advance()?
-        let right = p.parse_pow(depth + 1, allow_in)?
+        let right = p.parse_pow(depth, allow_in)?
+        p.grow_chain()?
         let combined = Expr.Binary {
             op,
             left: Box.new(left),
@@ -2401,7 +2505,7 @@ priv fn Parser.parse_mul(mut p: Parser, depth: u32, allow_in: bool) -> Result<Ex
 
 priv fn Parser.parse_pow(mut p: Parser, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
     p.depth(depth)?
-    let left = p.parse_unary(depth + 1)?
+    let left = p.parse_unary(depth)?
     if p.cur.kind is .StarStar {
         // ECMA-262 §13.8.1: the exponentiation grammar admits only an
         // UpdateExpression on the left — a unary `-x ** 2` / `delete x ** 2`
@@ -2580,6 +2684,7 @@ priv fn Parser.parse_postfix(
             p.advance()?
             if p.cur.kind is .LParen {
                 let arguments = p.parse_args(depth + 1)?
+                p.grow_chain()?
                 let call = Expr.Call {
                     callee: Box.new(expr),
                     arguments,
@@ -2592,6 +2697,7 @@ priv fn Parser.parse_postfix(
                 p.advance()?
                 let property = p.parse_expression(depth + 1, true)?
                 p.expect(.RBrack, "']'")?
+                p.grow_chain()?
                 let member = Expr.Member {
                     object: Box.new(expr),
                     property: Box.new(property),
@@ -2605,6 +2711,7 @@ priv fn Parser.parse_postfix(
             // SuperProperty is `super.IdentifierName` or `super[expr]`.
             // `super.#x` is not in the grammar (ECMA-262 §13.3.7).
             p.reject_super_private(expr, property)?
+            p.grow_chain()?
             let member = Expr.Member {
                 object: Box.new(expr),
                 property: Box.new(property),
@@ -2616,6 +2723,7 @@ priv fn Parser.parse_postfix(
             p.advance()?
             let property = p.property_name()?
             p.reject_super_private(expr, property)?
+            p.grow_chain()?
             let member = Expr.Member {
                 object: Box.new(expr),
                 property: Box.new(property),
@@ -2627,6 +2735,7 @@ priv fn Parser.parse_postfix(
             p.advance()?
             let property = p.parse_expression(depth + 1, true)?
             p.expect(.RBrack, "']'")?
+            p.grow_chain()?
             let member = Expr.Member {
                 object: Box.new(expr),
                 property: Box.new(property),
@@ -2639,6 +2748,7 @@ priv fn Parser.parse_postfix(
                 break
             }
             let arguments = p.parse_args(depth + 1)?
+            p.grow_chain()?
             let call = Expr.Call {
                 callee: Box.new(expr),
                 arguments,
@@ -2649,6 +2759,7 @@ priv fn Parser.parse_postfix(
             let op = if p.cur.kind is .Inc { UpdateOp.Inc } else { UpdateOp.Dec }
             p.advance()?
             p.check_simple_target(expr)?
+            p.grow_chain()?
             let update = Expr.Update {
                 op,
                 prefix: false,
@@ -2668,6 +2779,7 @@ priv fn Parser.parse_postfix(
             // member or call expression is a tagged-template call. No line
             // terminator restriction applies.
             let parts = p.parse_template_parts(depth + 1, cooked, raw, tail)?
+            p.grow_chain()?
             let tagged = Expr.TaggedTemplate {
                 tag: Box.new(expr),
                 parts,
@@ -4459,7 +4571,12 @@ priv fn Parser.parse_class_key(
 }
 
 priv fn Parser.parse_lhs(mut p: Parser, depth: u32) -> Result<Expr, SyntaxError> {
-    p.parse_unary(depth)
+    let outer = p.take_chain()
+    let expr = p.parse_unary(depth)?
+    if p.chain < outer {
+        p.chain = outer
+    }
+    .Ok(expr)
 }
 
 priv fn ps_is_hard_reserved_kind(kind: Tok) -> bool {
