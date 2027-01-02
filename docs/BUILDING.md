@@ -9,8 +9,8 @@ Rust build instructions separate.
 
 ## Requirements
 
-- **Blood 0.0.26** (pinned in [`../workspace.blood`](../workspace.blood) as
-  `toolchain: "0.0.26"`).
+- **Blood 0.0.30** (pinned in [`../workspace.blood`](../workspace.blood) as
+  `toolchain: "0.0.30"`).
 - A POSIX shell and macOS or Linux host. The primary recorded verification
   snapshot is from **macOS arm64** (Darwin) on the code tree at `0c69d1332`. The
   final GitHub Actions run `53320817079` passed all six check/test jobs:
@@ -34,23 +34,23 @@ Rust build instructions separate.
   the upstream Aux Engine repository's [`README.md`](https://github.com/robzilla1738/aux-engine/blob/main/README.md#verify-changes). They are
   not used by `blood check`, `blood test`, or `blood lint`.
 
-## Install and pin Blood 0.0.26
+## Install and pin Blood 0.0.30
 
 Install Blood following the instructions at <https://blood-lang.org>, then
-ensure the `0.0.26` toolchain is selected and on `PATH`:
+ensure the `0.0.30` toolchain is selected and on `PATH`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood toolchain install 0.0.26   # if not already installed
+blood toolchain install 0.0.30   # if not already installed
 blood toolchain list             # inspect installed toolchains
-blood toolchain default 0.0.26   # optional: make 0.0.26 the default
+blood toolchain default 0.0.30   # optional: make 0.0.30 the default
 blood --version
 ```
 
 The expected version line starts with:
 
 ```text
-blood 0.0.26
+blood 0.0.30
 ```
 
 The workspace manifest [`../workspace.blood`](../workspace.blood) pins the same
@@ -59,15 +59,15 @@ version for all package commands:
 ```text
 Workspace {
     members: ["crates/*", "devtools-ui", "xtask", "bindings", "fuzz", "cli"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
 }
 ```
 
-Use `blood toolchain use 0.0.26` inside the workspace if another toolchain is
+Use `blood toolchain use 0.0.30` inside the workspace if another toolchain is
 active. Upgrade only by updating the pin and re-running the full checks. Blood
 Engine release identity is tracked in
 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md): version **0.1.0** for every Blood
-package, built with Blood **0.0.26**.
+package, built with Blood **0.0.30**.
 
 ## Quick start
 
@@ -174,7 +174,7 @@ blood-engine/
     batches; see [`../fuzz/README.md`](../fuzz/README.md).
   - `xtask`: declares `entry: "xtask.main"`.
   - `cli`: declares `entry: "cli.headless.main"` and depends on
-    `ae-shell-headless`. Blood 0.0.26 rejects a non-root package's `main` as a
+    `ae-shell-headless`. Blood 0.0.30 rejects a non-root package's `main` as a
     binary entry when it carries `needs` (`ae-shell-headless` is a dependency of
     both `ae-shell` and `ae-testing`, so it cannot be a root entry package).
     `cli/headless.blood` is a thin root wrapper that calls the public
@@ -254,7 +254,7 @@ blood build ae.embed.ffi --emit cdylib --emit-header aux_engine.h -o libaux_engi
 blood build ae.embed.ffi --emit staticlib -o libaux_engine.a
 ```
 
-- **`ae.shell.headless.main` is not a buildable binary entry in Blood 0.0.26.**
+- **`ae.shell.headless.main` is not a buildable binary entry in Blood 0.0.30.**
   `ae-shell-headless` is a dependency of `ae-shell` and `ae-testing`, and a
   non-root package's `main` cannot carry `needs` as a binary entry; `blood build
   ae.shell.headless.main` fails with `service_wiring` ("a non-root package's
@@ -284,7 +284,7 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - **`blood: command not found`** — export `PATH="$HOME/.blood/bin:$PATH"` or add
   it to your shell profile.
 - **Wrong toolchain / manifest error** — run `blood --version` and
-  `blood toolchain list`; select 0.0.26 with `blood toolchain use 0.0.26`.
+  `blood toolchain list`; select 0.0.30 with `blood toolchain use 0.0.30`.
 - **Fixture-not-found test failures** — ensure the working directory is
   `blood-engine/`, not a parent directory.
 - **`blood lint` exits 1** — the workspace currently has 0 lint errors but
@@ -347,7 +347,7 @@ the Blood Engine verification runner and does not build Blood packages. Use
 - [STATUS.md](STATUS.md) — verification results and coverage.
 - [TESTING.md](TESTING.md) — testing workflow, fuzz commands, skips, fixtures,
   lint debt.
-- [CONVENTIONS.md](CONVENTIONS.md) — Blood 0.0.26 language and package idioms.
+- [CONVENTIONS.md](CONVENTIONS.md) — Blood 0.0.30 language and package idioms.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — engine structure and adaptations.
 - [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — release identity and checks.
 - [`../fuzz/README.md`](../fuzz/README.md) — fuzz target mapping.

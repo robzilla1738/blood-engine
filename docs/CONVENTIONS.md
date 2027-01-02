@@ -1,8 +1,8 @@
-# Blood 0.0.26 Conventions and Traps
+# Blood 0.0.30 Conventions and Traps
 
-This page collects the Blood 0.0.26 idioms and traps used throughout Blood
+This page collects the Blood 0.0.30 idioms and traps used throughout Blood
 Engine 0.1.0 (`blood-engine/`), plus the mapping decisions between Rust and
-Blood. Blood Engine pins Blood 0.0.26 in `workspace.blood`; the Rust workspace
+Blood. Blood Engine pins Blood 0.0.30 in `workspace.blood`; the Rust workspace
 in the upstream Aux Engine repository is the reference implementation and is not modified by
 Blood Engine changes. The installed
 toolchain's own guides are authoritative and worth reading before a port:
@@ -45,7 +45,7 @@ toolchain's own guides are authoritative and worth reading before a port:
 
 ## Language idioms and traps
 
-| Topic | Blood 0.0.26 rule | Evidence in this tree |
+| Topic | Blood 0.0.30 rule | Evidence in this tree |
 | --- | --- | --- |
 | Bindings | `let` is mutable; there is **no `let mut`** | Nearly every module builds a `let out: Vec<u8> = []` and mutates it |
 | Statements | One statement per line; omit `;`; only `//` and `///` comments (no `/* */`) | All `.blood` files; `///` must attach to the next definition |
@@ -70,7 +70,7 @@ toolchain's own guides are authoritative and worth reading before a port:
 | No `Rc`/`RefCell`/`Arc` in app code | Own values; `std.hot` generation-tagged boxes for shared mutable state; copyable index/handle tokens with callback accessors; explicit clones where a view cannot cross an API boundary | `RuntimeDomHost` + `DocumentRef`, storage `Partition` handle, style invalidation cells |
 | No `Drop` | No destructors. Close/release explicitly: `close(move fd)`, `defer close(move fd)`, `Root.release`, `GcHeap.close`, `Window.release`, `TempDir.close_quiet`; linear types must be consumed | `ae-ipc` channels, `ae-gc` roots, `ae-appkit.Window` |
 | Services | Side effects require `needs { ... }` (`std.sys.Fs`, `Net`, `Clock`, `Dns`, `Random`, `Threads`, `Env`, `Process`, `Unix`, `Stdio`, `Host`, plus `std.Unsafe` for raw pointer ops). Tests/roots wire `provide { std.sys.Host } { ... }` / `provide { std.sys.MemFs }`; render entry points needing bounded worker-thread prefetch require `std.sys.Threads` and callers provide `std.sys.Threads.Live`. Pure traits cannot declare services; wrap service-using work in free functions or layers | `ae-shell-headless` file stylesheets use `collect_stylesheets_file`; `ae-kernel.KernelSandbox.Live`/`.InProcess` |
-| Entry points | `pub fn main() -> u8` returns process exit status; `std.os.args()` excludes `argv[0]`; `@target(os: "macos")` on OS-specific externs/items. A non-root package's `main` with `needs` cannot be a binary entry in Blood 0.0.26; put `entry` on a root package that calls a public helper | `xtask/main.blood`, `cli/headless.blood` (`cli.headless.main` wraps `ae.shell.headless.run(args)`), `crates/ae-shell/main.blood` (`entry: "ae.shell.main"`) |
+| Entry points | `pub fn main() -> u8` returns process exit status; `std.os.args()` excludes `argv[0]`; `@target(os: "macos")` on OS-specific externs/items. A non-root package's `main` with `needs` cannot be a binary entry in Blood 0.0.30; put `entry` on a root package that calls a public helper | `xtask/main.blood`, `cli/headless.blood` (`cli.headless.main` wraps `ae.shell.headless.run(args)`), `crates/ae-shell/main.blood` (`entry: "ae.shell.main"`) |
 | No panics / no `catch_unwind` | Decoders and parsers are total and return structured errors; no `todo!`, `unimplemented!`, or `dbg!`; no unwinding | `ae-testing.ipc_fuzz` classifies structured errors as `Rejected` |
 | Collections | `Vec<T>`, `Map<K, V>`, `Set<T>`; Rust `BTreeMap`/`BTreeSet` insertion-order differences are handled by sorting keys explicitly where observable (`ae-specgen` `sorted_key_map`) | `ae-specgen`, `ae-testing` |
 | Time and parallel | `Instant`/`Duration` → `std.perf.now_ns()` / `std.time.Duration`; no OS thread pools/scopes in test runners — deterministic input-order runners (`available_parallelism` defaults to 1). Bounded headless prefetch is the exception: it uses dedicated worker threads through an explicit `std.sys.Threads.Live` service and merges results deterministically into the page cache | `ae-testing` runners; `ae-shell-headless` worker-bucket prefetch; timing tests are `@skip` |

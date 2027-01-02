@@ -2,7 +2,7 @@
 
 > **Experimental, pre-alpha software — not for production use.**
 > Blood Engine 0.1.0 is a research port of Aux Engine to the pre-alpha Blood
-> 0.0.26 language. Use controlled test pages and inputs in an isolated
+> 0.0.30 language. Use controlled test pages and inputs in an isolated
 > development environment. Do not expose it to untrusted web content, use it
 > with sensitive accounts or credentials, or rely on it for confidentiality,
 > integrity, or isolation guarantees.
@@ -509,7 +509,7 @@ Follow the Rust reference [security policy](https://github.com/robzilla1738/aux-
   [the maintainer's profile](https://github.com/robzilla1738). If no private
   channel is available, request one in an issue without disclosing details.
 - Include the affected revision (Blood Engine commit, release **0.1.0**, Blood
-  toolchain version **0.0.26**, OS/architecture), expected versus actual
+  toolchain version **0.0.30**, OS/architecture), expected versus actual
   behavior, impact, and a minimal reproduction with credentials and personal
   data removed.
 - There are no supported release branches; development targets `main`.

@@ -1,9 +1,9 @@
 # Porting Guide
 
 This guide describes how the Rust reference crates were ported into Blood
-Engine 0.1.0 (under `blood-engine/`, pinned to Blood 0.0.26) and how to
+Engine 0.1.0 (under `blood-engine/`, pinned to Blood 0.0.30) and how to
 continue a partial crate or fix a gap. Read [CONVENTIONS.md](CONVENTIONS.md)
-first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
+first for Blood 0.0.30 idioms and FFI rules, and use the installed toolchain's
 `blood guide` topics as the language reference.
 
 ## Ground rules
@@ -103,7 +103,7 @@ first for Blood 0.0.26 idioms and FFI rules, and use the installed toolchain's
   `allow_ffi: true` grants and `provide { ae.gpu.MetalFfi, ae.gpu.VulkanFfi }`
   roots in sync when
   adding a caller, and treat `software.blood` as a helper module only rather
-  than a silent fallback. `cli` exists as a root package because Blood 0.0.26
+  than a silent fallback. `cli` exists as a root package because Blood 0.0.30
   rejects a non-root `main` carrying `needs` as a binary entry; keep
   `ae-shell-headless`'s CLI entry reachable through `cli.headless.main`.
 

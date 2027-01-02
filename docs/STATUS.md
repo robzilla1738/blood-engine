@@ -1,7 +1,7 @@
 # Status
 
 This page records the current state of **Blood Engine 0.1.0** (`blood-engine/`),
-the standalone Blood 0.0.26 edition of Aux Engine. **Parity target: Aux
+the standalone Blood 0.0.30 edition of Aux Engine. **Parity target: Aux
 Engine commit `80d9660b` (Dec 24, 2026).** The port started from the Dec 14
 commit `47e5ce48`; 730 upstream commits followed. The T149–T243 parity wave
 and wave-2 gap closures (T245–T278) merged on current main cover a substantial
@@ -154,7 +154,7 @@ or erases reference-scope limits.
 
 Several have honest limits that do not reduce port scope but matter for users:
 
-- **`ae-js-vm` (partial, 308 tests):** arena interpreter with `JsValue`/`Vec`
+- **`ae-js-vm` (partial, 320 tests):** arena interpreter with `JsValue`/`Vec`
   arenas, WebAssembly JS API, broad WebCrypto, Intl/Temporal subset, modules/
   source-phase/ShadowRealm, Worker/WebSocket interfaces, streams/fetch objects,
   DOM platform with XPath/XSLTProcessor/HTML extras/IndexedDB JS, mark-and-sweep
@@ -181,7 +181,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   full tier0 Test262 corpus result recorded (42,427/52,336 passed, 9,908
   failed, 1 harness error, 0 timeout/crash; selected 9-suite `--gc-stress`
   1,328/1,328; full tier1–3 unmeasured)).
-- **`ae-net` (503 tests):** clean-room TLS 1.3/X.509/OCSP/CRL, protected QUIC,
+- **`ae-net` (525 tests):** clean-room TLS 1.3/X.509/OCSP/CRL, protected QUIC,
   HTTP/3/QPACK, DoH/DoT/DoQ, proxies, HTTP/2 pool, polled NetworkService,
   NET-08 privacy/cache/cookies/206, NET-12 typed cert errors/CT/CRLite/session
   store/ECH/client certs, T203 two-tier disk cache/LRU/SWR/cookie
@@ -202,7 +202,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   caller-pumped/synchronous resolver worker; logical-only H2 transport sharing;
   per-request TLS override not applied to resolver TLS config; no autonomous
   background SWR thread; all tests loopback.
-- **`ae-gpu` (56 tests: 55 macOS-runnable + 1 Linux-only):** portable `Device`
+- **`ae-gpu` (66 tests, incl. 1 Linux-only):** portable `Device`
   routes Metal to native macOS arm64 (`metal_bridge.c` 2,462 lines) and Vulkan
   to native Linux 1.3 (`vulkan_bridge.c` 2,302 lines) with no silent software
   fallback; T188 adds live macOS IOSurface shared surfaces and `MTLSharedEvent`
@@ -237,7 +237,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   budget, phase trace). Only the manual golden helper is skipped; remaining
   limits are the synchronous polled fetch host, SVG text/textPath legacy path,
   and SMIL root box animation.
-- **`ae-codec` (109 tests), `ae-text` (258 tests), `ae-pdf` (64 tests):** see
+- **`ae-codec` (145 tests), `ae-text` (261 tests), `ae-pdf` (90 tests):** see
   the clean-room summary and [PARITY.md](PARITY.md#clean-room-code-data-and-codecs).
   `ae-codec` includes full RFC 7932 Brotli (T210, wired to HTTP br/WOFF2 in
   T228), BMP/ICO/CMYK JPEG/gain maps/scaling/unified animation; `ae-text`
@@ -249,8 +249,9 @@ Several have honest limits that do not reduce port scope but matter for users:
   modes, soft masks, Separation/DeviceN/Lab, function 0/4 shadings,
   ShadingType1, patterns with text mode 3/widths, Type0 widths/UseCMap,
   ICCBased/Indexed bases, softmask TR/BC/G/Matte, DCT Decode, T.6 uncompressed,
-  and Type1 encodings. Remaining limits: PDF encryption/linearization/JPX/
-  JBIG2/full CFF-CID/remote fetch; AVIF/JXL/JBIG2 payloads; IFD1 Exif;
+  and Type1 encodings; pure-Blood AVIF/AV1, JPEG XL, JPXDecode, JBIG2Decode,
+  and PDF R2–R6 encryption have landed. Remaining limits: PDF linearization/
+  full CFF-CID/remote fetch; IFD1 Exif;
   arithmetic/hierarchical JPEG; some COLRv1/bitmap formats; AAT/SVG-in-OT
   fonts; curated dictionaries; deterministic CFF random; `shape_text*` default
   `ppem = 0`; Unicode 17 regex tables.
