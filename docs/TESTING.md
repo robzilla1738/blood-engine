@@ -58,7 +58,7 @@ $ blood test fuzz --fuzz 8   # abridged
 ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":2719,"errors":0,"warnings":217,"advice":2502,...}
+{"schema_version":1,"count":2874,"errors":0,"warnings":243,"advice":2631,...}
 (exit status 1 because warnings/advice exist)
 ```
 
@@ -306,46 +306,47 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint --json` currently reports **0 errors** and **2,719 findings**:
-217 warnings and 2,502 advice entries on current main at this snapshot
-(through `028245b1b`). Exit status is 1 because findings exist. This is
-measurable debt from the parity waves; check/test remain green and no lint
-config disables were added.
+`blood lint --json` currently reports **0 errors** and **2,874 findings**:
+243 warnings and 2,631 advice entries on current main at this snapshot.
+Exit status is 1 because findings exist. This is measurable debt from the
+parity waves; check/test remain green and no lint config disables were added.
 
 | Rule | Severity | Count | Notes |
 | --- | --- | ---: | --- |
-| `needless_clone` | advice (1 warning) | 2,198 | Value-semantics clones in ports |
-| `unwired_export` | warning | 133 | Public test/fuzz/harness/CLI exports |
-| `unmarked_copy` | advice | 79 | Public copyable API shape |
-| `shadowed_param` | advice | 79 | Nested parameter names |
-| `bool_param_flag` | advice | 39 | Public bool-parameter API shape |
-| `unused_needs` | advice | 34 | Service rows |
-| `clone_in_loop` | warning | 34 | Mechanical clone cleanup |
+| `needless_clone` | advice (1 warning) | 2,298 | Value-semantics clones in ports |
+| `unwired_export` | warning | 137 | Public test/fuzz/harness/CLI exports |
+| `shadowed_param` | advice | 96 | Nested parameter names |
+| `unmarked_copy` | advice | 80 | Public copyable API shape |
+| `clone_in_loop` | warning | 47 | Mechanical clone cleanup |
+| `bool_param_flag` | advice | 40 | Public bool-parameter API shape |
+| `unused_needs` | advice | 38 | Service rows |
 | `manual_for_else` | advice | 27 | Loop/else style |
 | `redundant_self_copy` | warning | 25 | Mechanical self-copy |
 | `large_copy_struct` | advice | 17 | Public API shape |
 | `sleep_in_test` | warning | 15 | Test timing hygiene |
-| `swappable_str_params` | advice | 8 | Public API shape |
+| `unused_fails` | advice | 11 | Failure sets |
+| `swappable_str_params` | advice | 9 | Public API shape |
+| `unused_local` | warning | 7 | Dead local bindings |
 | `clone_then_clear` | advice | 6 | Mechanical clone cleanup |
-| `unused_fails` | advice | 6 | Failure sets |
 | `silent_catch` | warning | 6 | Catch handling |
+| `empty_catch_swallow` | warning | 4 | Catch handling |
 | `while_push_grow` | advice | 4 | Mechanical loop cleanup |
-| `empty_catch_swallow` | warning | 3 | Catch handling |
 | `redundant_overflow_wrap` | advice | 2 | Wrapping arithmetic annotation |
+| `conditional_assert` | warning | 1 | Test assertion shape |
+| `map_double_probe` | advice | 1 | Logic simplification |
 | `needless_get_cloned` | advice | 1 | Mechanical clone cleanup |
 | `silent_try_discard` | advice | 1 | Failure handling |
 | `reverse_pop_drain` | advice | 1 | Mechanical loop cleanup |
-| `reverse_pop_drain` | advice | 1 | Mechanical loop cleanup |
 
-By tier: correctness 153, style 269, perf 2,233. By package: `ae-shell` 626,
-`ae-page` 322, `ae-testing` 248, `ae-js-vm` 189, `ae-storage` 181, `fuzz` 146,
-`ae-layout` 143, `ae-style` 137, `ae-paint` 100, `ae-ipc-schema` 85, `ae-embed`
-82, `ae-text` 80, `ae-shell-headless` 70, `ae-css` 62, `ae-kernel` 52,
-`ae-runtime` 20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14, `ae-renderer` 13,
-`ae-codegen` 12, `ae-ipc` 10, `ae-appkit` 6, `ae-render-tree` 6, `ae-raster` 3,
-2 each in `ae-a11y`, `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, and
-single findings in `ae-dom`, `ae-js-syntax`, `ae-wasm`. `ae-pdf` and many
-others are at 0.
+By tier: correctness 171, style 301, perf 2,402. By package: `ae-shell` 679,
+`ae-page` 317, `ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181,
+`ae-layout` 149, `fuzz` 146, `ae-style` 137, `ae-paint` 100, `ae-embed` 94,
+`ae-shell-headless` 90, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 62,
+`ae-kernel` 52, `ae-runtime` 20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
+`ae-renderer` 13, `ae-codegen` 12, `ae-ipc` 10, `ae-js-syntax` 9,
+`ae-render-tree` 8, `ae-appkit` 6, `ae-raster` 3, 2 each in `ae-a11y`,
+`ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, and single findings in
+`ae-dom`, `ae-embed-ffi`, `ae-wasm`. `ae-pdf` and many others are at 0.
 
 Notes:
 

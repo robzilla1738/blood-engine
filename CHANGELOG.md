@@ -428,10 +428,10 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   100/100 passing (latest recorded T152/T187; not rerun for T237/T243). Full
   records, caveats, and evidence paths are in
   [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md).
-- **Lint debt:** `blood lint --json` reports 0 errors and 2,719 findings (217
-  warnings, 2,502 advice; exit 1). Dominant rules: `needless_clone` 2,198
-  (plus 1 warning), `unwired_export` 133, `unmarked_copy` 79, `shadowed_param`
-  79, `bool_param_flag` 39. No lint config disables were added. See
+- **Lint debt:** `blood lint --json` reports 0 errors and 2,874 findings (243
+  warnings, 2,631 advice; exit 1). Dominant rules: `needless_clone` 2,298
+  (1 warning + 2,297 advice), `unwired_export` 137, `shadowed_param` 96,
+  `unmarked_copy` 80, `clone_in_loop` 47. No lint config disables were added. See
   [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ### Verification
@@ -451,7 +451,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - `blood test fuzz --fuzz 8` — picked=88 executed=88 passed=88 failed=0
   skipped=174 refused=0 — 88 seeded targets × 8 cases; 174 non-seeded tests
   skipped in fuzz mode.
-- `blood lint --json` — `count=2719 errors=0 warnings=217 advice=2502` (exit
+- `blood lint --json` — `count=2874 errors=0 warnings=243 advice=2631` (exit
   1; findings documented in [docs/TESTING.md](docs/TESTING.md#lint-status)).
 - `blood run xtask -- status` — status audit passed: 0 violations (workspace
   membership, relative links, package-attached numeric claims).
@@ -520,7 +520,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 - Opt-in Linux seccomp/Landlock bridge was live-probed on native aarch64 Docker
   (seccomp `EPERM`, Landlock apply); x86_64 seccomp only under qemu emulation;
   default Linux sandbox enforcement remains `PR_SET_NO_NEW_PRIVS` only.
-- Lint debt remains at 2,719 findings (0 errors; 217 warnings, 2,502 advice)
+- Lint debt remains at 2,874 findings (0 errors; 243 warnings, 2,631 advice)
   after the parity waves, deferred for focused cleanup.
 
 ### See also

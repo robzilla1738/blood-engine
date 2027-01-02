@@ -24,7 +24,7 @@ these checks.
 | `blood check` | `ok: check` (whole workspace) |
 | `blood test --timeout 240` | `ok listed=0 picked=6542 executed=6541 passed=6542 failed=0 skipped=8 refused=0 cached=1` (current tree at `c855b60b2`) |
 | `blood test fuzz --fuzz 8` | `ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0` — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
-| `blood lint --json` | Exit 1 because findings exist: `count=2719 errors=0 warnings=217 advice=2502` |
+| `blood lint --json` | Exit 1 because findings exist: `count=2874 errors=0 warnings=243 advice=2631` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (workspace membership, relative links, package-attached numeric claims) |
 | Markdown link/anchor checker | 0 broken relative links/anchors over `README.md`, `CHANGELOG.md`, `docs/*.md`, `fuzz/README.md` |
 
@@ -92,25 +92,27 @@ relative-specificity skip, and `ae-gpu` for the Linux-only Vulkan test.
 
 ### Lint status
 
-`blood lint --json` reports **0 errors** and **2,719 findings** (217 warnings,
-2,502 advice; correctness 158, style 272, perf 2,289) on current main at this
-snapshot. Exit status is 1 because findings exist. `unwired_export` (133
+`blood lint --json` reports **0 errors** and **2,874 findings** (243 warnings,
+2,631 advice; correctness 171, style 301, perf 2,402) on current main at this
+snapshot. Exit status is 1 because findings exist. `unwired_export` (137
 warnings) covers public test/fuzz/harness exports and public CLI wrappers; the
-large mechanical advice groups are `needless_clone` (2,198 advice plus 1
-warning), `unmarked_copy` (79), `shadowed_param` (79), `bool_param_flag` (39),
-`unused_needs` (34), `manual_for_else` (27), `large_copy_struct` (17),
-`swappable_str_params` (8), `clone_then_clear` (6), `unused_fails` (6),
-`while_push_grow` (4), `redundant_overflow_wrap` (2), `needless_get_cloned`
-(1), `silent_try_discard` (1), `reverse_pop_drain` (1); warnings also include
-`clone_in_loop` (34), `redundant_self_copy` (25), `sleep_in_test` (15),
-`silent_catch` (6), `empty_catch_swallow` (3). Per package: `ae-shell` 237,
-`ae-page` 128, `ae-testing` 390, `ae-js-vm` 302, `ae-storage` 93, `fuzz` 146,
-`ae-layout` 574, `ae-style` 337, `ae-paint` 165, `ae-ipc-schema` 58, `ae-embed`
-82, `ae-text` 258, `ae-shell-headless` 315, `ae-css` 336, `ae-kernel` 48,
-`ae-runtime` 258, `ae-specgen` 9, `ae-net` 503, `ae-jit` 273, `ae-renderer` 28,
-`ae-codegen` 61, `ae-ipc` 37, `ae-appkit` 21, `ae-render-tree` 35, `ae-raster` 91,
-2 each in `ae-a11y`, `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, and 1
-each in `ae-dom`, `ae-embed-ffi`, `ae-js-syntax`, `ae-wasm`. Lint debt is
+large mechanical advice groups are `needless_clone` (2,297 advice plus 1
+warning), `shadowed_param` (96), `unmarked_copy` (80), `clone_in_loop` (47
+warnings), `bool_param_flag` (40), `unused_needs` (38), `manual_for_else`
+(27), `redundant_self_copy` (25 warnings), `large_copy_struct` (17),
+`sleep_in_test` (15 warnings), `unused_fails` (11), `swappable_str_params`
+(9), `unused_local` (7 warnings), `clone_then_clear` (6), `silent_catch` (6
+warnings), `empty_catch_swallow` (4 warnings), `while_push_grow` (4),
+`redundant_overflow_wrap` (2), `conditional_assert` (1 warning),
+`map_double_probe` (1), `needless_get_cloned` (1), `silent_try_discard` (1),
+and `reverse_pop_drain` (1). Per package: `ae-shell` 679, `ae-page` 317,
+`ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181, `ae-layout` 149, `fuzz`
+146, `ae-style` 137, `ae-paint` 100, `ae-embed` 94, `ae-shell-headless` 90,
+`ae-ipc-schema` 85, `ae-text` 80, `ae-css` 62, `ae-kernel` 52, `ae-runtime`
+20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14, `ae-renderer` 13, `ae-codegen`
+12, `ae-ipc` 10, `ae-js-syntax` 9, `ae-render-tree` 8, `ae-appkit` 6,
+`ae-raster` 3, and 2 each in `ae-a11y`, `ae-extensions`, `ae-js-bytecode`,
+`ae-sandbox`, plus 1 each in `ae-dom`, `ae-embed-ffi`, `ae-wasm`. Lint debt is
 documented, not blocking check/test. See [TESTING.md](TESTING.md#lint-status).
 
 ## Coverage

@@ -50,8 +50,8 @@ package `PORT_STATUS.md`.
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
     failed=0 skipped=174 refused=0`)
-  - `blood lint --json` — 0 errors, **2,719 findings** (217 warnings,
-    2,502 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
+  - `blood lint --json` — 0 errors, **2,874 findings** (243 warnings,
+    2,631 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
     `shadowed_param`/`unmarked_copy` and intentional `unwired_export`/test
     debt; see [docs/TESTING.md](docs/TESTING.md#lint-status))
   - `blood run xtask -- status` — 0 violations
@@ -511,24 +511,25 @@ gaps are:
   seed directories; `blood test fuzz --fuzz 8` runs the 88 seeded targets for 8
   cases each and skips 174 non-seeded tests. It is a parity tool, not a
   libFuzzer replacement. See [`fuzz/README.md`](fuzz/README.md).
-- **Lint debt.** `blood lint --json` reports **0 errors** and **2,719 findings**
-  (217 warnings, 2,502 advice; exit 1) on current main at this snapshot.
-  Dominant rules: `needless_clone` 2,154 (1 warning + 2,153 advice),
-  `unwired_export` 132, `unmarked_copy` 79, `shadowed_param` 78,
-  `bool_param_flag` 39, `unused_needs` 34, `manual_for_else` 26,
-  `clone_in_loop` 25, `redundant_self_copy` 23, `large_copy_struct` 17,
-  `sleep_in_test` 15, `swappable_str_params` 8, `clone_then_clear` 6,
-  `unused_fails` 5, `while_push_grow` 4, `silent_catch` 4,
-  `redundant_overflow_wrap` 2, `empty_catch_swallow` 2,
-  `needless_get_cloned` 1, `reverse_pop_drain` 1. Per package: `ae-shell` 626,
-  `ae-page` 322, `ae-testing` 248, `ae-js-vm` 189, `ae-storage` 181, `fuzz`
-  146, `ae-layout` 143, `ae-style` 137, `ae-paint` 100, `ae-ipc-schema` 85,
-  `ae-embed` 82, `ae-text` 80, `ae-shell-headless` 70, `ae-css` 62,
+- **Lint debt.** `blood lint --json` reports **0 errors** and **2,874 findings**
+  (243 warnings, 2,631 advice; exit 1) on current main at this snapshot.
+  Dominant rules: `needless_clone` 2,298 (1 warning + 2,297 advice),
+  `unwired_export` 137, `shadowed_param` 96, `unmarked_copy` 80,
+  `clone_in_loop` 47, `bool_param_flag` 40, `unused_needs` 38,
+  `manual_for_else` 27, `redundant_self_copy` 25, `large_copy_struct` 17,
+  `sleep_in_test` 15, `unused_fails` 11, `swappable_str_params` 9,
+  `unused_local` 7, `clone_then_clear` 6, `silent_catch` 6,
+  `empty_catch_swallow` 4, `while_push_grow` 4, `redundant_overflow_wrap` 2,
+  `conditional_assert` 1, `map_double_probe` 1, `needless_get_cloned` 1,
+  `silent_try_discard` 1, `reverse_pop_drain` 1. Per package: `ae-shell` 679,
+  `ae-page` 317, `ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181,
+  `ae-layout` 149, `fuzz` 146, `ae-style` 137, `ae-paint` 100, `ae-embed` 94,
+  `ae-shell-headless` 90, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 62,
   `ae-kernel` 52, `ae-runtime` 20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
-  `ae-renderer` 13, `ae-codegen` 12, `ae-ipc` 10, `ae-appkit` 6,
-  `ae-render-tree` 6, `ae-raster` 3, and 2 each in `ae-a11y`,
-  `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, plus 1 each in `ae-dom`,
-  `ae-js-syntax`, `ae-wasm`. See
+  `ae-renderer` 13, `ae-codegen` 12, `ae-ipc` 10, `ae-js-syntax` 9,
+  `ae-render-tree` 8, `ae-appkit` 6, `ae-raster` 3, and 2 each in
+  `ae-a11y`, `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, plus 1 each in
+  `ae-dom`, `ae-embed-ffi`, `ae-wasm`. See
   [docs/TESTING.md](docs/TESTING.md#lint-status).
 
 ## License
