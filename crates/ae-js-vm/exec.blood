@@ -188,14 +188,37 @@ pub struct JsProperty {
     pub accessor: bool
 }
 
+/// A slice of a shared growable UTF-8 concatenation buffer.
+@derive(Copy)
+pub struct LazyString {
+    pub buf_id: u32
+    pub byte_len: u64
+    pub utf16_len: u64
+}
+
+/// Caller context inherited by direct `eval` (ECMA-262 §19.2.1.1).
+pub struct EvalContext {
+    pub in_function: bool
+    pub allow_super_property: bool
+    pub allow_super_call: bool
+    pub no_arguments: bool
+    pub private_names: Vec<(str, str)>
+    pub this_val: JsValue
+    pub new_target: JsValue
+    pub callee: JsValue
+    pub constructing: bool
+}
+
 /// A JavaScript object in the realm arena.
 pub struct JsObject {
     pub kind: u8
     pub proto: Option<u32>
     pub props: Map<str, JsProperty>
     pub elements: Vec<JsValue>
-    /// Explicit sparse array length (0 = dense, length is `elements.len()`).
+    /// Explicit sparse array length (0 = dense, length is `elements.len() - array_head`).
     pub array_length: u32
+    /// Leading consumed offset for O(1) amortized `Array.prototype.shift`.
+    pub array_head: u64
     pub func_id: u32
     pub env_id: u32
     pub native_id: u32
@@ -441,6 +464,26 @@ pub struct Interp {
     pub reused_objects_total: u64
     /// String allocations that reused a swept slot.
     pub reused_strings_total: u64
+    /// Compiled RegExp cache reused across `exec`/`test` calls.
+    pub regex_cache: RegexCache
+    /// Single-entry cached UTF-16 units for the last string passed to `RegExp.exec`.
+    pub regex_text_sid: u32
+    pub regex_text_has_val: bool
+    pub regex_text_units: Vec<u16>
+    /// Flat O(1) hash indices for Map/WeakMap and Set/WeakSet keyed by `id:gen:canonical_key`.
+    pub collection_map_index: Map<str, u64>
+    pub collection_set_index: Map<str, u64>
+    pub collection_gen: Map<u32, u64>
+    /// Exact UTF-16 units for strings containing unpaired surrogates (no PUA sentinel collision).
+    pub string_units: Map<u32, Vec<u16>>
+    pub surrogate_ids: Map<str, u32>
+    /// Lazy concatenation slices backed by growable UTF-8 buffers.
+    pub lazy_strings: Map<u32, LazyString>
+    pub string_bufs: Vec<Vec<u8>>
+    pub free_string_bufs: Vec<u32>
+    /// Active direct `eval` lexical capability stack.
+    pub eval_ctx_stack: Vec<EvalContext>
+    pub last_eval_this: JsValue
 }
 
 /// One suspended generator frame (ECMA-262 §27.3, §27.6).
@@ -704,6 +747,20 @@ pub fn Interp.new() -> Result<Interp, VmError> {
         freed_strings_total: 0
         reused_objects_total: 0
         reused_strings_total: 0
+        regex_cache: RegexCache.new()
+        regex_text_sid: 0
+        regex_text_has_val: false
+        regex_text_units: Vec.new<u16>()
+        collection_map_index: Map.new<str, u64>()
+        collection_set_index: Map.new<str, u64>()
+        collection_gen: Map.new<u32, u64>()
+        string_units: Map.new<u32, Vec<u16>>()
+        surrogate_ids: Map.new<str, u32>()
+        lazy_strings: Map.new<u32, LazyString>()
+        string_bufs: Vec.new<Vec<u8>>()
+        free_string_bufs: Vec.new<u32>()
+        eval_ctx_stack: Vec.new<EvalContext>()
+        last_eval_this: .Undefined
     }
     let global_env = vm.alloc_env(.None)
     vm.global_env = global_env
@@ -814,6 +871,7 @@ pub fn Interp.alloc_object(mut vm: Interp, kind: u8, proto: Option<u32>) -> u32 
             props: Map.new<str, JsProperty>()
             elements: Vec.new<JsValue>()
             array_length: 0
+            array_head: 0
             func_id: 0
             env_id: 0
             native_id: 0
@@ -841,6 +899,7 @@ pub fn Interp.alloc_object(mut vm: Interp, kind: u8, proto: Option<u32>) -> u32 
         props: Map.new<str, JsProperty>()
         elements: Vec.new<JsValue>()
         array_length: 0
+        array_head: 0
         func_id: 0
         env_id: 0
         native_id: 0
@@ -1008,14 +1067,12 @@ pub fn Interp.iterator_symbol(mut vm: Interp) -> JsValue {
 /// invalid UTF-8 bytes.
 pub const SURROGATE_SENTINEL_BASE: u32 = 983040
 
-/// Returns the UTF-16 code units of an arena JavaScript string.
+/// Returns the UTF-16 code units of an arena JavaScript string (no PUA sentinel mapping).
 pub fn js_units(text: str) -> Vec<u16> {
     let out: Vec<u16> = []
     for c in text.chars() {
         let cp: u32 = c
-        if cp >= SURROGATE_SENTINEL_BASE && cp <= SURROGATE_SENTINEL_BASE + 2047 {
-            out.push((0xD800 + (cp - SURROGATE_SENTINEL_BASE)).to_u16())
-        } else if cp > 0xFFFF {
+        if cp > 0xFFFF {
             let v = cp - 0x10000
             out.push((0xD800 + v / 1024).to_u16())
             out.push((0xDC00 + v % 1024).to_u16())
@@ -1026,8 +1083,30 @@ pub fn js_units(text: str) -> Vec<u16> {
     out
 }
 
-/// Builds an arena JavaScript string from UTF-16 code units, combining valid
-/// surrogate pairs and encoding unpaired surrogates as sentinel scalars.
+/// Checks whether a UTF-16 code unit sequence contains an unpaired surrogate.
+pub fn units_has_lone_surrogate(units: [u16]) -> bool {
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 < units.len() {
+                let low = units[i + 1]
+                if low >= 0xDC00 && low <= 0xDFFF {
+                    i += 2
+                    continue
+                }
+            }
+            return true
+        }
+        if u >= 0xDC00 && u <= 0xDFFF {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Builds a UTF-8 `str` from UTF-16 code units (replacing any unpaired surrogate with U+FFFD).
 pub fn js_from_units(units: [u16]) -> str {
     let text = ""
     let i: u64 = 0
@@ -1043,8 +1122,7 @@ pub fn js_from_units(units: [u16]) -> str {
             }
         }
         if unit >= 0xD800 && unit <= 0xDFFF {
-            let cp: u32 = SURROGATE_SENTINEL_BASE + (unit.to_u32() - 0xD800)
-            std.text.push_scalar(mut text, cp)
+            std.text.push_scalar(mut text, 0xFFFD)
         } else {
             std.text.push_scalar(mut text, unit.to_u32())
         }
@@ -1053,15 +1131,282 @@ pub fn js_from_units(units: [u16]) -> str {
     text
 }
 
-pub fn Interp.intern_units(mut vm: Interp, units: Vec<u16>) -> u32 {
-    let text = js_from_units(units)
-    vm.intern_string(text)
+priv fn surrogate_units_key(units: [u16]) -> str {
+    let key = ""
+    for i in 0..units.len() {
+        if i > 0 { key.push(",") }
+        std.text.push_u64(mut key, units[i].to_u64())
+    }
+    key
 }
+
+/// Allocates a raw string slot without inserting into `string_ids`.
+priv fn Interp.alloc_raw_string(mut vm: Interp, text: str) -> u32 {
+    if vm.free_strings.len() > 0 {
+        let last = vm.free_strings.len() - 1
+        let id = vm.free_strings[last]
+        vm.free_strings.truncate(last)
+        vm.strings[id.to_u64()] = text.clone()
+        vm.string_live[id.to_u64()] = 1
+        vm.reused_strings_total = std.u64.saturating_add(vm.reused_strings_total, 1)
+        vm.note_gc_allocation()
+        return id
+    }
+    let id = vm.strings.len().to_u32()
+    vm.strings.push(text.clone())
+    vm.string_live.push(1)
+    vm.note_gc_allocation()
+    id
+}
+
+/// Interns exact UTF-16 code units, preserving unpaired surrogates out-of-band
+/// so plane-15 PUA scalars (U+F0000..=U+F07FF) never collide with surrogates.
+pub fn Interp.intern_units_exact(mut vm: Interp, units: Vec<u16>) -> u32 {
+    if !units_has_lone_surrogate(units) {
+        return vm.intern_string(js_from_units(units))
+    }
+    let key = surrogate_units_key(units)
+    if vm.surrogate_ids.lookup(key.clone()) is .Some(id) {
+        return id
+    }
+    let display = js_from_units(units)
+    let id = vm.alloc_raw_string(display)
+    vm.string_units.insert(id, units.clone())
+    vm.surrogate_ids.insert(key, id)
+    id
+}
+
+pub fn Interp.intern_units(mut vm: Interp, units: Vec<u16>) -> u32 {
+    vm.intern_units_exact(units)
+}
+
+/// Counts UTF-16 code units in a UTF-8 `str` without allocating.
+priv fn str_bytes_utf16_len(text: str) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b < 0x80 {
+            total += 1
+            i += 1
+        } else if b < 0xE0 {
+            total += 1
+            i += 2
+        } else if b < 0xF0 {
+            total += 1
+            i += 3
+        } else {
+            total += 2
+            i += 4
+        }
+    }
+    total
+}
+
+/// Reads the canonical UTF-8 text for string id `sid`, materializing lazy concat buffers.
+pub fn Interp.str_at(vm: Interp, sid: u32) -> str {
+    if vm.lazy_strings.lookup(sid) is .Some(ls) {
+        if ls.buf_id.to_u64() < vm.string_bufs.len() {
+            let buf = vm.string_bufs[ls.buf_id.to_u64()]
+            let n = if ls.byte_len <= buf.len() { ls.byte_len } else { buf.len() }
+            let out = ""
+            let i: u64 = 0
+            while i < n {
+                let b0 = buf[i]
+                if b0 < 0x80 {
+                    out.push_byte(b0)
+                    i += 1
+                } else if b0 < 0xE0 && i + 1 < n {
+                    let cp: u32 = ((b0.to_u32() & 0x1F) << 6) | (buf[i + 1].to_u32() & 0x3F)
+                    std.text.push_scalar(mut out, cp)
+                    i += 2
+                } else if b0 < 0xF0 && i + 2 < n {
+                    let cp: u32 = ((b0.to_u32() & 0x0F) << 12)
+                        | ((buf[i + 1].to_u32() & 0x3F) << 6)
+                        | (buf[i + 2].to_u32() & 0x3F)
+                    std.text.push_scalar(mut out, cp)
+                    i += 3
+                } else if i + 3 < n {
+                    let cp: u32 = ((b0.to_u32() & 0x07) << 18)
+                        | ((buf[i + 1].to_u32() & 0x3F) << 12)
+                        | ((buf[i + 2].to_u32() & 0x3F) << 6)
+                        | (buf[i + 3].to_u32() & 0x3F)
+                    std.text.push_scalar(mut out, cp)
+                    i += 4
+                } else {
+                    std.text.push_scalar(mut out, 0xFFFD)
+                    i += 1
+                }
+            }
+            return out
+        }
+        return ""
+    }
+    if sid.to_u64() < vm.strings.len() {
+        vm.strings[sid.to_u64()].clone()
+    } else {
+        ""
+    }
+}
+
+/// Returns whether string id `sid` is empty without materializing lazy buffers.
+pub fn Interp.str_is_empty(vm: Interp, sid: u32) -> bool {
+    if vm.lazy_strings.lookup(sid) is .Some(ls) {
+        return ls.byte_len == 0
+    }
+    if sid.to_u64() < vm.strings.len() {
+        vm.strings[sid.to_u64()].is_empty()
+    } else {
+        true
+    }
+}
+
+/// Returns the UTF-16 length of string id `sid` in O(1) for lazy strings.
+pub fn Interp.str_utf16_len(vm: Interp, sid: u32) -> u64 {
+    if vm.string_units.lookup(sid) is .Some(units) {
+        return units.len()
+    }
+    if vm.lazy_strings.lookup(sid) is .Some(ls) {
+        return ls.utf16_len
+    }
+    if sid.to_u64() < vm.strings.len() {
+        str_bytes_utf16_len(vm.strings[sid.to_u64()])
+    } else {
+        0
+    }
+}
+
+/// Returns exact UTF-16 units for string id `sid`, preserving unpaired surrogates.
+pub fn Interp.str_units(vm: Interp, sid: u32) -> Vec<u16> {
+    if vm.string_units.lookup(sid) is .Some(units) {
+        return units
+    }
+    js_units(vm.str_at(sid))
+}
+
+/// Converts a JsValue to string and returns its exact UTF-16 code units.
+pub fn Interp.to_string_units(mut vm: Interp, value: JsValue) -> Vec<u16> fails { Fail } {
+    if value is .String(sid) {
+        return vm.str_units(sid)
+    }
+    let text = vm.to_string(value)?
+    js_units(text)
+}
+
+/// Compares two string ids by content (handles lazy strings and lone surrogates).
+pub fn Interp.str_equal(vm: Interp, a: u32, b: u32) -> bool {
+    if a == b {
+        return true
+    }
+    if vm.string_units.lookup(a) is .Some(_) || vm.string_units.lookup(b) is .Some(_) {
+        let au = vm.str_units(a)
+        let bu = vm.str_units(b)
+        if au.len() != bu.len() { return false }
+        for i in 0..au.len() {
+            if au[i] != bu[i] { return false }
+        }
+        return true
+    }
+    let a_lazy = vm.lazy_strings.lookup(a)
+    let b_lazy = vm.lazy_strings.lookup(b)
+    if a_lazy is .None && b_lazy is .None {
+        return false
+    }
+    if a_lazy is .Some(al) && b_lazy is .Some(bl) {
+        if al.byte_len != bl.byte_len || al.utf16_len != bl.utf16_len {
+            return false
+        }
+        let ab = vm.string_bufs[al.buf_id.to_u64()]
+        let bb = vm.string_bufs[bl.buf_id.to_u64()]
+        for i in 0..al.byte_len {
+            if ab[i] != bb[i] { return false }
+        }
+        return true
+    }
+    vm.str_at(a) == vm.str_at(b)
+}
+
+/// Appends two string ids in O(len(right)) amortized time when `left` is at the tail
+/// of a growable concatenation buffer. Preserves immutability and lone surrogates.
+pub fn Interp.concat_strings(mut vm: Interp, li: u32, ri: u32) -> u32 {
+    if vm.str_is_empty(li) { return ri }
+    if vm.str_is_empty(ri) { return li }
+    if vm.string_units.lookup(li) is .Some(_) || vm.string_units.lookup(ri) is .Some(_) {
+        let lu = vm.str_units(li)
+        let ru = vm.str_units(ri)
+        for i in 0..ru.len() {
+            lu.push(ru[i])
+        }
+        return vm.intern_units_exact(lu)
+    }
+    if vm.lazy_strings.lookup(li) is .Some(ls) {
+        let buf_idx = ls.buf_id.to_u64()
+        if buf_idx < vm.string_bufs.len() && vm.string_bufs[buf_idx].len() == ls.byte_len {
+            let r_u16 = vm.str_utf16_len(ri)
+            if vm.lazy_strings.lookup(ri) is .Some(rls) {
+                let rbuf = vm.string_bufs[rls.buf_id.to_u64()].clone()
+                for i in 0..rls.byte_len {
+                    vm.string_bufs[buf_idx].push(rbuf[i])
+                }
+            } else {
+                let rtext = if ri.to_u64() < vm.strings.len() { vm.strings[ri.to_u64()].clone() } else { "" }
+                for i in 0..rtext.len() {
+                    vm.string_bufs[buf_idx].push(rtext.byte(i))
+                }
+            }
+            let new_byte_len = vm.string_bufs[buf_idx].len()
+            let new_id = vm.alloc_raw_string("")
+            vm.lazy_strings.insert(new_id, LazyString {
+                buf_id: ls.buf_id
+                byte_len: new_byte_len
+                utf16_len: ls.utf16_len + r_u16
+            })
+            return new_id
+        }
+    }
+    let ltext = vm.str_at(li)
+    let rtext = vm.str_at(ri)
+    let combined_len = ltext.len() + rtext.len()
+    if combined_len < 16 {
+        let out = ltext
+        out.push(rtext)
+        return vm.intern_string(out)
+    }
+    let buf: Vec<u8> = []
+    for i in 0..ltext.len() {
+        buf.push(ltext.byte(i))
+    }
+    for i in 0..rtext.len() {
+        buf.push(rtext.byte(i))
+    }
+    let total_byte_len = buf.len()
+    let total_u16 = str_bytes_utf16_len(ltext) + str_bytes_utf16_len(rtext)
+    let buf_id: u32 = if vm.free_string_bufs.len() > 0 {
+        let last = vm.free_string_bufs.len() - 1
+        let reused = vm.free_string_bufs[last]
+        vm.free_string_bufs.truncate(last)
+        vm.string_bufs[reused.to_u64()] = buf
+        reused
+    } else {
+        let next = vm.string_bufs.len().to_u32()
+        vm.string_bufs.push(buf)
+        next
+    }
+    let new_id = vm.alloc_raw_string("")
+    vm.lazy_strings.insert(new_id, LazyString {
+        buf_id: buf_id
+        byte_len: total_byte_len
+        utf16_len: total_u16
+    })
+    new_id
+}
+
 pub fn Interp.string_of(vm: Interp, value: JsValue) -> Option<str> {
     match value {
         .String(id) => {
             if id.to_u64() < vm.strings.len() {
-                .Some(vm.strings[id.to_u64()].clone())
+                .Some(vm.str_at(id))
             } else {
                 .None
             }
@@ -1077,13 +1422,7 @@ pub fn Interp.value_string(mut vm: Interp, value: JsValue) -> str fails { Fail }
         .Bool(true) => "true"
         .Bool(false) => "false"
         .Number(n) => display_number(n)
-        .String(id) => {
-            if id.to_u64() < vm.strings.len() {
-                vm.strings[id.to_u64()].clone()
-            } else {
-                ""
-            }
-        }
+        .String(id) => vm.str_at(id)
         .BigInt(id) => {
             if id.to_u64() < vm.bigints.len() {
                 vm.bigints[id.to_u64()].display()
@@ -1112,10 +1451,12 @@ pub fn Interp.object_to_string(mut vm: Interp, id: u32) -> str fails { Fail } {
     match vm.objects[id.to_u64()].kind {
         KIND_ARRAY => {
             let out = ""
+            let head = vm.objects[id.to_u64()].array_head
             let len = vm.array_length(id)
             for i in 0..len {
                 if i > 0 { out.push(",") }
-                let item = vm.objects[id.to_u64()].elements[i]
+                let raw_i = head + i
+                let item = if raw_i < vm.objects[id.to_u64()].elements.len() { vm.objects[id.to_u64()].elements[raw_i] } else { JsValue.Undefined }
                 if !(item is .Undefined) && !(item is .Null) && !(item is .Uninitialized) {
                     let text = vm.value_string(item)?
                     out.push(text)
@@ -1161,12 +1502,13 @@ pub fn Interp.get_own_prop(vm: Interp, id: u32, key: str) -> Option<JsValue> {
     let obj = vm.objects[id.to_u64()]
     if obj.kind == KIND_ARRAY {
         if key == "length" {
-            let len = if obj.array_length != 0 { obj.array_length.to_u64() } else { obj.elements.len() }
+            let len = if obj.array_length != 0 { obj.array_length.to_u64() } else { std.u64.saturating_sub(obj.elements.len(), obj.array_head) }
             return .Some(.Number(len.to_f64()))
         }
         if array_index(key) is .Some(index) {
-            if index.to_u64() < obj.elements.len() {
-                let element = obj.elements[index.to_u64()]
+            let raw_i = obj.array_head + index.to_u64()
+            if raw_i < obj.elements.len() {
+                let element = obj.elements[raw_i]
                 if !(element is .Uninitialized) {
                     return .Some(element)
                 }
@@ -1284,7 +1626,7 @@ pub fn Interp.truthy(vm: Interp, value: JsValue) -> bool {
         .Number(n) => !(n == 0.0 || std.f64.is_nan(n))
         .String(id) => {
             if id.to_u64() < vm.strings.len() {
-                !vm.strings[id.to_u64()].is_empty()
+                !vm.str_is_empty(id)
             } else {
                 false
             }
@@ -1526,7 +1868,7 @@ pub fn Interp.strict_equals(vm: Interp, left: JsValue, right: JsValue) -> bool {
         (.Number(a), .Number(b)) => {
             if std.f64.is_nan(a) || std.f64.is_nan(b) { false } else { a == b }
         }
-        (.String(a), .String(b)) => a == b
+        (.String(a), .String(b)) => vm.str_equal(a, b)
         (.BigInt(a), .BigInt(b)) => {
             if a.to_u64() >= vm.bigints.len() || b.to_u64() >= vm.bigints.len() {
                 return a == b
@@ -1650,8 +1992,64 @@ pub fn Interp.resolve_binding(vm: Interp, name: str) -> Option<(u32, Binding)> {
     .None
 }
 
+pub fn Interp.resolve_binding_eval(mut vm: Interp, name: str) -> Option<(u32, Binding)> fails { Fail } {
+    let env_id = vm.current_env
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if env_id.to_u64() >= vm.envs.len() {
+            return .None
+        }
+        if vm.envs[env_id.to_u64()].bindings.lookup(name) is .Some(binding) {
+            return .Some((env_id, binding))
+        }
+        let with_obj: Option<u32> = if vm.envs[env_id.to_u64()].with_env {
+            vm.envs[env_id.to_u64()].object
+        } else {
+            .None
+        }
+        if with_obj is .Some(obj_id) {
+            let has_it = vm.has_prop(.Object(obj_id), vm.string_value(name.clone()))?
+            if has_it {
+                let blocked = false
+                let unscop_sym = vm.well_known_symbol("unscopables")
+                let unscop_val: JsValue = match vm.get_prop(.Object(obj_id), unscop_sym) {
+                    .Some(.Ok(v)) => v
+                    .Some(.Err(err)) => fail err
+                    .None => .Undefined
+                }
+                if unscop_val is .Object(_) {
+                    let flag: JsValue = match vm.get_prop(unscop_val, vm.string_value(name.clone())) {
+                        .Some(.Ok(v)) => v
+                        .Some(.Err(err)) => fail err
+                        .None => .Undefined
+                    }
+                    if vm.truthy(flag) {
+                        blocked = true
+                    }
+                }
+                if !blocked {
+                    return .Some((env_id, Binding {
+                        value: .Undefined
+                        mutable: true
+                        initialized: true
+                        deletable: false
+                        kind: ae.js.bytecode.DECL_VAR
+                    }))
+                }
+            }
+        }
+        if vm.envs[env_id.to_u64()].parent is .Some(parent) {
+            env_id = parent
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
 pub fn Interp.get_name(mut vm: Interp, name: str) -> JsValue fails { Fail } {
-    if vm.resolve_binding(name) is .Some((env_id, binding)) {
+    if vm.resolve_binding_eval(name)? is .Some((env_id, binding)) {
         if binding.kind == BINDING_IMPORT_LINK {
             return vm.read_import_cell(binding.value)?
         }
@@ -1660,11 +2058,10 @@ pub fn Interp.get_name(mut vm: Interp, name: str) -> JsValue fails { Fail } {
         }
         if env_id.to_u64() < vm.envs.len() && vm.envs[env_id.to_u64()].with_env {
             if vm.envs[env_id.to_u64()].object is .Some(obj_id) {
-                if vm.get_prop(.Object(obj_id), vm.string_value(name)) is .Some(res) {
-                    match res {
-                        .Ok(v) => return v
-                        .Err(err) => fail err
-                    }
+                return match vm.get_prop(.Object(obj_id), vm.string_value(name)) {
+                    .Some(.Ok(v)) => v
+                    .Some(.Err(err)) => fail err
+                    .None => .Undefined
                 }
             }
         }
@@ -1694,13 +2091,11 @@ pub fn Interp.get_name(mut vm: Interp, name: str) -> JsValue fails { Fail } {
 }
 
 pub fn Interp.set_name(mut vm: Interp, name: str, value: JsValue) fails { Fail } {
-    if vm.resolve_binding(name) is .Some((env_id, binding)) {
+    if vm.resolve_binding_eval(name)? is .Some((env_id, binding)) {
         if env_id.to_u64() < vm.envs.len() && vm.envs[env_id.to_u64()].with_env {
             if vm.envs[env_id.to_u64()].object is .Some(obj_id) {
-                if vm.get_own_prop(obj_id, name) is .Some(_) {
-                    vm.set_prop(.Object(obj_id), vm.string_value(name), value)?
-                    return ()
-                }
+                vm.set_prop(.Object(obj_id), vm.string_value(name), value)?
+                return ()
             }
         }
         if binding.kind == BINDING_IMPORT_LINK {
@@ -1842,7 +2237,7 @@ pub fn Interp.set_argument_binding(mut vm: Interp, obj_id: u32, index: u64, valu
         .String(id) => id,
         _ => return false
     }
-    let name = if sid.to_u64() < vm.strings.len() { vm.strings[sid.to_u64()].clone() } else { "" }
+    let name = vm.str_at(sid)
     let env_id = vm.objects[obj_id.to_u64()].env_id
     if env_id.to_u64() >= vm.envs.len() {
         return false
@@ -1881,7 +2276,7 @@ pub fn Interp.sync_arguments_for_binding(mut vm: Interp, env_id: u32, name: str,
         while i < elen {
             let slot = vm.objects[oid.to_u64()].elements[i]
             let mapped = match slot {
-                .String(sid) => if sid.to_u64() < vm.strings.len() { vm.strings[sid.to_u64()].clone() } else { "" },
+                .String(sid) => vm.str_at(sid),
                 _ => ""
             }
             if !mapped.is_empty() && mapped == name {
@@ -2052,10 +2447,7 @@ pub fn js_unit_at(text: str, index: u64) -> Option<u16> {
     let u: u64 = 0
     for c in text.chars() {
         let cp: u32 = c
-        if cp >= SURROGATE_SENTINEL_BASE && cp <= SURROGATE_SENTINEL_BASE + 2047 {
-            if u == index { return .Some((0xD800 + (cp - SURROGATE_SENTINEL_BASE)).to_u16()) }
-            u += 1
-        } else if cp > 0xFFFF {
+        if cp > 0xFFFF {
             if u == index { return .Some((0xD800 + (cp - 0x10000) / 1024).to_u16()) }
             if u + 1 == index { return .Some((0xDC00 + (cp - 0x10000) % 1024).to_u16()) }
             u += 2
@@ -2084,22 +2476,16 @@ pub fn Interp.get_prop(mut vm: Interp, base: JsValue, key: JsValue) -> Option<Re
             return .Some(.Err(Fail.Throw(vm.make_error("TypeError", "Cannot read properties of null or undefined"))))
         }
         .String(id) => {
-            let text = if id.to_u64() < vm.strings.len() { vm.strings[id.to_u64()].clone() } else { "" }
             if key is .Number(n) {
                 if std.f64.is_finite(n) && n >= 0.0 && n == std.f64.trunc(n) && n <= 4294967294.0 {
                     let idx = n.to_u64()
-                    if text.len() > idx && text.byte(idx) < 128 && text.len() == vm.utf16_len(text) {
-                        let ch = text[idx..idx + 1].clone()
-                        return .Some(.Ok(.String(vm.intern_string(ch))))
+                    let units = vm.str_units(id)
+                    if idx < units.len() {
+                        let one_units: Vec<u16> = []
+                        one_units.push(units[idx])
+                        return .Some(.Ok(.String(vm.intern_units_exact(one_units))))
                     }
-                    match js_unit_at(text, idx) {
-                        .Some(unit) => {
-                            let one_units: Vec<u16> = []
-                            one_units.push(unit)
-                            return .Some(.Ok(.String(vm.intern_string(js_from_units(one_units)))))
-                        }
-                        .None => return .None
-                    }
+                    return .None
                 }
             }
             let key_text = vm.property_key(key) catch {
@@ -2107,17 +2493,16 @@ pub fn Interp.get_prop(mut vm: Interp, base: JsValue, key: JsValue) -> Option<Re
                 Fail.Host(message) => return .Some(.Err(Fail.Host(message)))
             }
             if key_text == "length" {
-                return .Some(.Ok(.Number(vm.utf16_len(text).to_f64())))
+                return .Some(.Ok(.Number(vm.str_utf16_len(id).to_f64())))
             }
             if array_index(key_text) is .Some(index) {
-                match js_unit_at(text, index.to_u64()) {
-                    .Some(unit) => {
-                        let one_units: Vec<u16> = []
-                        one_units.push(unit)
-                        return .Some(.Ok(.String(vm.intern_string(js_from_units(one_units)))))
-                    }
-                    .None => return .None
+                let units = vm.str_units(id)
+                if index.to_u64() < units.len() {
+                    let one_units: Vec<u16> = []
+                    one_units.push(units[index.to_u64()])
+                    return .Some(.Ok(.String(vm.intern_units_exact(one_units))))
                 }
+                return .None
             }
             return vm.get_prop_by_key(vm.string_proto, key_text, base)
         }
@@ -2225,17 +2610,15 @@ pub fn Interp.get_prop_by_key(mut vm: Interp, id: u32, key: str, receiver: JsVal
         }
         if vm.objects[cell.to_u64()].props.lookup("__primitive_string") is .Some(prim) {
             if prim.value is .String(sid) {
-                let text = if sid.to_u64() < vm.strings.len() { vm.strings[sid.to_u64()].clone() } else { "" }
                 if key == "length" {
-                    return .Some(.Ok(.Number(vm.utf16_len(text).to_f64())))
+                    return .Some(.Ok(.Number(vm.str_utf16_len(sid).to_f64())))
                 }
                 if array_index(key) is .Some(index) {
-                    let units = js_units(text)
+                    let units = vm.str_units(sid)
                     if index.to_u64() < units.len() {
-                        let unit = units[index.to_u64()]
                         let one_units: Vec<u16> = []
-                        one_units.push(unit)
-                        return .Some(.Ok(.String(vm.intern_string(js_from_units(one_units)))))
+                        one_units.push(units[index.to_u64()])
+                        return .Some(.Ok(.String(vm.intern_units_exact(one_units))))
                     }
                 }
             }
@@ -2258,8 +2641,9 @@ pub fn Interp.get_prop_by_key(mut vm: Interp, id: u32, key: str, receiver: JsVal
         }
         if vm.objects[cell.to_u64()].kind == KIND_ARRAY {
             if array_index(key) is .Some(index) {
-                if index.to_u64() < vm.objects[cell.to_u64()].elements.len() {
-                    let element = vm.objects[cell.to_u64()].elements[index.to_u64()]
+                let raw_i = vm.objects[cell.to_u64()].array_head + index.to_u64()
+                if raw_i < vm.objects[cell.to_u64()].elements.len() {
+                    let element = vm.objects[cell.to_u64()].elements[raw_i]
                     if !(element is .Uninitialized) {
                         return .Some(.Ok(element))
                     }
@@ -2276,15 +2660,15 @@ pub fn Interp.has_prop(mut vm: Interp, base: JsValue, key: JsValue) -> bool fail
     let key_text = vm.property_key(key)?
     match base {
         .Object(id) => {
-            if vm.objects[id.to_u64()].kind == KIND_PROXY {
-                return vm.proxy_has(id, key_text)?
-            }
             let current: Option<u32> = .Some(id)
             let guard: u64 = 0
             while guard < 100000 {
                 guard += 1
                 let .Some(cell) = current else { break }
                 if cell.to_u64() >= vm.objects.len() { break }
+                if vm.objects[cell.to_u64()].kind == KIND_PROXY {
+                    return vm.proxy_has(cell, key_text)?
+                }
                 if key_text == "then" && vm.deferred_namespace_modules.lookup(cell) is .Some(_) {
                     return false
                 }
@@ -2304,18 +2688,18 @@ pub fn Interp.has_prop(mut vm: Interp, base: JsValue, key: JsValue) -> bool fail
                 if vm.objects[cell.to_u64()].kind == KIND_ARRAY {
                     if key_text == "length" { return true }
                     if array_index(key_text) is .Some(index) {
-                        if index.to_u64() < vm.objects[cell.to_u64()].elements.len() {
-                            let element = vm.objects[cell.to_u64()].elements[index.to_u64()]
+                        let raw_i = vm.objects[cell.to_u64()].array_head + index.to_u64()
+                        if raw_i < vm.objects[cell.to_u64()].elements.len() {
+                            let element = vm.objects[cell.to_u64()].elements[raw_i]
                             if !(element is .Uninitialized) { return true }
                         }
                     }
                 }
                 if vm.objects[cell.to_u64()].props.lookup("__primitive_string") is .Some(prim) {
                     if prim.value is .String(sid) {
-                        let text = if sid.to_u64() < vm.strings.len() { vm.strings[sid.to_u64()].clone() } else { "" }
                         if key_text == "length" { return true }
                         if array_index(key_text) is .Some(index) {
-                            if index.to_u64() < js_units(text).len() { return true }
+                            if index.to_u64() < vm.str_utf16_len(sid) { return true }
                         }
                     }
                 }
@@ -2327,10 +2711,9 @@ pub fn Interp.has_prop(mut vm: Interp, base: JsValue, key: JsValue) -> bool fail
             false
         }
         .String(id) => {
-            let text = if id.to_u64() < vm.strings.len() { vm.strings[id.to_u64()].clone() } else { "" }
             if key_text == "length" { return true }
             if array_index(key_text) is .Some(index) {
-                return index.to_u64() < js_units(text).len()
+                return index.to_u64() < vm.str_utf16_len(id)
             }
             return vm.has_prop(.Object(vm.string_proto), vm.string_value(key_text))?
         }
@@ -2528,8 +2911,9 @@ pub fn Interp.set_prop(mut vm: Interp, base: JsValue, key: JsValue, value: JsVal
                 return ()
             }
             if vm.objects[id.to_u64()].kind == KIND_ARRAY && array_index(key_text) is .Some(index) {
-                let present = index.to_u64() < vm.objects[id.to_u64()].elements.len()
-                    && !(vm.objects[id.to_u64()].elements[index.to_u64()] is .Uninitialized)
+                let raw_i = vm.objects[id.to_u64()].array_head + index.to_u64()
+                let present = raw_i < vm.objects[id.to_u64()].elements.len()
+                    && !(vm.objects[id.to_u64()].elements[raw_i] is .Uninitialized)
                 if !present && vm.objects[id.to_u64()].frozen {
                     if vm.strict_depth > 0 {
                         fail Fail.Throw(vm.make_error("TypeError", "Cannot add property, object is not extensible"))
@@ -2977,9 +3361,7 @@ fn Interp.make_tail_call_frame(
     }
     let saved_env = vm.current_env
     vm.current_env = env_id
-    if code.strict && vm.strict_depth == 0 {
-        vm.strict_depth = 1
-    }
+    vm.strict_depth = if code.strict { 1 } else { 0 }
     let mut_this = this_val
     let mut_new_target: JsValue = .Undefined
     if code.arrow {
@@ -3033,6 +3415,20 @@ pub fn Interp.call_user(
     new_target: JsValue,
     constructing: bool,
 ) -> JsValue fails { Fail } {
+    vm.call_user_inner(func_id, closure_env, callee, this_val, args, new_target, constructing, false)?
+}
+
+pub fn Interp.call_user_inner(
+    mut vm: Interp,
+    func_id: u32,
+    closure_env: u32,
+    callee: JsValue,
+    this_val: JsValue,
+    args: Vec<JsValue>,
+    new_target: JsValue,
+    constructing: bool,
+    is_eval: bool,
+) -> JsValue fails { Fail } {
     if func_id.to_u64() >= vm.funcs.len() {
         fail Fail.Host("call to an unknown compiled function")
     }
@@ -3052,12 +3448,14 @@ pub fn Interp.call_user(
     let saved_env = vm.current_env
     let saved_strict = vm.strict_depth
     vm.current_env = closure_env
-    if code.strict {
+    if !is_eval {
+        vm.strict_depth = if code.strict { 1 } else { 0 }
+    } else if code.strict {
         vm.strict_depth += 1
     }
     let mut_this = this_val
     let mut_new_target = new_target
-    if code.arrow {
+    if !is_eval && code.arrow {
         match callee {
             .Object(cid) => {
                 if cid.to_u64() < vm.objects.len() {
@@ -3067,7 +3465,7 @@ pub fn Interp.call_user(
             }
             _ => {}
         }
-    } else if vm.strict_depth == 0 && (mut_this is .Undefined || mut_this is .Null) {
+    } else if !is_eval && vm.strict_depth == 0 && (mut_this is .Undefined || mut_this is .Null) {
         mut_this = .Object(vm.global_object)
     }
     let is_generator_fn = code.is_generator
@@ -3169,6 +3567,9 @@ pub fn Interp.call_user(
     vm.call_depth -= 1
     vm.current_env = saved_env
     vm.strict_depth = saved_strict
+    if is_eval {
+        vm.last_eval_this = frame.this_val
+    }
     if is_async_fn {
         let _ = vm.promise_settle(promise_id, 1, result)?
         return .Object(promise_id)
@@ -3559,37 +3960,34 @@ pub fn Interp.step_frame(mut vm: Interp, mut frame: CallFrame, op: ae.js.bytecod
             }
             .ResolveNameRef { dst, name } => {
                 let text = vm.const_str(frame, name)
-                let local_declarative = match vm.resolve_binding(text) {
-                    .Some((env_id, binding)) => {
-                        if env_id == vm.global_env {
-                            false
-                        } else if vm.envs[env_id.to_u64()].with_env {
-                            false
-                        } else {
-                            let _ = binding
-                            true
-                        }
+                let resolved = vm.resolve_binding_eval(text) catch {
+                    Fail.Throw(err) => {
+                        vm.handle_throw(mut frame, err)?
+                        return OpOutcome.Continue
                     }
-                    .None => false
+                    Fail.Host(message) => fail Fail.Host(message)
                 }
-                if !local_declarative && vm.get_own_prop(vm.global_object, text) is .Some(_) {
-                    frame.write(dst, .Object(vm.global_object))
-                } else if !local_declarative {
-                    let with_base: JsValue = .Null
-                    if vm.resolve_binding(text) is .Some((env_id, binding)) {
-                        let _ = binding
+                match resolved {
+                    .Some((env_id, _)) => {
                         if vm.envs[env_id.to_u64()].with_env {
                             if vm.envs[env_id.to_u64()].object is .Some(obj_id) {
-                                let updated = with_base
-                                updated = .Object(obj_id)
-                                frame.write(dst, updated)
+                                frame.write(dst, .Object(obj_id))
                                 return OpOutcome.Continue
                             }
                         }
+                        if env_id == vm.global_env && vm.get_own_prop(vm.global_object, text) is .Some(_) {
+                            frame.write(dst, .Object(vm.global_object))
+                        } else {
+                            frame.write(dst, .Null)
+                        }
                     }
-                    frame.write(dst, with_base)
-                } else {
-                    frame.write(dst, .Null)
+                    .None => {
+                        if vm.get_own_prop(vm.global_object, text) is .Some(_) {
+                            frame.write(dst, .Object(vm.global_object))
+                        } else {
+                            frame.write(dst, .Null)
+                        }
+                    }
                 }
             }
             .GetNameRef { dst, name, ref_obj } => {
@@ -3628,15 +4026,93 @@ pub fn Interp.step_frame(mut vm: Interp, mut frame: CallFrame, op: ae.js.bytecod
             }
             .DeleteName { dst, name } => {
                 let text = vm.const_str(frame, name)
-                let env_id = vm.current_env
-                if vm.envs[env_id.to_u64()].bindings.lookup(text) is .Some(binding) && binding.deletable {
-                    let removed = vm.envs[env_id.to_u64()].bindings.remove(text)
-                    let _ = removed
-                    vm.delete_global_prop(text)
-                    frame.write(dst, .Bool(true))
-                } else {
-                    frame.write(dst, .Bool(false))
+                let cur: Option<u32> = .Some(vm.current_env)
+                let guard: u64 = 0
+                let handled = false
+                let result = true
+                while guard < 100000 && !handled {
+                    guard += 1
+                    let .Some(env_id) = cur else { break }
+                    if vm.envs[env_id.to_u64()].bindings.lookup(text) is .Some(binding) {
+                        if binding.deletable {
+                            let removed = vm.envs[env_id.to_u64()].bindings.remove(text)
+                            let _ = removed
+                            if env_id == vm.global_env {
+                                vm.delete_global_prop(text)
+                            }
+                            result = true
+                        } else {
+                            result = false
+                        }
+                        handled = true
+                        break
+                    }
+                    let with_obj: Option<u32> = if vm.envs[env_id.to_u64()].with_env {
+                        vm.envs[env_id.to_u64()].object
+                    } else {
+                        .None
+                    }
+                    if with_obj is .Some(obj_id) {
+                        let has_it = vm.has_prop(.Object(obj_id), vm.string_value(text.clone())) catch {
+                            Fail.Throw(err) => {
+                                vm.handle_throw(mut frame, err)?
+                                return OpOutcome.Continue
+                            }
+                            Fail.Host(message) => fail Fail.Host(message)
+                        }
+                        if has_it {
+                            let blocked = false
+                            let unscop_sym = vm.well_known_symbol("unscopables")
+                            let unscop_val: JsValue = match vm.get_prop(.Object(obj_id), unscop_sym) {
+                                .Some(.Ok(v)) => v
+                                .Some(.Err(Fail.Throw(err))) => {
+                                    vm.handle_throw(mut frame, err)?
+                                    return OpOutcome.Continue
+                                }
+                                .Some(.Err(Fail.Host(message))) => fail Fail.Host(message)
+                                .None => .Undefined
+                            }
+                            if unscop_val is .Object(_) {
+                                let flag: JsValue = match vm.get_prop(unscop_val, vm.string_value(text.clone())) {
+                                    .Some(.Ok(v)) => v
+                                    .Some(.Err(Fail.Throw(err))) => {
+                                        vm.handle_throw(mut frame, err)?
+                                        return OpOutcome.Continue
+                                    }
+                                    .Some(.Err(Fail.Host(message))) => fail Fail.Host(message)
+                                    .None => .Undefined
+                                }
+                                if vm.truthy(flag) { blocked = true }
+                            }
+                            if !blocked {
+                                result = vm.delete_property(.Object(obj_id), vm.string_value(text)) catch {
+                                    Fail.Throw(err) => {
+                                        vm.handle_throw(mut frame, err)?
+                                        return OpOutcome.Continue
+                                    }
+                                    Fail.Host(message) => fail Fail.Host(message)
+                                }
+                                handled = true
+                                break
+                            }
+                        }
+                    }
+                    cur = vm.envs[env_id.to_u64()].parent
                 }
+                if !handled {
+                    if vm.has_own_property(vm.global_object, text) {
+                        result = vm.delete_property(.Object(vm.global_object), vm.string_value(text)) catch {
+                            Fail.Throw(err) => {
+                                vm.handle_throw(mut frame, err)?
+                                return OpOutcome.Continue
+                            }
+                            Fail.Host(message) => fail Fail.Host(message)
+                        }
+                    } else {
+                        result = true
+                    }
+                }
+                frame.write(dst, .Bool(result))
             }
             .Declare { name, kind } => {
                 let text = vm.const_str(frame, name)
@@ -3886,7 +4362,14 @@ pub fn Interp.step_frame(mut vm: Interp, mut frame: CallFrame, op: ae.js.bytecod
                     } else {
                         let source = vm.value_string(eval_arg)?
                         let gc_root = vm.push_gc_frame_root(frame)
-                        let eval_direct = vm.eval_direct_source(source) catch {
+                        let eval_direct = vm.eval_direct_source_ctx(
+                            source,
+                            frame.func_id,
+                            frame.this_val,
+                            frame.new_target,
+                            frame.callee,
+                            frame.constructing,
+                        ) catch {
                             Fail.Throw(err) => {
                                 vm.pop_gc_frame_root(gc_root.0, gc_root.1)
                                 vm.handle_throw(mut frame, err)?
@@ -3896,6 +4379,9 @@ pub fn Interp.step_frame(mut vm: Interp, mut frame: CallFrame, op: ae.js.bytecod
                                 vm.pop_gc_frame_root(gc_root.0, gc_root.1)
                                 fail Fail.Host(message)
                             }
+                        }
+                        if frame.this_val is .Undefined && vm.last_eval_this is .Object(_) {
+                            frame.this_val = vm.last_eval_this
                         }
                         vm.pop_gc_frame_root(gc_root.0, gc_root.1)
                         eval_direct
@@ -4333,8 +4819,15 @@ pub fn Interp.step_frame(mut vm: Interp, mut frame: CallFrame, op: ae.js.bytecod
             }
             .EnterWith { obj } => {
                 let value = frame.read(obj)
+                let obj_val = vm.to_object_value(value) catch {
+                    Fail.Throw(err) => {
+                        vm.handle_throw(mut frame, err)?
+                        return OpOutcome.Continue
+                    }
+                    Fail.Host(message) => fail Fail.Host(message)
+                }
                 let env = vm.alloc_env(.Some(vm.current_env))
-                if value is .Object(id) {
+                if obj_val is .Object(id) {
                     vm.envs[env.to_u64()].object = .Some(id)
                     vm.envs[env.to_u64()].with_env = true
                 }
@@ -4530,8 +5023,8 @@ pub fn Interp.step_frame(mut vm: Interp, mut frame: CallFrame, op: ae.js.bytecod
                     } else { false }
                     if mut_failed { return OpOutcome.Continue }
                 } else if source is .String(sid) {
-                    let text = if sid.to_u64() < vm.strings.len() { vm.strings[sid.to_u64()].clone() } else { "" }
-                    let units_len = js_units(text).len()
+                    let units = vm.str_units(sid)
+                    let units_len = units.len()
                     let ui: u64 = 0
                     while ui < units_len {
                         let key = ""
@@ -4542,9 +5035,8 @@ pub fn Interp.step_frame(mut vm: Interp, mut frame: CallFrame, op: ae.js.bytecod
                         }
                         if !mut_skip {
                             let one_units: Vec<u16> = []
-                            let units = js_units(text)
                             one_units.push(units[ui])
-                            let ch = vm.string_value(js_from_units(one_units))
+                            let ch = JsValue.String(vm.intern_units_exact(one_units))
                             vm.define_data(target, key, ch, true, true, true)
                         }
                         ui += 1
@@ -4595,9 +5087,7 @@ priv fn Interp.make_script_frame(
     let saved_env = vm.current_env
     let saved_strict = vm.strict_depth
     vm.current_env = closure_env
-    if code.strict {
-        vm.strict_depth += 1
-    }
+    vm.strict_depth = if code.strict { 1 } else { 0 }
     let mut_this = this_val
     let mut_new_target: JsValue = .Undefined
     if code.arrow {
@@ -4986,14 +5476,14 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                         .Undefined | .Null | .Uninitialized => false,
                         .Bool(b) => b,
                         .Number(n) => !(n == 0.0 || std.f64.is_nan(n)),
-                        .String(sid) => if sid.to_u64() < vm.strings.len() { !vm.strings[sid.to_u64()].is_empty() } else { false },
+                        .String(sid) => vm.str_is_empty(sid) == false,
                         _ => vm.truthy(value)
                     }
                     ae.js.bytecode.WHEN_FALSY => match value {
                         .Undefined | .Null | .Uninitialized => true,
                         .Bool(b) => !b,
                         .Number(n) => n == 0.0 || std.f64.is_nan(n),
-                        .String(sid) => if sid.to_u64() < vm.strings.len() { vm.strings[sid.to_u64()].is_empty() } else { true },
+                        .String(sid) => vm.str_is_empty(sid),
                         _ => !vm.truthy(value)
                     }
                     ae.js.bytecode.WHEN_NULLISH => value is .Null || value is .Undefined,
@@ -5116,11 +5606,7 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                     }
                 }
                 if bop == ae.js.bytecode.BIN_ADD && lv is .String(li) && rv is .String(ri) {
-                    let l = if li.to_u64() < vm.strings.len() { vm.strings[li.to_u64()].clone() } else { "" }
-                    let r = if ri.to_u64() < vm.strings.len() { vm.strings[ri.to_u64()].clone() } else { "" }
-                    let out = l
-                    out.push(r)
-                    let sid = vm.intern_string(out)
+                    let sid = vm.concat_strings(li, ri)
                     frame.write(dst, .String(sid))
                     frame.pc = op_pc + 1
                     continue
@@ -5170,9 +5656,9 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                 let base = frame.read(obj)
                 let key_v = frame.read(key)
                 if key_v is .String(kid) && kid.to_u64() < vm.strings.len() {
-                    let key_text = vm.strings[kid.to_u64()].clone()
+                    let key_text = vm.str_at(kid)
                     if base is .String(sid) && sid.to_u64() < vm.strings.len() && key_text == "length" {
-                        let len = vm.utf16_len(vm.strings[sid.to_u64()].clone())
+                        let len = vm.str_utf16_len(sid)
                         frame.write(dst, .Number(len.to_f64()))
                         frame.pc = op_pc + 1
                         continue
@@ -5191,34 +5677,15 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                 }
                 if base is .String(sid) && key_v is .Number(n) {
                     if std.f64.is_finite(n) && n >= 0.0 && n == std.f64.trunc(n) && n <= 4294967294.0 && sid.to_u64() < vm.strings.len() {
-                        let text = vm.strings[sid.to_u64()].clone()
                         let idx = n.to_u64()
-                        let mut_ascii = idx < text.len() && text.byte(idx) < 128
-                        if mut_ascii {
-                            for j in 0..text.len() {
-                                if text.byte(j) >= 128 {
-                                    mut_ascii = false
-                                    break
-                                }
-                            }
-                        }
-                        if mut_ascii {
-                            let ch = text[idx..idx + 1].clone()
-                            let char_id = vm.intern_string(ch)
+                        let units = vm.str_units(sid)
+                        if idx < units.len() {
+                            let one: Vec<u16> = []
+                            one.push(units[idx])
+                            let char_id = vm.intern_units_exact(one)
                             frame.write(dst, .String(char_id))
                             frame.pc = op_pc + 1
                             continue
-                        }
-                        match js_unit_at(text, idx) {
-                            .Some(unit) => {
-                                let one: Vec<u16> = []
-                                one.push(unit)
-                                let char_id = vm.intern_string(js_from_units(one))
-                                frame.write(dst, .String(char_id))
-                                frame.pc = op_pc + 1
-                                continue
-                            }
-                            .None => {}
                         }
                     }
                 }
@@ -5304,7 +5771,14 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                     } else {
                         let source = vm.value_string(eval_arg)?
                         let gc_root = vm.push_gc_frame_root(frame)
-                        let eval_direct = vm.eval_direct_source(source) catch {
+                        let eval_direct = vm.eval_direct_source_ctx(
+                            source,
+                            frame.func_id,
+                            frame.this_val,
+                            frame.new_target,
+                            frame.callee,
+                            frame.constructing,
+                        ) catch {
                             Fail.Throw(err) => {
                                 vm.pop_gc_frame_root(gc_root.0, gc_root.1)
                                 vm.dispatch_throw(mut frame, err, frame_base)?
@@ -5314,6 +5788,9 @@ priv fn Interp.run_frame_inner(mut vm: Interp, mut frame: CallFrame) -> JsValue 
                                 vm.pop_gc_frame_root(gc_root.0, gc_root.1)
                                 fail Fail.Host(message)
                             }
+                        }
+                        if frame.this_val is .Undefined && vm.last_eval_this is .Object(_) {
+                            frame.this_val = vm.last_eval_this
                         }
                         vm.pop_gc_frame_root(gc_root.0, gc_root.1)
                         eval_direct
@@ -5623,6 +6100,55 @@ pub fn Interp.array_push(mut vm: Interp, id: u32, value: JsValue) {
     }
 }
 
+/// Shifts consumed leading slots out of an array's backing vector when needed.
+pub fn Interp.array_compact(mut vm: Interp, id: u32) {
+    if id.to_u64() >= vm.objects.len() { return }
+    let head = vm.objects[id.to_u64()].array_head
+    if head == 0 { return }
+    let elen = vm.objects[id.to_u64()].elements.len()
+    if head >= elen {
+        vm.objects[id.to_u64()].elements.clear()
+        vm.objects[id.to_u64()].array_head = 0
+        return
+    }
+    let keep = elen - head
+    let i: u64 = 0
+    while i < keep {
+        let v = vm.objects[id.to_u64()].elements[head + i]
+        vm.objects[id.to_u64()].elements[i] = v
+        i += 1
+    }
+    vm.objects[id.to_u64()].elements.truncate(keep)
+    vm.objects[id.to_u64()].array_head = 0
+}
+
+/// O(1) amortized `Array.prototype.shift` using `JsObject.array_head`.
+pub fn Interp.array_shift_fast(mut vm: Interp, id: u32) -> JsValue {
+    if id.to_u64() >= vm.objects.len() || vm.objects[id.to_u64()].kind != KIND_ARRAY {
+        return .Undefined
+    }
+    let head = vm.objects[id.to_u64()].array_head
+    let elen = vm.objects[id.to_u64()].elements.len()
+    if head >= elen {
+        vm.objects[id.to_u64()].elements.clear()
+        vm.objects[id.to_u64()].array_head = 0
+        return .Undefined
+    }
+    let first = vm.objects[id.to_u64()].elements[head]
+    vm.objects[id.to_u64()].elements[head] = .Undefined
+    let new_head = head + 1
+    if new_head >= elen {
+        vm.objects[id.to_u64()].elements.clear()
+        vm.objects[id.to_u64()].array_head = 0
+    } else {
+        vm.objects[id.to_u64()].array_head = new_head
+        if new_head >= 64 && new_head * 2 >= elen {
+            vm.array_compact(id)
+        }
+    }
+    if first is .Uninitialized { .Undefined } else { first }
+}
+
 pub fn Interp.new_array(mut vm: Interp, elements: Vec<JsValue>) -> u32 {
     let id = vm.alloc_object(KIND_ARRAY, .Some(vm.array_proto))
     vm.objects[id.to_u64()].elements = elements.clone()
@@ -5634,7 +6160,7 @@ pub fn Interp.array_len(vm: Interp, id: u32) -> u64 {
         if vm.objects[id.to_u64()].kind == KIND_ARRAY && vm.objects[id.to_u64()].array_length != 0 {
             return vm.objects[id.to_u64()].array_length.to_u64()
         }
-        vm.objects[id.to_u64()].elements.len()
+        std.u64.saturating_sub(vm.objects[id.to_u64()].elements.len(), vm.objects[id.to_u64()].array_head)
     } else {
         0
     }
@@ -5667,12 +6193,19 @@ pub fn Interp.array_set_length_raw(mut vm: Interp, id: u32, new_len: u64) {
             let _ = removed
         }
     }
-    let elems_len = vm.objects[id.to_u64()].elements.len()
+    let head = vm.objects[id.to_u64()].array_head
+    let elems_len = std.u64.saturating_sub(vm.objects[id.to_u64()].elements.len(), head)
+    if new_len == 0 {
+        vm.objects[id.to_u64()].elements.clear()
+        vm.objects[id.to_u64()].array_head = 0
+        vm.objects[id.to_u64()].array_length = 0
+        return
+    }
     if new_len <= elems_len {
-        vm.objects[id.to_u64()].elements.truncate(new_len)
+        vm.objects[id.to_u64()].elements.truncate(head + new_len)
     }
     if new_len <= ARRAY_SPARSE_LIMIT {
-        while vm.objects[id.to_u64()].elements.len() < new_len {
+        while std.u64.saturating_sub(vm.objects[id.to_u64()].elements.len(), head) < new_len {
             vm.objects[id.to_u64()].elements.push(.Uninitialized)
         }
         vm.objects[id.to_u64()].array_length = 0
@@ -5684,17 +6217,19 @@ pub fn Interp.array_set_length_raw(mut vm: Interp, id: u32, new_len: u64) {
 pub fn Interp.array_set_index_direct(mut vm: Interp, id: u32, index: u64, value: JsValue) {
     if id.to_u64() >= vm.objects.len() { return }
     if vm.objects[id.to_u64()].kind != KIND_ARRAY { return }
+    let head = vm.objects[id.to_u64()].array_head
     let is_sparse = vm.objects[id.to_u64()].array_length != 0
-    let elems_len = vm.objects[id.to_u64()].elements.len()
+    let elems_len = std.u64.saturating_sub(vm.objects[id.to_u64()].elements.len(), head)
     if !is_sparse && index < ARRAY_SPARSE_LIMIT {
-        while vm.objects[id.to_u64()].elements.len() <= index {
+        let target_len = head + index + 1
+        while vm.objects[id.to_u64()].elements.len() < target_len {
             vm.objects[id.to_u64()].elements.push(.Uninitialized)
         }
-        vm.objects[id.to_u64()].elements[index] = value
+        vm.objects[id.to_u64()].elements[head + index] = value
         return ()
     }
     if index < elems_len {
-        vm.objects[id.to_u64()].elements[index] = value
+        vm.objects[id.to_u64()].elements[head + index] = value
     } else {
         let key = ""
         std.text.push_u64(mut key, index)
@@ -5850,18 +6385,20 @@ pub fn Interp.own_property_keys_ordered(vm: Interp, id: u32) -> Vec<str> {
         }
     }
     if kind == KIND_ARRAY {
-        for i in 0..vm.objects[id.to_u64()].elements.len() {
-            if vm.objects[id.to_u64()].elements[i] is .Uninitialized {
-                continue
+        let head = vm.objects[id.to_u64()].array_head
+        let elen = vm.objects[id.to_u64()].elements.len()
+        let i = head
+        while i < elen {
+            if !(vm.objects[id.to_u64()].elements[i] is .Uninitialized) {
+                let key = ""
+                std.text.push_u64(mut key, i - head)
+                out.push(key)
             }
-            let key = ""
-            std.text.push_u64(mut key, i)
-            out.push(key)
+            i += 1
         }
     }
     if vm.get_own_prop(id, "__primitive_string") is .Some(.String(sid)) {
-        let text = if sid.to_u64() < vm.strings.len() { vm.strings[sid.to_u64()].clone() } else { "" }
-        let n = js_units(text).len()
+        let n = vm.str_utf16_len(sid)
         let si: u64 = 0
         while si < n {
             let key = ""
@@ -5879,7 +6416,8 @@ pub fn Interp.own_property_keys_ordered(vm: Interp, id: u32) -> Vec<str> {
         if is_symbol_key(key.clone()) {
             symbol_keys.push(key)
         } else if array_index(key.clone()) is .Some(index) {
-            if kind == KIND_ARRAY && index.to_u64() < vm.objects[id.to_u64()].elements.len() && !(vm.objects[id.to_u64()].elements[index.to_u64()] is .Uninitialized) {
+            let arr_raw = vm.objects[id.to_u64()].array_head + index.to_u64()
+            if kind == KIND_ARRAY && arr_raw < vm.objects[id.to_u64()].elements.len() && !(vm.objects[id.to_u64()].elements[arr_raw] is .Uninitialized) {
                 continue
             }
             if array_index(key.clone()) is .Some(_) {
@@ -5945,18 +6483,18 @@ pub fn Interp.own_key_enumerable(vm: Interp, id: u32, key: str) -> bool {
             if vm.objects[id.to_u64()].props.lookup(key.clone()) is .Some(prop) {
                 return prop.enumerable
             }
-            if index.to_u64() < vm.objects[id.to_u64()].elements.len() {
-                return !(vm.objects[id.to_u64()].elements[index.to_u64()] is .Uninitialized)
+            let raw_i = vm.objects[id.to_u64()].array_head + index.to_u64()
+            if raw_i < vm.objects[id.to_u64()].elements.len() {
+                return !(vm.objects[id.to_u64()].elements[raw_i] is .Uninitialized)
             }
             return false
         }
     }
     if vm.get_own_prop(id, "__primitive_string") is .Some(.String(sid)) {
         if key == "length" { return false }
-        let text = if sid.to_u64() < vm.strings.len() { vm.strings[sid.to_u64()].clone() } else { "" }
         if array_index(key.clone()) is .Some(index) {
             if vm.objects[id.to_u64()].props.lookup(key) is .None {
-                return index.to_u64() < js_units(text).len()
+                return index.to_u64() < vm.str_utf16_len(sid)
             }
         }
     }
@@ -5985,8 +6523,7 @@ pub fn Interp.collect_forin_keys(mut vm: Interp, value: JsValue) -> Vec<str> fai
         return out
     }
     if value is .String(sid) {
-        let text = if sid.to_u64() < vm.strings.len() { vm.strings[sid.to_u64()].clone() } else { "" }
-        let n = js_units(text).len()
+        let n = vm.str_utf16_len(sid)
         let i: u64 = 0
         while i < n {
             let key = ""
@@ -6117,8 +6654,9 @@ pub fn Interp.delete_property(mut vm: Interp, base: JsValue, key: JsValue) -> bo
                     let removed = vm.objects[id.to_u64()].props.remove(key_text.clone())
                     let _ = removed
                 }
-                if index.to_u64() < vm.objects[id.to_u64()].elements.len() {
-                    vm.objects[id.to_u64()].elements[index.to_u64()] = .Uninitialized
+                let raw_i = vm.objects[id.to_u64()].array_head + index.to_u64()
+                if raw_i < vm.objects[id.to_u64()].elements.len() {
+                    vm.objects[id.to_u64()].elements[raw_i] = .Uninitialized
                     return true
                 }
                 return true
@@ -6202,11 +6740,15 @@ pub fn Interp.eval_bin(mut vm: Interp, op: u8, left: JsValue, right: JsValue) ->
                 _ => right
             }
             if lprim is .String(_) || rprim is .String(_) {
-                let l = vm.to_string(lprim)?
-                let r = vm.to_string(rprim)?
-                let out = l
-                out.push(r)
-                return vm.string_value(out)
+                let li: u32 = match lprim {
+                    .String(id) => id
+                    _ => vm.intern_string(vm.to_string(lprim)?)
+                }
+                let ri: u32 = match rprim {
+                    .String(id) => id
+                    _ => vm.intern_string(vm.to_string(rprim)?)
+                }
+                return .String(vm.concat_strings(li, ri))
             }
             let ln = vm.to_numeric(lprim)?
             let rn = vm.to_numeric(rprim)?
@@ -6326,8 +6868,8 @@ pub fn Interp.compare_lt(mut vm: Interp, left: JsValue, right: JsValue) -> Optio
         _ => right
     }
     if lprim is .String(_) && rprim is .String(_) {
-        let l = js_units(vm.value_string(lprim)?)
-        let r = js_units(vm.value_string(rprim)?)
+        let l = vm.to_string_units(lprim)?
+        let r = vm.to_string_units(rprim)?
         let common = if l.len() < r.len() { l.len() } else { r.len() }
         let i: u64 = 0
         while i < common {
@@ -6552,14 +7094,18 @@ pub fn Interp.iterate_values(mut vm: Interp, value: JsValue) -> Vec<JsValue> fai
     match value {
         .Object(id) => {
             if vm.objects[id.to_u64()].kind == KIND_ARRAY {
-                let raw = vm.objects[id.to_u64()].elements.clone()
+                let head = vm.objects[id.to_u64()].array_head
+                let elen = vm.objects[id.to_u64()].elements.len()
                 let items: Vec<JsValue> = []
-                for i in 0..raw.len() {
-                    if raw[i] is .Uninitialized {
+                let i = head
+                while i < elen {
+                    let v = vm.objects[id.to_u64()].elements[i]
+                    if v is .Uninitialized {
                         items.push(.Undefined)
                     } else {
-                        items.push(raw[i])
+                        items.push(v)
                     }
+                    i += 1
                 }
                 return items
             }
@@ -6574,14 +7120,18 @@ pub fn Interp.iterate_values(mut vm: Interp, value: JsValue) -> Vec<JsValue> fai
             if vm.is_callable(method) {
                 let iter = vm.call_value(method, .Object(id), [])?
                 if iter is .Object(iter_id) && vm.objects[iter_id.to_u64()].kind == KIND_ARRAY {
-                    let raw = vm.objects[iter_id.to_u64()].elements.clone()
+                    let head = vm.objects[iter_id.to_u64()].array_head
+                    let elen = vm.objects[iter_id.to_u64()].elements.len()
                     let items: Vec<JsValue> = []
-                    for i in 0..raw.len() {
-                        if raw[i] is .Uninitialized {
+                    let i = head
+                    while i < elen {
+                        let v = vm.objects[iter_id.to_u64()].elements[i]
+                        if v is .Uninitialized {
                             items.push(.Undefined)
                         } else {
-                            items.push(raw[i])
+                            items.push(v)
                         }
+                        i += 1
                     }
                     return items
                 }
@@ -6622,14 +7172,12 @@ pub fn Interp.iterate_values(mut vm: Interp, value: JsValue) -> Vec<JsValue> fai
             fail Fail.Throw(vm.make_error("TypeError", "value is not iterable"))
         }
         .String(id) => {
-            let text = if id.to_u64() < vm.strings.len() { vm.strings[id.to_u64()].clone() } else { "" }
-            let units = js_units(text)
+            let units = vm.str_units(id)
             let out: Vec<JsValue> = []
             for i in 0..units.len() {
                 let one_units: Vec<u16> = []
                 one_units.push(units[i])
-                let one = js_from_units(one_units)
-                out.push(.String(vm.intern_string(one)))
+                out.push(.String(vm.intern_units_exact(one_units)))
             }
             out
         }
@@ -6819,6 +7367,19 @@ pub fn Interp.eval_program(mut vm: Interp, move program: ae.js.bytecode.Program)
 /// Evaluates a compiled script with `env_id` as its top-level lexical
 /// environment (used by direct eval to inherit the caller's environment).
 pub fn Interp.eval_program_in_env(mut vm: Interp, move program: ae.js.bytecode.Program, env_id: u32) -> JsValue fails { Fail } {
+    vm.eval_program_in_env_ctx(move program, env_id, .Undefined, .Object(vm.global_object), .Undefined, false, false)?
+}
+
+pub fn Interp.eval_program_in_env_ctx(
+    mut vm: Interp,
+    move program: ae.js.bytecode.Program,
+    env_id: u32,
+    callee: JsValue,
+    this_val: JsValue,
+    new_target: JsValue,
+    constructing: bool,
+    strict_eval: bool,
+) -> JsValue fails { Fail } {
     let base = vm.funcs.len().to_u32()
     let pool_id = vm.register_constant_pool(move program.constants)
     for i in 0..program.functions.len() {
@@ -6840,7 +7401,10 @@ pub fn Interp.eval_program_in_env(mut vm: Interp, move program: ae.js.bytecode.P
     let saved_env = vm.current_env
     let saved_strict = vm.strict_depth
     vm.current_env = env_id
-    let call_result = try { vm.call_user(main_id, env_id, .Undefined, .Object(vm.global_object), Vec.new<JsValue>(), .Undefined, false)? }
+    if strict_eval && saved_strict == 0 {
+        vm.strict_depth = 1
+    }
+    let call_result = try { vm.call_user_inner(main_id, env_id, callee, this_val, Vec.new<JsValue>(), new_target, constructing, true)? }
     vm.current_env = saved_env
     vm.strict_depth = saved_strict
     match call_result {
