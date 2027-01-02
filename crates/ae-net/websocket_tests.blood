@@ -1,0 +1,628 @@
+namespace ae.net
+
+// Live loopback RFC 6455 WebSocket integration tests covering ws:// and wss://
+// (TLS 1.3), client masking, server unmasked enforcement (including trailing
+// frames), fragmented continuation reassembly, automatic ping->pong, close
+// codes/reasons, bufferedAmount, and bad Sec-WebSocket-Accept rejection.
+
+@derive(Copy, Eq)
+priv enum WsTestServerMode {
+    EchoAndFeatures
+    BadAccept
+    MaskedFirstFrame
+    MaskedSecondFrame
+    WssEcho
+}
+
+priv struct WsTestServerArg {
+    listener: NetFd
+    mode: WsTestServerMode
+    client_masked_ok: std.sync.Shared<std.sync.Atomic<bool>>
+    got_pong_ok: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn ws_test_listen() -> Option<(NetFd, u16)> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+    let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 16
+        v6_only: .None
+    }) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v
+        .Err(_) => {
+            std.sys.Net.close_quiet(listener)
+            return .None
+        }
+    }
+    match NetFd.new(move listener) {
+        .Ok(h) => .Some((h, port))
+        .Err(_) => .None
+    }
+}
+
+priv fn ws_test_srv_send_all(
+    conn: NetFd,
+    mut tls: Option<ServerConnection>,
+    bytes: [u8],
+) -> bool needs { std.sys.Net } {
+    match std.mem.take(mut tls) {
+        .Some(sc) => {
+            let ok = tls_srv_conn_write(conn, mut sc, bytes)
+            tls = .Some(sc)
+            ok
+        }
+        .None => match conn.send(bytes) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+}
+
+priv fn ws_test_srv_recv(
+    conn: NetFd,
+    mut tls: Option<ServerConnection>,
+    want: u64,
+) -> Vec<u8> needs { std.sys.Net } {
+    match std.mem.take(mut tls) {
+        .Some(sc) => {
+            let chunk = tls_srv_conn_read(conn, mut sc, want)
+            tls = .Some(sc)
+            chunk
+        }
+        .None => {
+            let buf = std.bytes.Bytes.with_capacity(want)
+            match conn.recv_upto(mut buf, want) {
+                .Ok(got) => if got == 0 { Vec.new<u8>() } else { buf.into_vec() }
+                .Err(_) => Vec.new<u8>()
+            }
+        }
+    }
+}
+
+priv fn ws_test_srv_read_req(
+    conn: NetFd,
+    mut tls: Option<ServerConnection>,
+) -> Option<(RequestHead, Vec<u8>)> needs { std.sys.Net } {
+    let buf = Vec.new<u8>()
+    loop {
+        if buf.len() > 16_384 {
+            return .None
+        }
+        let chunk = ws_test_srv_recv(conn, mut tls, 4096)
+        if chunk.len() == 0 {
+            return .None
+        }
+        buf.push_bytes(chunk.view_of())
+        match parse_request_head(buf.view_of()) {
+            .Ok(.Some(pair)) => {
+                let extra = buf.slice(pair.1, buf.len())
+                return .Some((pair.0, extra))
+            }
+            .Ok(.None) => {}
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+priv fn ws_test_handshake_reply(accept_key: str, proto: Option<str>) -> Vec<u8> {
+    let resp: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+    resp.push(accept_key)
+    resp.push("\r\n")
+    match proto {
+        .Some(p) => {
+            resp.push("Sec-WebSocket-Protocol: ")
+            resp.push(p)
+            resp.push("\r\n")
+        }
+        .None => {}
+    }
+    resp.push("\r\n")
+    std.bytes.of_str(resp)
+}
+
+priv fn ws_test_server_run(move arg: WsTestServerArg) -> u8 needs { std.sys.Net, std.sys.Random } {
+    let WsTestServerArg { listener, mode, client_masked_ok, got_pong_ok } = move arg
+    let conn_opt = tls_srv_accept(listener)
+    let conn = match conn_opt {
+        .Some(h) => h
+        .None => {
+            std.sync.Shared.release_atomic(move client_masked_ok)
+            std.sync.Shared.release_atomic(move got_pong_ok)
+            return 0
+        }
+    }
+    let tls: Option<ServerConnection> = .None
+    if mode == WsTestServerMode.WssEcho {
+        let alpn: Vec<str> = [ALPN_HTTP11.clone()]
+        let cfg = match tls_test_server_alpn(alpn) {
+            .Ok(c) => c
+            .Err(_) => {
+                conn.close()
+                std.sync.Shared.release_atomic(move client_masked_ok)
+                std.sync.Shared.release_atomic(move got_pong_ok)
+                return 0
+            }
+        }
+        let sc = match ServerConnection.new(cfg) {
+            .Ok(c) => c
+            .Err(_) => {
+                conn.close()
+                std.sync.Shared.release_atomic(move client_masked_ok)
+                std.sync.Shared.release_atomic(move got_pong_ok)
+                return 0
+            }
+        }
+        let hs = match conn.take_fd() {
+            .Ok(fd) => {
+                let r = ServerConnection.complete_io(mut sc, fd)
+                conn.put_fd(move fd)
+                r
+            }
+            .Err(_) => {
+                conn.close()
+                std.sync.Shared.release_atomic(move client_masked_ok)
+                std.sync.Shared.release_atomic(move got_pong_ok)
+                return 0
+            }
+        }
+        if hs.is_err() {
+            conn.close()
+            std.sync.Shared.release_atomic(move client_masked_ok)
+            std.sync.Shared.release_atomic(move got_pong_ok)
+            return 0
+        }
+        tls = .Some(sc)
+    }
+
+    let req_opt = ws_test_srv_read_req(conn, mut tls)
+    let req_pair = match req_opt {
+        .Some(p) => p
+        .None => {
+            conn.close()
+            std.sync.Shared.release_atomic(move client_masked_ok)
+            std.sync.Shared.release_atomic(move got_pong_ok)
+            return 0
+        }
+    }
+    let req = req_pair.0
+    let decoder = WsDecoder.new()
+    if req_pair.1.len() > 0 {
+        let _ = decoder.push(req_pair.1.view_of())
+    }
+    let key = match ws_header_value(req.headers, "sec-websocket-key") {
+        .Some(v) => v.trim()
+        .None => {
+            conn.close()
+            std.sync.Shared.release_atomic(move client_masked_ok)
+            std.sync.Shared.release_atomic(move got_pong_ok)
+            return 0
+        }
+    }
+    let accept = if mode == WsTestServerMode.BadAccept {
+        "WRONGACCEPTKEY00000000000000="
+    } else {
+        websocket_accept_key(key)
+    }
+    let proto: Option<str> = match ws_header_value(req.headers, "sec-websocket-protocol") {
+        .Some(_) => .Some("chat")
+        .None => .None
+    }
+    let reply = ws_test_handshake_reply(accept, proto)
+    let _ = ws_test_srv_send_all(conn, mut tls, reply.view_of())
+
+    if mode == WsTestServerMode.BadAccept {
+        conn.close()
+        std.sync.Shared.release_atomic(move client_masked_ok)
+        std.sync.Shared.release_atomic(move got_pong_ok)
+        return 1
+    }
+    if mode == WsTestServerMode.MaskedFirstFrame {
+        let bad = encode_ws_frame(true, WsOpcode.Text, std.bytes.of_str("nope").view_of(), .Some([1, 2, 3, 4]))
+        let _ = ws_test_srv_send_all(conn, mut tls, bad.view_of())
+        conn.close()
+        std.sync.Shared.release_atomic(move client_masked_ok)
+        std.sync.Shared.release_atomic(move got_pong_ok)
+        return 1
+    }
+    if mode == WsTestServerMode.MaskedSecondFrame {
+        let combined = encode_ws_frame(true, WsOpcode.Text, std.bytes.of_str("ok").view_of(), .None)
+        let bad = encode_ws_frame(true, WsOpcode.Text, std.bytes.of_str("bad").view_of(), .Some([5, 6, 7, 8]))
+        combined.push_bytes(bad.view_of())
+        let _ = ws_test_srv_send_all(conn, mut tls, combined.view_of())
+        conn.close()
+        std.sync.Shared.release_atomic(move client_masked_ok)
+        std.sync.Shared.release_atomic(move got_pong_ok)
+        return 1
+    }
+
+    let first_checked = false
+    loop {
+        let chunk = ws_test_srv_recv(conn, mut tls, 8192)
+        if chunk.len() == 0 {
+            break
+        }
+        if !first_checked && chunk.len() >= 2 {
+            first_checked = true
+            let masked = (chunk[1] & 0x80) != 0
+            std.sync.Shared.with(client_masked_ok) { a =>
+                a.store(masked, std.sync.Ordering.Release)
+            }
+        }
+        let frames = match decoder.push(chunk.view_of()) {
+            .Ok(fs) => fs
+            .Err(_) => break
+        }
+        let stop = false
+        for frame in frames {
+            match frame.opcode {
+                .Text => {
+                    let text = match try std.text.from_utf8_slice(frame.payload.view_of()) {
+                        .Ok(s) => s
+                        .Err(_) => ""
+                    }
+                    if mode == WsTestServerMode.EchoAndFeatures && text == "hello-frag" {
+                        let p1 = encode_ws_frame(false, WsOpcode.Text, std.bytes.of_str("hel").view_of(), .None)
+                        let p2 = encode_ws_frame(true, WsOpcode.Continuation, std.bytes.of_str("lo-frag").view_of(), .None)
+                        p1.push_bytes(p2.view_of())
+                        let _ = ws_test_srv_send_all(conn, mut tls, p1.view_of())
+                        let ping = encode_ws_frame(true, WsOpcode.Ping, std.bytes.of_str("ping-42").view_of(), .None)
+                        let _ = ws_test_srv_send_all(conn, mut tls, ping.view_of())
+                    } else {
+                        let echo = encode_ws_frame(true, WsOpcode.Text, frame.payload.view_of(), .None)
+                        let _ = ws_test_srv_send_all(conn, mut tls, echo.view_of())
+                    }
+                }
+                .Binary => {
+                    if mode == WsTestServerMode.EchoAndFeatures && frame.payload.len() == 4 {
+                        let p1 = encode_ws_frame(false, WsOpcode.Binary, frame.payload.slice(0, 2).view_of(), .None)
+                        let p2 = encode_ws_frame(true, WsOpcode.Continuation, frame.payload.slice(2, 4).view_of(), .None)
+                        p1.push_bytes(p2.view_of())
+                        let _ = ws_test_srv_send_all(conn, mut tls, p1.view_of())
+                    } else {
+                        let echo = encode_ws_frame(true, WsOpcode.Binary, frame.payload.view_of(), .None)
+                        let _ = ws_test_srv_send_all(conn, mut tls, echo.view_of())
+                    }
+                }
+                .Pong => {
+                    if frame.payload == std.bytes.of_str("ping-42") {
+                        std.sync.Shared.with(got_pong_ok) { a =>
+                            a.store(true, std.sync.Ordering.Release)
+                        }
+                    }
+                }
+                .Close => {
+                    let close_echo = encode_ws_frame(true, WsOpcode.Close, frame.payload.view_of(), .None)
+                    let _ = ws_test_srv_send_all(conn, mut tls, close_echo.view_of())
+                    stop = true
+                    break
+                }
+                _ => {}
+            }
+        }
+        if stop {
+            break
+        }
+    }
+    match std.mem.take(mut tls) {
+        .Some(sc) => tls_srv_conn_close_notify(conn, mut sc)
+        .None => {}
+    }
+    conn.close()
+    std.sync.Shared.release_atomic(move client_masked_ok)
+    std.sync.Shared.release_atomic(move got_pong_ok)
+    1
+}
+
+priv fn ws_test_poll_until(
+    mut client: WebSocketClient,
+    want: u64,
+    timeout_ms: u64,
+) -> Vec<WsEvent> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let out: Vec<WsEvent> = []
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms * 1_000_000)
+    while out.len() < want && std.sys.Clock.now() < deadline {
+        let batch = client.poll()
+        for ev in batch {
+            out.push(ev.clone())
+        }
+        if out.len() < want {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    out
+}
+
+test "websocket_live_ws_echo_fragmented_ping_pong_and_close" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let bound = match ws_test_listen() {
+        .Some(v) => v
+        .None => { assert false; return }
+    }
+    let listener = bound.0
+    let port = bound.1
+    let masked_ok = std.sync.Shared.new_atomic<bool>(false)
+    let pong_ok = std.sync.Shared.new_atomic<bool>(false)
+    let arg = WsTestServerArg {
+        listener: listener
+        mode: WsTestServerMode.EchoAndFeatures
+        client_masked_ok: std.sync.Shared.share(masked_ok)
+        got_pong_ok: std.sync.Shared.share(pong_ok)
+    }
+    let srv = match std.sys.Thread.spawn(move arg, { move a => ws_test_server_run(move a) }) {
+        .Ok(h) => h
+        .Err(e) => {
+            let WsTestServerArg { listener: l, mode: _, client_masked_ok: m, got_pong_ok: p } = move e.arg
+            l.close()
+            std.sync.Shared.release_atomic(move m)
+            std.sync.Shared.release_atomic(move p)
+            std.sync.Shared.release_atomic(move masked_ok)
+            std.sync.Shared.release_atomic(move pong_ok)
+            assert false
+            return
+        }
+    }
+
+    let url: str = "ws://127.0.0.1:"
+    std.text.push_u64(mut url, port.to_u64())
+    url.push("/chat")
+    let protos: Vec<str> = ["chat", "json"]
+    let ws = match WebSocketClient.connect(url, protos.view_of(), .None, std.time.millis(2_000), .None) {
+        .Ok(c) => c
+        .Err(_) => {
+            let _ = srv.join()
+            std.sync.Shared.release_atomic(move masked_ok)
+            std.sync.Shared.release_atomic(move pong_ok)
+            assert false
+            return
+        }
+    }
+    assert ws.ready_state() == WsReadyState.Open
+    assert ws.protocol() == "chat"
+    assert ws.buffered_amount() == 0
+
+    assert ws.send_text("hello-frag").is_ok()
+    assert ws.buffered_amount() == 0
+    let evs1 = ws_test_poll_until(mut ws, 2, 1_500)
+    assert evs1.len() == 2
+    assert evs1[0] == WsEvent.Text("hello-frag")
+    assert evs1[1] == WsEvent.Ping(std.bytes.of_str("ping-42"))
+
+    let bin: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+    assert ws.send_binary(bin).is_ok()
+    let evs2 = ws_test_poll_until(mut ws, 1, 1_500)
+    assert evs2.len() == 1
+    assert evs2[0] == WsEvent.Binary([0xde, 0xad, 0xbe, 0xef])
+
+    assert ws.close(1000, "done").is_ok()
+    let evs3 = ws_test_poll_until(mut ws, 1, 1_500)
+    assert evs3.len() == 1
+    assert evs3[0] == WsEvent.Closed { code: 1000, reason: "done", was_clean: true }
+    assert ws.ready_state() == WsReadyState.Closed
+    ws.dispose()
+
+    let _ = srv.join()
+    let saw_mask = std.sync.Shared.with(masked_ok) { a => a.load(std.sync.Ordering.Acquire) }
+    let saw_pong = std.sync.Shared.with(pong_ok) { a => a.load(std.sync.Ordering.Acquire) }
+    std.sync.Shared.release_atomic(move masked_ok)
+    std.sync.Shared.release_atomic(move pong_ok)
+    assert saw_mask
+    assert saw_pong
+    }
+}
+
+test "websocket_live_ws_rejects_bad_accept_and_masked_server_frames" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    // 1. Bad Sec-WebSocket-Accept rejected during upgrade.
+    let b1 = match ws_test_listen() { .Some(v) => v, .None => { assert false; return } }
+    let m1 = std.sync.Shared.new_atomic<bool>(false)
+    let p1 = std.sync.Shared.new_atomic<bool>(false)
+    let a1 = WsTestServerArg {
+        listener: b1.0
+        mode: WsTestServerMode.BadAccept
+        client_masked_ok: std.sync.Shared.share(m1)
+        got_pong_ok: std.sync.Shared.share(p1)
+    }
+    let s1 = match std.sys.Thread.spawn(move a1, { move a => ws_test_server_run(move a) }) {
+        .Ok(h) => h
+        .Err(e) => {
+            let WsTestServerArg { listener: l, mode: _, client_masked_ok: m, got_pong_ok: p } = move e.arg
+            l.close()
+            std.sync.Shared.release_atomic(move m)
+            std.sync.Shared.release_atomic(move p)
+            std.sync.Shared.release_atomic(move m1)
+            std.sync.Shared.release_atomic(move p1)
+            assert false
+            return
+        }
+    }
+    let u1: str = "ws://127.0.0.1:"
+    std.text.push_u64(mut u1, b1.1.to_u64())
+    u1.push("/")
+    let r1 = WebSocketClient.connect(u1, [], .None, std.time.millis(1_500), .None)
+    let _ = s1.join()
+    std.sync.Shared.release_atomic(move m1)
+    std.sync.Shared.release_atomic(move p1)
+    match r1 {
+        .Err(msg) => assert msg.contains("Sec-WebSocket-Accept")
+        .Ok(ws) => { ws.dispose(); assert false }
+    }
+
+    // 2. Masked first frame rejected.
+    let b2 = match ws_test_listen() { .Some(v) => v, .None => { assert false; return } }
+    let m2 = std.sync.Shared.new_atomic<bool>(false)
+    let p2 = std.sync.Shared.new_atomic<bool>(false)
+    let a2 = WsTestServerArg {
+        listener: b2.0
+        mode: WsTestServerMode.MaskedFirstFrame
+        client_masked_ok: std.sync.Shared.share(m2)
+        got_pong_ok: std.sync.Shared.share(p2)
+    }
+    let s2 = match std.sys.Thread.spawn(move a2, { move a => ws_test_server_run(move a) }) {
+        .Ok(h) => h
+        .Err(e) => {
+            let WsTestServerArg { listener: l, mode: _, client_masked_ok: m, got_pong_ok: p } = move e.arg
+            l.close()
+            std.sync.Shared.release_atomic(move m)
+            std.sync.Shared.release_atomic(move p)
+            std.sync.Shared.release_atomic(move m2)
+            std.sync.Shared.release_atomic(move p2)
+            assert false
+            return
+        }
+    }
+    let u2: str = "ws://127.0.0.1:"
+    std.text.push_u64(mut u2, b2.1.to_u64())
+    u2.push("/")
+    let w2 = match WebSocketClient.connect(u2, [], .None, std.time.millis(1_500), .None) {
+        .Ok(c) => {
+            let e2 = ws_test_poll_until(mut c, 1, 1_500)
+            c.dispose()
+            assert e2.len() == 1
+            match e2[0] {
+                .Failed(_) => {}
+                _ => assert false
+            }
+            ()
+        }
+        .Err(msg) => {
+            assert msg.contains("masked")
+            ()
+        }
+    }
+    let _ = w2
+    let _ = s2.join()
+    std.sync.Shared.release_atomic(move m2)
+    std.sync.Shared.release_atomic(move p2)
+
+    // 3. Unmasked first frame followed by masked second frame in the same packet is rejected.
+    let b3 = match ws_test_listen() { .Some(v) => v, .None => { assert false; return } }
+    let m3 = std.sync.Shared.new_atomic<bool>(false)
+    let p3 = std.sync.Shared.new_atomic<bool>(false)
+    let a3 = WsTestServerArg {
+        listener: b3.0
+        mode: WsTestServerMode.MaskedSecondFrame
+        client_masked_ok: std.sync.Shared.share(m3)
+        got_pong_ok: std.sync.Shared.share(p3)
+    }
+    let s3 = match std.sys.Thread.spawn(move a3, { move a => ws_test_server_run(move a) }) {
+        .Ok(h) => h
+        .Err(e) => {
+            let WsTestServerArg { listener: l, mode: _, client_masked_ok: m, got_pong_ok: p } = move e.arg
+            l.close()
+            std.sync.Shared.release_atomic(move m)
+            std.sync.Shared.release_atomic(move p)
+            std.sync.Shared.release_atomic(move m3)
+            std.sync.Shared.release_atomic(move p3)
+            assert false
+            return
+        }
+    }
+    let u3: str = "ws://127.0.0.1:"
+    std.text.push_u64(mut u3, b3.1.to_u64())
+    u3.push("/")
+    let w3 = match WebSocketClient.connect(u3, [], .None, std.time.millis(1_500), .None) {
+        .Ok(c) => {
+            let e3 = ws_test_poll_until(mut c, 1, 1_500)
+            c.dispose()
+            assert e3.len() == 1
+            match e3[0] {
+                .Failed(_) => {}
+                _ => assert false
+            }
+            ()
+        }
+        .Err(msg) => {
+            assert msg.contains("masked")
+            ()
+        }
+    }
+    let _ = w3
+    let _ = s3.join()
+    std.sync.Shared.release_atomic(move m3)
+    std.sync.Shared.release_atomic(move p3)
+    }
+}
+
+test "websocket_live_wss_tls_echo_and_close" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let bound = match ws_test_listen() {
+        .Some(v) => v
+        .None => { assert false; return }
+    }
+    let listener = bound.0
+    let port = bound.1
+    let masked_ok = std.sync.Shared.new_atomic<bool>(false)
+    let pong_ok = std.sync.Shared.new_atomic<bool>(false)
+    let arg = WsTestServerArg {
+        listener: listener
+        mode: WsTestServerMode.WssEcho
+        client_masked_ok: std.sync.Shared.share(masked_ok)
+        got_pong_ok: std.sync.Shared.share(pong_ok)
+    }
+    let srv = match std.sys.Thread.spawn(move arg, { move a => ws_test_server_run(move a) }) {
+        .Ok(h) => h
+        .Err(e) => {
+            let WsTestServerArg { listener: l, mode: _, client_masked_ok: m, got_pong_ok: p } = move e.arg
+            l.close()
+            std.sync.Shared.release_atomic(move m)
+            std.sync.Shared.release_atomic(move p)
+            std.sync.Shared.release_atomic(move masked_ok)
+            std.sync.Shared.release_atomic(move pong_ok)
+            assert false
+            return
+        }
+    }
+
+    let cfg = match tls_test_client_config() {
+        .Ok(c) => c
+        .Err(_) => {
+            let _ = srv.join()
+            std.sync.Shared.release_atomic(move masked_ok)
+            std.sync.Shared.release_atomic(move pong_ok)
+            assert false
+            return
+        }
+    }
+    let url: str = "wss://localhost:"
+    std.text.push_u64(mut url, port.to_u64())
+    url.push("/secure")
+    let ws = match WebSocketClient.connect(url, [], .Some(cfg), std.time.millis(3_000), .None) {
+        .Ok(c) => c
+        .Err(_) => {
+            let _ = srv.join()
+            std.sync.Shared.release_atomic(move masked_ok)
+            std.sync.Shared.release_atomic(move pong_ok)
+            assert false
+            return
+        }
+    }
+    assert ws.ready_state() == WsReadyState.Open
+    assert ws.send_text("tls-secret").is_ok()
+    let e1 = ws_test_poll_until(mut ws, 1, 2_000)
+    assert e1.len() == 1
+    assert e1[0] == WsEvent.Text("tls-secret")
+
+    assert ws.send_binary([1, 2, 3, 4, 5]).is_ok()
+    let e2 = ws_test_poll_until(mut ws, 1, 2_000)
+    assert e2.len() == 1
+    assert e2[0] == WsEvent.Binary([1, 2, 3, 4, 5])
+
+    assert ws.close(1000, "bye").is_ok()
+    let e3 = ws_test_poll_until(mut ws, 1, 2_000)
+    assert e3.len() == 1
+    assert e3[0] == WsEvent.Closed { code: 1000, reason: "bye", was_clean: true }
+    ws.dispose()
+
+    let _ = srv.join()
+    let saw_mask = std.sync.Shared.with(masked_ok) { a => a.load(std.sync.Ordering.Acquire) }
+    std.sync.Shared.release_atomic(move masked_ok)
+    std.sync.Shared.release_atomic(move pong_ok)
+    assert saw_mask
+    }
+}
