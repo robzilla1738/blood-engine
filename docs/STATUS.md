@@ -32,11 +32,11 @@ A warm test cache can report fewer executed tests and a cache count; picked,
 passed, failed, and skipped counts are meaningful. Per-package non-skipped
 source declarations: `ae-a11y` 179, `ae-agent` 14, `ae-appkit` 21, `ae-audio`
 30, `ae-base` 5, `ae-codec` 109, `ae-codegen` 61, `ae-compositor` 15, `ae-css`
-336, `ae-devtools` 20, `ae-dom` 198, `ae-embed` 113, `ae-embed-ffi` 17,
+336, `ae-devtools` 20, `ae-dom` 198, `ae-embed` 114, `ae-embed-ffi` 17,
 `ae-encoding` 68, `ae-extensions` 27, `ae-gc` 79, `ae-gpu` 56 (55
 macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 37,
 `ae-ipc-schema` 58, `ae-jit` 273, `ae-jit-masm` 2, `ae-js-bytecode` 12,
-`ae-js-syntax` 34, `ae-js-vm` 306, `ae-kernel` 48, `ae-layout` 574, `ae-net`
+`ae-js-syntax` 34, `ae-js-vm` 308, `ae-kernel` 48, `ae-layout` 574, `ae-net`
 503, `ae-page` 128 (1 skip; 129 declarations), `ae-paint` 165, `ae-pdf` 64,
 `ae-raster` 91, `ae-regex` 60, `ae-render-tree` 35 (2 skips; 37 declarations),
 `ae-renderer` 28, `ae-runtime` 261, `ae-sandbox` 31, `ae-shader` 19,
@@ -46,9 +46,9 @@ skipped; 40 local declarations), `ae-style` 338 (1 WPT skip; 339 declarations),
 `ae-testing` 390, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
 `ae-webidl` 3, `ae-webnn` 12, `ae-webrtc` 35, `ae-workers` 12, `ae-xml` 32,
 `ae-xslt` 69, `fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0;
-total **6,552 non-skipped source declarations**, **7 `@skip` declarations**,
-and **6,559 declarations** including skipped/target-gated tests. The macOS run
-picks 6,551 (the Linux-only Vulkan test is not picked on macOS and is reported
+total **6,558 non-skipped source declarations**, **7 `@skip` declarations**,
+and **6,565 declarations** including skipped/target-gated tests. The macOS run
+picks 6,557 (the Linux-only Vulkan test is not picked on macOS and is reported
 as skipped) with 8 runtime skips. Scoped queries include
 transitive dependency tests (for example `blood test crates/ae-testing` reports
 390 picked / 390 passed / 0 skipped). All skips are listed below.
@@ -121,7 +121,7 @@ documented, not blocking check/test. See [TESTING.md](TESTING.md#lint-status).
 | --- | ---: | --- |
 | Rust workspace crates mirrored | 56 | 56/56 Blood packages exist (54 pre-80d + `ae-idl`, `ae-page`) |
 | Complete port scope | 55 | Public API/module coverage and ported tests pass (with documented reference/Blood gaps and limits; not full 80d9660b parity) |
-| Partial crates | 1 | `ae-js-vm` — arena interpreter (306 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
+| Partial crates | 1 | `ae-js-vm` — arena interpreter (308 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
 | Ancillary packages | 5 | `xtask` (22 tests), `bindings` (19 tests), `devtools-ui` (7 tests), `fuzz` (262 tests; 88 seeded targets, 82 seed files), and `cli` (0 tests; thin root CLI wrapper for `ae-shell-headless`) |
 | Packages with `PORT_STATUS.md` | 53 | Listed below; `ae-base`, `ae-jit-masm`, and `ae-js-syntax` record limits in module comments/docs |
 
@@ -145,7 +145,7 @@ or erases reference-scope limits.
 
 Several have honest limits that do not reduce port scope but matter for users:
 
-- **`ae-js-vm` (partial, 306 tests):** arena interpreter with `JsValue`/`Vec`
+- **`ae-js-vm` (partial, 308 tests):** arena interpreter with `JsValue`/`Vec`
   arenas, WebAssembly JS API, broad WebCrypto, Intl/Temporal subset, modules/
   source-phase/ShadowRealm, Worker/WebSocket interfaces, streams/fetch objects,
   DOM platform with XPath/XSLTProcessor/HTML extras/IndexedDB JS, mark-and-sweep

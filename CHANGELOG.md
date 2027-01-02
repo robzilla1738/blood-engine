@@ -7,6 +7,26 @@ Blood Engine changes.
 
 ## [Unreleased] — 2027-01-01
 
+- **Arrow lexical capture and DOM snapshot cleanup (item 7 site rerun):** arrow
+  functions now capture lexical `this` and `new.target` on their closure object
+  and restore both in `call_user`, tail-call, and script frames, with the GC
+  marking the captured values; this removes MDN's Glean upload-worker
+  `TypeError` retry loop. `dom_import_snapshot` now detaches unmapped stale
+  nodes and drops their stale child links before custom-element upgrades,
+  removing git-scm.com's pagefind `for(;this.firstChild;)` loop. Added
+  regression tests `arrow functions capture lexical this and new.target` and
+  `dom sync import detaches old tree before custom element upgrades`. All 12
+  accessible sites completed with exit 0 and fresh Chrome reference captures:
+  11 pass, github.com fails (top navigation paints but the hero h1 is not
+  visible and 3 core-bundle syntax errors are logged at 42.4 s / 4.3 GiB peak
+  RSS), and Stack Overflow/W3C remain `site refused the browser` (not retried).
+  MDN and git-scm.com finish with zero script errors; every visible difference
+  from Chrome on every site is listed in
+  `evidence/compat-lab/item7-site-rerun-2027-01-02/`. Verification: `blood
+  check` ok; `blood test --timeout 300` reported `picked=6557 executed=4827
+  passed=6557 failed=0 skipped=8 refused=0 cached=1730`; `blood run xtask --
+  status` passed with 0 violations. Current source declares 6,558 non-skipped
+  tests and 7 `@skip` declarations (6,565 declarations total).
 - **CSS layout fallback audit:** page-settable layout values in `ae-layout`
   now fall back instead of aborting or dropping content. Grid, flex, table,
   multicol, math, shape, ruby, vertical writing-mode, alignment, gap, sizing,
