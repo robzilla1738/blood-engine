@@ -1,0 +1,2937 @@
+namespace ae.raster
+
+// Tile-local command culling, top-down opaque occlusion, uniform-run memoization,
+// and real OS-threaded execution for `FastCpuRasterizer`.
+//
+// 100% pure Blood: zero C, zero unsafe. Every floating-point operation matches
+// `cpu.blood` in exact order so output is bit-identical across thread counts,
+// tile sizes, and SIMD profiles.
+
+priv fn detect_cpu_threads() -> u64 {
+    // Pure Blood cannot call `std.os.cpu_count()` (`needs { std.os.Libc }`) or
+    // wire `PoolTasks` inside a non-entry function, so `threads == 0` uses 8
+    // workers while explicit `options.threads` uses the requested count.
+    8
+}
+
+priv fn resolved_fast_workers(options: FastRasterOptions, work_units: u64) -> u64 {
+    if work_units <= 1 {
+        return 1
+    }
+    let requested = if options.threads == 0 {
+        detect_cpu_threads()
+    } else {
+        options.threads
+    }
+    let clamped = if requested < 1 { 1 } else { requested }
+    std.num.min(clamped, work_units)
+}
+
+@derive(Copy, Eq)
+priv struct PixelBox {
+    x0: u32
+    y0: u32
+    x1: u32
+    y1: u32
+}
+
+priv fn pixel_box_intersect(a: PixelBox, b: PixelBox) -> Option<PixelBox> {
+    let x0 = std.num.max(a.x0, b.x0)
+    let y0 = std.num.max(a.y0, b.y0)
+    let x1 = std.num.min(a.x1, b.x1)
+    let y1 = std.num.min(a.y1, b.y1)
+    if x1 > x0 && y1 > y0 {
+        .Some(PixelBox { x0: x0, y0: y0, x1: x1, y1: y1 })
+    } else {
+        .None
+    }
+}
+
+/// Exact integer interior `[ix0..ix1, iy0..iy1)` where `rect_coverage == 1.0`.
+priv fn rect_interior_box(effective: Rect, width: u32, height: u32) -> Option<PixelBox> {
+    let max_w = exact_u32_to_f32(width)
+    let max_h = exact_u32_to_f32(height)
+    let fx0 = std.f32.clamp(std.f32.ceil(effective.x0), 0.0, max_w)
+    let fy0 = std.f32.clamp(std.f32.ceil(effective.y0), 0.0, max_h)
+    let fx1 = std.f32.clamp(std.f32.floor(effective.x1), 0.0, max_w)
+    let fy1 = std.f32.clamp(std.f32.floor(effective.y1), 0.0, max_h)
+    let ix0 = clipped_f32_to_u32(fx0)
+    let iy0 = clipped_f32_to_u32(fy0)
+    let ix1 = clipped_f32_to_u32(fx1)
+    let iy1 = clipped_f32_to_u32(fy1)
+    if ix1 > ix0 && iy1 > iy0 {
+        .Some(PixelBox { x0: ix0, y0: iy0, x1: ix1, y1: iy1 })
+    } else {
+        .None
+    }
+}
+
+priv fn pixel_box_contains(outer: PixelBox, inner: PixelBox) -> bool {
+    outer.x0 <= inner.x0
+        && outer.y0 <= inner.y0
+        && outer.x1 >= inner.x1
+        && outer.y1 >= inner.y1
+}
+
+priv struct PreparedGradient {
+    x0: f32
+    y0: f32
+    dx: f32
+    dy: f32
+    len_sq: f32
+    from: [f32; 4]
+    to: [f32; 4]
+    start_pos: f32
+    end_pos: f32
+    end_color: LinearColor
+    encoded: bool
+    opaque: bool
+}
+
+priv fn prepare_gradient(gradient: LinearGradient) -> PreparedGradient {
+    let dx = gradient.x1 - gradient.x0
+    let dy = gradient.y1 - gradient.y0
+    let len_sq = (dx * dx) + (dy * dy)
+    let encoded = gradient.interpolation == ColorSpace.Srgb
+    let from = premultiply_gradient(gradient.start_color, encoded)
+    let to = premultiply_gradient(gradient.end_color, encoded)
+    let opaque = from[3] >= 1.0 && to[3] >= 1.0
+    PreparedGradient {
+        x0: gradient.x0
+        y0: gradient.y0
+        dx: dx
+        dy: dy
+        len_sq: len_sq
+        from: from
+        to: to
+        start_pos: gradient.start_pos
+        end_pos: gradient.end_pos
+        end_color: gradient.end_color
+        encoded: encoded
+        opaque: opaque
+    }
+}
+
+priv fn eval_gradient_t(grad: PreparedGradient, x: f32, y: f32) -> f32 {
+    let numerator = ((x - grad.x0) * grad.dx) + ((y - grad.y0) * grad.dy)
+    let line_t = std.f32.clamp(numerator / grad.len_sq, 0.0, 1.0)
+    if grad.end_pos > grad.start_pos {
+        std.f32.clamp((line_t - grad.start_pos) / (grad.end_pos - grad.start_pos), 0.0, 1.0)
+    } else if line_t < grad.start_pos {
+        0.0
+    } else {
+        1.0
+    }
+}
+
+priv fn eval_gradient_at_t(grad: PreparedGradient, t: f32) -> LinearColor {
+    let a = grad.from[3] + ((grad.to[3] - grad.from[3]) * t)
+    if a == 0.0 {
+        return LinearColor.TRANSPARENT
+    }
+    let r = gradient_channel(grad.from, grad.to, 0, t, a, grad.encoded)
+    let g = gradient_channel(grad.from, grad.to, 1, t, a, grad.encoded)
+    let b = gradient_channel(grad.from, grad.to, 2, t, a, grad.encoded)
+    LinearColor { r: r, g: g, b: b, a: a }
+}
+
+priv fn eval_gradient_color(grad: PreparedGradient, x: f32, y: f32) -> LinearColor {
+    if grad.len_sq == 0.0 {
+        return grad.end_color
+    }
+    eval_gradient_at_t(grad, eval_gradient_t(grad, x, y))
+}
+
+priv enum PreparedCmd {
+    SolidRect {
+        effective: Rect
+        bounds: PixelBox
+        interior: Option<PixelBox>
+        src: PremulLinearColor
+        opaque: bool
+    }
+    LinearGradientRect {
+        effective: Rect
+        bounds: PixelBox
+        interior: Option<PixelBox>
+        gradient: PreparedGradient
+    }
+    AnalyticSolidPath {
+        fixed: FixedPath
+        fill_rule: FillRule
+        src: PremulLinearColor
+        clip: Option<Rect>
+        bounds: PixelBox
+    }
+    AnalyticGradientPath {
+        fixed: FixedPath
+        fill_rule: FillRule
+        gradient: PreparedGradient
+        clip: Option<Rect>
+        bounds: PixelBox
+    }
+    SampledSolidPath {
+        segments: Vec<LineSegment>
+        fill_rule: FillRule
+        src: PremulLinearColor
+        clip: Option<Rect>
+        bounds: PixelBox
+    }
+    SampledGradientPath {
+        segments: Vec<LineSegment>
+        fill_rule: FillRule
+        gradient: PreparedGradient
+        clip: Option<Rect>
+        bounds: PixelBox
+    }
+    GlyphRun {
+        glyphs: Vec<GlyphPlacement>
+        placed: Vec<PlacedGlyph>
+        src: PremulLinearColor
+        clip: Option<Rect>
+        bounds: PixelBox
+    }
+    Image {
+        rect: Rect
+        tile: Option<Rect>
+        image: Image
+        opacity: f32
+        clip: Option<Rect>
+        bounds: PixelBox
+    }
+    ProjectedImage {
+        rect: Rect
+        image: Image
+        projection: Projection
+        opacity: f32
+        clip: Option<Rect>
+        bounds: PixelBox
+    }
+}
+
+priv fn prepared_cmd_bounds(cmd: PreparedCmd) -> PixelBox {
+    match cmd {
+        .SolidRect { bounds, .. } => bounds
+        .LinearGradientRect { bounds, .. } => bounds
+        .AnalyticSolidPath { bounds, .. } => bounds
+        .AnalyticGradientPath { bounds, .. } => bounds
+        .SampledSolidPath { bounds, .. } => bounds
+        .SampledGradientPath { bounds, .. } => bounds
+        .GlyphRun { bounds, .. } => bounds
+        .Image { bounds, .. } => bounds
+        .ProjectedImage { bounds, .. } => bounds
+    }
+}
+
+priv struct PreparedScene {
+    width: u32
+    height: u32
+    tile_size: u32
+    cols: u32
+    rows: u32
+    commands: Vec<PreparedCmd>
+    tile_cmds: Vec<Vec<u64>>
+    tile_base: Vec<PremulLinearColor>
+}
+
+priv fn scene_has_layers(commands: [DisplayCommand]) -> bool {
+    for cmd in commands {
+        match cmd {
+            .BeginLayer => return true
+            .EndLayer { .. } => return true
+            .EndBlendLayer { .. } => return true
+            .BeginClipLayer => return true
+            .EndClipLayer { .. } => return true
+            .BeginAlphaMask => return true
+            .EndAlphaMask => return true
+            .BackdropFilter { .. } => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn rect_cmd_effective(
+    rect: Rect,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<(Rect, PixelBox)> {
+    if rect.is_empty() {
+        return .None
+    }
+    let effective = match clip {
+        .Some(clip_rect) => match rect.intersection(clip_rect) {
+            .Some(value) => value
+            .None => return .None
+        }
+        .None => rect
+    }
+    match effective.pixel_bounds(width, height) {
+        .Some(b) => .Some((effective, PixelBox { x0: b.0, y0: b.1, x1: b.2, y1: b.3 }))
+        .None => .None
+    }
+}
+
+priv fn segments_pixel_bounds(
+    segments: [LineSegment],
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<PixelBox> {
+    if segments.is_empty() {
+        return .None
+    }
+    let min_x = std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_x = std.f32.NEG_INFINITY
+    let max_y = std.f32.NEG_INFINITY
+    for segment in segments {
+        min_x = std.f32.min(std.f32.min(min_x, segment.from.x), segment.to.x)
+        min_y = std.f32.min(std.f32.min(min_y, segment.from.y), segment.to.y)
+        max_x = std.f32.max(std.f32.max(max_x, segment.from.x), segment.to.x)
+        max_y = std.f32.max(std.f32.max(max_y, segment.from.y), segment.to.y)
+    }
+    let bounds = Rect { x0: min_x, y0: min_y, x1: max_x, y1: max_y }
+    let clipped = match clip {
+        .Some(clip_rect) => match bounds.intersection(clip_rect) {
+            .Some(value) => value
+            .None => return .None
+        }
+        .None => bounds
+    }
+    match clipped.pixel_bounds(width, height) {
+        .Some(b) => .Some(PixelBox { x0: b.0, y0: b.1, x1: b.2, y1: b.3 })
+        .None => .None
+    }
+}
+
+priv fn try_prepare_flat_scene(
+    scene: DisplayScene,
+    options: FastRasterOptions,
+) -> Result<Option<PreparedScene>, RasterError> {
+    if scene_has_layers(scene.commands) {
+        return .Ok(.None)
+    }
+    let width = scene.width
+    let height = scene.height
+    let tile_size = options.tile_size
+    let cols = tile_columns(width, tile_size)
+    let rows = tile_rows(height, tile_size)
+    let total_tiles = cols.to_u64() * rows.to_u64()
+    let bg = PremulLinearColor.from_straight(scene.background)
+    let commands: Vec<PreparedCmd> = Vec.with_capacity(scene.commands.len())
+    let tile_cmds: Vec<Vec<u64>> = Vec.with_capacity(total_tiles)
+    for _ in 0..total_tiles {
+        tile_cmds.push(Vec.new<u64>())
+    }
+    let tile_base: Vec<PremulLinearColor> = Vec.filled<PremulLinearColor>(total_tiles, bg)
+
+    for cmd in scene.commands {
+        let prepared_opt: Option<PreparedCmd> = match cmd {
+            .SolidRect { rect, color, clip } => {
+                let src = PremulLinearColor.from_straight(color)
+                if src.a <= 0.0 {
+                    .None
+                } else {
+                    match rect_cmd_effective(rect, clip, width, height) {
+                        .Some((effective, bounds)) => {
+                            let opaque = src.a >= 1.0
+                            let normalized = if opaque {
+                                PremulLinearColor { r: src.r, g: src.g, b: src.b, a: 1.0 }
+                            } else {
+                                src
+                            }
+                            let interior = rect_interior_box(effective, width, height)
+                            .Some(PreparedCmd.SolidRect {
+                                effective: effective
+                                bounds: bounds
+                                interior: interior
+                                src: normalized
+                                opaque: opaque
+                            })
+                        }
+                        .None => .None
+                    }
+                }
+            }
+            .LinearGradientRect { rect, gradient, clip } => {
+                gradient.validate()?
+                match rect_cmd_effective(rect, clip, width, height) {
+                    .Some((effective, bounds)) => {
+                        let interior = rect_interior_box(effective, width, height)
+                        .Some(PreparedCmd.LinearGradientRect {
+                            effective: effective
+                            bounds: bounds
+                            interior: interior
+                            gradient: prepare_gradient(gradient)
+                        })
+                    }
+                    .None => .None
+                }
+            }
+            .FillPath { path, fill_rule, color, clip } => {
+                let src = PremulLinearColor.from_straight(color)
+                if src.a <= 0.0 {
+                    .None
+                } else {
+                    let use_analytic = options.analytic_aa
+                    if !use_analytic {
+                        if path.control_bounds() is .Some(b) {
+                            let area = std.f32.max(b.x1 - b.x0, 0.0)
+                                * std.f32.max(b.y1 - b.y0, 0.0)
+                            if area >= 500_000.0 {
+                                use_analytic = true
+                            }
+                        }
+                    }
+                    if use_analytic {
+                        let fixed = FixedPath.flatten(path, REFERENCE_FLATTEN_TOLERANCE)?
+                        match fixed.pixel_bounds(clip, width, height) {
+                            .Some(b) => {
+                                let normalized = if src.a >= 1.0 {
+                                    PremulLinearColor { r: src.r, g: src.g, b: src.b, a: 1.0 }
+                                } else {
+                                    src
+                                }
+                                .Some(PreparedCmd.AnalyticSolidPath {
+                                    fixed: fixed
+                                    fill_rule: fill_rule
+                                    src: normalized
+                                    clip: clip
+                                    bounds: PixelBox { x0: b.0, y0: b.1, x1: b.2, y1: b.3 }
+                                })
+                            }
+                            .None => .None
+                        }
+                    } else {
+                        let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?
+                        match segments_pixel_bounds(segments, clip, width, height) {
+                            .Some(bounds) => .Some(PreparedCmd.SampledSolidPath {
+                                segments: segments
+                                fill_rule: fill_rule
+                                src: src
+                                clip: clip
+                                bounds: bounds
+                            })
+                            .None => .None
+                        }
+                    }
+                }
+            }
+            .LinearGradientPath { path, fill_rule, gradient, clip } => {
+                gradient.validate()?
+                let prepared_grad = prepare_gradient(gradient)
+                if options.analytic_aa {
+                    let fixed = FixedPath.flatten(path, REFERENCE_FLATTEN_TOLERANCE)?
+                    match fixed.pixel_bounds(clip, width, height) {
+                        .Some(b) => .Some(PreparedCmd.AnalyticGradientPath {
+                            fixed: fixed
+                            fill_rule: fill_rule
+                            gradient: prepared_grad
+                            clip: clip
+                            bounds: PixelBox { x0: b.0, y0: b.1, x1: b.2, y1: b.3 }
+                        })
+                        .None => .None
+                    }
+                } else {
+                    let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?
+                    match segments_pixel_bounds(segments, clip, width, height) {
+                        .Some(bounds) => .Some(PreparedCmd.SampledGradientPath {
+                            segments: segments
+                            fill_rule: fill_rule
+                            gradient: prepared_grad
+                            clip: clip
+                            bounds: bounds
+                        })
+                        .None => .None
+                    }
+                }
+            }
+            .GlyphRun { glyphs, color, clip } => {
+                let src = PremulLinearColor.from_straight(color)
+                let placed: Vec<PlacedGlyph> = []
+                for gi in 0..glyphs.len() {
+                    match place_glyph(gi, glyphs[gi], clip, width, height)? {
+                        .Some(span) => placed.push(span)
+                        .None => {}
+                    }
+                }
+                if src.a <= 0.0 {
+                    .None
+                } else {
+                    match union_span(placed) {
+                        .Some(b) => .Some(PreparedCmd.GlyphRun {
+                            glyphs: glyphs.clone()
+                            placed: placed
+                            src: src
+                            clip: clip
+                            bounds: PixelBox { x0: b.0, y0: b.1, x1: b.2, y1: b.3 }
+                        })
+                        .None => .None
+                    }
+                }
+            }
+            .Image { rect, image, opacity, clip } => {
+                if opacity == 0.0 {
+                    .None
+                } else {
+                    match rect_cmd_effective(rect, clip, width, height) {
+                        .Some((_, bounds)) => .Some(PreparedCmd.Image {
+                            rect: rect
+                            tile: .None
+                            image: image.clone()
+                            opacity: opacity
+                            clip: clip
+                            bounds: bounds
+                        })
+                        .None => .None
+                    }
+                }
+            }
+            .RepeatedImage { rect, tile, image, opacity, clip } => {
+                if opacity == 0.0 {
+                    .None
+                } else {
+                    match rect_cmd_effective(rect, clip, width, height) {
+                        .Some((_, bounds)) => .Some(PreparedCmd.Image {
+                            rect: rect
+                            tile: .Some(tile)
+                            image: image.clone()
+                            opacity: opacity
+                            clip: clip
+                            bounds: bounds
+                        })
+                        .None => .None
+                    }
+                }
+            }
+            .ProjectedImage { rect, image, projection, opacity, clip } => {
+                if opacity <= 0.0 {
+                    .None
+                } else {
+                    match rect_cmd_effective(rect, clip, width, height) {
+                        .Some((_, bounds)) => .Some(PreparedCmd.ProjectedImage {
+                            rect: rect
+                            image: image.clone()
+                            projection: projection
+                            opacity: opacity
+                            clip: clip
+                            bounds: bounds
+                        })
+                        .None => .None
+                    }
+                }
+            }
+            _ => return .Ok(.None)
+        }
+        if prepared_opt is .Some(prepared) {
+            let b = prepared_cmd_bounds(prepared)
+            let tx0 = b.x0 / tile_size
+            let ty0 = b.y0 / tile_size
+            let tx1 = (b.x1 - 1) / tile_size
+            let ty1 = (b.y1 - 1) / tile_size
+            let cmd_index = commands.len()
+            let is_opaque_rect = false
+            let opaque_src = transparent()
+            let interior_opt: Option<PixelBox> = .None
+            match prepared {
+                .SolidRect { opaque, src, interior, .. } => {
+                    is_opaque_rect = opaque
+                    opaque_src = src
+                    interior_opt = interior
+                }
+                _ => {}
+            }
+            commands.push(prepared)
+            for ty in ty0..=ty1 {
+                let py0 = ty * tile_size
+                let py1 = std.num.min(py0 + tile_size, height)
+                let row_off = ty.to_u64() * cols.to_u64()
+                for tx in tx0..=tx1 {
+                    let px0 = tx * tile_size
+                    let px1 = std.num.min(px0 + tile_size, width)
+                    let tbox = PixelBox { x0: px0, y0: py0, x1: px1, y1: py1 }
+                    let tidx = row_off + tx.to_u64()
+                    if is_opaque_rect && interior_opt is .Some(inner) && pixel_box_contains(inner, tbox) {
+                        // Top-down opaque occlusion: discard everything beneath in this tile.
+                        tile_cmds[tidx].clear()
+                        tile_base[tidx] = opaque_src
+                    } else {
+                        tile_cmds[tidx].push(cmd_index)
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(.Some(PreparedScene {
+        width: width
+        height: height
+        tile_size: tile_size
+        cols: cols
+        rows: rows
+        commands: commands
+        tile_cmds: tile_cmds
+        tile_base: tile_base
+    }))
+}
+
+priv fn draw_solid_rect_tile(
+    mut tile_buf: Vec<PremulLinearColor>,
+    tbox: PixelBox,
+    tw: u32,
+    effective: Rect,
+    bounds: PixelBox,
+    interior: Option<PixelBox>,
+    src: PremulLinearColor,
+    opaque: bool,
+) {
+    let clipped = match pixel_box_intersect(tbox, bounds) {
+        .Some(v) => v
+        .None => return
+    }
+    let tw_u64 = tw.to_u64()
+    let inner_opt: Option<PixelBox> = match interior {
+        .Some(inner) => pixel_box_intersect(clipped, inner)
+        .None => .None
+    }
+    let last_dst_bits: [u32; 4] = [0; 4]
+    let last_out = src
+    let have_last = false
+
+    // Fast path for the integer interior where coverage is identically 1.0.
+    if inner_opt is .Some(inner) {
+        let ix0 = (inner.x0 - tbox.x0).to_u64()
+        let ix1 = (inner.x1 - tbox.x0).to_u64()
+        if opaque {
+            for y in inner.y0..inner.y1 {
+                let row = (y - tbox.y0).to_u64() * tw_u64
+                for lx in ix0..ix1 {
+                    tile_buf[row + lx] = src
+                }
+            }
+        } else {
+            for y in inner.y0..inner.y1 {
+                let row = (y - tbox.y0).to_u64() * tw_u64
+                for lx in ix0..ix1 {
+                    let idx = row + lx
+                    let dst = tile_buf[idx]
+                    let bits = color_bits(dst)
+                    if have_last && bits_equal(bits, last_dst_bits) {
+                        tile_buf[idx] = last_out
+                    } else {
+                        let out = composite_srgb(src, dst)
+                        last_dst_bits = bits
+                        last_out = out
+                        have_last = true
+                        tile_buf[idx] = out
+                    }
+                }
+            }
+        }
+    }
+
+    // Border strips with fractional edge coverage.
+    let top_end = match inner_opt { .Some(inner) => inner.y0, .None => clipped.y1 }
+    let bot_start = match inner_opt { .Some(inner) => inner.y1, .None => clipped.y1 }
+    for y in clipped.y0..top_end {
+        draw_solid_rect_cov_span(mut tile_buf, tbox, tw_u64, effective, src, y, clipped.x0, clipped.x1)
+    }
+    if inner_opt is .Some(inner) {
+        for y in inner.y0..inner.y1 {
+            if clipped.x0 < inner.x0 {
+                draw_solid_rect_cov_span(mut tile_buf, tbox, tw_u64, effective, src, y, clipped.x0, inner.x0)
+            }
+            if inner.x1 < clipped.x1 {
+                draw_solid_rect_cov_span(mut tile_buf, tbox, tw_u64, effective, src, y, inner.x1, clipped.x1)
+            }
+        }
+    }
+    for y in bot_start..clipped.y1 {
+        draw_solid_rect_cov_span(mut tile_buf, tbox, tw_u64, effective, src, y, clipped.x0, clipped.x1)
+    }
+}
+
+priv fn draw_solid_rect_cov_span(
+    mut tile_buf: Vec<PremulLinearColor>,
+    tbox: PixelBox,
+    tw: u64,
+    effective: Rect,
+    src: PremulLinearColor,
+    y: u32,
+    x0: u32,
+    x1: u32,
+) {
+    let cy = exact_u32_to_f32(y) + 0.5
+    let row = (y - tbox.y0).to_u64() * tw
+    for x in x0..x1 {
+        let cx = exact_u32_to_f32(x) + 0.5
+        let cov = rect_coverage(effective, cx, cy)
+        if cov == 0.0 {
+            continue
+        }
+        let idx = row + (x - tbox.x0).to_u64()
+        tile_buf[idx] = composite_srgb(src.scaled_coverage(cov), tile_buf[idx])
+    }
+}
+
+priv fn draw_gradient_rect_tile(
+    mut tile_buf: Vec<PremulLinearColor>,
+    tbox: PixelBox,
+    tw: u32,
+    effective: Rect,
+    bounds: PixelBox,
+    interior: Option<PixelBox>,
+    grad: PreparedGradient,
+) {
+    let clipped = match pixel_box_intersect(tbox, bounds) {
+        .Some(v) => v
+        .None => return
+    }
+    let tw_u64 = tw.to_u64()
+    let inner_opt: Option<PixelBox> = match interior {
+        .Some(inner) => pixel_box_intersect(clipped, inner)
+        .None => .None
+    }
+    let have_t = false
+    let last_t_bits: u32 = 0
+    let last_premul = transparent()
+    if inner_opt is .Some(inner) {
+        for y in inner.y0..inner.y1 {
+            let cy = exact_u32_to_f32(y) + 0.5
+            let row = (y - tbox.y0).to_u64() * tw_u64
+            for x in inner.x0..inner.x1 {
+                let cx = exact_u32_to_f32(x) + 0.5
+                let premul = if grad.len_sq == 0.0 {
+                    PremulLinearColor.from_straight(grad.end_color)
+                } else {
+                    let t = eval_gradient_t(grad, cx, cy)
+                    let tb = std.f32.to_bits(t)
+                    if have_t && tb == last_t_bits {
+                        last_premul
+                    } else {
+                        let p = PremulLinearColor.from_straight(eval_gradient_at_t(grad, t))
+                        last_t_bits = tb
+                        last_premul = p
+                        have_t = true
+                        p
+                    }
+                }
+                let idx = row + (x - tbox.x0).to_u64()
+                if grad.opaque {
+                    tile_buf[idx] = premul
+                } else {
+                    tile_buf[idx] = composite_srgb(premul, tile_buf[idx])
+                }
+            }
+        }
+    }
+    let top_end = match inner_opt { .Some(inner) => inner.y0, .None => clipped.y1 }
+    let bot_start = match inner_opt { .Some(inner) => inner.y1, .None => clipped.y1 }
+    for y in clipped.y0..top_end {
+        draw_gradient_rect_cov_span(mut tile_buf, tbox, tw_u64, effective, grad, y, clipped.x0, clipped.x1)
+    }
+    if inner_opt is .Some(inner) {
+        for y in inner.y0..inner.y1 {
+            if clipped.x0 < inner.x0 {
+                draw_gradient_rect_cov_span(mut tile_buf, tbox, tw_u64, effective, grad, y, clipped.x0, inner.x0)
+            }
+            if inner.x1 < clipped.x1 {
+                draw_gradient_rect_cov_span(mut tile_buf, tbox, tw_u64, effective, grad, y, inner.x1, clipped.x1)
+            }
+        }
+    }
+    for y in bot_start..clipped.y1 {
+        draw_gradient_rect_cov_span(mut tile_buf, tbox, tw_u64, effective, grad, y, clipped.x0, clipped.x1)
+    }
+}
+
+priv fn draw_gradient_rect_cov_span(
+    mut tile_buf: Vec<PremulLinearColor>,
+    tbox: PixelBox,
+    tw: u64,
+    effective: Rect,
+    grad: PreparedGradient,
+    y: u32,
+    x0: u32,
+    x1: u32,
+) {
+    let cy = exact_u32_to_f32(y) + 0.5
+    let row = (y - tbox.y0).to_u64() * tw
+    for x in x0..x1 {
+        let cx = exact_u32_to_f32(x) + 0.5
+        let cov = rect_coverage(effective, cx, cy)
+        if cov == 0.0 {
+            continue
+        }
+        let color = PremulLinearColor.from_straight(eval_gradient_color(grad, cx, cy))
+            .scaled_coverage(cov)
+        let idx = row + (x - tbox.x0).to_u64()
+        tile_buf[idx] = composite_srgb(color, tile_buf[idx])
+    }
+}
+
+/// Computes analytic rows into `scratch` without per-row heap allocations and
+/// composites straight into `tile_buf`.
+priv fn draw_analytic_path_tile(
+    mut tile_buf: Vec<PremulLinearColor>,
+    tbox: PixelBox,
+    tw: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+    fixed: FixedPath,
+    fill_rule: FillRule,
+    clip: Option<Rect>,
+    solid_src: Option<PremulLinearColor>,
+    grad_opt: Option<PreparedGradient>,
+    mut scratch: AnalyticScratch,
+) {
+    let raw_bounds = match fixed.pixel_bounds(clip, canvas_w, canvas_h) {
+        .Some(v) => PixelBox { x0: v.0, y0: v.1, x1: v.2, y1: v.3 }
+        .None => return
+    }
+    let clipped = match pixel_box_intersect(raw_bounds, tbox) {
+        .Some(v) => v
+        .None => return
+    }
+    let clip_fixed: Option<FixedRect> = match clip {
+        .Some(clip_rect) => Option<FixedRect>.Some(fixed_rect_from(clip_rect))
+        .None => Option<FixedRect>.None
+    }
+    let row_w = (clipped.x1 - clipped.x0).to_u64()
+    let row_h = (clipped.y1 - clipped.y0).to_u64()
+    prepare_scratch(mut scratch, row_w, row_h)
+
+    let top = clipped.y0.to_i64() * ONE
+    let bottom = clipped.y1.to_i64() * ONE
+    let clip_y0 = match clip_fixed {
+        .Some(rect) => std.num.max(rect.y0, top)
+        .None => top
+    }
+    let clip_y1 = match clip_fixed {
+        .Some(rect) => std.num.min(rect.y1, bottom)
+        .None => bottom
+    }
+
+    for index in 0..fixed.edges.len() {
+        let edge = fixed.edges[index]
+        let y0 = std.num.max(edge.y0, clip_y0)
+        let y1 = std.num.min(edge.y1, clip_y1)
+        if y1 <= y0 {
+            continue
+        }
+        let first = ((y0 - top) / ONE).to_u64()
+        let last = ((y1 - top + ONE - 1) / ONE).to_u64()
+        let end = if last > row_h { row_h } else { last }
+        let bi = first
+        while bi < end {
+            scratch.row_buckets[bi].push(index)
+            bi += 1
+        }
+    }
+
+    let tw_u64 = tw.to_u64()
+    let row_x0 = clipped.x0.to_i64() * ONE
+    let row_x1 = clipped.x1.to_i64() * ONE
+    let base_lx = (clipped.x0 - tbox.x0).to_u64()
+    let have_last = false
+    let last_dst_bits: [u32; 4] = [0; 4]
+    let last_out = transparent()
+
+    for offset in 0..row_h {
+        let bucket = scratch.row_buckets[offset]
+        if bucket.is_empty() {
+            continue
+        }
+        let y = clipped.y0 + offset.to_u32()
+        for i in 0..(row_w + 1) {
+            scratch.cover[i] = 0
+        }
+        for i in 0..row_w {
+            scratch.area[i] = 0
+        }
+        let row_y0 = std.num.max(y.to_i64() * ONE, clip_y0)
+        let row_y1 = std.num.min((y.to_i64() + 1) * ONE, clip_y1)
+        for edge_index in bucket {
+            add_edge(
+                fixed.edges[edge_index],
+                row_y0,
+                row_y1,
+                clip_fixed,
+                row_x0,
+                row_x1,
+                mut scratch.cover,
+                mut scratch.area,
+            )
+        }
+        resolve_row(fill_rule, row_w, scratch.cover, scratch.area, mut scratch.row_cov)
+        let tile_row = (y - tbox.y0).to_u64() * tw_u64 + base_lx
+        match solid_src {
+            .Some(src) => {
+                let opaque = src.a >= 1.0
+                for i in 0..row_w {
+                    let cov = scratch.row_cov[i]
+                    if cov <= 0.0 {
+                        continue
+                    }
+                    let idx = tile_row + i
+                    if cov == 1.0 {
+                        if opaque {
+                            tile_buf[idx] = src
+                        } else {
+                            let dst = tile_buf[idx]
+                            let bits = color_bits(dst)
+                            if have_last && bits_equal(bits, last_dst_bits) {
+                                tile_buf[idx] = last_out
+                            } else {
+                                let out = composite_srgb(src, dst)
+                                last_dst_bits = bits
+                                last_out = out
+                                have_last = true
+                                tile_buf[idx] = out
+                            }
+                        }
+                    } else {
+                        tile_buf[idx] = composite_srgb(src.scaled_coverage(cov), tile_buf[idx])
+                    }
+                }
+            }
+            .None => {
+                if grad_opt is .Some(grad) {
+                    let cy = exact_u32_to_f32(y) + 0.5
+                    for i in 0..row_w {
+                        let cov = scratch.row_cov[i]
+                        if cov <= 0.0 {
+                            continue
+                        }
+                        let cx = exact_u32_to_f32(clipped.x0 + i.to_u32()) + 0.5
+                        let color = PremulLinearColor.from_straight(eval_gradient_color(grad, cx, cy))
+                            .scaled_coverage(cov)
+                        let idx = tile_row + i
+                        tile_buf[idx] = composite_srgb(color, tile_buf[idx])
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_sampled_path_tile(
+    mut tile_buf: Vec<PremulLinearColor>,
+    tbox: PixelBox,
+    tw: u32,
+    bounds: PixelBox,
+    segments: [LineSegment],
+    fill_rule: FillRule,
+    clip: Option<Rect>,
+    solid_src: Option<PremulLinearColor>,
+    grad_opt: Option<PreparedGradient>,
+) {
+    let clipped = match pixel_box_intersect(bounds, tbox) {
+        .Some(v) => v
+        .None => return
+    }
+    let samples = REFERENCE_SAMPLES_PER_AXIS.to_u64()
+    let sample_count = samples * samples
+    let active: Vec<Vec<LineSegment>> = []
+    for _ in 0..samples {
+        active.push(Vec.new<LineSegment>())
+    }
+    let tw_u64 = tw.to_u64()
+    for y in clipped.y0..clipped.y1 {
+        for sy_idx in 0..samples {
+            let py = exact_u32_to_f32(y)
+                + ((exact_u32_to_f32(sy_idx.to_u32()) + 0.5)
+                    / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS))
+            active[sy_idx].clear()
+            for segment in segments {
+                let crosses = match fill_rule {
+                    .NonZero => {
+                        let ey0 = segment.from.y
+                        let ey1 = segment.to.y
+                        (ey0 <= py && ey1 > py) || (ey1 <= py && ey0 > py)
+                    }
+                    .EvenOdd => (segment.from.y <= py) != (segment.to.y <= py)
+                }
+                if crosses {
+                    active[sy_idx].push(segment)
+                }
+            }
+        }
+        let tile_row = (y - tbox.y0).to_u64() * tw_u64
+        let cy = exact_u32_to_f32(y) + 0.5
+        for x in clipped.x0..clipped.x1 {
+            let covered: u32 = 0
+            for sy_idx in 0..samples {
+                let bucket = active[sy_idx]
+                if bucket.is_empty() {
+                    continue
+                }
+                let py = exact_u32_to_f32(y)
+                    + ((exact_u32_to_f32(sy_idx.to_u32()) + 0.5)
+                        / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS))
+                for sx in 0..REFERENCE_SAMPLES_PER_AXIS {
+                    let px = exact_u32_to_f32(x)
+                        + ((exact_u32_to_f32(sx) + 0.5)
+                            / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS))
+                    let in_clip = match clip {
+                        .Some(clip_rect) => px >= clip_rect.x0
+                            && px < clip_rect.x1
+                            && py >= clip_rect.y0
+                            && py < clip_rect.y1
+                        .None => true
+                    }
+                    if in_clip && sample_is_filled(px, py, bucket, fill_rule) {
+                        covered += 1
+                    }
+                }
+            }
+            if covered == 0 {
+                continue
+            }
+            let cov = exact_u32_to_f32(covered) / exact_u32_to_f32(sample_count.to_u32())
+            let idx = tile_row + (x - tbox.x0).to_u64()
+            match solid_src {
+                .Some(src) => {
+                    tile_buf[idx] = composite_srgb(src.scaled_coverage(cov), tile_buf[idx])
+                }
+                .None => {
+                    if grad_opt is .Some(grad) {
+                        let cx = exact_u32_to_f32(x) + 0.5
+                        let color = PremulLinearColor.from_straight(eval_gradient_color(grad, cx, cy))
+                            .scaled_coverage(cov)
+                        tile_buf[idx] = composite_srgb(color, tile_buf[idx])
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_glyph_run_tile(
+    mut tile_buf: Vec<PremulLinearColor>,
+    tbox: PixelBox,
+    tw: u32,
+    bounds: PixelBox,
+    glyphs: [GlyphPlacement],
+    placed: [PlacedGlyph],
+    src: PremulLinearColor,
+    clip: Option<Rect>,
+) {
+    let clipped = match pixel_box_intersect(bounds, tbox) {
+        .Some(v) => v
+        .None => return
+    }
+    let span_w = clipped.x1 - clipped.x0
+    let span_h = clipped.y1 - clipped.y0
+    let coverage = Vec.filled<f32>(span_w.to_u64() * span_h.to_u64(), 0.0)
+    let span_w_u64 = span_w.to_u64()
+    for glyph in placed {
+        let gbox = PixelBox { x0: glyph.x0, y0: glyph.y0, x1: glyph.x1, y1: glyph.y1 }
+        let gclip = match pixel_box_intersect(gbox, clipped) {
+            .Some(v) => v
+            .None => continue
+        }
+        let mask = glyphs[glyph.glyph_index].mask
+        for y in gclip.y0..gclip.y1 {
+            let cy = exact_u32_to_f32(y) + 0.5
+            let row_ok = match clip {
+                .Some(cr) => !(cy < cr.y0 || cy >= cr.y1)
+                .None => true
+            }
+            if !row_ok { continue }
+            let crow = (y - clipped.y0).to_u64() * span_w_u64
+            for x in gclip.x0..gclip.x1 {
+                let cx = exact_u32_to_f32(x) + 0.5
+                let in_clip = match clip {
+                    .Some(cr) => !(cx < cr.x0 || cx >= cr.x1)
+                    .None => true
+                }
+                if !in_clip { continue }
+                let sample = mask.sample(cx - glyph.origin_x, cy - glyph.origin_y)
+                if sample == 0.0 { continue }
+                let cidx = crow + (x - clipped.x0).to_u64()
+                let cur = coverage[cidx]
+                coverage[cidx] = cur + sample * (1.0 - cur)
+            }
+        }
+    }
+    let tw_u64 = tw.to_u64()
+    for y in clipped.y0..clipped.y1 {
+        let crow = (y - clipped.y0).to_u64() * span_w_u64
+        let trow = (y - tbox.y0).to_u64() * tw_u64
+        for x in clipped.x0..clipped.x1 {
+            let sample = coverage[crow + (x - clipped.x0).to_u64()]
+            if sample == 0.0 { continue }
+            let idx = trow + (x - tbox.x0).to_u64()
+            tile_buf[idx] = composite_srgb(src.scaled_coverage(sample), tile_buf[idx])
+        }
+    }
+}
+
+priv fn draw_image_tile(
+    mut tile_buf: Vec<PremulLinearColor>,
+    tbox: PixelBox,
+    tw: u32,
+    bounds: PixelBox,
+    rect: Rect,
+    tile: Option<Rect>,
+    image: Image,
+    opacity: f32,
+    clip: Option<Rect>,
+) {
+    let clipped = match pixel_box_intersect(bounds, tbox) {
+        .Some(v) => v
+        .None => return
+    }
+    let repeat = tile.is_some()
+    let effective_clip: Option<Rect> = if repeat {
+        match clip {
+            .Some(cr) => rect.intersection(cr)
+            .None => .Some(rect)
+        }
+    } else {
+        clip
+    }
+    let destination = match tile { .Some(tr) => tr, .None => rect }
+    let dest_w = destination.width()
+    let dest_h = destination.height()
+    if !std.f32.is_finite(dest_w) || !std.f32.is_finite(dest_h) || dest_w <= 0.0 || dest_h <= 0.0 {
+        return
+    }
+    let src_w = exact_u32_to_f32(image.width)
+    let src_h = exact_u32_to_f32(image.height)
+    let tw_u64 = tw.to_u64()
+    for y in clipped.y0..clipped.y1 {
+        let cy = exact_u32_to_f32(y) + 0.5
+        let row_ok = match effective_clip {
+            .Some(cr) => !(cy < cr.y0 || cy >= cr.y1)
+            .None => true
+        }
+        if !row_ok { continue }
+        let sy = image_sample(cy, destination.y0, dest_h, src_h, repeat).to_u32()
+        let trow = (y - tbox.y0).to_u64() * tw_u64
+        for x in clipped.x0..clipped.x1 {
+            let cx = exact_u32_to_f32(x) + 0.5
+            let in_clip = match effective_clip {
+                .Some(cr) => !(cx < cr.x0 || cx >= cr.x1)
+                .None => true
+            }
+            if !in_clip { continue }
+            let sx = image_sample(cx, destination.x0, dest_w, src_w, repeat).to_u32()
+            let pixel = match image.pixel(sx, sy) {
+                .Some(v) => v
+                .None => continue
+            }
+            let color = Color {
+                r: std.u8.to_f32(pixel[0]) / 255.0
+                g: std.u8.to_f32(pixel[1]) / 255.0
+                b: std.u8.to_f32(pixel[2]) / 255.0
+                a: std.u8.to_f32(pixel[3]) / 255.0 * opacity
+                space: ColorSpace.Srgb
+            }
+            let idx = trow + (x - tbox.x0).to_u64()
+            tile_buf[idx] = composite_srgb(
+                PremulLinearColor.from_straight(color.to_linear_srgb()),
+                tile_buf[idx],
+            )
+        }
+    }
+}
+
+priv fn draw_projected_image_tile(
+    mut tile_buf: Vec<PremulLinearColor>,
+    tbox: PixelBox,
+    tw: u32,
+    bounds: PixelBox,
+    image: Image,
+    projection: Projection,
+    opacity: f32,
+    clip: Option<Rect>,
+) {
+    let clipped = match pixel_box_intersect(bounds, tbox) {
+        .Some(v) => v
+        .None => return
+    }
+    let tile_w = projection.tile.width()
+    let tile_h = projection.tile.height()
+    if !(tile_w > 0.0) || !(tile_h > 0.0) {
+        return
+    }
+    let src_w = exact_u32_to_f32(image.width)
+    let src_h = exact_u32_to_f32(image.height)
+    let tw_u64 = tw.to_u64()
+    for y in clipped.y0..clipped.y1 {
+        let cy = exact_u32_to_f32(y) + 0.5
+        let row_ok = match clip {
+            .Some(cr) => !(cy < cr.y0 || cy >= cr.y1)
+            .None => true
+        }
+        if !row_ok { continue }
+        let trow = (y - tbox.y0).to_u64() * tw_u64
+        for x in clipped.x0..clipped.x1 {
+            let cx = exact_u32_to_f32(x) + 0.5
+            let in_clip = match clip {
+                .Some(cr) => !(cx < cr.x0 || cx >= cr.x1)
+                .None => true
+            }
+            if !in_clip { continue }
+            let local = match projected_plane_point(projection, Point { x: cx, y: cy }) {
+                .Some(v) => v
+                .None => continue
+            }
+            let across = local.x - projection.tile.x0
+            let down = local.y - projection.tile.y0
+            if projection.repeating {
+                across = std.f32.rem_euclid(across, tile_w)
+                down = std.f32.rem_euclid(down, tile_h)
+                if across >= tile_w { across = 0.0 }
+                if down >= tile_h { down = 0.0 }
+            }
+            let u = across / tile_w * src_w
+            let v = down / tile_h * src_h
+            let pixel = projected_sample_bilinear(image, u - 0.5, v - 0.5, opacity)
+            if pixel[3] == 0 { continue }
+            let color = Color {
+                r: pixel[0].to_f32() / 255.0
+                g: pixel[1].to_f32() / 255.0
+                b: pixel[2].to_f32() / 255.0
+                a: pixel[3].to_f32() / 255.0
+                space: ColorSpace.Srgb
+            }
+            let idx = trow + (x - tbox.x0).to_u64()
+            tile_buf[idx] = composite_srgb(
+                PremulLinearColor.from_straight(color.to_linear_srgb()),
+                tile_buf[idx],
+            )
+        }
+    }
+}
+
+priv fn render_tile_commands(
+    prepared: PreparedScene,
+    tidx: u64,
+    tbox: PixelBox,
+    tw: u32,
+    th: u32,
+    mut tile_buf: Vec<PremulLinearColor>,
+    mut scratch: AnalyticScratch,
+) {
+    let base = prepared.tile_base[tidx]
+    let count = tw.to_u64() * th.to_u64()
+    for i in 0..count {
+        tile_buf[i] = base
+    }
+    let cmds = prepared.tile_cmds[tidx]
+    for ci in cmds {
+        match prepared.commands[ci] {
+            .SolidRect { effective, bounds, interior, src, opaque } => {
+                draw_solid_rect_tile(mut tile_buf, tbox, tw, effective, bounds, interior, src, opaque)
+            }
+            .LinearGradientRect { effective, bounds, interior, gradient } => {
+                draw_gradient_rect_tile(mut tile_buf, tbox, tw, effective, bounds, interior, gradient)
+            }
+            .AnalyticSolidPath { fixed, fill_rule, src, clip, .. } => {
+                draw_analytic_path_tile(
+                    mut tile_buf,
+                    tbox,
+                    tw,
+                    prepared.width,
+                    prepared.height,
+                    fixed,
+                    fill_rule,
+                    clip,
+                    .Some(src),
+                    .None,
+                    mut scratch,
+                )
+            }
+            .AnalyticGradientPath { fixed, fill_rule, gradient, clip, .. } => {
+                draw_analytic_path_tile(
+                    mut tile_buf,
+                    tbox,
+                    tw,
+                    prepared.width,
+                    prepared.height,
+                    fixed,
+                    fill_rule,
+                    clip,
+                    .None,
+                    .Some(gradient),
+                    mut scratch,
+                )
+            }
+            .SampledSolidPath { segments, fill_rule, src, clip, bounds } => {
+                draw_sampled_path_tile(
+                    mut tile_buf,
+                    tbox,
+                    tw,
+                    bounds,
+                    segments,
+                    fill_rule,
+                    clip,
+                    .Some(src),
+                    .None,
+                )
+            }
+            .SampledGradientPath { segments, fill_rule, gradient, clip, bounds } => {
+                draw_sampled_path_tile(
+                    mut tile_buf,
+                    tbox,
+                    tw,
+                    bounds,
+                    segments,
+                    fill_rule,
+                    clip,
+                    .None,
+                    .Some(gradient),
+                )
+            }
+            .GlyphRun { glyphs, placed, src, clip, bounds } => {
+                draw_glyph_run_tile(mut tile_buf, tbox, tw, bounds, glyphs, placed, src, clip)
+            }
+            .Image { rect, tile, image, opacity, clip, bounds } => {
+                draw_image_tile(mut tile_buf, tbox, tw, bounds, rect, tile, image, opacity, clip)
+            }
+            .ProjectedImage { image, projection, opacity, clip, bounds, .. } => {
+                draw_projected_image_tile(mut tile_buf, tbox, tw, bounds, image, projection, opacity, clip)
+            }
+        }
+    }
+}
+
+priv fn tile_box_at(prepared: PreparedScene, tidx: u64) -> PixelBox {
+    let cols = prepared.cols.to_u64()
+    let tx = (tidx % cols).to_u32()
+    let ty = (tidx / cols).to_u32()
+    let x0 = tx * prepared.tile_size
+    let y0 = ty * prepared.tile_size
+    PixelBox {
+        x0: x0
+        y0: y0
+        x1: std.num.min(x0 + prepared.tile_size, prepared.width)
+        y1: std.num.min(y0 + prepared.tile_size, prepared.height)
+    }
+}
+
+@derive(Copy)
+priv struct TileRgbaMeta {
+    x0: u32
+    y0: u32
+    tw: u32
+    th: u32
+    solid: bool
+    solid_rgba: [u8; 4]
+    data_offset: u64
+}
+
+priv struct RgbaWorkerResult {
+    metas: Vec<TileRgbaMeta>
+    data: Vec<u8>
+}
+
+priv struct FlatRgbaWorkerArg {
+    scene: std.sync.Shared<PreparedScene>
+    worker_id: u64
+    worker_count: u64
+    total_tiles: u64
+}
+
+priv fn run_flat_rgba_worker_view(
+    prepared: PreparedScene,
+    worker_id: u64,
+    worker_count: u64,
+    total_tiles: u64,
+) -> RgbaWorkerResult {
+    let max_px = prepared.tile_size.to_u64() * prepared.tile_size.to_u64()
+    let tile_buf = Vec.filled<PremulLinearColor>(max_px, transparent())
+    let scratch = AnalyticScratch.new()
+    let metas: Vec<TileRgbaMeta> = Vec.new()
+    let data: Vec<u8> = Vec.new()
+    let have_q = false
+    let last_q_bits: [u32; 4] = [0; 4]
+    let last_q_rgba: [u8; 4] = [0; 4]
+
+    let tidx = worker_id
+    while tidx < total_tiles {
+        let tbox = tile_box_at(prepared, tidx)
+        let tw = tbox.x1 - tbox.x0
+        let th = tbox.y1 - tbox.y0
+        if prepared.tile_cmds[tidx].is_empty() {
+            let base = prepared.tile_base[tidx]
+            let bits = color_bits(base)
+            let rgba = if have_q && bits_equal(bits, last_q_bits) {
+                last_q_rgba
+            } else {
+                let encoded = base.to_straight().to_rgba8_srgb()
+                last_q_bits = bits
+                last_q_rgba = encoded
+                have_q = true
+                encoded
+            }
+            metas.push(TileRgbaMeta {
+                x0: tbox.x0
+                y0: tbox.y0
+                tw: tw
+                th: th
+                solid: true
+                solid_rgba: rgba
+                data_offset: 0
+            })
+        } else {
+            render_tile_commands(prepared, tidx, tbox, tw, th, mut tile_buf, mut scratch)
+            let offset = data.len()
+            let px_count = tw.to_u64() * th.to_u64()
+            data.reserve(px_count * 4)
+            for i in 0..px_count {
+                let c = tile_buf[i]
+                let bits = color_bits(c)
+                let rgba = if have_q && bits_equal(bits, last_q_bits) {
+                    last_q_rgba
+                } else {
+                    let encoded = c.to_straight().to_rgba8_srgb()
+                    last_q_bits = bits
+                    last_q_rgba = encoded
+                    have_q = true
+                    encoded
+                }
+                data.push_bytes(rgba)
+            }
+            metas.push(TileRgbaMeta {
+                x0: tbox.x0
+                y0: tbox.y0
+                tw: tw
+                th: th
+                solid: false
+                solid_rgba: [0; 4]
+                data_offset: offset
+            })
+        }
+        tidx += worker_count
+    }
+    RgbaWorkerResult { metas: metas, data: data }
+}
+
+priv fn run_flat_rgba_worker(move arg: FlatRgbaWorkerArg) -> RgbaWorkerResult {
+    let result = std.sync.Shared.with(arg.scene) { prepared =>
+        run_flat_rgba_worker_view(prepared, arg.worker_id, arg.worker_count, arg.total_tiles)
+    }
+    std.sync.Shared.release(move arg.scene)
+    result
+}
+
+priv fn merge_rgba_worker_result(
+    mut pixels: Vec<u8>,
+    width: u32,
+    result: RgbaWorkerResult,
+) {
+    let w_bytes = width.to_u64() * 4
+    let data_view = result.data.view_of()
+    for meta in result.metas {
+        let row_bytes = meta.tw.to_u64() * 4
+        let x_bytes = meta.x0.to_u64() * 4
+        if meta.solid {
+            let row_fill: Vec<u8> = Vec.with_capacity(row_bytes)
+            for _ in 0..meta.tw {
+                row_fill.push_bytes(meta.solid_rgba)
+            }
+            let fill_view = row_fill.view_of()
+            for dy in 0..meta.th {
+                let dst = (meta.y0 + dy).to_u64() * w_bytes + x_bytes
+                pixels.copy_from_slice(dst, fill_view, 0, row_bytes)
+            }
+        } else {
+            for dy in 0..meta.th {
+                let dst = (meta.y0 + dy).to_u64() * w_bytes + x_bytes
+                let src = meta.data_offset + dy.to_u64() * row_bytes
+                pixels.copy_from_slice(dst, data_view, src, row_bytes)
+            }
+        }
+    }
+}
+
+priv fn rasterize_flat_to_rgba8_serial(
+    prepared: PreparedScene,
+) -> Result<Image, RasterError> {
+    let width = prepared.width
+    let height = prepared.height
+    let total_tiles = prepared.cols.to_u64() * prepared.rows.to_u64()
+    let byte_len = pixel_byte_len(width, height)?
+    let pixels = Vec.zeroed_u8(byte_len)
+    let result = run_flat_rgba_worker_view(prepared, 0, 1, total_tiles)
+    merge_rgba_worker_result(mut pixels, width, result)
+    Image.new(width, height, pixels)
+}
+
+priv fn rasterize_flat_to_rgba8(
+    move prepared: PreparedScene,
+    options: FastRasterOptions,
+) -> Result<Image, RasterError> needs { std.sys.Threads } {
+    let width = prepared.width
+    let height = prepared.height
+    let total_tiles = prepared.cols.to_u64() * prepared.rows.to_u64()
+    let byte_len = pixel_byte_len(width, height)?
+    let workers = if total_tiles < 4 {
+        1
+    } else {
+        resolved_fast_workers(options, total_tiles)
+    }
+    if workers <= 1 {
+        return rasterize_flat_to_rgba8_serial(prepared)
+    }
+    let pixels = Vec.zeroed_u8(byte_len)
+    let shared = std.sync.Shared.new<PreparedScene>(move prepared)
+    let handles = Vec.new_linear<std.sys.Thread<RgbaWorkerResult>>()
+    let fallback: Vec<RgbaWorkerResult> = []
+    for wid in 1..workers {
+        let arg = FlatRgbaWorkerArg {
+            scene: std.sync.Shared.share(shared)
+            worker_id: wid
+            worker_count: workers
+            total_tiles: total_tiles
+        }
+        match std.sys.Thread.spawn(move arg, { move item => run_flat_rgba_worker(move item) }) {
+            .Ok(t) => Vec.push_linear(mut handles, move t)
+            .Err(err) => fallback.push(run_flat_rgba_worker(move err.arg))
+        }
+    }
+    let first = std.sync.Shared.with(shared) { view =>
+        run_flat_rgba_worker_view(view, 0, workers, total_tiles)
+    }
+    merge_rgba_worker_result(mut pixels, width, first)
+    for res in fallback {
+        merge_rgba_worker_result(mut pixels, width, res)
+    }
+    Vec.drain_with(move handles) { move t =>
+        merge_rgba_worker_result(mut pixels, width, std.sys.Thread.join(move t))
+    }
+    std.sync.Shared.release(move shared)
+    Image.new(width, height, pixels)
+}
+
+@derive(Copy)
+priv struct TileCompactMeta {
+    x0: u32
+    y0: u32
+    tw: u32
+    th: u32
+    data_offset: u64
+}
+
+priv struct CompactWorkerResult {
+    metas: Vec<TileCompactMeta>
+    data: Vec<u8>
+}
+
+priv struct FlatCompactWorkerArg {
+    scene: std.sync.Shared<PreparedScene>
+    format: PixelFormat
+    worker_id: u64
+    worker_count: u64
+    total_tiles: u64
+}
+
+priv fn pack_pixel_bytes(color: PremulLinearColor, format: PixelFormat, mut out: Vec<u8>) {
+    match format {
+        .Rgba8 => {
+            let packed = Rgba8Premul.from_premul(color)
+            out.push_bytes(packed.channels)
+        }
+        .RgbaF16 => {
+            let packed = RgbaF16.from_premul(color)
+            for ch in 0..4 {
+                let bits = packed.channels[ch]
+                out.push((bits & 0xFF).to_u8())
+                out.push((bits >> 8).to_u8())
+            }
+        }
+        .RgbaF32 => {
+            let channels: [f32; 4] = [color.r, color.g, color.b, color.a]
+            for ch in 0..4 {
+                let bits = std.f32.to_bits(channels[ch])
+                out.push((bits & 0xFF).to_u8())
+                out.push(((bits >> 8) & 0xFF).to_u8())
+                out.push(((bits >> 16) & 0xFF).to_u8())
+                out.push(((bits >> 24) & 0xFF).to_u8())
+            }
+        }
+    }
+}
+
+priv fn run_flat_compact_worker_view(
+    prepared: PreparedScene,
+    format: PixelFormat,
+    worker_id: u64,
+    worker_count: u64,
+    total_tiles: u64,
+) -> CompactWorkerResult {
+    let bpp = format.bytes_per_pixel().to_u64()
+    let max_px = prepared.tile_size.to_u64() * prepared.tile_size.to_u64()
+    let tile_buf = Vec.filled<PremulLinearColor>(max_px, transparent())
+    let scratch = AnalyticScratch.new()
+    let metas: Vec<TileCompactMeta> = []
+    let data: Vec<u8> = []
+    let have_p = false
+    let last_p_bits: [u32; 4] = [0; 4]
+    let last_p_bytes: Vec<u8> = Vec.with_capacity(16)
+
+    let tidx = worker_id
+    while tidx < total_tiles {
+        let tbox = tile_box_at(prepared, tidx)
+        let tw = tbox.x1 - tbox.x0
+        let th = tbox.y1 - tbox.y0
+        let px_count = tw.to_u64() * th.to_u64()
+        let offset = data.len()
+        data.reserve(px_count * bpp)
+        if prepared.tile_cmds[tidx].is_empty() {
+            let base = prepared.tile_base[tidx]
+            let bits = color_bits(base)
+            if !have_p || !bits_equal(bits, last_p_bits) {
+                last_p_bytes.clear()
+                pack_pixel_bytes(base, format, mut last_p_bytes)
+                last_p_bits = bits
+                have_p = true
+            }
+            let view = last_p_bytes.view_of()
+            for _ in 0..px_count {
+                data.push_bytes(view)
+            }
+        } else {
+            render_tile_commands(prepared, tidx, tbox, tw, th, mut tile_buf, mut scratch)
+            for i in 0..px_count {
+                let c = tile_buf[i]
+                let bits = color_bits(c)
+                if !have_p || !bits_equal(bits, last_p_bits) {
+                    last_p_bytes.clear()
+                    pack_pixel_bytes(c, format, mut last_p_bytes)
+                    last_p_bits = bits
+                    have_p = true
+                }
+                data.push_bytes(last_p_bytes.view_of())
+            }
+        }
+        metas.push(TileCompactMeta { x0: tbox.x0, y0: tbox.y0, tw: tw, th: th, data_offset: offset })
+        tidx += worker_count
+    }
+    CompactWorkerResult { metas: metas, data: data }
+}
+
+priv fn run_flat_compact_worker(move arg: FlatCompactWorkerArg) -> CompactWorkerResult {
+    let result = std.sync.Shared.with(arg.scene) { prepared =>
+        run_flat_compact_worker_view(
+            prepared,
+            arg.format,
+            arg.worker_id,
+            arg.worker_count,
+            arg.total_tiles,
+        )
+    }
+    std.sync.Shared.release(move arg.scene)
+    result
+}
+
+priv fn merge_compact_worker_result(
+    mut surface: CompactSurface,
+    result: CompactWorkerResult,
+) {
+    let bpp = surface.format.bytes_per_pixel().to_u64()
+    let stride = surface.width.to_u64() * bpp
+    let data_view = result.data.view_of()
+    for meta in result.metas {
+        let row_bytes = meta.tw.to_u64() * bpp
+        let x_bytes = meta.x0.to_u64() * bpp
+        for dy in 0..meta.th {
+            let dst = (meta.y0 + dy).to_u64() * stride + x_bytes
+            let src = meta.data_offset + dy.to_u64() * row_bytes
+            surface.bytes.copy_from_slice(dst, data_view, src, row_bytes)
+        }
+    }
+}
+
+priv fn rasterize_flat_to_compact_serial(
+    prepared: PreparedScene,
+    format: PixelFormat,
+) -> Result<CompactSurface, RasterError> {
+    let width = prepared.width
+    let height = prepared.height
+    let total_tiles = prepared.cols.to_u64() * prepared.rows.to_u64()
+    let surface = CompactSurface.new(width, height, format)?
+    let result = run_flat_compact_worker_view(prepared, format, 0, 1, total_tiles)
+    merge_compact_worker_result(mut surface, result)
+    .Ok(surface)
+}
+
+priv fn rasterize_flat_to_compact(
+    move prepared: PreparedScene,
+    options: FastRasterOptions,
+) -> Result<CompactSurface, RasterError> needs { std.sys.Threads } {
+    let width = prepared.width
+    let height = prepared.height
+    let format = options.format
+    let total_tiles = prepared.cols.to_u64() * prepared.rows.to_u64()
+    let workers = if total_tiles < 4 {
+        1
+    } else {
+        resolved_fast_workers(options, total_tiles)
+    }
+    if workers <= 1 {
+        return rasterize_flat_to_compact_serial(prepared, format)
+    }
+    let surface = CompactSurface.new(width, height, format)?
+    let shared = std.sync.Shared.new<PreparedScene>(move prepared)
+    let handles = Vec.new_linear<std.sys.Thread<CompactWorkerResult>>()
+    let fallback: Vec<CompactWorkerResult> = []
+    for wid in 1..workers {
+        let arg = FlatCompactWorkerArg {
+            scene: std.sync.Shared.share(shared)
+            format: format
+            worker_id: wid
+            worker_count: workers
+            total_tiles: total_tiles
+        }
+        match std.sys.Thread.spawn(move arg, { move item => run_flat_compact_worker(move item) }) {
+            .Ok(t) => Vec.push_linear(mut handles, move t)
+            .Err(err) => fallback.push(run_flat_compact_worker(move err.arg))
+        }
+    }
+    let first = std.sync.Shared.with(shared) { view =>
+        run_flat_compact_worker_view(view, format, 0, workers, total_tiles)
+    }
+    merge_compact_worker_result(mut surface, first)
+    for res in fallback {
+        merge_compact_worker_result(mut surface, res)
+    }
+    Vec.drain_with(move handles) { move t =>
+        merge_compact_worker_result(mut surface, std.sys.Thread.join(move t))
+    }
+    std.sync.Shared.release(move shared)
+    .Ok(surface)
+}
+
+// ---------------------------------------------------------------------------
+// Parallel layered pipeline (for blur, opacity layers, clip layers, masks,
+// backdrop-filter) with memoized quantization, solid fills, and cache-tiled
+// separable box blur.
+// ---------------------------------------------------------------------------
+
+priv fn fast_quantize_band(
+    source: [PremulLinearColor],
+    start: u64,
+    end: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((end - start) * 4)
+    let have_q = false
+    let last_bits: [u32; 4] = [0; 4]
+    let last_rgba: [u8; 4] = [0; 4]
+    for i in start..end {
+        let c = source[i]
+        let bits = color_bits(c)
+        let rgba = if have_q && bits_equal(bits, last_bits) {
+            last_rgba
+        } else {
+            let enc = c.to_straight().to_rgba8_srgb()
+            last_bits = bits
+            last_rgba = enc
+            have_q = true
+            enc
+        }
+        out.push_bytes(rgba)
+    }
+    out
+}
+
+priv struct QuantizeBandArg {
+    source: std.sync.Shared<Vec<PremulLinearColor>>
+    start: u64
+    end: u64
+}
+
+priv fn run_quantize_band_worker(move arg: QuantizeBandArg) -> (u64, Vec<u8>) {
+    let band = std.sync.Shared.with(arg.source) { src =>
+        fast_quantize_band(src, arg.start, arg.end)
+    }
+    std.sync.Shared.release(move arg.source)
+    (arg.start * 4, band)
+}
+
+priv fn fast_quantize_premul_to_rgba8_serial(
+    source: [PremulLinearColor],
+) -> Vec<u8> {
+    fast_quantize_band(source, 0, source.len())
+}
+
+priv fn fast_quantize_premul_to_rgba8(
+    move source: Vec<PremulLinearColor>,
+    options: FastRasterOptions,
+) -> Vec<u8> needs { std.sys.Threads } {
+    let count = source.len()
+    let workers = if count < 16_384 {
+        1
+    } else {
+        resolved_fast_workers(options, count / 4096)
+    }
+    if workers <= 1 {
+        return fast_quantize_band(source, 0, count)
+    }
+    let pixels = Vec.zeroed_u8(count * 4)
+    let shared = std.sync.Shared.new<Vec<PremulLinearColor>>(move source)
+    let handles = Vec.new_linear<std.sys.Thread<(u64, Vec<u8>)>>()
+    let fallback: Vec<(u64, Vec<u8>)> = []
+    let chunk = (count + workers - 1) / workers
+    for wid in 1..workers {
+        let start = wid * chunk
+        if start >= count {
+            break
+        }
+        let end = std.num.min(start + chunk, count)
+        let arg = QuantizeBandArg {
+            source: std.sync.Shared.share(shared)
+            start: start
+            end: end
+        }
+        match std.sys.Thread.spawn(move arg, { move item => run_quantize_band_worker(move item) }) {
+            .Ok(t) => Vec.push_linear(mut handles, move t)
+            .Err(err) => fallback.push(run_quantize_band_worker(move err.arg))
+        }
+    }
+    let first_end = std.num.min(chunk, count)
+    let first = std.sync.Shared.with(shared) { src =>
+        fast_quantize_band(src, 0, first_end)
+    }
+    pixels.copy_from_slice(0, first.view_of(), 0, first.len())
+    for pair in fallback {
+        pixels.copy_from_slice(pair.0, pair.1.view_of(), 0, pair.1.len())
+    }
+    Vec.drain_with(move handles) { move t =>
+        let pair = std.sys.Thread.join(move t)
+        pixels.copy_from_slice(pair.0, pair.1.view_of(), 0, pair.1.len())
+    }
+    std.sync.Shared.release(move shared)
+    pixels
+}
+
+priv fn fast_draw_solid_rect_frame(
+    mut frame: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    rect: Rect,
+    color: LinearColor,
+    clip: Option<Rect>,
+) {
+    let src = PremulLinearColor.from_straight(color)
+    if src.a <= 0.0 {
+        return
+    }
+    let (effective, bounds) = match rect_cmd_effective(rect, clip, width, height) {
+        .Some(v) => v
+        .None => return
+    }
+    let opaque = src.a >= 1.0
+    let normalized = if opaque {
+        PremulLinearColor { r: src.r, g: src.g, b: src.b, a: 1.0 }
+    } else {
+        src
+    }
+    let interior = rect_interior_box(effective, width, height)
+    let tbox = PixelBox { x0: 0, y0: 0, x1: width, y1: height }
+    draw_solid_rect_tile(mut frame, tbox, width, effective, bounds, interior, normalized, opaque)
+}
+
+priv fn fast_draw_gradient_rect_frame(
+    mut frame: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    rect: Rect,
+    gradient: LinearGradient,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    gradient.validate()?
+    let (effective, bounds) = match rect_cmd_effective(rect, clip, width, height) {
+        .Some(v) => v
+        .None => return .Ok(())
+    }
+    let interior = rect_interior_box(effective, width, height)
+    let tbox = PixelBox { x0: 0, y0: 0, x1: width, y1: height }
+    draw_gradient_rect_tile(
+        mut frame,
+        tbox,
+        width,
+        effective,
+        bounds,
+        interior,
+        prepare_gradient(gradient),
+    )
+    .Ok(())
+}
+
+priv fn box_pass_h_band(
+    source: [PremulLinearColor],
+    width: u64,
+    y0: u64,
+    y1: u64,
+    x0: u64,
+    x1: u64,
+    radius: u64,
+) -> Vec<PremulLinearColor> {
+    let span_w = x1 - x0
+    let out = Vec.filled<PremulLinearColor>((y1 - y0) * span_w, transparent())
+    let window = box_window(radius)
+    for y in y0..y1 {
+        let row = y * width
+        let out_row = (y - y0) * span_w
+        let sum = transparent()
+        // Prime sliding window for pixel x = x0: [x0 - radius .. x0 + radius] clipped to [0, width).
+        let p_lo = if x0 > radius { x0 - radius } else { 0 }
+        let p_hi = if width - 1 < x0 + radius { width - 1 } else { x0 + radius }
+        for sample in p_lo..=p_hi {
+            accumulate(mut sum, source[row + sample])
+        }
+        let steady_start = radius
+        let steady_end = if width > radius + 1 { width - radius - 1 } else { 0 }
+        for x in x0..x1 {
+            out[out_row + (x - x0)] = PremulLinearColor {
+                r: sum.r / window
+                g: sum.g / window
+                b: sum.b / window
+                a: sum.a / window
+            }
+            if x >= steady_start && x < steady_end {
+                accumulate(mut sum, source[row + x + radius + 1])
+                subtract(mut sum, source[row + x - radius])
+            } else {
+                let added_opt: Option<u64> = match checked_add_u64(x, radius) {
+                    .Some(v) => checked_add_u64(v, 1)
+                    .None => .None
+                }
+                if added_opt is .Some(added) && added < width {
+                    accumulate(mut sum, source[row + added])
+                }
+                if x >= radius {
+                    subtract(mut sum, source[row + (x - radius)])
+                }
+            }
+        }
+    }
+    out
+}
+
+priv struct BoxHBandArg {
+    source: std.sync.Shared<Vec<PremulLinearColor>>
+    width: u64
+    y0: u64
+    y1: u64
+    x0: u64
+    x1: u64
+    radius: u64
+}
+
+priv struct BoxHBandOut {
+    y0: u64
+    y1: u64
+    data: Vec<PremulLinearColor>
+}
+
+priv fn run_box_h_worker(move arg: BoxHBandArg) -> BoxHBandOut {
+    let data = std.sync.Shared.with(arg.source) { src =>
+        box_pass_h_band(src, arg.width, arg.y0, arg.y1, arg.x0, arg.x1, arg.radius)
+    }
+    std.sync.Shared.release(move arg.source)
+    BoxHBandOut { y0: arg.y0, y1: arg.y1, data: data }
+}
+
+priv fn merge_box_h_band(
+    mut dst: Vec<PremulLinearColor>,
+    width: u64,
+    x0: u64,
+    x1: u64,
+    band: BoxHBandOut,
+) {
+    let span_w = x1 - x0
+    for y in band.y0..band.y1 {
+        let dst_row = y * width + x0
+        let src_row = (y - band.y0) * span_w
+        for k in 0..span_w {
+            dst[dst_row + k] = band.data[src_row + k]
+        }
+    }
+}
+
+/// Cache-tiled vertical box pass over columns `[x0..x1)` and rows `[y0..y1)`.
+/// Iterates in horizontal strips so source reads stay sequential in cache lines
+/// while keeping per-column arithmetic order bit-identical to `cpu.blood`.
+priv fn box_pass_v_band(
+    source: [PremulLinearColor],
+    width: u64,
+    height: u64,
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+    radius: u64,
+) -> Vec<PremulLinearColor> {
+    let span_w = x1 - x0
+    let span_h = y1 - y0
+    let out = Vec.filled<PremulLinearColor>(span_h * span_w, transparent())
+    let window = box_window(radius)
+    let strip: u64 = 16
+    let sums = Vec.filled<PremulLinearColor>(strip, transparent())
+    let steady_start = radius
+    let steady_end = if height > radius + 1 { height - radius - 1 } else { 0 }
+
+    let sx = x0
+    while sx < x1 {
+        let cur_w = std.num.min(strip, x1 - sx)
+        let local_x = sx - x0
+        for k in 0..cur_w {
+            sums[k] = transparent()
+        }
+        let p_lo = if y0 > radius { y0 - radius } else { 0 }
+        let p_hi = if height - 1 < y0 + radius { height - 1 } else { y0 + radius }
+        for sample_y in p_lo..=p_hi {
+            let srow = sample_y * width + sx
+            for k in 0..cur_w {
+                accumulate(mut sums[k], source[srow + k])
+            }
+        }
+        for y in y0..y1 {
+            let orow = (y - y0) * span_w + local_x
+            for k in 0..cur_w {
+                let s = sums[k]
+                out[orow + k] = PremulLinearColor {
+                    r: s.r / window
+                    g: s.g / window
+                    b: s.b / window
+                    a: s.a / window
+                }
+            }
+            if y >= steady_start && y < steady_end {
+                let add_row = (y + radius + 1) * width + sx
+                let rem_row = (y - radius) * width + sx
+                for k in 0..cur_w {
+                    accumulate(mut sums[k], source[add_row + k])
+                    subtract(mut sums[k], source[rem_row + k])
+                }
+            } else {
+                let added_opt: Option<u64> = match checked_add_u64(y, radius) {
+                    .Some(v) => checked_add_u64(v, 1)
+                    .None => .None
+                }
+                if added_opt is .Some(added) && added < height {
+                    let add_row = added * width + sx
+                    for k in 0..cur_w {
+                        accumulate(mut sums[k], source[add_row + k])
+                    }
+                }
+                if y >= radius {
+                    let rem_row = (y - radius) * width + sx
+                    for k in 0..cur_w {
+                        subtract(mut sums[k], source[rem_row + k])
+                    }
+                }
+            }
+        }
+        sx += cur_w
+    }
+    out
+}
+
+priv struct BoxVBandArg {
+    source: std.sync.Shared<Vec<PremulLinearColor>>
+    width: u64
+    height: u64
+    x0: u64
+    x1: u64
+    y0: u64
+    y1: u64
+    radius: u64
+}
+
+priv struct BoxVBandOut {
+    x0: u64
+    x1: u64
+    data: Vec<PremulLinearColor>
+}
+
+priv fn run_box_v_worker(move arg: BoxVBandArg) -> BoxVBandOut {
+    let data = std.sync.Shared.with(arg.source) { src =>
+        box_pass_v_band(src, arg.width, arg.height, arg.x0, arg.x1, arg.y0, arg.y1, arg.radius)
+    }
+    std.sync.Shared.release(move arg.source)
+    BoxVBandOut { x0: arg.x0, x1: arg.x1, data: data }
+}
+
+priv fn merge_box_v_band(
+    mut dst: Vec<PremulLinearColor>,
+    width: u64,
+    y0: u64,
+    y1: u64,
+    band: BoxVBandOut,
+) {
+    let span_w = band.x1 - band.x0
+    for y in y0..y1 {
+        let dst_row = y * width + band.x0
+        let src_row = (y - y0) * span_w
+        for k in 0..span_w {
+            dst[dst_row + k] = band.data[src_row + k]
+        }
+    }
+}
+
+priv fn active_nonzero_bounds(
+    layer: [PremulLinearColor],
+    width: u64,
+    height: u64,
+) -> Option<(u64, u64, u64, u64)> {
+    let min_x = width
+    let min_y = height
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+    let any = false
+    for y in 0..height {
+        let row = y * width
+        let row_min = width
+        let row_max: u64 = 0
+        let row_any = false
+        for x in 0..width {
+            let p = layer[row + x]
+            if p.a != 0.0 || p.r != 0.0 || p.g != 0.0 || p.b != 0.0 {
+                if !row_any {
+                    row_min = x
+                    row_any = true
+                }
+                row_max = x + 1
+            }
+        }
+        if row_any {
+            if !any {
+                min_y = y
+                any = true
+            }
+            max_y = y + 1
+            if row_min < min_x { min_x = row_min }
+            if row_max > max_x { max_x = row_max }
+        }
+    }
+    if any { .Some((min_x, min_y, max_x, max_y)) } else { .None }
+}
+
+priv fn box_pass_h_into(
+    source: [PremulLinearColor],
+    mut dst: Vec<PremulLinearColor>,
+    width: u64,
+    y0: u64,
+    y1: u64,
+    x0: u64,
+    x1: u64,
+    radius: u64,
+) {
+    let window = box_window(radius)
+    let steady_start = radius
+    let steady_end = if width > radius + 1 { width - radius - 1 } else { 0 }
+    for y in y0..y1 {
+        let row = y * width
+        let sum = transparent()
+        let p_lo = if x0 > radius { x0 - radius } else { 0 }
+        let p_hi = if width - 1 < x0 + radius { width - 1 } else { x0 + radius }
+        for sample in p_lo..=p_hi {
+            accumulate(mut sum, source[row + sample])
+        }
+        for x in x0..x1 {
+            dst[row + x] = PremulLinearColor {
+                r: sum.r / window
+                g: sum.g / window
+                b: sum.b / window
+                a: sum.a / window
+            }
+            if x >= steady_start && x < steady_end {
+                accumulate(mut sum, source[row + x + radius + 1])
+                subtract(mut sum, source[row + x - radius])
+            } else {
+                let added_opt: Option<u64> = match checked_add_u64(x, radius) {
+                    .Some(v) => checked_add_u64(v, 1)
+                    .None => .None
+                }
+                if added_opt is .Some(added) && added < width {
+                    accumulate(mut sum, source[row + added])
+                }
+                if x >= radius {
+                    subtract(mut sum, source[row + (x - radius)])
+                }
+            }
+        }
+    }
+}
+
+priv fn box_pass_v_into(
+    source: [PremulLinearColor],
+    mut dst: Vec<PremulLinearColor>,
+    width: u64,
+    height: u64,
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+    radius: u64,
+) {
+    let window = box_window(radius)
+    let strip: u64 = 16
+    let sums = Vec.filled<PremulLinearColor>(strip, transparent())
+    let steady_start = radius
+    let steady_end = if height > radius + 1 { height - radius - 1 } else { 0 }
+    let sx = x0
+    while sx < x1 {
+        let cur_w = std.num.min(strip, x1 - sx)
+        for k in 0..cur_w {
+            sums[k] = transparent()
+        }
+        let p_lo = if y0 > radius { y0 - radius } else { 0 }
+        let p_hi = if height - 1 < y0 + radius { height - 1 } else { y0 + radius }
+        for sample_y in p_lo..=p_hi {
+            let srow = sample_y * width + sx
+            for k in 0..cur_w {
+                accumulate(mut sums[k], source[srow + k])
+            }
+        }
+        for y in y0..y1 {
+            let orow = y * width + sx
+            for k in 0..cur_w {
+                let s = sums[k]
+                dst[orow + k] = PremulLinearColor {
+                    r: s.r / window
+                    g: s.g / window
+                    b: s.b / window
+                    a: s.a / window
+                }
+            }
+            if y >= steady_start && y < steady_end {
+                let add_row = (y + radius + 1) * width + sx
+                let rem_row = (y - radius) * width + sx
+                for k in 0..cur_w {
+                    accumulate(mut sums[k], source[add_row + k])
+                    subtract(mut sums[k], source[rem_row + k])
+                }
+            } else {
+                let added_opt: Option<u64> = match checked_add_u64(y, radius) {
+                    .Some(v) => checked_add_u64(v, 1)
+                    .None => .None
+                }
+                if added_opt is .Some(added) && added < height {
+                    let add_row = added * width + sx
+                    for k in 0..cur_w {
+                        accumulate(mut sums[k], source[add_row + k])
+                    }
+                }
+                if y >= radius {
+                    let rem_row = (y - radius) * width + sx
+                    for k in 0..cur_w {
+                        subtract(mut sums[k], source[rem_row + k])
+                    }
+                }
+            }
+        }
+        sx += cur_w
+    }
+}
+
+priv fn extract_sub_buffer(
+    layer: [PremulLinearColor],
+    width: u64,
+    ex0: u64,
+    ey0: u64,
+    sw: u64,
+    sh: u64,
+) -> Vec<PremulLinearColor> {
+    let sub = Vec.filled<PremulLinearColor>(sw * sh, transparent())
+    for y in 0..sh {
+        let src_row = (ey0 + y) * width + ex0
+        let dst_row = y * sw
+        for x in 0..sw {
+            sub[dst_row + x] = layer[src_row + x]
+        }
+    }
+    sub
+}
+
+priv fn write_sub_buffer(
+    mut layer: Vec<PremulLinearColor>,
+    sub: [PremulLinearColor],
+    width: u64,
+    ex0: u64,
+    ey0: u64,
+    sw: u64,
+    sh: u64,
+) {
+    for y in 0..sh {
+        let dst_row = (ey0 + y) * width + ex0
+        let src_row = y * sw
+        for x in 0..sw {
+            layer[dst_row + x] = sub[src_row + x]
+        }
+    }
+}
+
+priv fn fast_blur_layer_serial(
+    mut layer: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    radius: f32,
+) -> Result<Option<(u64, u64, u64, u64)>, RasterError> {
+    if !std.f32.is_finite(radius) || radius < 0.0 {
+        return .Err(RasterError.Validation(
+            "blur radius must be finite and non-negative, got $radius",
+        ))
+    }
+    if radius < 0.5 {
+        return .Ok(.None)
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || layer.len() != w * h {
+        return .Err(RasterError.Validation(
+            "blur layer size does not match its bounds",
+        ))
+    }
+    let ideal = std.f32.sqrt((12.0 * radius * radius / 3.0) + 1.0)
+    let box_width: i64 = std.f32.round(ideal).to_i64() | 1
+    let box_width = if box_width < 1 { 1 } else { box_width }
+    let box_radius: u64 = ((box_width - 1) / 2).to_u64()
+    if box_radius == 0 {
+        return .Ok(.None)
+    }
+    let (raw_ax0, raw_ay0, raw_ax1, raw_ay1) = match active_nonzero_bounds(layer, w, h) {
+        .Some(v) => v
+        .None => return .Ok(.Some((0, 0, 0, 0)))
+    }
+    let pad = std.u64.saturating_mul(box_radius, 3)
+    let ex0 = if raw_ax0 > pad { raw_ax0 - pad } else { 0 }
+    let ey0 = if raw_ay0 > pad { raw_ay0 - pad } else { 0 }
+    let ex1 = std.num.min(std.u64.saturating_add(raw_ax1, pad), w)
+    let ey1 = std.num.min(std.u64.saturating_add(raw_ay1, pad), h)
+    let sw = ex1 - ex0
+    let sh = ey1 - ey0
+    let sub_a = extract_sub_buffer(layer, w, ex0, ey0, sw, sh)
+    let sub_b = Vec.filled<PremulLinearColor>(sw * sh, transparent())
+    let ax0 = raw_ax0 - ex0
+    let ay0 = raw_ay0 - ey0
+    let ax1 = raw_ax1 - ex0
+    let ay1 = raw_ay1 - ey0
+    for _ in 0..3 {
+        let next_ax0 = if ax0 > box_radius { ax0 - box_radius } else { 0 }
+        let next_ax1 = std.num.min(ax1 + box_radius, sw)
+        box_pass_h_into(sub_a, mut sub_b, sw, ay0, ay1, next_ax0, next_ax1, box_radius)
+        ax0 = next_ax0
+        ax1 = next_ax1
+
+        let next_ay0 = if ay0 > box_radius { ay0 - box_radius } else { 0 }
+        let next_ay1 = std.num.min(ay1 + box_radius, sh)
+        box_pass_v_into(sub_b, mut sub_a, sw, sh, ax0, ax1, next_ay0, next_ay1, box_radius)
+        ay0 = next_ay0
+        ay1 = next_ay1
+    }
+    write_sub_buffer(mut layer, sub_a, w, ex0, ey0, sw, sh)
+    .Ok(.Some((ex0, ey0, ex1, ey1)))
+}
+
+priv fn fast_blur_layer(
+    mut layer: Vec<PremulLinearColor>,
+    width: u32,
+    height: u32,
+    radius: f32,
+    options: FastRasterOptions,
+) -> Result<Option<(u64, u64, u64, u64)>, RasterError> needs { std.sys.Threads } {
+    if !std.f32.is_finite(radius) || radius < 0.0 {
+        return .Err(RasterError.Validation(
+            "blur radius must be finite and non-negative, got $radius",
+        ))
+    }
+    if radius < 0.5 {
+        return .Ok(.None)
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || layer.len() != w * h {
+        return .Err(RasterError.Validation(
+            "blur layer size does not match its bounds",
+        ))
+    }
+    let ideal = std.f32.sqrt((12.0 * radius * radius / 3.0) + 1.0)
+    let box_width: i64 = std.f32.round(ideal).to_i64() | 1
+    let box_width = if box_width < 1 { 1 } else { box_width }
+    let box_radius: u64 = ((box_width - 1) / 2).to_u64()
+    if box_radius == 0 {
+        return .Ok(.None)
+    }
+    let (raw_ax0, raw_ay0, raw_ax1, raw_ay1) = match active_nonzero_bounds(layer, w, h) {
+        .Some(v) => v
+        .None => return .Ok(.Some((0, 0, 0, 0)))
+    }
+    let workers = if (w * h) < 16_384 {
+        1
+    } else {
+        resolved_fast_workers(options, std.num.max(w, h) / 16)
+    }
+    if workers <= 1 {
+        return fast_blur_layer_serial(mut layer, width, height, radius)
+    }
+    let pad = std.u64.saturating_mul(box_radius, 3)
+    let ex0 = if raw_ax0 > pad { raw_ax0 - pad } else { 0 }
+    let ey0 = if raw_ay0 > pad { raw_ay0 - pad } else { 0 }
+    let ex1 = std.num.min(std.u64.saturating_add(raw_ax1, pad), w)
+    let ey1 = std.num.min(std.u64.saturating_add(raw_ay1, pad), h)
+    let sw = ex1 - ex0
+    let sh = ey1 - ey0
+    let sub_a = extract_sub_buffer(layer, w, ex0, ey0, sw, sh)
+    let sub_b = Vec.filled<PremulLinearColor>(sw * sh, transparent())
+    let ax0 = raw_ax0 - ex0
+    let ay0 = raw_ay0 - ey0
+    let ax1 = raw_ax1 - ex0
+    let ay1 = raw_ay1 - ey0
+
+    for _ in 0..3 {
+        let next_ax0 = if ax0 > box_radius { ax0 - box_radius } else { 0 }
+        let next_ax1 = std.num.min(ax1 + box_radius, sw)
+        let h_rows = ay1 - ay0
+        let h_workers = std.num.min(workers, h_rows)
+        if h_workers <= 1 {
+            box_pass_h_into(sub_a, mut sub_b, sw, ay0, ay1, next_ax0, next_ax1, box_radius)
+        } else {
+            let shared_a = std.sync.Shared.new<Vec<PremulLinearColor>>(move sub_a)
+            let handles = Vec.new_linear<std.sys.Thread<BoxHBandOut>>()
+            let fallback: Vec<BoxHBandOut> = []
+            let chunk = (h_rows + h_workers - 1) / h_workers
+            for wid in 1..h_workers {
+                let y0 = ay0 + wid * chunk
+                if y0 >= ay1 { break }
+                let y1 = std.num.min(y0 + chunk, ay1)
+                let arg = BoxHBandArg {
+                    source: std.sync.Shared.share(shared_a)
+                    width: sw
+                    y0: y0
+                    y1: y1
+                    x0: next_ax0
+                    x1: next_ax1
+                    radius: box_radius
+                }
+                match std.sys.Thread.spawn(move arg, { move item => run_box_h_worker(move item) }) {
+                    .Ok(t) => Vec.push_linear(mut handles, move t)
+                    .Err(err) => fallback.push(run_box_h_worker(move err.arg))
+                }
+            }
+            let first_y1 = std.num.min(ay0 + chunk, ay1)
+            std.sync.Shared.with(shared_a) { src =>
+                box_pass_h_into(src, mut sub_b, sw, ay0, first_y1, next_ax0, next_ax1, box_radius)
+            }
+            for band in fallback {
+                merge_box_h_band(mut sub_b, sw, next_ax0, next_ax1, band)
+            }
+            Vec.drain_with(move handles) { move t =>
+                merge_box_h_band(mut sub_b, sw, next_ax0, next_ax1, std.sys.Thread.join(move t))
+            }
+            sub_a = match std.sync.Shared.try_unwrap(move shared_a) {
+                .Ok(v) => v
+                .Err(s) => {
+                    std.sync.Shared.release(move s)
+                    Vec.filled<PremulLinearColor>(sw * sh, transparent())
+                }
+            }
+        }
+        ax0 = next_ax0
+        ax1 = next_ax1
+
+        let next_ay0 = if ay0 > box_radius { ay0 - box_radius } else { 0 }
+        let next_ay1 = std.num.min(ay1 + box_radius, sh)
+        let v_cols = ax1 - ax0
+        let v_workers = std.num.min(workers, v_cols)
+        if v_workers <= 1 {
+            box_pass_v_into(sub_b, mut sub_a, sw, sh, ax0, ax1, next_ay0, next_ay1, box_radius)
+        } else {
+            let shared_b = std.sync.Shared.new<Vec<PremulLinearColor>>(move sub_b)
+            let handles = Vec.new_linear<std.sys.Thread<BoxVBandOut>>()
+            let fallback: Vec<BoxVBandOut> = []
+            let chunk = (v_cols + v_workers - 1) / v_workers
+            for wid in 1..v_workers {
+                let x0 = ax0 + wid * chunk
+                if x0 >= ax1 { break }
+                let x1 = std.num.min(x0 + chunk, ax1)
+                let arg = BoxVBandArg {
+                    source: std.sync.Shared.share(shared_b)
+                    width: sw
+                    height: sh
+                    x0: x0
+                    x1: x1
+                    y0: next_ay0
+                    y1: next_ay1
+                    radius: box_radius
+                }
+                match std.sys.Thread.spawn(move arg, { move item => run_box_v_worker(move item) }) {
+                    .Ok(t) => Vec.push_linear(mut handles, move t)
+                    .Err(err) => fallback.push(run_box_v_worker(move err.arg))
+                }
+            }
+            let first_x1 = std.num.min(ax0 + chunk, ax1)
+            std.sync.Shared.with(shared_b) { src =>
+                box_pass_v_into(src, mut sub_a, sw, sh, ax0, first_x1, next_ay0, next_ay1, box_radius)
+            }
+            for band in fallback {
+                merge_box_v_band(mut sub_a, sw, next_ay0, next_ay1, band)
+            }
+            Vec.drain_with(move handles) { move t =>
+                merge_box_v_band(mut sub_a, sw, next_ay0, next_ay1, std.sys.Thread.join(move t))
+            }
+            sub_b = match std.sync.Shared.try_unwrap(move shared_b) {
+                .Ok(v) => v
+                .Err(s) => {
+                    std.sync.Shared.release(move s)
+                    Vec.filled<PremulLinearColor>(sw * sh, transparent())
+                }
+            }
+        }
+        ay0 = next_ay0
+        ay1 = next_ay1
+    }
+    write_sub_buffer(mut layer, sub_a, w, ex0, ey0, sw, sh)
+    .Ok(.Some((ex0, ey0, ex1, ey1)))
+}
+
+priv fn composite_layer_in_place(
+    layer: [PremulLinearColor],
+    mut parent: Vec<PremulLinearColor>,
+    width: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    opacity: f32,
+    per_pixel_filter: LayerFilter,
+    blend_mode: BlendMode,
+) {
+    if opacity <= 0.0 {
+        return
+    }
+    let last_src = transparent()
+    let last_dst = transparent()
+    let last_result = transparent()
+    let have_last = false
+    for y in y0..y1 {
+        let row = y * width
+        for x in x0..x1 {
+            let i = row + x
+            let src = layer[i]
+            let filtered = apply_layer_filter(src, per_pixel_filter)
+            if filtered.a <= 0.0 {
+                continue
+            }
+            let scaled = PremulLinearColor {
+                r: filtered.r * opacity
+                g: filtered.g * opacity
+                b: filtered.b * opacity
+                a: filtered.a * opacity
+            }
+            if blend_mode == BlendMode.Normal {
+                let dst = parent[i]
+                if have_last && last_src == scaled && last_dst == dst {
+                    parent[i] = last_result
+                } else {
+                    let result = composite_srgb(scaled, dst)
+                    last_src = scaled
+                    last_dst = dst
+                    last_result = result
+                    have_last = true
+                    parent[i] = result
+                }
+            } else {
+                parent[i] = composite_blend_srgb(scaled, parent[i], blend_mode)
+            }
+        }
+    }
+}
+
+priv fn composite_layer_rect_band(
+    layer: [PremulLinearColor],
+    parent: [PremulLinearColor],
+    width: u64,
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+    opacity: f32,
+    per_pixel_filter: LayerFilter,
+    blend_mode: BlendMode,
+) -> Vec<PremulLinearColor> {
+    let span_w = x1 - x0
+    let out: Vec<PremulLinearColor> = Vec.with_capacity((y1 - y0) * span_w)
+    let last_src = transparent()
+    let last_dst = transparent()
+    let last_result = transparent()
+    let have_last = false
+    for y in y0..y1 {
+        let row = y * width
+        for x in x0..x1 {
+            let i = row + x
+            let src = layer[i]
+            let dst = parent[i]
+            let filtered = apply_layer_filter(src, per_pixel_filter)
+            if filtered.a <= 0.0 || opacity <= 0.0 {
+                out.push(dst)
+            } else {
+                let scaled = PremulLinearColor {
+                    r: filtered.r * opacity
+                    g: filtered.g * opacity
+                    b: filtered.b * opacity
+                    a: filtered.a * opacity
+                }
+                if blend_mode == BlendMode.Normal {
+                    if have_last && last_src == scaled && last_dst == dst {
+                        out.push(last_result)
+                    } else {
+                        let result = composite_srgb(scaled, dst)
+                        last_src = scaled
+                        last_dst = dst
+                        last_result = result
+                        have_last = true
+                        out.push(result)
+                    }
+                } else {
+                    out.push(composite_blend_srgb(scaled, dst, blend_mode))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv struct CompositePair {
+    layer: Vec<PremulLinearColor>
+    parent: Vec<PremulLinearColor>
+}
+
+priv struct CompositeBandArg {
+    buffers: std.sync.Shared<CompositePair>
+    width: u64
+    x0: u64
+    x1: u64
+    y0: u64
+    y1: u64
+    opacity: f32
+    filter: LayerFilter
+    blend_mode: BlendMode
+}
+
+priv fn run_composite_band_worker(move arg: CompositeBandArg) -> (u64, u64, Vec<PremulLinearColor>) {
+    let out = std.sync.Shared.with(arg.buffers) { pair =>
+        composite_layer_rect_band(
+            pair.layer,
+            pair.parent,
+            arg.width,
+            arg.x0,
+            arg.x1,
+            arg.y0,
+            arg.y1,
+            arg.opacity,
+            arg.filter,
+            arg.blend_mode,
+        )
+    }
+    std.sync.Shared.release(move arg.buffers)
+    (arg.y0, arg.y1, out)
+}
+
+priv fn merge_composite_band(
+    mut parent: Vec<PremulLinearColor>,
+    width: u64,
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+    data: [PremulLinearColor],
+) {
+    let span_w = x1 - x0
+    for y in y0..y1 {
+        let dst_row = y * width + x0
+        let src_row = (y - y0) * span_w
+        for k in 0..span_w {
+            parent[dst_row + k] = data[src_row + k]
+        }
+    }
+}
+
+priv fn fast_composite_top_layer_serial(
+    mut stack: Vec<Vec<PremulLinearColor>>,
+    opacity: f32,
+    filter: LayerFilter,
+    blend_mode: BlendMode,
+    width: u32,
+    height: u32,
+) -> Result<(), RasterError> {
+    if stack.len() < 2 {
+        return .Err(RasterError.Validation("opacity layer ended before it began"))
+    }
+    let layer = match try stack.pop() {
+        .Ok(v) => v
+        .Err(_) => return .Err(RasterError.Validation("opacity layer ended before it began"))
+    }
+    let parent = match try stack.pop() {
+        .Ok(v) => v
+        .Err(_) => return .Err(RasterError.Validation("opacity layer ended before it began"))
+    }
+    if parent.len() != layer.len() {
+        return .Err(RasterError.Validation("opacity layer size does not match its parent"))
+    }
+    let active_box: Option<(u64, u64, u64, u64)> = .None
+    let per_pixel_filter = match filter {
+        .Blur { radius } => {
+            active_box = fast_blur_layer_serial(mut layer, width, height, radius)?
+            LayerFilter.None
+        }
+        .DropShadow { dx, dy, blur, color } => {
+            apply_drop_shadow(mut layer, width, height, dx, dy, blur, color)?
+            LayerFilter.None
+        }
+        _ => filter
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let (x0, y0, x1, y1) = match active_box {
+        .Some(b) => b
+        .None => (0u64, 0u64, w, h)
+    }
+    composite_layer_in_place(layer, mut parent, w, x0, y0, x1, y1, opacity, per_pixel_filter, blend_mode)
+    stack.push(parent)
+    .Ok(())
+}
+
+priv fn fast_composite_top_layer(
+    mut stack: Vec<Vec<PremulLinearColor>>,
+    opacity: f32,
+    filter: LayerFilter,
+    blend_mode: BlendMode,
+    width: u32,
+    height: u32,
+    options: FastRasterOptions,
+) -> Result<(), RasterError> needs { std.sys.Threads } {
+    if stack.len() < 2 {
+        return .Err(RasterError.Validation("opacity layer ended before it began"))
+    }
+    let layer = match try stack.pop() {
+        .Ok(v) => v
+        .Err(_) => return .Err(RasterError.Validation("opacity layer ended before it began"))
+    }
+    let parent = match try stack.pop() {
+        .Ok(v) => v
+        .Err(_) => return .Err(RasterError.Validation("opacity layer ended before it began"))
+    }
+    if parent.len() != layer.len() {
+        return .Err(RasterError.Validation("opacity layer size does not match its parent"))
+    }
+    let active_box: Option<(u64, u64, u64, u64)> = .None
+    let per_pixel_filter = match filter {
+        .Blur { radius } => {
+            active_box = fast_blur_layer(mut layer, width, height, radius, options)?
+            LayerFilter.None
+        }
+        .DropShadow { dx, dy, blur, color } => {
+            apply_drop_shadow(mut layer, width, height, dx, dy, blur, color)?
+            LayerFilter.None
+        }
+        _ => filter
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let (x0, y0, x1, y1) = match active_box {
+        .Some(b) => b
+        .None => (0u64, 0u64, w, h)
+    }
+    if x1 <= x0 || y1 <= y0 || opacity <= 0.0 {
+        stack.push(parent)
+        return .Ok(())
+    }
+    let area = (x1 - x0) * (y1 - y0)
+    let workers = if area < 16_384 {
+        1
+    } else {
+        resolved_fast_workers(options, y1 - y0)
+    }
+    if workers <= 1 {
+        composite_layer_in_place(layer, mut parent, w, x0, y0, x1, y1, opacity, per_pixel_filter, blend_mode)
+        stack.push(parent)
+        return .Ok(())
+    }
+    let shared = std.sync.Shared.new<CompositePair>(CompositePair { layer: layer, parent: parent })
+    let handles = Vec.new_linear<std.sys.Thread<(u64, u64, Vec<PremulLinearColor>)>>()
+    let fallback: Vec<(u64, u64, Vec<PremulLinearColor>)> = []
+    let rows = y1 - y0
+    let chunk = (rows + workers - 1) / workers
+    for wid in 1..workers {
+        let by0 = y0 + wid * chunk
+        if by0 >= y1 { break }
+        let by1 = std.num.min(by0 + chunk, y1)
+        let arg = CompositeBandArg {
+            buffers: std.sync.Shared.share(shared)
+            width: w
+            x0: x0
+            x1: x1
+            y0: by0
+            y1: by1
+            opacity: opacity
+            filter: per_pixel_filter
+            blend_mode: blend_mode
+        }
+        match std.sys.Thread.spawn(move arg, { move item => run_composite_band_worker(move item) }) {
+            .Ok(t) => Vec.push_linear(mut handles, move t)
+            .Err(err) => fallback.push(run_composite_band_worker(move err.arg))
+        }
+    }
+    let first_y1 = std.num.min(y0 + chunk, y1)
+    let first = std.sync.Shared.with(shared) { pair =>
+        composite_layer_rect_band(pair.layer, pair.parent, w, x0, x1, y0, first_y1, opacity, per_pixel_filter, blend_mode)
+    }
+    let results: Vec<(u64, u64, Vec<PremulLinearColor>)> = []
+    results.push((y0, first_y1, first))
+    for item in move fallback {
+        results.push(move item)
+    }
+    Vec.drain_with(move handles) { move t =>
+        results.push(std.sys.Thread.join(move t))
+    }
+    let out_parent = match std.sync.Shared.try_unwrap(move shared) {
+        .Ok(pair) => pair.parent
+        .Err(s) => {
+            std.sync.Shared.release(move s)
+            Vec.filled<PremulLinearColor>(w * h, transparent())
+        }
+    }
+    for res in results {
+        merge_composite_band(mut out_parent, w, x0, x1, res.0, res.1, res.2)
+    }
+    stack.push(out_parent)
+    .Ok(())
+}
+
+priv fn fast_render_layered_premul_serial(
+    options: FastRasterOptions,
+    scene: DisplayScene,
+) -> Result<Vec<PremulLinearColor>, RasterError> {
+    let width = scene.width
+    let height = scene.height
+    let pixel_count = width.to_u64() * height.to_u64()
+    let stack: Vec<Vec<PremulLinearColor>> = []
+    let background = PremulLinearColor.from_straight(scene.background)
+    stack.push(Vec.filled<PremulLinearColor>(pixel_count, background))
+
+    for command in scene.commands {
+        match command {
+            .BeginLayer => stack.push(Vec.filled<PremulLinearColor>(pixel_count, transparent()))
+            .BeginClipLayer => stack.push(Vec.filled<PremulLinearColor>(pixel_count, transparent()))
+            .BeginAlphaMask => stack.push(Vec.filled<PremulLinearColor>(pixel_count, transparent()))
+            .EndAlphaMask => composite_alpha_mask(mut stack)?
+            .BackdropFilter { rect, mask, filters, clip } => {
+                rasterize_backdrop_in_stack(mut stack, width, height, rect, mask, filters, clip)?
+            }
+            .EndLayer { opacity, filter } => {
+                fast_composite_top_layer_serial(mut stack, opacity, filter, BlendMode.Normal, width, height)?
+            }
+            .EndBlendLayer { opacity, filter, blend_mode } => {
+                fast_composite_top_layer_serial(mut stack, opacity, filter, blend_mode, width, height)?
+            }
+            .EndClipLayer { path, fill_rule, clip } => {
+                composite_clip_layer(mut stack, path, fill_rule, clip, width, height, options.analytic_aa)?
+            }
+            .SolidRect { rect, color, clip } => {
+                let frame = match try stack.pop() {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(RasterError.Validation("raster framebuffer is missing"))
+                }
+                fast_draw_solid_rect_frame(mut frame, width, height, rect, color, clip)
+                stack.push(frame)
+            }
+            .LinearGradientRect { rect, gradient, clip } => {
+                let frame = match try stack.pop() {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(RasterError.Validation("raster framebuffer is missing"))
+                }
+                fast_draw_gradient_rect_frame(mut frame, width, height, rect, gradient, clip)?
+                stack.push(frame)
+            }
+            _ => {
+                let frame = match try stack.pop() {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(RasterError.Validation("raster framebuffer is missing"))
+                }
+                draw_command(mut frame, width, height, command, options.analytic_aa)?
+                stack.push(frame)
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return .Err(RasterError.Validation("opacity layer was not closed"))
+    }
+    match try stack.pop() {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(RasterError.Validation("raster framebuffer is missing"))
+    }
+}
+
+priv fn fast_render_layered_premul(
+    options: FastRasterOptions,
+    scene: DisplayScene,
+) -> Result<Vec<PremulLinearColor>, RasterError> needs { std.sys.Threads } {
+    let width = scene.width
+    let height = scene.height
+    let pixel_count = width.to_u64() * height.to_u64()
+    let stack: Vec<Vec<PremulLinearColor>> = []
+    let background = PremulLinearColor.from_straight(scene.background)
+    stack.push(Vec.filled<PremulLinearColor>(pixel_count, background))
+
+    for command in scene.commands {
+        match command {
+            .BeginLayer => stack.push(Vec.filled<PremulLinearColor>(pixel_count, transparent()))
+            .BeginClipLayer => stack.push(Vec.filled<PremulLinearColor>(pixel_count, transparent()))
+            .BeginAlphaMask => stack.push(Vec.filled<PremulLinearColor>(pixel_count, transparent()))
+            .EndAlphaMask => composite_alpha_mask(mut stack)?
+            .BackdropFilter { rect, mask, filters, clip } => {
+                rasterize_backdrop_in_stack(mut stack, width, height, rect, mask, filters, clip)?
+            }
+            .EndLayer { opacity, filter } => {
+                fast_composite_top_layer(mut stack, opacity, filter, BlendMode.Normal, width, height, options)?
+            }
+            .EndBlendLayer { opacity, filter, blend_mode } => {
+                fast_composite_top_layer(mut stack, opacity, filter, blend_mode, width, height, options)?
+            }
+            .EndClipLayer { path, fill_rule, clip } => {
+                composite_clip_layer(mut stack, path, fill_rule, clip, width, height, options.analytic_aa)?
+            }
+            .SolidRect { rect, color, clip } => {
+                let frame = match try stack.pop() {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(RasterError.Validation("raster framebuffer is missing"))
+                }
+                fast_draw_solid_rect_frame(mut frame, width, height, rect, color, clip)
+                stack.push(frame)
+            }
+            .LinearGradientRect { rect, gradient, clip } => {
+                let frame = match try stack.pop() {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(RasterError.Validation("raster framebuffer is missing"))
+                }
+                fast_draw_gradient_rect_frame(mut frame, width, height, rect, gradient, clip)?
+                stack.push(frame)
+            }
+            _ => {
+                let frame = match try stack.pop() {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(RasterError.Validation("raster framebuffer is missing"))
+                }
+                draw_command(mut frame, width, height, command, options.analytic_aa)?
+                stack.push(frame)
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return .Err(RasterError.Validation("opacity layer was not closed"))
+    }
+    match try stack.pop() {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(RasterError.Validation("raster framebuffer is missing"))
+    }
+}
