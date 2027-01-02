@@ -39,42 +39,46 @@ local declaration once. Package-attached test counts in the documentation are
 local non-skipped source declarations, which is also what the `xtask status`
 numeric-claim audit checks.
 
-### Recorded verification snapshot (2027-01-01, current tree at c855b60b2)
+### Recorded verification snapshot (2027-01-02, code tree at 0c69d1332)
 
-Taken from `blood-engine/` at `c855b60b2` (includes T149–T278, window chrome redesign, Retina rendering, and nested-call
-automatic GC collection, and entropy-seeded realm fixes) on macOS arm64 with
+Taken from `blood-engine/` at code tree `0c69d1332` (final verified tree;
+docs/evidence commit `7c5d0308b`; includes T149–T278, window chrome redesign,
+Retina rendering, nested-call automatic GC collection, arrow lexical capture,
+DOM snapshot cleanup, and entropy-seeded realm fixes) on macOS arm64 with
 Blood 0.0.26:
 
 ```text
 $ blood check
 ok: check
 
-$ blood test --timeout 240
+$ blood test --timeout 300
 ...
-ok listed=0 picked=6543 executed=4813 passed=6543 failed=0 skipped=8 refused=0 cached=1730
+ok listed=0 picked=6557 executed=4827 passed=6557 failed=0 skipped=8 refused=0 cached=1730
 
 $ blood test fuzz --fuzz 8   # abridged
 ... 88 seeded targets each pass cases=8 ...
 ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":2866,"errors":0,"warnings":258,"advice":2608,...}
+{"schema_version":1,"count":2896,"errors":0,"warnings":259,"advice":2637,...}
 (exit status 1 because warnings/advice exist)
 ```
 
 Source declarations total 6,565: 6,558 non-skipped plus 7 `@skip`. The macOS
 run picks 6,557 (the Linux-only Vulkan test is not picked and is reported
-skipped) and reports 8 runtime skips. Fresh Docker **Ubuntu 24.04 arm64**
-(native arm64, Blood 0.0.26 linux-arm64) wave-2 evidence on the merged tree is
-6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood check`
-ok). The boat.dev Linux x86_64 Ubuntu 24.04 VM run on the GC/crypto tree is
-6,448 picked / 6,448 passed / 0 failed / 57 skipped / 0 refused (`blood check`
-ok; see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the pre-wave-2
-tree passed 6,105/6,105 with 125 skips).
-Earlier live x86_64 Ubuntu 24.04 evidence (pre-wave) was 4,542 passed / 0
-failed / 37 macOS-only skips / 0 refused with the Linux-only Vulkan test
-passed on lavapipe, and T138/T141 aarch64 Docker seccomp/Landlock probes
-succeeded. Details and the fixlog are in
+skipped) and reports 8 runtime skips. Final GitHub Actions run `53320817079`
+passed all six check/test jobs: macOS arm64 `picked=6557 passed=6557 skipped=8
+cached=2527`; Linux arm64 and Linux x86-64 each `picked=6508 passed=6508
+skipped=57 cached=2527`. Earlier Docker evidence: fresh Docker **Ubuntu 24.04
+arm64** (native arm64, Blood 0.0.26 linux-arm64) wave-2 run on the merged tree
+was 6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood
+check` ok); the boat.dev Linux x86_64 Ubuntu 24.04 VM run on the GC/crypto tree
+was 6,448 picked / 6,448 passed / 0 failed / 57 skipped / 0 refused (`blood
+check` ok; see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the
+pre-wave-2 tree passed 6,105/6,105 with 125 skips). Earlier live x86_64 Ubuntu
+24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only skips /
+0 refused with the Linux-only Vulkan test passed on lavapipe, and T138/T141
+aarch64 Docker seccomp/Landlock probes succeeded. Details and the fixlog are in
 [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md).
 
 There were no failures in the recorded macOS full run. If the test verdict
@@ -118,7 +122,11 @@ errors (`parity-runs/final/gc-stress-test262-final/`). On the final tree at
 `crates/ae-js-vm` passed **288/288** tests including the GC-stress thenable,
 spread, and native-constructor assertions, and the selected 9-suite tier0
 scope again passed **1,328/1,328** with 0 failed / 0 harness errors
-(`parity-runs/final/gc-stress-test262-item8/`).
+(`parity-runs/final/gc-stress-test262-item8/`). Final verification on
+`0c69d1332` (`test262_runner` binary sha256
+`e376b2378ad85edf5e9af8a959ac7cd23707d456061b05fd5d0e1bd30bc05240`) passed
+**1,328/1,328** across all nine suites with clean receipts
+(`evidence/conformance/gc-stress-test262-2027-01-02/`).
 
 ### Intentional/document gaps skips
 
@@ -306,29 +314,29 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint --json` currently reports **0 errors** and **2,866 findings**:
-258 warnings and 2,608 advice entries on current main at this snapshot.
+`blood lint --json` currently reports **0 errors** and **2,896 findings**:
+259 warnings and 2,637 advice entries on current main at this snapshot.
 Exit status is 1 because findings exist. This is measurable debt from the
 parity waves; check/test remain green and no lint config disables were added.
 
 | Rule | Severity | Count | Notes |
 | --- | --- | ---: | --- |
-| `needless_clone` | advice (10 warnings) | 2,276 | Value-semantics clones in ports |
+| `needless_clone` | advice (10 warnings) | 2,278 | Value-semantics clones in ports |
 | `unwired_export` | warning | 138 | Public test/fuzz/harness/CLI exports |
 | `shadowed_param` | advice | 99 | Nested parameter names |
 | `unmarked_copy` | advice | 80 | Public copyable API shape |
 | `clone_in_loop` | warning | 50 | Mechanical clone cleanup |
 | `bool_param_flag` | advice | 40 | Public bool-parameter API shape |
 | `unused_needs` | advice | 39 | Service rows |
+| `unused_fails` | advice | 38 | Failure sets |
 | `manual_for_else` | advice | 31 | Loop/else style |
 | `redundant_self_copy` | warning | 27 | Mechanical self-copy |
 | `large_copy_struct` | advice | 17 | Public API shape |
 | `sleep_in_test` | warning | 15 | Test timing hygiene |
-| `unused_fails` | advice | 11 | Failure sets |
 | `swappable_str_params` | advice | 9 | Public API shape |
 | `unused_local` | warning | 7 | Dead local bindings |
+| `silent_catch` | warning | 7 | Catch handling |
 | `clone_then_clear` | advice | 6 | Mechanical clone cleanup |
-| `silent_catch` | warning | 6 | Catch handling |
 | `empty_catch_swallow` | warning | 4 | Catch handling |
 | `while_push_grow` | advice | 4 | Mechanical loop cleanup |
 | `redundant_overflow_wrap` | advice | 2 | Wrapping arithmetic annotation |
@@ -338,11 +346,11 @@ parity waves; check/test remain green and no lint config disables were added.
 | `silent_try_discard` | advice | 1 | Failure handling |
 | `reverse_pop_drain` | advice | 1 | Mechanical loop cleanup |
 
-By tier: correctness 172, style 309, perf 2,385. By package: `ae-shell` 656,
-`ae-page` 313, `ae-testing` 289, `ae-js-vm` 279, `ae-storage` 181,
-`ae-layout` 154, `fuzz` 146, `ae-style` 129, `ae-embed` 95, `ae-paint` 98,
+By tier: correctness 173, style 336, perf 2,387. By package: `ae-shell` 656,
+`ae-page` 313, `ae-testing` 289, `ae-js-vm` 279, `ae-layout` 183,
+`ae-storage` 181, `fuzz` 146, `ae-style` 129, `ae-paint` 98, `ae-embed` 95,
 `ae-shell-headless` 91, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64,
-`ae-kernel` 52, `ae-runtime` 28, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
+`ae-kernel` 52, `ae-runtime` 29, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
 `ae-renderer` 13, `ae-codegen` 12, `ae-render-tree` 11, `ae-ipc` 10,
 `ae-js-syntax` 9, `ae-appkit` 6, `ae-raster` 3, 2 each in `ae-a11y`,
 `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, and single findings in

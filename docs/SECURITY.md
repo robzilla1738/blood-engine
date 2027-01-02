@@ -17,16 +17,18 @@ architecture, not a certified implementation.
 
 ## What "passes" does and does not mean
 
-- `blood check` and `blood test` (6,542 passed, 0 failed, 8 skipped at the
-  last recorded macOS snapshot at `c855b60b2`) verify the ported API
-  surface and ported test suite. The last recorded fresh Docker **Ubuntu 24.04
-  arm64** full `blood test` on the wave-2 merged tree passed **6,445/6,445,
-  0 failed, 57 skipped, 0 refused** (`blood check` ok); the boat.dev Linux
-  x86_64 Ubuntu 24.04 VM run on the GC/crypto tree passed **6,448/6,448,
-  0 failed, 57 skipped, 0 refused** (see
-  [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the pre-wave-2 tree
-  passed 6,105/6,105 with 125 skips. Earlier live x86_64 evidence (pre-wave)
-  was 4,542 passed / 37 skips.
+- `blood check` and `blood test` (6,557 passed, 0 failed, 8 skipped at the
+  final recorded macOS snapshot on code tree `0c69d1332`) verify the ported
+  API surface and ported test suite. Final GitHub Actions run `53320817079`
+  passed all six jobs: macOS arm64 6,557/6,557 passed (8 skipped), Linux
+  arm64 and Linux x86-64 each 6,508/6,508 passed (57 skipped). Historical
+  Docker evidence: the fresh Docker **Ubuntu 24.04 arm64** full `blood test`
+  on the wave-2 merged tree passed **6,445/6,445, 0 failed, 57 skipped,
+  0 refused** (`blood check` ok); the boat.dev Linux x86_64 Ubuntu 24.04 VM
+  run on the GC/crypto tree passed **6,448/6,448, 0 failed, 57 skipped,
+  0 refused** (see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the
+  pre-wave-2 tree passed 6,105/6,105 with 125 skips. Earlier live x86_64
+  evidence (pre-wave) was 4,542 passed / 37 skips.
   `blood test fuzz --fuzz 8` runs 88 seeded fuzz targets for 8 cases each and
   skips 174 non-seeded tests; it is a local determinism/totality check, not a
   coverage-guided fuzzing campaign. None of these are a security audit or full
@@ -429,8 +431,9 @@ Blood source has no `unsafe`, but native calls and C code exist:
   source-phase hooks outside `importValue`, no native machine-code JIT
   execution (T261/T265 guarded-region/OSR/deopt/interrupt hooks run through the
   safe interpreter/emulator), and full Test262 tier1–3 corpus unmeasured
-  (full tier0 corpus run recorded 40,048/52,336 passed, 12,287 failed, 1
-  harness error, and 0 timeout/crash; selected tiers match Rust
+  (full tier0 corpus run recorded 42,427/52,336 passed, 9,908 failed, 1
+  harness error, and 0 timeouts/crashes on `0c69d1332`; selected 9-suite
+  `--gc-stress` passed 1,328/1,328; selected tiers match Rust
   tier-for-tier). Do not rely on incomplete features for
   isolation or correctness.
 - The arena VM is not a hardened JavaScript sandbox. `Realm.eval` should be
@@ -467,8 +470,10 @@ Blood source has no `unsafe`, but native calls and C code exist:
   Ubuntu 24.04 and native aarch64 Docker (no physical GPU, non-coherent paths
   untested, many live Linux features unverified); T235/T238 add the R20a GPU
   raster core and `ae-raster` wiring with live macOS Metal tests (Linux not
-  re-run after T207/T188/T235/T238/T255; the final wave-2 Linux Docker run
-  passed 6,445/6,445; boat.dev Linux x86_64 VM run passed 6,448/6,448). HAL graphics/texture/render-pass
+  re-run after T207/T188/T235/T238/T255; the wave-2 Linux Docker run
+  passed 6,445/6,445; boat.dev Linux x86_64 VM run passed 6,448/6,448; final
+  GitHub Actions Linux arm64 and x86-64 runs each passed 6,508/6,508 with
+  57 skipped). HAL graphics/texture/render-pass
   operations return typed milestone errors matching Rust. The pure-Blood
   `software.blood` core is retained only as a helper module.
 - Clean-room parsers/codecs (`ae-html`, `ae-css`, `ae-xml`, `ae-url`,

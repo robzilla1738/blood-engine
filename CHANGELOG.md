@@ -7,6 +7,17 @@ Blood Engine changes.
 
 ## [Unreleased] — 2027-01-01
 
+- **Documentation verification refresh (2027-01-02):** verification snapshots
+  across `README.md`, `docs/STATUS.md`, `docs/TESTING.md`,
+  `docs/BUILDING.md`, `docs/PARITY.md`, `docs/SECURITY.md`,
+  `docs/CRATE_MAP.md`, `docs/ARCHITECTURE.md`, `docs/RELEASE_CHECKLIST.md`,
+  and `docs/CONFORMANCE_80D9660B.md` were refreshed to the final verified
+  code tree `0c69d1332`: `blood test --timeout 300` passed **6,557/6,557**
+  (8 skipped, 0 failed), fuzz **88/88**, lint 0 errors and **2,896 findings**
+  (259 warnings, 2,637 advice), full Test262 tier 0 **42,427/52,336 passed**
+  with 19 improvements and 2 documented direct-eval regressions, 9-suite
+  `--gc-stress` **1,328/1,328**, and GitHub Actions run `53320817079` passed
+  all six check/test jobs on macOS arm64, Linux x86-64, and Linux arm64.
 - **Final Test262 tier 0 and gc-stress verification (2027-01-02):** on clean
   `blood-engine/main` commit `0c69d13328ffe8f709d403f73f821f58cf8c7bcc`
   (runner binary sha256

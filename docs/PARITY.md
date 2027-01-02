@@ -129,8 +129,9 @@ full module map is in
 - The curated WPT DOM fixtures report 20 PASS / 3 deliberate FAIL / 0
   UNSUPPORTED (the three FAIL rows are deliberate failure-reporting fixtures);
   `corpus fetch()` stays host-lexical. Full Test262/WPT semantic gaps remain:
-  a full tier0 corpus run recorded 40,048/52,336 passed, 12,287 failed, 1
-  harness error, and 0 timeout/crash; full tier1–3 corpus runs remain
+  a full tier0 corpus run recorded 42,427/52,336 passed, 9,908 failed, 1
+  harness error, and 0 timeouts/crashes on `0c69d1332`; selected 9-suite
+  `--gc-stress` passed 1,328/1,328; full tier1–3 corpus runs remain
   unmeasured; other WPT suites are not run.
 
 ## JavaScript pipeline beyond the VM
@@ -681,7 +682,9 @@ parity harness, not a libFuzzer replacement:
    transport-agnostic embedding.
 3. Extend live Linux verification beyond the passed wave-2 Docker Ubuntu 24.04
    arm64 run (6,445/6,445, 0 failed, 57 skipped; pre-wave-2 was 6,105/6,105) and
-   the boat.dev Linux x86_64 run (6,448/6,448, 0 failed, 57 skipped)
+   the boat.dev Linux x86_64 run (6,448/6,448, 0 failed, 57 skipped); final
+   GitHub Actions Linux arm64 and x86-64 runs each passed 6,508/6,508
+   (57 skipped)
    to physical GPU hardware, non-coherent paths, native Windows/macOS shared
    surfaces, and live x86_64 hardware.
 4. Harden/interop-test `ae-net`: external QUIC/HTTP/3/DNS/TLS interop, crypto
@@ -702,23 +705,29 @@ parity harness, not a libFuzzer replacement:
    children, renderer reader thread, retained ring mapping/FrameReady demux,
    and macOS shm growth.
 8. Continue focused `blood lint` cleanup from the current snapshot (0 errors,
-   2,719 findings: 217 warnings, 2,502 advice; see
+   2,896 findings: 259 warnings, 2,637 advice; see
    [TESTING.md](TESTING.md#lint-status)); mechanical `needless_clone`
-   (2,198 advice plus 1 warning), `unwired_export` (133), `unmarked_copy` (79),
-   `shadowed_param` (79), `bool_param_flag` (39) dominate.
+   (2,268 advice plus 10 warnings), `unwired_export` (138), `unmarked_copy`
+   (80), `shadowed_param` (99), `bool_param_flag` (40) dominate.
 9. Re-validate clean-room parsers/codecs against pinned corpora where
    feasible and keep `blood test fuzz --fuzz 8` in the loop.
 
 ## Current verification context
 
-The macOS arm64 snapshot on the current tree (`c855b60b2`) is
-**6,542 picked / 6,542 passed / 0 failed / 8 skipped / 0 refused** (cached=1;
-`blood check` ok; `blood test fuzz --fuzz 8`: 88 seeded targets passed, 174
-skipped; `blood lint --json`: 0 errors, 217 warnings, 2,502 advice = 2,719
-findings; `blood run xtask -- status`: 0 violations). The last recorded Linux
-Docker Ubuntu 24.04 arm64 wave-2 run on the merged tree passed
-**6,445/6,445, 0 failed, 57 skipped, 0 refused** (`blood check` ok), with a
-later boat.dev Linux x86_64 VM run passing **6,448/6,448** (see
+The macOS arm64 snapshot on the code tree (`0c69d1332`) is
+**6,557 picked / 6,557 passed / 0 failed / 8 skipped / 0 refused**
+(`picked=6557 executed=4827 passed=6557 failed=0 skipped=8 refused=0
+cached=1730`; `blood check` ok; `blood test fuzz --fuzz 8`: 88 seeded targets
+passed, 174 skipped; `blood lint --json`: 0 errors, 259 warnings, 2,637 advice
+= 2,896 findings; `blood run xtask -- status`: 0 violations). Final GitHub
+Actions run `53320817079` passed all six check/test jobs: macOS arm64
+6,557/6,557 (8 skipped), Linux arm64 and Linux x86-64 each 6,508/6,508
+(57 skipped). Full tier 0 Test262 on `0c69d1332` recorded 42,427/52,336 passed,
+9,908 failed, 1 harness error, 0 timeouts/crashes, and the selected 9-suite
+tier-0 `--gc-stress` scope passed 1,328/1,328. Earlier Docker Linux evidence:
+the wave-2 Linux Docker run on the merged tree passed **6,445/6,445, 0 failed,
+57 skipped, 0 refused** (`blood check` ok), with a later boat.dev Linux x86_64
+VM run passing **6,448/6,448** (see
 [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md)); the pre-wave-2 tree run
 passed 6,105/6,105 with 125 skips. Earlier live x86_64
 Ubuntu 24.04 evidence (pre-wave) was 4,542/4,542 with 37 skips. See

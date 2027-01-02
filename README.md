@@ -38,20 +38,20 @@ package `PORT_STATUS.md`.
   [`workspace.blood`](workspace.blood); workspace members are `crates/*`,
   `devtools-ui`, `xtask`, `bindings`, `fuzz`, and `cli`. All packages are
   version `0.1.0`.
-- **Verification snapshot (2027-01-01, macOS arm64; last recorded full run
-  at `c855b60b2`):**
+- **Verification snapshot (2027-01-02, macOS arm64; final verified code tree
+  `0c69d1332`):**
   - `blood check` — clean (`ok: check`)
-  - `blood test --timeout 300` — item1 run: **6,543 picked / 6,543 passed / 0 failed /
-    8 skipped / 0 refused** (`picked=6543 executed=4813 passed=6543 failed=0
+  - `blood test --timeout 300` — **6,557 picked / 6,557 passed / 0 failed /
+    8 skipped / 0 refused** (`picked=6557 executed=4827 passed=6557 failed=0
     skipped=8 refused=0 cached=1730`; the 8 skips are 7 `@skip` declarations
     plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,558
     non-skipped tests, 7 `@skip` declarations, 6,565 declarations total**. See
-    [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2027-01-01-current-tree-at-c855b60b2).
+    [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2027-01-02-code-tree-at-0c69d1332).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
     failed=0 skipped=174 refused=0`)
-  - `blood lint --json` — 0 errors, **2,866 findings** (258 warnings,
-    2,608 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
+  - `blood lint --json` — 0 errors, **2,896 findings** (259 warnings,
+    2,637 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
     `shadowed_param`/`unmarked_copy` and intentional `unwired_export`/test
     debt; see [docs/TESTING.md](docs/TESTING.md#lint-status))
   - `blood run xtask -- status` — 0 violations
@@ -60,14 +60,19 @@ package `PORT_STATUS.md`.
   - GitHub Actions — [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
     runs separate `blood check` and `blood test --timeout 240` jobs on macOS
     arm64, Linux x86-64, and Linux arm64 runners with pinned Blood 0.0.26.
-  - Linux evidence: the final Docker **Ubuntu 24.04 arm64** (Blood 0.0.26
-    linux-arm64) full run on the wave-2 merged tree passed **6,445/6,445 tests,
-    0 failed, 57 skipped, 0 refused** (`blood check` ok). The final **boat.dev
-    Linux x86_64 Ubuntu 24.04** VM run on the GC/crypto tree passed
-    **6,448/6,448 tests, 0 failed, 57 skipped, 0 refused** (cached full run
-    `executed=4395 cached=2053`; an uncached rerun had one timing-sensitive
-    kernel SHM failure that passed isolated rerun). See
-    [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md). The prior
+    Final run `53320817079` passed all six jobs: macOS arm64
+    `picked=6557 passed=6557 skipped=8 cached=2527`; Linux x86-64 and Linux
+    arm64 each `picked=6508 passed=6508 skipped=57 cached=2527`.
+  - Test262 — full tier 0 on code tree `0c69d1332` finished
+    **42,427/52,336 passed, 9,908 failed, 1 harness error, 0 timeouts/crashes**
+    (0 missing/duplicate); 9-suite tier-0 `--gc-stress` passed **1,328/1,328**.
+    See [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md).
+  - Historical Linux evidence: the wave-2 Docker **Ubuntu 24.04 arm64**
+    (Blood 0.0.26 linux-arm64) full run passed **6,445/6,445 tests, 0 failed,
+    57 skipped, 0 refused** (`blood check` ok); the boat.dev Linux x86_64 VM
+    run passed **6,448/6,448 tests, 0 failed, 57 skipped, 0 refused** (cached
+    full run `executed=4395 cached=2053`; an uncached rerun had one
+    timing-sensitive kernel SHM failure that passed isolated rerun). The prior
     pre-wave-2 tree passed 6,105/6,105 (125 skips); earlier live x86_64 Ubuntu
     24.04 evidence (pre-wave) was 4,542 passed / 0 failed / 37 macOS-only skips
     / 0 refused, plus T141 lavapipe Vulkan compute and T138 aarch64
@@ -311,9 +316,10 @@ gaps are:
 - **80d9660b parity is in progress, not complete.** The T149–T243 parity wave
   and wave-2 gap closures (T245–T278) have landed, but exact remaining gaps
   exist per crate. Still-open areas include: Test262 beyond the selected
-  9-suite scope (the selected scope matches Rust tier-for-tier; a full tier0
-  corpus run recorded 40,048/52,336 passed, 12,287 failed, 1 harness error,
-  and 0 timeout/crash in
+  9-suite scope (the selected scope matches Rust tier-for-tier; full tier 0
+  on `0c69d1332` recorded **42,427/52,336 passed, 9,908 failed, 1 harness
+  error, 0 timeouts/crashes**, and the selected 9-suite tier-0 `--gc-stress`
+  scope passed **1,328/1,328** as recorded in
   [docs/CONFORMANCE_80D9660B.md](docs/CONFORMANCE_80D9660B.md); full tiers
   1–3 remain unmeasured; unavailable counts 17/17/173 match Rust),
   WPT suites beyond css-color/display/nesting/shadow, the one same-host
@@ -511,21 +517,22 @@ gaps are:
   seed directories; `blood test fuzz --fuzz 8` runs the 88 seeded targets for 8
   cases each and skips 174 non-seeded tests. It is a parity tool, not a
   libFuzzer replacement. See [`fuzz/README.md`](fuzz/README.md).
-- **Lint debt.** `blood lint --json` reports **0 errors** and **2,866 findings**
-  (258 warnings, 2,608 advice; exit 1) on current main at this snapshot.
-  Dominant rules: `needless_clone` 2,276 (10 warnings + 2,266 advice),
+- **Lint debt.** `blood lint --json` reports **0 errors** and **2,896 findings**
+  (259 warnings, 2,637 advice; correctness 173, style 336, perf 2,387; exit 1)
+  on current main at this snapshot.
+  Dominant rules: `needless_clone` 2,278 (10 warnings + 2,268 advice),
   `unwired_export` 138, `shadowed_param` 99, `unmarked_copy` 80,
   `clone_in_loop` 50, `bool_param_flag` 40, `unused_needs` 39,
-  `manual_for_else` 31, `redundant_self_copy` 27, `large_copy_struct` 17,
-  `sleep_in_test` 15, `unused_fails` 11, `swappable_str_params` 9,
-  `unused_local` 7, `clone_then_clear` 6, `silent_catch` 6,
+  `unused_fails` 38, `manual_for_else` 31, `redundant_self_copy` 27,
+  `large_copy_struct` 17, `sleep_in_test` 15, `swappable_str_params` 9,
+  `unused_local` 7, `silent_catch` 7, `clone_then_clear` 6,
   `empty_catch_swallow` 4, `while_push_grow` 4, `redundant_overflow_wrap` 2,
   `conditional_assert` 1, `map_double_probe` 1, `needless_get_cloned` 1,
   `silent_try_discard` 1, `reverse_pop_drain` 1. Per package: `ae-shell` 656,
-  `ae-page` 313, `ae-testing` 289, `ae-js-vm` 279, `ae-storage` 181,
-  `ae-layout` 154, `fuzz` 146, `ae-style` 129, `ae-embed` 95, `ae-paint` 98,
+  `ae-page` 313, `ae-testing` 289, `ae-js-vm` 279, `ae-layout` 183,
+  `ae-storage` 181, `fuzz` 146, `ae-style` 129, `ae-paint` 98, `ae-embed` 95,
   `ae-shell-headless` 91, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64,
-  `ae-kernel` 52, `ae-runtime` 28, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
+  `ae-kernel` 52, `ae-runtime` 29, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
   `ae-renderer` 13, `ae-codegen` 12, `ae-render-tree` 11, `ae-ipc` 10,
   `ae-js-syntax` 9, `ae-appkit` 6, `ae-raster` 3, and 2 each in
   `ae-a11y`, `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, plus 1 each in

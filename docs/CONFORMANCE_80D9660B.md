@@ -604,6 +604,8 @@ fourth time on `028245b1b` with identical counts and zero timeouts/crashes.
 | Blood `14c369c39` | post-GC-hardening full tier0 | 52,336 | 36,794 | 14,459 | 953 | 130 | Auto GC on (`gc_stress=false`); 106 timeouts, 7 SIGSEGV (`-11`), 17 aborts (`101`) |
 | Blood `1e97898c` | follow-up fixes full tier0 | 52,336 | **40,048** | **12,287** | **1** | **0** | Auto GC on (`gc_stress=false`); 0 timeouts/crashes; +3,255 fixed vs `14c369c39`, 1 regression |
 | Blood `028245b1b` | nested-call GC full tier0 | 52,336 | **40,048** | **12,287** | **1** | **0** | Auto GC on (`gc_stress=false`); identical counts to `1e97898c`; 0 timeouts/crashes; 493.9 s |
+| Blood `c1c4d1eb0` | full tier0 after earlier items 1–7 | 52,336 | **42,410** | **9,923** | **1** | **2** | Auto GC on; 2 timeouts/crashes; evidence in section below |
+| Blood `0c69d1332` | final tier0 after item 7 site rerun | 52,336 | **42,427** | **9,908** | **1** | **0** | Auto GC on; 19 improvements, 2 documented regressions; evidence in final section below |
 
 Method for the `028245b1b` run: stripped direct `test262_runner` release
 binary (sha256 `8a27535356e0e601c537a3c8901c6a7c9a4dea8e5ceffc4ed8fad6da8f9823cf`)
@@ -787,6 +789,10 @@ and `blood test` jobs on macOS arm64, Linux x86-64, and Linux arm64
 (`run_attempt` 2: the first attempt's Linux x86-64 test was OOM-killed with
 exit 137 while three local runners competed for the Docker VM's 7.75 GiB
 limit; the failed job passed on rerun with the other Linux runner stopped).
+Final run `53320817079` for the evidence commit `7c5d0308b` also passed all six
+jobs (macOS arm64 `picked=6557 passed=6557 skipped=8 cached=2527`; Linux arm64
+and Linux x86-64 each `picked=6508 passed=6508 skipped=57 cached=2527`;
+`run_attempt` 2 reran the Linux x86-64 test after its runner was restarted).
 
 Evidence:
 `blood-engine/evidence/conformance/test262-full-tier0-0c69d1332-summary.json`

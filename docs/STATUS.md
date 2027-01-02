@@ -13,20 +13,24 @@ exact remaining gaps are documented per crate in `PORT_STATUS.md` files and
 
 ## Verification snapshot
 
-Taken on **2027-01-01** on **Darwin arm64 (macOS)** with Blood **0.0.26**
+Taken on **2027-01-02** on **Darwin arm64 (macOS)** with Blood **0.0.26**
 (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) from `blood-engine/`
-at `c855b60b2` (includes T149–T278, window chrome redesign, Retina rendering,
-address-bar search, and automatic GC collection in nested calls). No Rust files were modified or built for
+at code tree `0c69d1332` (final verified tree; docs/evidence commit
+`7c5d0308b`, includes T149–T278, window chrome redesign, Retina rendering,
+address-bar search, arrow lexical capture, DOM snapshot cleanup, and
+automatic GC collection in nested calls). No Rust files were modified or built for
 these checks.
 
 | Command (run from `blood-engine/`) | Result |
 | --- | --- |
 | `blood check` | `ok: check` (whole workspace) |
-| `blood test --timeout 300` | `ok listed=0 picked=6543 executed=4813 passed=6543 failed=0 skipped=8 refused=0 cached=1730` (item1 GitHub performance run) |
+| `blood test --timeout 300` | `ok listed=0 picked=6557 executed=4827 passed=6557 failed=0 skipped=8 refused=0 cached=1730` |
 | `blood test fuzz --fuzz 8` | `ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0` — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
-| `blood lint --json` | Exit 1 because findings exist: `count=2866 errors=0 warnings=258 advice=2608` |
+| `blood lint --json` | Exit 1 because findings exist: `count=2896 errors=0 warnings=259 advice=2637` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (workspace membership, relative links, package-attached numeric claims) |
 | Markdown link/anchor checker | 0 broken relative links/anchors over `README.md`, `CHANGELOG.md`, `docs/*.md`, `fuzz/README.md` |
+| GitHub Actions run `53320817079` | All six `blood check`/`blood test` jobs passed on macOS arm64 (`picked=6557 passed=6557 skipped=8 cached=2527`), Linux x86-64 (`picked=6508 passed=6508 skipped=57 cached=2527`), and Linux arm64 (`picked=6508 passed=6508 skipped=57 cached=2527`) |
+| Test262 full tier 0 | `42,427/52,336 passed, 9,908 failed, 1 harness error, 0 timeouts/crashes` on `0c69d1332`; selected 9-suite `--gc-stress` `1,328/1,328` |
 
 A warm test cache can report fewer executed tests and a cache count; picked,
 passed, failed, and skipped counts are meaningful. Per-package non-skipped
@@ -53,12 +57,15 @@ as skipped) with 8 runtime skips. Scoped queries include
 transitive dependency tests (for example `blood test crates/ae-testing` reports
 390 picked / 390 passed / 0 skipped). All skips are listed below.
 
-**Linux caveat:** an earlier full Docker **Ubuntu 24.04 arm64** run
-(native arm64, Blood 0.0.26 linux-arm64) on the pre-wave-2 tree passed **6,105
-picked / 6,105 passed / 0 failed / 125 skipped / 0 refused** (`blood check`
-ok), with the Linux-only Vulkan test passing on lavapipe; see
-[CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md) for the fixlog
-(cross-signed root selection and macOS-only test gating). The final wave-2
+**Linux caveat:** GitHub Actions run `53320817079` passed both Linux
+architecture test jobs on this tree: Linux arm64 and Linux x86-64 each reported
+**6,508 picked / 6,508 passed / 0 failed / 57 skipped / 0 refused**
+(`cached=2527`). Earlier Docker evidence: an earlier full Docker **Ubuntu
+24.04 arm64** run (native arm64, Blood 0.0.26 linux-arm64) on the pre-wave-2
+tree passed **6,105 picked / 6,105 passed / 0 failed / 125 skipped / 0
+refused** (`blood check` ok), with the Linux-only Vulkan test passing on
+lavapipe; see [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md) for the
+fixlog (cross-signed root selection and macOS-only test gating). The wave-2
 Linux Docker run on the merged tree passed **6,445/6,445, 0 failed, 57 skipped,
 0 refused** (`blood check` ok). The boat.dev Linux x86_64 Ubuntu 24.04 VM run
 on the GC/crypto tree passed **6,448/6,448, 0 failed, 57 skipped, 0 refused**
@@ -92,27 +99,28 @@ relative-specificity skip, and `ae-gpu` for the Linux-only Vulkan test.
 
 ### Lint status
 
-`blood lint --json` reports **0 errors** and **2,866 findings** (258 warnings,
-2,608 advice; correctness 172, style 309, perf 2,385) on current main at this
+`blood lint --json` reports **0 errors** and **2,896 findings** (259 warnings,
+2,637 advice; correctness 173, style 336, perf 2,387) on current main at this
 snapshot. Exit status is 1 because findings exist. `unwired_export` (138
 warnings) covers public test/fuzz/harness exports and public CLI wrappers; the
-large mechanical advice groups are `needless_clone` (2,266 advice plus 10
+large mechanical advice groups are `needless_clone` (2,268 advice plus 10
 warnings), `shadowed_param` (99), `unmarked_copy` (80), `clone_in_loop` (50
-warnings), `bool_param_flag` (40), `unused_needs` (39), `manual_for_else`
-(31), `redundant_self_copy` (27 warnings), `large_copy_struct` (17),
-`sleep_in_test` (15 warnings), `unused_fails` (11), `swappable_str_params`
-(9), `unused_local` (7 warnings), `clone_then_clear` (6), `silent_catch` (6
-warnings), `empty_catch_swallow` (4 warnings), `while_push_grow` (4),
-`redundant_overflow_wrap` (2), `conditional_assert` (1 warning),
-`map_double_probe` (1), `needless_get_cloned` (1), `silent_try_discard` (1),
-and `reverse_pop_drain` (1). Per package: `ae-shell` 656, `ae-page` 313,
-`ae-testing` 289, `ae-js-vm` 279, `ae-storage` 181, `ae-layout` 154, `fuzz`
-146, `ae-style` 129, `ae-embed` 95, `ae-paint` 98, `ae-shell-headless` 91,
-`ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64, `ae-kernel` 52, `ae-runtime`
-20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14, `ae-renderer` 13, `ae-codegen`
-12, `ae-render-tree` 11, `ae-ipc` 10, `ae-js-syntax` 9, `ae-appkit` 6,
-`ae-raster` 3, and 2 each in `ae-a11y`, `ae-extensions`, `ae-js-bytecode`,
-`ae-sandbox`, plus 1 each in `ae-dom`, `ae-embed-ffi`, `ae-wasm`. Lint debt is
+warnings), `bool_param_flag` (40), `unused_needs` (39), `unused_fails` (38),
+`manual_for_else` (31), `redundant_self_copy` (27 warnings),
+`large_copy_struct` (17), `sleep_in_test` (15 warnings),
+`swappable_str_params` (9), `unused_local` (7 warnings), `clone_then_clear`
+(6), `silent_catch` (7 warnings), `empty_catch_swallow` (4 warnings),
+`while_push_grow` (4), `redundant_overflow_wrap` (2), `conditional_assert` (1
+warning), `map_double_probe` (1), `needless_get_cloned` (1),
+`silent_try_discard` (1), and `reverse_pop_drain` (1). Per package:
+`ae-shell` 656, `ae-page` 313, `ae-testing` 289, `ae-js-vm` 279, `ae-layout`
+183, `ae-storage` 181, `fuzz` 146, `ae-style` 129, `ae-paint` 98, `ae-embed`
+95, `ae-shell-headless` 91, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64,
+`ae-kernel` 52, `ae-runtime` 29, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
+`ae-renderer` 13, `ae-codegen` 12, `ae-render-tree` 11, `ae-ipc` 10,
+`ae-js-syntax` 9, `ae-appkit` 6, `ae-raster` 3, and 2 each in `ae-a11y`,
+`ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, plus 1 each in `ae-dom`,
+`ae-embed-ffi`, `ae-wasm`. Lint debt is
 documented, not blocking check/test. See [TESTING.md](TESTING.md#lint-status).
 
 ## Coverage
@@ -169,8 +177,9 @@ Several have honest limits that do not reduce port scope but matter for users:
   host traits, system-entropy-seeded CSPRNG and GC stress mode (deterministic
   English/Western Intl/Temporal subset), native-callback automatic-GC
   suppression (no moving/concurrent GC), no native machine-code JIT execution,
-  full tier0 Test262 corpus result recorded (40,048/52,336 passed, 12,287
-  failed, 1 harness error, 0 timeout/crash; full tier1–3 unmeasured)).
+  full tier0 Test262 corpus result recorded (42,427/52,336 passed, 9,908
+  failed, 1 harness error, 0 timeout/crash; selected 9-suite `--gc-stress`
+  1,328/1,328; full tier1–3 unmeasured)).
 - **`ae-net` (503 tests):** clean-room TLS 1.3/X.509/OCSP/CRL, protected QUIC,
   HTTP/3/QPACK, DoH/DoT/DoQ, proxies, HTTP/2 pool, polled NetworkService,
   NET-08 privacy/cache/cookies/206, NET-12 typed cert errors/CT/CRLite/session
@@ -200,12 +209,12 @@ Several have honest limits that do not reduce port scope but matter for users:
   pipelines, strip/glyph/compute passes, live Metal tests); T238 adds unsnapped
   quad integration; T255 adds tight layer bounds, persistent glyph-atlas buffer
   cache, and render-pass wrapper. Earlier T138/T141 lavapipe compute verified on
-  x86_64 Ubuntu 24.04 and aarch64 Docker; the final wave-2 Linux Docker run
-  passed 6,445/6,445 (0 failed, 57 skipped, 0 refused), including lavapipe; the
-  final boat.dev Linux x86_64 run passed 6,448/6,448 (0 failed, 57 skipped,
-  0 refused);
-  Linux was re-run after T207/T188/T235/T238/T255 on this
-  tree. No physical GPU, non-coherent paths, async fence waits, or
+  x86_64 Ubuntu 24.04 and aarch64 Docker; the wave-2 Linux Docker run passed
+  6,445/6,445 (0 failed, 57 skipped, 0 refused), including lavapipe; the
+  boat.dev Linux x86_64 run passed 6,448/6,448 (0 failed, 57 skipped, 0
+  refused), and final GitHub Actions Linux arm64 and x86-64 runs each passed
+  6,508/6,508 (57 skipped). Linux was re-run after T207/T188/T235/T238/T255 on
+  this tree. No physical GPU, non-coherent paths, async fence waits, or
   cross-process surface handoff verified; HAL graphics/texture/render-pass
   entries remain typed milestone errors.
 - **`ae-shell-headless` (318 active tests, 1 skipped declaration, 319

@@ -48,12 +48,15 @@ Run the full sequence and record exact outputs:
       [TESTING.md](TESTING.md#fuzz-targets).
 - [ ] `blood lint --json` — record `count`, `errors`, `warnings`, and `advice`.
       Exit status 1 with `errors=0` is the current expected state (current
-      snapshot: 2,719 findings — 217 warnings, 2,502 advice from the parity
-      wave; no lint config disables); any lint error blocks release.
-- [ ] Record the current Linux evidence: last recorded fresh Docker Ubuntu
-      24.04 arm64 wave-2 run on the merged tree passed 6,445/6,445, 0 failed,
-      57 skipped, 0 refused, and the boat.dev Linux x86_64 VM run passed
-      6,448/6,448, 0 failed, 57 skipped, 0 refused, as recorded in
+      snapshot: 2,896 findings — 259 warnings, 2,637 advice on code tree
+      `0c69d1332`; no lint config disables); any lint error blocks release.
+- [ ] Record the current Linux evidence: final GitHub Actions run
+      `53320817079` passed both Linux architecture test jobs (Linux arm64 and
+      Linux x86-64) at 6,508/6,508, 0 failed, 57 skipped, 0 refused each;
+      historical Docker evidence: fresh Ubuntu 24.04 arm64 wave-2 run passed
+      6,445/6,445, 0 failed, 57 skipped, 0 refused, and the boat.dev Linux
+      x86_64 VM run passed 6,448/6,448, 0 failed, 57 skipped, 0 refused, as
+      recorded in
       [CONFORMANCE_80D9660B.md](CONFORMANCE_80D9660B.md); the earlier
       pre-wave-2 run was 6,105/6,105 with 125 skips. Earlier x86_64 Ubuntu
       24.04 pre-wave run 4,542 passed

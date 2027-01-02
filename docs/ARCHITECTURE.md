@@ -87,7 +87,8 @@ on `ae-gpu`, `ae-raster`, `ae-compositor`, and `ae-paint`, and its
 `AppKitFfi`/`KernelSandbox`.
 `ae-gpu` ships the native Vulkan 1.3 bridge (`VulkanFfi`; live lavapipe
 compute verified in T141 on x86_64 Ubuntu 24.04 and aarch64 Docker, not
-re-run after the T207/T188 wave; final wave-2 Linux Docker run passed 6,445/6,445)
+re-run after the T207/T188 wave; wave-2 Linux Docker run passed 6,445/6,445;
+final GitHub Actions Linux arm64 and x86-64 runs each passed 6,508/6,508)
 and T188 native macOS Metal IOSurface shared surfaces/`MTLSharedEvent` timeline
 fences; `ae-ipc`/`ae-kernel` T262/T277 add real POSIX SHM/memfd/seals/
 `SCM_RIGHTS`/process supervision and sealed bulk commands; `ae-sandbox` ships
@@ -220,8 +221,9 @@ and has grown well beyond the initial core:
   and script-tier execution through the safe emulator); the selected 9-suite
   scope matches Rust tier-for-tier (tier0 1,328/1,328, tier1 377/1,328, tier2
   1,311/1,328, tier3 949/1,328), and a full tier0 corpus run recorded
-  40,048/52,336 passed, 12,287 failed, 1 harness error, and 0
-  timeout/crash (full tiers 1–3 remain unmeasured).
+  42,427/52,336 passed, 9,908 failed, 1 harness error, and 0 timeouts/crashes
+  on `0c69d1332` (selected 9-suite `--gc-stress` passed 1,328/1,328; full
+  tiers 1–3 remain unmeasured).
 - Blood cannot store capturing trait objects. Host installers accept generic
   `H: Host` bounds and record capability installation or use in-memory arena
   state. `Realm` does not retain a `DomHost`, `FetchHost`, `ConsoleHost`, or
