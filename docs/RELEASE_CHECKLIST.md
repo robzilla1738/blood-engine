@@ -2,12 +2,12 @@
 
 Blood Engine is the standalone Blood edition of Aux Engine. The current
 release identity is **Blood Engine 0.1.0**: every Blood package is version
-`0.1.0`, and the workspace pins Blood toolchain **0.0.26** in
+`0.1.0`, and the workspace pins Blood toolchain **0.0.30** in
 [`../workspace.blood`](../workspace.blood). The Rust workspace in the upstream Aux Engine
 repository is the untouched reference implementation and has its own versioning.
 
 Use this checklist before tagging or publishing a Blood Engine snapshot. All
-commands run from `blood-engine/` with Blood 0.0.26 on `PATH`:
+commands run from `blood-engine/` with Blood 0.0.30 on `PATH`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -16,9 +16,9 @@ cd blood-engine
 
 ## 1. Confirm tree identity and scope
 
-- [ ] `blood --version` reports `blood 0.0.26`.
+- [ ] `blood --version` reports `blood 0.0.30`.
 - [ ] [`workspace.blood`](../workspace.blood) lists members `crates/*`,
-      `devtools-ui`, `xtask`, `bindings`, `fuzz`, and `cli`, and pins `0.0.26`.
+      `devtools-ui`, `xtask`, `bindings`, `fuzz`, and `cli`, and pins `0.0.30`.
 - [ ] All Blood package manifests are version `0.1.0`:
       `crates/*/package.blood`, `xtask/package.blood`,
       `bindings/package.blood`, `devtools-ui/package.blood`,
@@ -81,11 +81,16 @@ these when changing CLI/entry/FFI surfaces or publishing binaries:
       with the sibling sandboxed renderer.
 - [ ] `blood build ae.embed.ffi --emit cdylib --emit-header <header> -o <out>`
       and `blood build ae.embed.ffi --emit staticlib -o <out>` succeed and
-      export `aux_engine_abi_version`/`aux_engine_eval` (plus T224
-      `aux_engine_contract_version`/`aux_engine_host_roundtrip`); the generated
-      header does not yet declare the T224 exports and `ABI_VERSION` stays 1.
+      export `aux_engine_abi_version`, `aux_engine_contract_version`,
+      `aux_engine_eval`, and `aux_engine_host_roundtrip`; confirm
+      [`../bindings/c/aux_engine.h`](../bindings/c/aux_engine.h) matches the
+      generated declarations and `AUX_ENGINE_ABI_VERSION` stays `1`.
+- [ ] `blood run xtask -- purity-check`, `blood run xtask -- fuzz-coverage`,
+      and `blood run xtask -- perf-gate --enforce` pass.
+- [ ] `blood run xtask -- package macos --release` (or `linux --release`)
+      produces the bundle and sibling `.sha256` manifest.
 - [ ] Confirm `blood build ae.shell.headless.main` is still rejected by the
-      Blood 0.0.26 non-root `needs` binary-entry restriction and that
+      Blood 0.0.30 non-root `needs` binary-entry restriction and that
       `cli.headless.main` remains the supported headless CLI path.
 - [ ] Confirm the public headless render entry points (`render_html`,
       `render_xhtml`, `render_url`, `render_live_document*`) declare

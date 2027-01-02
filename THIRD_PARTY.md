@@ -1,30 +1,72 @@
 # Third-party notices
 
-The MIT license for Aux Engine covers the project's own code. The following
-materials retain their upstream terms. Keep their notices with distributions
-that include them. Dependencies fetched by Cargo and pnpm have their own
-licenses. Review the resolved dependencies for the platform and features
-you distribute.
+The MIT license for Aux Engine / Blood Engine covers the project's own code.
+The following materials retain their upstream terms. Keep their notices with
+distributions that include them. The standalone Blood Engine workspace has no
+Cargo or pnpm dependencies; it uses only the Blood standard library and direct
+FFI calls to operating system libraries (AppKit, Metal, CoreText,
+CoreFoundation, Security, libc, and `libvulkan`). If you build the separate
+upstream Rust reference workspace, Cargo and pnpm dependencies carry their own
+licenses.
 
 ## Test fixtures
 
-- [html5lib tests](https://github.com/robzilla1738/aux-engine/tree/main/crates/ae-html/tests/html5lib/) include their
-  [license](https://github.com/robzilla1738/aux-engine/blob/main/crates/ae-html/tests/html5lib/LICENSE).
+- [html5lib tests](https://github.com/robzilla1738/aux-engine/tree/main/crates/ae-html/tests/html5lib/)
+  (including encoding test vectors under `crates/ae-encoding/testdata/encoding/`)
+  include their
+  [license](https://github.com/robzilla1738/aux-engine/blob/main/crates/ae-html/tests/html5lib/LICENSE) (MIT).
 - [Web Platform Tests](https://github.com/web-platform-tests/wpt) include
   [tree construction fixtures](https://github.com/robzilla1738/aux-engine/tree/main/crates/ae-html/tests/html5lib/tree-construction/wpt/),
-  CSS parsing cases and URL tests. See the
+  CSS cascade/selector/color fixtures (`crates/ae-style/testdata/wpt/`,
+  `crates/ae-shell-headless/testdata/wpt/`), encoding tables/tests
+  (`crates/ae-encoding/testdata/wpt_encoding/`), URL/URLSearchParams vectors
+  (`crates/ae-url/`), and accessibility fixtures (`crates/ae-a11y/accname_wpt_data.blood`).
+  See the
   [three-clause BSD notice](https://github.com/robzilla1738/aux-engine/blob/main/crates/ae-html/tests/html5lib/tree-construction/wpt/WPT-LICENSE.md).
+- `crates/ae-shell-headless/testdata/fonts/Ahem.ttf` is the W3C CSS Ahem test
+  font used by WPT reftests (distributed alongside WPT fixtures under public
+  domain / CC0 terms).
 - The [Test262 executor tests](https://github.com/robzilla1738/aux-engine/blob/main/crates/ae-testing/src/test262_vm.rs) include
   a Sputnik evaluation-order fixture. Copyright 2009 the Sputnik authors.
   All rights reserved. The Test262 license appears below.
 
-## Standards data
+## Standards data and derived tables
 
-- [Unicode](https://www.unicode.org/license.txt) data includes CLDR 49
-  locale tables, bidi data, Unicode character properties and emoji sequences.
+- [Unicode](https://www.unicode.org/license.txt) data includes CLDR 49.0.0
+  locale tables (`crates/ae-js-vm/intl/cldr49/data.blood`), UTS #35 / BCP 47
+  alias tables, bidi data, Unicode character properties, and emoji sequences
+  (Unicode License v3, reproduced below).
+- **WHATWG Encoding indexes (`crates/ae-encoding/encoding_data.blood`):**
+  single-byte, label, and multi-byte decode/encode tables derived from
+  [`encoding_rs`](https://github.com/hsivonen/encoding_rs) 0.8.44 (WHATWG
+  `indexes.json`), Mozilla Foundation & contributors, dual-licensed under
+  **Apache-2.0 OR MIT**.
+- **Mozilla Public Suffix List (`crates/ae-url/psl_data.blood`):** 10,637 ICANN
+  and private suffix rules from the
+  [Public Suffix List](https://publicsuffix.org/), licensed under the
+  **Mozilla Public License Version 2.0 (MPL-2.0)**
+  (<https://www.mozilla.org/en-US/MPL/2.0/>).
+- **Brotli static dictionary and transforms (`crates/ae-codec/brotli_data.blood`):**
+  122,784-byte static dictionary, 4 × 512 context lookup table, 208-byte
+  prefix/suffix pool, and 121 word transforms from IETF RFC 7932 Appendix A /
+  [Google Brotli](https://github.com/google/brotli), licensed under the
+  **MIT License** (`Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors`).
 - The [CSS property snapshot](https://github.com/robzilla1738/aux-engine/blob/main/crates/ae-specgen/specs/css-properties.json)
   uses W3C WebRef. The [snapshot manifest](https://github.com/robzilla1738/aux-engine/blob/main/crates/ae-specgen/specs/SOURCES.json)
   identifies the standards and revisions used by the generator.
+- **Host timezone data (not vendored):** `crates/ae-js-vm/date.blood` reads
+  TZif zoneinfo files from the host operating system at runtime (derived from
+  the public-domain [IANA Time Zone Database](https://www.iana.org/time-zones)).
+- **Clean-room implementations from public specifications:** Blood Engine
+  implements AVIF/AV1 (`ISO/IEC 23008-12` / AV1 specification), JPEG XL
+  (`ISO/IEC 18181-1` Annexes D–K), JPEG 2000 / JPXDecode (`ISO/IEC 15444-1`),
+  JBIG2Decode (`ISO/IEC 14492`), PDF Standard Security Handler R2–R6
+  (`ISO 32000-1 §7.6` and `ISO 32000-2 §7.6.4`), and small curated UAX #14
+  South-East Asian word lists (`crates/ae-text/linebreak_dict.blood`) directly
+  from public specifications without bundling or linking external codecs or
+  crypto libraries. External tools such as `ffmpeg`/`libsvtav1`, `djxl`, and
+  `openssl` are development-only reference/fixture generators and are not
+  shipped or linked.
 
 See [corpus pins](https://github.com/robzilla1738/aux-engine/blob/main/corpus-pins.toml) for the external test suites and
 reference tools downloaded separately during development.
