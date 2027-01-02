@@ -7,6 +7,13 @@ Blood Engine changes.
 
 ## [Unreleased] — 2027-01-01
 
+- **Wikipedia idle redraw fix:** `window_idle_tick` now presents only when a
+  timer/RAF turn mutates DOM or style, scrolls, or an active animation needs a
+  frame (`InteractiveBrowser.tick_detailed`), and compiled JavaScript
+  functions/call frames share a single constant pool instead of cloning it per
+  function or call. Wikipedia release runs finish in 7.50–7.77 s at 732.9–739.3
+  MiB peak RSS (target <10 s and <1 GiB) with zero script errors; evidence in
+  `evidence/compat-lab/item2-wikipedia-idle-2027-01-01/`.
 - **GitHub performance fix:** github.com now paints its first frame under 15 s
   in release runs (13.36–13.95 s across three runs, down from a >30 s style
   resolution hang). The resolver no longer clones inherited custom-property

@@ -44,8 +44,8 @@ package `PORT_STATUS.md`.
   - `blood test --timeout 300` — item1 run: **6,543 picked / 6,543 passed / 0 failed /
     8 skipped / 0 refused** (`picked=6543 executed=4813 passed=6543 failed=0
     skipped=8 refused=0 cached=1730`; the 8 skips are 7 `@skip` declarations
-    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,544
-    non-skipped tests, 7 `@skip` declarations, 6,551 declarations total**. See
+    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,545
+    non-skipped tests, 7 `@skip` declarations, 6,552 declarations total**. See
     [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2027-01-01-current-tree-at-c855b60b2).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
@@ -89,7 +89,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   budget, and the login TLS/H2 session pooling/cookie jar fixture. `ae-storage`
   gained the IndexedDB server/proto/wire/service bridge (93 tests); T232 added
   the kernel storage channel adapter/IDB batch round trip.
-- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (302 tests, partial)
+- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (303 tests, partial)
   adds XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/Performance/MessageChannel/
   requestIdleCallback/FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS
   bindings, rejection events, module Workers/`importScripts`/`WorkerLocation`,
@@ -327,7 +327,7 @@ gaps are:
   `ABI_VERSION` 1), live Chrome/WindowServer/Wayland/Linux x86_64 evidence,
   and lint debt. The
   per-crate gaps are catalogued below and in [docs/PARITY.md](docs/PARITY.md).
-- **`ae-js-vm` is partial (302 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (303 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions, `TextEncoder`/`TextDecoder`,
   `structuredClone`, `URL`/`URLSearchParams`, `AbortController`/`AbortSignal`,
