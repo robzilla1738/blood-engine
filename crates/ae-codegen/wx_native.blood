@@ -1,0 +1,710 @@
+namespace ae.codegen
+
+// Strict W^X native executable code publication and invocation in 100% Blood
+// (zero C source files, zero `std.Unsafe` in library signatures).
+//
+// - macOS arm64: `mmap(..., PROT_READ | PROT_WRITE | PROT_EXEC,
+//   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0)` with per-thread APRR toggling
+//   via `pthread_jit_write_protect_np(0)` only during copy +
+//   `sys_icache_invalidate`, immediately restored to `1` via `defer`.
+//   NOTE for `packaging/macos/`: Hardened Runtime app bundles must grant
+//   `com.apple.security.cs.allow-jit` to `ae-renderer` ONLY (never `ae-shell`).
+// - Linux x86-64 / arm64: `mmap(..., PROT_READ | PROT_WRITE,
+//   MAP_PRIVATE | MAP_ANON, -1, 0)` (never RWX), copy bytes, `__clear_cache`
+//   on arm64, then `mprotect(..., PROT_READ | PROT_EXEC)`.
+// - Entry invocation dispatches through Blood's `@indirect` foreign-call
+//   trampoline (`JitCallSys.call8`). Root `main`/test entries open
+//   `provide { std.Unsafe, JitMemSys, MacJitSys, LinuxArm64JitSys, JitCallSys }`
+//   (using `std.ffi.CFn.from_raw` on `NativePage.entry_addr` if a typed `CFn`
+//   handle is also desired).
+
+/// POSIX virtual-memory and byte-copy primitives for strict W^X mappings.
+pub shareable extern service JitMemSys {
+    fn sysconf(name: i32) -> i64 = "sysconf"
+    fn mmap(
+        addr: u64,
+        len: std.ffi.CSize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: std.ffi.COff,
+    ) -> u64 = "mmap"
+    fn munmap(addr: u64, len: std.ffi.CSize) -> i32 fails { std.os.Errno } = "munmap"
+    fn mprotect(addr: u64, len: std.ffi.CSize, prot: i32) -> i32 fails { std.os.Errno } = "mprotect"
+    fn memcpy_in(dst: u64, @ptr src: [u8], len: std.ffi.CSize) -> u64 = "memcpy"
+    fn memcpy_out(@ptr mut dst: [u8], src: u64, len: std.ffi.CSize) -> u64 = "memcpy"
+}
+
+/// macOS arm64 `MAP_JIT` per-thread write-protect toggle and I-cache flush.
+@target(os: "macos")
+pub shareable extern service MacJitSys {
+    fn write_protect(enabled: i32) = "pthread_jit_write_protect_np"
+    fn icache_invalidate(start: u64, len: std.ffi.CSize) = "sys_icache_invalidate"
+}
+
+/// Linux arm64 I-cache / D-cache synchronization (`compiler_rt` / `libgcc`).
+@target(os: "linux")
+pub shareable extern service LinuxArm64JitSys {
+    fn clear_cache(start: u64, end: u64) = "__clear_cache"
+}
+
+/// Indirect native entry trampoline invoking a validated RX page address.
+pub shareable extern service JitCallSys {
+    @indirect
+    fn call8(
+        fp: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> u64
+}
+
+priv const WX_PROT_READ: i32 = 1
+priv const WX_PROT_WRITE: i32 = 2
+priv const WX_PROT_EXEC: i32 = 4
+priv const WX_PROT_RW: i32 = WX_PROT_READ | WX_PROT_WRITE
+priv const WX_PROT_RX: i32 = WX_PROT_READ | WX_PROT_EXEC
+priv const WX_PROT_RWX_JIT: i32 = WX_PROT_READ | WX_PROT_WRITE | WX_PROT_EXEC
+priv const WX_MAP_PRIVATE: i32 = 0x0002
+priv const WX_MAP_ANON_MAC: i32 = 0x1000
+priv const WX_MAP_JIT_MAC: i32 = 0x0800
+priv const WX_MAP_ANON_LINUX: i32 = 0x0020
+priv const WX_SC_PAGESIZE_MAC: i32 = 29
+priv const WX_SC_PAGESIZE_LINUX: i32 = 30
+
+/// Status word written to `capture[0]` when a `compile_cfg_with_capture` call returns normally.
+pub const DEOPT_STATUS_RETURN: u64 = 0
+/// Status word written to `capture[0]` when a `DeoptGuard` fires natively.
+pub const DEOPT_STATUS_DEOPT: u64 = 1
+/// Status word written to `capture[0]` when a `Terminator.Trap` executes natively.
+pub const DEOPT_STATUS_TRAP: u64 = 2
+
+/// Whether `host_target()` supports strict W^X native code execution.
+pub fn host_supports_wx() -> bool {
+    host_target() is .Some(_)
+}
+
+/// One immutable, strict W^X executable mapping owned until [`unmap`].
+pub struct NativePage {
+    priv base: u64
+    priv len: u64
+    priv code_len: u64
+    priv target: TargetArch
+    priv executable: bool
+}
+
+/// Base virtual address of the mapping (`0` after [`unmap`]).
+pub fn NativePage.base_addr(page: NativePage) -> u64 {
+    page.base
+}
+
+/// Page-aligned mapping length in bytes (`0` after [`unmap`]).
+pub fn NativePage.len(page: NativePage) -> u64 {
+    page.len
+}
+
+/// Validated instruction byte length inside the mapping.
+pub fn NativePage.code_len(page: NativePage) -> u64 {
+    page.code_len
+}
+
+/// Target ISA of the published instructions.
+pub fn NativePage.target(page: NativePage) -> TargetArch {
+    page.target
+}
+
+/// Whether the mapping has completed its W^X transition and is executable.
+pub fn NativePage.is_executable(page: NativePage) -> bool {
+    page.executable && page.base != 0
+}
+
+/// Validated executable entry address for `offset` inside this page.
+///
+/// Root callers with `std.Unsafe` may wrap this address as a typed
+/// `std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64>`.
+pub fn NativePage.entry_addr(page: NativePage, offset: u64) -> Result<u64, CodegenError> {
+    validate_native_entry(page, offset)?
+    .Ok(std.u64.wrapping_add(page.base, offset))
+}
+
+/// Allocates a strict W^X page, copies `bytes`, flushes I-cache, and locks RX.
+pub fn NativePage.publish(
+    target: TargetArch,
+    bytes: [u8],
+) -> Result<NativePage, CodegenError>
+needs { JitMemSys, MacJitSys, LinuxArm64JitSys } {
+    validate_leaf_bytes(target, bytes)?
+    match host_target() {
+        .Some(host) => {
+            if host != target {
+                return .Err(CodegenError.JitUnavailable)
+            }
+        }
+        .None => return .Err(CodegenError.JitUnavailable)
+    }
+    let page_size = query_page_size()?
+    let map_len = align_map_len(bytes.len(), page_size)?
+    match std.os.target() {
+        .MacOs => publish_macos_arm64(target, bytes, map_len)
+        .Linux => publish_linux(target, bytes, map_len)
+        _ => .Err(CodegenError.JitUnavailable)
+    }
+}
+
+/// Invokes `offset` inside the executable page via Blood's `@indirect` call.
+pub fn NativePage.invoke(
+    page: NativePage,
+    offset: u64,
+    args: [u64],
+) -> Result<u64, CodegenError> needs { JitCallSys } {
+    if args.len() > 8 {
+        return .Err(CodegenError.TooManyArguments {
+            count: args.len().to_u8()
+            max: 8
+        })
+    }
+    let entry = page.entry_addr(offset)?
+    let regs: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < args.len() {
+        regs[i] = args[i]
+        i += 1
+    }
+    .Ok(JitCallSys.call8(
+        entry,
+        regs[0],
+        regs[1],
+        regs[2],
+        regs[3],
+        regs[4],
+        regs[5],
+        regs[6],
+        regs[7],
+    ))
+}
+
+/// Releases the underlying mapping; idempotent after the first unmap.
+pub fn NativePage.unmap(mut page: NativePage) -> Result<(), CodegenError>
+needs { JitMemSys } {
+    if page.base == 0 || page.len == 0 {
+        page.executable = false
+        return .Ok(())
+    }
+    let addr = page.base
+    let len = std.ffi.CSize.from_u64(page.len)
+    page.base = 0
+    page.len = 0
+    page.code_len = 0
+    page.executable = false
+    let _ = JitMemSys.munmap(addr, len) catch {
+        err => return .Err(CodegenError.Jit { op: "munmap", errno: err.code })
+    }
+    .Ok(())
+}
+
+priv fn validate_native_entry(page: NativePage, offset: u64) -> Result<(), CodegenError> {
+    if !page.executable || page.base == 0 {
+        return .Err(CodegenError.JitUnavailable)
+    }
+    if offset >= page.code_len {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    if page.target == TargetArch.Arm64 && offset % 4 != 0 {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    .Ok(())
+}
+
+priv fn query_page_size() -> Result<u64, CodegenError> needs { JitMemSys } {
+    let sc_name = match std.os.target() {
+        .MacOs => WX_SC_PAGESIZE_MAC
+        .Linux => WX_SC_PAGESIZE_LINUX
+        _ => return .Err(CodegenError.JitUnavailable)
+    }
+    let raw = JitMemSys.sysconf(sc_name)
+    if raw <= 0 {
+        return .Err(CodegenError.Jit { op: "sysconf", errno: 0 })
+    }
+    .Ok(raw.to_u64())
+}
+
+priv fn align_map_len(code_len: u64, page_size: u64) -> Result<u64, CodegenError> {
+    if page_size == 0 {
+        return .Err(CodegenError.Jit { op: "sysconf", errno: 0 })
+    }
+    let rem = code_len % page_size
+    if rem == 0 {
+        return .Ok(code_len)
+    }
+    let add = page_size - rem
+    let total = std.u64.checked_add(code_len, add) catch {
+        _ => return .Err(CodegenError.Jit { op: "mmap", errno: 0 })
+    }
+    .Ok(total)
+}
+
+priv fn copy_to_mapping(base: u64, bytes: [u8]) needs { JitMemSys } {
+    if bytes.len() == 0 {
+        return
+    }
+    let _ = JitMemSys.memcpy_in(base, bytes, std.ffi.CSize.from_u64(bytes.len()))
+}
+
+priv fn publish_macos_arm64(
+    target: TargetArch,
+    bytes: [u8],
+    map_len: u64,
+) -> Result<NativePage, CodegenError>
+needs { JitMemSys, MacJitSys } {
+    if !(std.os.target() is .MacOs) {
+        return .Err(CodegenError.JitUnavailable)
+    }
+    let flags = WX_MAP_PRIVATE | WX_MAP_ANON_MAC | WX_MAP_JIT_MAC
+    let base = JitMemSys.mmap(
+        0,
+        std.ffi.CSize.from_u64(map_len),
+        WX_PROT_RWX_JIT,
+        flags,
+        -1,
+        std.ffi.COff.from_i64(0),
+    )
+    if base == 0 || base == std.u64.MAX {
+        return .Err(CodegenError.Jit { op: "mmap", errno: 0 })
+    }
+    // Always restore execute-only mode before returning from this function.
+    MacJitSys.write_protect(0)
+    defer MacJitSys.write_protect(1)
+    copy_to_mapping(base, bytes)
+    MacJitSys.icache_invalidate(base, std.ffi.CSize.from_u64(bytes.len()))
+    .Ok(NativePage {
+        base: base
+        len: map_len
+        code_len: bytes.len()
+        target: target
+        executable: true
+    })
+}
+
+priv fn publish_linux(
+    target: TargetArch,
+    bytes: [u8],
+    map_len: u64,
+) -> Result<NativePage, CodegenError>
+needs { JitMemSys, LinuxArm64JitSys } {
+    // Allocate RW only (never simultaneous write+execute), then flip to RX.
+    let flags = WX_MAP_PRIVATE | WX_MAP_ANON_LINUX
+    let base = JitMemSys.mmap(
+        0,
+        std.ffi.CSize.from_u64(map_len),
+        WX_PROT_RW,
+        flags,
+        -1,
+        std.ffi.COff.from_i64(0),
+    )
+    if base == 0 || base == std.u64.MAX {
+        return .Err(CodegenError.Jit { op: "mmap", errno: 0 })
+    }
+    let len = std.ffi.CSize.from_u64(map_len)
+    copy_to_mapping(base, bytes)
+    if std.os.target() is .Linux && std.os.host_cpu() is .Aarch64 {
+        LinuxArm64JitSys.clear_cache(base, std.u64.wrapping_add(base, bytes.len()))
+    }
+    let _ = JitMemSys.mprotect(base, len, WX_PROT_RX) catch {
+        err => {
+            let _ = JitMemSys.munmap(base, len) catch {
+                std.os.Errno { code } => return .Err(CodegenError.Jit { op: "munmap", errno: code })
+            }
+            return .Err(CodegenError.Jit { op: "mprotect", errno: err.code })
+        }
+    }
+    .Ok(NativePage {
+        base: base
+        len: map_len
+        code_len: bytes.len()
+        target: target
+        executable: true
+    })
+}
+
+/// Published executable code buffer retaining its platform [`UnwindData`].
+pub struct NativeCode {
+    priv page: NativePage
+    priv unwind: UnwindData
+}
+
+/// Publishes assembled machine code with strict W^X transitions.
+pub fn NativeCode.publish(code: AssembledCode) -> Result<NativeCode, CodegenError>
+needs { JitMemSys, MacJitSys, LinuxArm64JitSys } {
+    let page = NativePage.publish(code.target(), code.bytes())?
+    .Ok(NativeCode { page: page, unwind: code.unwind() })
+}
+
+/// Calls entry offset `0` natively with up to 8 word arguments.
+pub fn NativeCode.call(code: NativeCode, args: [u64]) -> Result<u64, CodegenError>
+needs { JitCallSys } {
+    code.page.invoke(0, args)
+}
+
+/// Calls byte `offset` natively inside the published code buffer.
+pub fn NativeCode.call_at(
+    code: NativeCode,
+    offset: u64,
+    args: [u64],
+) -> Result<u64, CodegenError> needs { JitCallSys } {
+    code.page.invoke(offset, args)
+}
+
+/// Byte length of the published machine code.
+pub fn NativeCode.code_len(code: NativeCode) -> u64 {
+    code.page.code_len()
+}
+
+/// Base virtual address of the published executable mapping.
+pub fn NativeCode.base_addr(code: NativeCode) -> u64 {
+    code.page.base_addr()
+}
+
+/// Whether the mapping is finalized and executable.
+pub fn NativeCode.is_executable(code: NativeCode) -> bool {
+    code.page.is_executable()
+}
+
+/// Encoded unwind metadata attached to this published buffer.
+pub fn NativeCode.unwind(code: NativeCode) -> UnwindData {
+    code.unwind.clone()
+}
+
+/// Releases the executable mapping; idempotent.
+pub fn NativeCode.release(mut code: NativeCode) -> Result<(), CodegenError>
+needs { JitMemSys } {
+    code.page.unmap()
+}
+
+/// A batch of straight-line leaves published together in one W^X transition.
+pub struct NativeLeaves {
+    priv page: NativePage
+    priv offsets: Vec<u64>
+    priv arg_count: u8
+}
+
+/// Publishes all `leaves` into a single strict W^X mapping.
+pub fn NativeLeaves.publish(leaves: [CompiledCode]) -> Result<NativeLeaves, CodegenError>
+needs { JitMemSys, MacJitSys, LinuxArm64JitSys } {
+    if leaves.len() == 0 {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    let first = leaves[0]
+    let target = first.target()
+    let arg_count = first.arg_count()
+    let offsets = Vec.with_capacity<u64>(leaves.len())
+    let packed = Vec.new<u8>()
+    let i: u64 = 0
+    while i < leaves.len() {
+        let leaf = leaves[i]
+        if leaf.target() != target {
+            return .Err(CodegenError.JitUnavailable)
+        }
+        check_args(arg_count, leaf.arg_count().to_u64())?
+        let bytes = leaf.bytes()
+        validate_leaf_bytes(target, bytes)?
+        if target == TargetArch.X86_64 && packed.len() > 0 {
+            let rem = packed.len() % 16
+            if rem != 0 {
+                let pad = 16 - rem
+                let p: u64 = 0
+                while p < pad {
+                    packed.push(X86_64_INT3)
+                    p += 1
+                }
+            }
+        }
+        offsets.push(packed.len())
+        let bi: u64 = 0
+        while bi < bytes.len() {
+            packed.push(bytes[bi])
+            bi += 1
+        }
+        i += 1
+    }
+    let page = NativePage.publish(target, packed.view_of())?
+    .Ok(NativeLeaves {
+        page: page
+        offsets: offsets
+        arg_count: arg_count
+    })
+}
+
+/// Calls every published leaf natively in publication order.
+pub fn NativeLeaves.execute(
+    leaves: NativeLeaves,
+    args: [u64],
+) -> Result<Vec<u64>, CodegenError> needs { JitCallSys } {
+    check_args(leaves.arg_count, args.len())?
+    let out = Vec.with_capacity<u64>(leaves.offsets.len())
+    let i: u64 = 0
+    while i < leaves.offsets.len() {
+        out.push(leaves.page.invoke(leaves.offsets[i], args)?)
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Calls the first published leaf natively without allocating a result vector.
+pub fn NativeLeaves.execute_first(
+    leaves: NativeLeaves,
+    args: [u64],
+) -> Result<u64, CodegenError> needs { JitCallSys } {
+    check_args(leaves.arg_count, args.len())?
+    if leaves.offsets.len() == 0 {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    leaves.page.invoke(leaves.offsets[0], args)
+}
+
+/// Number of leaves in this mapping.
+pub fn NativeLeaves.leaf_count(leaves: NativeLeaves) -> u64 {
+    leaves.offsets.len()
+}
+
+/// Entry byte offset of leaf `index`, if in bounds.
+pub fn NativeLeaves.entry_offset(leaves: NativeLeaves, index: u64) -> Option<u64> {
+    if index < leaves.offsets.len() {
+        .Some(leaves.offsets[index])
+    } else {
+        .None
+    }
+}
+
+/// Whether the backing mapping is finalized and executable.
+pub fn NativeLeaves.is_executable(leaves: NativeLeaves) -> bool {
+    leaves.page.is_executable()
+}
+
+/// Releases the backing executable mapping; idempotent.
+pub fn NativeLeaves.release(mut leaves: NativeLeaves) -> Result<(), CodegenError>
+needs { JitMemSys } {
+    leaves.page.unmap()
+}
+
+/// One non-executable `PROT_READ | PROT_WRITE` anonymous mapping for native
+/// guest memory or deoptimization state capture buffers.
+pub struct NativeRwBuffer {
+    priv base: u64
+    priv map_len: u64
+    priv len: u64
+}
+
+/// Allocates a zero-initialized RW-only anonymous mapping of at least `len` bytes.
+pub fn NativeRwBuffer.alloc(len: u64) -> Result<NativeRwBuffer, CodegenError>
+needs { JitMemSys } {
+    let want = if len == 0 { 1 } else { len }
+    let page_size = query_page_size()?
+    let map_len = align_map_len(want, page_size)?
+    let flags = match std.os.target() {
+        .MacOs => WX_MAP_PRIVATE | WX_MAP_ANON_MAC
+        .Linux => WX_MAP_PRIVATE | WX_MAP_ANON_LINUX
+        _ => return .Err(CodegenError.JitUnavailable)
+    }
+    let base = JitMemSys.mmap(
+        0,
+        std.ffi.CSize.from_u64(map_len),
+        WX_PROT_RW,
+        flags,
+        -1,
+        std.ffi.COff.from_i64(0),
+    )
+    if base == 0 || base == std.u64.MAX {
+        return .Err(CodegenError.Jit { op: "mmap", errno: 0 })
+    }
+    .Ok(NativeRwBuffer { base: base, map_len: map_len, len: len })
+}
+
+/// Raw base address to pass into native machine code.
+pub fn NativeRwBuffer.addr(buf: NativeRwBuffer) -> u64 {
+    buf.base
+}
+
+/// Logical byte length requested at allocation.
+pub fn NativeRwBuffer.len(buf: NativeRwBuffer) -> u64 {
+    buf.len
+}
+
+/// Copies `bytes` into the start of the buffer (bounds-checked).
+pub fn NativeRwBuffer.copy_from(buf: NativeRwBuffer, bytes: [u8]) -> Result<(), CodegenError>
+needs { JitMemSys } {
+    if buf.base == 0 || bytes.len() > buf.len {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    copy_to_mapping(buf.base, bytes)
+    .Ok(())
+}
+
+/// Reads `buf.len()` bytes back into a safe Blood `Vec<u8>`.
+pub fn NativeRwBuffer.to_bytes(buf: NativeRwBuffer) -> Result<Vec<u8>, CodegenError>
+needs { JitMemSys } {
+    if buf.base == 0 && buf.len > 0 {
+        return .Err(CodegenError.JitUnavailable)
+    }
+    let out = Vec.filled<u8>(buf.len, 0)
+    if buf.len > 0 {
+        let _ = JitMemSys.memcpy_out(mut out.view_of_mut(), buf.base, std.ffi.CSize.from_u64(buf.len))
+    }
+    .Ok(out)
+}
+
+/// Reads one little-endian `u64` word at byte offset `index * 8` (bounds-checked).
+pub fn NativeRwBuffer.read_u64(buf: NativeRwBuffer, index: u64) -> Result<u64, CodegenError>
+needs { JitMemSys } {
+    let byte_off = std.u64.saturating_mul(index, 8)
+    let end = std.u64.checked_add(byte_off, 8) catch {
+        _ => return .Err(CodegenError.TruncatedCode)
+    }
+    if buf.base == 0 || end > buf.len {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    let tmp: [u8; 8] = [0; 8]
+    let _ = JitMemSys.memcpy_out(mut tmp, std.u64.wrapping_add(buf.base, byte_off), std.ffi.CSize.from_u64(8))
+    .Ok(std.bytes.load_u64_le(tmp, 0))
+}
+
+/// Writes one little-endian `u64` word at byte offset `index * 8` (bounds-checked).
+pub fn NativeRwBuffer.write_u64(
+    buf: NativeRwBuffer,
+    index: u64,
+    value: u64,
+) -> Result<(), CodegenError> needs { JitMemSys } {
+    let byte_off = std.u64.saturating_mul(index, 8)
+    let end = std.u64.checked_add(byte_off, 8) catch {
+        _ => return .Err(CodegenError.TruncatedCode)
+    }
+    if buf.base == 0 || end > buf.len {
+        return .Err(CodegenError.TruncatedCode)
+    }
+    let tmp: [u8; 8] = [0; 8]
+    let bi: u64 = 0
+    while bi < 8 {
+        tmp[bi] = ((value >> (bi * 8)) & 0xFF).to_u8()
+        bi += 1
+    }
+    let _ = JitMemSys.memcpy_in(std.u64.wrapping_add(buf.base, byte_off), tmp, std.ffi.CSize.from_u64(8))
+    .Ok(())
+}
+
+/// Unmaps the buffer; idempotent after the first release.
+pub fn NativeRwBuffer.release(mut buf: NativeRwBuffer) -> Result<(), CodegenError>
+needs { JitMemSys } {
+    if buf.base == 0 || buf.map_len == 0 {
+        buf.len = 0
+        return .Ok(())
+    }
+    let addr = buf.base
+    let len = std.ffi.CSize.from_u64(buf.map_len)
+    buf.base = 0
+    buf.map_len = 0
+    buf.len = 0
+    let _ = JitMemSys.munmap(addr, len) catch {
+        err => return .Err(CodegenError.Jit { op: "munmap", errno: err.code })
+    }
+    .Ok(())
+}
+
+/// Publishes one compiled leaf with strict W^X, executes it natively, and unmaps.
+pub fn execute_native(
+    code: CompiledCode,
+    args: [u64],
+) -> Result<u64, CodegenError>
+needs { JitMemSys, MacJitSys, LinuxArm64JitSys, JitCallSys } {
+    check_args(code.arg_count, args.len())?
+    let page = NativePage.publish(code.target, code.bytes.view_of())?
+    let result = page.invoke(0, args)
+    let _ = page.unmap()
+    result
+}
+
+/// Runs a [`CompiledCfg`] built with [`compile_cfg_with_capture`] natively on
+/// the host CPU, decoding the exact `Return`, `Deopt` (with all live `u64`
+/// values), or `Trap` outcome from the RW capture buffer.
+pub fn run_cfg_native(
+    compiled: CompiledCfg,
+    args: [u64],
+) -> Result<CfgOutcome, CodegenError>
+needs { JitMemSys, MacJitSys, LinuxArm64JitSys, JitCallSys } {
+    if !compiled.has_deopt_capture {
+        return .Err(CodegenError.Internal("run_cfg_native requires compile_cfg_with_capture"))
+    }
+    if args.len() > 7 {
+        return .Err(CodegenError.TooManyArguments {
+            count: args.len().to_u8()
+            max: 7
+        })
+    }
+    let words = std.u64.checked_add(3, compiled.max_deopt_values) catch {
+        _ => return .Err(CodegenError.FrameTooLarge)
+    }
+    let byte_len = std.u64.checked_mul(words, 8) catch {
+        _ => return .Err(CodegenError.FrameTooLarge)
+    }
+    let capture = NativeRwBuffer.alloc(byte_len)?
+    let code = NativeCode.publish(compiled.code)?
+    let call_args = Vec.with_capacity<u64>(args.len() + 1)
+    call_args.push(capture.addr())
+    let i: u64 = 0
+    while i < args.len() {
+        call_args.push(args[i])
+        i += 1
+    }
+    let call_res = code.call(call_args.view_of())
+    let _ = code.release()
+    let outcome: Result<CfgOutcome, CodegenError> = match call_res {
+        .Ok(_) => decode_deopt_capture(capture, compiled.max_deopt_values)
+        .Err(err) => Result.Err(err)
+    }
+    let _ = capture.release()
+    outcome
+}
+
+priv fn decode_deopt_capture(
+    capture: NativeRwBuffer,
+    max_values: u64,
+) -> Result<CfgOutcome, CodegenError> needs { JitMemSys } {
+    let status = capture.read_u64(0)?
+    let payload = capture.read_u64(1)?
+    let count = capture.read_u64(2)?
+    if status == DEOPT_STATUS_RETURN {
+        return .Ok(CfgOutcome.Return(payload))
+    }
+    if status == DEOPT_STATUS_TRAP {
+        return .Ok(CfgOutcome.Trap(payload.to_u32()))
+    }
+    if status == DEOPT_STATUS_DEOPT {
+        if count > max_values {
+            return .Err(CodegenError.Internal("deopt capture count exceeded buffer"))
+        }
+        let values = Vec.with_capacity<u64>(count)
+        let i: u64 = 0
+        while i < count {
+            values.push(capture.read_u64(3 + i)?)
+            i += 1
+        }
+        return .Ok(CfgOutcome.Deopt { deopt_id: payload.to_u32(), live_values: values })
+    }
+    .Err(CodegenError.Internal("invalid native deopt capture status"))
+}
+
+/// Publishes raw host-ISA bytes with strict W^X, executes them natively, and unmaps.
+pub fn wx_execute_native(
+    target: TargetArch,
+    bytes: [u8],
+    args: [u64],
+) -> Result<u64, CodegenError>
+needs { JitMemSys, MacJitSys, LinuxArm64JitSys, JitCallSys } {
+    let page = NativePage.publish(target, bytes)?
+    let result = page.invoke(0, args)
+    let _ = page.unmap()
+    result
+}
