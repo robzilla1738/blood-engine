@@ -51,19 +51,19 @@ ok: check
 
 $ blood test --timeout 240
 ...
-ok listed=0 picked=6542 executed=6541 passed=6542 failed=0 skipped=8 refused=0 cached=1
+ok listed=0 picked=6543 executed=4813 passed=6543 failed=0 skipped=8 refused=0 cached=1730
 
 $ blood test fuzz --fuzz 8   # abridged
 ... 88 seeded targets each pass cases=8 ...
 ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":2874,"errors":0,"warnings":243,"advice":2631,...}
+{"schema_version":1,"count":2837,"errors":0,"warnings":251,"advice":2586,...}
 (exit status 1 because warnings/advice exist)
 ```
 
-Source declarations total 6,550: 6,543 non-skipped plus 7 `@skip`. The macOS
-run picks 6,542 (the Linux-only Vulkan test is not picked and is reported
+Source declarations total 6,551: 6,544 non-skipped plus 7 `@skip`. The macOS
+run picks 6,543 (the Linux-only Vulkan test is not picked and is reported
 skipped) and reports 8 runtime skips. Fresh Docker **Ubuntu 24.04 arm64**
 (native arm64, Blood 0.0.26 linux-arm64) wave-2 evidence on the merged tree is
 6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood check`
@@ -306,22 +306,22 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint --json` currently reports **0 errors** and **2,874 findings**:
-243 warnings and 2,631 advice entries on current main at this snapshot.
+`blood lint --json` currently reports **0 errors** and **2,837 findings**:
+251 warnings and 2,586 advice entries on current main at this snapshot.
 Exit status is 1 because findings exist. This is measurable debt from the
 parity waves; check/test remain green and no lint config disables were added.
 
 | Rule | Severity | Count | Notes |
 | --- | --- | ---: | --- |
-| `needless_clone` | advice (1 warning) | 2,298 | Value-semantics clones in ports |
+| `needless_clone` | advice (4 warnings) | 2,249 | Value-semantics clones in ports |
 | `unwired_export` | warning | 137 | Public test/fuzz/harness/CLI exports |
-| `shadowed_param` | advice | 96 | Nested parameter names |
-| `unmarked_copy` | advice | 80 | Public copyable API shape |
-| `clone_in_loop` | warning | 47 | Mechanical clone cleanup |
+| `shadowed_param` | advice | 97 | Nested parameter names |
+| `unmarked_copy` | advice | 81 | Public copyable API shape |
+| `clone_in_loop` | warning | 50 | Mechanical clone cleanup |
 | `bool_param_flag` | advice | 40 | Public bool-parameter API shape |
-| `unused_needs` | advice | 38 | Service rows |
-| `manual_for_else` | advice | 27 | Loop/else style |
-| `redundant_self_copy` | warning | 25 | Mechanical self-copy |
+| `unused_needs` | advice | 39 | Service rows |
+| `manual_for_else` | advice | 31 | Loop/else style |
+| `redundant_self_copy` | warning | 27 | Mechanical self-copy |
 | `large_copy_struct` | advice | 17 | Public API shape |
 | `sleep_in_test` | warning | 15 | Test timing hygiene |
 | `unused_fails` | advice | 11 | Failure sets |
@@ -338,13 +338,13 @@ parity waves; check/test remain green and no lint config disables were added.
 | `silent_try_discard` | advice | 1 | Failure handling |
 | `reverse_pop_drain` | advice | 1 | Mechanical loop cleanup |
 
-By tier: correctness 171, style 301, perf 2,402. By package: `ae-shell` 679,
-`ae-page` 317, `ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181,
-`ae-layout` 149, `fuzz` 146, `ae-style` 137, `ae-paint` 100, `ae-embed` 94,
-`ae-shell-headless` 90, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 62,
+By tier: correctness 171, style 308, perf 2,358. By package: `ae-shell` 655,
+`ae-page` 315, `ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181,
+`ae-layout` 149, `fuzz` 146, `ae-style` 129, `ae-embed` 94, `ae-paint` 94,
+`ae-shell-headless` 88, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64,
 `ae-kernel` 52, `ae-runtime` 20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
-`ae-renderer` 13, `ae-codegen` 12, `ae-ipc` 10, `ae-js-syntax` 9,
-`ae-render-tree` 8, `ae-appkit` 6, `ae-raster` 3, 2 each in `ae-a11y`,
+`ae-renderer` 13, `ae-codegen` 12, `ae-render-tree` 11, `ae-ipc` 10,
+`ae-js-syntax` 9, `ae-appkit` 6, `ae-raster` 3, 2 each in `ae-a11y`,
 `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, and single findings in
 `ae-dom`, `ae-embed-ffi`, `ae-wasm`. `ae-pdf` and many others are at 0.
 
@@ -378,8 +378,8 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 6,543
-non-skipped declarations; the macOS full run picks 6,542 because the
+claims against non-skipped source `test "..."` declarations (currently 6,544
+non-skipped declarations; the macOS full run picks 6,543 because the
 Linux-only Vulkan test is skipped on macOS). Also confirm
 [CRATE_MAP.md](CRATE_MAP.md) lists all
 61 entries: 56 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and

@@ -7,6 +7,16 @@ Blood Engine changes.
 
 ## [Unreleased] — 2027-01-01
 
+- **GitHub performance fix:** github.com now paints its first frame under 15 s
+  in release runs (13.36–13.95 s across three runs, down from a >30 s style
+  resolution hang). The resolver no longer clones inherited custom-property
+  maps, parent styles, or hot-box facts per element; candidate matching uses
+  indexed/bloom pruning; CSS collection parses once when no `@import` candidate
+  exists; layout shares shaped runs; paint/lowering avoid display-list and
+  style clones; glyph rasterization walks only active edges. Added the reduced
+  `github-style-loop.html` regression fixture and evidence in
+  `evidence/compat-lab/item1-github-perf-2027-01-01/`; the guarded fd 3 crash
+  no longer reproduces on github.com.
 - **Window chrome redesign:** the headed macOS shell now uses one calm tab row
   where the active tab is the address field, quiet tabs sit on the strip, and
   the shared light/dark palette in `chrome_theme.blood` carries oxblood as its
@@ -29,10 +39,11 @@ Blood Engine changes.
   Linux, scripted-server idle grace covers slow platforms, and the SATB pause
   test warms up lazy allocations before measurement.
 - **Verification (2027-01-01, macOS arm64, Blood 0.0.26):** `blood check` ok;
-  `blood test --timeout 240` reported `picked=6542 executed=6541 passed=6542
-  failed=0 skipped=8 refused=0 cached=1`; `blood run xtask -- status` passed
-  with 0 violations. Current source declares 6,543 non-skipped tests and 7
-  `@skip` declarations (6,550 declarations total).
+  `blood test --timeout 300` reported `picked=6543 executed=4813 passed=6543
+  failed=0 skipped=8 refused=0 cached=1730`; `blood lint --json` reported
+  0 errors, 251 warnings, 2,586 advice (2,837 findings); `blood run xtask -- status`
+  passed with 0 violations. Current source declares 6,544 non-skipped tests and 7
+  `@skip` declarations (6,551 declarations total).
 
 ## [0.1.0] — 2026-12-30
 

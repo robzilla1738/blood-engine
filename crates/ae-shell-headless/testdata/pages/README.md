@@ -11,6 +11,13 @@ declares its own width (`html, body { width: 240px }`) and all styling in one in
 | `inline.html`   | inline spans, wrapped lines, underline/overline/line-through | 240x178 |
 | `flex-grid.html`| flex row containing a 2x2 grid cell with gaps          | 240x104 |
 
+`github-style-loop.html` is a non-golden pressure fixture for the GitHub style
+regression: 1,200 inherited custom properties on `:root`, shared class/attribute
+and structural selectors, `:focus-within`, `:has()`, and 360 descendants. The
+`render github-style custom-property cascade fixture finishes` test renders it
+and checks resolved elements, painted output, and zero unsupported layout
+values.
+
 `../golden/<stem>.png` holds the expected PNG for each fixture. The test in
 `../golden_pages.rs` renders every fixture twice and through the CLI, asserts the three
 streams are identical, compares them byte for byte with the goldens, and re-checks

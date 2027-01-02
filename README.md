@@ -41,17 +41,17 @@ package `PORT_STATUS.md`.
 - **Verification snapshot (2027-01-01, macOS arm64; last recorded full run
   at `c855b60b2`):**
   - `blood check` — clean (`ok: check`)
-  - `blood test --timeout 240` — last recorded run: **6,542 picked / 6,542 passed / 0 failed /
-    8 skipped / 0 refused** (`picked=6542 executed=6541 passed=6542 failed=0
-    skipped=8 refused=0 cached=1`; the 8 skips are 7 `@skip` declarations
-    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,543
-    non-skipped tests, 7 `@skip` declarations, 6,550 declarations total**. See
+  - `blood test --timeout 300` — item1 run: **6,543 picked / 6,543 passed / 0 failed /
+    8 skipped / 0 refused** (`picked=6543 executed=4813 passed=6543 failed=0
+    skipped=8 refused=0 cached=1730`; the 8 skips are 7 `@skip` declarations
+    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,544
+    non-skipped tests, 7 `@skip` declarations, 6,551 declarations total**. See
     [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2027-01-01-current-tree-at-c855b60b2).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
     failed=0 skipped=174 refused=0`)
-  - `blood lint --json` — 0 errors, **2,874 findings** (243 warnings,
-    2,631 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
+  - `blood lint --json` — 0 errors, **2,837 findings** (251 warnings,
+    2,586 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
     `shadowed_param`/`unmarked_copy` and intentional `unwired_export`/test
     debt; see [docs/TESTING.md](docs/TESTING.md#lint-status))
   - `blood run xtask -- status` — 0 violations
@@ -171,7 +171,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   sealed `BulkCommand`/bulk credit, socket timeouts, surface/fence handles,
   and renderer realm interrupt/cancel. `ae-sandbox` (31 tests) adds per-role
   profiles/scoped policy.
-- **Shell/embed/AppKit/testing:** `ae-shell-headless` (314 active tests, 1
+- **Shell/embed/AppKit/testing:** `ae-shell-headless` (315 active tests, 1
   skipped declaration: the manual golden helper) adds WebDriver backend/CLI/
   loopback server, phase trace/tiers/probe/tolerant layout, T236 unskips/
   navigation wrappers, T240 71 ported upstream tests/`SharedSubresourceCache`/
@@ -401,7 +401,7 @@ gaps are:
   remain untested; graphics/texture/render-pass entries on the HAL remain
   typed milestone errors. C bridge sizes: `metal_bridge.c` 2,462 lines,
   `vulkan_bridge.c` 2,302 lines.
-- **`ae-shell-headless` (314 active tests, 1 skipped declaration, 315
+- **`ae-shell-headless` (315 active tests, 1 skipped declaration, 316
   declarations).** CLI eval/render/serve, file/network loaders, render
   pipeline, deterministic PNG, WebDriver backend/CLI/loopback server (T204),
   phase trace/script tiers/`--probe-interactions`/tolerant layout (T191),
@@ -474,7 +474,7 @@ gaps are:
   random, `shape_text*` default `ppem = 0`, Unicode 17 regex tables) in
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
 - **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (258 tests),
-  `ae-embed` (112 tests), `ae-shell` (237 tests), `ae-shell-headless` (314
+  `ae-embed` (112 tests), `ae-shell` (237 tests), `ae-shell-headless` (315
   tests), `ae-testing` (390 tests), `ae-devtools` (20 tests), `ae-page` (127
   tests), `ae-idl` (6 tests), `ae-storage` (93 tests), `ae-storage-kv` (38
   tests, 2 skipped heavy gates), `ae-wasm` (180 tests), `ae-webgpu` (20 tests),
@@ -511,23 +511,23 @@ gaps are:
   seed directories; `blood test fuzz --fuzz 8` runs the 88 seeded targets for 8
   cases each and skips 174 non-seeded tests. It is a parity tool, not a
   libFuzzer replacement. See [`fuzz/README.md`](fuzz/README.md).
-- **Lint debt.** `blood lint --json` reports **0 errors** and **2,874 findings**
-  (243 warnings, 2,631 advice; exit 1) on current main at this snapshot.
-  Dominant rules: `needless_clone` 2,298 (1 warning + 2,297 advice),
-  `unwired_export` 137, `shadowed_param` 96, `unmarked_copy` 80,
-  `clone_in_loop` 47, `bool_param_flag` 40, `unused_needs` 38,
-  `manual_for_else` 27, `redundant_self_copy` 25, `large_copy_struct` 17,
+- **Lint debt.** `blood lint --json` reports **0 errors** and **2,837 findings**
+  (251 warnings, 2,586 advice; exit 1) on current main at this snapshot.
+  Dominant rules: `needless_clone` 2,249 (4 warnings + 2,245 advice),
+  `unwired_export` 137, `shadowed_param` 97, `unmarked_copy` 81,
+  `clone_in_loop` 50, `bool_param_flag` 40, `unused_needs` 39,
+  `manual_for_else` 31, `redundant_self_copy` 27, `large_copy_struct` 17,
   `sleep_in_test` 15, `unused_fails` 11, `swappable_str_params` 9,
   `unused_local` 7, `clone_then_clear` 6, `silent_catch` 6,
   `empty_catch_swallow` 4, `while_push_grow` 4, `redundant_overflow_wrap` 2,
   `conditional_assert` 1, `map_double_probe` 1, `needless_get_cloned` 1,
-  `silent_try_discard` 1, `reverse_pop_drain` 1. Per package: `ae-shell` 679,
-  `ae-page` 317, `ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181,
-  `ae-layout` 149, `fuzz` 146, `ae-style` 137, `ae-paint` 100, `ae-embed` 94,
-  `ae-shell-headless` 90, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 62,
+  `silent_try_discard` 1, `reverse_pop_drain` 1. Per package: `ae-shell` 655,
+  `ae-page` 315, `ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181,
+  `ae-layout` 149, `fuzz` 146, `ae-style` 129, `ae-embed` 94, `ae-paint` 94,
+  `ae-shell-headless` 88, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64,
   `ae-kernel` 52, `ae-runtime` 20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
-  `ae-renderer` 13, `ae-codegen` 12, `ae-ipc` 10, `ae-js-syntax` 9,
-  `ae-render-tree` 8, `ae-appkit` 6, `ae-raster` 3, and 2 each in
+  `ae-renderer` 13, `ae-codegen` 12, `ae-render-tree` 11, `ae-ipc` 10,
+  `ae-js-syntax` 9, `ae-appkit` 6, `ae-raster` 3, and 2 each in
   `ae-a11y`, `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, plus 1 each in
   `ae-dom`, `ae-embed-ffi`, `ae-wasm`. See
   [docs/TESTING.md](docs/TESTING.md#lint-status).

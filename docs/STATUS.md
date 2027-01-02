@@ -22,9 +22,9 @@ these checks.
 | Command (run from `blood-engine/`) | Result |
 | --- | --- |
 | `blood check` | `ok: check` (whole workspace) |
-| `blood test --timeout 240` | `ok listed=0 picked=6542 executed=6541 passed=6542 failed=0 skipped=8 refused=0 cached=1` (current tree at `c855b60b2`) |
+| `blood test --timeout 300` | `ok listed=0 picked=6543 executed=4813 passed=6543 failed=0 skipped=8 refused=0 cached=1730` (item1 GitHub performance run) |
 | `blood test fuzz --fuzz 8` | `ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0` — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
-| `blood lint --json` | Exit 1 because findings exist: `count=2874 errors=0 warnings=243 advice=2631` |
+| `blood lint --json` | Exit 1 because findings exist: `count=2837 errors=0 warnings=251 advice=2586` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (workspace membership, relative links, package-attached numeric claims) |
 | Markdown link/anchor checker | 0 broken relative links/anchors over `README.md`, `CHANGELOG.md`, `docs/*.md`, `fuzz/README.md` |
 
@@ -40,15 +40,15 @@ macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 37,
 503, `ae-page` 128 (1 skip; 129 declarations), `ae-paint` 165, `ae-pdf` 64,
 `ae-raster` 91, `ae-regex` 60, `ae-render-tree` 35 (2 skips; 37 declarations),
 `ae-renderer` 28, `ae-runtime` 258, `ae-sandbox` 31, `ae-shader` 19,
-`ae-shell` 237, `ae-shell-headless` 315 (1 skip; 316 declarations),
+`ae-shell` 237, `ae-shell-headless` 316 (1 skip; 317 declarations),
 `ae-specgen` 9, `ae-storage` 93, `ae-storage-kv` 38 (2 upstream heavy gates
 skipped; 40 local declarations), `ae-style` 337 (1 WPT skip; 338 declarations),
 `ae-testing` 390, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
 `ae-webidl` 3, `ae-webnn` 12, `ae-webrtc` 35, `ae-workers` 12, `ae-xml` 32,
 `ae-xslt` 69, `fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0;
-total **6,543 non-skipped source declarations**, **7 `@skip` declarations**,
-and **6,550 declarations** including skipped/target-gated tests. The macOS run
-picks 6,542 (the Linux-only Vulkan test is not picked on macOS and is reported
+total **6,544 non-skipped source declarations**, **7 `@skip` declarations**,
+and **6,551 declarations** including skipped/target-gated tests. The macOS run
+picks 6,543 (the Linux-only Vulkan test is not picked on macOS and is reported
 as skipped) with 8 runtime skips. Scoped queries include
 transitive dependency tests (for example `blood test crates/ae-testing` reports
 390 picked / 390 passed / 0 skipped). All skips are listed below.
@@ -92,25 +92,25 @@ relative-specificity skip, and `ae-gpu` for the Linux-only Vulkan test.
 
 ### Lint status
 
-`blood lint --json` reports **0 errors** and **2,874 findings** (243 warnings,
-2,631 advice; correctness 171, style 301, perf 2,402) on current main at this
+`blood lint --json` reports **0 errors** and **2,837 findings** (251 warnings,
+2,586 advice; correctness 171, style 308, perf 2,358) on current main at this
 snapshot. Exit status is 1 because findings exist. `unwired_export` (137
 warnings) covers public test/fuzz/harness exports and public CLI wrappers; the
-large mechanical advice groups are `needless_clone` (2,297 advice plus 1
-warning), `shadowed_param` (96), `unmarked_copy` (80), `clone_in_loop` (47
-warnings), `bool_param_flag` (40), `unused_needs` (38), `manual_for_else`
-(27), `redundant_self_copy` (25 warnings), `large_copy_struct` (17),
+large mechanical advice groups are `needless_clone` (2,245 advice plus 4
+warnings), `shadowed_param` (97), `unmarked_copy` (81), `clone_in_loop` (50
+warnings), `bool_param_flag` (40), `unused_needs` (39), `manual_for_else`
+(31), `redundant_self_copy` (27 warnings), `large_copy_struct` (17),
 `sleep_in_test` (15 warnings), `unused_fails` (11), `swappable_str_params`
 (9), `unused_local` (7 warnings), `clone_then_clear` (6), `silent_catch` (6
 warnings), `empty_catch_swallow` (4 warnings), `while_push_grow` (4),
 `redundant_overflow_wrap` (2), `conditional_assert` (1 warning),
 `map_double_probe` (1), `needless_get_cloned` (1), `silent_try_discard` (1),
-and `reverse_pop_drain` (1). Per package: `ae-shell` 679, `ae-page` 317,
+and `reverse_pop_drain` (1). Per package: `ae-shell` 655, `ae-page` 315,
 `ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181, `ae-layout` 149, `fuzz`
-146, `ae-style` 137, `ae-paint` 100, `ae-embed` 94, `ae-shell-headless` 90,
-`ae-ipc-schema` 85, `ae-text` 80, `ae-css` 62, `ae-kernel` 52, `ae-runtime`
+146, `ae-style` 129, `ae-embed` 94, `ae-paint` 94, `ae-shell-headless` 88,
+`ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64, `ae-kernel` 52, `ae-runtime`
 20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14, `ae-renderer` 13, `ae-codegen`
-12, `ae-ipc` 10, `ae-js-syntax` 9, `ae-render-tree` 8, `ae-appkit` 6,
+12, `ae-render-tree` 11, `ae-ipc` 10, `ae-js-syntax` 9, `ae-appkit` 6,
 `ae-raster` 3, and 2 each in `ae-a11y`, `ae-extensions`, `ae-js-bytecode`,
 `ae-sandbox`, plus 1 each in `ae-dom`, `ae-embed-ffi`, `ae-wasm`. Lint debt is
 documented, not blocking check/test. See [TESTING.md](TESTING.md#lint-status).
@@ -208,7 +208,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   tree. No physical GPU, non-coherent paths, async fence waits, or
   cross-process surface handoff verified; HAL graphics/texture/render-pass
   entries remain typed milestone errors.
-- **`ae-shell-headless` (314 active tests, 1 skipped declaration, 315
+- **`ae-shell-headless` (315 active tests, 1 skipped declaration, 316
   declarations):** CLI/render/serve, loaders, PNG, phase trace/tiers/probe/
   tolerant layout (T191), WebDriver backend/CLI/loopback server (T204), 100
   top-sites gate, seeded HTTPS integration, T236 unskips/navigation wrappers,
