@@ -83,8 +83,9 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
   and SA dictionary segmentation for Thai (185 words), Lao (161 words), Khmer
   (62 words), and Burmese (67 words). SA runs are restricted to raw-SA
   codepoints so reserved/unassigned slots never bridge dictionary words.
-- **CoreText:** pure record codec tests and the opt-in macOS FFI bridge
-  (`allow_ffi: true` + `provide { CoreTextFfi }`).
+- **CoreText:** pure record codec tests and the opt-in macOS CoreFoundation /
+  CoreText / `dlsym` `CoreTextFfi` boundary (pure Blood, zero C shim;
+  requires `allow_ffi: true` + `provide { CoreTextFfi, std.Unsafe }`).
 - **Variation settings:** `parse_variation_settings` validates CSS
   `font-variation-settings`; trailing multibyte scalars are handled without
   decoding or slicing at non-UTF-8 boundaries (T99 fuzz regression fixed in
@@ -113,8 +114,10 @@ This package is the Blood 0.0.26 edition of `crates/ae-text`
 - CPAL palette/entry labels are not exposed; palettes come from the CPAL color
   array. COLR v1 paint graphs, variation deltas, clips, bitmaps, and remaining
   T209 gaps are detailed in the sections below.
-- CoreText live FFI tests require caller `allow_ffi: true` and
-  `provide { CoreTextFfi }`; committed suite covers the pure record codec.
+- CoreText live FFI tests require at least one workspace dependent edge with
+  `allow_ffi: true` and `provide { CoreTextFfi, std.Unsafe }`; in Blood 0.0.30,
+  packages whose dependents all omit `allow_ffi: true` cannot hold `.Ffi` or
+  `.Unsafe` in workspace checks.
 - The Rust reference crate has no CFF implementation, so CFF behavior is
   aligned to the OpenType/Adobe specs and FreeType rather than a Rust module.
 
