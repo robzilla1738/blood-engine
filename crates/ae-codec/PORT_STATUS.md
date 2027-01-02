@@ -79,7 +79,7 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   `LoopCount` (`Infinite` / `Finite(u32)`), `MAX_ANIMATION_BYTES` (128 MiB),
   `MAX_ANIMATION_FRAMES` (4096), `AnimatedImage.still`,
   `AnimatedImage.total_duration_ms`, and `decode_animation` dispatching GIF,
-  WebP, APNG, AVIF/JXL (fail-closed), and still images (JPEG/BMP/ICO wrapped as
+  WebP, APNG, AVIF/AVIS, JXL, and still images (JPEG/BMP/ICO wrapped as
   one-frame `Finite(1)` animations). GIF loop counts map absent -> `Finite(1)`,
   explicit 0 -> `Infinite`, explicit n -> `Finite(n + 1)`; WebP 0 ->
   `Infinite`, n -> `Finite(n)` (stills `Finite(1)`); APNG 0 -> `Infinite`,
@@ -87,11 +87,11 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   frame-count budget and fails with `OversizedImage`.
 - **Gain maps (HDR):** `GainMapMetadata` (defaults per ISO 21496-1: offset
   1/64, gamma 1, max 1), `DecodedGainMap`, `extract_gain_map` (Ultra HDR JPEG
-  APP1 XMP `hdrgm:*` attributes and APP2 MPF secondary JPEG extraction;
-  `Ok(None)` when absent), and `apply_gain_map` with clamped headroom weight,
-  `BaseRenditionIsHDR` inversion, sRGB linearization, per-channel gamma/log-gain
-  boost, and SDR/HDR offsets. AVIF gain maps fail closed with typed
-  `Unsupported` because the AV1 codec is not ported.
+  APP1 XMP `hdrgm:*` attributes and APP2 MPF secondary JPEG extraction; AVIF
+  ISO 21496-1 `tmap` derived items and `urn:com:photo:aux:hdrgainmap` auxiliary
+  items; `Ok(None)` when absent), and `apply_gain_map` with clamped headroom
+  weight, `BaseRenditionIsHDR` inversion, sRGB linearization, per-channel
+  gamma/log-gain boost, and SDR/HDR offsets.
 - **Display-size scaling:** `fit_within` computes aspect-preserving target
   dimensions without upscaling; `downscale_image` performs premultiplied-alpha
   area averaging without dark halos; `decode_image_for_size` returns
@@ -106,8 +106,9 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   every orientation 1-8.
 - **ICC:** matrix RGB display profile parsing/mapping with D50 PCS adaptation
   to D65 (the media white point `wtpt` no longer replaces the fixed D50 PCS
-  illuminant, matching upstream `13dcf9ac2`). WebP `ICCP` extraction is
-  supported; BMP/ICO/GIF/AVIF/JXL return `Ok(None)`.
+  illuminant, matching upstream `13dcf9ac2`). WebP `ICCP` and AVIF `colr`/`prof`
+  extraction are supported; JXL `want_icc` fails closed with `Unsupported`
+  pending Annex C.2 `UnpredictICC`; BMP/ICO/GIF return `Ok(None)`.
 - **Brotli:** `decompress_brotli(input, max_out)` is a full clean-room RFC 7932
   decoder: standard window headers and the large-window extension, metadata
   meta-blocks (skipped), uncompressed meta-blocks, and compressed meta-blocks
@@ -118,11 +119,24 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
   122,784-byte dictionary. Output is capped incrementally at `max_out`
   (`OversizedOutput`); empty input returns `Truncated`; malformed or truncated
   bitstreams return typed `Truncated`/`Invalid` errors.
-- **AVIF / JPEG XL:** recognized by signature/brand (`is_avif`/`is_jxl`),
-  validated for ISO BMFF top-level box bounds (`Truncated` / `Malformed` for a
-  broken box chain), and rejected with typed `Unsupported` on decode,
-  animation, and AVIF gain-map extraction. No pixels are fabricated; the AV1
-  and JPEG XL codecs are not ported.
+- **AVIF (pure-Blood ISO BMFF + AV1 decoder in `avif_container.blood` and
+  `av1_decode.blood`):** full container parsing (`ftyp`, `meta`, `pitm`, `iloc`,
+  `iinf`/`infe`, `iprp`/`ipco`/`ipma`, `iref` `dimg`/`auxl`/`cdsc`, `grid`,
+  `ispe`/`pixi`/`colr`/`nclx`/`irot`/`imir`/`clap`/`auxC`/`prem`/`pasp`, `tmap`,
+  and `moov` `avis` tracks), OBU/sequence/frame/tile decoding, intra/inter,
+  transforms (`iadst`/`idct`), loop filter/CDEF/restoration, 8/10-bit YUV->RGBA,
+  auxiliary alpha, ICC/Exif extraction, ISO 21496-1 `tmap` + XMP gain map
+  extraction, and animation decoding. Wired into `decode_image`,
+  `decode_animation`, `extract_gain_map`, `extract_icc_profile`,
+  `extract_exif_metadata`, and `extract_exif_orientation`.
+- **JPEG XL (pure-Blood ISO/IEC 18181-1/2 decoder in `jxl_bitstream.blood` and
+  `jxl_decode.blood`):** bare codestream (`FF 0A`) and ISO BMFF container
+  (`jxlc`, split `jxlp`, `brob` via `decompress_brotli`), Modular (ANS + prefix
+  + LZ77, MA tree, weighted predictor, RCT, Palette, Squeeze inverse, multi-group
+  sections), single-group/single-pass VarDCT (`DCT8` & `DCT16X16`, CfL,
+  `AdjustQuantBias`, LLF, Gaborish, XYB->sRGB), alpha, orientation, and
+  multi-frame animation blending (`replace`/`blend`/`add`/`mul`). Wired into
+  `decode_image`, `decode_animation`, and `extract_icc_profile`.
 - **Exif metadata:** `extract_exif_metadata` and `exif_parse_tiff` decode
   little- and big-endian TIFF IFD0 plus the Exif, GPS, and Interop private
   IFDs, with ASCII, BYTE, UNDEFINED, SHORT, LONG, RATIONAL, signed integer,
@@ -133,35 +147,25 @@ This package is the Blood 0.0.26 edition of `crates/ae-codec`
 
 ## Tests
 
-- 109 tests: the prior 108 tests are preserved and pass (the Brotli
-  compressed-meta-block fail-closed test now asserts successful decompression),
-  plus new Brotli coverage and upstream `80d9660b` ported coverage: BMP
-  bottom-up/top-down 24-bit, 8-bit palette, 32-bit BITFIELDS,
-  malformed/unsupported headers; ICO
-  PNG payload preference, 32-bit alpha and 24-bit AND mask, CUR kind, bad
-  directory; CMYK JPEG fixture and conversion samples, stored-arrangement
-  round-trip for orientation 1-8; WebP oriented/ICC fixtures and BMP/ICO
-  fixtures; gain-map XMP parsing/application, invalid headroom/capacity
-  handling, standard JPEG `None`, synthetic Ultra HDR MPF APP2 extraction and
-  malformed gain-map stream, quote/missing-attribute parsing; scaling
-  aspect/no-upscale, premultiplied no-halo, transparent clearing,
-  `decode_image_for_size`; MIME/Accept helpers; container sniff/fail-closed
-  AVIF/JXL; unified `decode_animation` for GIF (including embedded WPT
-  reset-no-GCE), WebP still/animated, APNG, stills, unknown formats, blend and
-  canvas helpers, animation budget; palette-less GIF and local-palette/no-global
-  GIF; Brotli empty/uncompressed/bounds/truncated, compressed meta-blocks,
-  window sizes 10-24, large-window headers, metadata meta-blocks, static
-  dictionary words and all 121 dictionary transforms, random malformed inputs;
-  T234 adds a `CodecError.OversizedOutput` display check covering both zlib
-  and Brotli wording; ICC D50 PCS sRGB green mapping.
-- Fixtures are embedded hex or built in tests; no external files are read. The
-  WPT `reset-no-gce.gif` bytes are embedded inline.
+- 145 tests (`145` passing, `0` failed): 108 prior tests preserved (updating the
+  stale `decode_image sniffs_new_containers_and_fails_closed_for_avif_jxl` test
+  to validate malformed containers and dispatch real AVIF/JXL fixtures), plus
+  17 AVIF tests (all passing vs `ffmpeg`/`libsvtav1` RGBA8) and 20 JXL tests
+  (all 20 passing vs `djxl` v0.13.0, including 12 exact lossless fixtures /
+  745/745 WP pixels, 3 VarDCT lossy fixtures, multi-frame animation, and
+  truncation sweeps; plus `mg260_mod` 67,600/67,600 exact verified in Python).
 
 ## Remaining gaps
 
-- AVIF (AV1) and JPEG XL pixel decoding, AVIS/JXL animation decoding, AVIF
-  gain-map extraction, and Exif/ICC extraction from those containers are not
-  implemented; containers are sniffed, box-validated, and fail closed with
-  typed `Unsupported`/`Ok(None)`.
+- **AVIF/AV1:** film grain synthesis is skipped; inter prediction is a
+  simplified MVP (single/compound + 8-tap subpel; no OBMC, warp, wedge,
+  interintra, TMVP, DRL stack, superres upscaler, or 4-context MV CDFs); `pasp`
+  is parsed but not applied; `decode_animation` falls back to
+  `AnimatedImage.still` when no `avis` `moov` track is present.
+- **JPEG XL:** `jxl_read_icc_stream` (Annex C.2 `UnpredictICC`),
+  `--responsive=1` (`RCT 6 + SQ`), custom HF block context maps/dequant
+  matrices/coeff orders, multi-group/multi-pass VarDCT, VarDCT extra channels,
+  EPF, patches/splines/noise, and `JXL_BLEND_MULADD` fail closed with typed
+  `Unsupported` (zero fabricated pixels).
 - PNG 16-bit sample scaling keeps the high byte rather than upstream's
   rounded `v * 255 / 65535` scaling (existing Blood behavior preserved).

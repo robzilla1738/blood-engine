@@ -1,0 +1,2853 @@
+namespace ae.pdf
+
+// Clean-room JBIG2 embedded-PDF stream decoder.
+//
+// Spec: ISO/IEC 14492 (ITU-T T.88) and ISO 32000-1 §7.4.7 (JBIG2Decode).
+// PDF embeds JBIG2 streams without the 13-byte file header and optionally
+// supplies page-0 global segments via /JBIG2Globals.
+//
+// Internal bitmaps follow JBIG2 polarity (0 = white, 1 = black), packed
+// MSB-first per row. `decode_jbig2` inverts in-bounds pixels to match PDF
+// `CCITTFaxDecode` / `DeviceGray` / `ImageMask` default polarity (0 = black,
+// 1 = white) with trailing row padding bits cleared to 0.
+
+priv const JBIG2_MAX_DIM: u64 = 65_536
+priv const JBIG2_MAX_PIXELS: u64 = 64 * 1024 * 1024
+priv const JBIG2_MAX_SEGMENTS: u64 = 4_096
+priv const JBIG2_MAX_REFS: u64 = 4_096
+priv const JBIG2_MAX_SYMBOLS: u64 = 65_536
+priv const JBIG2_MAX_PATTERNS: u64 = 65_536
+priv const JBIG2_MAX_HUFF_LINES: u64 = 1_024
+priv const JBIG2_MAX_INSTANCES: u64 = 1_000_000
+priv const JBIG2_MAX_BITMAP_BYTES: u64 = 8 * 1024 * 1024
+priv const JBIG2_UNKNOWN_LEN: u64 = 0xFFFF_FFFF
+
+// ISO/IEC 14492 Table E.1 (47 states): Qe, NMPS, NLPS, SWITCH.
+priv const JBIG2_QE: [u16; 47] = [
+    0x5601, 0x3401, 0x1801, 0x0AC1, 0x0521, 0x0221, 0x5601, 0x5401,
+    0x4801, 0x3801, 0x3001, 0x2401, 0x1C01, 0x1601, 0x5601, 0x5401,
+    0x5101, 0x4801, 0x3801, 0x3401, 0x3001, 0x2801, 0x2401, 0x2201,
+    0x1C01, 0x1801, 0x1601, 0x1401, 0x1201, 0x1101, 0x0AC1, 0x09C1,
+    0x08A1, 0x0521, 0x0441, 0x02A1, 0x0221, 0x0141, 0x0111, 0x0085,
+    0x0049, 0x0025, 0x0015, 0x0009, 0x0005, 0x0001, 0x5601,
+]
+
+priv const JBIG2_NMPS: [u8; 47] = [
+     1,  2,  3,  4,  5, 38,  7,  8,
+     9, 10, 11, 12, 13, 29, 15, 16,
+    17, 18, 19, 20, 21, 22, 23, 24,
+    25, 26, 27, 28, 29, 30, 31, 32,
+    33, 34, 35, 36, 37, 38, 39, 40,
+    41, 42, 43, 44, 45, 45, 46,
+]
+
+priv const JBIG2_NLPS: [u8; 47] = [
+     1,  6,  9, 12, 29, 33,  6, 14,
+    14, 14, 17, 18, 20, 21, 14, 14,
+    15, 16, 17, 18, 19, 19, 20, 21,
+    22, 23, 24, 25, 26, 27, 28, 29,
+    30, 31, 32, 33, 34, 35, 36, 37,
+    38, 39, 40, 41, 42, 43, 46,
+]
+
+priv const JBIG2_SWITCH: [u8; 47] = [
+    1, 0, 0, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0,
+]
+
+// ── Packed 1-bit MSB-first JBIG2 bitmap (0 = white, 1 = black) ──────────────
+
+priv struct Jbig2Bitmap {
+    width: u64
+    height: u64
+    stride: u64
+    data: Vec<u8>
+}
+
+priv fn jbig2_checked_bitmap_bytes(width: u64, height: u64, cap: u64) -> Result<(u64, u64), PdfError> {
+    if width > JBIG2_MAX_DIM || height > JBIG2_MAX_DIM {
+        return .Err(PdfError.Limit("jbig2 dimensions"))
+    }
+    let pixels = std.u64.checked_mul(width, height) catch {
+        _ => return .Err(PdfError.Limit("jbig2 pixels"))
+    }
+    if pixels > JBIG2_MAX_PIXELS {
+        return .Err(PdfError.Limit("jbig2 pixels"))
+    }
+    let stride = (std.u64.checked_add(width, 7) catch {
+        _ => return .Err(PdfError.Limit("jbig2 stride"))
+    }) / 8
+    let total = std.u64.checked_mul(stride, height) catch {
+        _ => return .Err(PdfError.Limit("jbig2 bitmap"))
+    }
+    if total > cap {
+        return .Err(PdfError.Limit("jbig2 bitmap"))
+    }
+    .Ok((stride, total))
+}
+
+priv fn jbig2_mask_row_tail(mut data: Vec<u8>, width: u64, stride: u64, row: u64) {
+    let rem = width % 8
+    if rem == 0 || stride == 0 {
+        return
+    }
+    let mask = (0xFFu8 << (8 - rem.to_u8())) & 0xFFu8
+    let idx = row * stride + stride - 1
+    data[idx] = data[idx] & mask
+}
+
+priv fn jbig2_bitmap_new(width: u64, height: u64, fill_bit: u8, cap: u64) -> Result<Jbig2Bitmap, PdfError> {
+    let (stride, total) = jbig2_checked_bitmap_bytes(width, height, cap)?
+    let fill_byte: u8 = if fill_bit != 0 { 0xFF } else { 0x00 }
+    let data: Vec<u8> = Vec.filled(total, fill_byte)
+    if fill_bit != 0 && width % 8 != 0 {
+        let y: u64 = 0
+        while y < height {
+            jbig2_mask_row_tail(mut data, width, stride, y)
+            y += 1
+        }
+    }
+    .Ok(Jbig2Bitmap { width, height, stride, data })
+}
+
+priv fn jbig2_bitmap_grow(mut bm: Jbig2Bitmap, new_height: u64, fill_bit: u8, cap: u64) -> Result<(), PdfError> {
+    if new_height <= bm.height {
+        return .Ok(())
+    }
+    let (stride, total) = jbig2_checked_bitmap_bytes(bm.width, new_height, cap)?
+    let fill_byte: u8 = if fill_bit != 0 { 0xFF } else { 0x00 }
+    let old_h = bm.height
+    let add = total - bm.data.len()
+    let i: u64 = 0
+    while i < add {
+        bm.data.push(fill_byte)
+        i += 1
+    }
+    bm.height = new_height
+    bm.stride = stride
+    if fill_bit != 0 && bm.width % 8 != 0 {
+        let y = old_h
+        while y < new_height {
+            jbig2_mask_row_tail(mut bm.data, bm.width, stride, y)
+            y += 1
+        }
+    }
+    .Ok(())
+}
+
+priv fn jbig2_bitmap_get(bm: Jbig2Bitmap, x: i64, y: i64) -> u8 {
+    if x < 0 || y < 0 {
+        return 0
+    }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    if xu >= bm.width || yu >= bm.height {
+        return 0
+    }
+    let idx = yu * bm.stride + (xu / 8)
+    let shift = 7 - (xu % 8).to_u8()
+    (bm.data[idx] >> shift) & 1
+}
+
+priv fn jbig2_bitmap_set(mut bm: Jbig2Bitmap, x: u64, y: u64, val: u8) {
+    if x >= bm.width || y >= bm.height {
+        return
+    }
+    let idx = y * bm.stride + (x / 8)
+    let mask = 1u8 << (7 - (x % 8).to_u8())
+    if (val & 1) != 0 {
+        bm.data[idx] = bm.data[idx] | mask
+    } else {
+        bm.data[idx] = bm.data[idx] & ~mask
+    }
+}
+
+priv fn jbig2_bitmap_copy_row(mut bm: Jbig2Bitmap, dst_y: u64, src_y: u64) {
+    if dst_y >= bm.height || src_y >= bm.height || bm.stride == 0 {
+        return
+    }
+    let dst_base = dst_y * bm.stride
+    let src_base = src_y * bm.stride
+    let i: u64 = 0
+    while i < bm.stride {
+        bm.data[dst_base + i] = bm.data[src_base + i]
+        i += 1
+    }
+}
+
+priv fn jbig2_bitmap_slice(src: Jbig2Bitmap, sx: u64, sy: u64, sw: u64, sh: u64) -> Result<Jbig2Bitmap, PdfError> {
+    let dst = jbig2_bitmap_new(sw, sh, 0, JBIG2_MAX_BITMAP_BYTES)?
+    let y: u64 = 0
+    while y < sh {
+        let src_y = sy + y
+        if src_y < src.height {
+            let x: u64 = 0
+            while x < sw {
+                let src_x = sx + x
+                if src_x < src.width {
+                    let v = jbig2_bitmap_get(src, src_x.to_i64(), src_y.to_i64())
+                    if v != 0 {
+                        jbig2_bitmap_set(mut dst, x, y, 1)
+                    }
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+    .Ok(dst)
+}
+
+// Combination operators (ISO/IEC 14492 §7.4.1): 0=OR, 1=AND, 2=XOR, 3=XNOR, 4=REPLACE.
+priv fn jbig2_combine_bit(dst: u8, src: u8, op: u8) -> u8 {
+    match op {
+        0 => dst | src
+        1 => dst & src
+        2 => dst ^ src
+        3 => (dst ^ src) ^ 1
+        _ => src
+    }
+}
+
+priv fn jbig2_bitmap_composite(mut dst: Jbig2Bitmap, src: Jbig2Bitmap, dx: i64, dy: i64, op: u8) {
+    let y: u64 = 0
+    while y < src.height {
+        let ty = dy + y.to_i64()
+        if ty >= 0 && ty.to_u64() < dst.height {
+            let tyu = ty.to_u64()
+            let x: u64 = 0
+            while x < src.width {
+                let tx = dx + x.to_i64()
+                if tx >= 0 && tx.to_u64() < dst.width {
+                    let txu = tx.to_u64()
+                    let sbit = jbig2_bitmap_get(src, x.to_i64(), y.to_i64())
+                    let dbit = jbig2_bitmap_get(dst, tx, ty)
+                    let out = jbig2_combine_bit(dbit, sbit, op)
+                    jbig2_bitmap_set(mut dst, txu, tyu, out)
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+priv fn jbig2_bitmap_to_pdf(bm: Jbig2Bitmap, max_out: u64) -> Result<Vec<u8>, PdfError> {
+    let (stride, total) = jbig2_checked_bitmap_bytes(bm.width, bm.height, max_out)?
+    let out: Vec<u8> = Vec.filled(total, 0)
+    let rem = bm.width % 8
+    let tail_mask: u8 = if rem == 0 {
+        0xFFu8
+    } else {
+        (0xFFu8 << (8 - rem.to_u8())) & 0xFFu8
+    }
+    let y: u64 = 0
+    while y < bm.height {
+        let base = y * stride
+        let i: u64 = 0
+        while i < stride {
+            let inv = bm.data[base + i] ^ 0xFFu8
+            out[base + i] = if i + 1 == stride { inv & tail_mask } else { inv }
+            i += 1
+        }
+        y += 1
+    }
+    .Ok(out)
+}
+
+// ── Bounds-checked MSB-first byte/bit reader ────────────────────────────────
+
+@derive(Copy)
+priv struct Jbig2Bits {
+    byte_pos: u64
+    bit_off: u8
+    end: u64
+}
+
+priv fn jbig2_bits_new(start: u64, end: u64) -> Jbig2Bits {
+    Jbig2Bits { byte_pos: start, bit_off: 0, end }
+}
+
+priv fn Jbig2Bits.align_byte(mut r: Jbig2Bits) {
+    if r.bit_off != 0 {
+        r.byte_pos += 1
+        r.bit_off = 0
+    }
+}
+
+priv fn Jbig2Bits.read_bit(mut r: Jbig2Bits, data: [u8]) -> Result<u64, PdfError> {
+    if r.byte_pos >= r.end || r.byte_pos >= data.len() {
+        return .Err(PdfError.Truncated("jbig2"))
+    }
+    let byte = data[r.byte_pos]
+    let shift = 7 - r.bit_off
+    let bit = ((byte >> shift) & 1).to_u64()
+    r.bit_off += 1
+    if r.bit_off == 8 {
+        r.bit_off = 0
+        r.byte_pos += 1
+    }
+    .Ok(bit)
+}
+
+priv fn Jbig2Bits.read_bits(mut r: Jbig2Bits, data: [u8], count: u64) -> Result<u64, PdfError> {
+    if count > 64 {
+        return .Err(PdfError.Invalid("jbig2 bit width"))
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let bit = r.read_bit(data)?
+        value = (value << 1) | bit
+        i += 1
+    }
+    .Ok(value)
+}
+
+priv fn Jbig2Bits.read_u8(mut r: Jbig2Bits, data: [u8]) -> Result<u8, PdfError> {
+    r.align_byte()
+    if r.byte_pos >= r.end || r.byte_pos >= data.len() {
+        return .Err(PdfError.Truncated("jbig2"))
+    }
+    let v = data[r.byte_pos]
+    r.byte_pos += 1
+    .Ok(v)
+}
+
+priv fn Jbig2Bits.read_i8(mut r: Jbig2Bits, data: [u8]) -> Result<i64, PdfError> {
+    let b = r.read_u8(data)?.to_i64()
+    if b >= 128 { .Ok(b - 256) } else { .Ok(b) }
+}
+
+priv fn Jbig2Bits.read_u16_be(mut r: Jbig2Bits, data: [u8]) -> Result<u64, PdfError> {
+    let b0 = r.read_u8(data)?.to_u64()
+    let b1 = r.read_u8(data)?.to_u64()
+    .Ok((b0 << 8) | b1)
+}
+
+priv fn Jbig2Bits.read_u32_be(mut r: Jbig2Bits, data: [u8]) -> Result<u64, PdfError> {
+    let b0 = r.read_u8(data)?.to_u64()
+    let b1 = r.read_u8(data)?.to_u64()
+    let b2 = r.read_u8(data)?.to_u64()
+    let b3 = r.read_u8(data)?.to_u64()
+    .Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+priv fn Jbig2Bits.read_i32_be(mut r: Jbig2Bits, data: [u8]) -> Result<i64, PdfError> {
+    let u = r.read_u32_be(data)?
+    if u >= 0x8000_0000 {
+        .Ok(u.to_i64() - 0x1_0000_0000)
+    } else {
+        .Ok(u.to_i64())
+    }
+}
+
+priv fn jbig2_sign_extend_5(v: u64) -> i64 {
+    let masked = v & 0x1F
+    if masked >= 16 { masked.to_i64() - 32 } else { masked.to_i64() }
+}
+
+priv fn jbig2_ceil_log2(n: u64) -> u64 {
+    if n <= 1 {
+        return 0
+    }
+    let bits: u64 = 0
+    let v = n - 1
+    while v > 0 {
+        bits += 1
+        v = v >> 1
+    }
+    bits
+}
+
+priv fn jbig2_div_floor_2(v: i64) -> i64 {
+    if v >= 0 { v / 2 } else { (v - 1) / 2 }
+}
+
+priv fn jbig2_shr_8(v: i64) -> i64 {
+    if v >= 0 { v / 256 } else { (v - 255) / 256 }
+}
+
+// ── MQ Arithmetic Decoder (ISO/IEC 14492 Annex E) ───────────────────────────
+
+@derive(Copy)
+priv struct Jbig2Arith {
+    a: u32
+    c: u32
+    ct: u32
+    bp: u64
+    end: u64
+    b: u8
+}
+
+priv fn jbig2_arith_new(data: [u8], start: u64, end: u64) -> Jbig2Arith {
+    let clamped_end = if end > data.len() { data.len() } else { end }
+    let b: u8 = if start < clamped_end { data[start] } else { 0xFF }
+    let dec = Jbig2Arith {
+        a: 0x8000,
+        c: b.to_u32() << 16,
+        ct: 0,
+        bp: start,
+        end: clamped_end,
+        b,
+    }
+    dec.bytein(data)
+    dec.c = dec.c << 7
+    dec.ct = if dec.ct >= 7 { dec.ct - 7 } else { 0 }
+    dec.a = 0x8000
+    dec
+}
+
+priv fn Jbig2Arith.bytein(mut dec: Jbig2Arith, data: [u8]) {
+    let b1: u8 = if dec.bp + 1 < dec.end { data[dec.bp + 1] } else { 0xFF }
+    if dec.b == 0xFF {
+        if b1 > 0x8F {
+            dec.ct = 8
+        } else {
+            dec.bp += 1
+            dec.b = b1
+            dec.c = dec.c.wrapping_add(dec.b.to_u32() << 9)
+            dec.ct = 7
+        }
+    } else {
+        dec.bp += 1
+        if dec.bp >= dec.end {
+            // Treat segment end as an implicit 0xFF 0xAC marker.
+            dec.b = 0xFF
+            dec.c = dec.c.wrapping_add(0xFF00)
+            dec.ct = 8
+        } else {
+            dec.b = b1
+            dec.c = dec.c.wrapping_add(dec.b.to_u32() << 8)
+            dec.ct = 8
+        }
+    }
+}
+
+priv fn Jbig2Arith.renormd(mut dec: Jbig2Arith, data: [u8]) {
+    while true {
+        if dec.ct == 0 {
+            dec.bytein(data)
+        }
+        dec.a = (dec.a << 1) & 0xFFFF
+        dec.c = dec.c << 1
+        dec.ct -= 1
+        if (dec.a & 0x8000) != 0 {
+            break
+        }
+    }
+}
+
+priv fn jbig2_arith_decode_bit(mut dec: Jbig2Arith, data: [u8], mut ctx: Vec<u8>, idx: u64) -> u8 {
+    let entry = ctx[idx]
+    let st = (entry & 0x7F).to_u64()
+    let safe_st = if st < 47 { st } else { 46 }
+    let mps = entry >> 7
+    let qe = JBIG2_QE[safe_st].to_u32()
+    dec.a = dec.a - qe
+    let c_high = dec.c >> 16
+    if c_high < qe {
+        let d: u8 = if dec.a < qe {
+            ctx[idx] = (mps << 7) | JBIG2_NMPS[safe_st]
+            mps
+        } else {
+            let sw = JBIG2_SWITCH[safe_st]
+            ctx[idx] = ((mps ^ sw) << 7) | JBIG2_NLPS[safe_st]
+            mps ^ 1
+        }
+        dec.a = qe
+        dec.renormd(data)
+        return d
+    }
+    dec.c = dec.c.wrapping_sub(qe << 16)
+    if (dec.a & 0x8000) == 0 {
+        let d: u8 = if dec.a < qe {
+            let sw = JBIG2_SWITCH[safe_st]
+            ctx[idx] = ((mps ^ sw) << 7) | JBIG2_NLPS[safe_st]
+            mps ^ 1
+        } else {
+            ctx[idx] = (mps << 7) | JBIG2_NMPS[safe_st]
+            mps
+        }
+        dec.renormd(data)
+        return d
+    }
+    mps
+}
+
+// ── Arithmetic integer decoders (ISO/IEC 14492 Annex A) ─────────────────────
+
+priv struct Jbig2IntCtxs {
+    iadh: Vec<u8>
+    iadw: Vec<u8>
+    iaex: Vec<u8>
+    iaai: Vec<u8>
+    iadt: Vec<u8>
+    iafs: Vec<u8>
+    iads: Vec<u8>
+    iait: Vec<u8>
+    iari: Vec<u8>
+    iardw: Vec<u8>
+    iardh: Vec<u8>
+    iardx: Vec<u8>
+    iardy: Vec<u8>
+}
+
+priv fn jbig2_int_ctxs_new() -> Jbig2IntCtxs {
+    Jbig2IntCtxs {
+        iadh: Vec.filled(512, 0),
+        iadw: Vec.filled(512, 0),
+        iaex: Vec.filled(512, 0),
+        iaai: Vec.filled(512, 0),
+        iadt: Vec.filled(512, 0),
+        iafs: Vec.filled(512, 0),
+        iads: Vec.filled(512, 0),
+        iait: Vec.filled(512, 0),
+        iari: Vec.filled(512, 0),
+        iardw: Vec.filled(512, 0),
+        iardh: Vec.filled(512, 0),
+        iardx: Vec.filled(512, 0),
+        iardy: Vec.filled(512, 0),
+    }
+}
+
+priv fn jbig2_ia_step(mut dec: Jbig2Arith, data: [u8], mut ctx: Vec<u8>, mut prev: u64) -> u64 {
+    let d = jbig2_arith_decode_bit(mut dec, data, mut ctx, prev).to_u64()
+    if prev < 256 {
+        prev = (prev << 1) | d
+    } else {
+        prev = (((prev << 1) | d) & 511) | 256
+    }
+    d
+}
+
+// Returns .None for OOB (S == 1 && V == 0).
+priv fn jbig2_ia_decode(mut dec: Jbig2Arith, data: [u8], mut ctx: Vec<u8>) -> Option<i64> {
+    let prev: u64 = 1
+    let sign = jbig2_ia_step(mut dec, data, mut ctx, mut prev)
+    let nbits: u64 = 0
+    let offset: u64 = 0
+    if jbig2_ia_step(mut dec, data, mut ctx, mut prev) == 0 {
+        nbits = 2
+        offset = 0
+    } else if jbig2_ia_step(mut dec, data, mut ctx, mut prev) == 0 {
+        nbits = 4
+        offset = 4
+    } else if jbig2_ia_step(mut dec, data, mut ctx, mut prev) == 0 {
+        nbits = 6
+        offset = 20
+    } else if jbig2_ia_step(mut dec, data, mut ctx, mut prev) == 0 {
+        nbits = 8
+        offset = 84
+    } else if jbig2_ia_step(mut dec, data, mut ctx, mut prev) == 0 {
+        nbits = 12
+        offset = 340
+    } else {
+        nbits = 32
+        offset = 4436
+    }
+    let raw: u64 = 0
+    let i: u64 = 0
+    while i < nbits {
+        raw = (raw << 1) | jbig2_ia_step(mut dec, data, mut ctx, mut prev)
+        i += 1
+    }
+    let magnitude = raw + offset
+    if sign == 1 && magnitude == 0 {
+        return .None
+    }
+    if sign == 1 {
+        return .Some(-magnitude.to_i64())
+    }
+    .Some(magnitude.to_i64())
+}
+
+priv fn jbig2_iaid_decode(mut dec: Jbig2Arith, data: [u8], mut ctx: Vec<u8>, code_len: u64) -> u64 {
+    let prev: u64 = 1
+    let i: u64 = 0
+    while i < code_len {
+        let d = jbig2_arith_decode_bit(mut dec, data, mut ctx, prev).to_u64()
+        prev = (prev << 1) | d
+        i += 1
+    }
+    prev - (1u64 << code_len)
+}
+
+// ── Huffman Tables (ISO/IEC 14492 Annex B, Tables B.1–B.15 & Custom) ────────
+
+@derive(Copy)
+priv struct Jbig2HuffLine {
+    pref_len: u8
+    range_len: u8
+    range_low: i64
+    is_lower: bool
+    is_oob: bool
+    code: u32
+}
+
+priv struct Jbig2HuffTable {
+    lines: Vec<Jbig2HuffLine>
+    max_len: u8
+}
+
+priv fn jbig2_huff_line(pref_len: u8, range_len: u8, range_low: i64, is_lower: bool, is_oob: bool) -> Jbig2HuffLine {
+    Jbig2HuffLine { pref_len, range_len, range_low, is_lower, is_oob, code: 0 }
+}
+
+// ISO/IEC 14492 Annex B.3 canonical prefix code assignment.
+priv fn jbig2_build_huff_table(lines: Vec<Jbig2HuffLine>) -> Result<Jbig2HuffTable, PdfError> {
+    if lines.len() > JBIG2_MAX_HUFF_LINES {
+        return .Err(PdfError.Limit("jbig2 huffman table"))
+    }
+    let len_max: u8 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let p = lines[i].pref_len
+        if p > 32 {
+            return .Err(PdfError.Invalid("jbig2 huffman preflen"))
+        }
+        if p > len_max {
+            len_max = p
+        }
+        i += 1
+    }
+    let bl_count: Vec<u64> = Vec.filled(len_max.to_u64() + 1, 0)
+    i = 0
+    while i < lines.len() {
+        let p = lines[i].pref_len.to_u64()
+        if p > 0 {
+            bl_count[p] = bl_count[p] + 1
+        }
+        i += 1
+    }
+    let first_code: Vec<u64> = Vec.filled(len_max.to_u64() + 1, 0)
+    let cur_code: u64 = 0
+    let cur_len: u64 = 1
+    while cur_len <= len_max.to_u64() {
+        let count_prev = bl_count[cur_len - 1]
+        cur_code = (cur_code + count_prev) << 1
+        if cur_code + bl_count[cur_len] > (1u64 << cur_len) {
+            return .Err(PdfError.Invalid("jbig2 huffman oversubscribed"))
+        }
+        first_code[cur_len] = cur_code
+        cur_len += 1
+    }
+    let out: Vec<Jbig2HuffLine> = []
+    i = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.pref_len > 0 {
+            let p = line.pref_len.to_u64()
+            line.code = first_code[p].to_u32()
+            first_code[p] = first_code[p] + 1
+        }
+        out.push(line)
+        i += 1
+    }
+    .Ok(Jbig2HuffTable { lines: out, max_len: len_max })
+}
+
+priv fn jbig2_huff_decode(table: Jbig2HuffTable, mut bits: Jbig2Bits, data: [u8]) -> Result<Option<i64>, PdfError> {
+    if table.max_len == 0 {
+        return .Err(PdfError.Invalid("jbig2 huffman empty"))
+    }
+    let code: u64 = 0
+    let len: u8 = 0
+    while len < table.max_len {
+        let bit = bits.read_bit(data)?
+        code = (code << 1) | bit
+        len += 1
+        let i: u64 = 0
+        while i < table.lines.len() {
+            let line = table.lines[i]
+            if line.pref_len == len && line.code.to_u64() == code {
+                if line.is_oob {
+                    return .Ok(.None)
+                }
+                let extra = bits.read_bits(data, line.range_len.to_u64())?
+                let val = if line.is_lower {
+                    line.range_low - extra.to_i64()
+                } else {
+                    line.range_low + extra.to_i64()
+                }
+                return .Ok(.Some(val))
+            }
+            i += 1
+        }
+    }
+    .Err(PdfError.Invalid("jbig2 huffman code"))
+}
+
+priv fn jbig2_std_huff_table(id: u64) -> Result<Jbig2HuffTable, PdfError> {
+    let lines: Vec<Jbig2HuffLine> = []
+    match id {
+        1 => {
+            lines.push(jbig2_huff_line(1, 4, 0, false, false))
+            lines.push(jbig2_huff_line(2, 8, 16, false, false))
+            lines.push(jbig2_huff_line(3, 16, 272, false, false))
+            lines.push(jbig2_huff_line(3, 32, 65808, false, false))
+        }
+        2 => {
+            lines.push(jbig2_huff_line(1, 0, 0, false, false))
+            lines.push(jbig2_huff_line(2, 0, 1, false, false))
+            lines.push(jbig2_huff_line(3, 0, 2, false, false))
+            lines.push(jbig2_huff_line(4, 3, 3, false, false))
+            lines.push(jbig2_huff_line(5, 6, 11, false, false))
+            lines.push(jbig2_huff_line(6, 32, 75, false, false))
+            lines.push(jbig2_huff_line(6, 0, 0, false, true))
+        }
+        3 => {
+            lines.push(jbig2_huff_line(8, 8, -256, false, false))
+            lines.push(jbig2_huff_line(1, 0, 0, false, false))
+            lines.push(jbig2_huff_line(2, 0, 1, false, false))
+            lines.push(jbig2_huff_line(3, 0, 2, false, false))
+            lines.push(jbig2_huff_line(4, 3, 3, false, false))
+            lines.push(jbig2_huff_line(5, 6, 11, false, false))
+            lines.push(jbig2_huff_line(8, 32, -257, true, false))
+            lines.push(jbig2_huff_line(7, 32, 75, false, false))
+            lines.push(jbig2_huff_line(6, 0, 0, false, true))
+        }
+        4 => {
+            lines.push(jbig2_huff_line(1, 0, 1, false, false))
+            lines.push(jbig2_huff_line(2, 0, 2, false, false))
+            lines.push(jbig2_huff_line(3, 0, 3, false, false))
+            lines.push(jbig2_huff_line(4, 3, 4, false, false))
+            lines.push(jbig2_huff_line(5, 6, 12, false, false))
+            lines.push(jbig2_huff_line(5, 32, 76, false, false))
+        }
+        5 => {
+            lines.push(jbig2_huff_line(7, 8, -255, false, false))
+            lines.push(jbig2_huff_line(1, 0, 1, false, false))
+            lines.push(jbig2_huff_line(2, 0, 2, false, false))
+            lines.push(jbig2_huff_line(3, 0, 3, false, false))
+            lines.push(jbig2_huff_line(4, 3, 4, false, false))
+            lines.push(jbig2_huff_line(5, 6, 12, false, false))
+            lines.push(jbig2_huff_line(7, 32, -256, true, false))
+            lines.push(jbig2_huff_line(6, 32, 76, false, false))
+        }
+        6 => {
+            lines.push(jbig2_huff_line(5, 10, -2048, false, false))
+            lines.push(jbig2_huff_line(4, 9, -1024, false, false))
+            lines.push(jbig2_huff_line(4, 8, -512, false, false))
+            lines.push(jbig2_huff_line(4, 7, -256, false, false))
+            lines.push(jbig2_huff_line(5, 6, -128, false, false))
+            lines.push(jbig2_huff_line(5, 5, -64, false, false))
+            lines.push(jbig2_huff_line(4, 5, -32, false, false))
+            lines.push(jbig2_huff_line(2, 7, 0, false, false))
+            lines.push(jbig2_huff_line(3, 7, 128, false, false))
+            lines.push(jbig2_huff_line(3, 8, 256, false, false))
+            lines.push(jbig2_huff_line(4, 9, 512, false, false))
+            lines.push(jbig2_huff_line(4, 10, 1024, false, false))
+            lines.push(jbig2_huff_line(6, 32, -2049, true, false))
+            lines.push(jbig2_huff_line(6, 32, 2048, false, false))
+        }
+        7 => {
+            lines.push(jbig2_huff_line(4, 9, -1024, false, false))
+            lines.push(jbig2_huff_line(3, 8, -512, false, false))
+            lines.push(jbig2_huff_line(4, 7, -256, false, false))
+            lines.push(jbig2_huff_line(5, 6, -128, false, false))
+            lines.push(jbig2_huff_line(5, 5, -64, false, false))
+            lines.push(jbig2_huff_line(4, 5, -32, false, false))
+            lines.push(jbig2_huff_line(4, 5, 0, false, false))
+            lines.push(jbig2_huff_line(5, 5, 32, false, false))
+            lines.push(jbig2_huff_line(5, 6, 64, false, false))
+            lines.push(jbig2_huff_line(4, 7, 128, false, false))
+            lines.push(jbig2_huff_line(3, 8, 256, false, false))
+            lines.push(jbig2_huff_line(3, 9, 512, false, false))
+            lines.push(jbig2_huff_line(3, 10, 1024, false, false))
+            lines.push(jbig2_huff_line(5, 32, -1025, true, false))
+            lines.push(jbig2_huff_line(5, 32, 2048, false, false))
+        }
+        8 => {
+            lines.push(jbig2_huff_line(8, 3, -15, false, false))
+            lines.push(jbig2_huff_line(9, 1, -7, false, false))
+            lines.push(jbig2_huff_line(8, 1, -5, false, false))
+            lines.push(jbig2_huff_line(9, 0, -3, false, false))
+            lines.push(jbig2_huff_line(7, 0, -2, false, false))
+            lines.push(jbig2_huff_line(4, 0, -1, false, false))
+            lines.push(jbig2_huff_line(2, 1, 0, false, false))
+            lines.push(jbig2_huff_line(5, 0, 2, false, false))
+            lines.push(jbig2_huff_line(6, 0, 3, false, false))
+            lines.push(jbig2_huff_line(3, 4, 4, false, false))
+            lines.push(jbig2_huff_line(6, 1, 20, false, false))
+            lines.push(jbig2_huff_line(4, 4, 22, false, false))
+            lines.push(jbig2_huff_line(4, 5, 38, false, false))
+            lines.push(jbig2_huff_line(5, 6, 70, false, false))
+            lines.push(jbig2_huff_line(5, 7, 134, false, false))
+            lines.push(jbig2_huff_line(6, 7, 262, false, false))
+            lines.push(jbig2_huff_line(7, 8, 390, false, false))
+            lines.push(jbig2_huff_line(6, 10, 646, false, false))
+            lines.push(jbig2_huff_line(9, 32, -16, true, false))
+            lines.push(jbig2_huff_line(9, 32, 1670, false, false))
+            lines.push(jbig2_huff_line(2, 0, 0, false, true))
+        }
+        9 => {
+            lines.push(jbig2_huff_line(8, 4, -31, false, false))
+            lines.push(jbig2_huff_line(9, 2, -15, false, false))
+            lines.push(jbig2_huff_line(8, 2, -11, false, false))
+            lines.push(jbig2_huff_line(9, 1, -7, false, false))
+            lines.push(jbig2_huff_line(7, 1, -5, false, false))
+            lines.push(jbig2_huff_line(4, 1, -3, false, false))
+            lines.push(jbig2_huff_line(3, 1, -1, false, false))
+            lines.push(jbig2_huff_line(3, 1, 1, false, false))
+            lines.push(jbig2_huff_line(5, 1, 3, false, false))
+            lines.push(jbig2_huff_line(6, 1, 5, false, false))
+            lines.push(jbig2_huff_line(3, 5, 7, false, false))
+            lines.push(jbig2_huff_line(6, 2, 39, false, false))
+            lines.push(jbig2_huff_line(4, 5, 43, false, false))
+            lines.push(jbig2_huff_line(4, 6, 75, false, false))
+            lines.push(jbig2_huff_line(5, 7, 139, false, false))
+            lines.push(jbig2_huff_line(5, 8, 267, false, false))
+            lines.push(jbig2_huff_line(6, 8, 523, false, false))
+            lines.push(jbig2_huff_line(7, 9, 779, false, false))
+            lines.push(jbig2_huff_line(6, 11, 1291, false, false))
+            lines.push(jbig2_huff_line(9, 32, -32, true, false))
+            lines.push(jbig2_huff_line(9, 32, 3339, false, false))
+            lines.push(jbig2_huff_line(2, 0, 0, false, true))
+        }
+        10 => {
+            lines.push(jbig2_huff_line(7, 4, -21, false, false))
+            lines.push(jbig2_huff_line(8, 0, -5, false, false))
+            lines.push(jbig2_huff_line(7, 0, -4, false, false))
+            lines.push(jbig2_huff_line(5, 0, -3, false, false))
+            lines.push(jbig2_huff_line(2, 2, -2, false, false))
+            lines.push(jbig2_huff_line(5, 0, 2, false, false))
+            lines.push(jbig2_huff_line(6, 0, 3, false, false))
+            lines.push(jbig2_huff_line(7, 0, 4, false, false))
+            lines.push(jbig2_huff_line(8, 0, 5, false, false))
+            lines.push(jbig2_huff_line(2, 6, 6, false, false))
+            lines.push(jbig2_huff_line(5, 5, 70, false, false))
+            lines.push(jbig2_huff_line(6, 5, 102, false, false))
+            lines.push(jbig2_huff_line(6, 6, 134, false, false))
+            lines.push(jbig2_huff_line(6, 7, 198, false, false))
+            lines.push(jbig2_huff_line(6, 8, 326, false, false))
+            lines.push(jbig2_huff_line(6, 9, 582, false, false))
+            lines.push(jbig2_huff_line(6, 10, 1094, false, false))
+            lines.push(jbig2_huff_line(7, 11, 2118, false, false))
+            lines.push(jbig2_huff_line(8, 32, -22, true, false))
+            lines.push(jbig2_huff_line(8, 32, 4166, false, false))
+            lines.push(jbig2_huff_line(2, 0, 0, false, true))
+        }
+        11 => {
+            lines.push(jbig2_huff_line(1, 0, 1, false, false))
+            lines.push(jbig2_huff_line(2, 1, 2, false, false))
+            lines.push(jbig2_huff_line(4, 0, 4, false, false))
+            lines.push(jbig2_huff_line(4, 1, 5, false, false))
+            lines.push(jbig2_huff_line(5, 1, 7, false, false))
+            lines.push(jbig2_huff_line(5, 2, 9, false, false))
+            lines.push(jbig2_huff_line(6, 2, 13, false, false))
+            lines.push(jbig2_huff_line(7, 2, 17, false, false))
+            lines.push(jbig2_huff_line(7, 3, 21, false, false))
+            lines.push(jbig2_huff_line(7, 4, 29, false, false))
+            lines.push(jbig2_huff_line(7, 5, 45, false, false))
+            lines.push(jbig2_huff_line(7, 6, 77, false, false))
+            lines.push(jbig2_huff_line(0, 32, 0, true, false))
+            lines.push(jbig2_huff_line(7, 32, 141, false, false))
+        }
+        12 => {
+            lines.push(jbig2_huff_line(1, 0, 1, false, false))
+            lines.push(jbig2_huff_line(2, 0, 2, false, false))
+            lines.push(jbig2_huff_line(3, 1, 3, false, false))
+            lines.push(jbig2_huff_line(5, 0, 5, false, false))
+            lines.push(jbig2_huff_line(5, 1, 6, false, false))
+            lines.push(jbig2_huff_line(6, 1, 8, false, false))
+            lines.push(jbig2_huff_line(7, 0, 10, false, false))
+            lines.push(jbig2_huff_line(7, 1, 11, false, false))
+            lines.push(jbig2_huff_line(7, 2, 13, false, false))
+            lines.push(jbig2_huff_line(7, 3, 17, false, false))
+            lines.push(jbig2_huff_line(7, 4, 25, false, false))
+            lines.push(jbig2_huff_line(8, 5, 41, false, false))
+            lines.push(jbig2_huff_line(8, 32, 73, false, false))
+        }
+        13 => {
+            lines.push(jbig2_huff_line(1, 0, 1, false, false))
+            lines.push(jbig2_huff_line(3, 0, 2, false, false))
+            lines.push(jbig2_huff_line(4, 0, 3, false, false))
+            lines.push(jbig2_huff_line(5, 0, 4, false, false))
+            lines.push(jbig2_huff_line(4, 1, 5, false, false))
+            lines.push(jbig2_huff_line(3, 3, 7, false, false))
+            lines.push(jbig2_huff_line(6, 1, 15, false, false))
+            lines.push(jbig2_huff_line(6, 2, 17, false, false))
+            lines.push(jbig2_huff_line(6, 3, 21, false, false))
+            lines.push(jbig2_huff_line(6, 4, 29, false, false))
+            lines.push(jbig2_huff_line(6, 5, 45, false, false))
+            lines.push(jbig2_huff_line(7, 6, 77, false, false))
+            lines.push(jbig2_huff_line(0, 32, 0, true, false))
+            lines.push(jbig2_huff_line(7, 32, 141, false, false))
+        }
+        14 => {
+            lines.push(jbig2_huff_line(3, 0, -2, false, false))
+            lines.push(jbig2_huff_line(3, 0, -1, false, false))
+            lines.push(jbig2_huff_line(1, 0, 0, false, false))
+            lines.push(jbig2_huff_line(3, 0, 1, false, false))
+            lines.push(jbig2_huff_line(3, 0, 2, false, false))
+            lines.push(jbig2_huff_line(0, 32, -3, true, false))
+            lines.push(jbig2_huff_line(0, 32, 3, false, false))
+        }
+        15 => {
+            lines.push(jbig2_huff_line(7, 4, -24, false, false))
+            lines.push(jbig2_huff_line(6, 2, -8, false, false))
+            lines.push(jbig2_huff_line(5, 1, -4, false, false))
+            lines.push(jbig2_huff_line(4, 0, -2, false, false))
+            lines.push(jbig2_huff_line(3, 0, -1, false, false))
+            lines.push(jbig2_huff_line(1, 0, 0, false, false))
+            lines.push(jbig2_huff_line(3, 0, 1, false, false))
+            lines.push(jbig2_huff_line(4, 0, 2, false, false))
+            lines.push(jbig2_huff_line(5, 1, 3, false, false))
+            lines.push(jbig2_huff_line(6, 2, 5, false, false))
+            lines.push(jbig2_huff_line(7, 4, 9, false, false))
+            lines.push(jbig2_huff_line(7, 32, -25, true, false))
+            lines.push(jbig2_huff_line(7, 32, 25, false, false))
+        }
+        _ => return .Err(PdfError.Invalid("jbig2 std huffman table")),
+    }
+    jbig2_build_huff_table(lines)
+}
+
+// Segment type 53 (ISO/IEC 14492 Annex B.2 / §7.4.13).
+priv fn jbig2_parse_custom_huff_table(data: [u8], start: u64, end: u64) -> Result<Jbig2HuffTable, PdfError> {
+    let bits = jbig2_bits_new(start, end)
+    let flags = bits.read_u8(data)?
+    let ht_oob = (flags & 1) != 0
+    let ht_ps = ((flags >> 1) & 7).to_u64() + 1
+    let ht_rs = ((flags >> 4) & 7).to_u64() + 1
+    let ht_low = bits.read_i32_be(data)?
+    let ht_high = bits.read_i32_be(data)?
+    let lines: Vec<Jbig2HuffLine> = []
+    let curr_temp = ht_low
+    while curr_temp < ht_high {
+        if lines.len() >= JBIG2_MAX_HUFF_LINES {
+            return .Err(PdfError.Limit("jbig2 huffman table"))
+        }
+        let pref_len = bits.read_bits(data, ht_ps)?
+        let range_len = bits.read_bits(data, ht_rs)?
+        if pref_len > 32 || range_len > 32 {
+            return .Err(PdfError.Invalid("jbig2 huffman range"))
+        }
+        lines.push(jbig2_huff_line(pref_len.to_u8(), range_len.to_u8(), curr_temp, false, false))
+        let step: i64 = if range_len >= 32 { 0x1_0000_0000 } else { (1u64 << range_len).to_i64() }
+        curr_temp += step
+    }
+    let low_pref = bits.read_bits(data, ht_ps)?
+    if low_pref > 32 {
+        return .Err(PdfError.Invalid("jbig2 huffman preflen"))
+    }
+    lines.push(jbig2_huff_line(low_pref.to_u8(), 32, ht_low - 1, true, false))
+    let high_pref = bits.read_bits(data, ht_ps)?
+    if high_pref > 32 {
+        return .Err(PdfError.Invalid("jbig2 huffman preflen"))
+    }
+    lines.push(jbig2_huff_line(high_pref.to_u8(), 32, ht_high, false, false))
+    if ht_oob {
+        let oob_pref = bits.read_bits(data, ht_ps)?
+        if oob_pref > 32 {
+            return .Err(PdfError.Invalid("jbig2 huffman preflen"))
+        }
+        lines.push(jbig2_huff_line(oob_pref.to_u8(), 0, 0, false, true))
+    }
+    jbig2_build_huff_table(lines)
+}
+
+// ── Generic region decoder (MMR/T.6 and MQ arithmetic, §6.2) ────────────────
+
+priv fn jbig2_gb_ctx_size(template: u8) -> u64 {
+    match template {
+        0 => 65_536
+        1 => 8_192
+        _ => 1_024
+    }
+}
+
+priv fn jbig2_decode_generic_mmr(
+    data: [u8],
+    start: u64,
+    end: u64,
+    width: u64,
+    height: u64,
+) -> Result<(Jbig2Bitmap, u64), PdfError> {
+    let bm = jbig2_bitmap_new(width, height, 0, JBIG2_MAX_BITMAP_BYTES)?
+    if width == 0 || height == 0 {
+        return .Ok((bm, start))
+    }
+    let clamped_end = if end > data.len() { data.len() } else { end }
+    let sub = data[start..clamped_end]
+    let bits = FaxBits { pos: 0 }
+    let prev_row: Vec<u8> = Vec.filled(width, 1)
+    let y: u64 = 0
+    while y < height {
+        let ref_runs = ccitt_row_runs(prev_row, width)
+        let row = ccitt_decode_2d_row(mut bits, sub, width, ref_runs)?
+        let x: u64 = 0
+        while x < width {
+            // ccitt_decode_2d_row uses 1 = white, 0 = black; JBIG2 uses 1 = black.
+            if row[x] == 0 {
+                jbig2_bitmap_set(mut bm, x, y, 1)
+            }
+            x += 1
+        }
+        prev_row = row
+        y += 1
+    }
+    // Consume optional 24-bit EOFB (0x001001) when present.
+    if bits.pos + 24 <= sub.len() * 8 {
+        let peek24: u64 = 0
+        let pk: u64 = 0
+        while pk < 24 {
+            let p = bits.pos + pk
+            let shift = 7 - (p % 8).to_u8()
+            peek24 = (peek24 << 1) | ((sub[p / 8] >> shift).to_u64() & 1)
+            pk += 1
+        }
+        if peek24 == 0x001001 {
+            bits.pos += 24
+        }
+    }
+    let consumed_bytes = (bits.pos + 7) / 8
+    .Ok((bm, start + consumed_bytes))
+}
+
+priv fn jbig2_gb_context(
+    bm: Jbig2Bitmap,
+    x: i64,
+    y: i64,
+    template: u8,
+    atx: [i64; 4],
+    aty: [i64; 4],
+) -> u64 {
+    let cx: u64 = 0
+    if template == 0 {
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + atx[3], y + aty[3]).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + 1, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + atx[2], y + aty[2]).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + atx[1], y + aty[1]).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 2, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + 1, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + 2, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + atx[0], y + aty[0]).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 4, y).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 3, y).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 2, y).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y).to_u64()
+        return cx
+    }
+    if template == 1 {
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + 1, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + 2, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 2, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + 1, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + 2, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + atx[0], y + aty[0]).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 3, y).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 2, y).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y).to_u64()
+        return cx
+    }
+    if template == 2 {
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + 1, y - 2).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 2, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + 1, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x + atx[0], y + aty[0]).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 2, y).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y).to_u64()
+        return cx
+    }
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x - 3, y - 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x - 2, y - 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y - 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x, y - 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x + 1, y - 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x + atx[0], y + aty[0]).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x - 4, y).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x - 3, y).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x - 2, y).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(bm, x - 1, y).to_u64()
+    cx
+}
+
+priv fn jbig2_ltp_context(template: u8) -> u64 {
+    match template {
+        0 => 0x9B25
+        1 => 0x0795
+        2 => 0x00E5
+        _ => 0x0195
+    }
+}
+
+priv fn jbig2_decode_generic_arith(
+    mut dec: Jbig2Arith,
+    data: [u8],
+    mut ctx: Vec<u8>,
+    width: u64,
+    height: u64,
+    template: u8,
+    tpgdon: bool,
+    atx: [i64; 4],
+    aty: [i64; 4],
+    skip: Option<Jbig2Bitmap>,
+) -> Result<Jbig2Bitmap, PdfError> {
+    let bm = jbig2_bitmap_new(width, height, 0, JBIG2_MAX_BITMAP_BYTES)?
+    let ltp: u8 = 0
+    let ltp_cx = jbig2_ltp_context(template)
+    let y: u64 = 0
+    while y < height {
+        if tpgdon {
+            let sltp = jbig2_arith_decode_bit(mut dec, data, mut ctx, ltp_cx)
+            ltp = ltp ^ sltp
+        }
+        if ltp != 0 {
+            if y > 0 {
+                jbig2_bitmap_copy_row(mut bm, y, y - 1)
+            }
+        } else {
+            let x: u64 = 0
+            while x < width {
+                let skipped = match skip {
+                    .Some(mask) => jbig2_bitmap_get(mask, x.to_i64(), y.to_i64()) != 0
+                    .None => false
+                }
+                if !skipped {
+                    let cx = jbig2_gb_context(bm, x.to_i64(), y.to_i64(), template, atx, aty)
+                    let bit = jbig2_arith_decode_bit(mut dec, data, mut ctx, cx)
+                    if bit != 0 {
+                        jbig2_bitmap_set(mut bm, x, y, 1)
+                    }
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+    .Ok(bm)
+}
+
+// ── Generic refinement region decoder (§6.3) ────────────────────────────────
+
+priv fn jbig2_gr_ctx_size(template: u8) -> u64 {
+    if template == 0 { 8_192 } else { 1_024 }
+}
+
+priv fn jbig2_gr_context(
+    cur: Jbig2Bitmap,
+    ref_bm: Jbig2Bitmap,
+    x: i64,
+    y: i64,
+    rdx: i64,
+    rdy: i64,
+    template: u8,
+    atx0: i64,
+    aty0: i64,
+    atx1: i64,
+    aty1: i64,
+) -> u64 {
+    let rx = x - rdx
+    let ry = y - rdy
+    let cx: u64 = 0
+    if template == 0 {
+        cx = (cx << 1) | jbig2_bitmap_get(cur, x - 1, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(cur, x, y - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(cur, x + atx0, y + aty0).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(cur, x - 1, y).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx + atx1, ry + aty1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx, ry - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx + 1, ry - 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx - 1, ry).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx, ry).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx + 1, ry).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx - 1, ry + 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx, ry + 1).to_u64()
+        cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx + 1, ry + 1).to_u64()
+        return cx
+    }
+    cx = (cx << 1) | jbig2_bitmap_get(cur, x - 1, y - 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(cur, x, y - 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(cur, x + 1, y - 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(cur, x - 1, y).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx, ry - 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx - 1, ry).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx, ry).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx + 1, ry).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx, ry + 1).to_u64()
+    cx = (cx << 1) | jbig2_bitmap_get(ref_bm, rx + 1, ry + 1).to_u64()
+    cx
+}
+
+priv fn jbig2_ref_uniform_3x3(ref_bm: Jbig2Bitmap, rx: i64, ry: i64) -> Option<u8> {
+    let p = jbig2_bitmap_get(ref_bm, rx, ry)
+    let dy: i64 = -1
+    while dy <= 1 {
+        let dx: i64 = -1
+        while dx <= 1 {
+            if jbig2_bitmap_get(ref_bm, rx + dx, ry + dy) != p {
+                return .None
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+    .Some(p)
+}
+
+priv fn jbig2_decode_refinement(
+    mut dec: Jbig2Arith,
+    data: [u8],
+    mut ctx: Vec<u8>,
+    width: u64,
+    height: u64,
+    ref_bm: Jbig2Bitmap,
+    rdx: i64,
+    rdy: i64,
+    template: u8,
+    tpgron: bool,
+    atx0: i64,
+    aty0: i64,
+    atx1: i64,
+    aty1: i64,
+) -> Result<Jbig2Bitmap, PdfError> {
+    let bm = jbig2_bitmap_new(width, height, 0, JBIG2_MAX_BITMAP_BYTES)?
+    let ltp: u8 = 0
+    let ltp_cx: u64 = if template == 0 { 0x0010 } else { 0x0008 }
+    let y: u64 = 0
+    while y < height {
+        if tpgron {
+            let sltp = jbig2_arith_decode_bit(mut dec, data, mut ctx, ltp_cx)
+            ltp = ltp ^ sltp
+        }
+        let x: u64 = 0
+        while x < width {
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            let predicted: Option<u8> = if ltp != 0 {
+                jbig2_ref_uniform_3x3(ref_bm, xi - rdx, yi - rdy)
+            } else {
+                .None
+            }
+            match predicted {
+                .Some(p) => {
+                    if p != 0 {
+                        jbig2_bitmap_set(mut bm, x, y, 1)
+                    }
+                }
+                .None => {
+                    let cx = jbig2_gr_context(
+                        bm, ref_bm, xi, yi, rdx, rdy, template,
+                        atx0, aty0, atx1, aty1,
+                    )
+                    let bit = jbig2_arith_decode_bit(mut dec, data, mut ctx, cx)
+                    if bit != 0 {
+                        jbig2_bitmap_set(mut bm, x, y, 1)
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    .Ok(bm)
+}
+
+// ── Text region decoder (§6.4) ──────────────────────────────────────────────
+
+priv struct Jbig2TextParams {
+    width: u64
+    height: u64
+    use_refine: bool
+    strips: u64
+    ref_corner: u8
+    transposed: bool
+    comb_op: u8
+    def_pixel: u8
+    ds_offset: i64
+    rtemplate: u8
+    ratx0: i64
+    raty0: i64
+    ratx1: i64
+    raty1: i64
+    num_instances: u64
+}
+
+priv struct Jbig2TextHuffTables {
+    fs: Jbig2HuffTable
+    ds: Jbig2HuffTable
+    dt: Jbig2HuffTable
+    rdw: Jbig2HuffTable
+    rdh: Jbig2HuffTable
+    rdx: Jbig2HuffTable
+    rdy: Jbig2HuffTable
+    rsize: Jbig2HuffTable
+    sym_id: Jbig2HuffTable
+}
+
+priv fn jbig2_decode_sym_id_huff_table(
+    mut bits: Jbig2Bits,
+    data: [u8],
+    num_syms: u64,
+) -> Result<Jbig2HuffTable, PdfError> {
+    let run_lines: Vec<Jbig2HuffLine> = []
+    let i: u64 = 0
+    while i < 35 {
+        let len = bits.read_bits(data, 4)?
+        run_lines.push(jbig2_huff_line(len.to_u8(), 0, i.to_i64(), false, false))
+        i += 1
+    }
+    let run_table = jbig2_build_huff_table(run_lines)?
+    let sym_lines: Vec<Jbig2HuffLine> = []
+    let prev_len: u8 = 0
+    let has_prev = false
+    while sym_lines.len() < num_syms {
+        let code = match jbig2_huff_decode(run_table, mut bits, data)? {
+            .Some(v) => v
+            .None => return .Err(PdfError.Invalid("jbig2 sym id oob"))
+        }
+        if code >= 0 && code < 32 {
+            prev_len = code.to_u8()
+            has_prev = true
+            sym_lines.push(jbig2_huff_line(prev_len, 0, sym_lines.len().to_i64(), false, false))
+        } else if code == 32 {
+            if !has_prev {
+                return .Err(PdfError.Invalid("jbig2 sym id repeat"))
+            }
+            let count = bits.read_bits(data, 2)? + 3
+            let k: u64 = 0
+            while k < count {
+                if sym_lines.len() >= num_syms {
+                    return .Err(PdfError.Invalid("jbig2 sym id overflow"))
+                }
+                sym_lines.push(jbig2_huff_line(prev_len, 0, sym_lines.len().to_i64(), false, false))
+                k += 1
+            }
+        } else if code == 33 {
+            let count = bits.read_bits(data, 3)? + 3
+            let k: u64 = 0
+            while k < count {
+                if sym_lines.len() >= num_syms {
+                    return .Err(PdfError.Invalid("jbig2 sym id overflow"))
+                }
+                sym_lines.push(jbig2_huff_line(0, 0, sym_lines.len().to_i64(), false, false))
+                k += 1
+            }
+        } else if code == 34 {
+            let count = bits.read_bits(data, 7)? + 11
+            let k: u64 = 0
+            while k < count {
+                if sym_lines.len() >= num_syms {
+                    return .Err(PdfError.Invalid("jbig2 sym id overflow"))
+                }
+                sym_lines.push(jbig2_huff_line(0, 0, sym_lines.len().to_i64(), false, false))
+                k += 1
+            }
+        } else {
+            return .Err(PdfError.Invalid("jbig2 sym id code"))
+        }
+    }
+    bits.align_byte()
+    jbig2_build_huff_table(sym_lines)
+}
+
+priv fn jbig2_place_glyph(
+    mut dst: Jbig2Bitmap,
+    glyph: Jbig2Bitmap,
+    mut curs: i64,
+    t: i64,
+    ref_corner: u8,
+    transposed: bool,
+    comb_op: u8,
+) {
+    let wi = glyph.width.to_i64()
+    let hi = glyph.height.to_i64()
+    if !transposed && (ref_corner == 2 || ref_corner == 3) {
+        curs += wi - 1
+    } else if transposed && (ref_corner == 0 || ref_corner == 2) {
+        curs += hi - 1
+    }
+    let px: i64 = 0
+    let py: i64 = 0
+    if !transposed {
+        px = if ref_corner == 2 || ref_corner == 3 { curs - (wi - 1) } else { curs }
+        py = if ref_corner == 0 || ref_corner == 2 { t - (hi - 1) } else { t }
+    } else {
+        px = if ref_corner == 2 || ref_corner == 3 { t - (wi - 1) } else { t }
+        py = if ref_corner == 0 || ref_corner == 2 { curs - (hi - 1) } else { curs }
+    }
+    jbig2_bitmap_composite(mut dst, glyph, px, py, comb_op)
+    if !transposed && (ref_corner == 0 || ref_corner == 1) {
+        curs += wi - 1
+    } else if transposed && (ref_corner == 1 || ref_corner == 3) {
+        curs += hi - 1
+    }
+}
+
+priv fn jbig2_decode_text_huff(
+    params: Jbig2TextParams,
+    syms: Vec<Jbig2Bitmap>,
+    mut bits: Jbig2Bits,
+    data: [u8],
+    tables: Jbig2TextHuffTables,
+    mut gr_ctx: Vec<u8>,
+) -> Result<Jbig2Bitmap, PdfError> {
+    let dst = jbig2_bitmap_new(params.width, params.height, params.def_pixel, JBIG2_MAX_BITMAP_BYTES)?
+    if params.num_instances == 0 {
+        return .Ok(dst)
+    }
+    if syms.len() == 0 {
+        return .Err(PdfError.Invalid("jbig2 text no symbols"))
+    }
+    let log_strips = jbig2_ceil_log2(params.strips)
+    let init_dt = match jbig2_huff_decode(tables.dt, mut bits, data)? {
+        .Some(v) => v
+        .None => return .Err(PdfError.Invalid("jbig2 text dt oob"))
+    }
+    let strip_t = -init_dt * params.strips.to_i64()
+    let first_s_val: i64 = 0
+    let done_inst: u64 = 0
+    while done_inst < params.num_instances {
+        let dt = match jbig2_huff_decode(tables.dt, mut bits, data)? {
+            .Some(v) => v
+            .None => return .Err(PdfError.Invalid("jbig2 text dt oob"))
+        }
+        strip_t += dt * params.strips.to_i64()
+        let first_in_strip = true
+        let curs: i64 = 0
+        while done_inst < params.num_instances {
+            if first_in_strip {
+                let dfs = match jbig2_huff_decode(tables.fs, mut bits, data)? {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text fs oob"))
+                }
+                first_s_val += dfs
+                curs = first_s_val
+                first_in_strip = false
+            } else {
+                match jbig2_huff_decode(tables.ds, mut bits, data)? {
+                    .None => break
+                    .Some(ds) => {
+                        curs += ds + params.ds_offset
+                    }
+                }
+            }
+            let cur_t = if params.strips == 1 {
+                0i64
+            } else {
+                bits.read_bits(data, log_strips)?.to_i64()
+            }
+            let t = strip_t + cur_t
+            let id = match jbig2_huff_decode(tables.sym_id, mut bits, data)? {
+                .Some(v) => v
+                .None => return .Err(PdfError.Invalid("jbig2 text id oob"))
+            }
+            if id < 0 || id.to_u64() >= syms.len() {
+                return .Err(PdfError.Invalid("jbig2 text sym id"))
+            }
+            let base_sym = syms[id.to_u64()].clone()
+            let r_i = if params.use_refine {
+                bits.read_bit(data)?
+            } else {
+                0
+            }
+            let glyph = if r_i == 0 {
+                base_sym
+            } else {
+                let rdw = match jbig2_huff_decode(tables.rdw, mut bits, data)? {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text rdw"))
+                }
+                let rdh = match jbig2_huff_decode(tables.rdh, mut bits, data)? {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text rdh"))
+                }
+                let rdx = match jbig2_huff_decode(tables.rdx, mut bits, data)? {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text rdx"))
+                }
+                let rdy = match jbig2_huff_decode(tables.rdy, mut bits, data)? {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text rdy"))
+                }
+                let rsize = match jbig2_huff_decode(tables.rsize, mut bits, data)? {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text rsize"))
+                }
+                if rsize < 0 {
+                    return .Err(PdfError.Invalid("jbig2 text rsize"))
+                }
+                bits.align_byte()
+                let ref_start = bits.byte_pos
+                let ref_end = std.u64.checked_add(ref_start, rsize.to_u64()) catch {
+                    _ => return .Err(PdfError.Invalid("jbig2 text rsize"))
+                }
+                if ref_end > bits.end || ref_end > data.len() {
+                    return .Err(PdfError.Truncated("jbig2 text refine"))
+                }
+                let gw_s = base_sym.width.to_i64() + rdw
+                let gh_s = base_sym.height.to_i64() + rdh
+                if gw_s < 0 || gh_s < 0 {
+                    return .Err(PdfError.Invalid("jbig2 text refine dims"))
+                }
+                let ref_dec = jbig2_arith_new(data, ref_start, ref_end)
+                let refined = jbig2_decode_refinement(
+                    mut ref_dec, data, mut gr_ctx,
+                    gw_s.to_u64(), gh_s.to_u64(), base_sym,
+                    jbig2_div_floor_2(rdw) + rdx,
+                    jbig2_div_floor_2(rdh) + rdy,
+                    params.rtemplate, false,
+                    params.ratx0, params.raty0, params.ratx1, params.raty1,
+                )?
+                bits.byte_pos = ref_end
+                refined
+            }
+            jbig2_place_glyph(mut dst, glyph, mut curs, t, params.ref_corner, params.transposed, params.comb_op)
+            done_inst += 1
+        }
+    }
+    .Ok(dst)
+}
+
+priv fn jbig2_decode_text_arith(
+    params: Jbig2TextParams,
+    syms: Vec<Jbig2Bitmap>,
+    mut dec: Jbig2Arith,
+    data: [u8],
+    mut ictx: Jbig2IntCtxs,
+    mut gr_ctx: Vec<u8>,
+    code_len: u64,
+    mut iaid_ctx: Vec<u8>,
+) -> Result<Jbig2Bitmap, PdfError> {
+    let dst = jbig2_bitmap_new(params.width, params.height, params.def_pixel, JBIG2_MAX_BITMAP_BYTES)?
+    if params.num_instances == 0 {
+        return .Ok(dst)
+    }
+    if syms.len() == 0 {
+        return .Err(PdfError.Invalid("jbig2 text no symbols"))
+    }
+    if code_len > 20 || iaid_ctx.len() < (1u64 << code_len) {
+        return .Err(PdfError.Limit("jbig2 iaid width"))
+    }
+    let init_dt = match jbig2_ia_decode(mut dec, data, mut ictx.iadt) {
+        .Some(v) => v
+        .None => return .Err(PdfError.Invalid("jbig2 text dt oob"))
+    }
+    let strip_t = -init_dt * params.strips.to_i64()
+    let first_s_val: i64 = 0
+    let done_inst: u64 = 0
+    while done_inst < params.num_instances {
+        let dt = match jbig2_ia_decode(mut dec, data, mut ictx.iadt) {
+            .Some(v) => v
+            .None => return .Err(PdfError.Invalid("jbig2 text dt oob"))
+        }
+        strip_t += dt * params.strips.to_i64()
+        let first_in_strip = true
+        let curs: i64 = 0
+        while done_inst < params.num_instances {
+            if first_in_strip {
+                let dfs = match jbig2_ia_decode(mut dec, data, mut ictx.iafs) {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text fs oob"))
+                }
+                first_s_val += dfs
+                curs = first_s_val
+                first_in_strip = false
+            } else {
+                match jbig2_ia_decode(mut dec, data, mut ictx.iads) {
+                    .None => break
+                    .Some(ds) => {
+                        curs += ds + params.ds_offset
+                    }
+                }
+            }
+            let cur_t = if params.strips == 1 {
+                0i64
+            } else {
+                match jbig2_ia_decode(mut dec, data, mut ictx.iait) {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text it oob"))
+                }
+            }
+            let t = strip_t + cur_t
+            let id = jbig2_iaid_decode(mut dec, data, mut iaid_ctx, code_len)
+            if id >= syms.len() {
+                return .Err(PdfError.Invalid("jbig2 text sym id"))
+            }
+            let base_sym = syms[id].clone()
+            let r_i = if params.use_refine {
+                match jbig2_ia_decode(mut dec, data, mut ictx.iari) {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text ri oob"))
+                }
+            } else {
+                0i64
+            }
+            let glyph = if r_i == 0 {
+                base_sym
+            } else {
+                let rdw = match jbig2_ia_decode(mut dec, data, mut ictx.iardw) {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text rdw"))
+                }
+                let rdh = match jbig2_ia_decode(mut dec, data, mut ictx.iardh) {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text rdh"))
+                }
+                let rdx = match jbig2_ia_decode(mut dec, data, mut ictx.iardx) {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text rdx"))
+                }
+                let rdy = match jbig2_ia_decode(mut dec, data, mut ictx.iardy) {
+                    .Some(v) => v
+                    .None => return .Err(PdfError.Invalid("jbig2 text rdy"))
+                }
+                let gw_s = base_sym.width.to_i64() + rdw
+                let gh_s = base_sym.height.to_i64() + rdh
+                if gw_s < 0 || gh_s < 0 {
+                    return .Err(PdfError.Invalid("jbig2 text refine dims"))
+                }
+                jbig2_decode_refinement(
+                    mut dec, data, mut gr_ctx,
+                    gw_s.to_u64(), gh_s.to_u64(), base_sym,
+                    jbig2_div_floor_2(rdw) + rdx,
+                    jbig2_div_floor_2(rdh) + rdy,
+                    params.rtemplate, false,
+                    params.ratx0, params.raty0, params.ratx1, params.raty1,
+                )?
+            }
+            jbig2_place_glyph(mut dst, glyph, mut curs, t, params.ref_corner, params.transposed, params.comb_op)
+            done_inst += 1
+        }
+    }
+    .Ok(dst)
+}
+
+// ── Segment storage & context ───────────────────────────────────────────────
+
+priv struct Jbig2SymDictEntry {
+    seg_num: u64
+    symbols: Vec<Jbig2Bitmap>
+    has_ctx: bool
+    gb_ctx: Vec<u8>
+    gr_ctx: Vec<u8>
+}
+
+priv struct Jbig2PatDictEntry {
+    seg_num: u64
+    patterns: Vec<Jbig2Bitmap>
+}
+
+priv struct Jbig2TableEntry {
+    seg_num: u64
+    table: Jbig2HuffTable
+}
+
+priv struct Jbig2AuxBitmapEntry {
+    seg_num: u64
+    bitmap: Jbig2Bitmap
+}
+
+priv struct Jbig2State {
+    sym_dicts: Vec<Jbig2SymDictEntry>
+    pat_dicts: Vec<Jbig2PatDictEntry>
+    tables: Vec<Jbig2TableEntry>
+    aux_bitmaps: Vec<Jbig2AuxBitmapEntry>
+    has_page: bool
+    page_unknown_height: bool
+    page_def_pixel: u8
+    page: Jbig2Bitmap
+    page_done: bool
+}
+
+priv fn jbig2_state_new() -> Jbig2State {
+    let empty_bm = Jbig2Bitmap { width: 0, height: 0, stride: 0, data: [] }
+    Jbig2State {
+        sym_dicts: [],
+        pat_dicts: [],
+        tables: [],
+        aux_bitmaps: [],
+        has_page: false,
+        page_unknown_height: false,
+        page_def_pixel: 0,
+        page: empty_bm,
+        page_done: false,
+    }
+}
+
+priv fn jbig2_find_sym_dict(state: Jbig2State, seg_num: u64) -> Option<Jbig2SymDictEntry> {
+    let i: u64 = 0
+    while i < state.sym_dicts.len() {
+        if state.sym_dicts[i].seg_num == seg_num {
+            return .Some(state.sym_dicts[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn jbig2_find_pat_dict(state: Jbig2State, seg_num: u64) -> Option<Jbig2PatDictEntry> {
+    let i: u64 = 0
+    while i < state.pat_dicts.len() {
+        if state.pat_dicts[i].seg_num == seg_num {
+            return .Some(state.pat_dicts[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn jbig2_find_table(state: Jbig2State, seg_num: u64) -> Option<Jbig2HuffTable> {
+    let i: u64 = 0
+    while i < state.tables.len() {
+        if state.tables[i].seg_num == seg_num {
+            return .Some(state.tables[i].table.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn jbig2_find_aux_bitmap(state: Jbig2State, seg_num: u64) -> Option<Jbig2Bitmap> {
+    let i: u64 = 0
+    while i < state.aux_bitmaps.len() {
+        if state.aux_bitmaps[i].seg_num == seg_num {
+            return .Some(state.aux_bitmaps[i].bitmap.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn jbig2_collect_in_syms(state: Jbig2State, refs: Vec<u64>) -> Result<Vec<Jbig2Bitmap>, PdfError> {
+    let syms: Vec<Jbig2Bitmap> = []
+    let i: u64 = 0
+    while i < refs.len() {
+        match jbig2_find_sym_dict(state, refs[i]) {
+            .Some(entry) => {
+                let k: u64 = 0
+                while k < entry.symbols.len() {
+                    if syms.len() >= JBIG2_MAX_SYMBOLS {
+                        return .Err(PdfError.Limit("jbig2 symbols"))
+                    }
+                    syms.push(entry.symbols[k].clone())
+                    k += 1
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .Ok(syms)
+}
+
+priv fn jbig2_collect_user_tables(state: Jbig2State, refs: Vec<u64>) -> Vec<Jbig2HuffTable> {
+    let out: Vec<Jbig2HuffTable> = []
+    let i: u64 = 0
+    while i < refs.len() {
+        match jbig2_find_table(state, refs[i]) {
+            .Some(t) => out.push(t)
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn jbig2_pick_huff_table(
+    sel: u64,
+    std_id: u64,
+    user_tables: Vec<Jbig2HuffTable>,
+    mut user_idx: u64,
+) -> Result<Jbig2HuffTable, PdfError> {
+    if sel == 3 {
+        if user_idx >= user_tables.len() {
+            return .Err(PdfError.Invalid("jbig2 missing user table"))
+        }
+        let t = user_tables[user_idx].clone()
+        user_idx += 1
+        return .Ok(t)
+    }
+    jbig2_std_huff_table(std_id)
+}
+
+priv fn jbig2_parse_region_info(mut bits: Jbig2Bits, data: [u8]) -> Result<(u64, u64, u64, u64, u8), PdfError> {
+    let w = bits.read_u32_be(data)?
+    let h = bits.read_u32_be(data)?
+    let x = bits.read_u32_be(data)?
+    let y = bits.read_u32_be(data)?
+    let flags = bits.read_u8(data)?
+    let comb_op = flags & 7
+    if comb_op > 4 {
+        return .Err(PdfError.Invalid("jbig2 comb op"))
+    }
+    .Ok((w, h, x, y, comb_op))
+}
+
+priv fn jbig2_read_gb_at(mut bits: Jbig2Bits, data: [u8], template: u8) -> Result<([i64; 4], [i64; 4]), PdfError> {
+    let atx: [i64; 4] = [0, 0, 0, 0]
+    let aty: [i64; 4] = [0, 0, 0, 0]
+    let count: u64 = if template == 0 { 4 } else { 1 }
+    let i: u64 = 0
+    while i < count {
+        let ax = bits.read_i8(data)?
+        let ay = bits.read_i8(data)?
+        if ay > 0 || (ay == 0 && ax >= 0) {
+            return .Err(PdfError.Invalid("jbig2 at pixel"))
+        }
+        atx[i] = ax
+        aty[i] = ay
+        i += 1
+    }
+    .Ok((atx, aty))
+}
+
+priv fn jbig2_composite_onto_page(
+    mut state: Jbig2State,
+    bm: Jbig2Bitmap,
+    rx: u64,
+    ry: u64,
+    comb_op: u8,
+    max_out: u64,
+) -> Result<(), PdfError> {
+    if !state.has_page {
+        return .Err(PdfError.Invalid("jbig2 missing page info"))
+    }
+    if state.page_unknown_height {
+        let needed = std.u64.checked_add(ry, bm.height) catch {
+            _ => return .Err(PdfError.Limit("jbig2 page height"))
+        }
+        if needed > state.page.height {
+            jbig2_bitmap_grow(mut state.page, needed, state.page_def_pixel, max_out)?
+        }
+    }
+    jbig2_bitmap_composite(mut state.page, bm, rx.to_i64(), ry.to_i64(), comb_op)
+    .Ok(())
+}
+
+// ── Symbol dictionary segment (type 0, §6.5 / §7.4.2) ───────────────────────
+
+priv fn jbig2_decode_symbol_dict(
+    mut state: Jbig2State,
+    seg_num: u64,
+    refs: Vec<u64>,
+    data: [u8],
+    start: u64,
+    end: u64,
+) -> Result<(), PdfError> {
+    let bits = jbig2_bits_new(start, end)
+    let flags = bits.read_u16_be(data)?
+    let sd_huff = (flags & 1) != 0
+    let sd_ref_agg = ((flags >> 1) & 1) != 0
+    let sd_huff_dh = (flags >> 2) & 3
+    let sd_huff_dw = (flags >> 4) & 3
+    let sd_huff_bm_size = (flags >> 6) & 1
+    let sd_huff_agg_inst = (flags >> 7) & 1
+    let sd_cc_used = ((flags >> 8) & 1) != 0
+    let sd_cc_retained = ((flags >> 9) & 1) != 0
+    let sd_template = ((flags >> 10) & 3).to_u8()
+    let sd_rtemplate = ((flags >> 12) & 1).to_u8()
+
+    let atx: [i64; 4] = [0, 0, 0, 0]
+    let aty: [i64; 4] = [0, 0, 0, 0]
+    if !sd_huff {
+        let (ax, ay) = jbig2_read_gb_at(mut bits, data, sd_template)?
+        atx = ax
+        aty = ay
+    }
+    let ratx0: i64 = 0
+    let raty0: i64 = 0
+    let ratx1: i64 = 0
+    let raty1: i64 = 0
+    if sd_ref_agg && sd_rtemplate == 0 {
+        ratx0 = bits.read_i8(data)?
+        raty0 = bits.read_i8(data)?
+        ratx1 = bits.read_i8(data)?
+        raty1 = bits.read_i8(data)?
+    }
+
+    let num_ex_syms = bits.read_u32_be(data)?
+    let num_new_syms = bits.read_u32_be(data)?
+    if num_new_syms > JBIG2_MAX_SYMBOLS || num_ex_syms > JBIG2_MAX_SYMBOLS {
+        return .Err(PdfError.Limit("jbig2 symbols"))
+    }
+    let in_syms = jbig2_collect_in_syms(state, refs)?
+    let total_syms = std.u64.checked_add(in_syms.len(), num_new_syms) catch {
+        _ => return .Err(PdfError.Limit("jbig2 symbols"))
+    }
+    if total_syms > JBIG2_MAX_SYMBOLS {
+        return .Err(PdfError.Limit("jbig2 symbols"))
+    }
+
+    let gb_ctx: Vec<u8> = Vec.filled(jbig2_gb_ctx_size(sd_template), 0)
+    let gr_ctx: Vec<u8> = Vec.filled(jbig2_gr_ctx_size(sd_rtemplate), 0)
+    if sd_cc_used {
+        let ri = refs.len()
+        while ri > 0 {
+            ri -= 1
+            match jbig2_find_sym_dict(state, refs[ri]) {
+                .Some(prev) => {
+                    if prev.has_ctx {
+                        if prev.gb_ctx.len() == gb_ctx.len() {
+                            gb_ctx = prev.gb_ctx
+                        }
+                        if prev.gr_ctx.len() == gr_ctx.len() {
+                            gr_ctx = prev.gr_ctx
+                        }
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let user_tables = jbig2_collect_user_tables(state, refs)
+    let user_idx: u64 = 0
+    let dh_table = if sd_huff {
+        let sid = match sd_huff_dh { 0 => 4, 1 => 5, 3 => 4, _ => return .Err(PdfError.Invalid("jbig2 sd huff dh")) }
+        jbig2_pick_huff_table(sd_huff_dh, sid, user_tables, mut user_idx)?
+    } else {
+        jbig2_std_huff_table(1)?
+    }
+    let dw_table = if sd_huff {
+        let sid = match sd_huff_dw { 0 => 2, 1 => 3, 3 => 2, _ => return .Err(PdfError.Invalid("jbig2 sd huff dw")) }
+        jbig2_pick_huff_table(sd_huff_dw, sid, user_tables, mut user_idx)?
+    } else {
+        jbig2_std_huff_table(1)?
+    }
+    let bm_size_table = if sd_huff {
+        let sel: u64 = if sd_huff_bm_size == 1 { 3 } else { 0 }
+        jbig2_pick_huff_table(sel, 1, user_tables, mut user_idx)?
+    } else {
+        jbig2_std_huff_table(1)?
+    }
+    let agg_inst_table = if sd_huff {
+        let sel: u64 = if sd_huff_agg_inst == 1 { 3 } else { 0 }
+        jbig2_pick_huff_table(sel, 1, user_tables, mut user_idx)?
+    } else {
+        jbig2_std_huff_table(1)?
+    }
+
+    let dec = jbig2_arith_new(data, bits.byte_pos, end)
+    let ictx = jbig2_int_ctxs_new()
+    let id_code_len = jbig2_ceil_log2(total_syms)
+    if id_code_len > 20 {
+        return .Err(PdfError.Limit("jbig2 iaid width"))
+    }
+    let iaid_ctx: Vec<u8> = Vec.filled(1u64 << id_code_len, 0)
+    let new_syms: Vec<Jbig2Bitmap> = []
+    let hc_height: i64 = 0
+    let sym_width: i64 = 0
+
+    while new_syms.len() < num_new_syms {
+        let dh = if sd_huff {
+            match jbig2_huff_decode(dh_table, mut bits, data)? {
+                .Some(v) => v
+                .None => return .Err(PdfError.Invalid("jbig2 sd dh oob"))
+            }
+        } else {
+            match jbig2_ia_decode(mut dec, data, mut ictx.iadh) {
+                .Some(v) => v
+                .None => return .Err(PdfError.Invalid("jbig2 sd dh oob"))
+            }
+        }
+        hc_height += dh
+        if hc_height < 0 || hc_height.to_u64() > JBIG2_MAX_DIM {
+            return .Err(PdfError.Invalid("jbig2 sd height"))
+        }
+        sym_width = 0
+        let tot_width: u64 = 0
+        let class_widths: Vec<u64> = []
+        while true {
+            let dw_opt = if sd_huff {
+                jbig2_huff_decode(dw_table, mut bits, data)?
+            } else {
+                jbig2_ia_decode(mut dec, data, mut ictx.iadw)
+            }
+            let dw = match dw_opt {
+                .None => break
+                .Some(v) => v
+            }
+            if new_syms.len() + class_widths.len() >= num_new_syms {
+                return .Err(PdfError.Invalid("jbig2 sd too many syms"))
+            }
+            sym_width += dw
+            if sym_width < 0 || sym_width.to_u64() > JBIG2_MAX_DIM {
+                return .Err(PdfError.Invalid("jbig2 sd width"))
+            }
+            let swu = sym_width.to_u64()
+            let hcu = hc_height.to_u64()
+            tot_width = std.u64.checked_add(tot_width, swu) catch {
+                _ => return .Err(PdfError.Limit("jbig2 sd collective width"))
+            }
+            if sd_huff && !sd_ref_agg {
+                class_widths.push(swu)
+            } else if !sd_ref_agg {
+                let bm = jbig2_decode_generic_arith(
+                    mut dec, data, mut gb_ctx, swu, hcu,
+                    sd_template, false, atx, aty, .None,
+                )?
+                new_syms.push(bm)
+            } else {
+                let n_inst = if sd_huff {
+                    match jbig2_huff_decode(agg_inst_table, mut bits, data)? {
+                        .Some(v) => v
+                        .None => return .Err(PdfError.Invalid("jbig2 sd agg inst"))
+                    }
+                } else {
+                    match jbig2_ia_decode(mut dec, data, mut ictx.iaai) {
+                        .Some(v) => v
+                        .None => return .Err(PdfError.Invalid("jbig2 sd agg inst"))
+                    }
+                }
+                if n_inst <= 0 || n_inst.to_u64() > JBIG2_MAX_INSTANCES {
+                    return .Err(PdfError.Invalid("jbig2 sd agg inst"))
+                }
+                let avail: Vec<Jbig2Bitmap> = []
+                let k: u64 = 0
+                while k < in_syms.len() {
+                    avail.push(in_syms[k].clone())
+                    k += 1
+                }
+                k = 0
+                while k < new_syms.len() {
+                    avail.push(new_syms[k].clone())
+                    k += 1
+                }
+                if n_inst == 1 {
+                    let sym_id = if sd_huff {
+                        bits.read_bits(data, id_code_len)?
+                    } else {
+                        jbig2_iaid_decode(mut dec, data, mut iaid_ctx, id_code_len)
+                    }
+                    if sym_id >= avail.len() {
+                        return .Err(PdfError.Invalid("jbig2 sd ref id"))
+                    }
+                    let rdx = if sd_huff {
+                        match jbig2_huff_decode(jbig2_std_huff_table(15)?, mut bits, data)? {
+                            .Some(v) => v
+                            .None => return .Err(PdfError.Invalid("jbig2 sd rdx"))
+                        }
+                    } else {
+                        match jbig2_ia_decode(mut dec, data, mut ictx.iardx) {
+                            .Some(v) => v
+                            .None => return .Err(PdfError.Invalid("jbig2 sd rdx"))
+                        }
+                    }
+                    let rdy = if sd_huff {
+                        match jbig2_huff_decode(jbig2_std_huff_table(15)?, mut bits, data)? {
+                            .Some(v) => v
+                            .None => return .Err(PdfError.Invalid("jbig2 sd rdy"))
+                        }
+                    } else {
+                        match jbig2_ia_decode(mut dec, data, mut ictx.iardy) {
+                            .Some(v) => v
+                            .None => return .Err(PdfError.Invalid("jbig2 sd rdy"))
+                        }
+                    }
+                    let refined = if sd_huff {
+                        let bmsize = match jbig2_huff_decode(bm_size_table, mut bits, data)? {
+                            .Some(v) => v
+                            .None => return .Err(PdfError.Invalid("jbig2 sd bmsize"))
+                        }
+                        if bmsize < 0 {
+                            return .Err(PdfError.Invalid("jbig2 sd bmsize"))
+                        }
+                        bits.align_byte()
+                        let r_end = std.u64.checked_add(bits.byte_pos, bmsize.to_u64()) catch {
+                            _ => return .Err(PdfError.Invalid("jbig2 sd bmsize"))
+                        }
+                        if r_end > end || r_end > data.len() {
+                            return .Err(PdfError.Truncated("jbig2 sd refine"))
+                        }
+                        let r_dec = jbig2_arith_new(data, bits.byte_pos, r_end)
+                        let bm = jbig2_decode_refinement(
+                            mut r_dec, data, mut gr_ctx, swu, hcu,
+                            avail[sym_id], rdx, rdy, sd_rtemplate, false,
+                            ratx0, raty0, ratx1, raty1,
+                        )?
+                        bits.byte_pos = r_end
+                        bm
+                    } else {
+                        jbig2_decode_refinement(
+                            mut dec, data, mut gr_ctx, swu, hcu,
+                            avail[sym_id], rdx, rdy, sd_rtemplate, false,
+                            ratx0, raty0, ratx1, raty1,
+                        )?
+                    }
+                    new_syms.push(refined)
+                } else {
+                    let tp = Jbig2TextParams {
+                        width: swu,
+                        height: hcu,
+                        use_refine: true,
+                        strips: 1,
+                        ref_corner: 1,
+                        transposed: false,
+                        comb_op: 0,
+                        def_pixel: 0,
+                        ds_offset: 0,
+                        rtemplate: sd_rtemplate,
+                        ratx0,
+                        raty0,
+                        ratx1,
+                        raty1,
+                        num_instances: n_inst.to_u64(),
+                    }
+                    let agg = if sd_huff {
+                        let sym_id_tbl = jbig2_decode_sym_id_huff_table(mut bits, data, avail.len())?
+                        let tbls = Jbig2TextHuffTables {
+                            fs: jbig2_std_huff_table(6)?,
+                            ds: jbig2_std_huff_table(8)?,
+                            dt: jbig2_std_huff_table(11)?,
+                            rdw: jbig2_std_huff_table(15)?,
+                            rdh: jbig2_std_huff_table(15)?,
+                            rdx: jbig2_std_huff_table(15)?,
+                            rdy: jbig2_std_huff_table(15)?,
+                            rsize: jbig2_std_huff_table(1)?,
+                            sym_id: sym_id_tbl,
+                        }
+                        jbig2_decode_text_huff(tp, avail, mut bits, data, tbls, mut gr_ctx)?
+                    } else {
+                        jbig2_decode_text_arith(tp, avail, mut dec, data, mut ictx, mut gr_ctx, id_code_len, mut iaid_ctx)?
+                    }
+                    new_syms.push(agg)
+                }
+            }
+        }
+        if sd_huff && !sd_ref_agg {
+            let bmsize = match jbig2_huff_decode(bm_size_table, mut bits, data)? {
+                .Some(v) => v
+                .None => return .Err(PdfError.Invalid("jbig2 sd bmsize"))
+            }
+            if bmsize < 0 {
+                return .Err(PdfError.Invalid("jbig2 sd bmsize"))
+            }
+            bits.align_byte()
+            let hcu = hc_height.to_u64()
+            let collective = if bmsize == 0 {
+                let bm = jbig2_bitmap_new(tot_width, hcu, 0, JBIG2_MAX_BITMAP_BYTES)?
+                let row_bytes = (tot_width + 7) / 8
+                let raw_len = std.u64.checked_mul(row_bytes, hcu) catch {
+                    _ => return .Err(PdfError.Limit("jbig2 sd collective"))
+                }
+                if bits.byte_pos + raw_len > end || bits.byte_pos + raw_len > data.len() {
+                    return .Err(PdfError.Truncated("jbig2 sd collective"))
+                }
+                let i: u64 = 0
+                while i < raw_len {
+                    bm.data[i] = data[bits.byte_pos + i]
+                    i += 1
+                }
+                let y: u64 = 0
+                while y < hcu {
+                    jbig2_mask_row_tail(mut bm.data, tot_width, row_bytes, y)
+                    y += 1
+                }
+                bits.byte_pos += raw_len
+                bm
+            } else {
+                let bm_end = std.u64.checked_add(bits.byte_pos, bmsize.to_u64()) catch {
+                    _ => return .Err(PdfError.Invalid("jbig2 sd bmsize"))
+                }
+                if bm_end > end || bm_end > data.len() {
+                    return .Err(PdfError.Truncated("jbig2 sd collective"))
+                }
+                let (bm, _) = jbig2_decode_generic_mmr(data, bits.byte_pos, bm_end, tot_width, hcu)?
+                bits.byte_pos = bm_end
+                bm
+            }
+            let x_off: u64 = 0
+            let ci: u64 = 0
+            while ci < class_widths.len() {
+                let cw = class_widths[ci]
+                let sym = jbig2_bitmap_slice(collective, x_off, 0, cw, hcu)?
+                new_syms.push(sym)
+                x_off += cw
+                ci += 1
+            }
+        }
+    }
+
+    // Export flag runs (alternate non-exported / exported, starting non-exported).
+    let ex_syms: Vec<Jbig2Bitmap> = []
+    let ex_table = jbig2_std_huff_table(1)?
+    let cur_idx: u64 = 0
+    let cur_export = false
+    while cur_idx < total_syms {
+        let run = if sd_huff {
+            match jbig2_huff_decode(ex_table, mut bits, data)? {
+                .Some(v) => v
+                .None => return .Err(PdfError.Invalid("jbig2 sd export oob"))
+            }
+        } else {
+            match jbig2_ia_decode(mut dec, data, mut ictx.iaex) {
+                .Some(v) => v
+                .None => return .Err(PdfError.Invalid("jbig2 sd export oob"))
+            }
+        }
+        if run < 0 || run.to_u64() > total_syms - cur_idx {
+            return .Err(PdfError.Invalid("jbig2 sd export run"))
+        }
+        let ru = run.to_u64()
+        if cur_export {
+            let k: u64 = 0
+            while k < ru {
+                let idx = cur_idx + k
+                let sym = if idx < in_syms.len() {
+                    in_syms[idx].clone()
+                } else {
+                    new_syms[idx - in_syms.len()].clone()
+                }
+                ex_syms.push(sym)
+                k += 1
+            }
+        }
+        cur_idx += ru
+        cur_export = !cur_export
+    }
+    if ex_syms.len() != num_ex_syms {
+        return .Err(PdfError.Invalid("jbig2 sd export count"))
+    }
+    state.sym_dicts.push(Jbig2SymDictEntry {
+        seg_num,
+        symbols: ex_syms,
+        has_ctx: sd_cc_retained,
+        gb_ctx: if sd_cc_retained { gb_ctx } else { [] },
+        gr_ctx: if sd_cc_retained { gr_ctx } else { [] },
+    })
+    .Ok(())
+}
+
+// ── Pattern dictionary segment (type 16, §6.7 / §7.4.4) ─────────────────────
+
+priv fn jbig2_decode_pattern_dict(
+    mut state: Jbig2State,
+    seg_num: u64,
+    data: [u8],
+    start: u64,
+    end: u64,
+) -> Result<(), PdfError> {
+    let bits = jbig2_bits_new(start, end)
+    let flags = bits.read_u8(data)?
+    let hd_mmr = (flags & 1) != 0
+    let hd_template = (flags >> 1) & 3
+    let hd_pw = bits.read_u8(data)?.to_u64()
+    let hd_ph = bits.read_u8(data)?.to_u64()
+    let gray_max = bits.read_u32_be(data)?
+    if hd_pw == 0 || hd_ph == 0 {
+        return .Err(PdfError.Invalid("jbig2 pattern dims"))
+    }
+    let num_pats = std.u64.checked_add(gray_max, 1) catch {
+        _ => return .Err(PdfError.Limit("jbig2 patterns"))
+    }
+    if num_pats > JBIG2_MAX_PATTERNS {
+        return .Err(PdfError.Limit("jbig2 patterns"))
+    }
+    let coll_w = std.u64.checked_mul(num_pats, hd_pw) catch {
+        _ => return .Err(PdfError.Limit("jbig2 pattern width"))
+    }
+    let collective = if hd_mmr {
+        let (bm, _) = jbig2_decode_generic_mmr(data, bits.byte_pos, end, coll_w, hd_ph)?
+        bm
+    } else {
+        let atx: [i64; 4] = [-hd_pw.to_i64(), -3, 2, -2]
+        let aty: [i64; 4] = [0, -1, -2, -2]
+        let dec = jbig2_arith_new(data, bits.byte_pos, end)
+        let gb_ctx: Vec<u8> = Vec.filled(jbig2_gb_ctx_size(hd_template), 0)
+        jbig2_decode_generic_arith(mut dec, data, mut gb_ctx, coll_w, hd_ph, hd_template, false, atx, aty, .None)?
+    }
+    let patterns: Vec<Jbig2Bitmap> = []
+    let i: u64 = 0
+    while i < num_pats {
+        patterns.push(jbig2_bitmap_slice(collective, i * hd_pw, 0, hd_pw, hd_ph)?)
+        i += 1
+    }
+    state.pat_dicts.push(Jbig2PatDictEntry { seg_num, patterns })
+    .Ok(())
+}
+
+// ── Halftone region segment (types 20/22/23, §6.6 / §7.4.5) ─────────────────
+
+priv fn jbig2_decode_halftone_region(
+    mut state: Jbig2State,
+    seg_num: u64,
+    seg_type: u8,
+    refs: Vec<u64>,
+    data: [u8],
+    start: u64,
+    end: u64,
+    max_out: u64,
+) -> Result<(), PdfError> {
+    let bits = jbig2_bits_new(start, end)
+    let (rw, rh, rx, ry, r_comb_op) = jbig2_parse_region_info(mut bits, data)?
+    let flags = bits.read_u8(data)?
+    let h_mmr = (flags & 1) != 0
+    let h_template = (flags >> 1) & 3
+    let h_enable_skip = ((flags >> 3) & 1) != 0
+    let h_comb_op = (flags >> 4) & 7
+    let h_def_pixel = (flags >> 7) & 1
+    if h_comb_op > 4 {
+        return .Err(PdfError.Invalid("jbig2 halftone comb op"))
+    }
+    let hg_w = bits.read_u32_be(data)?
+    let hg_h = bits.read_u32_be(data)?
+    let hg_x = bits.read_i32_be(data)?
+    let hg_y = bits.read_i32_be(data)?
+    let hr_x = bits.read_u16_be(data)?.to_i64()
+    let hr_y = bits.read_u16_be(data)?.to_i64()
+    if refs.len() == 0 {
+        return .Err(PdfError.Invalid("jbig2 halftone missing pattern dict"))
+    }
+    let pat_entry = match jbig2_find_pat_dict(state, refs[0]) {
+        .Some(p) => p
+        .None => return .Err(PdfError.Invalid("jbig2 halftone missing pattern dict"))
+    }
+    let num_pats = pat_entry.patterns.len()
+    if num_pats == 0 {
+        return .Err(PdfError.Invalid("jbig2 halftone empty patterns"))
+    }
+    let h_bpp = jbig2_ceil_log2(num_pats)
+    if h_bpp == 0 {
+        h_bpp = 1
+    }
+    if h_bpp > 16 {
+        return .Err(PdfError.Limit("jbig2 halftone bpp"))
+    }
+    let pat_w = pat_entry.patterns[0].width.to_i64()
+    let pat_h = pat_entry.patterns[0].height.to_i64()
+
+    let skip_mask: Option<Jbig2Bitmap> = if h_enable_skip && !h_mmr {
+        let mask = jbig2_bitmap_new(hg_w, hg_h, 0, JBIG2_MAX_BITMAP_BYTES)?
+        let mg: u64 = 0
+        while mg < hg_h {
+            let ng: u64 = 0
+            while ng < hg_w {
+                let px = jbig2_shr_8(hg_x + mg.to_i64() * hr_y + ng.to_i64() * hr_x)
+                let py = jbig2_shr_8(hg_y + mg.to_i64() * hr_x - ng.to_i64() * hr_y)
+                if px + pat_w <= 0 || px >= rw.to_i64() || py + pat_h <= 0 || py >= rh.to_i64() {
+                    jbig2_bitmap_set(mut mask, ng, mg, 1)
+                }
+                ng += 1
+            }
+            mg += 1
+        }
+        .Some(mask)
+    } else {
+        .None
+    }
+
+    let planes: Vec<Jbig2Bitmap> = []
+    if h_mmr {
+        let cur = bits.byte_pos
+        let j: u64 = 0
+        while j < h_bpp {
+            let (plane, next_pos) = jbig2_decode_generic_mmr(data, cur, end, hg_w, hg_h)?
+            planes.push(plane)
+            cur = next_pos
+            j += 1
+        }
+    } else {
+        let atx: [i64; 4] = [if h_template <= 1 { 3 } else { 2 }, -3, 2, -2]
+        let aty: [i64; 4] = [-1, -1, -2, -2]
+        let dec = jbig2_arith_new(data, bits.byte_pos, end)
+        let gb_ctx: Vec<u8> = Vec.filled(jbig2_gb_ctx_size(h_template), 0)
+        let j: u64 = 0
+        while j < h_bpp {
+            let plane = jbig2_decode_generic_arith(
+                mut dec, data, mut gb_ctx, hg_w, hg_h,
+                h_template, false, atx, aty, skip_mask,
+            )?
+            planes.push(plane)
+            j += 1
+        }
+    }
+
+    // Planes are stored MSB-first (index 0 = GSB[h_bpp-1]); convert Gray code to binary.
+    let dst = jbig2_bitmap_new(rw, rh, h_def_pixel, JBIG2_MAX_BITMAP_BYTES)?
+    let mg: u64 = 0
+    while mg < hg_h {
+        let ng: u64 = 0
+        while ng < hg_w {
+            let gray_val: u64 = 0
+            let prev_bit: u8 = 0
+            let j: u64 = 0
+            while j < h_bpp {
+                let gsb_bit = jbig2_bitmap_get(planes[j], ng.to_i64(), mg.to_i64())
+                let bin_bit = gsb_bit ^ prev_bit
+                gray_val = (gray_val << 1) | bin_bit.to_u64()
+                prev_bit = bin_bit
+                j += 1
+            }
+            if gray_val >= num_pats {
+                gray_val = num_pats - 1
+            }
+            let px = jbig2_shr_8(hg_x + mg.to_i64() * hr_y + ng.to_i64() * hr_x)
+            let py = jbig2_shr_8(hg_y + mg.to_i64() * hr_x - ng.to_i64() * hr_y)
+            jbig2_bitmap_composite(mut dst, pat_entry.patterns[gray_val], px, py, h_comb_op)
+            ng += 1
+        }
+        mg += 1
+    }
+    if seg_type == 20 {
+        state.aux_bitmaps.push(Jbig2AuxBitmapEntry { seg_num, bitmap: dst })
+    } else {
+        jbig2_composite_onto_page(mut state, dst, rx, ry, r_comb_op, max_out)?
+    }
+    .Ok(())
+}
+
+// ── Segment header & dispatch (§7.2) ────────────────────────────────────────
+
+priv fn jbig2_scan_unknown_len(data: [u8], start: u64, seg_type: u8) -> Result<(u64, u64, Option<u64>), PdfError> {
+    if seg_type != 38 {
+        return .Err(PdfError.Invalid("jbig2 unknown length"))
+    }
+    if start + 18 > data.len() {
+        return .Err(PdfError.Truncated("jbig2"))
+    }
+    let mmr = (data[start + 17] & 1) != 0
+    let body_start = if mmr {
+        start + 18
+    } else {
+        let tpl = (data[start + 17] >> 1) & 3
+        let at_bytes: u64 = if tpl == 0 { 8 } else { 2 }
+        start + 18 + at_bytes
+    }
+    if body_start > data.len() {
+        return .Err(PdfError.Truncated("jbig2"))
+    }
+    let m0: u8 = if mmr { 0x00 } else { 0xFF }
+    let m1: u8 = if mmr { 0x00 } else { 0xAC }
+    let p = body_start
+    while p + 6 <= data.len() {
+        if data[p] == m0 && data[p + 1] == m1 {
+            let row_count = (data[p + 2].to_u64() << 24)
+                | (data[p + 3].to_u64() << 16)
+                | (data[p + 4].to_u64() << 8)
+                | data[p + 5].to_u64()
+            if row_count <= JBIG2_MAX_DIM {
+                return .Ok((p + 2, p + 6, .Some(row_count)))
+            }
+        }
+        p += 1
+    }
+    .Ok((data.len(), data.len(), .None))
+}
+
+priv fn jbig2_parse_stream(
+    mut state: Jbig2State,
+    data: [u8],
+    is_globals: bool,
+    max_out: u64,
+) -> Result<(), PdfError> {
+    let bits = jbig2_bits_new(0, data.len())
+    let seg_count: u64 = 0
+    while bits.byte_pos < data.len() {
+        seg_count += 1
+        if seg_count > JBIG2_MAX_SEGMENTS {
+            return .Err(PdfError.Limit("jbig2 segments"))
+        }
+        let seg_num = bits.read_u32_be(data)?
+        let flags = bits.read_u8(data)?
+        let seg_type = flags & 0x3F
+        let page_assoc_4 = (flags & 0x40) != 0
+        let ref_b0 = bits.read_u8(data)?
+        let ref_short = (ref_b0 >> 5).to_u64()
+        let ref_count: u64 = if ref_short < 5 {
+            ref_short
+        } else if ref_short == 7 {
+            let b1 = bits.read_u8(data)?.to_u64()
+            let b2 = bits.read_u8(data)?.to_u64()
+            let b3 = bits.read_u8(data)?.to_u64()
+            let count = (((ref_b0.to_u64() << 24) | (b1 << 16) | (b2 << 8) | b3) & 0x1FFF_FFFF)
+            if count > JBIG2_MAX_REFS {
+                return .Err(PdfError.Limit("jbig2 refs"))
+            }
+            let retain_bytes = (count + 8) / 8
+            if bits.byte_pos + retain_bytes > data.len() {
+                return .Err(PdfError.Truncated("jbig2 retain flags"))
+            }
+            bits.byte_pos += retain_bytes
+            count
+        } else {
+            return .Err(PdfError.Invalid("jbig2 ref count"))
+        }
+        let ref_size: u64 = if seg_num <= 256 {
+            1
+        } else if seg_num <= 65_536 {
+            2
+        } else {
+            4
+        }
+        let refs: Vec<u64> = []
+        let ri: u64 = 0
+        while ri < ref_count {
+            let rnum = if ref_size == 1 {
+                bits.read_u8(data)?.to_u64()
+            } else if ref_size == 2 {
+                bits.read_u16_be(data)?
+            } else {
+                bits.read_u32_be(data)?
+            }
+            if rnum >= seg_num {
+                return .Err(PdfError.Invalid("jbig2 ref cycle"))
+            }
+            refs.push(rnum)
+            ri += 1
+        }
+        let _page_assoc = if page_assoc_4 {
+            bits.read_u32_be(data)?
+        } else {
+            bits.read_u8(data)?.to_u64()
+        }
+        let data_len = bits.read_u32_be(data)?
+        let seg_start = bits.byte_pos
+        let seg_end: u64 = 0
+        let next_pos: u64 = 0
+        let row_override: Option<u64> = .None
+        if data_len == JBIG2_UNKNOWN_LEN {
+            let (end_off, after_off, ov) = jbig2_scan_unknown_len(data, seg_start, seg_type)?
+            seg_end = end_off
+            next_pos = after_off
+            row_override = ov
+        } else {
+            seg_end = std.u64.checked_add(seg_start, data_len) catch {
+                _ => return .Err(PdfError.Invalid("jbig2 segment length"))
+            }
+            if seg_end > data.len() {
+                return .Err(PdfError.Truncated("jbig2 segment data"))
+            }
+            next_pos = seg_end
+        }
+
+        if seg_type == 0 {
+            jbig2_decode_symbol_dict(mut state, seg_num, refs, data, seg_start, seg_end)?
+        } else if seg_type == 4 || seg_type == 6 || seg_type == 7 {
+            if !is_globals || seg_type == 4 {
+                jbig2_decode_text_segment(mut state, seg_num, seg_type, refs, data, seg_start, seg_end, max_out)?
+            }
+        } else if seg_type == 16 {
+            jbig2_decode_pattern_dict(mut state, seg_num, data, seg_start, seg_end)?
+        } else if seg_type == 20 || seg_type == 22 || seg_type == 23 {
+            if !is_globals || seg_type == 20 {
+                jbig2_decode_halftone_region(mut state, seg_num, seg_type, refs, data, seg_start, seg_end, max_out)?
+            }
+        } else if seg_type == 36 || seg_type == 38 || seg_type == 39 {
+            if !is_globals || seg_type == 36 {
+                jbig2_decode_generic_segment(mut state, seg_num, seg_type, data, seg_start, seg_end, row_override, max_out)?
+            }
+        } else if seg_type == 40 || seg_type == 42 || seg_type == 43 {
+            if !is_globals || seg_type == 40 {
+                jbig2_decode_refinement_segment(mut state, seg_num, seg_type, refs, data, seg_start, seg_end, max_out)?
+            }
+        } else if seg_type == 48 {
+            if !is_globals {
+                jbig2_decode_page_info(mut state, data, seg_start, seg_end, max_out)?
+            }
+        } else if seg_type == 49 {
+            if !is_globals {
+                state.page_done = true
+            }
+        } else if seg_type == 50 {
+            if !is_globals && state.has_page && state.page_unknown_height {
+                let sbits = jbig2_bits_new(seg_start, seg_end)
+                let end_row = sbits.read_u32_be(data)?
+                let new_h = std.u64.checked_add(end_row, 1) catch {
+                    _ => return .Err(PdfError.Limit("jbig2 stripe"))
+                }
+                jbig2_bitmap_grow(mut state.page, new_h, state.page_def_pixel, max_out)?
+            }
+        } else if seg_type == 51 {
+            bits.byte_pos = next_pos
+            break
+        } else if seg_type == 52 {
+            // Profiles segment: ignored for decoding.
+        } else if seg_type == 53 {
+            let table = jbig2_parse_custom_huff_table(data, seg_start, seg_end)?
+            state.tables.push(Jbig2TableEntry { seg_num, table })
+        } else if seg_type == 62 {
+            if seg_end - seg_start < 5 {
+                return .Err(PdfError.Truncated("jbig2 extension"))
+            }
+            let ext_flags = data[seg_start + 4]
+            if (ext_flags & 0x80) != 0 {
+                return .Err(PdfError.Unsupported("jbig2 extension"))
+            }
+        } else {
+            return .Err(PdfError.Unsupported("jbig2 segment"))
+        }
+        bits.byte_pos = next_pos
+        if !is_globals && state.page_done {
+            break
+        }
+    }
+    .Ok(())
+}
+
+priv fn jbig2_decode_page_info(
+    mut state: Jbig2State,
+    data: [u8],
+    start: u64,
+    end: u64,
+    max_out: u64,
+) -> Result<(), PdfError> {
+    let bits = jbig2_bits_new(start, end)
+    let w = bits.read_u32_be(data)?
+    let h = bits.read_u32_be(data)?
+    let _x_res = bits.read_u32_be(data)?
+    let _y_res = bits.read_u32_be(data)?
+    let flags = bits.read_u8(data)?
+    let _striping = bits.read_u16_be(data)?
+    if w == 0 {
+        return .Err(PdfError.Invalid("jbig2 empty page"))
+    }
+    let def_pixel = (flags >> 2) & 1
+    state.page_def_pixel = def_pixel
+    if h == JBIG2_UNKNOWN_LEN {
+        state.page_unknown_height = true
+        state.page = jbig2_bitmap_new(w, 0, def_pixel, max_out)?
+    } else {
+        if h == 0 {
+            return .Err(PdfError.Invalid("jbig2 empty page"))
+        }
+        state.page_unknown_height = false
+        state.page = jbig2_bitmap_new(w, h, def_pixel, max_out)?
+    }
+    state.has_page = true
+    .Ok(())
+}
+
+priv fn jbig2_decode_generic_segment(
+    mut state: Jbig2State,
+    seg_num: u64,
+    seg_type: u8,
+    data: [u8],
+    start: u64,
+    end: u64,
+    row_override: Option<u64>,
+    max_out: u64,
+) -> Result<(), PdfError> {
+    let bits = jbig2_bits_new(start, end)
+    let (rw, raw_h, rx, ry, comb_op) = jbig2_parse_region_info(mut bits, data)?
+    let rh = match row_override {
+        .Some(ov) => if ov < raw_h { ov } else { raw_h }
+        .None => raw_h
+    }
+    let flags = bits.read_u8(data)?
+    let mmr = (flags & 1) != 0
+    let template = (flags >> 1) & 3
+    let tpgdon = ((flags >> 3) & 1) != 0
+    let bm = if mmr {
+        let (decoded, _) = jbig2_decode_generic_mmr(data, bits.byte_pos, end, rw, rh)?
+        decoded
+    } else {
+        let (atx, aty) = jbig2_read_gb_at(mut bits, data, template)?
+        let dec = jbig2_arith_new(data, bits.byte_pos, end)
+        let gb_ctx: Vec<u8> = Vec.filled(jbig2_gb_ctx_size(template), 0)
+        jbig2_decode_generic_arith(mut dec, data, mut gb_ctx, rw, rh, template, tpgdon, atx, aty, .None)?
+    }
+    if seg_type == 36 {
+        state.aux_bitmaps.push(Jbig2AuxBitmapEntry { seg_num, bitmap: bm })
+    } else {
+        jbig2_composite_onto_page(mut state, bm, rx, ry, comb_op, max_out)?
+    }
+    .Ok(())
+}
+
+priv fn jbig2_decode_refinement_segment(
+    mut state: Jbig2State,
+    seg_num: u64,
+    seg_type: u8,
+    refs: Vec<u64>,
+    data: [u8],
+    start: u64,
+    end: u64,
+    max_out: u64,
+) -> Result<(), PdfError> {
+    let bits = jbig2_bits_new(start, end)
+    let (rw, rh, rx, ry, comb_op) = jbig2_parse_region_info(mut bits, data)?
+    let flags = bits.read_u8(data)?
+    let template = flags & 1
+    let tpgron = ((flags >> 1) & 1) != 0
+    let ratx0: i64 = 0
+    let raty0: i64 = 0
+    let ratx1: i64 = 0
+    let raty1: i64 = 0
+    if template == 0 {
+        ratx0 = bits.read_i8(data)?
+        raty0 = bits.read_i8(data)?
+        ratx1 = bits.read_i8(data)?
+        raty1 = bits.read_i8(data)?
+    }
+    let ref_bm = if refs.len() > 0 {
+        match jbig2_find_aux_bitmap(state, refs[0]) {
+            .Some(b) => b
+            .None => return .Err(PdfError.Invalid("jbig2 missing ref bitmap"))
+        }
+    } else {
+        if !state.has_page {
+            return .Err(PdfError.Invalid("jbig2 missing page info"))
+        }
+        jbig2_bitmap_slice(state.page, rx, ry, rw, rh)?
+    }
+    let dec = jbig2_arith_new(data, bits.byte_pos, end)
+    let gr_ctx: Vec<u8> = Vec.filled(jbig2_gr_ctx_size(template), 0)
+    let bm = jbig2_decode_refinement(
+        mut dec, data, mut gr_ctx, rw, rh, ref_bm,
+        0, 0, template, tpgron, ratx0, raty0, ratx1, raty1,
+    )?
+    if seg_type == 40 {
+        state.aux_bitmaps.push(Jbig2AuxBitmapEntry { seg_num, bitmap: bm })
+    } else {
+        jbig2_composite_onto_page(mut state, bm, rx, ry, comb_op, max_out)?
+    }
+    .Ok(())
+}
+
+priv fn jbig2_decode_text_segment(
+    mut state: Jbig2State,
+    seg_num: u64,
+    seg_type: u8,
+    refs: Vec<u64>,
+    data: [u8],
+    start: u64,
+    end: u64,
+    max_out: u64,
+) -> Result<(), PdfError> {
+    let bits = jbig2_bits_new(start, end)
+    let (rw, rh, rx, ry, r_comb_op) = jbig2_parse_region_info(mut bits, data)?
+    let flags = bits.read_u16_be(data)?
+    let sb_huff = (flags & 1) != 0
+    let sb_refine = ((flags >> 1) & 1) != 0
+    let log_strips = (flags >> 2) & 3
+    let strips = 1u64 << log_strips
+    let ref_corner = ((flags >> 4) & 3).to_u8()
+    let transposed = ((flags >> 6) & 1) != 0
+    let sb_comb_op = ((flags >> 7) & 3).to_u8()
+    let sb_def_pixel = ((flags >> 9) & 1).to_u8()
+    let sb_ds_offset = jbig2_sign_extend_5(flags >> 10)
+    let sb_rtemplate = ((flags >> 15) & 1).to_u8()
+
+    let huff_flags: u64 = if sb_huff { bits.read_u16_be(data)? } else { 0 }
+    let ratx0: i64 = 0
+    let raty0: i64 = 0
+    let ratx1: i64 = 0
+    let raty1: i64 = 0
+    if sb_refine && sb_rtemplate == 0 {
+        ratx0 = bits.read_i8(data)?
+        raty0 = bits.read_i8(data)?
+        ratx1 = bits.read_i8(data)?
+        raty1 = bits.read_i8(data)?
+    }
+    let num_instances = bits.read_u32_be(data)?
+    if num_instances > JBIG2_MAX_INSTANCES {
+        return .Err(PdfError.Limit("jbig2 text instances"))
+    }
+    let syms = jbig2_collect_in_syms(state, refs)?
+    let params = Jbig2TextParams {
+        width: rw,
+        height: rh,
+        use_refine: sb_refine,
+        strips,
+        ref_corner,
+        transposed,
+        comb_op: sb_comb_op,
+        def_pixel: sb_def_pixel,
+        ds_offset: sb_ds_offset,
+        rtemplate: sb_rtemplate,
+        ratx0,
+        raty0,
+        ratx1,
+        raty1,
+        num_instances,
+    }
+    let gr_ctx: Vec<u8> = Vec.filled(jbig2_gr_ctx_size(sb_rtemplate), 0)
+    let bm = if sb_huff {
+        let user_tables = jbig2_collect_user_tables(state, refs)
+        let user_idx: u64 = 0
+        let fs_sel = huff_flags & 3
+        let ds_sel = (huff_flags >> 2) & 3
+        let dt_sel = (huff_flags >> 4) & 3
+        let rdw_sel = (huff_flags >> 6) & 3
+        let rdh_sel = (huff_flags >> 8) & 3
+        let rdx_sel = (huff_flags >> 10) & 3
+        let rdy_sel = (huff_flags >> 12) & 3
+        let rsize_sel: u64 = if ((huff_flags >> 14) & 1) == 1 { 3 } else { 0 }
+        let fs_id: u64 = match fs_sel { 0 => 6, 1 => 7, 3 => 6, _ => return .Err(PdfError.Invalid("jbig2 text huff fs")) }
+        let ds_id: u64 = match ds_sel { 0 => 8, 1 => 9, 2 => 10, 3 => 8, _ => return .Err(PdfError.Invalid("jbig2 text huff ds")) }
+        let dt_id: u64 = match dt_sel { 0 => 11, 1 => 12, 2 => 13, 3 => 11, _ => return .Err(PdfError.Invalid("jbig2 text huff dt")) }
+        let rdw_id: u64 = match rdw_sel { 0 => 14, 1 => 15, 3 => 14, _ => return .Err(PdfError.Invalid("jbig2 text huff rdw")) }
+        let rdh_id: u64 = match rdh_sel { 0 => 14, 1 => 15, 3 => 14, _ => return .Err(PdfError.Invalid("jbig2 text huff rdh")) }
+        let rdx_id: u64 = match rdx_sel { 0 => 14, 1 => 15, 3 => 14, _ => return .Err(PdfError.Invalid("jbig2 text huff rdx")) }
+        let rdy_id: u64 = match rdy_sel { 0 => 14, 1 => 15, 3 => 14, _ => return .Err(PdfError.Invalid("jbig2 text huff rdy")) }
+        let fs_tbl = jbig2_pick_huff_table(fs_sel, fs_id, user_tables, mut user_idx)?
+        let ds_tbl = jbig2_pick_huff_table(ds_sel, ds_id, user_tables, mut user_idx)?
+        let dt_tbl = jbig2_pick_huff_table(dt_sel, dt_id, user_tables, mut user_idx)?
+        let rdw_tbl = jbig2_pick_huff_table(rdw_sel, rdw_id, user_tables, mut user_idx)?
+        let rdh_tbl = jbig2_pick_huff_table(rdh_sel, rdh_id, user_tables, mut user_idx)?
+        let rdx_tbl = jbig2_pick_huff_table(rdx_sel, rdx_id, user_tables, mut user_idx)?
+        let rdy_tbl = jbig2_pick_huff_table(rdy_sel, rdy_id, user_tables, mut user_idx)?
+        let rsize_tbl = jbig2_pick_huff_table(rsize_sel, 1, user_tables, mut user_idx)?
+        let sym_id_tbl = jbig2_decode_sym_id_huff_table(mut bits, data, syms.len())?
+        let tbls = Jbig2TextHuffTables {
+            fs: fs_tbl,
+            ds: ds_tbl,
+            dt: dt_tbl,
+            rdw: rdw_tbl,
+            rdh: rdh_tbl,
+            rdx: rdx_tbl,
+            rdy: rdy_tbl,
+            rsize: rsize_tbl,
+            sym_id: sym_id_tbl,
+        }
+        jbig2_decode_text_huff(params, syms, mut bits, data, tbls, mut gr_ctx)?
+    } else {
+        let dec = jbig2_arith_new(data, bits.byte_pos, end)
+        let ictx = jbig2_int_ctxs_new()
+        let code_len = jbig2_ceil_log2(syms.len())
+        if code_len > 20 {
+            return .Err(PdfError.Limit("jbig2 iaid width"))
+        }
+        let iaid_ctx: Vec<u8> = Vec.filled(1u64 << code_len, 0)
+        jbig2_decode_text_arith(params, syms, mut dec, data, mut ictx, mut gr_ctx, code_len, mut iaid_ctx)?
+    }
+    if seg_type == 4 {
+        state.aux_bitmaps.push(Jbig2AuxBitmapEntry { seg_num, bitmap: bm })
+    } else {
+        jbig2_composite_onto_page(mut state, bm, rx, ry, r_comb_op, max_out)?
+    }
+    .Ok(())
+}
+
+// ── Public crate entry point ────────────────────────────────────────────────
+
+/// Decode a PDF embedded JBIG2 stream (ISO 32000-1 §7.4.7 / ISO/IEC 14492).
+/// Returns packed MSB-first 1-bit rows with PDF default polarity
+/// (0 = black, 1 = white; trailing row padding bits are 0).
+priv fn decode_jbig2(input: [u8], globals: Option<[u8]>, max_out: u64) -> Result<Vec<u8>, PdfError> {
+    let state = jbig2_state_new()
+    match globals {
+        .Some(gbytes) => {
+            jbig2_parse_stream(mut state, gbytes, true, max_out)?
+        }
+        .None => {}
+    }
+    jbig2_parse_stream(mut state, input, false, max_out)?
+    if !state.has_page {
+        return .Err(PdfError.Invalid("jbig2 missing page info"))
+    }
+    if state.page.width == 0 || state.page.height == 0 {
+        return .Err(PdfError.Invalid("jbig2 empty page"))
+    }
+    jbig2_bitmap_to_pdf(state.page, max_out)
+}

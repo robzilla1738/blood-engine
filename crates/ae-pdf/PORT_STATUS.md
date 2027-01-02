@@ -43,17 +43,14 @@ extended with image, clipping, shading, and pattern rasterization):
 - Document value support: PDF real numbers (`Value.Real(f64)`) now parse for
   object dictionaries/arrays and page boxes alongside integers, without
   changing existing text extraction behavior.
-- Tests: 64 passing (47 prior tests preserved plus earlier coverage for blend
-  modes and ExtGState Form `/SMask`, Separation/DeviceN/Lab images and content
-  colors, sampled/calculator shading functions, stroke and uncolored patterns,
-  invisible text mode 3 plus font-width clipping, Group 4 byte alignment and
-  truncated-row errors, and new cases for CMap `/UseCMap` chains, Type 0
-  `/W`/`/DW` widths, ICCBased RGB profile transforms and Indexed palettes over
-  Lab/Separation bases, Type 1 function-based shadings plus calculator
-  loop/string operators, SoftMask `/TR`/`/BC`/image `/G`, DCT `/Decode`
-  inversion, indirect object-stream lengths, uncolored-pattern cell color
-  suppression and TilingType validation, T.6 uncompressed mode, embedded
-  Type 1 encoding parsing, and image SMask `/Matte` un-premultiplication). The
+- Tests: 90 passing (64 prior tests preserved — updated stale `JPXDecode`
+  unknown-filter assertions to test genuinely unknown filter names and
+  `JPXDecode` signature rejection — plus 26 new tests covering Standard
+  Security Handler R2–R6 encryption with OpenSSL vectors and encrypted `ObjStm`
+  + `XRef` streams, pure-Blood `JPXDecode` JPEG 2000 against real `ffmpeg`
+  fixtures, pure-Blood `JBIG2Decode` segments/MQ/Annex A/B/MMR/refinement/
+  halftones, and end-to-end `render_page` tests for both `JPXDecode` and
+  `JBIG2Decode` with indirect `/JBIG2Globals`). The
   Rust reference at `80d9660b` carries 12 tests total (`content` 1,
   `document` 6, `render` 5); `git diff 47e5ce48..80d9660b -- crates/ae-pdf`
   only touches `src/document.rs`, `src/lib.rs`, and `src/render.rs` (no
@@ -70,14 +67,42 @@ Implemented beyond the Rust reference crate scope:
   resolution and cycle/limit checks. Hybrid-reference `/XRefStm` supplements
   classic tables.
 - Filter chains: `FlateDecode`/`Fl`, `LZWDecode`/`LZW` (with `EarlyChange`),
-  `ASCIIHexDecode`/`AHx`, `ASCII85Decode`/`A85`, `RunLengthDecode`/`RL`, and
-  `DCTDecode`/`DCT`. Image XObject streams retain their raw filter bytes until
-  image decoding so image-specific parameters (`/Width`/`/Height` as CCITT
-  `/Columns`/`/Rows`, color space, decode arrays) are applied correctly. DCT
-  streams are JPEG-validated and decoded through `ae-codec` into canonical
-  straight RGBA8 pixels; image `/Decode` arrays (1/3 components) and ICCBased
-  RGB matrix profiles are applied to the decoded pixels. All outputs stay
-  under bounded limits; malformed data maps to typed `PdfError` values.
+  `ASCIIHexDecode`/`AHx`, `ASCII85Decode`/`A85`, `RunLengthDecode`/`RL`,
+  `DCTDecode`/`DCT`, `JPXDecode`/`JPX`, `JBIG2Decode`/`JBIG2`, and
+  `/Crypt /Identity` (stripped before stream filter execution). Image XObject
+  streams retain their raw filter bytes until image decoding so image-specific
+  parameters (`/Width`/`/Height` as CCITT `/Columns`/`/Rows`, `/JBIG2Globals`,
+  color space, decode arrays) are applied correctly. DCT and JPX streams
+  decode into canonical straight RGBA8 pixels; image `/Decode` arrays (1/3
+  components) and ICCBased RGB matrix profiles are applied to the decoded
+  pixels. All outputs stay under bounded limits; malformed data maps to typed
+  `PdfError` values.
+- `JPXDecode`/`JPX` (pure-Blood ISO/IEC 15444-1 JPEG 2000 decoder in
+  `jpx.blood`): bare J2K codestreams and JP2 containers (`ftyp`/`jp2h`/`ihdr`/
+  `colr`/`pclr`/`cmap`/`cdef`/`jp2c`), `SOC`/`SIZ`/`COD`/`COC`/`QCD`/`QCC`/
+  `POC`/`RGN`/`PPM`/`PPT`/`SOT`/`SOD`/`EOC`, Annex C MQ arithmetic coder, tag
+  trees, all 5 progression orders (`LRCP`/`RLCP`/`RPCL`/`PCRL`/`CPRL` + `POC`),
+  Tier-1 EBCOT, 5-3 integer and 9-7 float DWT (multi-tile, odd/1x1), RCT/ICT,
+  1–16-bit signed/unsigned, `GRAY`/`RGB`/`RGBA`/`CMYK`/`sYCC`, `pclr`+`cmap`
+  palette expansion, and `cdef` premultiplied-to-straight alpha.
+- `JBIG2Decode`/`JBIG2` (pure-Blood ISO/IEC 14492 decoder in `jbig2.blood`):
+  embedded PDF streams + indirect page-0 `/JBIG2Globals`, symbol dictionary
+  (`0`), text regions (`4`/`6`/`7`), pattern dictionary (`16`), halftone
+  regions (`20`/`22`/`23`), generic regions (`36`/`38`/`39`, MQ + T.6 MMR
+  reusing `filters.blood`), refinement regions (`40`/`42`/`43`), page/stripe/
+  EOF/profile/custom-Huffman/extension segments (`48`/`49`/`50`/`51`/`52`/`53`/
+  `62`), Annex E MQ coder, all 14 Annex A integer decoders + `IAID`, and all
+  15 Annex B Huffman tables (B.1–B.15) + Annex B.3 canonical code builder.
+  Output inverts JBIG2 polarity to PDF default (`0 = black, 1 = white`) with
+  trailing row pad bits cleared to `0`.
+- Standard Security Handler encryption (`crypt.blood`, ISO 32000-1 §7.6 &
+  ISO 32000-2 §7.6.4): R2 (RC4-40), R3 (RC4-128), R4 (RC4-128 / AES-128-CBC,
+  `/EncryptMetadata false`, `/Crypt /Identity`), R5 (AES-256-CBC SHA-256), and
+  R6 (AES-256-CBC Algorithm 2.B), user and owner password verification, empty
+  user password auto-open, per-object string & stream decryption (including
+  encrypted `ObjStm` streams without double-decrypting inner objects), plus
+  `is_encrypted`, `extract_text_with_password`, `page_count_with_password`,
+  `page_display_list_with_password`, and `render_page_with_password`.
 - `CCITTFaxDecode`/`CCF` Group 3 1-D, Group 3 2-D mixed (T.4 line tags), and
   Group 4 2-D (T.6 pass/horizontal/vertical modes, T.6 uncompressed mode
   extension `0000001xxx` with `xxx = 111` decoding literal zero-run pels and
@@ -195,13 +220,22 @@ Implemented beyond the Rust reference crate scope:
 
 Honest gaps:
 
-- `JPXDecode`, `JBIG2Decode`, `Crypt`, and other filters outside the list
-  above are still `Unsupported("filter")`. `CCITTFaxDecode` T.6 2-D
+- Non-`Identity` `/Crypt` filters outside the document `StmF`/`StrF`,
+  non-`Standard` security handlers, and filters outside the list above are
+  still `Unsupported`. `CCITTFaxDecode` T.6 2-D
   extension selectors other than `xxx = 111` (uncompressed mode) are
   fail-closed `Unsupported("ccitt extension")`, and 1-D Group 3 uncompressed
   mode (`000000001111`) is not decoded; `/DamagedRowsBeforeError` recovery
   only resynchronizes Group 3 streams with `/EndOfLine` and `/EndOfBlock`;
   Group 3 mixed streams require the T.4 line tag bit after each EOL.
+- `JPXDecode`: JP2 `colr` `meth == 2`/`3` (ICC profiles) are skipped safely
+  and fall back to component-count/`cdef` mapping without ICC LUT transforms;
+  `sYCC` (`enum_cs=18`) uses ISO/IEC 15444-1 full-range equations with
+  nearest-neighbor chroma upsampling; `CMYK` (`enum_cs=12`) uses `(1-C)*(1-K)`.
+- `JBIG2Decode`: verified via local T.88 MQ/Annex A/B/MMR encoders and Python
+  cross-checks (`jbig2dec`/`jbig2enc` are not installed on this Mac); single-page
+  PDF decode stops on segment `49`/`51`; halftone MMR consumes optional 24-bit
+  EOFB per plane and clamps out-of-range gray indices.
 - DCTDecode consumes `ae-codec`'s canonical straight RGBA8 pixels (with its
   Exif-orientation handling), verifies decoded dimensions against the image
   dictionary, applies `/Decode` for 1- and 3-component data and RGB ICCBased
@@ -260,7 +294,9 @@ Honest gaps:
   streams whose own `/Length` is an indirect direct-integer reference
   (recursive with an 8-level bound); an object stream that requires
   encrypted decoding is not resolved.
-- Encryption and linearization are out of scope.
+- Linearization is out of scope; indirect `/Length` bootstrap on an xref
+  stream itself does not decrypt an encrypted object stream prior to loading
+  `/Encrypt`.
 
 Tests: 53 passing tests covering the original reference cases (updated where
 filter/predictor rejection became supported behavior), generated xref-stream,
