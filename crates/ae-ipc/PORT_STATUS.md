@@ -167,5 +167,28 @@ Remaining ae-ipc gaps after T277:
 - `SharedSurfaceHandle`/`GpuFenceHandle` expose owned raw descriptors and close,
   but there is no dedicated send/receive helper pairing them with their metadata
   frame in one call (callers combine metadata codec with `send_raw_with_fd`).
+## Track A Port 3/7: pure-Blood POSIX IPC (zero C)
+
+- Deleted `crates/ae-ipc/posix_bridge.c` (1,300 lines) and removed all
+  `ae_ipc_*` symbols and `c_sources` from `crates/ae-ipc/package.blood`.
+- Replaced `PosixIpcFfi` with `pub shareable service PosixIpcFfi default
+  PosixIpcFfi.Live` backed by `PosixLibc` (`crates/ae-ipc/posix_libc.blood`),
+  calling libc directly with explicit macOS and Linux constants and struct
+  layouts (`msghdr`, `cmsghdr`, `iovec`, `timeval`, `stat.st_size`, errno,
+  `F_DUPFD_CLOEXEC`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `MSG_CTRUNC`, `MEMFD`).
+- Shared-memory handles use thread-safe `std.hot.try_box_new_shared<ShmSlot>`
+  opaque `u64` tokens (`Result<u64, i32>` on `shm_create`/`shm_open`/
+  `shm_adopt`) with zero C globals and zero fixed 128-slot cap.
+- `spawn_process` now uses `posix_spawn` directly (no `fork`).
+  `fork_process()` stays on direct libc `fork` temporarily until its 3
+  cross-crate callers (`ae-kernel/storage_proc.blood`,
+  `ae-embed/storage_process.blood`, `ae-sandbox/sandbox_tests.blood`) migrate
+  to re-exec helpers.
+- `PosixIpcFfi.Live` requires `std.Unsafe` at `provide` roots (`ae-ipc`,
+  `ae-embed`, `ae-kernel`, `ae-renderer`, `ae-sandbox`); all intermediate
+  `needs { PosixIpcFfi }` signatures stay unchanged.
+- Tests: Blood `ae-ipc` = **38** active tests (37 prior + `posix_spawn` custom
+  env & fd 3 inheritance test).
+
 - Socket timeout setters are exercised for validation/application; blocking
   `std.sys.Net` channel reads still rely primarily on per-call `*_within`.
