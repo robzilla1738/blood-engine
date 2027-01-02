@@ -12,7 +12,7 @@ Rust build instructions separate.
 - **Blood 0.0.26** (pinned in [`../workspace.blood`](../workspace.blood) as
   `toolchain: "0.0.26"`).
 - A POSIX shell and macOS or Linux host. The primary recorded verification
-  snapshot is from **macOS arm64** (Darwin) on the current tree at `028245b1b`. The
+  snapshot is from **macOS arm64** (Darwin) on the current tree at `c855b60b2`. The
   last recorded Docker **Ubuntu 24.04 arm64** (native arm64, Blood 0.0.26
   linux-arm64) full `blood test` on the pre-wave-2 tree passed
   **6,105/6,105 tests, 0 failed, 125 skipped, 0 refused** (`blood check` ok);
@@ -82,12 +82,12 @@ blood lint
 ```
 
 Expected results for the recorded 0.0.26 snapshot (current tree at
-`028245b1b`):
+`c855b60b2`):
 
 | Command | Result |
 | --- | --- |
 | `blood check` | `ok: check` |
-| `blood test --timeout 240` | `6506 passed, 0 failed, 0 refused, 8 skipped` (`picked=6506 executed=4704 passed=6506 failed=0 skipped=8 refused=0 cached=1802` current passing run; 7 `@skip` declarations plus the Linux-only Vulkan test skipped on macOS) |
+| `blood test --timeout 240` | `6542 passed, 0 failed, 0 refused, 8 skipped` (`picked=6542 executed=6541 passed=6542 failed=0 skipped=8 refused=0 cached=1` current passing run; 7 `@skip` declarations plus the Linux-only Vulkan test skipped on macOS) |
 | `blood test fuzz --fuzz 8` | picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0 — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
 | `blood lint` | Exit 1 with 0 errors, 217 warnings, 2,502 advice (2,719 findings; not a build failure) |
 

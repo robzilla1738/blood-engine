@@ -13,16 +13,16 @@ exact remaining gaps are documented per crate in `PORT_STATUS.md` files and
 
 ## Verification snapshot
 
-Taken on **2026-12-31** on **Darwin arm64 (macOS)** with Blood **0.0.26**
+Taken on **2027-01-01** on **Darwin arm64 (macOS)** with Blood **0.0.26**
 (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) from `blood-engine/`
-at `028245b1b` (includes T149–T278, automatic GC collection in nested calls,
-and entropy-seeded realm fixes). No Rust files were modified or built for
+at `c855b60b2` (includes T149–T278, window chrome redesign, Retina rendering,
+address-bar search, and automatic GC collection in nested calls). No Rust files were modified or built for
 these checks.
 
 | Command (run from `blood-engine/`) | Result |
 | --- | --- |
 | `blood check` | `ok: check` (whole workspace) |
-| `blood test --timeout 240` | `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8 refused=0 cached=1802` (current tree at `028245b1b`) |
+| `blood test --timeout 240` | `ok listed=0 picked=6542 executed=6541 passed=6542 failed=0 skipped=8 refused=0 cached=1` (current tree at `c855b60b2`) |
 | `blood test fuzz --fuzz 8` | `ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0` — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
 | `blood lint --json` | Exit 1 because findings exist: `count=2719 errors=0 warnings=217 advice=2502` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (workspace membership, relative links, package-attached numeric claims) |
@@ -36,19 +36,19 @@ source declarations: `ae-a11y` 179, `ae-agent` 14, `ae-appkit` 21, `ae-audio`
 `ae-encoding` 68, `ae-extensions` 27, `ae-gc` 79, `ae-gpu` 56 (55
 macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 37,
 `ae-ipc-schema` 58, `ae-jit` 273, `ae-jit-masm` 2, `ae-js-bytecode` 12,
-`ae-js-syntax` 34, `ae-js-vm` 292, `ae-kernel` 48, `ae-layout` 572, `ae-net`
-503, `ae-page` 127 (1 skip; 128 declarations), `ae-paint` 165, `ae-pdf` 64,
+`ae-js-syntax` 34, `ae-js-vm` 302, `ae-kernel` 48, `ae-layout` 574, `ae-net`
+503, `ae-page` 128 (1 skip; 129 declarations), `ae-paint` 165, `ae-pdf` 64,
 `ae-raster` 91, `ae-regex` 60, `ae-render-tree` 35 (2 skips; 37 declarations),
-`ae-renderer` 28, `ae-runtime` 257, `ae-sandbox` 30, `ae-shader` 19,
-`ae-shell` 222, `ae-shell-headless` 314 (1 skip; 315 declarations),
+`ae-renderer` 28, `ae-runtime` 258, `ae-sandbox` 31, `ae-shader` 19,
+`ae-shell` 237, `ae-shell-headless` 315 (1 skip; 316 declarations),
 `ae-specgen` 9, `ae-storage` 93, `ae-storage-kv` 38 (2 upstream heavy gates
 skipped; 40 local declarations), `ae-style` 337 (1 WPT skip; 338 declarations),
 `ae-testing` 390, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
 `ae-webidl` 3, `ae-webnn` 12, `ae-webrtc` 35, `ae-workers` 12, `ae-xml` 32,
 `ae-xslt` 69, `fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0;
-total **6,529 non-skipped source declarations**, **7 `@skip` declarations**,
-and **6,536 declarations** including skipped/target-gated tests. The macOS run
-picks 6,528 (the Linux-only Vulkan test is not picked on macOS and is reported
+total **6,543 non-skipped source declarations**, **7 `@skip` declarations**,
+and **6,550 declarations** including skipped/target-gated tests. The macOS run
+picks 6,542 (the Linux-only Vulkan test is not picked on macOS and is reported
 as skipped) with 8 runtime skips. Scoped queries include
 transitive dependency tests (for example `blood test crates/ae-testing` reports
 390 picked / 390 passed / 0 skipped). All skips are listed below.
@@ -103,12 +103,12 @@ warning), `unmarked_copy` (79), `shadowed_param` (79), `bool_param_flag` (39),
 `while_push_grow` (4), `redundant_overflow_wrap` (2), `needless_get_cloned`
 (1), `silent_try_discard` (1), `reverse_pop_drain` (1); warnings also include
 `clone_in_loop` (34), `redundant_self_copy` (25), `sleep_in_test` (15),
-`silent_catch` (6), `empty_catch_swallow` (3). Per package: `ae-shell` 626,
-`ae-page` 320, `ae-testing` 289, `ae-js-vm` 212, `ae-storage` 181, `fuzz` 146,
-`ae-layout` 143, `ae-style` 137, `ae-paint` 100, `ae-ipc-schema` 85, `ae-embed`
-82, `ae-text` 80, `ae-shell-headless` 71, `ae-css` 62, `ae-kernel` 52,
-`ae-runtime` 20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14, `ae-renderer` 13,
-`ae-codegen` 12, `ae-ipc` 10, `ae-appkit` 6, `ae-render-tree` 6, `ae-raster` 3,
+`silent_catch` (6), `empty_catch_swallow` (3). Per package: `ae-shell` 237,
+`ae-page` 128, `ae-testing` 390, `ae-js-vm` 302, `ae-storage` 93, `fuzz` 146,
+`ae-layout` 574, `ae-style` 337, `ae-paint` 165, `ae-ipc-schema` 58, `ae-embed`
+82, `ae-text` 258, `ae-shell-headless` 315, `ae-css` 336, `ae-kernel` 48,
+`ae-runtime` 258, `ae-specgen` 9, `ae-net` 503, `ae-jit` 273, `ae-renderer` 28,
+`ae-codegen` 61, `ae-ipc` 37, `ae-appkit` 21, `ae-render-tree` 35, `ae-raster` 91,
 2 each in `ae-a11y`, `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, and 1
 each in `ae-dom`, `ae-embed-ffi`, `ae-js-syntax`, `ae-wasm`. Lint debt is
 documented, not blocking check/test. See [TESTING.md](TESTING.md#lint-status).
@@ -119,7 +119,7 @@ documented, not blocking check/test. See [TESTING.md](TESTING.md#lint-status).
 | --- | ---: | --- |
 | Rust workspace crates mirrored | 56 | 56/56 Blood packages exist (54 pre-80d + `ae-idl`, `ae-page`) |
 | Complete port scope | 55 | Public API/module coverage and ported tests pass (with documented reference/Blood gaps and limits; not full 80d9660b parity) |
-| Partial crates | 1 | `ae-js-vm` — arena interpreter (301 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
+| Partial crates | 1 | `ae-js-vm` — arena interpreter (302 tests) with T149–T237 and T261/T265 slices; remaining gaps in `crates/ae-js-vm/PORT_STATUS.md` |
 | Ancillary packages | 5 | `xtask` (22 tests), `bindings` (19 tests), `devtools-ui` (7 tests), `fuzz` (262 tests; 88 seeded targets, 82 seed files), and `cli` (0 tests; thin root CLI wrapper for `ae-shell-headless`) |
 | Packages with `PORT_STATUS.md` | 53 | Listed below; `ae-base`, `ae-jit-masm`, and `ae-js-syntax` record limits in module comments/docs |
 
@@ -143,7 +143,7 @@ or erases reference-scope limits.
 
 Several have honest limits that do not reduce port scope but matter for users:
 
-- **`ae-js-vm` (partial, 301 tests):** arena interpreter with `JsValue`/`Vec`
+- **`ae-js-vm` (partial, 302 tests):** arena interpreter with `JsValue`/`Vec`
   arenas, WebAssembly JS API, broad WebCrypto, Intl/Temporal subset, modules/
   source-phase/ShadowRealm, Worker/WebSocket interfaces, streams/fetch objects,
   DOM platform with XPath/XSLTProcessor/HTML extras/IndexedDB JS, mark-and-sweep

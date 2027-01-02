@@ -38,15 +38,15 @@ package `PORT_STATUS.md`.
   [`workspace.blood`](workspace.blood); workspace members are `crates/*`,
   `devtools-ui`, `xtask`, `bindings`, `fuzz`, and `cli`. All packages are
   version `0.1.0`.
-- **Verification snapshot (2026-12-31, macOS arm64; last recorded full run
-  at `028245b1b`):**
+- **Verification snapshot (2027-01-01, macOS arm64; last recorded full run
+  at `c855b60b2`):**
   - `blood check` — clean (`ok: check`)
-  - `blood test --timeout 240` — last recorded run: **6,506 picked / 6,506 passed / 0 failed /
-    8 skipped / 0 refused** (`picked=6506 executed=4704 passed=6506 failed=0
-    skipped=8 refused=0 cached=1802`; the 8 skips are 7 `@skip` declarations
-    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,529
-    non-skipped tests, 7 `@skip` declarations, 6,536 declarations total**. See
-    [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2026-12-31-current-tree-at-028245b1b).
+  - `blood test --timeout 240` — last recorded run: **6,542 picked / 6,542 passed / 0 failed /
+    8 skipped / 0 refused** (`picked=6542 executed=6541 passed=6542 failed=0
+    skipped=8 refused=0 cached=1`; the 8 skips are 7 `@skip` declarations
+    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,543
+    non-skipped tests, 7 `@skip` declarations, 6,550 declarations total**. See
+    [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2027-01-01-current-tree-at-c855b60b2).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
     failed=0 skipped=174 refused=0`)
@@ -89,7 +89,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   budget, and the login TLS/H2 session pooling/cookie jar fixture. `ae-storage`
   gained the IndexedDB server/proto/wire/service bridge (93 tests); T232 added
   the kernel storage channel adapter/IDB batch round trip.
-- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (301 tests, partial)
+- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (302 tests, partial)
   adds XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/Performance/MessageChannel/
   requestIdleCallback/FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS
   bindings, rejection events, module Workers/`importScripts`/`WorkerLocation`,
@@ -169,7 +169,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   SHM/memfd/seals/SCM_RIGHTS/process supervision and forked OS storage child,
   and T277 descriptor-bearing `LoadDocumentShm`/`AttachFonts`/`AttachRing`,
   sealed `BulkCommand`/bulk credit, socket timeouts, surface/fence handles,
-  and renderer realm interrupt/cancel. `ae-sandbox` (30 tests) adds per-role
+  and renderer realm interrupt/cancel. `ae-sandbox` (31 tests) adds per-role
   profiles/scoped policy.
 - **Shell/embed/AppKit/testing:** `ae-shell-headless` (314 active tests, 1
   skipped declaration: the manual golden helper) adds WebDriver backend/CLI/
@@ -274,7 +274,7 @@ blood-engine/
 └── LICENSE                  # MIT (copy of the upstream Aux Engine LICENSE)
 ```
 
-There are 1,494 `.blood` files totalling 1,185,882 lines (source, tests, and
+There are 1,494 `.blood` files totalling 1,189,217 lines (source, tests, and
 generated data tables), plus vendored fixture slices under package
 `testdata/` directories and 82 seed files under `fuzz/seeds/`. The `.gitignore`
 excludes `/target`, `/.blood`, `*.swp`, and `.DS_Store`.
@@ -327,7 +327,7 @@ gaps are:
   `ABI_VERSION` 1), live Chrome/WindowServer/Wayland/Linux x86_64 evidence,
   and lint debt. The
   per-crate gaps are catalogued below and in [docs/PARITY.md](docs/PARITY.md).
-- **`ae-js-vm` is partial (301 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (302 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions, `TextEncoder`/`TextDecoder`,
   `structuredClone`, `URL`/`URLSearchParams`, `AbortController`/`AbortSignal`,
@@ -424,7 +424,7 @@ gaps are:
   chunks or in-flight socket cancel), SVG text/textPath legacy path, and SMIL
   root box animation; see
   [`crates/ae-page/PORT_STATUS.md`](crates/ae-page/PORT_STATUS.md).
-- **`ae-shell` (230 tests) and `ae-appkit` (21 tests), 251 combined.** T263/T266/T273/T278 add
+- **`ae-shell` (237 tests) and `ae-appkit` (21 tests), 258 combined.** The headed macOS window uses the single-row chrome redesign with a shared light/dark palette, oxblood accent, cached chrome rendering, working internal/error pages, hover controls, macOS traffic-light forwarding, window dragging/full-screen toolbar handling, backing-scale Retina rendering, and address-bar DuckDuckGo search through `resolve_omnibox_input`; `scripts/build-macos-app.sh` packages `Blood Engine.app` with `BloodEngine.icns`. T263/T266/T273/T278 add
   retained command-level `ViewportRenderer`, scroll-only reuse/tile/sprite
   grouping, full AppKit `NSTextInputClient` protocol/`interpretKeyEvents:`/
   screen rect/plain-key routing, WebDriver durable storage runtime/live bounds,
@@ -473,8 +473,8 @@ gaps are:
   remote fetch, AAT/SVG-in-OT fonts, curated dictionaries, deterministic CFF
   random, `shape_text*` default `ppem = 0`, Unicode 17 regex tables) in
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
-- **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (257 tests),
-  `ae-embed` (112 tests), `ae-shell` (230 tests), `ae-shell-headless` (314
+- **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (258 tests),
+  `ae-embed` (112 tests), `ae-shell` (237 tests), `ae-shell-headless` (314
   tests), `ae-testing` (390 tests), `ae-devtools` (20 tests), `ae-page` (127
   tests), `ae-idl` (6 tests), `ae-storage` (93 tests), `ae-storage-kv` (38
   tests, 2 skipped heavy gates), `ae-wasm` (180 tests), `ae-webgpu` (20 tests),

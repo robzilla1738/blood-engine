@@ -5,6 +5,35 @@ edition of Aux Engine under `blood-engine/`. The Rust workspace in the upstream
 Aux Engine repository is versioned and documented separately and is untouched by
 Blood Engine changes.
 
+## [Unreleased] — 2027-01-01
+
+- **Window chrome redesign:** the headed macOS shell now uses one calm tab row
+  where the active tab is the address field, quiet tabs sit on the strip, and
+  the shared light/dark palette in `chrome_theme.blood` carries oxblood as its
+  only accent. New-tab, error, crash, and about pages share one layout with
+  working buttons; context menu and find bar float on cards; chrome rendering
+  is cached by document HTML and controls/hover paint over the rendered text.
+- **Retina rendering:** chrome and page frames render at the window backing
+  scale. Chrome text, icons, the mark, overlays, and page content stay sharp on
+  Retina displays instead of being upscaled from 1x points.
+- **Address search and hint:** address-bar input now goes through
+  `resolve_omnibox_input`, so words search DuckDuckGo while URLs and hosts
+  navigate directly; the empty-field hint reads "Search or enter address".
+- **macOS app icon packaging:** `scripts/build-macos-app.sh` builds
+  `Blood Engine.app` with `packaging/macos/BloodEngine.icns`, `Info.plist`, and
+  the release shell/renderer binaries.
+- **macOS live window behavior:** traffic-light events forward to AppKit,
+  empty-strip drags start native window drags, double-clicks zoom, and entering
+  full screen hides the empty toolbar.
+- **CI portability fixes:** ChromeTabsSession detects early child exit on
+  Linux, scripted-server idle grace covers slow platforms, and the SATB pause
+  test warms up lazy allocations before measurement.
+- **Verification (2027-01-01, macOS arm64, Blood 0.0.26):** `blood check` ok;
+  `blood test --timeout 240` reported `picked=6542 executed=6541 passed=6542
+  failed=0 skipped=8 refused=0 cached=1`; `blood run xtask -- status` passed
+  with 0 violations. Current source declares 6,543 non-skipped tests and 7
+  `@skip` declarations (6,550 declarations total).
+
 ## [0.1.0] — 2026-12-30
 
 Initial Blood Engine release plus the 80d9660b parity wave through T243 and the
@@ -51,9 +80,9 @@ crate in `PORT_STATUS.md` files, [docs/PARITY.md](docs/PARITY.md), and
 - Ported unit and integration test suites across the workspace, with vendored
   fixtures under package `testdata/` directories, generated data tables, and
   embedded full corpora in `.blood` files. Current source totals: **1,494
-  `.blood` files, 1,185,882 lines** across 56 crates and 5 ancillary packages
-  (61 entries), declaring **6,529 non-skipped tests and 7 `@skip`
-  declarations** (6,536 declarations). The full macOS run picks 6,528 (the
+  `.blood` files, 1,189,217 lines** across 56 crates and 5 ancillary packages
+  (61 entries), declaring **6,543 non-skipped tests and 7 `@skip`
+  declarations** (6,550 declarations). The full macOS run picks 6,542 (the
   Linux-only Vulkan test is skipped on macOS) with 8 runtime skips.
 - Documentation set under `docs/`:
   [ARCHITECTURE.md](docs/ARCHITECTURE.md), [CRATE_MAP.md](docs/CRATE_MAP.md),
@@ -338,7 +367,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   text paint wiring, T214/T229 nested scrollport translation, T231 SVG markers/
   feImage/patterns/analytic fill/stroke AA, and T239 inline box decorations/
   vertical text decoration lowering. `ae-raster` (91 tests) adds R15/R16/R17/
-  R19/T231/T238 slices. `ae-runtime` (257 tests) adds T173/T202/T214/T229
+  R19/T231/T238 slices. `ae-runtime` (258 tests) adds T173/T202/T214/T229
   scroll and content deltas, T231 SVG vector/SMIL handler, and T239 decoration
   carrier updates. `ae-compositor` (15 tests) adds `FramePacer` and retained
   `LayerTree`.
@@ -351,7 +380,7 @@ The T211–T215 slices are now merged along with later T217–T243 work.
   IDB batch round trip, and T241 `SharedBrowserKernel`/
   `IsolatedSession.with_browser_kernel`/per-tab process references. `ae-sandbox`
   (30 tests) adds per-role Seatbelt profiles and scoped policy; `ae-appkit`
-  (21 tests) adds rich events/IME/surfaces (T179/T196); `ae-shell` (230 tests)
+  (21 tests) adds rich events/IME/surfaces (T179/T196); `ae-shell` (237 tests)
   adds WebDriver backend/broker/PresentBuffer/perf-lab/retained scene cache,
   T213 WebDriver loopback CLI/window flags/context menu/find bar/icons/
   `CachedViewport` dirty chunks, T233 shared-kernel live tabs/retained viewport
@@ -409,10 +438,10 @@ The T211–T215 slices are now merged along with later T217–T243 work.
 
 - `blood check` — `ok: check` (whole workspace).
 - `blood test --timeout 240` — the last recorded full run at `028245b1b` passed
-  `ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8
-  refused=0 cached=1802` on macOS arm64. The current tree declares 6,529 non-skipped
-  tests and 7 `@skip` declarations (6,536 declarations), so the macOS full run
-  picks 6,528 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
+  `ok listed=0 picked=6542 executed=6541 passed=6542 failed=0 skipped=8
+  refused=0 cached=1` on macOS arm64. The current tree declares 6,543 non-skipped
+  tests and 7 `@skip` declarations (6,550 declarations), so the macOS full run
+  picks 6,542 because the Linux-only Vulkan test (`ae.gpu.live linux vulkan
   portable device computes via wgsl spirv`) is skipped on macOS, which
   reported 8 runtime skips. Skips are documented platform/upstream
   `@skip` declarations (1 manual golden helper each in `ae-page`/

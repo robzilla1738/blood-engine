@@ -39,9 +39,9 @@ local declaration once. Package-attached test counts in the documentation are
 local non-skipped source declarations, which is also what the `xtask status`
 numeric-claim audit checks.
 
-### Recorded verification snapshot (2026-12-31, current tree at 028245b1b)
+### Recorded verification snapshot (2027-01-01, current tree at c855b60b2)
 
-Taken from `blood-engine/` at `028245b1b` (includes T149–T278, nested-call
+Taken from `blood-engine/` at `c855b60b2` (includes T149–T278, window chrome redesign, Retina rendering, and nested-call
 automatic GC collection, and entropy-seeded realm fixes) on macOS arm64 with
 Blood 0.0.26:
 
@@ -51,7 +51,7 @@ ok: check
 
 $ blood test --timeout 240
 ...
-ok listed=0 picked=6506 executed=4704 passed=6506 failed=0 skipped=8 refused=0 cached=1802
+ok listed=0 picked=6542 executed=6541 passed=6542 failed=0 skipped=8 refused=0 cached=1
 
 $ blood test fuzz --fuzz 8   # abridged
 ... 88 seeded targets each pass cases=8 ...
@@ -62,8 +62,8 @@ $ blood lint --json
 (exit status 1 because warnings/advice exist)
 ```
 
-Source declarations total 6,536: 6,529 non-skipped plus 7 `@skip`. The macOS
-run picks 6,528 (the Linux-only Vulkan test is not picked and is reported
+Source declarations total 6,550: 6,543 non-skipped plus 7 `@skip`. The macOS
+run picks 6,542 (the Linux-only Vulkan test is not picked and is reported
 skipped) and reports 8 runtime skips. Fresh Docker **Ubuntu 24.04 arm64**
 (native arm64, Blood 0.0.26 linux-arm64) wave-2 evidence on the merged tree is
 6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood check`
@@ -377,8 +377,8 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 6,529
-non-skipped declarations; the macOS full run picks 6,528 because the
+claims against non-skipped source `test "..."` declarations (currently 6,543
+non-skipped declarations; the macOS full run picks 6,542 because the
 Linux-only Vulkan test is skipped on macOS). Also confirm
 [CRATE_MAP.md](CRATE_MAP.md) lists all
 61 entries: 56 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and

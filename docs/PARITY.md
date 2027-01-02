@@ -18,7 +18,7 @@ reference limits carry over unless noted here.
 
 ## ae-js-vm: the partial crate
 
-`ae-js-vm` (`ae.js.vm`, 301 tests) is the only crate marked **Partial**. It
+`ae-js-vm` (`ae.js.vm`, 302 tests) is the only crate marked **Partial**. It
 replaces Rust's NaN-boxed values and moving GC cells with a typed `JsValue`
 enum and `Vec` arenas, and uses explicit `fails` values instead of panics. The
 full module map is in
@@ -365,7 +365,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   Marked-text-only substring, approximate caret x/width without glyph advances,
   direct `CAMetalLayer`/`IOSurface` presentation, and live WindowServer/system-
   IME smoke stay out of scope.
-- **`ae-sandbox` (30 tests):** per-role macOS Seatbelt profiles (renderer/
+- **`ae-sandbox` (31 tests):** per-role macOS Seatbelt profiles (renderer/
   decoder/network/storage/gpu/extension-host), scoped-profile validation,
   macOS strict `sandbox_init`; Linux default remains `PR_SET_NO_NEW_PRIVS` only
   with opt-in `LinuxSandboxFfi` (`sandbox_bridge.c`, 1,185 lines) implementing
@@ -431,7 +431,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
 
 ## Host runtime, shells, embedding, and testing
 
-- **`ae-runtime` (257 tests):** `RuntimeDomHost` implements every `DomHost`
+- **`ae-runtime` (258 tests):** `RuntimeDomHost` implements every `DomHost`
   method, event loop, `WindowProxy`, Web Storage runtime, script preparation,
   document views/hit testing, layout-tree projection, replaced content,
   stylesheets/imports, SVG text/effects; `dom_sync.blood` snapshot bridge,
@@ -457,7 +457,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   reads, full child Window realm, no headed OS window, transport-agnostic,
   `ABI_VERSION` stays 1/header missing T224 exports, no dedicated `ae-idb-io`
   thread, synchronous `DatabaseThread` drain.
-- **`ae-page` (127 tests, 128 declarations; 1 skipped: the manual golden
+- **`ae-page` (128 tests, 129 declarations; 1 skipped: the manual golden
   helper):** new 80d9660b crate (T155) covering render/scene/frame/cache,
   style/layout/paint/PNG, loaders/subresource cache/progressive events/images,
   interaction probe, settle/frames, color glyphs, phase trace; T212 full
@@ -472,7 +472,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
 - **`ae-devtools` (20 tests):** CDP/BiDi session plus T193 WebDriver Classic
   HTTP router, BiDi dispatcher/events, HTTP/1.1 and RFC 6455 WebSocket
   transports; T205 shell WebDriver backend. No Perfetto or full CDP.
-- **`ae-shell` (230 tests):** interactive browser/chrome/replay/geometry/CLI/
+- **`ae-shell` (237 tests):** interactive browser/chrome/replay/geometry/CLI/
   native pump, T179 input/IME/clipboard/trace/chrome, T196 icons/pages/
   host_page/window_journey/a11y, T201 split helpers/broker/perf-lab/
   PresentBuffer/kernel sharing/viewport planning, T205 WebDriver backend,
@@ -493,7 +493,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   WindowServer smokes), contenteditable end-of-text editing, WebDriver virtual
   window fallback, no live WindowServer/system-IME smoke, native Linux Wayland
   smoke platform-gated, live Chrome/WindowServer/Wayland/Linux x86_64 evidence.
-- **`ae-shell-headless` (314 tests, 315 declarations; 1 skipped declaration:
+- **`ae-shell-headless` (315 tests, 316 declarations; 1 skipped declaration:
   the manual golden helper):** CLI/render/serve, loaders, PNG,
   T87/T97/T125/T129/T137/T143/T144 integration, T191 phase trace/tiers/probe/
   tolerant layout, T204 WebDriver backend/CLI/loopback server, top-sites
@@ -711,8 +711,8 @@ parity harness, not a libFuzzer replacement:
 
 ## Current verification context
 
-The macOS arm64 snapshot on the current tree (`028245b1b`) is
-**6,506 picked / 6,506 passed / 0 failed / 8 skipped / 0 refused** (cached=1802;
+The macOS arm64 snapshot on the current tree (`c855b60b2`) is
+**6,542 picked / 6,542 passed / 0 failed / 8 skipped / 0 refused** (cached=1;
 `blood check` ok; `blood test fuzz --fuzz 8`: 88 seeded targets passed, 174
 skipped; `blood lint --json`: 0 errors, 217 warnings, 2,502 advice = 2,719
 findings; `blood run xtask -- status`: 0 violations). The last recorded Linux
