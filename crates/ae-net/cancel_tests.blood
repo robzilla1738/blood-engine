@@ -1,0 +1,329 @@
+namespace ae.net
+
+// Live loopback tests for RFC 8305 Happy Eyeballs racing, prompt mid-connect
+// CancelToken abort, and TLS handshake slowloris/trickle timeouts (Track E-03).
+
+priv fn cancel_test_listen() -> Option<(NetFd, u16)> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+    let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 16
+        v6_only: .None
+    }) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v
+        .Err(_) => {
+            std.sys.Net.close_quiet(listener)
+            return .None
+        }
+    }
+    match NetFd.new(move listener) {
+        .Ok(h) => .Some((h, port))
+        .Err(_) => .None
+    }
+}
+
+priv struct CancelFireArg {
+    token: CancelToken
+    delay_ms: i64
+    fired_at_ns: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn cancel_fire_thread(move arg: CancelFireArg) -> u8 needs { std.sys.Net, std.sys.Clock } {
+    let CancelFireArg { token, delay_ms, fired_at_ns } = move arg
+    std.sys.Clock.sleep(std.time.millis(delay_ms))
+    std.sync.Shared.with(fired_at_ns) { a =>
+        a.store(std.sys.Clock.now(), std.sync.Ordering.Release)
+    }
+    token.cancel()
+    token.release()
+    std.sync.Shared.release_atomic(move fired_at_ns)
+    1
+}
+
+priv fn cancel_test_accept_and_hold(raw: NetFd) -> u8 needs { std.sys.Net, std.sys.Clock } {
+    let accepted = raw.accept()
+    raw.close()
+    match accepted {
+        .Ok(fd) => {
+            std.sys.Clock.sleep(std.time.millis(400))
+            std.sys.Net.close_quiet(fd)
+            1
+        }
+        .Err(_) => 0
+    }
+}
+
+priv fn cancel_test_accept_and_trickle(raw: NetFd) -> u8 needs { std.sys.Net, std.sys.Clock } {
+    let accepted = raw.accept()
+    raw.close()
+    match accepted {
+        .Ok(fd) => {
+            // Drip 1 byte every 35 ms (never completes a 5-byte TLS record header
+            // before an 80 ms handshake timeout expires).
+            let one: [u8; 1] = [0x16]
+            for _ in 0..8 {
+                let _ = try std.sys.Net.send(fd, one)
+                std.sys.Clock.sleep(std.time.millis(35))
+            }
+            std.sys.Net.close_quiet(fd)
+            1
+        }
+        .Err(_) => 0
+    }
+}
+
+priv fn cancel_test_accept_echo_once(raw: NetFd) -> u8 needs { std.sys.Net } {
+    let accepted = raw.accept()
+    raw.close()
+    match accepted {
+        .Ok(fd) => {
+            let one: [u8; 2] = [0x4f, 0x4b]
+            let _ = try std.sys.Net.send(fd, one)
+            std.sys.Net.close_quiet(fd)
+            1
+        }
+        .Err(_) => 0
+    }
+}
+
+test "happy_eyeballs_races_stalled_candidate_and_connects_live_listener" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let bound = match cancel_test_listen() {
+        .Some(v) => v
+        .None => { assert false; return }
+    }
+    let listener = bound.0
+    let port = bound.1
+    let srv = match std.sys.Thread.spawn(listener, { move h => cancel_test_accept_echo_once(h) }) {
+        .Ok(h) => h
+        .Err(e) => {
+            e.arg.close()
+            assert false
+            return
+        }
+    }
+
+    // Candidate 0 is RFC 5737 TEST-NET-1 (stalls SYN on typical networks);
+    // candidate 1 is the live loopback listener.
+    let candidates: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), 65001),
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port),
+    ]
+    let start_ns = std.sys.Clock.now()
+    let connected = connect_happy_eyeballs(
+        candidates.view_of(),
+        std.time.millis(2_000),
+        30_000_000,
+        .None,
+    )
+    let elapsed_ns = std.sys.Clock.now() - start_ns
+    let winner = match connected {
+        .Ok(h) => h
+        .Err(_) => {
+            let _ = srv.join()
+            assert false
+            return
+        }
+    }
+    let _ = winner.set_nonblocking(false)
+    let buf = std.bytes.Bytes.with_capacity(2)
+    let got = winner.recv_upto(mut buf, 2)
+    winner.close()
+    let _ = srv.join()
+    assert got.is_ok()
+    assert buf.into_vec() == [0x4f, 0x4b]
+    // Must win via the staggered second candidate far before the 2s budget.
+    assert elapsed_ns < 500_000_000
+    }
+}
+
+test "happy_eyeballs_cancel_token_aborts_in_flight_connect_promptly" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let token = CancelToken.new()
+    let fired_at = std.sync.Shared.new_atomic<u64>(0)
+    let arg = CancelFireArg {
+        token: token.share()
+        delay_ms: 25
+        fired_at_ns: std.sync.Shared.share(fired_at)
+    }
+    let kicker = match std.sys.Thread.spawn(move arg, { move a => cancel_fire_thread(move a) }) {
+        .Ok(h) => h
+        .Err(e) => {
+            let CancelFireArg { token: t, delay_ms: _, fired_at_ns: f } = move e.arg
+            t.release()
+            std.sync.Shared.release_atomic(move f)
+            token.release()
+            std.sync.Shared.release_atomic(move fired_at)
+            assert false
+            return
+        }
+    }
+
+    let candidates: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), 65001),
+    ]
+    let outcome = connect_happy_eyeballs(
+        candidates.view_of(),
+        std.time.millis(5_000),
+        250_000_000,
+        .Some(token.share()),
+    )
+    let returned_ns = std.sys.Clock.now()
+    let _ = kicker.join()
+    let fired_ns = std.sync.Shared.with(fired_at) { a =>
+        a.load(std.sync.Ordering.Acquire)
+    }
+    token.release()
+    std.sync.Shared.release_atomic(move fired_at)
+    assert fired_ns > 0
+
+    match outcome {
+        .Err(ClientError.Cancelled) => {
+            let latency_ns = if returned_ns >= fired_ns { returned_ns - fired_ns } else { 0u64 }
+            assert latency_ns <= 5_000_000
+        }
+        .Err(ClientError.Transport(_)) => {
+            // Host returned immediate EHOSTUNREACH/ENETUNREACH before cancel fired;
+            // still verify an already-cancelled token aborts synchronously.
+            let pre = CancelToken.new()
+            pre.cancel()
+            let pre_res = connect_happy_eyeballs(
+                candidates.view_of(),
+                std.time.millis(5_000),
+                250_000_000,
+                .Some(pre.share()),
+            )
+            pre.release()
+            match pre_res {
+                .Err(ClientError.Cancelled) => {}
+                .Ok(h) => { h.close(); assert false }
+                .Err(_) => { assert false }
+            }
+        }
+        .Ok(h) => {
+            h.close()
+            assert false
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+    }
+}
+
+test "tls_handshake_timeout_aborts_slowloris_peer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let bound = match cancel_test_listen() {
+        .Some(v) => v
+        .None => { assert false; return }
+    }
+    let listener = bound.0
+    let port = bound.1
+    let srv = match std.sys.Thread.spawn(listener, { move h => cancel_test_accept_and_hold(h) }) {
+        .Ok(h) => h
+        .Err(e) => {
+            e.arg.close()
+            assert false
+            return
+        }
+    }
+
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port)
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(v) => v
+        .Err(_) => {
+            let _ = srv.join()
+            assert false
+            return
+        }
+    }
+    let alpn: Vec<str> = [ALPN_HTTP11.clone()]
+    let cfg = match client_config_with_pem_roots(alpn, TEST_CERT_PEM) {
+        .Ok(c) => match c.with_system_entropy() {
+            .Ok(seeded) => seeded
+            .Err(_) => { std.sys.Net.close_quiet(fd); let _ = srv.join(); assert false; return }
+        }
+        .Err(_) => { std.sys.Net.close_quiet(fd); let _ = srv.join(); assert false; return }
+    }
+    let sname = match server_name("localhost") {
+        .Ok(n) => n
+        .Err(_) => { std.sys.Net.close_quiet(fd); let _ = srv.join(); assert false; return }
+    }
+    let conn = match ClientConnection.new(cfg, sname) {
+        .Ok(c) => c
+        .Err(_) => { std.sys.Net.close_quiet(fd); let _ = srv.join(); assert false; return }
+    }
+    let start_ns = std.sys.Clock.now()
+    let hs = ClientConnection.complete_io_with_timeout(mut conn, fd, std.time.millis(80))
+    let elapsed_ns = std.sys.Clock.now() - start_ns
+    std.sys.Net.close_quiet(fd)
+    let _ = srv.join()
+
+    match hs {
+        .Err(e) => assert e.message.contains("timed out")
+        .Ok(_) => assert false
+    }
+    assert elapsed_ns < 300_000_000
+    }
+}
+
+test "tls_handshake_timeout_aborts_trickle_peer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let bound = match cancel_test_listen() {
+        .Some(v) => v
+        .None => { assert false; return }
+    }
+    let listener = bound.0
+    let port = bound.1
+    let srv = match std.sys.Thread.spawn(listener, { move h => cancel_test_accept_and_trickle(h) }) {
+        .Ok(h) => h
+        .Err(e) => {
+            e.arg.close()
+            assert false
+            return
+        }
+    }
+
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port)
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(v) => v
+        .Err(_) => {
+            let _ = srv.join()
+            assert false
+            return
+        }
+    }
+    let alpn: Vec<str> = [ALPN_HTTP11.clone()]
+    let cfg = match client_config_with_pem_roots(alpn, TEST_CERT_PEM) {
+        .Ok(c) => match c.with_system_entropy() {
+            .Ok(seeded) => seeded
+            .Err(_) => { std.sys.Net.close_quiet(fd); let _ = srv.join(); assert false; return }
+        }
+        .Err(_) => { std.sys.Net.close_quiet(fd); let _ = srv.join(); assert false; return }
+    }
+    let sname = match server_name("localhost") {
+        .Ok(n) => n
+        .Err(_) => { std.sys.Net.close_quiet(fd); let _ = srv.join(); assert false; return }
+    }
+    let conn = match ClientConnection.new(cfg, sname) {
+        .Ok(c) => c
+        .Err(_) => { std.sys.Net.close_quiet(fd); let _ = srv.join(); assert false; return }
+    }
+    let start_ns = std.sys.Clock.now()
+    let hs = ClientConnection.complete_io_with_timeout(mut conn, fd, std.time.millis(80))
+    let elapsed_ns = std.sys.Clock.now() - start_ns
+    std.sys.Net.close_quiet(fd)
+    let _ = srv.join()
+
+    match hs {
+        .Err(e) => assert e.message.contains("timed out")
+        .Ok(_) => assert false
+    }
+    assert elapsed_ns < 300_000_000
+    }
+}

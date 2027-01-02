@@ -1,0 +1,855 @@
+namespace ae.net
+
+// Live RFC 6455 WebSocket client transport over `ws://` (TCP `NetFd`) and
+// `wss://` (TLS 1.3 `ClientTlsStream`), reusing the codec and key derivation
+// from `realtime.blood`.
+
+/// Ready state matching WHATWG WebSocket constants.
+@derive(Copy, Eq)
+pub enum WsReadyState {
+    Connecting
+    Open
+    Closing
+    Closed
+}
+
+/// High-level event emitted by [`WebSocketClient.poll`].
+@derive(Eq)
+pub enum WsEvent {
+    Text(str)
+    Binary(Vec<u8>)
+    Ping(Vec<u8>)
+    Pong(Vec<u8>)
+    Closed { code: u16, reason: str, was_clean: bool }
+    Failed(str)
+}
+
+/// Live RFC 6455 WebSocket client connection.
+pub struct WebSocketClient {
+    priv raw: NetFd
+    priv tls: Option<ClientTlsStream>
+    priv decoder: WsDecoder
+    priv ready_state: WsReadyState
+    priv protocol: str
+    priv extensions: str
+    priv buffered_amount: u64
+    priv frag_opcode: Option<WsOpcode>
+    priv frag_buf: Vec<u8>
+    priv sent_close: bool
+    priv received_close: bool
+    priv cancel: Option<CancelToken>
+}
+
+priv fn ws_random_bytes(n: u64) -> Result<Vec<u8>, str> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(n) catch {
+        e => return .Err(std.text.show(e))
+    }
+    if bytes.len() < n {
+        return .Err("OS CSPRNG returned insufficient bytes")
+    }
+    .Ok(bytes)
+}
+
+priv fn ws_next_mask() -> Result<[u8; 4], str> needs { std.sys.Random } {
+    let bytes = ws_random_bytes(4)?
+    .Ok([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+priv fn ws_random_key16() -> Result<[u8; 16], str> needs { std.sys.Random } {
+    let b = ws_random_bytes(16)?
+    .Ok([
+        b[0], b[1], b[2], b[3],
+        b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11],
+        b[12], b[13], b[14], b[15],
+    ])
+}
+
+priv fn ws_header_value(headers: Headers, name: str) -> Option<str> {
+    match headers.get(name) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+priv fn ws_header_contains_token(value: str, token: str) -> bool {
+    let target = std.text.ascii_lower_str(token)
+    for part in value.split(",") {
+        if std.text.ascii_lower_str(part.trim()) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_send_raw(mut client: WebSocketClient, bytes: [u8]) -> Result<(), str> needs { std.sys.Net } {
+    if bytes.len() == 0 {
+        return .Ok(())
+    }
+    match std.mem.take(mut client.tls) {
+        .Some(stream) => {
+            let sealed = match stream.seal_application_data(bytes) {
+                .Ok(v) => v
+                .Err(e) => {
+                    client.tls = .Some(stream)
+                    return .Err(std.text.show(e))
+                }
+            }
+            let pending = stream.take_pending()
+            let send_err: Option<str> = .None
+            if pending.len() > 0 {
+                match client.raw.send_blocking(pending.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => send_err = .Some(e.kind.message())
+                }
+            }
+            if send_err.is_none() && sealed.len() > 0 {
+                match client.raw.send_blocking(sealed.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => send_err = .Some(e.kind.message())
+                }
+            }
+            client.tls = .Some(stream)
+            match send_err {
+                .Some(m) => .Err(m)
+                .None => .Ok(())
+            }
+        }
+        .None => {
+            match client.raw.send_blocking(bytes) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e.kind.message())
+            }
+        }
+    }
+}
+
+priv fn ws_recv_raw(
+    mut client: WebSocketClient,
+    max: u64,
+) -> Result<(Vec<u8>, bool), str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(max)
+    let got_res: Result<u64, std.sys.IoError> = client.raw.recv_upto(mut buf, max)
+    match got_res {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.WouldBlock {
+                return .Ok((Vec.new<u8>(), false))
+            }
+            return .Err(e.kind.message())
+        }
+        .Ok(got) => {
+            let chunk = if got == 0 { Vec.new<u8>() } else { buf.into_vec() }
+            let eof = got == 0
+            match std.mem.take(mut client.tls) {
+                .Some(stream) => {
+                    if chunk.len() > 0 {
+                        match stream.receive_ciphertext(chunk.view_of()) {
+                            .Ok(_) => {}
+                            .Err(e) => {
+                                client.tls = .Some(stream)
+                                return .Err(std.text.show(e))
+                            }
+                        }
+                    }
+                    let pending = stream.take_pending()
+                    if pending.len() > 0 {
+                        let _ = client.raw.send_blocking(pending.view_of())
+                    }
+                    let plain = if stream.has_plaintext() {
+                        stream.take_plaintext(65_536)
+                    } else {
+                        Vec.new<u8>()
+                    }
+                    let closed = eof || stream.peer_closed()
+                    client.tls = .Some(stream)
+                    .Ok((plain, closed))
+                }
+                .None => .Ok((chunk, eof))
+            }
+        }
+    }
+}
+
+priv fn ws_parse_url(url: str) -> Result<(bool, str, u16, str), str> {
+    let parsed = match ae.url.Url.parse(url) {
+        .Ok(v) => v
+        .Err(_) => return .Err("invalid WebSocket URL")
+    }
+    let scheme = parsed.scheme()
+    let secure = if scheme == "wss" {
+        true
+    } else if scheme == "ws" {
+        false
+    } else {
+        return .Err("WebSocket URL scheme must be ws or wss")
+    }
+    let host = parsed.hostname()
+    if host.is_empty() {
+        return .Err("WebSocket URL missing host")
+    }
+    let port: u16 = match parsed.port() {
+        .Some(p) => p
+        .None => if secure { 443 } else { 80 }
+    }
+    let target = parsed.serialize_path()
+    if target.is_empty() {
+        target = "/"
+    }
+    match parsed.query() {
+        .Some(q) => {
+            target.push("?")
+            target.push(q)
+        }
+        .None => {}
+    }
+    .Ok((secure, host, port, target))
+}
+
+priv fn ws_resolve_addrs(
+    host: str,
+    port: u16,
+) -> Result<Vec<std.sys.SocketAddr>, str> needs { std.sys.Dns } {
+    let out: Vec<std.sys.SocketAddr> = []
+    match try std.sys.IpAddr.parse(host) {
+        .Ok(ip) => {
+            out.push(std.sys.SocketAddr.from_ip(ip, port))
+            return .Ok(out)
+        }
+        .Err(_) => {}
+    }
+    if host == "localhost" {
+        out.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port))
+        return .Ok(out)
+    }
+    let texts = std.sys.Dns.resolve(host) catch {
+        e => return .Err(std.text.show(e))
+    }
+    for i in 0..texts.len() {
+        match try std.sys.IpAddr.parse(texts[i]) {
+            .Ok(ip) => out.push(std.sys.SocketAddr.from_ip(ip, port))
+            .Err(_) => {}
+        }
+    }
+    if out.len() == 0 {
+        return .Err("WebSocket DNS resolution returned no addresses")
+    }
+    .Ok(client_interleave_socket_addrs(out))
+}
+
+priv fn ws_build_handshake(
+    host: str,
+    port: u16,
+    secure: bool,
+    target: str,
+    key: str,
+    protocols: [str],
+) -> Vec<u8> {
+    let req: str = "GET "
+    req.push(target)
+    req.push(" HTTP/1.1\r\nHost: ")
+    req.push(host)
+    let default_port = (secure && port == 443) || (!secure && port == 80)
+    if !default_port {
+        req.push(":")
+        std.text.push_u64(mut req, port.to_u64())
+    }
+    req.push("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    req.push(key)
+    req.push("\r\nSec-WebSocket-Version: 13\r\n")
+    if protocols.len() > 0 {
+        req.push("Sec-WebSocket-Protocol: ")
+        for i in 0..protocols.len() {
+            if i > 0 {
+                req.push(", ")
+            }
+            req.push(protocols[i])
+        }
+        req.push("\r\n")
+    }
+    req.push("\r\n")
+    std.bytes.of_str(req)
+}
+
+priv fn ws_validate_handshake_response(
+    head: ResponseHead,
+    expected_accept: str,
+    requested_protocols: [str],
+) -> Result<(str, str), str> {
+    if head.status != 101 {
+        let msg: str = "WebSocket upgrade rejected with status "
+        std.text.push_u64(mut msg, head.status.to_u64())
+        return .Err(msg)
+    }
+    match ws_header_value(head.headers, "upgrade") {
+        .Some(v) => if std.text.ascii_lower_str(v.trim()) != "websocket" {
+            return .Err("WebSocket upgrade header mismatch")
+        }
+        .None => return .Err("WebSocket response missing Upgrade header")
+    }
+    match ws_header_value(head.headers, "connection") {
+        .Some(v) => if !ws_header_contains_token(v, "upgrade") {
+            return .Err("WebSocket response missing Connection: Upgrade")
+        }
+        .None => return .Err("WebSocket response missing Connection header")
+    }
+    match ws_header_value(head.headers, "sec-websocket-accept") {
+        .Some(v) => if v.trim() != expected_accept {
+            return .Err("WebSocket Sec-WebSocket-Accept mismatch")
+        }
+        .None => return .Err("WebSocket response missing Sec-WebSocket-Accept")
+    }
+    let protocol = match ws_header_value(head.headers, "sec-websocket-protocol") {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if requested_protocols.len() == 0 {
+                return .Err("WebSocket server selected unrequested subprotocol")
+            }
+            for p in requested_protocols {
+                if p == trimmed {
+                    break
+                }
+            } else {
+                return .Err("WebSocket server selected unknown subprotocol")
+            }
+            trimmed.clone()
+        }
+        .None => ""
+    }
+    let extensions = match ws_header_value(head.headers, "sec-websocket-extensions") {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+    .Ok((protocol, extensions))
+}
+
+priv fn ws_server_frame_is_masked(bytes: [u8]) -> bool {
+    bytes.len() >= 2 && (bytes[1] & 0x80) != 0
+}
+
+/// Connects a live RFC 6455 WebSocket (`ws://` or `wss://`) with explicit
+/// handshake timeout and optional cancellation token.
+pub fn WebSocketClient.connect(
+    url: str,
+    protocols: [str],
+    tls_config: Option<ClientConfig>,
+    timeout: std.time.Duration,
+    move cancel: Option<CancelToken>,
+) -> Result<WebSocketClient, str> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Random,
+} {
+    let parsed = match ws_parse_url(url) {
+        .Ok(v) => v
+        .Err(e) => {
+            CancelToken.release_opt(move cancel)
+            return .Err(e)
+        }
+    }
+    let secure = parsed.0
+    let host = parsed.1
+    let port = parsed.2
+    let target = parsed.3
+    let addrs = match ws_resolve_addrs(host, port) {
+        .Ok(v) => v
+        .Err(e) => {
+            CancelToken.release_opt(move cancel)
+            return .Err(e)
+        }
+    }
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = if timeout.ns <= 0 { 10_000_000_000u64 } else { timeout.ns.to_u64() }
+    let deadline_ns = start_ns.saturating_add(budget_ns)
+
+    let connect_cancel = CancelToken.share_opt(cancel)
+    let raw = match connect_happy_eyeballs(addrs.view_of(), timeout, HAPPY_EYEBALLS_DELAY_NS, move connect_cancel) {
+        .Ok(h) => h
+        .Err(e) => {
+            CancelToken.release_opt(move cancel)
+            return .Err(std.text.show(e))
+        }
+    }
+
+    let tls_stream: Option<ClientTlsStream> = .None
+    if secure {
+        let cfg = match tls_config {
+            .Some(c) => c
+            .None => {
+                let roots = match platform_trust_store_roots() {
+                    .Ok(r) => r
+                    .Err(e) => {
+                        raw.close()
+                        CancelToken.release_opt(move cancel)
+                        return .Err(std.text.show(e))
+                    }
+                }
+                let alpn: Vec<str> = [ALPN_HTTP11.clone()]
+                let base = match client_config_with_roots(alpn, roots) {
+                    .Ok(c) => c
+                    .Err(e) => {
+                        raw.close()
+                        CancelToken.release_opt(move cancel)
+                        return .Err(std.text.show(e))
+                    }
+                }
+                match base.with_system_entropy() {
+                    .Ok(c) => c
+                    .Err(e) => {
+                        raw.close()
+                        CancelToken.release_opt(move cancel)
+                        return .Err(std.text.show(e))
+                    }
+                }
+            }
+        }
+        let hs_cfg = cfg.clone()
+        let alpn: Vec<str> = [ALPN_HTTP11.clone()]
+        hs_cfg.alpn_protocols = alpn
+        let sname = match server_name(host) {
+            .Ok(n) => n
+            .Err(e) => {
+                raw.close()
+                CancelToken.release_opt(move cancel)
+                return .Err(std.text.show(e))
+            }
+        }
+        let conn = match ClientConnection.new(hs_cfg, sname) {
+            .Ok(c) => c
+            .Err(e) => {
+                raw.close()
+                CancelToken.release_opt(move cancel)
+                return .Err(std.text.show(e))
+            }
+        }
+        let rem = if std.sys.Clock.now() >= deadline_ns { 0u64 } else { deadline_ns - std.sys.Clock.now() }
+        let fd = match raw.take_fd() {
+            .Ok(v) => v
+            .Err(e) => {
+                raw.close()
+                CancelToken.release_opt(move cancel)
+                return .Err(e.kind.message())
+            }
+        }
+        let hs_res = ClientConnection.complete_io_with_timeout(
+            mut conn,
+            fd,
+            std.time.Duration { ns: rem.to_i64() },
+        )
+        raw.put_fd(move fd)
+        match hs_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                raw.close()
+                CancelToken.release_opt(move cancel)
+                return .Err(std.text.show(e))
+            }
+        }
+        let stream = match conn.into_tls_stream() {
+            .Ok(s) => s
+            .Err(e) => {
+                raw.close()
+                CancelToken.release_opt(move cancel)
+                return .Err(std.text.show(e))
+            }
+        }
+        tls_stream = .Some(stream)
+    }
+
+    let _ = raw.set_nonblocking(true)
+    let client = WebSocketClient {
+        raw: raw
+        tls: tls_stream
+        decoder: WsDecoder.new()
+        ready_state: WsReadyState.Connecting
+        protocol: ""
+        extensions: ""
+        buffered_amount: 0
+        frag_opcode: .None
+        frag_buf: Vec.new<u8>()
+        sent_close: false
+        received_close: false
+        cancel: move cancel
+    }
+
+    let key_bytes = match ws_random_key16() {
+        .Ok(b) => b
+        .Err(e) => {
+            client.dispose()
+            return .Err(e)
+        }
+    }
+    let key = websocket_key(key_bytes)
+    let expected_accept = websocket_accept_key(key)
+    let handshake = ws_build_handshake(host, port, secure, target, key, protocols)
+    match ws_send_raw(mut client, handshake.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            client.dispose()
+            return .Err(e)
+        }
+    }
+
+    let head_buf = Vec.new<u8>()
+    let extra = Vec.new<u8>()
+    loop {
+        if cancel_requested(client.cancel) {
+            client.dispose()
+            return .Err("request cancelled")
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            client.dispose()
+            return .Err("WebSocket handshake timed out")
+        }
+        let recvd = match ws_recv_raw(mut client, 8192) {
+            .Ok(p) => p
+            .Err(e) => {
+                client.dispose()
+                return .Err(e)
+            }
+        }
+        let chunk = recvd.0
+        let eof = recvd.1
+        if chunk.len() > 0 {
+            head_buf.push_bytes(chunk.view_of())
+            if head_buf.len() > 65_536 {
+                client.dispose()
+                return .Err("WebSocket handshake response too large")
+            }
+            match parse_response_head(head_buf.view_of()) {
+                .Ok(.Some(pair)) => {
+                    let head = pair.0
+                    let consumed = pair.1
+                    extra = head_buf.slice(consumed, head_buf.len())
+                    let negotiated = match ws_validate_handshake_response(head, expected_accept, protocols) {
+                        .Ok(v) => v
+                        .Err(e) => {
+                            client.dispose()
+                            return .Err(e)
+                        }
+                    }
+                    client.protocol = negotiated.0
+                    client.extensions = negotiated.1
+                    client.ready_state = WsReadyState.Open
+                    break
+                }
+                .Ok(.None) => {}
+                .Err(_) => {
+                    client.dispose()
+                    return .Err("malformed WebSocket handshake response")
+                }
+            }
+        }
+        if eof {
+            client.dispose()
+            return .Err("connection closed during WebSocket handshake")
+        }
+        if chunk.len() == 0 {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+
+    if extra.len() > 0 {
+        if ws_server_frame_is_masked(extra.view_of()) {
+            client.dispose()
+            return .Err("RFC 6455 violation: server sent masked frame")
+        }
+        // Keep trailing frame bytes buffered in the decoder for the first poll().
+        client.decoder.buffer.push_bytes(extra.view_of())
+    }
+    .Ok(client)
+}
+
+pub fn WebSocketClient.ready_state(client: WebSocketClient) -> WsReadyState {
+    client.ready_state
+}
+
+pub fn WebSocketClient.protocol(client: WebSocketClient) -> str {
+    client.protocol.clone()
+}
+
+pub fn WebSocketClient.extensions(client: WebSocketClient) -> str {
+    client.extensions.clone()
+}
+
+pub fn WebSocketClient.buffered_amount(client: WebSocketClient) -> u64 {
+    client.buffered_amount
+}
+
+/// Sends a masked RFC 6455 text frame.
+pub fn WebSocketClient.send_text(
+    mut client: WebSocketClient,
+    text: str,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Random } {
+    if client.ready_state != WsReadyState.Open {
+        return .Err("WebSocket is not open")
+    }
+    let payload = std.bytes.of_str(text)
+    let mask = ws_next_mask()?
+    client.buffered_amount = client.buffered_amount.saturating_add(payload.len())
+    let wire = encode_ws_frame(true, WsOpcode.Text, payload, .Some(mask))
+    let res = ws_send_raw(mut client, wire.view_of())
+    client.buffered_amount = client.buffered_amount.saturating_sub(payload.len())
+    res
+}
+
+/// Sends a masked RFC 6455 binary frame.
+pub fn WebSocketClient.send_binary(
+    mut client: WebSocketClient,
+    data: [u8],
+) -> Result<(), str> needs { std.sys.Net, std.sys.Random } {
+    if client.ready_state != WsReadyState.Open {
+        return .Err("WebSocket is not open")
+    }
+    let mask = ws_next_mask()?
+    client.buffered_amount = client.buffered_amount.saturating_add(data.len())
+    let wire = encode_ws_frame(true, WsOpcode.Binary, data, .Some(mask))
+    let res = ws_send_raw(mut client, wire.view_of())
+    client.buffered_amount = client.buffered_amount.saturating_sub(data.len())
+    res
+}
+
+/// Sends a masked RFC 6455 Ping frame.
+pub fn WebSocketClient.send_ping(
+    mut client: WebSocketClient,
+    payload: [u8],
+) -> Result<(), str> needs { std.sys.Net, std.sys.Random } {
+    if client.ready_state != WsReadyState.Open {
+        return .Err("WebSocket is not open")
+    }
+    if payload.len() > 125 {
+        return .Err("WebSocket ping payload exceeds 125 bytes")
+    }
+    let mask = ws_next_mask()?
+    let wire = encode_ws_frame(true, WsOpcode.Ping, payload, .Some(mask))
+    ws_send_raw(mut client, wire.view_of())
+}
+
+/// Initiates or completes the RFC 6455 closing handshake.
+pub fn WebSocketClient.close(
+    mut client: WebSocketClient,
+    code: u16,
+    reason: str,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Random } {
+    if client.ready_state == WsReadyState.Closed {
+        return .Ok(())
+    }
+    let reason_bytes = std.bytes.of_str(reason)
+    if reason_bytes.len() > 123 {
+        return .Err("WebSocket close reason exceeds 123 bytes")
+    }
+    if !client.sent_close {
+        let body = Vec.with_capacity(2 + reason_bytes.len())
+        body.push((code >> 8).to_u8())
+        body.push((code & 0xff).to_u8())
+        body.push_bytes(reason_bytes)
+        let mask = ws_next_mask()?
+        let wire = encode_ws_frame(true, WsOpcode.Close, body.view_of(), .Some(mask))
+        let res = ws_send_raw(mut client, wire.view_of())
+        client.sent_close = true
+        client.ready_state = if client.received_close { WsReadyState.Closed } else { WsReadyState.Closing }
+        if client.ready_state == WsReadyState.Closed {
+            client.raw.close()
+        }
+        return res
+    }
+    .Ok(())
+}
+
+/// Immediately closes the underlying socket without waiting for a peer Close frame.
+pub fn WebSocketClient.abort(mut client: WebSocketClient) needs { std.sys.Net } {
+    client.ready_state = WsReadyState.Closed
+    match client.cancel {
+        .Some(t) => t.detach_fd()
+        .None => {}
+    }
+    client.raw.close()
+}
+
+/// Closes the socket and releases any attached cancellation handle.
+pub fn WebSocketClient.dispose(move client: WebSocketClient) needs { std.sys.Net } {
+    client.abort()
+    let WebSocketClient {
+        raw: _
+        tls: _
+        decoder: _
+        ready_state: _
+        protocol: _
+        extensions: _
+        buffered_amount: _
+        frag_opcode: _
+        frag_buf: _
+        sent_close: _
+        received_close: _
+        cancel
+    } = move client
+    CancelToken.release_opt(move cancel)
+}
+
+priv fn ws_decode_close_payload(payload: [u8]) -> Result<(u16, str), str> {
+    if payload.len() == 0 {
+        return .Ok((1005, ""))
+    }
+    if payload.len() == 1 {
+        return .Err("RFC 6455 violation: 1-byte close frame")
+    }
+    let code = (payload[0].to_u16() << 8) | payload[1].to_u16()
+    let reason = match try std.text.from_utf8_slice(payload[2..payload.len()]) {
+        .Ok(s) => s
+        .Err(_) => return .Err("RFC 6455 violation: invalid UTF-8 in close reason")
+    }
+    .Ok((code, reason))
+}
+
+/// Drains available incoming frames without blocking. Automatically replies to
+/// `Ping` frames with masked `Pong` frames echoing the payload.
+pub fn WebSocketClient.poll(
+    mut client: WebSocketClient,
+) -> Vec<WsEvent> needs { std.sys.Net, std.sys.Random } {
+    let events: Vec<WsEvent> = []
+    if client.ready_state == WsReadyState.Closed {
+        return events
+    }
+    if cancel_requested(client.cancel) {
+        client.abort()
+        events.push(WsEvent.Failed("request cancelled"))
+        return events
+    }
+    let recvd = match ws_recv_raw(mut client, 65_536) {
+        .Ok(p) => p
+        .Err(e) => {
+            client.abort()
+            events.push(WsEvent.Failed(e))
+            return events
+        }
+    }
+    let chunk = recvd.0
+    let eof = recvd.1
+    if chunk.len() > 0 || client.decoder.buffer.len() > 0 {
+        // RFC 6455 §5.1: servers MUST NOT mask frames sent to clients (checked per frame).
+        let frames = match client.decoder.push_unmasked(chunk.view_of()) {
+            .Ok(fs) => fs
+            .Err(e) => {
+                client.abort()
+                events.push(WsEvent.Failed(std.text.show(e)))
+                return events
+            }
+        }
+        for frame in frames {
+            match frame.opcode {
+                .Text => {
+                    if client.frag_opcode.is_some() {
+                        client.abort()
+                        events.push(WsEvent.Failed("RFC 6455 violation: interleaved data frame"))
+                        return events
+                    }
+                    if frame.fin {
+                        match try std.text.from_utf8(frame.payload) {
+                            .Ok(s) => events.push(WsEvent.Text(s))
+                            .Err(_) => {
+                                client.abort()
+                                events.push(WsEvent.Failed("RFC 6455 violation: invalid UTF-8 text frame"))
+                                return events
+                            }
+                        }
+                    } else {
+                        client.frag_opcode = .Some(WsOpcode.Text)
+                        client.frag_buf = frame.payload.clone()
+                    }
+                }
+                .Binary => {
+                    if client.frag_opcode.is_some() {
+                        client.abort()
+                        events.push(WsEvent.Failed("RFC 6455 violation: interleaved data frame"))
+                        return events
+                    }
+                    if frame.fin {
+                        events.push(WsEvent.Binary(frame.payload.clone()))
+                    } else {
+                        client.frag_opcode = .Some(WsOpcode.Binary)
+                        client.frag_buf = frame.payload.clone()
+                    }
+                }
+                .Continuation => {
+                    let kind = match client.frag_opcode {
+                        .Some(op) => op
+                        .None => {
+                            client.abort()
+                            events.push(WsEvent.Failed("RFC 6455 violation: unexpected continuation frame"))
+                            return events
+                        }
+                    }
+                    if client.frag_buf.len() + frame.payload.len() > WS_MAX_PAYLOAD {
+                        client.abort()
+                        events.push(WsEvent.Failed("WebSocket fragmented message too large"))
+                        return events
+                    }
+                    client.frag_buf.push_bytes(frame.payload.view_of())
+                    if frame.fin {
+                        let complete = std.mem.take(mut client.frag_buf)
+                        client.frag_opcode = .None
+                        match kind {
+                            .Text => match try std.text.from_utf8(complete) {
+                                .Ok(s) => events.push(WsEvent.Text(s))
+                                .Err(_) => {
+                                    client.abort()
+                                    events.push(WsEvent.Failed("RFC 6455 violation: invalid UTF-8 text frame"))
+                                    return events
+                                }
+                            }
+                            _ => events.push(WsEvent.Binary(complete))
+                        }
+                    }
+                }
+                .Ping => {
+                    let mask = match ws_next_mask() {
+                        .Ok(m) => m
+                        .Err(e) => {
+                            client.abort()
+                            events.push(WsEvent.Failed(e))
+                            return events
+                        }
+                    }
+                    let pong = encode_ws_frame(true, WsOpcode.Pong, frame.payload.view_of(), .Some(mask))
+                    let _ = ws_send_raw(mut client, pong.view_of())
+                    events.push(WsEvent.Ping(frame.payload.clone()))
+                }
+                .Pong => {
+                    events.push(WsEvent.Pong(frame.payload.clone()))
+                }
+                .Close => {
+                    client.received_close = true
+                    let decoded = match ws_decode_close_payload(frame.payload.view_of()) {
+                        .Ok(v) => v
+                        .Err(msg) => {
+                            client.abort()
+                            events.push(WsEvent.Failed(msg))
+                            return events
+                        }
+                    }
+                    if !client.sent_close {
+                        let _ = client.close(decoded.0, decoded.1)
+                    }
+                    client.ready_state = WsReadyState.Closed
+                    client.raw.close()
+                    events.push(WsEvent.Closed {
+                        code: decoded.0
+                        reason: decoded.1
+                        was_clean: true
+                    })
+                    return events
+                }
+            }
+        }
+    }
+    if eof && client.ready_state != WsReadyState.Closed {
+        client.abort()
+        events.push(WsEvent.Closed {
+            code: 1006
+            reason: ""
+            was_clean: false
+        })
+    }
+    events
+}

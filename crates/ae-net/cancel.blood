@@ -1,0 +1,391 @@
+namespace ae.net
+
+// Cooperative + immediate socket cancellation (`CancelToken`) and concurrent
+// RFC 8305 Happy Eyeballs TCP connection racing.
+
+priv struct CancelState {
+    cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+    active_fd: std.sync.Shared<std.sync.Mutex<NetFd>>
+}
+
+/// Thread-safe cancellation handle shared between a caller (e.g. `AbortController`)
+/// and an in-flight connect, TLS handshake, HTTP body read, or WebSocket session.
+///
+/// Calling [`CancelToken.cancel`] sets the atomic flag and immediately closes
+/// any registered active socket descriptor so blocked syscalls wake promptly.
+pub struct CancelToken {
+    priv state: CancelState
+}
+
+/// Allocates a fresh uncancelled token.
+pub fn CancelToken.new() -> CancelToken {
+    CancelToken {
+        state: CancelState {
+            cancelled: std.sync.Shared.new_atomic(false)
+            active_fd: std.sync.Shared.new_mutex(NetFd.empty())
+        }
+    }
+}
+
+/// Returns a handle sharing the same underlying cancellation state.
+pub fn CancelToken.share(token: CancelToken) -> CancelToken {
+    CancelToken {
+        state: CancelState {
+            cancelled: std.sync.Shared.share(token.state.cancelled)
+            active_fd: std.sync.Shared.share(token.state.active_fd)
+        }
+    }
+}
+
+/// Releases this handle's reference to the shared state.
+pub fn CancelToken.release(move token: CancelToken) {
+    let CancelToken { state } = move token
+    let CancelState { cancelled, active_fd } = move state
+    std.sync.Shared.release_atomic(move cancelled)
+    std.sync.Shared.release_mutex_with(move active_fd, { move fd => let _ = fd })
+}
+
+/// Returns whether [`CancelToken.cancel`] has been called.
+pub fn CancelToken.is_cancelled(token: CancelToken) -> bool {
+    std.sync.Shared.with(token.state.cancelled) { flag =>
+        flag.load(std.sync.Ordering.Acquire)
+    }
+}
+
+/// Registers the currently active socket so [`CancelToken.cancel`] closes it
+/// immediately. If the token was already cancelled, `fd` is closed right away
+/// and `false` is returned.
+pub fn CancelToken.attach_fd(token: CancelToken, fd: NetFd) -> bool needs { std.sys.Net } {
+    let previous = std.sync.Shared.with_mutex(token.state.active_fd) { mut slot =>
+        std.mem.replace(mut slot, fd)
+    }
+    let _ = previous
+    if token.is_cancelled() {
+        let taken = std.sync.Shared.with_mutex(token.state.active_fd) { mut slot =>
+            std.mem.replace(mut slot, NetFd.empty())
+        }
+        taken.close()
+        return false
+    }
+    true
+}
+
+/// Detaches the active socket without closing it (called on normal completion
+/// or when swapping sockets).
+pub fn CancelToken.detach_fd(token: CancelToken) {
+    let _ = std.sync.Shared.with_mutex(token.state.active_fd) { mut slot =>
+        std.mem.replace(mut slot, NetFd.empty())
+    }
+}
+
+/// Cancels the operation: flips the atomic flag and immediately closes any
+/// attached socket so stalled connects/handshakes/reads abort without waiting.
+pub fn CancelToken.cancel(token: CancelToken) needs { std.sys.Net } {
+    std.sync.Shared.with(token.state.cancelled) { flag =>
+        flag.store(true, std.sync.Ordering.Release)
+    }
+    let active = std.sync.Shared.with_mutex(token.state.active_fd) { mut slot =>
+        std.mem.replace(mut slot, NetFd.empty())
+    }
+    if active.is_valid() {
+        active.close()
+    }
+}
+
+/// Releases an optional cancellation handle if present.
+pub fn CancelToken.release_opt(move token: Option<CancelToken>) {
+    match move token {
+        .Some(t) => t.release()
+        .None => {}
+    }
+}
+
+/// Duplicates an optional cancellation handle without consuming `token`.
+pub fn CancelToken.share_opt(token: view Option<CancelToken>) -> Option<CancelToken> {
+    match token {
+        .Some(t) => .Some(t.share())
+        .None => .None
+    }
+}
+
+priv fn cancel_requested(token: Option<CancelToken>) -> bool {
+    match token {
+        .Some(t) => t.is_cancelled()
+        .None => false
+    }
+}
+
+priv fn cancel_attach_winner(token: Option<CancelToken>, fd: NetFd) -> bool needs { std.sys.Net } {
+    match token {
+        .Some(t) => t.attach_fd(fd)
+        .None => true
+    }
+}
+
+@derive(Copy)
+priv struct PendingAttempt {
+    fd: NetFd
+    addr_index: u64
+    failed: bool
+}
+
+/// RFC 8305 Happy Eyeballs stagger between launching successive address candidates.
+pub const HAPPY_EYEBALLS_DELAY_NS: u64 = 250_000_000
+/// Maximum wait quantum during concurrent Happy Eyeballs racing so cancellation
+/// aborts promptly (<= 5 ms on loopback) while ready sockets wake immediately
+/// via kqueue/epoll.
+priv const HE_WAIT_QUANTUM_NS: u64 = 1_000_000
+
+priv fn he_close_all(
+    mut poller: std.sys.Poller,
+    mut pending: Vec<PendingAttempt>,
+) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..pending.len() {
+        if !pending[i].failed && pending[i].fd.is_valid() {
+            match pending[i].fd.take_fd() {
+                .Ok(fd) => {
+                    match try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    std.sys.Net.close_quiet(move fd)
+                }
+                .Err(_) => {
+                    pending[i].fd.close()
+                }
+            }
+            pending[i].fd = NetFd.empty()
+            pending[i].failed = true
+        }
+    }
+}
+
+priv fn he_start_one(
+    addr: std.sys.SocketAddr,
+) -> Result<(NetFd, bool), std.sys.IoError> needs { std.sys.Net } {
+    match try std.sys.Net.connect_start(addr) {
+        .Ok(.Connected { fd }) => {
+            let h = NetFd.new(move fd)?
+            .Ok((h, true))
+        }
+        .Ok(.InProgress { fd }) => {
+            let h = NetFd.new(move fd)?
+            .Ok((h, false))
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn he_check_ready_attempt(
+    mut poller: std.sys.Poller,
+    handle: NetFd,
+) -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    let fd = match handle.take_fd() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(fd)
+    handle.put_fd(move fd)
+    outcome
+}
+
+/// Connects to the first reachable address in `candidates` using concurrent
+/// non-blocking RFC 8305 Happy Eyeballs racing (`stagger_ns` delay between
+/// launching candidates, typically [`HAPPY_EYEBALLS_DELAY_NS`]).
+///
+/// Uses OS readiness polling (`std.sys.Poll` writable/error events) before
+/// calling `connect_finish` (POSIX requires waiting for POLLOUT before
+/// inspecting `SO_ERROR`). Honors `budget` and checks `cancel` at least every
+/// millisecond so cancelling a stalled connect aborts promptly (<= 5 ms on
+/// loopback) and closes all in-flight sockets.
+pub fn connect_happy_eyeballs(
+    candidates: [std.sys.SocketAddr],
+    budget: std.time.Duration,
+    stagger_ns: u64,
+    move cancel: Option<CancelToken>,
+) -> Result<NetFd, ClientError> needs { std.sys.Net, std.sys.Clock } {
+    if candidates.len() == 0 {
+        CancelToken.release_opt(move cancel)
+        return .Err(.Transport("connect: no candidate addresses"))
+    }
+    if cancel_requested(cancel) {
+        CancelToken.release_opt(move cancel)
+        return .Err(.Cancelled)
+    }
+    provide { std.sys.Poll.Live } {
+        let poller = match try std.sys.Poll.open() {
+            .Ok(p) => p
+            .Err(e) => {
+                CancelToken.release_opt(move cancel)
+                return .Err(.Transport(e.kind.message()))
+            }
+        }
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let start_ns = std.sys.Clock.now()
+        let budget_ns = if budget.ns <= 0 { 0u64 } else { budget.ns.to_u64() }
+        let deadline_ns = start_ns.saturating_add(budget_ns)
+        let pending: Vec<PendingAttempt> = []
+        let events: Vec<std.sys.PollEvent> = []
+        let next_index: u64 = 0
+        let next_launch_ns: u64 = start_ns
+        let last_error: Option<str> = .None
+        let active_count: u64 = 0
+
+        loop {
+            if cancel_requested(cancel) {
+                he_close_all(mut poller, mut pending)
+                CancelToken.release_opt(move cancel)
+                return .Err(.Cancelled)
+            }
+            let now_ns = std.sys.Clock.now()
+            if budget_ns > 0 && now_ns >= deadline_ns {
+                he_close_all(mut poller, mut pending)
+                CancelToken.release_opt(move cancel)
+                return .Err(.Timeout(TimeoutStage.Connect))
+            }
+            let should_launch = next_index < candidates.len()
+                && (active_count == 0 || now_ns >= next_launch_ns)
+            if should_launch {
+                let addr = candidates[next_index]
+                let idx = next_index
+                next_index += 1
+                next_launch_ns = now_ns.saturating_add(stagger_ns)
+                let started = he_start_one(addr)
+                match started {
+                    .Ok(pair) => {
+                        let h = pair.0
+                        let ready = pair.1
+                        if ready {
+                            he_close_all(mut poller, mut pending)
+                            let _ = h.set_nonblocking(false)
+                            if !cancel_attach_winner(cancel, h) {
+                                CancelToken.release_opt(move cancel)
+                                return .Err(.Cancelled)
+                            }
+                            CancelToken.release_opt(move cancel)
+                            return .Ok(h)
+                        }
+                        let token_id = pending.len()
+                        let reg_ok = match h.take_fd() {
+                            .Ok(fd) => {
+                                let r = try std.sys.Poll.register_fd(
+                                    mut poller,
+                                    fd.borrow(),
+                                    std.sys.Token { raw: token_id },
+                                    std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                                )
+                                h.put_fd(move fd)
+                                r.is_ok()
+                            }
+                            .Err(_) => false
+                        }
+                        if reg_ok {
+                            pending.push(PendingAttempt {
+                                fd: h
+                                addr_index: idx
+                                failed: false
+                            })
+                            active_count += 1
+                        } else {
+                            h.close()
+                            last_error = .Some("poll register failed")
+                        }
+                    }
+                    .Err(e) => {
+                        last_error = .Some(e.kind.message())
+                    }
+                }
+            }
+
+            if active_count == 0 && next_index >= candidates.len() {
+                let msg: str = "connect: "
+                match last_error {
+                    .Some(text) => msg.push(text)
+                    .None => msg.push("no reachable address")
+                }
+                CancelToken.release_opt(move cancel)
+                return .Err(.Transport(msg))
+            }
+
+            let wait_ns = HE_WAIT_QUANTUM_NS
+            let now2 = std.sys.Clock.now()
+            if budget_ns > 0 {
+                let rem = if now2 >= deadline_ns { 0u64 } else { deadline_ns - now2 }
+                if rem < wait_ns {
+                    wait_ns = rem
+                }
+            }
+            if next_index < candidates.len() {
+                let stagger_rem = if now2 >= next_launch_ns { 0u64 } else { next_launch_ns - now2 }
+                if stagger_rem < wait_ns {
+                    wait_ns = stagger_rem
+                }
+            }
+
+            events.clear()
+            match try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            for ev in events {
+                if !(ev.writable || ev.hangup || ev.error) {
+                    continue
+                }
+                let i = ev.token.raw
+                if i >= pending.len() || pending[i].failed {
+                    continue
+                }
+                match he_check_ready_attempt(mut poller, pending[i].fd) {
+                    .Ok(_) => {
+                        let winner = pending[i].fd
+                        pending[i].fd = NetFd.empty()
+                        pending[i].failed = true
+                        he_close_all(mut poller, mut pending)
+                        let _ = winner.set_nonblocking(false)
+                        if !cancel_attach_winner(cancel, winner) {
+                            CancelToken.release_opt(move cancel)
+                            return .Err(.Cancelled)
+                        }
+                        CancelToken.release_opt(move cancel)
+                        return .Ok(winner)
+                    }
+                    .Err(e) => {
+                        if e.kind == std.sys.IoKind.WouldBlock {
+                            // Re-register if spurious wakeup reported not-yet-connected.
+                            match pending[i].fd.take_fd() {
+                                .Ok(fd) => {
+                                    match try std.sys.Poll.register_fd(
+                                        mut poller,
+                                        fd.borrow(),
+                                        std.sys.Token { raw: i },
+                                        std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                                    ) {
+                                        .Ok(_) => {}
+                                        .Err(_) => {}
+                                    }
+                                    pending[i].fd.put_fd(move fd)
+                                }
+                                .Err(_) => {}
+                            }
+                        } else {
+                            last_error = .Some(e.kind.message())
+                            pending[i].fd.close()
+                            pending[i].fd = NetFd.empty()
+                            pending[i].failed = true
+                            if active_count > 0 {
+                                active_count -= 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        he_close_all(mut poller, mut pending)
+        CancelToken.release_opt(move cancel)
+        .Err(.Transport("connect: exhausted"))
+    }
+}
