@@ -118,11 +118,15 @@ crash 3, ordered 2, scaling 2.
   `Transaction.bytes()` as its cached base hint until commit because it holds
   no base-tree lengths; `DurableStore.transaction()` and snapshot transactions
   are exact.
-- **Operation-level I/O model.** `Pager`/`WalWriter` re-open files per
-  operation instead of holding one long-lived descriptor; the bounded Clock
-  cache still lives in the store's `Pager`. Holding linear descriptors across
-  operations would require making `Pager`/`WalWriter` linear and changing every
-  call site.
+- **Persistent descriptors (Track D-04).** `Pager` (for `DurableStore` and
+  `PinnedSnapshot`) and `WalWriter` now hold open `std.os.Fd` handles across
+  operations and close them cleanly on `rotate`, `DurableStore.close`, and
+  `PinnedSnapshot.close` (`PagedCursor.close` closes cursor descriptors),
+  eliminating per-operation open/close overhead and the redundant double clone
+  on `PageCache.get` hits. `commit_scaling` (1 MiB vs 32 MiB medium gate)
+  dropped from `real 122.36s` (`sys 1.20s`, timed out at 30s default) to
+  `real 17.67s` (`sys 0.56s`, **6.9x faster** wall-clock, passing inside the
+  default 30s timeout).
 - **Benchmarks.** `benches/sqlite_compare.rs` is Rust-only harness code
   (compiles a C SQLite oracle with `cc -lsqlite3`) not ported; Blood has no
   Cargo bench equivalent.
