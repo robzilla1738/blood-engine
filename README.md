@@ -44,14 +44,14 @@ package `PORT_STATUS.md`.
   - `blood test --timeout 300` — item1 run: **6,543 picked / 6,543 passed / 0 failed /
     8 skipped / 0 refused** (`picked=6543 executed=4813 passed=6543 failed=0
     skipped=8 refused=0 cached=1730`; the 8 skips are 7 `@skip` declarations
-    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,546
-    non-skipped tests, 7 `@skip` declarations, 6,553 declarations total**. See
+    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,552
+    non-skipped tests, 7 `@skip` declarations, 6,559 declarations total**. See
     [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2027-01-01-current-tree-at-c855b60b2).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
     failed=0 skipped=174 refused=0`)
-  - `blood lint --json` — 0 errors, **2,839 findings** (252 warnings,
-    2,587 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
+  - `blood lint --json` — 0 errors, **2,866 findings** (258 warnings,
+    2,608 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
     `shadowed_param`/`unmarked_copy` and intentional `unwired_export`/test
     debt; see [docs/TESTING.md](docs/TESTING.md#lint-status))
   - `blood run xtask -- status` — 0 violations
@@ -89,7 +89,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   budget, and the login TLS/H2 session pooling/cookie jar fixture. `ae-storage`
   gained the IndexedDB server/proto/wire/service bridge (93 tests); T232 added
   the kernel storage channel adapter/IDB batch round trip.
-- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (303 tests, partial)
+- **JavaScript runtime and compiler pipeline:** `ae-js-vm` (304 tests, partial)
   adds XHR, Canvas2D/OffscreenCanvas/PNG/DOMMatrix/Performance/MessageChannel/
   requestIdleCallback/FontFace, XPath/XSLTProcessor, HTML extras, IndexedDB JS
   bindings, rejection events, module Workers/`importScripts`/`WorkerLocation`,
@@ -154,7 +154,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   shell/headless. `ae-dom` (198 tests) adds T217 atoms/indexes/shared attrs/
   typed `DomDelta`/slots/animation bounds/SMIL/CDATA/PI/tables/scroll offsets
   and T225 canvas path fill/stroke/blends/cross-canvas blit/slot revisions.
-  `ae-css` (336 tests) and `ae-style` (337 tests) add T219 COW custom
+  `ae-css` (336 tests) and `ae-style` (338 tests) add T219 COW custom
   properties/CSSOM transform serialization/cascade and `@scope` caches/UA and
   presentational hints/marker animation/viewport absolutize. `ae-layout`
   (572), `ae-paint` (165), and `ae-runtime` (257) add T214/T229 nested
@@ -182,7 +182,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   `ViewportRenderer`, scroll-only reuse/tile/sprite grouping, AppKit
   `NSTextInputClient` full protocol/interpretKeyEvents/screen rect, WebDriver
   durable storage runtime/live bounds, Wayland plan, and 31 new upstream
-  tests; 60 upstream shell test functions remain unported. `ae-embed` (112
+  tests; 60 upstream shell test functions remain unported. `ae-embed` (113
   tests) adds T224 host contract/dynamic scripts, T257 all 5 JS persistence
   tests, shared IndexedDB cross-tab upgrades/durable restart, `LocalStorageBackend`,
   T268 opt-in real OS storage child, per-view DB transport, external CSS
@@ -327,7 +327,7 @@ gaps are:
   `ABI_VERSION` 1), live Chrome/WindowServer/Wayland/Linux x86_64 evidence,
   and lint debt. The
   per-crate gaps are catalogued below and in [docs/PARITY.md](docs/PARITY.md).
-- **`ae-js-vm` is partial (303 tests).** The arena interpreter implements core
+- **`ae-js-vm` is partial (304 tests).** The arena interpreter implements core
   values, symbols, collections, typed arrays/`ArrayBuffer`/`DataView`/`Atomics`,
   classes/private fields/`super`, RegExp extensions, `TextEncoder`/`TextDecoder`,
   `structuredClone`, `URL`/`URLSearchParams`, `AbortController`/`AbortSignal`,
@@ -473,8 +473,8 @@ gaps are:
   remote fetch, AAT/SVG-in-OT fonts, curated dictionaries, deterministic CFF
   random, `shape_text*` default `ppem = 0`, Unicode 17 regex tables) in
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
-- **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (258 tests),
-  `ae-embed` (112 tests), `ae-shell` (237 tests), `ae-shell-headless` (317
+- **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (261 tests),
+  `ae-embed` (113 tests), `ae-shell` (237 tests), `ae-shell-headless` (317
   tests), `ae-testing` (390 tests), `ae-devtools` (20 tests), `ae-page` (127
   tests), `ae-idl` (6 tests), `ae-storage` (93 tests), `ae-storage-kv` (38
   tests, 2 skipped heavy gates), `ae-wasm` (180 tests), `ae-webgpu` (20 tests),
@@ -511,21 +511,21 @@ gaps are:
   seed directories; `blood test fuzz --fuzz 8` runs the 88 seeded targets for 8
   cases each and skips 174 non-seeded tests. It is a parity tool, not a
   libFuzzer replacement. See [`fuzz/README.md`](fuzz/README.md).
-- **Lint debt.** `blood lint --json` reports **0 errors** and **2,839 findings**
-  (252 warnings, 2,587 advice; exit 1) on current main at this snapshot.
-  Dominant rules: `needless_clone` 2,251 (4 warnings + 2,247 advice),
-  `unwired_export` 138, `shadowed_param` 97, `unmarked_copy` 80,
+- **Lint debt.** `blood lint --json` reports **0 errors** and **2,866 findings**
+  (258 warnings, 2,608 advice; exit 1) on current main at this snapshot.
+  Dominant rules: `needless_clone` 2,276 (10 warnings + 2,266 advice),
+  `unwired_export` 138, `shadowed_param` 99, `unmarked_copy` 80,
   `clone_in_loop` 50, `bool_param_flag` 40, `unused_needs` 39,
   `manual_for_else` 31, `redundant_self_copy` 27, `large_copy_struct` 17,
   `sleep_in_test` 15, `unused_fails` 11, `swappable_str_params` 9,
   `unused_local` 7, `clone_then_clear` 6, `silent_catch` 6,
   `empty_catch_swallow` 4, `while_push_grow` 4, `redundant_overflow_wrap` 2,
   `conditional_assert` 1, `map_double_probe` 1, `needless_get_cloned` 1,
-  `silent_try_discard` 1, `reverse_pop_drain` 1. Per package: `ae-shell` 655,
-  `ae-page` 315, `ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181,
-  `ae-layout` 149, `fuzz` 146, `ae-style` 129, `ae-embed` 94, `ae-paint` 94,
-  `ae-shell-headless` 88, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64,
-  `ae-kernel` 52, `ae-runtime` 20, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
+  `silent_try_discard` 1, `reverse_pop_drain` 1. Per package: `ae-shell` 656,
+  `ae-page` 313, `ae-testing` 289, `ae-js-vm` 279, `ae-storage` 181,
+  `ae-layout` 154, `fuzz` 146, `ae-style` 129, `ae-embed` 95, `ae-paint` 98,
+  `ae-shell-headless` 91, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64,
+  `ae-kernel` 52, `ae-runtime` 28, `ae-specgen` 19, `ae-net` 18, `ae-jit` 14,
   `ae-renderer` 13, `ae-codegen` 12, `ae-render-tree` 11, `ae-ipc` 10,
   `ae-js-syntax` 9, `ae-appkit` 6, `ae-raster` 3, and 2 each in
   `ae-a11y`, `ae-extensions`, `ae-js-bytecode`, `ae-sandbox`, plus 1 each in

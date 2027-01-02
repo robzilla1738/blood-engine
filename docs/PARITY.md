@@ -18,7 +18,7 @@ reference limits carry over unless noted here.
 
 ## ae-js-vm: the partial crate
 
-`ae-js-vm` (`ae.js.vm`, 303 tests) is the only crate marked **Partial**. It
+`ae-js-vm` (`ae.js.vm`, 304 tests) is the only crate marked **Partial**. It
 replaces Rust's NaN-boxed values and moving GC cells with a typed `JsValue`
 enum and `Vec` arenas, and uses explicit `fails` values instead of panics. The
 full module map is in
@@ -431,7 +431,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
 
 ## Host runtime, shells, embedding, and testing
 
-- **`ae-runtime` (258 tests):** `RuntimeDomHost` implements every `DomHost`
+- **`ae-runtime` (261 tests):** `RuntimeDomHost` implements every `DomHost`
   method, event loop, `WindowProxy`, Web Storage runtime, script preparation,
   document views/hit testing, layout-tree projection, replaced content,
   stylesheets/imports, SVG text/effects; `dom_sync.blood` snapshot bridge,
@@ -446,7 +446,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   shaping, pseudo-element CSSOM beyond `::before`/`::after`, shell animation
   timeline/events, stateful host trait objects, child Window realm/cross-origin
   isolation, SMIL syncbase/keyTimes/repeat/animateMotion/root box projection.
-- **`ae-embed` (112 tests):** live-document CDP DOM bridge, SDK, T178/T189 host
+- **`ae-embed` (113 tests):** live-document CDP DOM bridge, SDK, T178/T189 host
   contract v2/v3 (partitions/views/surfaces/frames/input/prompts/downloads,
   navigation coordinator, storage adapters, database thread, broker, storage
   client, module script loading), T224 tick_detailed/CSS animations/SPA/
@@ -541,7 +541,7 @@ The HTTP/transport stack is clean-room Blood (**503 tests**; see
   transition guard release; clock-free animation checks; no cached
   `flat_tree_parent`; linear slot collision storage; no `AnimationBounds`
   alias.
-- **`ae-css` (336 tests) / `ae-style` (337 tests):** T219 viewport absolutize
+- **`ae-css` (336 tests) / `ae-style` (338 tests):** T219 viewport absolutize
   and COW custom properties/CSSOM transform serialization/cascade/`@scope`
   caches/UA+presentational hints/marker animation. Remaining gaps: font-display/
   unicode-range consumers and layout/runtime consumption of values helpers;

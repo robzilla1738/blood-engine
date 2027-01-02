@@ -7,6 +7,24 @@ Blood Engine changes.
 
 ## [Unreleased] — 2027-01-01
 
+- **Layout and content compatibility fixes:** script-side layout state now
+  refreshes synchronously after same-evaluation DOM mutations in both the
+  `WindowProxy` and `Embed` paths, with layout sessions, viewport propagation,
+  document scroll offsets, and installed fonts preserved through refresh.
+  Replaced images preserve intrinsic aspect ratio under CSS constraints, links
+  inside `<select>` keep only the selected option painted while retaining
+  intrinsic width, split transparent borders keep miter geometry, table-row
+  heights apply, and absolute shrink-to-fit controls align without painting
+  hidden option text. Live release checks pass on example.com (English and
+  shaped Arabic), www.rust-lang.org, news.ycombinator.com, www.debian.org,
+  www.python.org, and www.mozilla.org with zero script errors; evidence in
+  `evidence/compat-lab/item4-layout-content-2027-01-02/`. Verification:
+  `blood check` ok; `blood test --timeout 300` reported `picked=6551
+  executed=4822 passed=6551 failed=0 skipped=8 refused=0 cached=1729`;
+  `blood lint --json` reports 0 errors (2,866 findings: 258 warnings, 2,608
+  advice); `blood run xtask -- status` passed with 0 violations. Current source declares
+  6,552 non-skipped tests and 7 `@skip` declarations (6,559 declarations
+  total).
 - **Named/system fonts and headless parity:** filesystem font descriptors now
   parse weight/italic style suffixes and standard TTC collections, the standard
   loader deduplicates by path/PostScript and defers CJK-only collections to the
