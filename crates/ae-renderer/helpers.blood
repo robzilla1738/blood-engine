@@ -1,0 +1,1057 @@
+namespace ae.renderer
+
+// Pure-Blood child helper entry points invoked via `posix_spawn` from
+// `ae-kernel`, `ae-embed`, and `ae-renderer` tests so no process ever calls
+// untrusted post-`fork` code in a multi-threaded process:
+// - `--sandbox-probe`: applies `SandboxProfile.Renderer` and verifies
+//   `/etc/hosts` read denial (E-01).
+// - `--storage-helper <profile_dir> <total_quota> <bottle_quota>`:
+//   self-sandboxes with `SandboxProfile.Storage` scoped to `profile_dir`,
+//   then serves the framed `StorageScopeHeader` + `ClientToStorage` wire
+//   protocol over inherited fd 3.
+// - `--embed-storage-helper <root> <total_quota> <bottle_quota>`:
+//   self-sandboxes with `SandboxProfile.Storage` scoped to `root`, then
+//   serves the framed `LOAD`/`STORE`/`SYNC` snapshot protocol over inherited
+//   fd 3.
+
+priv const HELPER_EMBED_OP_LOAD: u8 = 1
+priv const HELPER_EMBED_OP_STORE: u8 = 2
+priv const HELPER_EMBED_OP_SYNC: u8 = 3
+priv const HELPER_EMBED_MAX_FRAME_BYTES: u64 = 256 * 1024 * 1024
+priv const HELPER_STORAGE_MAX_ENVELOPE_BYTES: u64 = 128 * 1024 * 1024
+priv const HELPER_MAX_SCOPE_PART_BYTES: u64 = 1024
+priv const HELPER_MAX_REPLY_HANDLES: u64 = 64
+
+/// Parses optional helper CLI arguments and dispatches helper modes before
+/// entering the default renderer protocol loop. Returns `Some(exit_code)` if
+/// a helper mode ran, or `None` for normal renderer execution.
+pub fn maybe_run_helper_mode(args: [str]) -> Option<u8> needs {
+    ae.sandbox.OsSandbox,
+    ae.ipc.PosixIpcFfi,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.os.Libc,
+} {
+    if args.len() < 1 {
+        return .None
+    }
+    let mode = args[0]
+    if mode == "--sandbox-probe" {
+        return .Some(run_sandbox_probe())
+    }
+    if mode == "--storage-helper" {
+        if args.len() != 4 {
+            return .Some(2)
+        }
+        let total_opt: Option<u64> = try std.num.parse_u64(args[2])
+        let total = match total_opt {
+            .Some(v) => v
+            .None => return .Some(2)
+        }
+        let bottle_opt: Option<u64> = try std.num.parse_u64(args[3])
+        let bottle = match bottle_opt {
+            .Some(v) => v
+            .None => return .Some(2)
+        }
+        if total == 0 || bottle == 0 {
+            return .Some(2)
+        }
+        return .Some(run_storage_helper(args[1], total, bottle))
+    }
+    if mode == "--embed-storage-helper" {
+        if args.len() != 4 {
+            return .Some(2)
+        }
+        let total_opt: Option<u64> = try std.num.parse_u64(args[2])
+        let total = match total_opt {
+            .Some(v) => v
+            .None => return .Some(2)
+        }
+        let bottle_opt: Option<u64> = try std.num.parse_u64(args[3])
+        let bottle = match bottle_opt {
+            .Some(v) => v
+            .None => return .Some(2)
+        }
+        if total == 0 || bottle == 0 {
+            return .Some(2)
+        }
+        return .Some(run_embed_storage_helper(args[1], total, bottle))
+    }
+    .None
+}
+
+/// Applies `SandboxProfile.Renderer` to the current process and exits `0`
+/// only when `/etc/hosts` is actively denied by the kernel sandbox.
+pub fn run_sandbox_probe() -> u8 needs {
+    ae.sandbox.OsSandbox,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    match ae.sandbox.adopt_inherited_ipc_fd() {
+        .Ok(_) => {}
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ae-renderer sandbox-probe adopt_fd failed: ${std.text.show(err)}")
+            return 1
+        }
+    }
+    match ae.sandbox.apply_current_process_sandbox(.Renderer) {
+        .Ok(_) => {}
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ae-renderer sandbox-probe apply failed: ${std.text.show(err)}")
+            return 1
+        }
+    }
+    if verify_sandbox_blocks_forbidden_read() {
+        0
+    } else {
+        2
+    }
+}
+
+priv fn apply_scoped_storage_sandbox(
+    dir: str,
+) -> Result<(), ae.sandbox.SandboxError> needs {
+    ae.sandbox.OsSandbox,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    ae.sandbox.adopt_inherited_ipc_fd()?
+    ae.sandbox.apply_current_process_sandbox_with_scope(
+        .Storage,
+        ae.sandbox.SandboxScope { allowed_rw_dir: .Some(dir.clone()) },
+    )
+}
+
+// ----- --embed-storage-helper -----------------------------------------------
+
+/// Self-sandboxes to `root` and serves the framed `LOAD`/`STORE`/`SYNC`
+/// snapshot protocol over inherited fd 3.
+pub fn run_embed_storage_helper(
+    root: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> u8 needs {
+    ae.sandbox.OsSandbox,
+    ae.ipc.PosixIpcFfi,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    match apply_scoped_storage_sandbox(root) {
+        .Ok(_) => {}
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ae-renderer embed-storage-helper sandbox failed: ${std.text.show(err)}")
+            return 3
+        }
+    }
+    let fd = ae.ipc.INHERITED_IPC_FD
+    while true {
+        let frame = match helper_embed_recv_frame(fd) {
+            .Ok(value) => value
+            .Err(_) => break
+        }
+        let reply = helper_embed_execute(
+            root,
+            total_quota,
+            bottle_quota,
+            frame.view_of(),
+        )
+        if !helper_embed_send_frame(fd, reply.view_of()) {
+            break
+        }
+    }
+    let _ = ae.ipc.PosixIpcFfi.close_fd(fd)
+    0
+}
+
+priv fn helper_embed_read_exact(
+    fd: i32,
+    len: u64,
+) -> Result<Vec<u8>, str> needs { ae.ipc.PosixIpcFfi } {
+    if len == 0 {
+        return .Ok(Vec.new<u8>())
+    }
+    let out = Vec.with_capacity<u8>(len)
+    let remaining = len
+    while remaining > 0 {
+        let chunk_len = std.num.min(remaining, 65536u64)
+        let chunk = Vec.filled<u8>(chunk_len, 0)
+        let slice = chunk.items.slice_mut(0, chunk_len)
+        let got = ae.ipc.PosixIpcFfi.fd_read_some(fd, mut slice)
+        if got <= 0 {
+            return .Err("storage helper channel closed")
+        }
+        let count = got.to_u64()
+        out.push_bytes(chunk.view_of()[0..count])
+        remaining -= count
+    }
+    .Ok(out)
+}
+
+priv fn helper_embed_send_frame(
+    fd: i32,
+    payload: [u8],
+) -> bool needs { ae.ipc.PosixIpcFfi } {
+    if payload.len() > HELPER_EMBED_MAX_FRAME_BYTES {
+        return false
+    }
+    let frame = Vec.with_capacity<u8>(8 + payload.len())
+    frame.push_u64_le(payload.len())
+    frame.push_bytes(payload)
+    let written = ae.ipc.PosixIpcFfi.fd_write(fd, frame.view_of())
+    written == frame.len().to_i64()
+}
+
+priv fn helper_embed_recv_frame(
+    fd: i32,
+) -> Result<Vec<u8>, str> needs { ae.ipc.PosixIpcFfi } {
+    let header = helper_embed_read_exact(fd, 8)?
+    let len = std.bytes.load_u64_le(header.view_of(), 0)
+    if len > HELPER_EMBED_MAX_FRAME_BYTES {
+        return .Err("storage helper frame too large")
+    }
+    helper_embed_read_exact(fd, len)
+}
+
+priv fn helper_embed_encode_error_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    out.push_bytes(std.bytes.of_str(text).view_of())
+    out
+}
+
+priv fn helper_embed_encode_error(error: ae.storage.StorageError) -> Vec<u8> {
+    helper_embed_encode_error_text(std.text.show(error))
+}
+
+priv fn helper_embed_ok() -> Vec<u8> {
+    [0]
+}
+
+priv fn helper_embed_key() -> Result<ae.storage.StorageBucketKey, ae.storage.StorageError> {
+    let site = match ae.base.SiteKey.new("https", "ae.internal") {
+        .Ok(value) => value
+        .Err(_) => return .Err(ae.storage.StorageError.InvalidName)
+    }
+    ae.storage.StorageBucketKey.new(
+        ae.base.StoragePartitionId.new(0),
+        site,
+        "https://ae.internal",
+        "engine-state",
+    )
+}
+
+priv fn helper_embed_bytes_to_units(bytes: [u8]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(bytes.len())
+    for byte in bytes {
+        out.push(byte.to_u16())
+    }
+    out
+}
+
+priv fn helper_embed_units_to_bytes(units: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(units.len())
+    for unit in units {
+        out.push(unit.to_u8())
+    }
+    out
+}
+
+priv fn helper_embed_execute(
+    root: str,
+    total_quota: u64,
+    bottle_quota: u64,
+    payload: [u8],
+) -> Vec<u8> needs { std.sys.Fs } {
+    if payload.len() == 0 {
+        return helper_embed_encode_error_text("empty storage helper request")
+    }
+    let op = payload[0]
+    let body = if payload.len() > 1 { payload[1..] } else { [] }
+    match op {
+        HELPER_EMBED_OP_LOAD => helper_embed_load(root, total_quota, bottle_quota),
+        HELPER_EMBED_OP_STORE => helper_embed_store(root, total_quota, bottle_quota, body),
+        HELPER_EMBED_OP_SYNC => helper_embed_sync(root, total_quota),
+        _ => helper_embed_encode_error_text("unknown storage helper request"),
+    }
+}
+
+priv fn helper_embed_load(
+    root: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> Vec<u8> needs { std.sys.Fs } {
+    let key = match helper_embed_key() {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    let area = match ae.storage.WebStorageArea.local(std.bytes.of_str("ae-engine-state")) {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    let service = match ae.storage.StorageService.open(root, total_quota) {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    defer ae.storage.StorageService.close_quiet(move service)
+    if !service.contains(key) {
+        return helper_embed_ok()
+    }
+    let snapshot = match service.snapshot(key, bottle_quota) {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    let units_key = std.utf16.utf8_to_utf16("local-storage")
+    let stored = match snapshot.web_storage_get(area, units_key.view_of()) {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    match stored {
+        .Some(units) => {
+            let out: Vec<u8> = [0]
+            out.push_bytes(helper_embed_units_to_bytes(units.view_of()).view_of())
+            out
+        }
+        .None => helper_embed_ok(),
+    }
+}
+
+priv fn helper_embed_store(
+    root: str,
+    total_quota: u64,
+    bottle_quota: u64,
+    bytes: [u8],
+) -> Vec<u8> needs { std.sys.Fs } {
+    let key = match helper_embed_key() {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    let area = match ae.storage.WebStorageArea.local(std.bytes.of_str("ae-engine-state")) {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    let service = match ae.storage.StorageService.open(root, total_quota) {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    defer ae.storage.StorageService.close_quiet(move service)
+    let quota = std.num.max(bottle_quota, std.u64.saturating_add(bytes.len(), 4096))
+    let tx = match service.begin(key, ae.storage.TxMode.ReadWrite, quota) {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    let units_key = std.utf16.utf8_to_utf16("local-storage")
+    let units = helper_embed_bytes_to_units(bytes)
+    match tx.web_storage_set(area, units_key.view_of(), units.view_of()) {
+        .Ok(_) => {}
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    match service.commit(key, move tx) {
+        .Ok(_) => {}
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    match service.sync_all() {
+        .Ok(_) => {}
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    helper_embed_ok()
+}
+
+priv fn helper_embed_sync(
+    root: str,
+    total_quota: u64,
+) -> Vec<u8> needs { std.sys.Fs } {
+    let service = match ae.storage.StorageService.open(root, total_quota) {
+        .Ok(value) => value
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    defer ae.storage.StorageService.close_quiet(move service)
+    match service.sync_all() {
+        .Ok(_) => {}
+        .Err(error) => return helper_embed_encode_error(error)
+    }
+    helper_embed_ok()
+}
+
+// ----- --storage-helper -----------------------------------------------------
+
+priv struct HelperStorageServer {
+    service: ae.storage.StorageService
+    bottle_quota: u64
+    bucket_ids: Map<ae.storage.StorageBucketKey, u64>
+    next_bucket_id: u64
+    next_endpoint: u64
+    unsent: Map<ae.storage.StorageBucketKey, Map<u64, Vec<ae.storage.Event>>>
+}
+
+/// Self-sandboxes to `profile_dir` and serves framed `StorageScopeHeader` +
+/// `ClientToStorage`/`StorageToClient` requests over inherited fd 3.
+pub fn run_storage_helper(
+    profile_dir: str,
+    total_quota: u64,
+    bottle_quota: u64,
+) -> u8 needs {
+    ae.sandbox.OsSandbox,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.os.Libc,
+} {
+    match apply_scoped_storage_sandbox(profile_dir) {
+        .Ok(_) => {}
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ae-renderer storage-helper sandbox failed: ${std.text.show(err)}")
+            return 3
+        }
+    }
+    let channel = match ae.ipc.RendererChannel.from_inherited_env() {
+        .Ok(value) => value
+        .Err(_) => return 4
+    }
+    let service = match ae.storage.StorageService.open(profile_dir, total_quota) {
+        .Ok(value) => value
+        .Err(_) => {
+            ae.ipc.RendererChannel.close(move channel)
+            return 2
+        }
+    }
+    let server = HelperStorageServer {
+        service: service
+        bottle_quota: bottle_quota
+        bucket_ids: Map.new<ae.storage.StorageBucketKey, u64>()
+        next_bucket_id: 1
+        next_endpoint: 1
+        unsent: Map.new<ae.storage.StorageBucketKey, Map<u64, Vec<ae.storage.Event>>>()
+    }
+    let exit_code: u8 = 0
+    while true {
+        let frame = match channel.recv_long(HELPER_STORAGE_MAX_ENVELOPE_BYTES) {
+            .Ok(value) => value
+            .Err(err) => match err {
+                .Closed => break,
+                .Io(io_err) => {
+                    if io_err.kind != std.sys.IoKind.UnexpectedEof {
+                        exit_code = 5
+                    }
+                    break
+                }
+                _ => {
+                    exit_code = 5
+                    break
+                }
+            }
+        }
+        let decoded = match helper_decode_scope_envelope(frame) {
+            .Ok(value) => value
+            .Err(_) => {
+                exit_code = 6
+                break
+            }
+        }
+        let no_handles: [u64] = []
+        let msg = match ae.ipc.schema.generated.storage.decode_client_to_storage(
+            decoded.1,
+            no_handles,
+        ) {
+            .Ok(value) => value
+            .Err(_) => {
+                exit_code = 6
+                break
+            }
+        }
+        let reply = server.handle(decoded.0, move msg)
+        let framed = match helper_encode_reply(reply) {
+            .Ok(value) => value
+            .Err(_) => {
+                exit_code = 7
+                break
+            }
+        }
+        match channel.send_long(framed.view_of(), HELPER_STORAGE_MAX_ENVELOPE_BYTES) {
+            .Ok(_) => {}
+            .Err(_) => {
+                exit_code = 7
+                break
+            }
+        }
+    }
+    ae.ipc.RendererChannel.close(move channel)
+    server.service.close_quiet()
+    exit_code
+}
+
+priv fn helper_read_scope_str(bytes: [u8]) -> Result<(str, [u8]), str> {
+    if bytes.len() < 4 {
+        return .Err("truncated storage scope length")
+    }
+    let len = std.bytes.load_u32_le(bytes, 0).to_u64()
+    if len == 0 || len > HELPER_MAX_SCOPE_PART_BYTES || bytes.len() - 4 < len {
+        return .Err("invalid storage scope string")
+    }
+    let decoded = try std.text.from_utf8_slice(bytes[4..4 + len])
+    let value = match decoded {
+        .Ok(v) => v
+        .Err(_) => return .Err("invalid UTF-8 in storage scope")
+    }
+    for byte in std.bytes.of_str(value.clone()).view_of() {
+        if byte == 0 {
+            return .Err("NUL byte in storage scope")
+        }
+    }
+    .Ok((value, bytes[4 + len..]))
+}
+
+priv fn helper_decode_scope_envelope(
+    frame: [u8],
+) -> Result<(ae.storage.StorageBucketKey, [u8]), str> {
+    if frame.len() < 8 {
+        return .Err("truncated storage scope header")
+    }
+    let partition_id = std.bytes.load_u64_le(frame, 0)
+    let (top_level_site, after_site) = helper_read_scope_str(frame[8..])?
+    let (origin, after_origin) = helper_read_scope_str(after_site)?
+    let (bucket, payload) = helper_read_scope_str(after_origin)?
+    let key = ae.storage.StorageBucketKey {
+        partition: ae.base.StoragePartitionId.new(partition_id)
+        top_level_site: top_level_site
+        origin: origin
+        bucket: bucket
+    }
+    .Ok((key, payload))
+}
+
+priv fn helper_encode_reply(
+    move msg: ae.ipc.schema.generated.storage.StorageToClient,
+) -> Result<Vec<u8>, str> {
+    let encoded = match ae.ipc.schema.generated.storage.encode_storage_to_client(move msg) {
+        .Ok(value) => value
+        .Err(_) => return .Err("encode reply failed")
+    }
+    let handle_count = encoded.handles.len()
+    if handle_count > HELPER_MAX_REPLY_HANDLES {
+        return .Err("too many storage handles")
+    }
+    let handles_len = std.u64.saturating_mul(handle_count, 8)
+    let total = 4 + handles_len + encoded.bytes.len()
+    if total > HELPER_STORAGE_MAX_ENVELOPE_BYTES {
+        return .Err("storage reply too large")
+    }
+    let framed = Vec.with_capacity<u8>(total)
+    framed.push_u32_le(handle_count.to_u32())
+    for handle in encoded.handles {
+        framed.push_u64_le(handle)
+    }
+    framed.push_bytes(encoded.bytes.view_of())
+    .Ok(framed)
+}
+
+priv fn helper_encode_u16_le(units: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(std.u64.saturating_mul(units.len(), 2))
+    for unit in units {
+        out.push_u16_le(unit)
+    }
+    out
+}
+
+priv fn helper_decode_u16_le(bytes: [u8]) -> Result<Vec<u16>, str> {
+    if bytes.len() % 2 != 0 {
+        return .Err("UTF-16 payload must have an even byte length")
+    }
+    let units = Vec.with_capacity<u16>(bytes.len() / 2)
+    let index: u64 = 0
+    while index + 1 < bytes.len() {
+        let lo = bytes[index].to_u64()
+        let hi = bytes[index + 1].to_u64()
+        units.push((lo | (hi << 8)).to_u16())
+        index += 2
+    }
+    .Ok(units)
+}
+
+priv fn helper_local_area(
+    kind: ae.ipc.schema.generated.storage.StoreKind,
+    store: str,
+) -> Result<ae.storage.WebStorageArea, str> {
+    match kind {
+        .LocalStorage => {}
+        _ => return .Err("store kind not yet wired in storage process")
+    }
+    match ae.storage.WebStorageArea.local(std.bytes.of_str(store).view_of()) {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(std.text.show(error))
+    }
+}
+
+priv fn helper_fail_code(
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    code: ae.ipc.schema.generated.storage.StorageErrorCode,
+    detail: str,
+) -> ae.ipc.schema.generated.storage.StorageToClient {
+    let truncated = ""
+    let count: u64 = 0
+    let limit = ae.ipc.schema.generated.storage.MAX_ERROR_BYTES / 4
+    for ch in detail.chars() {
+        if count >= limit {
+            break
+        }
+        truncated.push_scalar(ch)
+        count += 1
+    }
+    .Failed { req_id: req_id, code: code, detail: truncated }
+}
+
+priv fn helper_fail(
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    error: ae.storage.StorageError,
+) -> ae.ipc.schema.generated.storage.StorageToClient {
+    let code: ae.ipc.schema.generated.storage.StorageErrorCode = match error {
+        .QuotaExceeded { .. } => .QuotaExceeded
+        .Conflict { .. } => .TransactionAborted
+        .UnknownOrigin => .NotFound
+        .InvalidName => .InvalidArgument
+        .TooLarge => .InvalidArgument
+        .ReadOnly => .PermissionDenied
+        _ => .IoError
+    }
+    helper_fail_code(req_id, code, std.text.show(error))
+}
+
+priv fn HelperStorageServer.handle(
+    mut server: HelperStorageServer,
+    key: ae.storage.StorageBucketKey,
+    move msg: ae.ipc.schema.generated.storage.ClientToStorage,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    match msg {
+        .OpenBucket { req_id, .. } => server.on_open_bucket(req_id, key),
+        .Get { req_id, kind, store, key: entry_key } => {
+            server.on_get(req_id, key, kind, store, entry_key)
+        }
+        .Put { req_id, kind, store, key: entry_key, value, blob_pipe, durability } => {
+            if blob_pipe.is_some() {
+                return helper_fail_code(req_id, .InvalidArgument, "blob pipe transfers are not supported yet")
+            }
+            server.on_put(req_id, key, kind, store, entry_key, value, durability)
+        }
+        .CommitWriteSet { req_id, tx_id: _, kind, store, ops, durability } => {
+            server.on_commit_write_set(req_id, key, kind, store, ops, durability)
+        }
+        .Delete { req_id, kind, store, key: entry_key } => {
+            server.on_delete(req_id, key, kind, store, entry_key)
+        }
+        .Scan { req_id, kind, store, start_key, end_key, credit } => {
+            server.on_scan(req_id, key, kind, store, start_key, end_key, credit)
+        }
+        .GetQuota { req_id } => server.on_get_quota(req_id, key),
+        .Persist { req_id } => server.on_persist(req_id, key),
+        .Credit { req_id, amount: _ } => .Ack { req_id: req_id, commit_seq: 0 },
+        .Idb { req_id, page, batch } => server.on_idb(req_id, key, page, batch),
+    }
+}
+
+priv fn HelperStorageServer.on_open_bucket(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    match server.service.ensure_bucket(key, server.bottle_quota) {
+        .Ok(_) => {}
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    let raw_id: u64 = match server.bucket_ids.lookup(key.clone()) {
+        .Some(existing) => existing
+        .None => {
+            let assigned = server.next_bucket_id
+            server.next_bucket_id = std.u64.saturating_add(server.next_bucket_id, 1)
+            if server.next_bucket_id == 0 {
+                server.next_bucket_id = 1
+            }
+            server.bucket_ids.insert(key.clone(), assigned)
+            assigned
+        }
+    }
+    let raw_endpoint = server.next_endpoint
+    server.next_endpoint = std.u64.saturating_add(server.next_endpoint, 1)
+    if server.next_endpoint == 0 {
+        server.next_endpoint = 1
+    }
+    let bucket_id = match ae.ipc.schema.generated.storage.BucketId.new(raw_id) {
+        .Some(v) => v
+        .None => return helper_fail_code(req_id, .IoError, "handle exhausted")
+    }
+    let endpoint = match ae.ipc.schema.generated.storage.StoreEndpointHandle.new(raw_endpoint) {
+        .Some(v) => v
+        .None => return helper_fail_code(req_id, .IoError, "handle exhausted")
+    }
+    .BucketOpened { req_id: req_id, bucket_id: bucket_id, endpoint: endpoint }
+}
+
+priv fn HelperStorageServer.on_get(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+    kind: ae.ipc.schema.generated.storage.StoreKind,
+    store: str,
+    entry_key: Vec<u8>,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    let area = match helper_local_area(kind, store) {
+        .Ok(v) => v
+        .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+    }
+    let key_u16 = match helper_decode_u16_le(entry_key) {
+        .Ok(v) => v
+        .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+    }
+    let snapshot = match server.service.try_snapshot(key) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => {
+            return .Value {
+                req_id: req_id
+                found: false
+                bytes: Vec.new<u8>()
+                total_len: 0
+                blob_pipe: .None
+            }
+        }
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    match snapshot.web_storage_get(area, key_u16.view_of()) {
+        .Ok(.Some(value)) => {
+            let bytes = helper_encode_u16_le(value.view_of())
+            let total_len = bytes.len()
+            if bytes.len() > ae.ipc.schema.generated.storage.MAX_INLINE_VALUE_BYTES {
+                return helper_fail_code(req_id, .InvalidArgument, "value exceeds inline IPC bound")
+            }
+            .Value {
+                req_id: req_id
+                found: true
+                bytes: bytes
+                total_len: total_len
+                blob_pipe: .None
+            }
+        }
+        .Ok(.None) => .Value {
+            req_id: req_id
+            found: false
+            bytes: Vec.new<u8>()
+            total_len: 0
+            blob_pipe: .None
+        },
+        .Err(error) => helper_fail(req_id, error),
+    }
+}
+
+priv fn HelperStorageServer.on_put(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+    kind: ae.ipc.schema.generated.storage.StoreKind,
+    store: str,
+    entry_key: Vec<u8>,
+    value: Vec<u8>,
+    durability: ae.ipc.schema.generated.storage.Durability,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    let area = match helper_local_area(kind, store) {
+        .Ok(v) => v
+        .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+    }
+    let key_u16 = match helper_decode_u16_le(entry_key) {
+        .Ok(v) => v
+        .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+    }
+    let val_u16 = match helper_decode_u16_le(value) {
+        .Ok(v) => v
+        .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+    }
+    let quota = server.bottle_quota
+    let tx = match server.service.begin(key, .ReadWrite, quota) {
+        .Ok(v) => v
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    match tx.web_storage_set_with_quota(area, key_u16.view_of(), val_u16.view_of(), quota) {
+        .Ok(_) => {}
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    server.finish_commit(req_id, key, move tx, durability)
+}
+
+priv fn HelperStorageServer.on_commit_write_set(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+    kind: ae.ipc.schema.generated.storage.StoreKind,
+    store: str,
+    ops: Vec<ae.ipc.schema.generated.storage.WriteOp>,
+    durability: ae.ipc.schema.generated.storage.Durability,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    if ops.len() == 0 {
+        if durability is .Strict {
+            match server.service.sync_all() {
+                .Ok(_) => {}
+                .Err(error) => return helper_fail(req_id, error)
+            }
+        }
+        return .Ack { req_id: req_id, commit_seq: 0 }
+    }
+    let area = match helper_local_area(kind, store) {
+        .Ok(v) => v
+        .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+    }
+    let quota = server.bottle_quota
+    let tx = match server.service.begin(key, .ReadWrite, quota) {
+        .Ok(v) => v
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    for op in ops {
+        match op {
+            .PutInline(entry) => {
+                if entry.is_blob {
+                    return helper_fail_code(req_id, .InvalidArgument, "blob write-set entries are not supported yet")
+                }
+                let key_u16 = match helper_decode_u16_le(entry.key) {
+                    .Ok(v) => v
+                    .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+                }
+                let val_u16 = match helper_decode_u16_le(entry.value) {
+                    .Ok(v) => v
+                    .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+                }
+                match tx.web_storage_set_with_quota(area, key_u16.view_of(), val_u16.view_of(), quota) {
+                    .Ok(_) => {}
+                    .Err(error) => return helper_fail(req_id, error)
+                }
+            }
+            .Delete(entry_key) => {
+                let key_u16 = match helper_decode_u16_le(entry_key) {
+                    .Ok(v) => v
+                    .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+                }
+                match tx.web_storage_remove(area, key_u16.view_of()) {
+                    .Ok(_) => {}
+                    .Err(error) => return helper_fail(req_id, error)
+                }
+            }
+        }
+    }
+    server.finish_commit(req_id, key, move tx, durability)
+}
+
+priv fn HelperStorageServer.on_delete(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+    kind: ae.ipc.schema.generated.storage.StoreKind,
+    store: str,
+    entry_key: Vec<u8>,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    let area = match helper_local_area(kind, store) {
+        .Ok(v) => v
+        .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+    }
+    let key_u16 = match helper_decode_u16_le(entry_key) {
+        .Ok(v) => v
+        .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+    }
+    let quota = server.bottle_quota
+    let tx = match server.service.begin(key, .ReadWrite, quota) {
+        .Ok(v) => v
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    match tx.web_storage_remove(area, key_u16.view_of()) {
+        .Ok(_) => {}
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    server.finish_commit(req_id, key, move tx, .Relaxed)
+}
+
+priv fn HelperStorageServer.on_scan(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+    kind: ae.ipc.schema.generated.storage.StoreKind,
+    store: str,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    credit: u32,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    let area = match helper_local_area(kind, store) {
+        .Ok(v) => v
+        .Err(m) => return helper_fail_code(req_id, .InvalidArgument, m)
+    }
+    let snapshot = match server.service.try_snapshot(key) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => return .ScanBatch { req_id: req_id, entries: [], done: true }
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    let items = match snapshot.web_storage_items(area) {
+        .Ok(v) => v
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    let max_batch = ae.ipc.schema.generated.storage.MAX_SCAN_BATCH
+    let limit = if credit == 0 || credit.to_u64() >= max_batch { max_batch } else { credit.to_u64() }
+    let entries: Vec<ae.ipc.schema.generated.storage.KvEntry> = []
+    let more = false
+    let batch_bytes: u64 = 0
+    for item in items {
+        let key_bytes = helper_encode_u16_le(item.key.view_of())
+        if start_key.len() != 0 && std.slice.cmp(key_bytes.view_of(), start_key.view_of()) == .Less {
+            continue
+        }
+        if end_key.len() != 0 && std.slice.cmp(key_bytes.view_of(), end_key.view_of()) != .Less {
+            continue
+        }
+        if entries.len() >= limit || batch_bytes > HELPER_STORAGE_MAX_ENVELOPE_BYTES / 2 {
+            more = true
+            break
+        }
+        let val_bytes = helper_encode_u16_le(item.value.view_of())
+        let total_len = val_bytes.len()
+        let is_blob = val_bytes.len() > ae.ipc.schema.generated.storage.MAX_INLINE_VALUE_BYTES
+        batch_bytes = std.u64.saturating_add(
+            batch_bytes,
+            std.u64.saturating_add(key_bytes.len(), val_bytes.len()),
+        )
+        entries.push(ae.ipc.schema.generated.storage.KvEntry {
+            key: key_bytes
+            value: if is_blob { Vec.new<u8>() } else { val_bytes }
+            total_len: total_len
+            is_blob: is_blob
+        })
+    }
+    .ScanBatch { req_id: req_id, entries: entries, done: !more }
+}
+
+priv fn HelperStorageServer.on_get_quota(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+) -> ae.ipc.schema.generated.storage.StorageToClient {
+    if !server.service.contains(key) {
+        return .Quota {
+            req_id: req_id
+            info: ae.ipc.schema.generated.storage.QuotaInfo {
+                usage_bytes: 0
+                quota_bytes: server.service.total_quota()
+                persisted: false
+            }
+        }
+    }
+    let estimate = match server.service.estimate(key) {
+        .Ok(v) => v
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    let persisted = match server.service.is_persisted(key) {
+        .Ok(v) => v
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    .Quota {
+        req_id: req_id
+        info: ae.ipc.schema.generated.storage.QuotaInfo {
+            usage_bytes: estimate.usage
+            quota_bytes: estimate.quota
+            persisted: persisted
+        }
+    }
+}
+
+priv fn HelperStorageServer.on_persist(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    let quota = server.bottle_quota
+    match server.service.ensure_bucket(key, quota) {
+        .Ok(_) => {}
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    match server.service.persist(key) {
+        .Ok(_) => {}
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    server.on_get_quota(req_id, key)
+}
+
+priv fn HelperStorageServer.finish_commit(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+    move tx: ae.storage.StorageTx,
+    durability: ae.ipc.schema.generated.storage.Durability,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    let rev = match server.service.commit(key, move tx) {
+        .Ok(v) => v
+        .Err(error) => return helper_fail(req_id, error)
+    }
+    if durability is .Strict {
+        match server.service.sync_all() {
+            .Ok(_) => {}
+            .Err(error) => return helper_fail(req_id, error)
+        }
+    }
+    .Ack { req_id: req_id, commit_seq: rev }
+}
+
+priv fn helper_has_disconnect(commands: [ae.storage.Command]) -> bool {
+    for cmd in commands {
+        if cmd is .Disconnect {
+            return true
+        }
+    }
+    false
+}
+
+priv fn HelperStorageServer.on_idb(
+    mut server: HelperStorageServer,
+    req_id: ae.ipc.schema.generated.storage.StorageReqId,
+    key: ae.storage.StorageBucketKey,
+    page: u64,
+    batch: Vec<u8>,
+) -> ae.ipc.schema.generated.storage.StorageToClient needs { std.sys.Fs } {
+    let commands = if batch.len() == 0 {
+        Vec.new<ae.storage.Command>()
+    } else {
+        match ae.storage.decode_commands(batch) {
+            .Ok(v) => v
+            .Err(error) => return helper_fail(req_id, error)
+        }
+    }
+    let leaving = helper_has_disconnect(commands.view_of())
+    let pages = match server.unsent.remove(key.clone()) {
+        .Some(v) => v
+        .None => Map.new<u64, Vec<ae.storage.Event>>()
+    }
+    let events: Vec<ae.storage.Event> = match pages.remove(page) {
+        .Some(v) => v
+        .None => []
+    }
+    if leaving {
+        events = []
+    }
+    if events.len() == 0 || commands.len() > 0 {
+        let stepped = server.service.idb_step(key, page, commands)
+        for event in stepped.0 {
+            events.push(event.clone())
+        }
+    }
+    let encode_input = events.clone()
+    let (bytes, taken) = ae.storage.encode_events_within(
+        mut encode_input,
+        ae.ipc.schema.generated.storage.MAX_IDB_BATCH_BYTES,
+    )
+    let rest: Vec<ae.storage.Event> = []
+    let index = taken
+    while index < events.len() {
+        rest.push(events[index].clone())
+        index += 1
+    }
+    let more = rest.len() > 0 || server.service.idb_has_events(page)
+    if rest.len() > 0 {
+        pages.insert(page, move rest)
+    }
+    if pages.len() > 0 {
+        server.unsent.insert(key.clone(), move pages)
+    }
+    .IdbEvents { req_id: req_id, events: bytes, more: more }
+}
