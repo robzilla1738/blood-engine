@@ -7,6 +7,29 @@ Blood Engine changes.
 
 ## [Unreleased] — 2027-01-01
 
+- **Final Test262 tier 0 and gc-stress verification (2027-01-02):** on clean
+  `blood-engine/main` commit `0c69d13328ffe8f709d403f73f821f58cf8c7bcc`
+  (runner binary sha256
+  `e376b2378ad85edf5e9af8a959ac7cd23707d456061b05fd5d0e1bd30bc05240`) the
+  complete non-staging tier-0 corpus (52,336 cases) finished with **42,427
+  passed, 9,908 failed, 1 harness error, 0 timeouts/crashes, 0 missing or
+  duplicate cases**. Versus the prior `c1c4d1eb0` run (42,410 passed), 19
+  cases moved to pass (arrow lexical `this`/`new.target` and private
+  method/arrow cases) and 2 regressed:
+  `language/expressions/this/S11.1.1_A3.2.js` and
+  `language/expressions/this/S11.1.1_A4.2.js`, where direct `eval("this")`
+  returns the global object now tagged `[object Window]`; the two prior
+  Atomics timeouts now complete as failures. The 9-suite tier-0 `--gc-stress`
+  scope passed **1,328/1,328** with clean receipts, and GitHub Actions run
+  `53313830980` passed all six `blood check`/`blood test` jobs on macOS arm64,
+  Linux x86-64, and Linux arm64 (attempt 2 after the initial Linux x86-64 test
+  was OOM-killed while three local runners shared the Docker VM memory).
+  Evidence:
+  `evidence/conformance/test262-full-tier0-0c69d1332-summary.json` (sha256
+  `9c398fb627a9af06ee0fd10414b95072f3511bd86a469c52213cfd3b28e340e5`),
+  `evidence/conformance/test262-full-tier0-0c69d1332-2027-01-02.json.gz`
+  (sha256 `c5ec79b0e7e39adaf03712a3bd0aa2cd83d85250cfb33b2c30d68166e788ae5a`),
+  and `evidence/conformance/gc-stress-test262-2027-01-02/`.
 - **Arrow lexical capture and DOM snapshot cleanup (item 7 site rerun):** arrow
   functions now capture lexical `this` and `new.target` on their closure object
   and restore both in `call_user`, tail-call, and script frames, with the GC

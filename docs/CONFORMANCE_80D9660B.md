@@ -753,3 +753,44 @@ Evidence:
 (sha256 `9eadcc66ba4b4fb386df09d04e926996677d2da508045aa71bf714c3874d6151`) and
 `blood-engine/evidence/conformance/test262-full-tier0-c1c4d1eb0-2027-01-01.json.gz`
 (sha256 `f9622a01e3d3005881ff86dca368c69231169b6e91755730d4197b42f3f52da6`).
+
+
+### Final Test262 tier 0 and gc-stress verification (2027-01-02)
+
+Engine commit `0c69d13328ffe8f709d403f73f821f58cf8c7bcc` (`blood-engine/main`;
+corresponding root commit `557e426ef9f63408a2650549cebaecab4017f4c7`; runner
+binary sha256
+`e376b2378ad85edf5e9af8a959ac7cd23707d456061b05fd5d0e1bd30bc05240`) was run
+from a clean worktree over the complete non-staging tier-0 corpus (52,336
+cases, excluding `*_FIXTURE.js`): **42,427 passed, 9,908 failed, 1 harness
+error, 0 timeouts/crashes, 0 missing/duplicates**. All 995 runner receipts
+recorded `dirty: false`, engine sha `0c69d1332...`, and the same binary sha256.
+
+Compared with `c1c4d1eb0` (42,410 passed, 9,923 failed, 1 harness error,
+2 timeouts), **19 cases moved to pass** (arrow lexical `this`/`new.target`
+and private-method/arrow cases), **2 regressed**:
+`language/expressions/this/S11.1.1_A3.2.js` and
+`language/expressions/this/S11.1.1_A4.2.js`. Both check `eval("this")` inside
+a constructor; direct eval returns the global object, and they previously
+passed only because the global object lacked `Symbol.toStringTag = "Window"`,
+which item 5 added. The two baseline timeouts
+(`built-ins/Atomics/waitAsync/bigint/good-views.js` and
+`built-ins/Atomics/waitAsync/symbol-for-value-throws-agent.js`) now complete
+as failures.
+
+The 9-suite tier-0 `--gc-stress` scope passed **1,328/1,328** with 0 failed,
+0 harness errors, 0 tier0 failures, and clean receipts (`dirty: false`) for
+all nine suites.
+
+GitHub Actions run `53313830980` for `0c69d1332` passed all six `blood check`
+and `blood test` jobs on macOS arm64, Linux x86-64, and Linux arm64
+(`run_attempt` 2: the first attempt's Linux x86-64 test was OOM-killed with
+exit 137 while three local runners competed for the Docker VM's 7.75 GiB
+limit; the failed job passed on rerun with the other Linux runner stopped).
+
+Evidence:
+`blood-engine/evidence/conformance/test262-full-tier0-0c69d1332-summary.json`
+(sha256 `9c398fb627a9af06ee0fd10414b95072f3511bd86a469c52213cfd3b28e340e5`),
+`blood-engine/evidence/conformance/test262-full-tier0-0c69d1332-2027-01-02.json.gz`
+(sha256 `c5ec79b0e7e39adaf03712a3bd0aa2cd83d85250cfb33b2c30d68166e788ae5a`),
+and `blood-engine/evidence/conformance/gc-stress-test262-2027-01-02/`.
