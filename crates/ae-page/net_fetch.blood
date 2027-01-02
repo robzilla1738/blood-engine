@@ -74,6 +74,12 @@ struct NetFetchLoad {
     redirects: u16
     raw_fd: ae.net.NetFd
     phase: u8
+    connect_wire: Vec<u8>
+    connect_addrs: Vec<std.sys.SocketAddr>
+    connect_next_idx: u64
+    connect_next_launch_ns: u64
+    connect_deadline_ns: u64
+    connect_pending: Vec<ae.net.NetFd>
     head_buf: Vec<u8>
     head_ready: bool
     head_sent: bool
@@ -383,6 +389,233 @@ priv fn nf_build_wire(
     .Ok((bytes, host.clone(), port))
 }
 
+priv fn nf_close_pending(mut pending: Vec<ae.net.NetFd>) needs { std.sys.Net } {
+    for i in 0..pending.len() {
+        if pending[i].is_valid() {
+            nf_close_raw(pending[i])
+            pending[i] = ae.net.NetFd.empty()
+        }
+    }
+}
+
+priv fn nf_resolve_addrs(
+    host: str,
+    port: u16,
+) -> Result<Vec<std.sys.SocketAddr>, str> needs { std.sys.Dns } {
+    let out = Vec.new<std.sys.SocketAddr>()
+    match try std.sys.SocketAddr.parse_ip(host.clone(), port) {
+        .Ok(parsed) => {
+            out.push(parsed)
+            return .Ok(out)
+        }
+        .Err(_) => {}
+    }
+    if host == "localhost" {
+        out.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port))
+        return .Ok(out)
+    }
+    let resolved = std.sys.Dns.resolve(host.clone()) catch {
+        error => return .Err(std.text.show(error))
+    }
+    for i in 0..resolved.len() {
+        match try std.sys.SocketAddr.parse_ip(resolved[i].clone(), port) {
+            .Ok(parsed) => out.push(parsed)
+            .Err(_) => {}
+        }
+    }
+    if out.len() == 0 {
+        return .Err("DNS resolution returned no addresses")
+    }
+    .Ok(out)
+}
+
+/// Connects to an HTTP fetch target using concurrent RFC 8305 Happy Eyeballs
+/// racing with explicit `budget` and cross-thread `CancelToken`.
+pub fn net_fetch_connect_with_cancel(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    budget: std.time.Duration,
+    move cancel: Option<ae.net.CancelToken>,
+) -> Result<ae.net.NetFd, ae.net.ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let built = match nf_build_wire(method, url, headers, body) {
+        .Ok(v) => v
+        .Err(msg) => {
+            ae.net.CancelToken.release_opt(move cancel)
+            return .Err(ae.net.ClientError.Transport(msg))
+        }
+    }
+    let wire = built.0
+    let addrs = match nf_resolve_addrs(built.1, built.2) {
+        .Ok(v) => v
+        .Err(msg) => {
+            ae.net.CancelToken.release_opt(move cancel)
+            return .Err(ae.net.ClientError.Transport(msg))
+        }
+    }
+    let raw = ae.net.connect_happy_eyeballs(
+        addrs.view_of(),
+        budget,
+        ae.net.HAPPY_EYEBALLS_DELAY_NS,
+        move cancel,
+    )?
+    match raw.send_blocking(wire.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            nf_close_raw(raw)
+            return .Err(ae.net.ClientError.Transport(e.kind.message()))
+        }
+    }
+    let _ = nf_set_nonblocking(raw, true)
+    .Ok(raw)
+}
+
+priv fn nf_finish_connect_winner(mut load: NetFetchLoad, raw: ae.net.NetFd) needs { std.sys.Net } {
+    nf_close_pending(mut load.connect_pending)
+    load.connect_pending = Vec.new<ae.net.NetFd>()
+    match raw.send_blocking(load.connect_wire.view_of()) {
+        .Ok(_) => {}
+        .Err(_) => {
+            nf_close_raw(raw)
+            load.failed = .Some("fetch send failed")
+            return
+        }
+    }
+    load.connect_wire = Vec.new<u8>()
+    let _ = nf_set_nonblocking(raw, true)
+    load.raw_fd = raw
+    load.phase = 0
+}
+
+priv fn nf_connect_step(mut load: NetFetchLoad) needs { std.sys.Net, std.sys.Clock } {
+    if load.done || load.cancelled || load.failed.is_some() {
+        return
+    }
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= load.connect_deadline_ns {
+        nf_close_pending(mut load.connect_pending)
+        load.connect_pending = Vec.new<ae.net.NetFd>()
+        load.failed = .Some("fetch connect timed out")
+        return
+    }
+    let active_count: u64 = 0
+    for i in 0..load.connect_pending.len() {
+        if load.connect_pending[i].is_valid() {
+            active_count += 1
+        }
+    }
+    if load.connect_next_idx < load.connect_addrs.len()
+        && (active_count == 0 || now_ns >= load.connect_next_launch_ns)
+    {
+        let addr = load.connect_addrs[load.connect_next_idx]
+        load.connect_next_idx += 1
+        load.connect_next_launch_ns = now_ns.saturating_add(ae.net.HAPPY_EYEBALLS_DELAY_NS)
+        match try std.sys.Net.connect_start(addr) {
+            .Ok(.Connected { fd }) => {
+                match ae.net.NetFd.new(move fd) {
+                    .Ok(raw) => {
+                        nf_finish_connect_winner(mut load, raw)
+                        return
+                    }
+                    .Err(_) => {
+                        load.failed = .Some("fetch fd table full")
+                        return
+                    }
+                }
+            }
+            .Ok(.InProgress { fd }) => {
+                match ae.net.NetFd.new(move fd) {
+                    .Ok(raw) => {
+                        load.connect_pending.push(raw)
+                        active_count += 1
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let i: u64 = 0
+    while i < load.connect_pending.len() {
+        let handle = load.connect_pending[i]
+        if handle.is_valid() {
+            match handle.take_fd() {
+                .Ok(fd) => {
+                    let ready = provide { std.sys.Poll.Live } {
+                        match try std.sys.Poll.open() {
+                            .Ok(poller) => {
+                                let is_ready = false
+                                let reg = try std.sys.Poll.register_fd(
+                                    mut poller,
+                                    fd.borrow(),
+                                    std.sys.Token { raw: 1 },
+                                    std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                                )
+                                if reg.is_ok() {
+                                    let evs: Vec<std.sys.PollEvent> = []
+                                    match try std.sys.Poll.wait(mut poller, mut evs, .Some(0)) {
+                                        .Ok(_) => {}
+                                        .Err(_) => {}
+                                    }
+                                    for ev in evs {
+                                        if ev.writable || ev.hangup || ev.error {
+                                            is_ready = true
+                                        }
+                                    }
+                                    match try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) {
+                                        .Ok(_) => {}
+                                        .Err(_) => {}
+                                    }
+                                }
+                                match try std.sys.Poll.close(mut poller) {
+                                    .Ok(_) => {}
+                                    .Err(_) => {}
+                                }
+                                is_ready
+                            }
+                            .Err(_) => false
+                        }
+                    }
+                    if !ready {
+                        handle.put_fd(move fd)
+                        i += 1
+                        continue
+                    }
+                    let res: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(fd)
+                    handle.put_fd(move fd)
+                    match res {
+                        .Ok(_) => {
+                            load.connect_pending[i] = ae.net.NetFd.empty()
+                            nf_finish_connect_winner(mut load, handle)
+                            return
+                        }
+                        .Err(e) => {
+                            if e.kind != std.sys.IoKind.WouldBlock {
+                                nf_close_raw(handle)
+                                load.connect_pending[i] = ae.net.NetFd.empty()
+                                if active_count > 0 {
+                                    active_count -= 1
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(_) => {
+                    load.connect_pending[i] = ae.net.NetFd.empty()
+                    if active_count > 0 {
+                        active_count -= 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if active_count == 0 && load.connect_next_idx >= load.connect_addrs.len() {
+        load.failed = .Some("fetch connect failed")
+    }
+}
+
 priv fn net_fetch_connect_current(move load: NetFetchLoad) -> NetFetchLoad needs {
     std.sys.Net,
     std.sys.Dns,
@@ -402,61 +635,22 @@ priv fn net_fetch_connect_current(move load: NetFetchLoad) -> NetFetchLoad needs
         }
     }
     let wire = built.0
-    let host = built.1
-    let port = built.2
-    let addr = match try std.sys.SocketAddr.parse_ip(host.clone(), port) {
-        .Ok(parsed) => parsed
-        .Err(_) => {
-            if host == "localhost" {
-                std.sys.SocketAddr.v4(
-                    std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
-                    port,
-                )
-            } else {
-                let resolved = std.sys.Dns.resolve(host.clone()) catch {
-                    error => {
-                        load.failed = .Some(std.text.show(error))
-                        return load
-                    }
-                }
-                if resolved.len() == 0 {
-                    load.failed = .Some("DNS resolution returned no addresses")
-                    return load
-                }
-                match try std.sys.SocketAddr.parse_ip(resolved[0].clone(), port) {
-                    .Ok(parsed) => parsed
-                    .Err(_) => {
-                        load.failed = .Some("DNS address parse failed")
-                        return load
-                    }
-                }
-            }
-        }
-    }
-    let fd = match try std.sys.Net.connect(addr, Option.None) {
-        .Ok(value) => value
-        .Err(_) => {
-            load.failed = .Some("fetch connect failed")
+    let addrs = match nf_resolve_addrs(built.1, built.2) {
+        .Ok(v) => v
+        .Err(msg) => {
+            load.failed = .Some(msg)
             return load
         }
     }
-    let raw = match ae.net.NetFd.new(move fd) {
-        .Ok(h) => h
-        .Err(_) => {
-            load.failed = .Some("fetch fd table full")
-            return load
-        }
-    }
-    match nf_send_raw(raw, wire.view_of()) {
-        .Ok(_) => {}
-        .Err(_) => {
-            nf_close_raw(raw)
-            load.failed = .Some("fetch send failed")
-            return load
-        }
-    }
-    let _ = nf_set_nonblocking(raw, true)
-    load.raw_fd = raw
+    let now_ns = std.sys.Clock.now()
+    load.connect_wire = wire
+    load.connect_addrs = addrs
+    load.connect_next_idx = 0
+    load.connect_next_launch_ns = now_ns
+    load.connect_deadline_ns = now_ns.saturating_add(30_000_000_000)
+    load.connect_pending = Vec.new<ae.net.NetFd>()
+    load.phase = 2
+    nf_connect_step(mut load)
     load
 }
 
@@ -480,6 +674,12 @@ priv fn net_fetch_open_load(
         redirects: 0
         raw_fd: ae.net.NetFd.empty()
         phase: 0
+        connect_wire: Vec.new<u8>()
+        connect_addrs: Vec.new<std.sys.SocketAddr>()
+        connect_next_idx: 0
+        connect_next_launch_ns: 0
+        connect_deadline_ns: 0
+        connect_pending: Vec.new<ae.net.NetFd>()
         head_buf: Vec.new<u8>()
         head_ready: false
         head_sent: false
@@ -727,6 +927,8 @@ priv fn nf_handle_redirect(move load: NetFetchLoad, location: str) -> NetFetchLo
         nf_close_raw(load.raw_fd)
         load.raw_fd = ae.net.NetFd.empty()
     }
+    nf_close_pending(mut load.connect_pending)
+    load.connect_pending = Vec.new<ae.net.NetFd>()
     load.phase = 0
     load.head_buf = Vec.new<u8>()
     load.head_ready = false
@@ -749,6 +951,12 @@ priv fn nf_handle_redirect(move load: NetFetchLoad, location: str) -> NetFetchLo
 priv fn nf_read_step(mut load: NetFetchLoad) needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
     if load.done || load.cancelled || load.failed.is_some() || load.ended {
         return
+    }
+    if load.phase == 2 {
+        nf_connect_step(mut load)
+        if load.phase == 2 || load.failed.is_some() {
+            return
+        }
     }
     if !load.raw_fd.is_valid() {
         return
@@ -979,6 +1187,8 @@ pub fn NetworkServiceFetchHost.cancel(
         nf_close_raw(load.raw_fd)
         load.raw_fd = ae.net.NetFd.empty()
     }
+    nf_close_pending(mut load.connect_pending)
+    load.connect_pending = Vec.new<ae.net.NetFd>()
     r#self.loads.insert(id.value, load)
     let kept = Vec.new<PendingFetchEvent>()
     let pending = std.mem.take(mut r#self.pending)

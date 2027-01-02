@@ -1,0 +1,608 @@
+namespace ae.runtime
+
+//! OS-threaded JS Web Workers built on [`ae.workers.ThreadedDedicatedWorker`].
+//!
+//! Each worker runs on a dedicated OS thread with:
+//! - an isolated [`ae.js.vm.Realm`] (separate heap, globals, microtask queue, RNG seed)
+//! - a persistent per-worker ES module registry (`Map<str, str>`)
+//! - structured-clone message passing (including cyclic objects, `Map`, `Set`,
+//!   `Date`, `RegExp`, `ArrayBuffer`, `Uint8Array`, `undefined`, `NaN`, `Infinity`, `-0`)
+//! - real worker timers (`setTimeout`/`setInterval` ticked against `std.sys.Clock.now()`)
+//! - prompt `terminate()` that flips a shared atomic flag read by
+//!   `Realm.set_interrupt_hook_ctx`, interrupting even `while (true) {}` loops.
+
+priv const WMSG_EVAL_SCRIPT: u8 = 1
+priv const WMSG_REGISTER_MODULE: u8 = 2
+priv const WMSG_EVAL_MODULE: u8 = 3
+priv const WMSG_POST_TO_WORKER: u8 = 4
+priv const WMSG_EVAL_MODULE_BY_ID: u8 = 5
+
+priv const WOUT_READY: u8 = 1
+priv const WOUT_MESSAGE: u8 = 2
+priv const WOUT_ERROR: u8 = 3
+priv const WOUT_EVAL_DONE: u8 = 4
+
+priv const WORKER_JS_BOOTSTRAP: str = r#"(function () {
+  var g = globalThis;
+  g.self = g;
+  g.__aeWorkerOutbox = [];
+  g.__aeWorkerListeners = [];
+  g.onmessage = null;
+  g.addEventListener = function (type, fn) {
+    if (type === 'message' && typeof fn === 'function' && g.__aeWorkerListeners.indexOf(fn) < 0) {
+      g.__aeWorkerListeners.push(fn);
+    }
+  };
+  g.removeEventListener = function (type, fn) {
+    if (type === 'message') {
+      g.__aeWorkerListeners = g.__aeWorkerListeners.filter(function (f) { return f !== fn; });
+    }
+  };
+  var hexFromBytes = function (bytes) {
+    var out = '';
+    for (var i = 0; i < bytes.length; i++) {
+      var h = bytes[i].toString(16);
+      out += (h.length < 2 ? '0' + h : h);
+    }
+    return out;
+  };
+  var bytesFromHex = function (hex) {
+    var out = new Uint8Array(Math.floor(hex.length / 2));
+    for (var i = 0; i < out.length; i++) {
+      out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    }
+    return out;
+  };
+  g.__aeCloneEncode = function (value) {
+    var nodes = [];
+    var seen = [];
+    var seenIds = [];
+    var visit = function (v) {
+      if (v === undefined) { return { t: 'u' }; }
+      if (v === null) { return { t: 'n' }; }
+      var ty = typeof v;
+      if (ty === 'boolean') { return { t: 'b', v: v }; }
+      if (ty === 'string') { return { t: 's', v: v }; }
+      if (ty === 'number') {
+        if (v !== v) { return { t: 'nan' }; }
+        if (v === Infinity) { return { t: 'inf' }; }
+        if (v === -Infinity) { return { t: 'ninf' }; }
+        if (v === 0 && (1 / v) < 0) { return { t: 'nz' }; }
+        return { t: 'num', v: v };
+      }
+      if (ty === 'bigint') { return { t: 'bi', v: String(v) }; }
+      var idx = seen.indexOf(v);
+      if (idx >= 0) { return { t: 'ref', id: seenIds[idx] }; }
+      var id = nodes.length;
+      seen.push(v);
+      seenIds.push(id);
+      var slot = { t: 'o', p: [] };
+      nodes.push(slot);
+      if (v instanceof Date) {
+        nodes[id] = { t: 'date', v: v.getTime() };
+      } else if (v instanceof RegExp) {
+        nodes[id] = { t: 're', s: v.source, f: v.flags };
+      } else if (v instanceof ArrayBuffer) {
+        nodes[id] = { t: 'ab', h: hexFromBytes(new Uint8Array(v)) };
+      } else if (v instanceof Uint8Array) {
+        nodes[id] = { t: 'u8', h: hexFromBytes(v) };
+      } else if (Array.isArray(v)) {
+        var arr = [];
+        for (var i = 0; i < v.length; i++) { arr.push(visit(v[i])); }
+        nodes[id] = { t: 'arr', e: arr };
+      } else if (v instanceof Map) {
+        var me = [];
+        v.forEach(function (val, key) { me.push([visit(key), visit(val)]); });
+        nodes[id] = { t: 'map', e: me };
+      } else if (v instanceof Set) {
+        var se = [];
+        v.forEach(function (val) { se.push(visit(val)); });
+        nodes[id] = { t: 'set', e: se };
+      } else {
+        var keys = Object.keys(v);
+        var props = [];
+        for (var k = 0; k < keys.length; k++) {
+          props.push([keys[k], visit(v[keys[k]])]);
+        }
+        nodes[id] = { t: 'obj', p: props };
+      }
+      return { t: 'ref', id: id };
+    };
+    var root = visit(value);
+    return JSON.stringify({ root: root, nodes: nodes });
+  };
+  g.__aeCloneDecode = function (text) {
+    var env = JSON.parse(text);
+    var built = {};
+    var resolveRef = function (node) {
+      if (node.t === 'u') { return undefined; }
+      if (node.t === 'n') { return null; }
+      if (node.t === 'b' || node.t === 's' || node.t === 'num') { return node.v; }
+      if (node.t === 'nan') { return NaN; }
+      if (node.t === 'inf') { return Infinity; }
+      if (node.t === 'ninf') { return -Infinity; }
+      if (node.t === 'nz') { return -0; }
+      if (node.t === 'bi') { return BigInt(node.v); }
+      var id = node.id;
+      if (id in built) { return built[id]; }
+      var rec = env.nodes[id];
+      var out;
+      if (rec.t === 'date') {
+        out = new Date(rec.v);
+        built[id] = out;
+      } else if (rec.t === 're') {
+        out = new RegExp(rec.s, rec.f);
+        built[id] = out;
+      } else if (rec.t === 'ab') {
+        out = bytesFromHex(rec.h).buffer;
+        built[id] = out;
+      } else if (rec.t === 'u8') {
+        out = bytesFromHex(rec.h);
+        built[id] = out;
+      } else if (rec.t === 'arr') {
+        out = [];
+        built[id] = out;
+        for (var i = 0; i < rec.e.length; i++) { out.push(resolveRef(rec.e[i])); }
+      } else if (rec.t === 'map') {
+        out = new Map();
+        built[id] = out;
+        for (var m = 0; m < rec.e.length; m++) { out.set(resolveRef(rec.e[m][0]), resolveRef(rec.e[m][1])); }
+      } else if (rec.t === 'set') {
+        out = new Set();
+        built[id] = out;
+        for (var s = 0; s < rec.e.length; s++) { out.add(resolveRef(rec.e[s])); }
+      } else {
+        out = {};
+        built[id] = out;
+        for (var p = 0; p < rec.p.length; p++) { out[rec.p[p][0]] = resolveRef(rec.p[p][1]); }
+      }
+      return out;
+    };
+    return resolveRef(env.root);
+  };
+  g.postMessage = function (data) {
+    g.__aeWorkerOutbox.push(g.__aeCloneEncode(data));
+  };
+  g.__aeWorkerDeliver = function (encodedHex) {
+    var payload = g.__aeCloneDecode(new TextDecoder().decode(bytesFromHex(encodedHex)));
+    var ev = { type: 'message', data: payload, target: g };
+    if (typeof g.onmessage === 'function') {
+      try { g.onmessage(ev); } catch (e) {}
+    }
+    for (var i = 0; i < g.__aeWorkerListeners.length; i++) {
+      try { g.__aeWorkerListeners[i](ev); } catch (e) {}
+    }
+  };
+  g.__aeWorkerDrainOutbox = function () {
+    if (g.__aeWorkerOutbox.length === 0) { return ''; }
+    var q = g.__aeWorkerOutbox;
+    g.__aeWorkerOutbox = [];
+    var parts = [];
+    for (var i = 0; i < q.length; i++) {
+      parts.push(hexFromBytes(new TextEncoder().encode(q[i])));
+    }
+    return parts.join(',');
+  };
+})()"#
+
+/// Event emitted from a [`ThreadedJsWorker`] OS thread back to the host.
+@derive(Eq)
+pub enum ThreadedWorkerEvent {
+    /// Worker realm initialized on OS thread `thread_id`.
+    Ready { thread_id: u64 }
+    /// Structured-clone JSON envelope posted by worker `postMessage(...)`.
+    Message(str)
+    /// Script or module evaluation failed inside the worker realm.
+    Error(str)
+    /// Classic script or module evaluation completed with stringified result.
+    EvalDone(str)
+}
+
+priv fn tw_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+priv fn tw_read_u32(bytes: [u8], offset: u64) -> Option<u32> {
+    if offset + 4 > bytes.len() {
+        return .None
+    }
+    .Some(
+        (bytes[offset].to_u32() << 24)
+            | (bytes[offset + 1].to_u32() << 16)
+            | (bytes[offset + 2].to_u32() << 8)
+            | bytes[offset + 3].to_u32(),
+    )
+}
+
+priv fn tw_push_u64(mut out: Vec<u8>, v: u64) {
+    for shift in 0..8 {
+        out.push(((v >> (56 - shift * 8)) & 0xff).to_u8())
+    }
+}
+
+priv fn tw_read_u64(bytes: [u8], offset: u64) -> Option<u64> {
+    if offset + 8 > bytes.len() {
+        return .None
+    }
+    let out: u64 = 0
+    for shift in 0..8 {
+        out = (out << 8) | bytes[offset + shift].to_u64()
+    }
+    .Some(out)
+}
+
+priv fn tw_encode_one(tag: u8, text: str) -> Vec<u8> {
+    let body = std.bytes.of_str(text)
+    let out = Vec.with_capacity(1 + body.len())
+    out.push(tag)
+    out.push_bytes(body)
+    out
+}
+
+priv fn tw_encode_pair(tag: u8, first: str, second: str) -> Vec<u8> {
+    let a = std.bytes.of_str(first)
+    let b = std.bytes.of_str(second)
+    let out = Vec.with_capacity(5 + a.len() + b.len())
+    out.push(tag)
+    tw_push_u32(mut out, a.len().to_u32())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out
+}
+
+priv fn tw_decode_str(bytes: [u8]) -> str {
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn tw_poll_interrupt_flag(raw: u64) -> bool {
+    if raw == 0 {
+        return false
+    }
+    match std.hot.try_with_box<std.sync.Atomic<u64>, bool>(raw, { a =>
+        a.load(std.sync.Ordering.Acquire) != 0
+    }) {
+        .Some(stopped) => stopped
+        .None => false
+    }
+}
+
+priv fn tw_set_interrupt_flag(raw: u64) {
+    if raw == 0 {
+        return
+    }
+    loop {
+        match std.hot.try_with_box<std.sync.Atomic<u64>, ()>(raw, { a =>
+            a.store(1, std.sync.Ordering.Release)
+        }) {
+            .Some(_) => return
+            .None => {}
+        }
+    }
+}
+
+priv fn tw_flush_outbox(
+    ctx: ae.workers.ThreadedDedicatedCtx,
+    mut realm: ae.js.vm.Realm,
+) {
+    match realm.eval("globalThis.__aeWorkerDrainOutbox()") {
+        .Ok(outcome) => {
+            if outcome.value.is_empty() {
+                return
+            }
+            for part in outcome.value.split(",") {
+                let hex = part.trim()
+                if hex.is_empty() {
+                    continue
+                }
+                let encoded = tw_decode_str(sf_decode_hex(hex).view_of())
+                let _ = ctx.post(tw_encode_one(WOUT_MESSAGE, encoded))
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn tw_worker_main(move ctx: ae.workers.ThreadedDedicatedCtx) needs { std.sys.Clock, std.sys.Random } {
+    let init = ctx.init_payload()
+    let flag_raw = match tw_read_u64(init.view_of(), 0) {
+        .Some(v) => v
+        .None => {
+            ctx.release()
+            return
+        }
+    }
+    let realm = match ae.js.vm.Realm.new() {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = ctx.post(tw_encode_one(WOUT_ERROR, std.text.show(e)))
+            ctx.release()
+            return
+        }
+    }
+    realm.set_interrupt_hook_ctx(flag_raw, .Some(tw_poll_interrupt_flag))
+    let _ = realm.eval(WORKER_JS_BOOTSTRAP)
+    let ready = Vec.with_capacity(9)
+    ready.push(WOUT_READY)
+    tw_push_u64(mut ready, std.perf.thread_id())
+    let _ = ctx.post(ready)
+
+    let modules = Map.new<str, str>()
+    let origin_ns = std.sys.Clock.now()
+
+    while !ctx.is_stopped() && !tw_poll_interrupt_flag(flag_raw) {
+        let did_work = false
+        loop {
+            if ctx.is_stopped() || tw_poll_interrupt_flag(flag_raw) {
+                break
+            }
+            let msg_opt = ctx.recv()
+            let msg = match msg_opt {
+                .Some(m) => m
+                .None => break
+            }
+            if msg.len() == 0 {
+                continue
+            }
+            did_work = true
+            let tag = msg[0]
+            if tag == WMSG_EVAL_SCRIPT {
+                let src = tw_decode_str(msg[1..msg.len()])
+                let eval_res = realm.eval(src)
+                tw_flush_outbox(ctx, mut realm)
+                match eval_res {
+                    .Ok(o) => {
+                        let _ = ctx.post(tw_encode_one(WOUT_EVAL_DONE, o.value))
+                    }
+                    .Err(e) => {
+                        let _ = ctx.post(tw_encode_one(WOUT_ERROR, std.text.show(e)))
+                    }
+                }
+            } else if tag == WMSG_REGISTER_MODULE {
+                match tw_read_u32(msg.view_of(), 1) {
+                    .Some(id_len) => {
+                        let split = 5 + id_len.to_u64()
+                        if split <= msg.len() {
+                            let id = tw_decode_str(msg[5..split])
+                            let src = tw_decode_str(msg[split..msg.len()])
+                            modules.insert(id.clone(), src.clone())
+                            realm.set_module_source_data(id, src)
+                        }
+                    }
+                    .None => {}
+                }
+            } else if tag == WMSG_EVAL_MODULE {
+                let src = tw_decode_str(msg[1..msg.len()])
+                let list: Vec<(str, str)> = []
+                let keys = modules.keys_view().to_vec()
+                for k in keys {
+                    match modules.get_cloned(k) {
+                        .Some(ms) => list.push((k.clone(), ms))
+                        .None => {}
+                    }
+                }
+                list.push(("<module>", src))
+                let eval_res = realm.eval_modules(list, "<module>")
+                tw_flush_outbox(ctx, mut realm)
+                match eval_res {
+                    .Ok(o) => {
+                        let _ = ctx.post(tw_encode_one(WOUT_EVAL_DONE, o.value))
+                    }
+                    .Err(e) => {
+                        let _ = ctx.post(tw_encode_one(WOUT_ERROR, std.text.show(e)))
+                    }
+                }
+            } else if tag == WMSG_EVAL_MODULE_BY_ID {
+                let id = tw_decode_str(msg[1..msg.len()])
+                let list: Vec<(str, str)> = []
+                let found = false
+                let keys = modules.keys_view().to_vec()
+                for k in keys {
+                    if k == id {
+                        found = true
+                    }
+                    match modules.get_cloned(k) {
+                        .Some(ms) => list.push((k.clone(), ms))
+                        .None => {}
+                    }
+                }
+                if found {
+                    let eval_res = realm.eval_modules(list, id)
+                    tw_flush_outbox(ctx, mut realm)
+                    match eval_res {
+                        .Ok(o) => {
+                            let _ = ctx.post(tw_encode_one(WOUT_EVAL_DONE, o.value))
+                        }
+                        .Err(e) => {
+                            let _ = ctx.post(tw_encode_one(WOUT_ERROR, std.text.show(e)))
+                        }
+                    }
+                } else {
+                    let err: str = "module not found: "
+                    err.push(id)
+                    let _ = ctx.post(tw_encode_one(WOUT_ERROR, err))
+                }
+            } else if tag == WMSG_POST_TO_WORKER {
+                let encoded = tw_decode_str(msg[1..msg.len()])
+                let js: str = "globalThis.__aeWorkerDeliver(\""
+                js.push(sf_encode_text(encoded))
+                js.push("\")")
+                match realm.eval(js) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        let _ = ctx.post(tw_encode_one(WOUT_ERROR, std.text.show(e)))
+                    }
+                }
+                tw_flush_outbox(ctx, mut realm)
+            }
+        }
+
+        if ctx.is_stopped() || tw_poll_interrupt_flag(flag_raw) {
+            break
+        }
+        let now_ms = ((std.sys.Clock.now() - origin_ns) / 1_000_000).to_i64()
+        match realm.run_due_timers(now_ms) {
+            .Ok(t) => {
+                if t.fired > 0 {
+                    did_work = true
+                    tw_flush_outbox(ctx, mut realm)
+                }
+            }
+            .Err(e) => {
+                let _ = ctx.post(tw_encode_one(WOUT_ERROR, std.text.show(e)))
+            }
+        }
+        if !did_work {
+            let sleep_ms: i64 = match realm.next_timer_deadline() {
+                .Ok(.Some(deadline_ms)) => {
+                    let rem = deadline_ms - now_ms
+                    if rem <= 0 {
+                        0
+                    } else if rem < 2 {
+                        rem
+                    } else {
+                        2
+                    }
+                }
+                _ => 2
+            }
+            if sleep_ms > 0 {
+                std.sys.Clock.sleep(std.time.millis(sleep_ms))
+            }
+        }
+    }
+    realm.set_interrupt_hook_ctx(0, .None)
+    ctx.release()
+}
+
+/// Host handle for a dedicated JavaScript Web Worker running on its own OS thread.
+pub struct ThreadedJsWorker {
+    priv inner: ae.workers.ThreadedDedicatedWorker
+    priv interrupt_box: u64
+    priv terminated: bool
+}
+
+/// Spawns a new isolated JS Web Worker on a dedicated OS thread.
+pub fn ThreadedJsWorker.spawn() -> Result<ThreadedJsWorker, std.sys.IoError> needs { std.sys.Threads, std.sys.Clock, std.sys.Random } {
+    let flag_raw = match std.hot.try_box_new_shared<std.sync.Atomic<u64>>(std.sync.Atomic.new(0u64)) {
+        .Ok(h) => h
+        .Err(_) => return .Err(std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: "worker interrupt table full" })
+    }
+    let init = Vec.with_capacity(8)
+    tw_push_u64(mut init, flag_raw)
+    match ae.workers.ThreadedDedicatedWorker.spawn(move init, { move ctx => tw_worker_main(move ctx) }) {
+        .Ok(inner) => .Ok(ThreadedJsWorker {
+            inner: inner
+            interrupt_box: flag_raw
+            terminated: false
+        })
+        .Err(e) => {
+            let _ = std.hot.try_box_drop<std.sync.Atomic<u64>>(flag_raw)
+            .Err(e)
+        }
+    }
+}
+
+/// Evaluates a classic script inside the worker's isolated realm.
+pub fn ThreadedJsWorker.eval_script(
+    worker: ThreadedJsWorker,
+    source: str,
+) -> Result<(), ae.workers.WorkerError> {
+    worker.inner.post(tw_encode_one(WMSG_EVAL_SCRIPT, source))
+}
+
+/// Registers or updates an ES module source in the worker's persistent registry.
+pub fn ThreadedJsWorker.register_module(
+    worker: ThreadedJsWorker,
+    id: str,
+    source: str,
+) -> Result<(), ae.workers.WorkerError> {
+    worker.inner.post(tw_encode_pair(WMSG_REGISTER_MODULE, id, source))
+}
+
+/// Evaluates an ES module source string inside the worker's realm.
+pub fn ThreadedJsWorker.eval_module(
+    worker: ThreadedJsWorker,
+    source: str,
+) -> Result<(), ae.workers.WorkerError> {
+    worker.inner.post(tw_encode_one(WMSG_EVAL_MODULE, source))
+}
+
+/// Evaluates a previously registered ES module by `id`.
+pub fn ThreadedJsWorker.eval_module_by_id(
+    worker: ThreadedJsWorker,
+    id: str,
+) -> Result<(), ae.workers.WorkerError> {
+    worker.inner.post(tw_encode_one(WMSG_EVAL_MODULE_BY_ID, id))
+}
+
+/// Posts a structured-clone JSON envelope (produced by `globalThis.__aeCloneEncode`)
+/// to the worker's `self.onmessage` / `message` listeners.
+pub fn ThreadedJsWorker.post_clone_json(
+    worker: ThreadedJsWorker,
+    encoded_json: str,
+) -> Result<(), ae.workers.WorkerError> {
+    worker.inner.post(tw_encode_one(WMSG_POST_TO_WORKER, encoded_json))
+}
+
+/// Pops the next event emitted by the worker thread, if any.
+pub fn ThreadedJsWorker.recv_event(
+    worker: ThreadedJsWorker,
+) -> Option<ThreadedWorkerEvent> {
+    match worker.inner.recv_page() {
+        .None => .None
+        .Some(msg) => {
+            if msg.len() == 0 {
+                return .None
+            }
+            let tag = msg[0]
+            if tag == WOUT_READY {
+                let tid = match tw_read_u64(msg.view_of(), 1) {
+                    .Some(v) => v
+                    .None => 0
+                }
+                .Some(ThreadedWorkerEvent.Ready { thread_id: tid })
+            } else if tag == WOUT_MESSAGE {
+                .Some(ThreadedWorkerEvent.Message(tw_decode_str(msg[1..msg.len()])))
+            } else if tag == WOUT_ERROR {
+                .Some(ThreadedWorkerEvent.Error(tw_decode_str(msg[1..msg.len()])))
+            } else if tag == WOUT_EVAL_DONE {
+                .Some(ThreadedWorkerEvent.EvalDone(tw_decode_str(msg[1..msg.len()])))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Immediately interrupts any running JS execution (including infinite loops),
+/// joins the worker OS thread, and frees the shared interrupt slot.
+pub fn ThreadedJsWorker.terminate(mut worker: ThreadedJsWorker) {
+    if worker.terminated {
+        return
+    }
+    worker.terminated = true
+    tw_set_interrupt_flag(worker.interrupt_box)
+    worker.inner.terminate()
+    if worker.interrupt_box != 0 {
+        let _ = std.hot.try_box_drop<std.sync.Atomic<u64>>(worker.interrupt_box)
+        worker.interrupt_box = 0
+    }
+}
+
+/// Returns the worker OS thread id.
+pub fn ThreadedJsWorker.thread_id(worker: ThreadedJsWorker) -> std.sys.ThreadId {
+    worker.inner.thread_id()
+}
+
+/// Terminates the worker if still running and releases its linear handles.
+pub fn ThreadedJsWorker.release(move worker: ThreadedJsWorker) {
+    worker.terminate()
+    let ThreadedJsWorker { inner, interrupt_box: _, terminated: _ } = move worker
+    inner.release()
+}
