@@ -29,7 +29,7 @@ package `PORT_STATUS.md`.
   80d/JIT/DOM/web-platform slices; remaining gaps are documented in
   [`crates/ae-js-vm/PORT_STATUS.md`](crates/ae-js-vm/PORT_STATUS.md)).
   "Complete" is not a claim of full 80d9660b parity.
-- **Ancillary packages:** `xtask` (22 tests), `bindings` (19 tests),
+- **Ancillary packages:** `xtask` (35 tests), `bindings` (19 tests),
   `devtools-ui` (7 tests), `fuzz` (262 tests; 88 seeded targets across 88
   target files: all 62 upstream libFuzzer targets plus 26 Blood-only targets;
   82 upstream seed files), and `cli` (0 tests; thin root CLI wrapper for
