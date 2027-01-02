@@ -104,6 +104,30 @@ unsandboxed self-test report.
 - `is_sandbox_enforced()` mirrors 80d9660b (macOS only); Linux full enforcement
   remains gated on opt-in callers.
 
+## Track A pure-Blood port + Track E-01 fail-closed Linux enforcement
+
+- Removed `crates/ae-sandbox/sandbox_bridge.c` (1,219 lines), all `ae_sandbox_*`
+  C symbols, and `Link { c_sources: [...] }` from `package.blood`; zero C code
+  remains in `crates/ae-sandbox/`.
+- `os_bridge.blood`, `lib.blood`, and `linux_bridge.blood` now invoke macOS
+  (`sandbox_init`, `sandbox_free_error`, `task_self_trap`,
+  `task_get_special_port`, `bootstrap_look_up`, `mach_port_deallocate`,
+  `shm_open`, `shm_unlink`, `change_fdguard_np`, `ptrace`, `fork`, `mmap`,
+  `munmap`) and Linux (`prctl`, `unshare`, `syscall` Landlock, `open`, `read`,
+  `write`, `close`, `geteuid`, `getegid`, `fork`, `waitpid`, `ptrace`, `mmap`,
+  `mprotect`, `munmap`) directly from Blood while keeping existing
+  `OsSandbox` and `LinuxSandboxFfi` caller signatures intact.
+- `apply_current_process_sandbox` and `apply_current_process_sandbox_with_scope`
+  now enforce namespaces (with explicit fallback only when unprivileged user
+  namespaces are unavailable), `PR_SET_DUMPABLE = 0`, `PR_SET_NO_NEW_PRIVS = 1`,
+  Landlock, and seccomp-BPF fail-closed by default on Linux;
+  `is_sandbox_enforced()` now returns `true` on both macOS and Linux.
+- Exposed `linux_sandbox_status()` (safe live kernel query that skips Landlock
+  version syscall probing unless `/proc/self/status` reports `Seccomp: 0`) and
+  `apply_linux_sandbox_with_status()`.
+- Added `os_bridge_tests.blood` and permanent live child-isolation tests in
+  `sandbox_roles_tests.blood` (38 active tests total on macOS and E2B Linux).
+
 ## T259 shareable sandbox spawn path
 
 - `lib.blood`: `spawn_sandboxed_child_with_env` now obtains the inherited IPC
