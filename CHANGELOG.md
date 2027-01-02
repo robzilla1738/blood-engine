@@ -7,6 +7,16 @@ Blood Engine changes.
 
 ## [Unreleased] — 2027-01-01
 
+- **Named/system fonts and headless parity:** filesystem font descriptors now
+  parse weight/italic style suffixes and standard TTC collections, the standard
+  loader deduplicates by path/PostScript and defers CJK-only collections to the
+  on-demand fallback path, and workload faces without color glyph tables skip
+  per-glyph color lowering. `ae-page` and `ae-shell-headless` share the same
+  system-face loading, charset filtering, WOFF decoding, and full `GlyphText`
+  path, confirmed byte-identical by the named bold/symbol fallback parity test.
+  Wikipedia release runs finish in 8.43–8.77 s at 883–886 MiB peak RSS with
+  zero script errors; evidence in
+  `evidence/compat-lab/item3-system-fonts-2027-01-02/`.
 - **Wikipedia idle redraw fix:** `window_idle_tick` now presents only when a
   timer/RAF turn mutates DOM or style, scrolls, or an active animation needs a
   frame (`InteractiveBrowser.tick_detailed`), and compiled JavaScript

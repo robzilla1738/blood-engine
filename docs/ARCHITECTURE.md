@@ -502,7 +502,7 @@ pixel/forms/shadow-root/stylesheet sync, and trusted mouse events. See
   `ae-embed` exposes T143 script fetch host-handler/queue bridge hooks and stays
   transport-agnostic; `ae-embed-ffi` (17 tests) adds contract-version/host-
   roundtrip C exports.
-- `ae-shell-headless` renders static and host-driven pages (314 tests, 315
+- `ae-shell-headless` renders static and host-driven pages (317 tests, 318
   declarations; 1 skipped declaration: the manual `regenerate_goldens` helper;
   T191/T204 add phase trace/tiers/probe/tolerant layout and WebDriver CLI/
   server; T236 unskips r14/bounded hydration and adds navigation/CSSOM/SVG

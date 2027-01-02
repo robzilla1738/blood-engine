@@ -24,7 +24,7 @@ these checks.
 | `blood check` | `ok: check` (whole workspace) |
 | `blood test --timeout 300` | `ok listed=0 picked=6543 executed=4813 passed=6543 failed=0 skipped=8 refused=0 cached=1730` (item1 GitHub performance run) |
 | `blood test fuzz --fuzz 8` | `ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0` — 88 seeded targets × 8 cases; 174 non-seeded tests skipped in fuzz mode |
-| `blood lint --json` | Exit 1 because findings exist: `count=2837 errors=0 warnings=251 advice=2586` |
+| `blood lint --json` | Exit 1 because findings exist: `count=2839 errors=0 warnings=252 advice=2587` |
 | `blood run xtask -- status` | Status audit passed: 0 violations (workspace membership, relative links, package-attached numeric claims) |
 | Markdown link/anchor checker | 0 broken relative links/anchors over `README.md`, `CHANGELOG.md`, `docs/*.md`, `fuzz/README.md` |
 
@@ -40,14 +40,14 @@ macOS-runnable + 1 Linux-only), `ae-html` 46, `ae-idl` 6, `ae-ipc` 37,
 503, `ae-page` 128 (1 skip; 129 declarations), `ae-paint` 165, `ae-pdf` 64,
 `ae-raster` 91, `ae-regex` 60, `ae-render-tree` 35 (2 skips; 37 declarations),
 `ae-renderer` 28, `ae-runtime` 258, `ae-sandbox` 31, `ae-shader` 19,
-`ae-shell` 237, `ae-shell-headless` 316 (1 skip; 317 declarations),
+`ae-shell` 237, `ae-shell-headless` 317 (1 skip; 318 declarations),
 `ae-specgen` 9, `ae-storage` 93, `ae-storage-kv` 38 (2 upstream heavy gates
 skipped; 40 local declarations), `ae-style` 337 (1 WPT skip; 338 declarations),
 `ae-testing` 390, `ae-text` 258, `ae-url` 72, `ae-wasm` 180, `ae-webgpu` 20,
 `ae-webidl` 3, `ae-webnn` 12, `ae-webrtc` 35, `ae-workers` 12, `ae-xml` 32,
 `ae-xslt` 69, `fuzz` 262, `xtask` 22, `bindings` 19, `devtools-ui` 7, `cli` 0;
-total **6,545 non-skipped source declarations**, **7 `@skip` declarations**,
-and **6,552 declarations** including skipped/target-gated tests. The macOS run
+total **6,546 non-skipped source declarations**, **7 `@skip` declarations**,
+and **6,553 declarations** including skipped/target-gated tests. The macOS run
 picks 6,543 (the Linux-only Vulkan test is not picked on macOS and is reported
 as skipped) with 8 runtime skips. Scoped queries include
 transitive dependency tests (for example `blood test crates/ae-testing` reports
@@ -92,12 +92,12 @@ relative-specificity skip, and `ae-gpu` for the Linux-only Vulkan test.
 
 ### Lint status
 
-`blood lint --json` reports **0 errors** and **2,837 findings** (251 warnings,
-2,586 advice; correctness 171, style 308, perf 2,358) on current main at this
-snapshot. Exit status is 1 because findings exist. `unwired_export` (137
+`blood lint --json` reports **0 errors** and **2,839 findings** (252 warnings,
+2,587 advice; correctness 172, style 307, perf 2,360) on current main at this
+snapshot. Exit status is 1 because findings exist. `unwired_export` (138
 warnings) covers public test/fuzz/harness exports and public CLI wrappers; the
-large mechanical advice groups are `needless_clone` (2,245 advice plus 4
-warnings), `shadowed_param` (97), `unmarked_copy` (81), `clone_in_loop` (50
+large mechanical advice groups are `needless_clone` (2,247 advice plus 4
+warnings), `shadowed_param` (97), `unmarked_copy` (80), `clone_in_loop` (50
 warnings), `bool_param_flag` (40), `unused_needs` (39), `manual_for_else`
 (31), `redundant_self_copy` (27 warnings), `large_copy_struct` (17),
 `sleep_in_test` (15 warnings), `unused_fails` (11), `swappable_str_params`
@@ -208,7 +208,7 @@ Several have honest limits that do not reduce port scope but matter for users:
   tree. No physical GPU, non-coherent paths, async fence waits, or
   cross-process surface handoff verified; HAL graphics/texture/render-pass
   entries remain typed milestone errors.
-- **`ae-shell-headless` (315 active tests, 1 skipped declaration, 316
+- **`ae-shell-headless` (317 active tests, 1 skipped declaration, 318
   declarations):** CLI/render/serve, loaders, PNG, phase trace/tiers/probe/
   tolerant layout (T191), WebDriver backend/CLI/loopback server (T204), 100
   top-sites gate, seeded HTTPS integration, T236 unskips/navigation wrappers,

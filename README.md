@@ -44,14 +44,14 @@ package `PORT_STATUS.md`.
   - `blood test --timeout 300` — item1 run: **6,543 picked / 6,543 passed / 0 failed /
     8 skipped / 0 refused** (`picked=6543 executed=4813 passed=6543 failed=0
     skipped=8 refused=0 cached=1730`; the 8 skips are 7 `@skip` declarations
-    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,545
-    non-skipped tests, 7 `@skip` declarations, 6,552 declarations total**. See
+    plus the Linux-only Vulkan test skipped on macOS). Current source declares **6,546
+    non-skipped tests, 7 `@skip` declarations, 6,553 declarations total**. See
     [docs/TESTING.md](docs/TESTING.md#recorded-verification-snapshot-2027-01-01-current-tree-at-c855b60b2).
   - `blood test fuzz --fuzz 8` — 88 seeded fuzz targets pass (8 cases each);
     174 non-seeded tests skip in fuzz mode (`picked=88 executed=88 passed=88
     failed=0 skipped=174 refused=0`)
-  - `blood lint --json` — 0 errors, **2,837 findings** (251 warnings,
-    2,586 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
+  - `blood lint --json` — 0 errors, **2,839 findings** (252 warnings,
+    2,587 advice; exit 1; mechanical `needless_clone`/`unwired_export`/
     `shadowed_param`/`unmarked_copy` and intentional `unwired_export`/test
     debt; see [docs/TESTING.md](docs/TESTING.md#lint-status))
   - `blood run xtask -- status` — 0 violations
@@ -171,7 +171,7 @@ substantial subset of `80d9660b`, not full parity. Highlights include:
   sealed `BulkCommand`/bulk credit, socket timeouts, surface/fence handles,
   and renderer realm interrupt/cancel. `ae-sandbox` (31 tests) adds per-role
   profiles/scoped policy.
-- **Shell/embed/AppKit/testing:** `ae-shell-headless` (315 active tests, 1
+- **Shell/embed/AppKit/testing:** `ae-shell-headless` (317 active tests, 1
   skipped declaration: the manual golden helper) adds WebDriver backend/CLI/
   loopback server, phase trace/tiers/probe/tolerant layout, T236 unskips/
   navigation wrappers, T240 71 ported upstream tests/`SharedSubresourceCache`/
@@ -401,7 +401,7 @@ gaps are:
   remain untested; graphics/texture/render-pass entries on the HAL remain
   typed milestone errors. C bridge sizes: `metal_bridge.c` 2,462 lines,
   `vulkan_bridge.c` 2,302 lines.
-- **`ae-shell-headless` (315 active tests, 1 skipped declaration, 316
+- **`ae-shell-headless` (317 active tests, 1 skipped declaration, 318
   declarations).** CLI eval/render/serve, file/network loaders, render
   pipeline, deterministic PNG, WebDriver backend/CLI/loopback server (T204),
   phase trace/script tiers/`--probe-interactions`/tolerant layout (T191),
@@ -474,7 +474,7 @@ gaps are:
   random, `shape_text*` default `ppem = 0`, Unicode 17 regex tables) in
   [docs/PARITY.md](docs/PARITY.md#clean-room-code-data-and-codecs).
 - **Host/VM/storage/WebGPU/WebRTC integration.** `ae-runtime` (258 tests),
-  `ae-embed` (112 tests), `ae-shell` (237 tests), `ae-shell-headless` (315
+  `ae-embed` (112 tests), `ae-shell` (237 tests), `ae-shell-headless` (317
   tests), `ae-testing` (390 tests), `ae-devtools` (20 tests), `ae-page` (127
   tests), `ae-idl` (6 tests), `ae-storage` (93 tests), `ae-storage-kv` (38
   tests, 2 skipped heavy gates), `ae-wasm` (180 tests), `ae-webgpu` (20 tests),
@@ -511,10 +511,10 @@ gaps are:
   seed directories; `blood test fuzz --fuzz 8` runs the 88 seeded targets for 8
   cases each and skips 174 non-seeded tests. It is a parity tool, not a
   libFuzzer replacement. See [`fuzz/README.md`](fuzz/README.md).
-- **Lint debt.** `blood lint --json` reports **0 errors** and **2,837 findings**
-  (251 warnings, 2,586 advice; exit 1) on current main at this snapshot.
-  Dominant rules: `needless_clone` 2,249 (4 warnings + 2,245 advice),
-  `unwired_export` 137, `shadowed_param` 97, `unmarked_copy` 81,
+- **Lint debt.** `blood lint --json` reports **0 errors** and **2,839 findings**
+  (252 warnings, 2,587 advice; exit 1) on current main at this snapshot.
+  Dominant rules: `needless_clone` 2,251 (4 warnings + 2,247 advice),
+  `unwired_export` 138, `shadowed_param` 97, `unmarked_copy` 80,
   `clone_in_loop` 50, `bool_param_flag` 40, `unused_needs` 39,
   `manual_for_else` 31, `redundant_self_copy` 27, `large_copy_struct` 17,
   `sleep_in_test` 15, `unused_fails` 11, `swappable_str_params` 9,

@@ -58,12 +58,12 @@ $ blood test fuzz --fuzz 8   # abridged
 ok listed=0 picked=88 executed=88 passed=88 failed=0 skipped=174 refused=0
 
 $ blood lint --json
-{"schema_version":1,"count":2837,"errors":0,"warnings":251,"advice":2586,...}
+{"schema_version":1,"count":2839,"errors":0,"warnings":252,"advice":2587,...}
 (exit status 1 because warnings/advice exist)
 ```
 
-Source declarations total 6,552: 6,545 non-skipped plus 7 `@skip`. The macOS
-run picks 6,544 (the Linux-only Vulkan test is not picked and is reported
+Source declarations total 6,553: 6,546 non-skipped plus 7 `@skip`. The macOS
+run picks 6,545 (the Linux-only Vulkan test is not picked and is reported
 skipped) and reports 8 runtime skips. Fresh Docker **Ubuntu 24.04 arm64**
 (native arm64, Blood 0.0.26 linux-arm64) wave-2 evidence on the merged tree is
 6,445 picked / 6,445 passed / 0 failed / 57 skipped / 0 refused (`blood check`
@@ -306,17 +306,17 @@ Guidelines for fixtures:
 
 ## Lint status
 
-`blood lint --json` currently reports **0 errors** and **2,837 findings**:
-251 warnings and 2,586 advice entries on current main at this snapshot.
+`blood lint --json` currently reports **0 errors** and **2,839 findings**:
+252 warnings and 2,587 advice entries on current main at this snapshot.
 Exit status is 1 because findings exist. This is measurable debt from the
 parity waves; check/test remain green and no lint config disables were added.
 
 | Rule | Severity | Count | Notes |
 | --- | --- | ---: | --- |
-| `needless_clone` | advice (4 warnings) | 2,249 | Value-semantics clones in ports |
-| `unwired_export` | warning | 137 | Public test/fuzz/harness/CLI exports |
+| `needless_clone` | advice (4 warnings) | 2,251 | Value-semantics clones in ports |
+| `unwired_export` | warning | 138 | Public test/fuzz/harness/CLI exports |
 | `shadowed_param` | advice | 97 | Nested parameter names |
-| `unmarked_copy` | advice | 81 | Public copyable API shape |
+| `unmarked_copy` | advice | 80 | Public copyable API shape |
 | `clone_in_loop` | warning | 50 | Mechanical clone cleanup |
 | `bool_param_flag` | advice | 40 | Public bool-parameter API shape |
 | `unused_needs` | advice | 39 | Service rows |
@@ -338,7 +338,7 @@ parity waves; check/test remain green and no lint config disables were added.
 | `silent_try_discard` | advice | 1 | Failure handling |
 | `reverse_pop_drain` | advice | 1 | Mechanical loop cleanup |
 
-By tier: correctness 171, style 308, perf 2,358. By package: `ae-shell` 655,
+By tier: correctness 172, style 307, perf 2,360. By package: `ae-shell` 655,
 `ae-page` 315, `ae-testing` 289, `ae-js-vm` 270, `ae-storage` 181,
 `ae-layout` 149, `fuzz` 146, `ae-style` 129, `ae-embed` 94, `ae-paint` 94,
 `ae-shell-headless` 88, `ae-ipc-schema` 85, `ae-text` 80, `ae-css` 64,
@@ -378,8 +378,8 @@ it before hand-off and fix any broken path or renamed heading (for example
 anchor links into [TESTING.md](#lint-status) or [PARITY.md](PARITY.md)). The
 `xtask status` audit also checks relative paths in `docs/STATUS.md` and
 `README.md`, workspace membership, and package-attached numeric test-count
-claims against non-skipped source `test "..."` declarations (currently 6,545
-non-skipped declarations; the macOS full run picks 6,544 because the
+claims against non-skipped source `test "..."` declarations (currently 6,546
+non-skipped declarations; the macOS full run picks 6,545 because the
 Linux-only Vulkan test is skipped on macOS). Also confirm
 [CRATE_MAP.md](CRATE_MAP.md) lists all
 61 entries: 56 crates plus `xtask`, `bindings`, `devtools-ui`, `fuzz`, and
